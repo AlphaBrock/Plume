@@ -16,6 +16,7 @@ pub(in crate::workspace) fn file_disk_stamp(path: &Path) -> Option<DiskStamp> {
 /// 一个标签。当前标签的 `doc` 等字段是空占位，真正的内容在工作区上。
 pub(in crate::workspace) struct DocTab {
     pub id: u64,
+    pub group_id: gpui_kit::SharedString,
     pub doc: RichDoc,
     /// 预览标签：在目录树里单击文件时打开，下次单击别的文件会替换它；编辑或双击后固定
     pub preview: bool,
@@ -23,6 +24,8 @@ pub(in crate::workspace) struct DocTab {
     pub deleted_name: Option<String>,
     /// 打开或上次保存时的磁盘快照 `(mtime, len)`
     pub disk_stamp: Option<DiskStamp>,
+    /// 延迟加载标记：会话恢复的非活动标签仅记录路径，首次切过去时才读盘解析（显著降低百标签启动耗时与内存）
+    pending_path: Option<PathBuf>,
     cursor_leaf: Option<LeafAddr>,
     anchor_leaf: Option<LeafAddr>,
     cursor_anchor: usize,
@@ -38,10 +41,12 @@ impl DocTab {
         let disk_stamp = doc.file_path.as_deref().and_then(file_disk_stamp);
         Self {
             id,
+            group_id: format!("doc-tab-{id}").into(),
             doc,
             preview,
             deleted_name: None,
             disk_stamp,
+            pending_path: None,
             cursor_leaf: Some(LeafAddr::Block(0)),
             anchor_leaf: None,
             cursor_anchor: 0,
@@ -51,6 +56,33 @@ impl DocTab {
             measured: MeasureCache::default(),
             recovery_hash: None,
         }
+    }
+
+    /// 构造延迟加载标签（零磁盘内容读取与 AST 解析，仅占位路径与标题）
+    pub(in crate::workspace) fn lazy(id: u64, path: PathBuf) -> Self {
+        let mut doc = placeholder_doc();
+        doc.file_path = Some(path.clone());
+        Self {
+            id,
+            group_id: format!("doc-tab-{id}").into(),
+            doc,
+            preview: false,
+            deleted_name: None,
+            disk_stamp: None,
+            pending_path: Some(path),
+            cursor_leaf: Some(LeafAddr::Block(0)),
+            anchor_leaf: None,
+            cursor_anchor: 0,
+            cursor_head: Caret::new(0),
+            scroll: Point::default(),
+            collapsed_code_blocks: HashSet::new(),
+            measured: MeasureCache::default(),
+            recovery_hash: None,
+        }
+    }
+
+    pub(super) fn is_lazy(&self) -> bool {
+        self.pending_path.is_some()
     }
 }
 
@@ -151,6 +183,7 @@ impl MarkdownWorkspace {
         self.stop_inline_video();
         self.editing_video_id = None;
         self.editing_mermaid_id = None;
+        self.editing_footnote_def = None;
         self.selected_image = None;
         self.last_recovery_rev = None;
         self.input_undo = None;
@@ -158,6 +191,9 @@ impl MarkdownWorkspace {
         self.current_hit = 0;
         self.outline_followed.set(None);
         self.outline_scroll_anim.set(None);
+        self.outline_prefer_cursor.set(false);
+        self.viewport_anchor.borrow_mut().take();
+        self.pending_resize_anchor.borrow_mut().take();
         self.reset_table_ui();
         self.block_drag = None;
         *self.block_motion.borrow_mut() = Default::default();
@@ -172,21 +208,30 @@ impl MarkdownWorkspace {
         }
     }
 
-    /// 把 `tabs[ix]` 放到工作区上成为当前标签
+    /// 把 `tabs[ix]` 放到工作区上成为当前标签（若为延迟加载标签则首次按需读盘解析）
     fn load_tab(&mut self, ix: usize, focus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = ix;
         let tab = &mut self.tabs[ix];
-        let doc = std::mem::replace(&mut tab.doc, placeholder_doc());
+        let pending = tab.pending_path.take();
+        let (doc, disk_stamp) = if let Some(path) = pending {
+            let loaded = read_doc(&path).unwrap_or_else(|| RichDoc::from_markdown("", Some(path.clone())));
+            let stamp = loaded.file_path.as_deref().and_then(file_disk_stamp);
+            tab.doc = placeholder_doc();
+            tab.disk_stamp = stamp;
+            (loaded, stamp)
+        } else {
+            let doc = std::mem::replace(&mut tab.doc, placeholder_doc());
+            (doc, tab.disk_stamp)
+        };
         let measured = std::mem::take(&mut tab.measured);
         let collapsed = std::mem::take(&mut tab.collapsed_code_blocks);
-        let (cursor_leaf, anchor_leaf, cursor_anchor, cursor_head, scroll, recovery_hash, disk_stamp) = (
+        let (cursor_leaf, anchor_leaf, cursor_anchor, cursor_head, scroll, recovery_hash) = (
             tab.cursor_leaf,
             tab.anchor_leaf,
             tab.cursor_anchor,
             tab.cursor_head,
             tab.scroll,
             tab.recovery_hash,
-            tab.disk_stamp,
         );
         self.doc = doc;
         *self.measured.borrow_mut() = measured;
@@ -216,7 +261,15 @@ impl MarkdownWorkspace {
             self.file_tree_state.update(cx, |s, cx| s.focus(window, cx));
         }
         if let Some(path) = self.doc.file_path.clone() {
-            self.reveal_in_tree(&path, cx);
+            if self
+                .folder_root
+                .as_deref()
+                .is_none_or(|r| !sidebar::path_within(&path, r))
+            {
+                self.ensure_sidebar_tree_for_active_doc(cx);
+            } else {
+                self.reveal_in_tree(&path, cx);
+            }
         }
         self.tab_scroll.scroll_to_item(self.active_tab);
         self.save_session();
@@ -466,7 +519,7 @@ impl MarkdownWorkspace {
         let current = self.doc.file_path.clone();
         let mut restored: Vec<DocTab> = Vec::new();
         let mut current_ix = None;
-        for (i, s) in saved.iter().enumerate() {
+        for s in &saved {
             let path = PathBuf::from(s);
             if current.as_deref().is_some_and(|c| same_path(c, &path)) {
                 current_ix = Some(restored.len());
@@ -477,14 +530,9 @@ impl MarkdownWorkspace {
             if !path.is_file() {
                 continue;
             }
-            if let Some(doc) = read_doc(&path) {
-                let id = self.alloc_tab_id();
-                let mut tab = DocTab::new(id, doc, false);
-                if i == saved_active && !opened_directly {
-                    tab.preview = false;
-                }
-                restored.push(tab);
-            }
+            // 会话恢复阶段对非活动标签使用延迟加载，启动时仅解析当前可见标签，避免百标签阻塞启动与内存暴涨
+            let id = self.alloc_tab_id();
+            restored.push(DocTab::lazy(id, path));
         }
         if restored.is_empty() {
             return;
@@ -499,12 +547,22 @@ impl MarkdownWorkspace {
                 restored.len() - 1
             }
             None => {
-                // 没直接打开文档：上次的当前标签成为当前标签
+                // 没直接打开文档：只按需加载上次的活动标签，其余标签保持延迟状态
                 let ix = saved_active.min(restored.len() - 1);
-                let stamp = restored[ix].disk_stamp;
-                let doc = std::mem::replace(&mut restored[ix].doc, placeholder_doc());
-                self.doc = doc;
-                self.active_disk_stamp = stamp;
+                if let Some(path) = restored[ix].pending_path.take() {
+                    if let Some(doc) = read_doc(&path) {
+                        let stamp = doc.file_path.as_deref().and_then(file_disk_stamp);
+                        restored[ix].doc = placeholder_doc();
+                        restored[ix].disk_stamp = stamp;
+                        self.doc = doc;
+                        self.active_disk_stamp = stamp;
+                    }
+                } else {
+                    let stamp = restored[ix].disk_stamp;
+                    let doc = std::mem::replace(&mut restored[ix].doc, placeholder_doc());
+                    self.doc = doc;
+                    self.active_disk_stamp = stamp;
+                }
                 ix
             }
         };
@@ -604,6 +662,9 @@ impl MarkdownWorkspace {
 
     /// 关窗：所有标签都保存了就直接关，否则从第一个没保存的开始挨个问
     pub(in crate::workspace) fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.hot_handoff_exiting {
+            return true;
+        }
         let Some(ix) = (0..self.tabs.len()).find(|&ix| self.tab_doc(ix).dirty) else {
             self.save_session();
             return true;
@@ -623,11 +684,14 @@ impl MarkdownWorkspace {
             if let Some(p) = doc.file_path.as_deref() {
                 if let Some(next) = sidebar::remap_moved_path(p, from, to) {
                     let stamp = file_disk_stamp(&next);
-                    doc.file_path = Some(next);
+                    doc.file_path = Some(next.clone());
                     if ix == self.active_tab {
                         self.active_disk_stamp = stamp;
                     } else {
                         self.tabs[ix].disk_stamp = stamp;
+                        if self.tabs[ix].pending_path.is_some() {
+                            self.tabs[ix].pending_path = Some(next);
+                        }
                     }
                 }
             }
@@ -709,6 +773,198 @@ impl MarkdownWorkspace {
                 });
             }
         }
+    }
+
+    /// 方案 A 热更新前捕获完整工作区状态（包含所有标签页的未保存内存正文、光标、滚动、视图与窗口几何）。
+    pub(in crate::workspace) fn capture_hot_handoff_snapshot(
+        &self,
+        to_version: String,
+        window: &Window,
+        cx: &App,
+    ) -> crate::platform::updater::HotHandoffSnapshot {
+        use crate::platform::updater::{
+            HandoffTabSnapshot, HandoffWindowGeometry, HotHandoffSnapshot,
+        };
+
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            if ix == self.active_tab {
+                let content = self.current_markdown(cx);
+                let cursor_block = self.current_block_index();
+                let cursor_offset = self.cursor_head.index;
+                tabs.push(HandoffTabSnapshot {
+                    file_path: self
+                        .doc
+                        .file_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    content,
+                    dirty: self.doc.dirty,
+                    bom: self.doc.file_format.bom,
+                    crlf: self.doc.file_format.crlf,
+                    cursor_block,
+                    cursor_offset,
+                    scroll_y: f32::from(self.scroll_handle.offset().y),
+                    source_mode: self.mode != EditorViewMode::Wysiwyg,
+                });
+            } else if let Some(path) = &tab.pending_path {
+                // 延迟加载的非活动标签直接记录路径即可，新进程按需恢复
+                tabs.push(HandoffTabSnapshot {
+                    file_path: Some(path.to_string_lossy().into_owned()),
+                    content: String::new(),
+                    dirty: false,
+                    bom: false,
+                    crlf: false,
+                    cursor_block: 0,
+                    cursor_offset: 0,
+                    scroll_y: 0.0,
+                    source_mode: false,
+                });
+            } else {
+                tabs.push(HandoffTabSnapshot {
+                    file_path: tab
+                        .doc
+                        .file_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    content: tab.doc.to_markdown(),
+                    dirty: tab.doc.dirty,
+                    bom: tab.doc.file_format.bom,
+                    crlf: tab.doc.file_format.crlf,
+                    cursor_block: tab.cursor_leaf.map_or(0, LeafAddr::block_index),
+                    cursor_offset: tab.cursor_head.index,
+                    scroll_y: f32::from(tab.scroll.y),
+                    source_mode: false,
+                });
+            }
+        }
+
+        let wb = window.window_bounds();
+        let (bounds, maximized) = match wb {
+            WindowBounds::Maximized(b) => (b, true),
+            WindowBounds::Windowed(b) | WindowBounds::Fullscreen(b) => (b, false),
+        };
+        let window_geom = Some(HandoffWindowGeometry {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+            maximized,
+        });
+
+        let settings_page = match self.settings_page {
+            SettingsPage::General => "general",
+            SettingsPage::Editor => "editor",
+            SettingsPage::Shortcuts => "shortcuts",
+            SettingsPage::Storage => "storage",
+            SettingsPage::About => "about",
+        }
+        .to_string();
+
+        HotHandoffSnapshot {
+            schema_version: HotHandoffSnapshot::CURRENT_SCHEMA,
+            from_version: env!("CARGO_PKG_VERSION").to_string(),
+            to_version,
+            tabs,
+            active_tab: self.active_tab,
+            show_home: self.show_home,
+            home_settings_open: self.home_settings_open,
+            settings_page,
+            sidebar_open: self.prefs.sidebar_open,
+            sidebar_files_tab: self.sidebar_tab == SidebarTab::Files,
+            folder_root: self
+                .folder_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            window: window_geom,
+        }
+    }
+
+    /// 新进程启动时还原热更新交接快照（含全部未保存标签、光标、滚动位置与当前页面）。
+    pub(in crate::workspace) fn restore_hot_handoff(
+        &mut self,
+        snap: crate::platform::updater::HotHandoffSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut restored_tabs: Vec<DocTab> = Vec::new();
+        let mut active_source_mode = false;
+        let mut active_scroll_y = 0.0f32;
+        let mut active_cursor = (0usize, 0usize);
+
+        let target_active = if snap.tabs.is_empty() {
+            0
+        } else {
+            snap.active_tab.min(snap.tabs.len() - 1)
+        };
+
+        for (ix, item) in snap.tabs.into_iter().enumerate() {
+            let id = self.alloc_tab_id();
+            let path = item.file_path.map(PathBuf::from);
+            // 仅对非活动、未修改且文件存在的标签继续走 lazy，其余（含所有未保存改动）直接完整恢复内存态
+            if ix != target_active && !item.dirty && item.content.is_empty() {
+                if path.as_ref().is_some_and(|p| p.is_file()) {
+                    restored_tabs.push(DocTab::lazy(id, path.unwrap()));
+                    continue;
+                }
+            }
+            let mut doc = RichDoc::from_markdown(&item.content, path);
+            doc.file_format = FileFormat {
+                bom: item.bom,
+                crlf: item.crlf,
+            };
+            doc.dirty = item.dirty;
+            let mut tab = DocTab::new(id, doc, false);
+            let clamped_blk = item
+                .cursor_block
+                .min(tab.doc.blocks.len().saturating_sub(1));
+            tab.cursor_leaf = Some(LeafAddr::Block(clamped_blk));
+            tab.cursor_head = Caret::new(item.cursor_offset);
+            tab.cursor_anchor = item.cursor_offset;
+            tab.scroll = point(px(0.0), px(item.scroll_y));
+            if ix == target_active {
+                active_source_mode = item.source_mode;
+                active_scroll_y = item.scroll_y;
+                active_cursor = (clamped_blk, item.cursor_offset);
+            }
+            restored_tabs.push(tab);
+        }
+
+        if !restored_tabs.is_empty() {
+            self.tabs = restored_tabs;
+            self.active_tab = target_active;
+            self.doc = std::mem::replace(&mut self.tabs[target_active].doc, placeholder_doc());
+            self.active_disk_stamp = self.tabs[target_active].disk_stamp;
+            self.reset_doc_view_state();
+            let addr = LeafAddr::Block(active_cursor.0);
+            self.place_caret(addr, Caret::new(active_cursor.1), false);
+            self.scroll_handle.set_offset(point(px(0.0), px(active_scroll_y)));
+            if active_source_mode {
+                self.set_mode(EditorViewMode::SourceCode, window, cx);
+            }
+        }
+
+        self.show_home = snap.show_home;
+        self.home_settings_open = snap.home_settings_open;
+        self.settings_page = match snap.settings_page.as_str() {
+            "editor" => SettingsPage::Editor,
+            "shortcuts" => SettingsPage::Shortcuts,
+            "storage" => SettingsPage::Storage,
+            "about" => SettingsPage::About,
+            _ => SettingsPage::General,
+        };
+        self.prefs.sidebar_open = snap.sidebar_open;
+        self.sidebar_tab = if snap.sidebar_files_tab {
+            SidebarTab::Files
+        } else {
+            SidebarTab::Outline
+        };
+        if let Some(root) = snap.folder_root.map(PathBuf::from).filter(|p| p.is_dir()) {
+            self.folder_root = Some(root.clone());
+            self.fs_watcher.sync_root(Some(&root));
+            self.refresh_workspace_tree(None, cx);
+        }
+        cx.notify();
     }
 }
 

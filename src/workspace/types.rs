@@ -25,6 +25,7 @@ pub(super) enum SettingsPage {
     #[default]
     General,
     Editor,
+    Shortcuts,
     Storage,
     About,
 }
@@ -35,9 +36,14 @@ pub(super) enum UpdateCheckState {
     Idle,
     Checking,
     UpToDate,
-    Available {
+    Available(crate::platform::updater::ReleaseUpdateInfo),
+    Downloading {
         version: String,
-        url: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Installing {
+        version: String,
     },
     Failed(String),
 }
@@ -474,16 +480,41 @@ pub(super) fn mermaid_template_source(kind: &str) -> &'static str {
 
 /// 全局持有当前工作区的弱引用，便于收到 shutdown / EOF 时同步写出恢复数据。
 
-/// 虚拟化的高度缓存：环境（视口宽、字号、宽版）变了全部作废。
+/// 虚拟化的高度缓存：环境（有效排版列宽、字号、宽版、界面缩放）变了递增 `env_gen`，
+/// 保留旧实测高度作离屏回退，避免缩放/最大化瞬间把全篇退回粗估高度导致滚动条剧烈跳动。
 #[derive(Default)]
 pub(super) struct MeasureCache {
-    pub(super) env: (u32, u32, bool),
+    pub(super) env: (u32, u32, bool, u32),
+    pub(super) env_gen: u64,
     pub(super) blocks: HashMap<u64, Measured>,
 }
 
 pub(super) struct Measured {
     pub(super) key: MeasureKey,
+    pub(super) env_gen: u64,
     pub(super) height: f32,
+}
+
+/// 窗口缩放、最大化/还原、界面缩放或排版宽度变化前捕获的阅读/编辑位置锚点。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ViewportAnchor {
+    /// `(view_w, view_h, font_bits, wide_paper, scale_bits)`
+    pub(super) layout_key: (u32, u32, u32, bool, u32),
+    pub(super) doc_rev: u64,
+    pub(super) block_idx: usize,
+    pub(super) leaf_addr: Option<LeafAddr>,
+    pub(super) caret_offset: Option<usize>,
+    /// 缩放前锚点距离视口顶部的逻辑像素偏移
+    pub(super) offset_from_top: f32,
+    /// 缩放前锚点在视口中的相对纵向比例（`0.0..=1.0`）
+    pub(super) rel_y: f32,
+}
+
+/// 窗口尺寸/缩放变更后正在收敛对齐的视口锚点。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ResizeAnchor {
+    pub(super) anchor: ViewportAnchor,
+    pub(super) remaining_frames: u8,
 }
 
 /// 块的高度取决于这些：内容、所在容器、交互状态（光标在不在里面、是否在编辑等）、异步内容的出图进度。
@@ -493,8 +524,9 @@ pub(super) struct MeasureKey {
     pub(super) nest: Vec<Ctn>,
     /// 是不是引用的第一块 / 最后一块（决定进出引用时多留的那段空白）
     pub(super) edges: (bool, bool),
-    pub(super) state: [bool; 7],
+    pub(super) state: [bool; 8],
     pub(super) epoch: u64,
+    pub(super) defs_rev: u64,
 }
 
 /// 设了 PLUME_NO_VIRTUAL 时每块都画（对照截图、排查问题用）。

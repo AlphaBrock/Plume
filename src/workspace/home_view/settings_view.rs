@@ -1,17 +1,16 @@
 //! 主页软件设置内容视图（常规与外观、编辑器、存储与系统、关于与版本更新检查）。
 
-use std::cmp::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{BoxShadow, Div, RenderImage};
 
 use super::super::*;
+use crate::platform::updater::{
+    GITHUB_RELEASES_API_URL, ReleaseCheckOutcome, ReleaseUpdateInfo, parse_github_release,
+};
 
 const PROJECT_HOMEPAGE_URL: &str = "https://github.com/AlphaBrock/Plume";
 const PROJECT_HOMEPAGE_LABEL: &str = "github.com/AlphaBrock/Plume";
-const GITHUB_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/AlphaBrock/Plume/releases/latest";
-const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/AlphaBrock/Plume/releases";
 
 fn app_logo_image() -> Option<Arc<RenderImage>> {
     static LOGO: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
@@ -116,51 +115,36 @@ fn settings_row(
         .into_any_element()
 }
 
-fn segment_btn(id: &'static str, label: &'static str, active: bool, pal: Palette) -> Button {
-    Button::new(id)
-        .ghost()
-        .compact()
-        .h(px(30.))
+fn settings_dropdown_trigger(
+    id: &'static str,
+    current_label: &'static str,
+    open: bool,
+    pal: Palette,
+) -> gpui_kit::Stateful<Div> {
+    h_flex()
+        .id(id)
+        .h(px(34.))
+        .min_w(px(152.))
         .px(px(12.))
-        .rounded(px(6.))
-        .text_size(px(12.5))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::NORMAL
-        })
-        .bg(if active {
-            pal.card_surface
-        } else {
-            transparent_black()
-        })
-        .text_color(if active { pal.accent } else { pal.text_muted })
-        .when(active, |b| b.border_1().border_color(pal.border))
-        .label(label)
-}
-
-/// 比较三段语义化版本号（允许带 `v` / `V` 前缀及 `-beta` 等后缀，主版本段按数值比较）。
-fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
-    let clean = raw
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .split(['-', '+'])
-        .next()?;
-    let mut parts = clean.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
-}
-
-fn compare_semver(a: &str, b: &str) -> Option<Ordering> {
-    Some(parse_semver(a)?.cmp(&parse_semver(b)?))
-}
-
-#[derive(serde::Deserialize)]
-struct GitHubReleasePayload {
-    tag_name: Option<String>,
-    html_url: Option<String>,
+        .gap(px(10.))
+        .items_center()
+        .justify_between()
+        .rounded(px(7.))
+        .bg(pal.paper_bg)
+        .border_1()
+        .border_color(if open { pal.accent } else { pal.border })
+        .cursor_pointer()
+        .text_size(px(13.))
+        .text_color(pal.text)
+        .hover(move |s| s.border_color(pal.accent.opacity(0.75)))
+        .child(div().flex_1().min_w_0().truncate().child(current_label))
+        .child(
+            Icon::default()
+                .path("icons/chevron-down.svg")
+                .size(px(14.))
+                .flex_shrink_0()
+                .text_color(pal.text_muted),
+        )
 }
 
 fn parse_github_release_update(
@@ -168,29 +152,10 @@ fn parse_github_release_update(
     body: &[u8],
     current_version: &str,
 ) -> UpdateCheckState {
-    // 仓库尚未发布任何 Release 时 GitHub API 返回 404，按已是最新版本处理
-    if status == 404 {
-        return UpdateCheckState::UpToDate;
-    }
-    if !(200..300).contains(&status) {
-        return UpdateCheckState::Failed(format!("HTTP {status}"));
-    }
-    let Ok(payload) = serde_json::from_slice::<GitHubReleasePayload>(body) else {
-        return UpdateCheckState::Failed("invalid release metadata".into());
-    };
-    let Some(raw_tag) = payload.tag_name.filter(|t| !t.trim().is_empty()) else {
-        return UpdateCheckState::UpToDate;
-    };
-    let latest_clean = raw_tag.trim().trim_start_matches(['v', 'V']).to_string();
-    match compare_semver(&latest_clean, current_version) {
-        Some(Ordering::Greater) => UpdateCheckState::Available {
-            version: latest_clean,
-            url: payload
-                .html_url
-                .filter(|u| !u.trim().is_empty())
-                .unwrap_or_else(|| GITHUB_RELEASES_PAGE_URL.to_string()),
-        },
-        _ => UpdateCheckState::UpToDate,
+    match parse_github_release(status, body, current_version) {
+        ReleaseCheckOutcome::UpToDate => UpdateCheckState::UpToDate,
+        ReleaseCheckOutcome::Available(info) => UpdateCheckState::Available(info),
+        ReleaseCheckOutcome::Failed(err) => UpdateCheckState::Failed(err),
     }
 }
 
@@ -206,6 +171,7 @@ impl MarkdownWorkspace {
         let heading = match self.settings_page {
             SettingsPage::General => locale.text("settings_nav_general"),
             SettingsPage::Editor => locale.text("settings_nav_editor"),
+            SettingsPage::Shortcuts => locale.text("menu_shortcuts"),
             SettingsPage::Storage => locale.text("settings_nav_storage"),
             SettingsPage::About => locale.text("settings_nav_about"),
         };
@@ -215,6 +181,7 @@ impl MarkdownWorkspace {
                 self.render_settings_general(pal, locale, card_shadow, window, cx)
             }
             SettingsPage::Editor => self.render_settings_editor(pal, locale, card_shadow, cx),
+            SettingsPage::Shortcuts => self.render_settings_shortcuts(pal, locale, card_shadow, cx),
             SettingsPage::Storage => self.render_settings_storage(pal, locale, card_shadow, cx),
             SettingsPage::About => self.render_settings_about(pal, locale, card_shadow, cx),
         };
@@ -249,79 +216,93 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme_mode = self.prefs.theme_mode;
-        let theme_control = h_flex()
-            .p(px(3.))
-            .gap(px(2.))
-            .rounded(px(8.))
-            .bg(pal.muted_surface)
-            .child(
-                segment_btn(
-                    "set-theme-sys",
-                    locale.text("theme_system"),
-                    theme_mode == storage::ThemePreference::System,
+        let theme_label = match theme_mode {
+            storage::ThemePreference::System => locale.text("theme_system"),
+            storage::ThemePreference::Light => locale.text("theme_light"),
+            storage::ThemePreference::Dark => locale.text("theme_dark"),
+        };
+        let theme_key = menu_key("settings-dd-theme", 0);
+        let theme_control = self
+            .menu_trigger(
+                theme_key,
+                settings_dropdown_trigger(
+                    "set-theme-dropdown",
+                    theme_label,
+                    self.app_menu_key() == Some(theme_key),
                     pal,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.prefs.theme_mode = storage::ThemePreference::System;
-                    storage::save_prefs(&this.prefs);
-                    crate::apply_theme_preference(storage::ThemePreference::System, cx);
-                    cx.notify();
-                })),
-            )
-            .child(
-                segment_btn(
-                    "set-theme-light",
-                    locale.text("theme_light"),
-                    theme_mode == storage::ThemePreference::Light,
-                    pal,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.prefs.theme_mode = storage::ThemePreference::Light;
-                    storage::save_prefs(&this.prefs);
-                    crate::apply_theme_preference(storage::ThemePreference::Light, cx);
-                    cx.notify();
-                })),
-            )
-            .child(
-                segment_btn(
-                    "set-theme-dark",
-                    locale.text("theme_dark"),
-                    theme_mode == storage::ThemePreference::Dark,
-                    pal,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.prefs.theme_mode = storage::ThemePreference::Dark;
-                    storage::save_prefs(&this.prefs);
-                    crate::apply_theme_preference(storage::ThemePreference::Dark, cx);
-                    cx.notify();
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let loc = Self::locale(cx);
+                    let cur = this.prefs.theme_mode;
+                    let entries = vec![
+                        MenuEntry::item(loc.text("theme_system"), |this, window, cx| {
+                            this.prefs.theme_mode = storage::ThemePreference::System;
+                            storage::save_prefs(&this.prefs);
+                            crate::apply_theme_preference(
+                                storage::ThemePreference::System,
+                                Some(window),
+                                cx,
+                            );
+                        })
+                        .checked(cur == storage::ThemePreference::System),
+                        MenuEntry::item(loc.text("theme_light"), |this, window, cx| {
+                            this.prefs.theme_mode = storage::ThemePreference::Light;
+                            storage::save_prefs(&this.prefs);
+                            crate::apply_theme_preference(
+                                storage::ThemePreference::Light,
+                                Some(window),
+                                cx,
+                            );
+                        })
+                        .checked(cur == storage::ThemePreference::Light),
+                        MenuEntry::item(loc.text("theme_dark"), |this, window, cx| {
+                            this.prefs.theme_mode = storage::ThemePreference::Dark;
+                            storage::save_prefs(&this.prefs);
+                            crate::apply_theme_preference(
+                                storage::ThemePreference::Dark,
+                                Some(window),
+                                cx,
+                            );
+                        })
+                        .checked(cur == storage::ThemePreference::Dark),
+                    ];
+                    this.toggle_trigger_menu(theme_key, Anchor::TopRight, entries, cx);
                 })),
             )
             .into_any_element();
 
-        let lang_control = h_flex()
-            .p(px(3.))
-            .gap(px(2.))
-            .rounded(px(8.))
-            .bg(pal.muted_surface)
-            .child(
-                segment_btn("set-lang-zh", "中文", locale == Locale::Chinese, pal).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.prefs.language = Some("zh_CN".into());
-                        storage::save_prefs(&this.prefs);
-                        crate::apply_locale(Locale::Chinese, cx);
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                segment_btn("set-lang-en", "English", locale == Locale::English, pal).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.prefs.language = Some("en_US".into());
-                        storage::save_prefs(&this.prefs);
-                        crate::apply_locale(Locale::English, cx);
-                        cx.notify();
-                    }),
-                ),
+        let lang_label = match locale {
+            Locale::Chinese => "中文",
+            Locale::English => "English",
+        };
+        let lang_key = menu_key("settings-dd-lang", 0);
+        let lang_control = self
+            .menu_trigger(
+                lang_key,
+                settings_dropdown_trigger(
+                    "set-lang-dropdown",
+                    lang_label,
+                    self.app_menu_key() == Some(lang_key),
+                    pal,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let cur = Self::locale(cx);
+                    let entries = vec![
+                        MenuEntry::item("中文", |this, window, cx| {
+                            this.prefs.language = Some("zh_CN".into());
+                            storage::save_prefs(&this.prefs);
+                            crate::apply_locale(Locale::Chinese, Some(window), cx);
+                        })
+                        .checked(cur == Locale::Chinese),
+                        MenuEntry::item("English", |this, window, cx| {
+                            this.prefs.language = Some("en_US".into());
+                            storage::save_prefs(&this.prefs);
+                            crate::apply_locale(Locale::English, Some(window), cx);
+                        })
+                        .checked(cur == Locale::English),
+                    ];
+                    this.toggle_trigger_menu(lang_key, Anchor::TopRight, entries, cx);
+                })),
             )
             .into_any_element();
 
@@ -337,57 +318,46 @@ impl MarkdownWorkspace {
             .format("settings_ui_scale_desc", "os", &os_pct)
             .replace("{eff}", &eff_pct.to_string());
 
-        let scale_btn = |id: &'static str,
-                         label: &'static str,
-                         pref: storage::UiScalePreference,
-                         cx: &mut Context<Self>| {
-            segment_btn(id, label, ui_scale == pref, pal).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    if this.prefs.ui_scale != pref {
-                        this.prefs.ui_scale = pref;
-                        storage::save_prefs(&this.prefs);
-                        crate::apply_ui_scale_preference(pref, cx);
-                        cx.notify();
-                    }
-                },
-            ))
+        let scale_label = match ui_scale {
+            storage::UiScalePreference::Auto => locale.text("settings_scale_auto"),
+            storage::UiScalePreference::System => locale.text("settings_scale_system"),
+            storage::UiScalePreference::Compact90 => "90%",
+            storage::UiScalePreference::Compact80 => "80%",
+            storage::UiScalePreference::Large110 => "110%",
         };
-
-        let scale_control = h_flex()
-            .p(px(3.))
-            .gap(px(2.))
-            .rounded(px(8.))
-            .bg(pal.muted_surface)
-            .child(scale_btn(
-                "set-scale-auto",
-                locale.text("settings_scale_auto"),
-                storage::UiScalePreference::Auto,
-                cx,
-            ))
-            .child(scale_btn(
-                "set-scale-sys",
-                locale.text("settings_scale_system"),
-                storage::UiScalePreference::System,
-                cx,
-            ))
-            .child(scale_btn(
-                "set-scale-90",
-                "90%",
-                storage::UiScalePreference::Compact90,
-                cx,
-            ))
-            .child(scale_btn(
-                "set-scale-80",
-                "80%",
-                storage::UiScalePreference::Compact80,
-                cx,
-            ))
-            .child(scale_btn(
-                "set-scale-110",
-                "110%",
-                storage::UiScalePreference::Large110,
-                cx,
-            ))
+        let scale_key = menu_key("settings-dd-scale", 0);
+        let scale_control = self
+            .menu_trigger(
+                scale_key,
+                settings_dropdown_trigger(
+                    "set-scale-dropdown",
+                    scale_label,
+                    self.app_menu_key() == Some(scale_key),
+                    pal,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let loc = Self::locale(cx);
+                    let cur = this.prefs.ui_scale;
+                    let scale_opt = |label: &'static str, pref: storage::UiScalePreference| {
+                        MenuEntry::item(label, move |this, window, cx| {
+                            if this.prefs.ui_scale != pref {
+                                this.prefs.ui_scale = pref;
+                                storage::save_prefs(&this.prefs);
+                                crate::apply_ui_scale_preference(pref, Some(window), cx);
+                            }
+                        })
+                        .checked(cur == pref)
+                    };
+                    let entries = vec![
+                        scale_opt(loc.text("settings_scale_auto"), storage::UiScalePreference::Auto),
+                        scale_opt(loc.text("settings_scale_system"), storage::UiScalePreference::System),
+                        scale_opt("90%", storage::UiScalePreference::Compact90),
+                        scale_opt("80%", storage::UiScalePreference::Compact80),
+                        scale_opt("110%", storage::UiScalePreference::Large110),
+                    ];
+                    this.toggle_trigger_menu(scale_key, Anchor::TopRight, entries, cx);
+                })),
+            )
             .into_any_element();
 
         v_flex()
@@ -567,32 +537,122 @@ impl MarkdownWorkspace {
             card_shadow,
         );
 
-        let shortcuts_group = settings_group(
-            locale.text("settings_group_shortcuts"),
-            vec![settings_row(
-                locale.text("menu_shortcuts").to_string(),
-                Some(locale.text("settings_shortcuts_desc").to_string()),
-                action_button("set-open-shortcuts")
-                    .outline()
-                    .icon(lucide_icon("icons/keyboard.svg"))
-                    .label(locale.text("settings_open_shortcuts"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_shortcuts_open(true, window, cx);
-                    }))
-                    .into_any_element(),
-                pal,
-            )],
-            pal,
-            card_shadow,
-        );
-
         v_flex()
             .w_full()
             .gap(px(20.))
             .child(typography_group)
             .child(writing_group)
-            .child(shortcuts_group)
             .into_any_element()
+    }
+
+    fn render_settings_shortcuts(
+        &self,
+        pal: Palette,
+        locale: Locale,
+        card_shadow: &[BoxShadow],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::super::chrome::shortcuts_drawer::{render_key_combos, shortcut_sections};
+
+        let query = self
+            .shortcuts_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+
+        let search_box = div()
+            .w_full()
+            .rounded(px(10.))
+            .bg(pal.card_surface)
+            .border_1()
+            .border_color(pal.border)
+            .px(px(6.))
+            .py(px(2.))
+            .shadow(card_shadow.to_vec())
+            .child(
+                Input::new(&self.shortcuts_filter_input)
+                    .small()
+                    .appearance(false)
+                    .bordered(false)
+                    .cleanable(true)
+                    .prefix(
+                        Icon::default()
+                            .path("icons/search.svg")
+                            .size(px(14.))
+                            .text_color(pal.text_dimmed),
+                    ),
+            );
+
+        let mut list = v_flex().w_full().gap(px(20.)).child(search_box);
+        let mut shown_sections = 0usize;
+
+        for section in shortcut_sections(locale) {
+            let matched: Vec<_> = section
+                .rows
+                .into_iter()
+                .filter(|row| row.matches(&query))
+                .collect();
+            if matched.is_empty() {
+                continue;
+            }
+            shown_sections += 1;
+
+            let rows: Vec<AnyElement> = matched
+                .into_iter()
+                .map(|item| {
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(16.))
+                        .px(px(20.))
+                        .py(px(12.))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(9.))
+                                .when_some(item.icon, |d, icon_path| {
+                                    d.child(
+                                        Icon::default()
+                                            .path(icon_path)
+                                            .size(px(15.))
+                                            .flex_shrink_0()
+                                            .text_color(pal.text_muted),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(13.5))
+                                        .text_color(pal.text)
+                                        .child(item.label),
+                                ),
+                        )
+                        .child(render_key_combos(item.combos, 280.0, pal))
+                        .into_any_element()
+                })
+                .collect();
+
+            list = list.child(settings_group(section.title, rows, pal, card_shadow));
+        }
+
+        if shown_sections == 0 {
+            list = list.child(
+                div()
+                    .w_full()
+                    .py(px(36.))
+                    .text_center()
+                    .text_size(px(13.))
+                    .text_color(pal.text_dimmed)
+                    .child(locale.text("shortcuts_no_match")),
+            );
+        }
+
+        list.into_any_element()
     }
 
     fn render_settings_storage(
@@ -769,15 +829,20 @@ impl MarkdownWorkspace {
         sections.into_any_element()
     }
 
-    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update_check, UpdateCheckState::Checking) {
+    fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_check,
+            UpdateCheckState::Checking
+                | UpdateCheckState::Downloading { .. }
+                | UpdateCheckState::Installing { .. }
+        ) {
             return;
         }
         self.update_check = UpdateCheckState::Checking;
         cx.notify();
 
         let current_version = env!("CARGO_PKG_VERSION").to_string();
-        cx.spawn(async move |weak, cx| {
+        cx.spawn_in(window, async move |weak, cx| {
             let result = cx
                 .background_spawn(async move {
                     #[cfg(windows)]
@@ -796,10 +861,224 @@ impl MarkdownWorkspace {
                     }
                 })
                 .await;
-            let _ = weak.update(cx, |this, cx| {
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if let UpdateCheckState::Failed(ref err) = result {
+                    let msg = Self::locale(cx).format("error_notice", "error", err);
+                    window.push_notification(Notification::error(msg), cx);
+                }
                 this.update_check = result;
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    /// 方案 A 一键无感热更新：后台下载 + SHA-256 校验 + NTFS 原子换壳 + 全工作区热交接快照 + 命名管道握手切换。
+    fn start_hot_update(
+        &mut self,
+        info: ReleaseUpdateInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.update_check,
+            UpdateCheckState::Downloading { .. } | UpdateCheckState::Installing { .. }
+        ) {
+            return;
+        }
+        let Some(exe_url) = info.exe_asset_url.clone() else {
+            cx.open_url(&info.html_url);
+            return;
+        };
+        let version = info.version.clone();
+        let expected_size = info.expected_size;
+        let sha256_url = info.sha256_asset_url.clone();
+        let exe_name = info.exe_asset_name.clone();
+
+        self.update_check = UpdateCheckState::Downloading {
+            version: version.clone(),
+            downloaded: 0,
+            total: expected_size,
+        };
+        cx.notify();
+
+        let (prog_tx, mut prog_rx) = futures::channel::mpsc::unbounded::<(u64, Option<u64>)>();
+        let version_prog = version.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            use futures::StreamExt as _;
+            while let Some((downloaded, total)) = prog_rx.next().await {
+                let mut latest = (downloaded, total);
+                while let Ok(next) = prog_rx.try_recv() {
+                    latest = next;
+                }
+                let ok = weak
+                    .update(cx, |this, cx| {
+                        if matches!(this.update_check, UpdateCheckState::Downloading { .. }) {
+                            this.update_check = UpdateCheckState::Downloading {
+                                version: version_prog.clone(),
+                                downloaded: latest.0,
+                                total: latest.1.or(expected_size),
+                            };
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            // 1. 后台线程下载新二进制与可选 SHA-256 摘要并执行完整性校验
+            let download_res: Result<Vec<u8>, String> = cx
+                .background_spawn(async move {
+                    #[cfg(windows)]
+                    {
+                        const MAX_EXE_BYTES: usize = 128 * 1024 * 1024;
+                        let mut last_sent = 0u64;
+                        let (status, bytes) = platform::download_url_bytes_with_progress(
+                            &exe_url,
+                            MAX_EXE_BYTES,
+                            |done, total| {
+                                if done == 0
+                                    || done.saturating_sub(last_sent) >= 128 * 1024
+                                    || total.is_some_and(|t| done >= t)
+                                {
+                                    last_sent = done;
+                                    let _ = prog_tx.unbounded_send((done, total));
+                                }
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if !(200..300).contains(&status) {
+                            return Err(format!("HTTP {status}"));
+                        }
+                        let expected_sha = if let Some(sha_url) = sha256_url.as_deref() {
+                            match platform::fetch_url_bytes(sha_url, "GET") {
+                                Ok((st, _, sha_bytes)) if (200..300).contains(&st) => {
+                                    let text = String::from_utf8_lossy(&sha_bytes);
+                                    platform::updater::parse_sha256_text(
+                                        &text,
+                                        exe_name.as_deref(),
+                                    )
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        platform::updater::verify_downloaded_binary(
+                            &bytes,
+                            expected_sha.as_deref(),
+                        )?;
+                        Ok(bytes)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = (exe_url, sha256_url, exe_name, prog_tx);
+                        Err("hot update is only supported on Windows".into())
+                    }
+                })
+                .await;
+
+            let exe_bytes = match download_res {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        let msg = Self::locale(cx).format("error_notice", "error", &err);
+                        window.push_notification(Notification::error(msg), cx);
+                        this.update_check = UpdateCheckState::Failed(err);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            // 2. 切到 Installing 状态并在主线程捕获全工作区无损热交接快照（含所有未保存草稿）
+            let snapshot = match weak.update_in(cx, |this, window, cx| {
+                this.update_check = UpdateCheckState::Installing {
+                    version: version.clone(),
+                };
+                cx.notify();
+                storage::save_prefs(&this.prefs);
+                this.capture_hot_handoff_snapshot(version.clone(), window, cx)
+            }) {
+                Ok(snap) => snap,
+                Err(_) => return,
+            };
+
+            // 3. 后台线程执行：写入 staging 文件 → 写入快照 → NTFS 原子换壳 → 启动新进程 → 管道等待 READY
+            let handoff_res: Result<(), String> = cx
+                .background_spawn(async move {
+                    let current_exe =
+                        std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+                    let staged = platform::updater::staging_path_for(&current_exe);
+                    std::fs::write(&staged, &exe_bytes)
+                        .map_err(|e| format!("failed to write staged binary: {e}"))?;
+                    let snap_path = platform::updater::save_handoff_snapshot(&snapshot)?;
+                    let token = platform::updater::generate_handoff_token();
+
+                    let mut guard = match platform::updater::SwapGuard::swap(&current_exe, &staged) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&staged);
+                            let _ = std::fs::remove_file(&snap_path);
+                            return Err(e);
+                        }
+                    };
+
+                    // 先启动命名管道监听，再拉起新进程，避免新进程首帧过快错过管道
+                    let token_wait = token.clone();
+                    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
+                    std::thread::spawn(move || {
+                        let ok = platform::updater::wait_for_handoff_ready(
+                            &token_wait,
+                            std::time::Duration::from_secs(12),
+                        );
+                        let _ = ready_tx.send(ok);
+                    });
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+
+                    if let Err(err) =
+                        platform::updater::spawn_hot_handoff_process(&current_exe, &snap_path, &token)
+                    {
+                        guard.rollback();
+                        let _ = std::fs::remove_file(&snap_path);
+                        return Err(err);
+                    }
+
+                    let ready = ready_rx
+                        .recv_timeout(std::time::Duration::from_secs(14))
+                        .unwrap_or(false);
+                    if ready {
+                        guard.commit();
+                        Ok(())
+                    } else {
+                        guard.rollback();
+                        let _ = std::fs::remove_file(&snap_path);
+                        Err("updated process did not acknowledge readiness; rolled back safely".into())
+                    }
+                })
+                .await;
+
+            match handoff_res {
+                Ok(()) => {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.hot_handoff_exiting = true;
+                        cx.quit();
+                    });
+                }
+                Err(err) => {
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        let msg = Self::locale(cx).format("error_notice", "error", &err);
+                        window.push_notification(Notification::error(msg), cx);
+                        this.update_check = UpdateCheckState::Failed(err);
+                        cx.notify();
+                    });
+                }
+            }
         })
         .detach();
     }
@@ -931,22 +1210,21 @@ impl MarkdownWorkspace {
                     .child(locale.text("settings_about_tagline")),
             );
 
-        // 卡片 1：版本更新检查（已对接 GitHub Releases API，支持后续发布自动检测）
-        let (update_title, update_desc, update_control) = match &self.update_check {
+        // 卡片 1：版本更新检查与方案 A 一键热更新（已对接 GitHub Releases API）
+        let mut progress_ratio: Option<f32> = None;
+        let (update_title, update_control) = match &self.update_check {
             UpdateCheckState::Idle => (
                 locale.format("settings_update_idle", "version", &version),
-                Some(locale.text("settings_update_idle_desc").to_string()),
                 action_button("set-check-update")
                     .outline()
                     .label(locale.text("settings_check_update"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.check_for_updates(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.check_for_updates(window, cx);
                     }))
                     .into_any_element(),
             ),
             UpdateCheckState::Checking => (
                 locale.text("settings_update_checking").to_string(),
-                None,
                 action_button("set-check-update")
                     .outline()
                     .disabled(true)
@@ -955,66 +1233,146 @@ impl MarkdownWorkspace {
             ),
             UpdateCheckState::UpToDate => (
                 locale.text("settings_update_up_to_date").to_string(),
-                Some(locale.format("settings_update_up_to_date_desc", "version", &version)),
                 action_button("set-check-update")
                     .outline()
                     .label(locale.text("settings_check_update"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.check_for_updates(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.check_for_updates(window, cx);
                     }))
                     .into_any_element(),
             ),
-            UpdateCheckState::Available { version: next_ver, url } => {
-                let dl_url = url.clone();
+            UpdateCheckState::Available(info) => {
+                let info_for_hot = info.clone();
+                let html_url = info.html_url.clone();
+                let supports_hot = info.exe_asset_url.is_some();
                 (
-                    locale.format("settings_update_available", "version", next_ver),
-                    Some(locale.text("settings_update_available_desc").to_string()),
+                    locale.format("settings_update_available", "version", &info.version),
                     h_flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(
+                        .child(if supports_hot {
+                            action_button("set-hot-update")
+                                .primary()
+                                .label(locale.text("settings_hot_update"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_hot_update(info_for_hot.clone(), window, cx);
+                                }))
+                        } else {
+                            let dl_url = html_url.clone();
                             action_button("set-download-update")
                                 .primary()
                                 .label(locale.text("settings_download_update"))
                                 .on_click(move |_, _, cx| {
                                     cx.open_url(&dl_url);
-                                }),
-                        )
+                                })
+                        })
+                        .when(supports_hot, |row| {
+                            let page_url = html_url.clone();
+                            row.child(
+                                action_button("set-release-page")
+                                    .outline()
+                                    .label(locale.text("settings_release_page"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_url(&page_url);
+                                    }),
+                            )
+                        })
                         .child(
                             action_button("set-check-update")
                                 .outline()
                                 .label(locale.text("settings_check_update"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.check_for_updates(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.check_for_updates(window, cx);
                                 })),
                         )
                         .into_any_element(),
                 )
             }
-            UpdateCheckState::Failed(err) => (
+            UpdateCheckState::Downloading {
+                version: next_ver,
+                downloaded,
+                total,
+            } => {
+                let title = if let Some(t) = total.filter(|&n| n > 0) {
+                    let ratio = (*downloaded as f32 / t as f32).clamp(0.0, 1.0);
+                    progress_ratio = Some(ratio);
+                    let pct = (ratio * 100.0).round() as u32;
+                    locale
+                        .format("settings_update_downloading", "version", next_ver)
+                        .replace("{pct}", &pct.to_string())
+                } else {
+                    let mb = format!("{:.1}", *downloaded as f64 / (1024.0 * 1024.0));
+                    locale
+                        .format("settings_update_downloading_bytes", "version", next_ver)
+                        .replace("{mb}", &mb)
+                };
+                (
+                    title,
+                    action_button("set-hot-update-busy")
+                        .outline()
+                        .disabled(true)
+                        .label(locale.text("settings_hot_update"))
+                        .into_any_element(),
+                )
+            }
+            UpdateCheckState::Installing { version: next_ver } => {
+                progress_ratio = Some(1.0);
+                (
+                    locale.format("settings_update_installing", "version", next_ver),
+                    action_button("set-hot-update-install")
+                        .outline()
+                        .disabled(true)
+                        .label(locale.text("settings_hot_update"))
+                        .into_any_element(),
+                )
+            }
+            UpdateCheckState::Failed(_) => (
                 locale.text("settings_update_failed").to_string(),
-                Some(err.clone()),
                 action_button("set-check-update")
                     .outline()
                     .label(locale.text("settings_check_update"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.check_for_updates(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.check_for_updates(window, cx);
                     }))
                     .into_any_element(),
             ),
         };
 
-        let update_card = standalone_card(
-            settings_row(update_title, update_desc, update_control, pal),
-            pal,
-            card_shadow,
-        );
+        let update_inner = v_flex()
+            .w_full()
+            .child(settings_row(update_title, None, update_control, pal))
+            .when_some(progress_ratio, |d, ratio| {
+                d.child(
+                    div()
+                        .w_full()
+                        .px(px(20.))
+                        .pb(px(14.))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(pal.subtle_border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui_kit::relative(ratio))
+                                        .rounded_full()
+                                        .bg(pal.accent),
+                                ),
+                        ),
+                )
+            })
+            .into_any_element();
 
-        // 卡片 2：当前版本说明（v0.3.1）
+        let update_card = standalone_card(update_inner, pal, card_shadow);
+
+        // 卡片 2：当前版本说明（v0.3.1，单行简洁展示）
         let release_notes_card = standalone_card(
             settings_row(
                 locale.text("settings_release_notes_title").to_string(),
-                Some(locale.format("settings_release_notes_desc", "version", &version)),
+                None,
                 action_button("set-release-notes")
                     .outline()
                     .label(locale.text("settings_view_release_notes"))
@@ -1060,6 +1418,8 @@ impl MarkdownWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cmp::Ordering;
+    use crate::platform::updater::compare_semver;
 
     #[test]
     fn semver_comparison_handles_v_prefix_and_numeric_order() {
@@ -1079,10 +1439,14 @@ mod tests {
         let newer = br#"{"tag_name":"v0.4.0","html_url":"https://github.com/AlphaBrock/Plume/releases/tag/v0.4.0"}"#;
         assert_eq!(
             parse_github_release_update(200, newer, "0.3.1"),
-            UpdateCheckState::Available {
+            UpdateCheckState::Available(ReleaseUpdateInfo {
                 version: "0.4.0".into(),
-                url: "https://github.com/AlphaBrock/Plume/releases/tag/v0.4.0".into(),
-            }
+                html_url: "https://github.com/AlphaBrock/Plume/releases/tag/v0.4.0".into(),
+                exe_asset_url: None,
+                exe_asset_name: None,
+                sha256_asset_url: None,
+                expected_size: None,
+            })
         );
         let same = br#"{"tag_name":"v0.3.1","html_url":"https://github.com/AlphaBrock/Plume/releases/tag/v0.3.1"}"#;
         assert_eq!(

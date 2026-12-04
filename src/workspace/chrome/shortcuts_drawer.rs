@@ -8,21 +8,21 @@ use super::super::*;
 pub(in crate::workspace) const SHORTCUTS_DRAWER_W: f32 = 324.0;
 
 /// 单个快捷键组合：一组按 `+` 组合的键帽（如 `["Ctrl", "Shift", "E"]`）。
-type KeyCombo = &'static [&'static str];
+pub(in crate::workspace) type KeyCombo = &'static [&'static str];
 
-struct ShortcutRow {
-    icon: Option<&'static str>,
-    label: &'static str,
+pub(in crate::workspace) struct ShortcutRow {
+    pub(in crate::workspace) icon: Option<&'static str>,
+    pub(in crate::workspace) label: &'static str,
     /// 可选替代组合（多个组合之间以 `/` 连接，如 `Ctrl+Y / Ctrl+Shift+Z`）。
-    combos: &'static [KeyCombo],
+    pub(in crate::workspace) combos: &'static [KeyCombo],
     /// 额外检索词（中英文别名或符号，供过滤框模糊匹配）。
-    keywords: &'static str,
+    pub(in crate::workspace) keywords: &'static str,
 }
 
-struct ShortcutSection {
-    title: &'static str,
-    intro: Option<&'static str>,
-    rows: Vec<ShortcutRow>,
+pub(in crate::workspace) struct ShortcutSection {
+    pub(in crate::workspace) title: &'static str,
+    pub(in crate::workspace) intro: Option<&'static str>,
+    pub(in crate::workspace) rows: Vec<ShortcutRow>,
 }
 
 impl ShortcutRow {
@@ -49,7 +49,7 @@ impl ShortcutRow {
         }
     }
 
-    fn matches(&self, query: &str) -> bool {
+    pub(in crate::workspace) fn matches(&self, query: &str) -> bool {
         if query.is_empty() {
             return true;
         }
@@ -65,8 +65,8 @@ impl ShortcutRow {
 }
 
 /// 组装与当前代码实际绑定完全一致的快捷键与 Markdown 语法清单。
-fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
-    const MD_ZH: [&[KeyCombo]; 9] = [
+pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
+    const MD_ZH: [&[KeyCombo]; 11] = [
         &[&["# 空格"]],
         &[&["- 空格"], &["* 空格"]],
         &[&["1. 空格"]],
@@ -76,8 +76,10 @@ fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
         &[&["**文字**"], &["*文字*"]],
         &[&["~~文字~~"], &["==文字=="]],
         &[&["`代码`"], &["$公式$"]],
+        &[&["[TOC]", "Enter"]],
+        &[&[":名称:"], &["^上标^"]],
     ];
-    const MD_EN: [&[KeyCombo]; 9] = [
+    const MD_EN: [&[KeyCombo]; 11] = [
         &[&["# Space"]],
         &[&["- Space"], &["* Space"]],
         &[&["1. Space"]],
@@ -87,13 +89,31 @@ fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
         &[&["**text**"], &["*text*"]],
         &[&["~~text~~"], &["==text=="]],
         &[&["`code`"], &["$math$"]],
+        &[&["[TOC]", "Enter"]],
+        &[&[":name:"], &["^sup^"]],
     ];
-    let [md_heading, md_bullet, md_ordered, md_task, md_quote, md_alert, md_bold, md_strike, md_code] =
-        if locale == Locale::Chinese { MD_ZH } else { MD_EN };
+    let [
+        md_heading,
+        md_bullet,
+        md_ordered,
+        md_task,
+        md_quote,
+        md_alert,
+        md_bold,
+        md_strike,
+        md_code,
+        md_toc,
+        md_emoji_sup,
+    ] = if locale == Locale::Chinese { MD_ZH } else { MD_EN };
     let tab_mouse: &'static [KeyCombo] = if locale == Locale::Chinese {
         &[&["中键"], &["双击"]]
     } else {
         &[&["Middle"], &["Dbl-Click"]]
+    };
+    let ctrl_click: &'static [KeyCombo] = if locale == Locale::Chinese {
+        &[&["Ctrl", "点击"]]
+    } else {
+        &[&["Ctrl", "Click"]]
     };
 
     vec![
@@ -107,6 +127,7 @@ fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
                 ShortcutRow::key(locale.text("btn_save"), &[&["Ctrl", "S"]], "save baocun"),
                 ShortcutRow::key(locale.text("cmd_save_as"), &[&["Ctrl", "Shift", "S"]], "save as lingcunwei"),
                 ShortcutRow::key(locale.text("menu_command_palette"), &[&["Ctrl", "P"]], "command palette minglin"),
+                ShortcutRow::key(locale.text("settings_title"), &[&["Ctrl", ","]], "settings preferences shezhi"),
                 ShortcutRow::key(
                     locale.text("menu_find_replace"),
                     &[&["Ctrl", "F"], &["Ctrl", "H"]],
@@ -120,6 +141,11 @@ fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
                     locale.text("menu_shortcuts"),
                     &[&["Ctrl", "Shift", "/"]],
                     "shortcuts keymap help kuaijiejian ?",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_escape"),
+                    &[&["Esc"]],
+                    "escape close cancel overlay guanbi tuichu",
                 ),
             ],
         },
@@ -135,7 +161,7 @@ fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
                 ),
                 ShortcutRow::key(
                     locale.text("sc_cycle_tabs"),
-                    &[&["Ctrl", "Tab"], &["Ctrl", "PgDn"]],
+                    &[&["Ctrl", "Tab"], &["Ctrl", "Shift", "Tab"], &["Ctrl", "PgUp/PgDn"]],
                     "next prev switch tab qiehuan pageup pagedown",
                 ),
                 ShortcutRow::key(
@@ -184,12 +210,12 @@ fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
             rows: vec![
                 ShortcutRow::key(
                     locale.text("sc_undo_redo"),
-                    &[&["Ctrl", "Z"], &["Ctrl", "Y"]],
+                    &[&["Ctrl", "Z"], &["Ctrl", "Y"], &["Ctrl", "Shift", "Z"]],
                     "undo redo ctrl+shift+z chexiao chongzuo",
                 ),
                 ShortcutRow::key(
                     locale.text("sc_clipboard"),
-                    &[&["Ctrl", "C"], &["X"], &["V"]],
+                    &[&["Ctrl", "C"], &["Ctrl", "X"], &["Ctrl", "V"]],
                     "copy cut paste fuzhi jianqie zhantie",
                 ),
                 ShortcutRow::key(
@@ -204,8 +230,18 @@ fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
                     "word move delete",
                 ),
                 ShortcutRow::key(
+                    locale.text("sc_line_edges"),
+                    &[&["Home"], &["End"]],
+                    "line start end hangshou hangwei",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_page_scroll"),
+                    &[&["PgUp"], &["PgDn"]],
+                    "page up down scroll fanye",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_doc_edges"),
-                    &[&["Ctrl", "Home"], &["End"]],
+                    &[&["Ctrl", "Home"], &["Ctrl", "End"]],
                     "document start end top bottom",
                 ),
                 ShortcutRow::key(
@@ -238,6 +274,7 @@ fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
                 ),
                 ShortcutRow::key(locale.text("sc_inline_code"), &[&["Ctrl", "`"]], "inline code daima"),
                 ShortcutRow::key(locale.text("sc_link"), &[&["Ctrl", "K"]], "link url lianjie"),
+                ShortcutRow::key(locale.text("sc_ctrl_click_link"), ctrl_click, "open link browser lianjie"),
                 ShortcutRow::key(locale.text("fmt_table"), &[&["Ctrl", "T"]], "table biaoge"),
                 ShortcutRow::key(
                     locale.text("sc_headings"),
@@ -247,7 +284,7 @@ fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
                 ShortcutRow::key(
                     locale.text("sc_indent"),
                     &[&["Tab"], &["Shift", "Tab"]],
-                    "indent outdent list suojin",
+                    "indent outdent list table cell suojin",
                 ),
             ],
         },
@@ -310,6 +347,12 @@ fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
                     "divider hr rule fengexian",
                 ),
                 ShortcutRow::syntax(
+                    "icons/table-of-contents.svg",
+                    locale.text("slash_toc"),
+                    md_toc,
+                    "toc table of contents mulu",
+                ),
+                ShortcutRow::syntax(
                     "icons/bold.svg",
                     locale.text("sc_md_bold_italic"),
                     md_bold,
@@ -327,17 +370,23 @@ fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
                     md_code,
                     "inline code math latex ` $ $$ gongshi",
                 ),
+                ShortcutRow::syntax(
+                    "icons/face-slightly-smiling-plus.svg",
+                    locale.text("sc_md_emoji_sup"),
+                    md_emoji_sup,
+                    "emoji shortcode superscript biaoqing shangbiao",
+                ),
             ],
         },
     ]
 }
 
-fn render_keycap(text: &'static str, pal: Palette) -> impl IntoElement {
+pub(in crate::workspace) fn render_keycap(text: &'static str, pal: Palette) -> impl IntoElement {
     div()
         .flex_none()
-        .h(px(20.))
-        .min_w(px(20.))
-        .px(px(5.))
+        .h(px(22.))
+        .min_w(px(22.))
+        .px(px(6.))
         .rounded(px(5.))
         .bg(pal.hover_bg)
         .border_1()
@@ -345,24 +394,24 @@ fn render_keycap(text: &'static str, pal: Palette) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.))
+        .text_size(px(11.5))
         .text_color(pal.text_muted)
         .child(text)
 }
 
-fn render_key_combos(combos: &'static [KeyCombo], pal: Palette) -> impl IntoElement {
+pub(in crate::workspace) fn render_key_combos(combos: &'static [KeyCombo], max_w: f32, pal: Palette) -> impl IntoElement {
     let mut row = h_flex()
         .flex_none()
-        .max_w(px(152.))
+        .max_w(px(max_w))
         .flex_wrap()
         .justify_end()
         .items_center()
-        .gap(px(3.));
+        .gap(px(4.));
     for (ci, combo) in combos.iter().enumerate() {
         if ci > 0 {
             row = row.child(
                 div()
-                    .px(px(1.))
+                    .px(px(2.))
                     .text_size(px(11.))
                     .text_color(pal.text_dimmed)
                     .child("/"),
@@ -484,7 +533,7 @@ impl MarkdownWorkspace {
                                         .child(item.label),
                                 ),
                         )
-                        .child(render_key_combos(item.combos, pal)),
+                        .child(render_key_combos(item.combos, 152.0, pal)),
                 );
             }
         }

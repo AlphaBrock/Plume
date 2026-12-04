@@ -600,6 +600,13 @@ impl MarkdownWorkspace {
                         cx,
                     ))
                     .child(nav_row(
+                        "settings-nav-shortcuts",
+                        "icons/keyboard.svg",
+                        locale.text("menu_shortcuts"),
+                        SettingsPage::Shortcuts,
+                        cx,
+                    ))
+                    .child(nav_row(
                         "settings-nav-storage",
                         "icons/hard-drive.svg",
                         locale.text("settings_nav_storage"),

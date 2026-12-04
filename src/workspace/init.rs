@@ -82,26 +82,9 @@ impl MarkdownWorkspace {
             HomeTab::AllDocs
         };
 
-        let (file_entries, tree_items) = folder_root
-            .as_ref()
-            .map(|r| {
-                let nodes = scan_tree_nodes(r);
-                let entries = sidebar::tree_nodes_to_file_entries(&nodes);
-                let items = tree_nodes_to_items(&nodes);
-                (entries, items)
-            })
-            .unwrap_or_default();
+        // 启动阶段不阻塞主线程全盘扫描目录树，放到异步任务加载（见 new() 尾部）
+        let file_entries: Vec<FileEntry> = Vec::new();
         let file_tree_state = cx.new(|cx| TreeState::new(cx));
-        file_tree_state.update(cx, |state, cx| {
-            state.set_items(tree_items, cx);
-            // 启动时直接打开的文档：在目录树里展开到它
-            if let Some(path) = &doc.file_path {
-                let id: gpui_kit::SharedString = format!("file:{}", path.to_string_lossy()).into();
-                state.reveal_item(&id, gpui_kit::ScrollStrategy::Nearest, cx);
-                let ix = state.index_of(&id);
-                state.set_selected_index(ix, cx);
-            }
-        });
 
         // 延迟填充源码编辑器（启动在 WYSIWYG / 主页时无需预序列化完整文档，切到源码模式时由 set_mode 填充）
         let source_editor = cx.new(|cx| {
@@ -460,12 +443,18 @@ impl MarkdownWorkspace {
         })
         .detach();
 
-        // 注册后台图片与 Mermaid 渲染完成刷新通道（零轮询，解码完成瞬间立即重绘）
+        // 在低优先级后台线程预热系统字体库，消除首次滚动遇 SVG/Mermaid/公式时的主线程字体扫描卡顿
+        image_cache::warm_system_fontdb();
+
+        // 注册后台图片、Mermaid 与公式渲染完成刷新通道（零轮询 + 12ms 帧合并防抖，避免并发解码风暴反复全量重绘）
         let (refresh_tx, mut refresh_rx) = futures::channel::mpsc::unbounded::<()>();
         image_cache::register_refresh_sender(refresh_tx);
         cx.spawn(async move |this, cx| {
             use futures::StreamExt as _;
             while refresh_rx.next().await.is_some() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
                 while refresh_rx.try_recv().is_ok() {}
                 let keep = this.update(cx, |_, cx| cx.notify()).is_ok();
                 cx.update(|cx| cx.refresh_windows());
@@ -586,6 +575,8 @@ impl MarkdownWorkspace {
             source_sync_seq: 0,
             slash_menu: None,
             fence_menu: None,
+            fence_scroll: ScrollHandle::new(),
+            tree_scan_gen: 0,
             table_resize_block_id: None,
             table_resize_hover: None,
             table_cols_input,
@@ -601,6 +592,7 @@ impl MarkdownWorkspace {
             last_anim_scroll_y: None,
             editing_mermaid_id: None,
             mermaid_input,
+            editing_footnote_def: None,
             playing_video_id: None,
             last_out_dismiss: None,
             app_menu: None,
@@ -655,17 +647,28 @@ impl MarkdownWorkspace {
             outline_scroll: UniformListScrollHandle::new(),
             outline_followed: Cell::new(None),
             outline_scroll_anim: Cell::new(None),
+            outline_prefer_cursor: Cell::new(false),
+            viewport_anchor: Rc::new(RefCell::new(None)),
+            pending_resize_anchor: Rc::new(RefCell::new(None)),
             tabs: vec![DocTab::new(1, RichDoc::from_markdown("", None), false)],
             active_tab: 0,
             next_tab_id: 1,
             tab_scroll: ScrollHandle::new(),
+            tab_scrolled_left: Cell::new(false),
             closed_tabs: Vec::new(),
             active_disk_stamp,
             pending_close: None,
+            hot_handoff_exiting: false,
             focus_handle,
             _subscriptions: subscriptions,
         };
         ws.restore_session(opened_directly);
+        // 若当前活动文档有路径，按活动文档对齐侧栏目录树；否则按已选工作区在后台异步扫描目录树
+        if ws.doc.file_path.is_some() {
+            ws.ensure_sidebar_tree_for_active_doc(cx);
+        } else if ws.folder_root.is_some() {
+            ws.refresh_workspace_tree(None, cx);
+        }
         ws.refresh_home_data(cx);
         ws
     }

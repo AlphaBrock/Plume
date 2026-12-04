@@ -50,7 +50,11 @@ impl AssetSource for Assets {
     }
 }
 
-pub fn apply_theme_preference(pref: ThemePreference, cx: &mut App) {
+pub fn apply_theme_preference(
+    pref: ThemePreference,
+    active_window: Option<&mut gpui_kit::Window>,
+    cx: &mut App,
+) {
     let system_dark = matches!(
         cx.window_appearance(),
         WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -60,23 +64,40 @@ pub fn apply_theme_preference(pref: ThemePreference, cx: &mut App) {
         ThemePreference::Light => (false, false),
         ThemePreference::Dark => (true, false),
     };
-    let dark_changed = {
+    {
         let shell = cx.global_mut::<Shell>();
-        let changed = shell.dark != dark;
         shell.dark = dark;
         shell.follow_system = follow_system;
-        changed
-    };
+    }
     theme::apply(cx);
-    if dark_changed {
-        for handle in cx.windows() {
-            let _ = handle.update(cx, |_, window, _| platform::set_dark_frame(window, dark));
-        }
+    let active_id = active_window.as_ref().map(|w| w.window_handle().window_id());
+    if let Some(window) = active_window {
+        platform::set_dark_frame(window, dark);
+        window.refresh();
+    }
+    let other_windows: Vec<_> = cx
+        .windows()
+        .into_iter()
+        .filter(|h| Some(h.window_id()) != active_id)
+        .collect();
+    if !other_windows.is_empty() {
+        cx.defer(move |cx| {
+            for handle in other_windows {
+                let _ = handle.update(cx, |_, window, _| {
+                    platform::set_dark_frame(window, dark);
+                    window.refresh();
+                });
+            }
+        });
     }
     cx.refresh_windows();
 }
 
-pub fn apply_locale(locale: Locale, cx: &mut App) {
+pub fn apply_locale(
+    locale: Locale,
+    active_window: Option<&mut gpui_kit::Window>,
+    cx: &mut App,
+) {
     {
         let shell = cx.global_mut::<Shell>();
         if shell.locale == locale {
@@ -84,22 +105,59 @@ pub fn apply_locale(locale: Locale, cx: &mut App) {
         }
         shell.locale = locale;
     }
-    for handle in cx.windows() {
-        let _ = handle.update(cx, |_, window, _| {
-            window.set_window_title(locale.text("window_title"));
+    let active_id = active_window.as_ref().map(|w| w.window_handle().window_id());
+    if let Some(window) = active_window {
+        window.set_window_title(locale.text("window_title"));
+        window.refresh();
+    }
+    let other_windows: Vec<_> = cx
+        .windows()
+        .into_iter()
+        .filter(|h| Some(h.window_id()) != active_id)
+        .collect();
+    if !other_windows.is_empty() {
+        cx.defer(move |cx| {
+            for handle in other_windows {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.set_window_title(locale.text("window_title"));
+                    window.refresh();
+                });
+            }
         });
     }
     cx.refresh_windows();
 }
 
-pub fn apply_ui_scale_preference(pref: UiScalePreference, cx: &mut App) {
+pub fn apply_ui_scale_preference(
+    pref: UiScalePreference,
+    active_window: Option<&mut gpui_kit::Window>,
+    cx: &mut App,
+) {
     let code = pref.code();
     #[cfg(windows)]
-    for handle in cx.windows() {
-        let _ = handle.update(cx, |_, window, _| platform::apply_window_ui_scale(window, code));
+    {
+        platform::set_initial_ui_scale_spec(code);
+        let active_id = active_window.as_ref().map(|w| w.window_handle().window_id());
+        if let Some(window) = active_window {
+            platform::apply_window_ui_scale(window, code);
+        }
+        let other_windows: Vec<_> = cx
+            .windows()
+            .into_iter()
+            .filter(|h| Some(h.window_id()) != active_id)
+            .collect();
+        if !other_windows.is_empty() {
+            cx.defer(move |cx| {
+                for handle in other_windows {
+                    let _ = handle.update(cx, |_, window, _| {
+                        platform::apply_window_ui_scale(window, code);
+                    });
+                }
+            });
+        }
     }
     #[cfg(not(windows))]
-    let _ = (code, cx);
+    let _ = (code, active_window, cx);
 }
 
 /// 窗口程序看不到 stderr，把 panic 追加写到临时目录，便于排查启动或运行期异常。
@@ -147,13 +205,33 @@ fn handle_integration_cli(args: &[String], locale: Locale) -> Option<i32> {
 }
 
 fn collect_initial_paths(args: &[String]) -> Vec<PathBuf> {
-    args.iter()
-        .filter(|a| !a.starts_with("--"))
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        // 相对路径的上级是空字符串，侧栏“文件”就找不到所在目录
-        .map(|p| std::path::absolute(&p).unwrap_or(p))
-        .collect()
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--hot-handoff" || a == "--handoff-token" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with("--") {
+            continue;
+        }
+        let p = PathBuf::from(a);
+        if p.exists() {
+            // 相对路径的上级是空字符串，侧栏“文件”就找不到所在目录
+            out.push(std::path::absolute(&p).unwrap_or(p));
+        }
+    }
+    out
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].clone())
 }
 
 fn resolve_initial_locale(args: &[String], prefs: &storage::WorkspacePrefs) -> Locale {
@@ -172,6 +250,7 @@ fn resolve_initial_locale(args: &[String], prefs: &storage::WorkspacePrefs) -> L
 fn main() {
     install_panic_log();
     platform::enable_dpi_awareness();
+    platform::updater::cleanup_stale_old_binary();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
@@ -185,11 +264,23 @@ fn main() {
         std::process::exit(code);
     }
 
+    let handoff_path = flag_value(&args, "--hot-handoff").map(PathBuf::from);
+    let handoff_token = flag_value(&args, "--handoff-token");
+    let is_hot_handoff = handoff_path.is_some();
+    let handoff_payload = handoff_path
+        .as_deref()
+        .and_then(platform::updater::load_and_remove_handoff_snapshot)
+        .map(|snap| (snap, handoff_token.clone()));
+
     let initial_paths = collect_initial_paths(&args);
 
-    // 单实例模式：若 Plume 已在运行，把待打开的文件/目录转交给已有窗口并置前
+    // 单实例模式：若 Plume 已在运行，把待打开的文件/目录转交给已有窗口并置前；
+    // 热更新交接启动（--hot-handoff）时旧进程正等待本实例就绪握手，必须绕过单实例转发。
     #[cfg(windows)]
-    if !has("--new-window") && platform::single_instance::try_forward_to_existing(&initial_paths) {
+    if !is_hot_handoff
+        && !has("--new-window")
+        && platform::single_instance::try_forward_to_existing(&initial_paths)
+    {
         return;
     }
 
@@ -234,6 +325,6 @@ fn main() {
                 cx.global_mut::<Shell>().dark = dark;
             }
             theme::apply(cx);
-            workspace::open(cx, initial_paths, external_open_rx);
+            workspace::open(cx, initial_paths, external_open_rx, handoff_payload);
         });
 }

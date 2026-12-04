@@ -122,6 +122,9 @@ pub fn save_recovery_on_exit(cx: &App) {
         return;
     };
     let workspace = entity.read(cx);
+    if workspace.hot_handoff_exiting {
+        return;
+    }
     storage::save_prefs(&workspace.prefs);
     workspace.save_all_recovery(cx);
 }
@@ -147,11 +150,25 @@ pub fn open(
     cx: &mut App,
     initial_paths: Vec<PathBuf>,
     mut external_open_rx: futures::channel::mpsc::UnboundedReceiver<Vec<PathBuf>>,
+    handoff: Option<(platform::updater::HotHandoffSnapshot, Option<String>)>,
 ) {
     let locale = cx.global::<Shell>().locale;
-    let bounds = Bounds::centered(None, size(px(1340.), px(860.)), cx);
+    let window_bounds = match handoff.as_ref().and_then(|(s, _)| s.window.as_ref()) {
+        Some(geom) => {
+            let rect = Bounds::new(
+                point(px(geom.x), px(geom.y)),
+                size(px(geom.width.max(820.0)), px(geom.height.max(560.0))),
+            );
+            if geom.maximized {
+                WindowBounds::Maximized(rect)
+            } else {
+                WindowBounds::Windowed(rect)
+            }
+        }
+        None => WindowBounds::Windowed(Bounds::centered(None, size(px(1340.), px(860.)), cx)),
+    };
     let mut options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
         titlebar: Some(TitleBar::title_bar_options()),
         window_min_size: Some(size(px(820.), px(560.))),
         ..Default::default()
@@ -182,7 +199,26 @@ pub fn open(
         platform::set_window_icon(window);
         platform::set_dark_frame(window, dark);
         let entity = cx.new(|cx| MarkdownWorkspace::new(first_file, initial_dir, window, cx));
-        if !extra_files.is_empty() {
+        if let Some((snap, token)) = handoff {
+            let upgraded_to = snap.to_version.clone();
+            entity.update(cx, |this, cx| {
+                this.restore_hot_handoff(snap, window, cx);
+            });
+            let notice = locale.format("settings_hot_updated_notice", "version", &upgraded_to);
+            window.push_notification(Notification::success(notice), cx);
+            platform::bring_window_to_front(window);
+            window.activate_window();
+            if let Some(tok) = token {
+                // 等待首帧调度完成后通过命名管道通知旧进程安全退出，实现视觉零空窗切换
+                window.on_next_frame(move |_, cx| {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = platform::updater::signal_handoff_ready(&tok);
+                        })
+                        .detach();
+                });
+            }
+        } else if !extra_files.is_empty() {
             entity.update(cx, |this, cx| {
                 for path in extra_files {
                     this.open_file_from_path(path, window, cx);
@@ -307,8 +343,11 @@ pub struct MarkdownWorkspace {
     source_sync_seq: u64,
     /// `/` 斜杠命令面板状态。
     slash_menu: Option<SlashMenuState>,
-    /// ```` ``` ```` 围栏代码块语言下拉自动补全状态。
+    /// ```` ``` ```` 围栏代码块语言下拉自动补全状态与滚动句柄。
     fence_menu: Option<FenceMenuState>,
+    fence_scroll: ScrollHandle,
+    /// 目录树后台扫描代数（防并发旧扫描覆盖新目录切换）。
+    tree_scan_gen: u64,
     /// 表格自由调整行列尺寸浮层状态。
     table_resize_block_id: Option<u64>,
     table_resize_hover: Option<(usize, usize)>,
@@ -331,6 +370,9 @@ pub struct MarkdownWorkspace {
     /// 展开源码抽屉的 Mermaid 块 ID 及编辑器。
     editing_mermaid_id: Option<u64>,
     mermaid_input: Entity<TextareaState>,
+    /// 光标正在正文行内编辑脚注引用 `[^label]` 时绑定的目标脚注定义 `(叶子, 定义块ID, 最近同步的标签)`，
+    /// 保证在正文连续一次、二次、多次更新引用值时实时同步目标脚注定义。
+    editing_footnote_def: Option<(LeafAddr, u64, String)>,
     /// 行内正在播放的视频块 ID / 源地址，以及展开 HTML 源码编辑的视频块 ID。
     playing_video_id: Option<u64>,
     /// 最近一次因点外部收起的浮层和时间
@@ -411,17 +453,25 @@ pub struct MarkdownWorkspace {
     outline_followed: Cell<Option<usize>>,
     /// 大纲跟随的平滑滚动：(目标偏移, 上一帧设下的偏移)。用户自己滚了大纲（偏移对不上）就停
     outline_scroll_anim: Cell<Option<(f32, f32)>>,
+    /// 是否优先按光标所在块高亮大纲（点击大纲项或在当前视口内编辑/点击时为 true，用户主动滚轮滚动后置为 false 交由 Scroll-Spy 接管）。
+    outline_prefer_cursor: Cell<bool>,
+    /// 上一次稳定帧记录的视口锚点与正在执行的缩放/改窗大小视口还原锚点。
+    viewport_anchor: Rc<RefCell<Option<ViewportAnchor>>>,
+    pending_resize_anchor: Rc<RefCell<Option<ResizeAnchor>>>,
     /// 多标签页（见 tabs.rs）：当前标签的内容在上面那些字段里，`tabs[active_tab]` 只是占位
     tabs: Vec<DocTab>,
     active_tab: usize,
     next_tab_id: u64,
     tab_scroll: ScrollHandle,
+    tab_scrolled_left: Cell<bool>,
     /// 最近关闭的文件标签栈（供 `Ctrl+Shift+T` 一键恢复，最多保留 20 条）
     closed_tabs: Vec<PathBuf>,
     /// 当前活动标签对应的磁盘文件快照 `(mtime, size)`（用于识别外部修改/删除并避免自身保存误重载）
     active_disk_stamp: Option<tabs::DiskStamp>,
     /// 正在问“是否保存”的关窗/关标签
     pending_close: Option<PendingClose>,
+    /// 方案 A 热更新握手成功后置为 `true`，退出旧进程时跳过未保存拦截与冗余崩溃恢复写入。
+    hot_handoff_exiting: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
