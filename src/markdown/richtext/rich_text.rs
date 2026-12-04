@@ -173,6 +173,120 @@ impl RichText {
         next_word_in_str(&self.view().display, offset)
     }
 
+    /// 偏移位于脚注引用 `[^label]` 内或紧邻其边界时，返回 `(显示范围, label)`；
+    /// 同时兼容尚未存在对应定义的 `[^label]` 与编辑中途临时为空的 `[^]`，用于实时同步目标脚注和显示浮动操作条。
+    pub fn footnote_syntax_at(&self, offset: usize) -> Option<(Range<usize>, String)> {
+        let v = self.view();
+        let pos = clamp_str_boundary(&v.display, offset);
+        // 1. 优先命中已解析的 FootnoteRef 元素（光标在内部或紧贴原子边界）
+        for e in v.elems.iter().rev().filter(|e| e.kind == Kind::FootnoteRef) {
+            let r = v.to_disp(e.src.start)..v.to_disp(e.src.end);
+            if r.start <= pos && pos <= r.end {
+                let raw = &self.src[e.src.clone()];
+                let label = raw
+                    .strip_prefix("[^")
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                return Some((r, label));
+            }
+        }
+        // 2. 扫描源码中光标附近的 `[^...]`（兼容正在输入/修改标签、目标定义尚未建立的场景）
+        let src_pos = v.to_src(pos, false).min(self.src.len());
+        let bytes = self.src.as_bytes();
+        let mut i = 0;
+        while i + 2 <= bytes.len() {
+            if bytes[i] == b'[' && bytes[i + 1] == b'^' {
+                if let Some(rel_close) = self.src[i + 2..].find(']') {
+                    let end = i + 2 + rel_close + 1;
+                    let is_def = bytes.get(end) == Some(&b':');
+                    let inner = &self.src[i + 2..end - 1];
+                    let valid_inner = !inner.contains(['[', ']', '\n', '\r']);
+                    if !is_def && valid_inner && i <= src_pos && src_pos <= end {
+                        let r = v.to_disp(i)..v.to_disp(end);
+                        return Some((r, inner.trim().to_string()));
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// 统计当前富文本中引用 `[^label]`（大小写不敏感、排除 `[^label]:` 定义）的次数。
+    pub fn count_footnote_refs(&self, target_label: &str) -> usize {
+        if target_label.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        let bytes = self.src.as_bytes();
+        let mut i = 0;
+        while i + 3 <= bytes.len() {
+            if bytes[i] == b'[' && bytes[i + 1] == b'^' {
+                if let Some(rel_close) = self.src[i + 2..].find(']') {
+                    let end = i + 2 + rel_close + 1;
+                    let is_def = bytes.get(end) == Some(&b':');
+                    let inner = &self.src[i + 2..end - 1];
+                    if !is_def
+                        && !inner.contains(['[', ']', '\n', '\r'])
+                        && inner.trim().eq_ignore_ascii_case(target_label)
+                    {
+                        count += 1;
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        count
+    }
+
+    /// 将当前富文本中所有引用 `[^old_label]`（大小写不敏感、排除定义行）批量替换为 `[^new_label]`。
+    pub fn rename_footnote_refs(&mut self, old_label: &str, new_label: &str) -> bool {
+        if old_label.is_empty() || new_label.is_empty() || old_label == new_label {
+            return false;
+        }
+        let mut out = String::with_capacity(self.src.len());
+        let bytes = self.src.as_bytes();
+        let mut i = 0;
+        let mut last = 0;
+        let mut changed = false;
+        while i + 3 <= bytes.len() {
+            if bytes[i] == b'[' && bytes[i + 1] == b'^' {
+                if let Some(rel_close) = self.src[i + 2..].find(']') {
+                    let end = i + 2 + rel_close + 1;
+                    let is_def = bytes.get(end) == Some(&b':');
+                    let inner = &self.src[i + 2..end - 1];
+                    if !is_def
+                        && !inner.contains(['[', ']', '\n', '\r'])
+                        && inner.trim().eq_ignore_ascii_case(old_label)
+                    {
+                        out.push_str(&self.src[last..i]);
+                        out.push_str("[^");
+                        out.push_str(new_label);
+                        out.push(']');
+                        last = end;
+                        changed = true;
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if !changed {
+            return false;
+        }
+        out.push_str(&self.src[last..]);
+        let caret = self.reveal.unwrap_or(0).min(out.len());
+        self.set_src(out, caret);
+        true
+    }
+
     /// 偏移在链接文字内部或边界时，返回 `(显示范围, 显示文字, 地址)`。
     pub fn link_at(&self, offset: usize) -> Option<(Range<usize>, String, String)> {
         let v = self.view();
@@ -597,9 +711,18 @@ fn atom_node(atom: &Atom, in_table: bool) -> InlineNode {
         Atom::Sub { text } => InlineNode::custom(
             MarkdownNode::new(crate::markdown::style::SUB_NODE, text.clone()).text(text.clone()),
         ),
-        Atom::FootnoteRef { number, .. } => {
-            let shown = if *number > 0 { number.to_string() } else { "?".into() };
-            InlineNode::custom(MarkdownNode::new(crate::markdown::style::FOOTNOTE_REF_NODE, shown.clone()).text(shown))
+        Atom::FootnoteRef { label, number } => {
+            let shown = if !label.is_empty() {
+                label.clone()
+            } else if *number > 0 {
+                number.to_string()
+            } else {
+                "?".into()
+            };
+            InlineNode::custom(
+                MarkdownNode::new(crate::markdown::style::FOOTNOTE_REF_NODE, shown.clone())
+                    .text(shown),
+            )
         }
     }
 }

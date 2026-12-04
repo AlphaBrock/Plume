@@ -294,19 +294,38 @@ impl MarkdownPlugin for InlineAtomPlugin {
         let small = size * 0.72;
         let theme = cx.theme();
         match self.name {
-            SUP_NODE | FOOTNOTE_REF_NODE => {
-                let color = if self.name == FOOTNOTE_REF_NODE {
-                    theme.link
-                } else {
-                    context.text_style().color
-                };
+            FOOTNOTE_REF_NODE => {
+                // 脚注引用胶囊上标：淡主题底色 + 细描边 + 轻微上抬，与正文及普通上标明显区分
+                let pill_font = (size * 0.68).max(px(10.5));
+                let pill_h = pill_font + px(4.);
+                let lift = size * 0.24;
+                let pill = div()
+                    .h(pill_h)
+                    .px(px(5.))
+                    .mx(px(1.5))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .bg(theme.link.opacity(0.13))
+                    .border_1()
+                    .border_color(theme.link.opacity(0.36))
+                    .text_size(pill_font)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(pill_font)
+                    .text_color(theme.link)
+                    .child(text);
+                let wrap = div().h(pill_h + lift).child(pill);
+                Some(InlineElement::new(wrap).with_baseline(pill_h + lift))
+            }
+            SUP_NODE => {
                 // 盒子比小字高出一截、字贴顶，基线落在盒子底部：小字就被抬高
                 let lift = size * 0.34;
                 let el = div()
                     .h(small + lift)
                     .text_size(small)
                     .line_height(small)
-                    .text_color(color)
+                    .text_color(context.text_style().color)
                     .child(text);
                 Some(InlineElement::new(el).with_baseline(small + lift))
             }

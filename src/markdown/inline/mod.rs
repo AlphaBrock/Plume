@@ -181,11 +181,6 @@ fn footnote_numbers(defs: &str) -> HashMap<String, usize> {
     map
 }
 
-/// 脚注定义在正文里显示的编号（和引用处的上标一致）
-pub fn footnote_number(defs: &str, label: &str) -> Option<usize> {
-    footnote_numbers(defs).get(&label.to_lowercase()).copied()
-}
-
 const FORMAT_TAGS: &[&str] = &[
     "b", "strong", "i", "em", "s", "del", "strike", "u", "ins", "mark", "kbd", "sup", "sub", "code",
 ];

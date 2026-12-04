@@ -209,6 +209,8 @@ pub struct RichDoc {
     pub dirty: bool,
     /// 内容单调递增版本号（用于大纲/有序编号/自动恢复/TOC 高度缓存 O(1) 命中校验）
     pub revision: u64,
+    /// 链接/脚注定义集合单调递增版本号（定义增删改重排时递增，确保引用块的布局缓存及时失效）
+    pub defs_revision: u64,
     /// 文件的 BOM 和换行符，保存时还原；内存里一律是 LF、不带 BOM
     pub file_format: FileFormat,
     source: SourceMap,

@@ -432,3 +432,47 @@ fn undo_and_adopt_preserve_container_nesting() {
     assert_eq!(doc.nest_of(1), &[Ctn::Quote]);
     assert_ne!(doc.revision, prev_rev);
 }
+
+#[test]
+fn footnote_repeated_updates_sync_target_and_defs_revision() {
+    let md = "正文引用了脚注[^1]。\n\n[^1]: 初始说明";
+    let mut doc = RichDoc::from_markdown(md, None);
+    let def_id = doc.find_footnote_def("1").expect("footnote 1 exists").1;
+    let rev0 = doc.defs_revision;
+
+    // 第一次更新：通过 update_footnote_by_id 把 1 → 2 并修改说明
+    assert!(doc.update_footnote_by_id(def_id, "2", Some("第一次更新")));
+    assert_ne!(doc.defs_revision, rev0);
+    let rev1 = doc.defs_revision;
+    assert_eq!(doc.blocks[0].rich_text().unwrap().src(), "正文引用了脚注[^2]。");
+    assert_eq!(doc.find_footnote_def("2").unwrap().3, "第一次更新");
+    assert!(doc.find_footnote_def("1").is_none());
+
+    // 第二次更新：把 2 → note 并再次修改说明，目标区与正文引用均必须同步更新
+    assert!(doc.update_footnote_by_id(def_id, "note", Some("第二次更新")));
+    assert_ne!(doc.defs_revision, rev1);
+    let rev2 = doc.defs_revision;
+    assert_eq!(doc.blocks[0].rich_text().unwrap().src(), "正文引用了脚注[^note]。");
+    assert_eq!(doc.find_footnote_def("note").unwrap().3, "第二次更新");
+    assert_eq!(doc.footnote_ref_count("note"), 1);
+    assert_eq!(doc.footnote_ref_locations("note"), vec![LeafAddr::Block(0)]);
+
+    // 模拟正文行内直接把 [^note] 改为 [^ref3] 后调用 rename_footnote_label_only
+    doc.blocks[0]
+        .rich_text_mut()
+        .unwrap()
+        .rename_footnote_refs("note", "ref3");
+    assert_eq!(doc.footnote_ref_count("note"), 0);
+    assert!(doc.rename_footnote_label_only(def_id, "ref3"));
+    assert_ne!(doc.defs_revision, rev2);
+    assert_eq!(doc.find_footnote_def("ref3").unwrap().2, "ref3");
+
+    // 插入新脚注块应立即刷新 defs_revision；撤销/重做同样刷新 defs_revision
+    let rev3 = doc.defs_revision;
+    let added = doc.insert_footnote_block(1, "新增脚注");
+    assert_eq!(added, 2);
+    assert_ne!(doc.defs_revision, rev3);
+    let rev4 = doc.defs_revision;
+    assert!(doc.undo().is_some());
+    assert_ne!(doc.defs_revision, rev4);
+}

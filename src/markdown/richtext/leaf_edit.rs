@@ -474,6 +474,7 @@ impl RichDoc {
         if sb + 1 < upper {
             self.blocks.drain(sb + 1..upper);
         }
+        self.refresh_defs();
         start
     }
 

@@ -154,6 +154,7 @@ impl RichDoc {
             file_path,
             dirty: false,
             revision: 0,
+            defs_revision: 0,
             file_format: FileFormat::default(),
             source: source_map,
             cursor_snapshot: CursorSnapshot::default(),
@@ -394,6 +395,7 @@ impl RichDoc {
             return;
         }
         self.defs = Arc::from(defs.as_str());
+        self.defs_revision = self.defs_revision.wrapping_add(1);
         let defs = self.defs.clone();
         for b in &mut self.blocks {
             match b {
@@ -519,6 +521,7 @@ impl RichDoc {
             self.undo_stack.push(current);
         }
         self.dirty = true;
+        self.refresh_defs();
         self.bump_revision();
         Some(snap.cursor)
     }
