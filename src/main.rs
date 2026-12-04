@@ -1,0 +1,239 @@
+//! Plume：桌面端所见即所得 Markdown 编辑器。
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod export;
+mod markdown;
+mod media;
+mod platform;
+mod storage;
+#[cfg(test)]
+mod tests;
+mod ui;
+mod workspace;
+
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui_kit::{App, AssetSource, Global, QuitMode, SharedString, WindowAppearance, application};
+
+use storage::{ThemePreference, UiScalePreference};
+use ui::i18n::Locale;
+use ui::theme;
+
+pub const LOGO: &str = "logo.svg";
+
+/// 应用程序级的界面语言、主题与毛玻璃状态。
+pub struct Shell {
+    pub locale: Locale,
+    pub dark: bool,
+    /// Windows 11 22H2+ 默认启用 MicaAlt 毛玻璃；旧系统或 `--no-glass` 为纯色。
+    pub glass: bool,
+    /// 跟随系统深浅色。
+    pub follow_system: bool,
+}
+
+impl Global for Shell {}
+
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if path == LOGO {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../icon.svg"))));
+        }
+        gpui_kit::assets::AllAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        gpui_kit::assets::AllAssets.list(path)
+    }
+}
+
+pub fn apply_theme_preference(pref: ThemePreference, cx: &mut App) {
+    let system_dark = matches!(
+        cx.window_appearance(),
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    );
+    let (dark, follow_system) = match pref {
+        ThemePreference::System => (system_dark, true),
+        ThemePreference::Light => (false, false),
+        ThemePreference::Dark => (true, false),
+    };
+    let dark_changed = {
+        let shell = cx.global_mut::<Shell>();
+        let changed = shell.dark != dark;
+        shell.dark = dark;
+        shell.follow_system = follow_system;
+        changed
+    };
+    theme::apply(cx);
+    if dark_changed {
+        for handle in cx.windows() {
+            let _ = handle.update(cx, |_, window, _| platform::set_dark_frame(window, dark));
+        }
+    }
+    cx.refresh_windows();
+}
+
+pub fn apply_locale(locale: Locale, cx: &mut App) {
+    {
+        let shell = cx.global_mut::<Shell>();
+        if shell.locale == locale {
+            return;
+        }
+        shell.locale = locale;
+    }
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, _| {
+            window.set_window_title(locale.text("window_title"));
+        });
+    }
+    cx.refresh_windows();
+}
+
+pub fn apply_ui_scale_preference(pref: UiScalePreference, cx: &mut App) {
+    let code = pref.code();
+    #[cfg(windows)]
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, _| platform::apply_window_ui_scale(window, code));
+    }
+    #[cfg(not(windows))]
+    let _ = (code, cx);
+}
+
+/// 窗口程序看不到 stderr，把 panic 追加写到临时目录，便于排查启动或运行期异常。
+fn install_panic_log() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let path = std::env::temp_dir().join("plume-panic.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "[{}] {info}", platform::now_string());
+        }
+        default_hook(info);
+    }));
+}
+
+#[cfg(windows)]
+fn handle_integration_cli(args: &[String], locale: Locale) -> Option<i32> {
+    use platform::shell_integration;
+
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let result = if has("--register-integration") {
+        shell_integration::current_exe_path()
+            .and_then(|exe| shell_integration::register_all(&exe, locale))
+    } else if has("--unregister-integration") {
+        shell_integration::unregister_all()
+    } else if has("--register-context-menu") {
+        shell_integration::current_exe_path()
+            .and_then(|exe| shell_integration::register_context_menu(&exe, locale))
+    } else if has("--unregister-context-menu") {
+        shell_integration::unregister_context_menu()
+    } else if has("--register-file-assoc") {
+        shell_integration::current_exe_path()
+            .and_then(|exe| shell_integration::register_file_association(&exe, locale))
+    } else if has("--unregister-file-assoc") {
+        shell_integration::unregister_file_association()
+    } else {
+        return None;
+    };
+
+    Some(if result.is_ok() { 0 } else { 1 })
+}
+
+fn collect_initial_paths(args: &[String]) -> Vec<PathBuf> {
+    args.iter()
+        .filter(|a| !a.starts_with("--"))
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        // 相对路径的上级是空字符串，侧栏“文件”就找不到所在目录
+        .map(|p| std::path::absolute(&p).unwrap_or(p))
+        .collect()
+}
+
+fn resolve_initial_locale(args: &[String], prefs: &storage::WorkspacePrefs) -> Locale {
+    if args.iter().any(|a| a == "--english") {
+        return Locale::English;
+    }
+    if args.iter().any(|a| a == "--chinese") {
+        return Locale::Chinese;
+    }
+    if let Some(lang) = prefs.language.as_deref() {
+        return Locale::from_host(lang);
+    }
+    platform::system_locale()
+}
+
+fn main() {
+    install_panic_log();
+    platform::enable_dpi_awareness();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let prefs = storage::load_prefs();
+    #[cfg(windows)]
+    platform::set_initial_ui_scale_spec(prefs.ui_scale.code());
+    let locale = resolve_initial_locale(&args, &prefs);
+
+    #[cfg(windows)]
+    if let Some(code) = handle_integration_cli(&args, locale) {
+        std::process::exit(code);
+    }
+
+    let initial_paths = collect_initial_paths(&args);
+
+    // 单实例模式：若 Plume 已在运行，把待打开的文件/目录转交给已有窗口并置前
+    #[cfg(windows)]
+    if !has("--new-window") && platform::single_instance::try_forward_to_existing(&initial_paths) {
+        return;
+    }
+
+    #[cfg(windows)]
+    let external_open_rx = platform::single_instance::spawn_listener();
+
+    let theme_pref = if has("--dark") {
+        ThemePreference::Dark
+    } else if has("--light") {
+        ThemePreference::Light
+    } else {
+        prefs.theme_mode
+    };
+
+    let shell = Shell {
+        locale,
+        dark: matches!(theme_pref, ThemePreference::Dark),
+        glass: !has("--no-glass") && platform::backdrop().is_some(),
+        follow_system: matches!(theme_pref, ThemePreference::System),
+    };
+
+    application()
+        .with_assets(Assets)
+        .with_http_client(Arc::new(platform::WinHttpClient::new()))
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            theme::register_fonts(cx);
+            workspace::bind_keys(cx);
+            cx.set_quit_mode(QuitMode::Explicit);
+            cx.set_global(shell);
+            cx.on_window_closed(|cx, _| {
+                workspace::save_recovery_on_exit(cx);
+                cx.quit();
+            })
+            .detach();
+
+            if cx.global::<Shell>().follow_system {
+                let dark = matches!(
+                    cx.window_appearance(),
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                );
+                cx.global_mut::<Shell>().dark = dark;
+            }
+            theme::apply(cx);
+            workspace::open(cx, initial_paths, external_open_rx);
+        });
+}

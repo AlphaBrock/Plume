@@ -1,0 +1,534 @@
+//! 文档解析（`from_markdown`）、往返保真序列化（`emit` / `to_markdown`）、引用定义同步、露出状态与撤销重做栈。
+
+use super::*;
+
+/// 新写出的嵌套列表每层缩进的空格数
+pub(super) const LIST_INDENT: usize = 4;
+
+impl RichDoc {
+    pub fn alloc_id(&mut self) -> u64 {
+        next_global_block_id()
+    }
+
+    #[inline]
+    pub fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn from_markdown(source: &str, file_path: Option<PathBuf>) -> Self {
+        let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+        // 第 k 行从 line_starts[k] 开始，到下一行开头的换行符之前结束
+        let line_starts: Vec<usize> = std::iter::once(0)
+            .chain(normalized.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        let line_end = |line: usize| {
+            line_starts
+                .get(line + 1)
+                .map_or(normalized.len(), |next| next - 1)
+        };
+        let alloc = next_global_block_id;
+        let mut blocks = Vec::new();
+        let mut source_map = SourceMap::default();
+        let mut prev_end = 0usize;
+        let mut nest: HashMap<u64, Vec<Ctn>> = HashMap::new();
+        for parsed in parse_blocks(&normalized) {
+            let (b, span, path) = (parsed.block, Some(parsed.lines), parsed.path);
+            let block = match b {
+                Block::Frontmatter { yaml } => RichBlock::Frontmatter { id: alloc(), yaml },
+                Block::Heading { level, text } => RichBlock::Heading {
+                    id: alloc(),
+                    level,
+                    content: RichText::from_markdown(&text),
+                },
+                Block::Paragraph { text } => RichBlock::Paragraph {
+                    id: alloc(),
+                    content: RichText::from_markdown(&text),
+                },
+                Block::Blockquote { text } => {
+                    let quote_src = text
+                        .split('\n')
+                        .map(|l| format!("> {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if let Some((kind, emoji, _, body)) =
+                        parse_alert_blockquote_source_with_emoji(&quote_src)
+                    {
+                        RichBlock::Alert {
+                            id: alloc(),
+                            kind,
+                            emoji,
+                            content: RichText::from_markdown(&body),
+                        }
+                    } else {
+                        RichBlock::Blockquote {
+                            id: alloc(),
+                            content: RichText::from_markdown(&text),
+                        }
+                    }
+                }
+                Block::BulletListItem { indent, text } => RichBlock::BulletListItem {
+                    id: alloc(),
+                    indent,
+                    content: RichText::from_markdown(&text),
+                },
+                Block::OrderedListItem {
+                    indent,
+                    number,
+                    text,
+                } => RichBlock::OrderedListItem {
+                    id: alloc(),
+                    indent,
+                    number,
+                    content: RichText::from_markdown(&text),
+                },
+                Block::TaskListItem {
+                    indent,
+                    checked,
+                    text,
+                } => RichBlock::TaskListItem {
+                    id: alloc(),
+                    indent,
+                    checked,
+                    content: RichText::from_markdown(&text),
+                },
+                Block::CodeBlock { lang, code } => RichBlock::CodeBlock {
+                    id: alloc(),
+                    lang,
+                    code,
+                },
+                Block::Table {
+                    alignments,
+                    headers,
+                    rows,
+                } => RichBlock::Table {
+                    id: alloc(),
+                    alignments,
+                    headers: headers.iter().map(|h| RichText::from_markdown(h)).collect(),
+                    rows: rows
+                        .iter()
+                        .map(|r| r.iter().map(|c| RichText::from_markdown(c)).collect())
+                        .collect(),
+                },
+                Block::ThematicBreak => RichBlock::ThematicBreak { id: alloc() },
+                Block::MathBlock { tex } => RichBlock::MathBlock { id: alloc(), tex },
+                Block::HtmlBlock { html } => RichBlock::HtmlBlock { id: alloc(), html },
+                Block::Definition { text } => RichBlock::Definition { id: alloc(), text },
+                Block::FootnoteDef { label, text } => RichBlock::FootnoteDef {
+                    id: alloc(),
+                    label,
+                    content: RichText::from_markdown(&text),
+                },
+                Block::Toc => RichBlock::Toc { id: alloc() },
+            };
+            if !path.is_empty() {
+                nest.insert(block.id(), path);
+            }
+            if let Some(span) = span {
+                let start = line_starts[span.start];
+                let end = line_end(span.end - 1);
+                source_map.origins.insert(
+                    block.id(),
+                    BlockOrigin {
+                        parsed: block.clone(),
+                        text: normalized[start..end].to_string(),
+                        order: source_map.count,
+                        gap_before: normalized[prev_end..start].to_string(),
+                    },
+                );
+                source_map.count += 1;
+                prev_end = end;
+            }
+            blocks.push(block);
+        }
+        source_map.trailing = normalized[prev_end..].to_string();
+        // 文档里至少有一个可以输入的段落
+        if blocks.is_empty() {
+            blocks.push(RichBlock::Paragraph {
+                id: alloc(),
+                content: RichText::default(),
+            });
+        }
+
+        let mut doc = Self {
+            blocks,
+            file_path,
+            dirty: false,
+            revision: 0,
+            file_format: FileFormat::default(),
+            source: source_map,
+            cursor_snapshot: CursorSnapshot::default(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            typing: None,
+            undo_pushes: 0,
+            defs: Arc::from(""),
+            revealed: None,
+            nest,
+        };
+        doc.refresh_defs();
+        doc
+    }
+
+    /// 生成 Markdown，同时给出每块在结果中的起始字节位置。
+    /// 没改过的块写原文；原来相邻的两块之间保留原来的空行，哪怕其中一块改过，
+    /// 这样列表项下的续行、缩进的代码块不会因为上一项被编辑而脱离列表。
+    fn emit(&self) -> (String, Vec<usize>) {
+        let mut out = String::new();
+        let mut starts = Vec::with_capacity(self.blocks.len());
+        let mut prev: Option<(&RichBlock, Option<usize>)> = None;
+        // 当前这串列表的 (层级, 内容列, 无序标记, 行首空格)：新写的子项每层缩进 4 个空格
+        // （夹在上级内容列和内容列 + 3 之间，有序列表下也不会脱离父项或变成代码块），同级沿用上一项的缩进；
+        // 无序标记沿用原文或同级上一项的（CommonMark 里换了 - * + 就是另一个列表）
+        let mut list_stack: Vec<(u8, usize, char, usize)> = Vec::new();
+        let empty: Vec<Ctn> = Vec::new();
+        let mut prev_path: &[Ctn] = &empty;
+        let mut cur_quotes = 0usize;
+        // 文末的空段落只是给光标落脚的位置（点文档底部空白处会追加一个），没有内容，不写进文件
+        let written = self.blocks.len()
+            - self
+                .blocks
+                .iter()
+                .rev()
+                .take_while(|b| {
+                    matches!(b, RichBlock::Paragraph { content, .. } if content.is_empty())
+                        && self.nest.get(&b.id()).is_none_or(Vec::is_empty)
+                })
+                .count();
+        for block in &self.blocks[..written] {
+            let origin = self.source.origins.get(&block.id());
+            let order = origin.map(|o| o.order);
+            let path: &[Ctn] = self.nest.get(&block.id()).map_or(&empty, Vec::as_slice);
+            let quotes = path.iter().filter(|c| **c == Ctn::Quote).count();
+            if quotes != cur_quotes {
+                // 进出引用就是另一串列表
+                list_stack.clear();
+                cur_quotes = quotes;
+            }
+            let common = path.iter().zip(prev_path.iter()).take_while(|(a, b)| a == b).count();
+            let item_col = |stack: &[(u8, usize, char, usize)], level: u8| {
+                stack
+                    .iter()
+                    .rev()
+                    .find(|(l, ..)| *l == level)
+                    .map_or(usize::from(level) * LIST_INDENT + 2, |&(_, col, ..)| col)
+            };
+            match prev {
+                None => {
+                    if let Some(o) = origin.filter(|o| o.order == 0) {
+                        out.push_str(&o.gap_before);
+                    }
+                }
+                Some((prev_block, prev_order)) => {
+                    let adjacent = matches!((prev_order, order), (Some(p), Some(c)) if c == p + 1);
+                    match origin {
+                        Some(o) if adjacent => out.push_str(&o.gap_before),
+                        _ => {
+                            let tight = prev_block.is_list_item() && block.is_list_item();
+                            if tight {
+                                out.push('\n');
+                            } else {
+                                // 空行也要带上两块共同的容器前缀，否则引用会断成两个
+                                let blank = with_prefix("", &path[..common], |l| item_col(&list_stack, l));
+                                out.push('\n');
+                                out.push_str(&blank);
+                                out.push('\n');
+                            }
+                        }
+                    }
+                }
+            }
+            starts.push(out.len());
+            let pristine = origin.filter(|o| o.parsed == *block);
+            if let Some(level) = block.list_indent() {
+                let mut sibling = None;
+                while let Some(&(l, _, bullet, lead)) = list_stack.last() {
+                    if l < level {
+                        break;
+                    }
+                    if l == level {
+                        sibling = Some((bullet, lead));
+                    }
+                    list_stack.pop();
+                }
+                let sibling_bullet = sibling.map(|(b, _)| b);
+                let original_bullet = origin.and_then(|o| {
+                    o.text
+                        .trim_start()
+                        .chars()
+                        .next()
+                        .filter(|c| matches!(c, '-' | '*' | '+'))
+                });
+                let bullet = original_bullet.or(sibling_bullet).unwrap_or('-');
+                let (content_col, leading) = if let Some(o) = pristine {
+                    out.push_str(&o.text);
+                    (list_content_column(&o.text), leading_spaces(&o.text))
+                } else {
+                    let leading = match (origin, sibling) {
+                        (_, Some((_, lead))) => lead,
+                        (Some(o), _) if o.parsed.list_indent() == Some(level) => leading_spaces(&o.text),
+                        // 原文里就有的项，原来的缩进在上级下面仍然合法就照旧（原样写着的子项才还挂在它下面）；
+                        // 新写的或换了层级的才按每层 4 个空格
+                        _ => match list_stack.last() {
+                            Some(&(_, col, ..)) => origin
+                                .map(|o| leading_spaces(&o.text))
+                                .filter(|l| (col..=col + 3).contains(l))
+                                .unwrap_or_else(|| (usize::from(level) * LIST_INDENT).clamp(col, col + 3)),
+                            None => usize::from(level) * LIST_INDENT,
+                        },
+                    };
+                    let (text, col) = block.to_markdown_at(leading, bullet);
+                    out.push_str(&with_prefix(&text, path, |l| item_col(&list_stack, l)));
+                    (col, leading)
+                };
+                list_stack.push((level, content_col, bullet, leading));
+            } else {
+                let in_item = path.iter().any(|c| matches!(c, Ctn::Item(_)));
+                if !in_item {
+                    list_stack.clear();
+                }
+                match pristine {
+                    Some(o) => out.push_str(&o.text),
+                    None => {
+                        // 列表项里缩进的代码块（旧写法没记容器），改过之后照原来的缩进写回
+                        let leading = match (block, origin) {
+                            (RichBlock::CodeBlock { .. }, Some(o)) if path.is_empty() => leading_spaces(&o.text),
+                            _ => 0,
+                        };
+                        let text = block.to_markdown_at(leading, '-').0;
+                        out.push_str(&with_prefix(&text, path, |l| item_col(&list_stack, l)));
+                    }
+                }
+            }
+            prev = Some((block, order));
+            prev_path = path;
+        }
+        let ends_original = matches!(prev, Some((_, Some(order))) if order + 1 == self.source.count);
+        if ends_original || self.source.count == 0 {
+            out.push_str(&self.source.trailing);
+        } else if self.source.trailing.contains('\n') {
+            out.push('\n');
+        }
+        starts.resize(self.blocks.len(), out.len());
+        (out, starts)
+    }
+
+    /// 测试用：假装第 `idx` 块被改过（内容不变但不再用原文），其余块照常，返回保存结果和这块的原文。
+    #[cfg(test)]
+    pub fn regenerate_block(&self, idx: usize) -> Option<(String, String)> {
+        let mut doc = self.clone();
+        let id = doc.blocks.get(idx)?.id();
+        let origin = doc.source.origins.get_mut(&id)?;
+        let original = origin.text.clone();
+        origin.parsed = RichBlock::ThematicBreak { id: u64::MAX };
+        Some((doc.emit().0, original))
+    }
+
+    /// 测试用：忽略原文，全部重新生成，检查“解析 → 生成 → 解析”不丢东西。
+    #[cfg(test)]
+    pub fn regenerate_all(&self) -> String {
+        let mut doc = self.clone();
+        doc.source = SourceMap::default();
+        doc.emit().0
+    }
+
+    /// 返回指定块在 `to_markdown()` 输出中的 0-based 起始行号（供分屏/源码模式下大纲精准跳转）。
+    pub fn block_start_line(&self, block_index: usize) -> usize {
+        let (text, starts) = self.emit();
+        let offset = starts.get(block_index).copied().unwrap_or(text.len());
+        text[..offset].matches('\n').count()
+    }
+
+    pub fn to_markdown(&self) -> String {
+        self.emit().0
+    }
+
+    pub fn replace_from_markdown(&mut self, source: &str) {
+        self.push_undo();
+        let rebuilt = Self::from_markdown(source, self.file_path.clone());
+        self.blocks = rebuilt.blocks;
+        self.nest = rebuilt.nest;
+        self.source = rebuilt.source;
+        self.revealed = None;
+        self.refresh_defs();
+        self.dirty = true;
+        self.bump_revision();
+    }
+
+    /// 源码模式切回所见即所得时用：换上重新解析的内容、容器嵌套和原文划分，保留路径、格式、修改状态与撤销历史。
+    pub fn adopt_content(&mut self, rebuilt: RichDoc) {
+        self.blocks = rebuilt.blocks;
+        self.nest = rebuilt.nest;
+        self.source = rebuilt.source;
+        self.revealed = None;
+        self.refresh_defs();
+        self.bump_revision();
+    }
+
+    /// 同步工作区当前光标位置到文档快照中，确保每次 `push_undo` 与 `undo/redo` 均能精确还原光标所在行与字节偏移。
+    /// 文档里的链接定义和脚注定义原文（引用式链接、脚注编号解析用），变了才下发给每个叶子
+    pub fn refresh_defs(&mut self) {
+        let mut defs = String::new();
+        for b in &self.blocks {
+            match b {
+                RichBlock::Definition { text, .. } => {
+                    defs.push_str(text);
+                    defs.push('\n');
+                    continue;
+                }
+                RichBlock::FootnoteDef { label, content, .. } => {
+                    defs.push_str(&format!("[^{label}]: {}\n", content.src().replace('\n', " ")));
+                    continue;
+                }
+                _ => {}
+            }
+            let Some(rt) = b.rich_text() else { continue };
+            for line in rt.src().lines() {
+                let t = line.trim_start();
+                if t.starts_with('[') && t.contains("]:") {
+                    defs.push_str(t);
+                    defs.push('\n');
+                }
+            }
+        }
+        if *self.defs == *defs {
+            return;
+        }
+        self.defs = Arc::from(defs.as_str());
+        let defs = self.defs.clone();
+        for b in &mut self.blocks {
+            match b {
+                RichBlock::Table { headers, rows, .. } => {
+                    for c in headers.iter_mut().chain(rows.iter_mut().flatten()) {
+                        c.set_defs(&defs);
+                    }
+                }
+                other => {
+                    if let Some(rt) = other.rich_text_mut() {
+                        rt.set_defs(&defs);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn clear_reveal(&mut self) {
+        if let Some(old) = self.revealed.take() {
+            if let Some(rt) = self.leaf_rich_text_mut(old) {
+                rt.set_reveal(None, false);
+            }
+        }
+    }
+
+    /// 当前露出符号的叶子：(leaf_key, 符号的显示范围)
+    pub fn revealed_markers(&self) -> Option<(u64, Vec<Range<usize>>)> {
+        let leaf = self.revealed?;
+        let ranges = self.leaf_rich_text(leaf)?.marker_ranges();
+        (!ranges.is_empty()).then(|| (self.leaf_key_for(leaf), ranges)).and_then(|(k, r)| Some((k?, r)))
+    }
+
+    /// 光标或选区变了：锚点和光标从显示偏移换成源码偏移，按新光标决定露出哪些符号，再换回显示偏移。
+    /// 只有折叠的光标露出符号；返回新的 (锚点, 光标) 显示偏移。
+    pub fn sync_reveal(
+        &mut self,
+        head_leaf: Option<LeafAddr>,
+        head: usize,
+        anchor_leaf: Option<LeafAddr>,
+        anchor: usize,
+    ) -> (usize, usize) {
+        let anchor_leaf = anchor_leaf.or(head_leaf);
+        let to_src = |doc: &Self, leaf: Option<LeafAddr>, off: usize| {
+            leaf.and_then(|l| doc.leaf_rich_text(l)).map(|rt| rt.to_src(off, false))
+        };
+        let head_src = to_src(self, head_leaf, head);
+        let anchor_src = to_src(self, anchor_leaf, anchor);
+        let collapsed = anchor_leaf == head_leaf && anchor == head;
+        let target = head_leaf.filter(|_| head_src.is_some());
+        if self.revealed != target {
+            if let Some(old) = self.revealed.take() {
+                if let Some(rt) = self.leaf_rich_text_mut(old) {
+                    rt.set_reveal(None, false);
+                }
+            }
+        }
+        if let (Some(leaf), Some(hs)) = (target, head_src) {
+            if let Some(rt) = self.leaf_rich_text_mut(leaf) {
+                rt.set_reveal(collapsed.then_some(hs), true);
+            }
+            self.revealed = Some(leaf);
+        }
+        let back = |doc: &Self, leaf: Option<LeafAddr>, s: Option<usize>, fallback: usize| match (leaf, s) {
+            (Some(l), Some(s)) => doc.leaf_rich_text(l).map_or(fallback, |rt| rt.to_disp(s)),
+            _ => fallback,
+        };
+        let new_head = back(self, head_leaf, head_src, head);
+        let new_anchor = back(self, anchor_leaf, anchor_src, anchor);
+        (new_anchor, new_head)
+    }
+
+    pub fn set_cursor_snapshot(&mut self, leaf: Option<LeafAddr>, anchor: usize, head: usize) {
+        self.cursor_snapshot = CursorSnapshot { leaf, anchor, head };
+    }
+
+    pub fn push_undo(&mut self) {
+        self.typing = None;
+        self.bump_revision();
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|top| top.blocks == self.blocks && top.nest == self.nest)
+        {
+            return;
+        }
+        self.undo_stack.push(UndoSnapshot {
+            blocks: self.blocks.clone(),
+            nest: self.nest.clone(),
+            cursor: self.cursor_snapshot.clone(),
+        });
+        self.undo_pushes += 1;
+        if self.undo_stack.len() > MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    #[cfg(test)]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// 撤销栈的深度：外部用它判断自上次记录之后有没有别的修改。
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    fn restore_history_step(&mut self, is_undo: bool) -> Option<CursorSnapshot> {
+        self.typing = None;
+        let snap = if is_undo {
+            self.undo_stack.pop()?
+        } else {
+            self.redo_stack.pop()?
+        };
+        let current = UndoSnapshot {
+            blocks: std::mem::replace(&mut self.blocks, snap.blocks),
+            nest: std::mem::replace(&mut self.nest, snap.nest),
+            cursor: std::mem::replace(&mut self.cursor_snapshot, snap.cursor.clone()),
+        };
+        if is_undo {
+            self.redo_stack.push(current);
+        } else {
+            self.undo_stack.push(current);
+        }
+        self.dirty = true;
+        self.bump_revision();
+        Some(snap.cursor)
+    }
+
+    pub fn undo(&mut self) -> Option<CursorSnapshot> {
+        self.restore_history_step(true)
+    }
+
+    pub fn redo(&mut self) -> Option<CursorSnapshot> {
+        self.restore_history_step(false)
+    }
+
+}

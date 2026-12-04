@@ -1,0 +1,635 @@
+//! 右侧「快捷键」速查抽屉：
+//! - 从顶栏右侧 `…` 更多菜单底部入口、命令面板或 `Ctrl+Shift+/` 展开/收起
+//! - 与左侧边栏统一采用 MicaAlt 圆角浮卡、35px 顶栏基线与平滑宽幅缓动，非模态不阻塞边看边练
+//! - 内置实时搜索过滤（匹配中文/英文名称、快捷键组合与 Markdown 触发语法）与分组键帽展示
+
+use super::super::*;
+
+pub(in crate::workspace) const SHORTCUTS_DRAWER_W: f32 = 324.0;
+
+/// 单个快捷键组合：一组按 `+` 组合的键帽（如 `["Ctrl", "Shift", "E"]`）。
+type KeyCombo = &'static [&'static str];
+
+struct ShortcutRow {
+    icon: Option<&'static str>,
+    label: &'static str,
+    /// 可选替代组合（多个组合之间以 `/` 连接，如 `Ctrl+Y / Ctrl+Shift+Z`）。
+    combos: &'static [KeyCombo],
+    /// 额外检索词（中英文别名或符号，供过滤框模糊匹配）。
+    keywords: &'static str,
+}
+
+struct ShortcutSection {
+    title: &'static str,
+    intro: Option<&'static str>,
+    rows: Vec<ShortcutRow>,
+}
+
+impl ShortcutRow {
+    fn key(label: &'static str, combos: &'static [KeyCombo], keywords: &'static str) -> Self {
+        Self {
+            icon: None,
+            label,
+            combos,
+            keywords,
+        }
+    }
+
+    fn syntax(
+        icon: &'static str,
+        label: &'static str,
+        combos: &'static [KeyCombo],
+        keywords: &'static str,
+    ) -> Self {
+        Self {
+            icon: Some(icon),
+            label,
+            combos,
+            keywords,
+        }
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        if self.label.to_lowercase().contains(query) || self.keywords.contains(query) {
+            return true;
+        }
+        self.combos.iter().any(|combo| {
+            let joined = combo.join("+").to_lowercase();
+            let spaced = combo.join(" ").to_lowercase();
+            joined.contains(query) || spaced.contains(query)
+        })
+    }
+}
+
+/// 组装与当前代码实际绑定完全一致的快捷键与 Markdown 语法清单。
+fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
+    const MD_ZH: [&[KeyCombo]; 9] = [
+        &[&["# 空格"]],
+        &[&["- 空格"], &["* 空格"]],
+        &[&["1. 空格"]],
+        &[&["[]"], &["[ ] 空格"]],
+        &[&["> 空格"]],
+        &[&["> [!TIP] 空格"]],
+        &[&["**文字**"], &["*文字*"]],
+        &[&["~~文字~~"], &["==文字=="]],
+        &[&["`代码`"], &["$公式$"]],
+    ];
+    const MD_EN: [&[KeyCombo]; 9] = [
+        &[&["# Space"]],
+        &[&["- Space"], &["* Space"]],
+        &[&["1. Space"]],
+        &[&["[]"], &["[ ] Space"]],
+        &[&["> Space"]],
+        &[&["> [!TIP] Space"]],
+        &[&["**text**"], &["*text*"]],
+        &[&["~~text~~"], &["==text=="]],
+        &[&["`code`"], &["$math$"]],
+    ];
+    let [md_heading, md_bullet, md_ordered, md_task, md_quote, md_alert, md_bold, md_strike, md_code] =
+        if locale == Locale::Chinese { MD_ZH } else { MD_EN };
+    let tab_mouse: &'static [KeyCombo] = if locale == Locale::Chinese {
+        &[&["中键"], &["双击"]]
+    } else {
+        &[&["Middle"], &["Dbl-Click"]]
+    };
+
+    vec![
+        ShortcutSection {
+            title: locale.text("sc_group_workspace"),
+            intro: None,
+            rows: vec![
+                ShortcutRow::key(locale.text("home_new_doc"), &[&["Ctrl", "N"]], "new document xinjian"),
+                ShortcutRow::key(locale.text("ctx_open_file"), &[&["Ctrl", "O"]], "open file dakai"),
+                ShortcutRow::key(locale.text("open_folder"), &[&["Ctrl", "Shift", "O"]], "open folder workspace"),
+                ShortcutRow::key(locale.text("btn_save"), &[&["Ctrl", "S"]], "save baocun"),
+                ShortcutRow::key(locale.text("cmd_save_as"), &[&["Ctrl", "Shift", "S"]], "save as lingcunwei"),
+                ShortcutRow::key(locale.text("menu_command_palette"), &[&["Ctrl", "P"]], "command palette minglin"),
+                ShortcutRow::key(
+                    locale.text("menu_find_replace"),
+                    &[&["Ctrl", "F"], &["Ctrl", "H"]],
+                    "find replace search chazhao tihuan",
+                ),
+                ShortcutRow::key(locale.text("tip_sidebar"), &[&["Ctrl", "\\"]], "sidebar cebeilan"),
+                ShortcutRow::key(locale.text("sc_toggle_source"), &[&["Ctrl", "/"]], "source wysiwyg yuanma"),
+                ShortcutRow::key(locale.text("sc_focus_mode"), &[&["F8"]], "focus paragraph zhuanzhu"),
+                ShortcutRow::key(locale.text("sc_typewriter_mode"), &[&["F9"]], "typewriter daziji"),
+                ShortcutRow::key(
+                    locale.text("menu_shortcuts"),
+                    &[&["Ctrl", "Shift", "/"]],
+                    "shortcuts keymap help kuaijiejian ?",
+                ),
+            ],
+        },
+        ShortcutSection {
+            title: locale.text("sc_group_tabs"),
+            intro: None,
+            rows: vec![
+                ShortcutRow::key(locale.text("tab_close"), &[&["Ctrl", "W"]], "close tab guanbi"),
+                ShortcutRow::key(
+                    locale.text("tab_reopen_closed"),
+                    &[&["Ctrl", "Shift", "T"]],
+                    "reopen closed tab huifu",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_cycle_tabs"),
+                    &[&["Ctrl", "Tab"], &["Ctrl", "PgDn"]],
+                    "next prev switch tab qiehuan pageup pagedown",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_jump_tab"),
+                    &[&["Alt", "1–9"]],
+                    "jump tab 1 2 3 9",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_tab_mouse"),
+                    tab_mouse,
+                    "middle click double click tab mouse",
+                ),
+            ],
+        },
+        ShortcutSection {
+            title: locale.text("sc_group_explorer"),
+            intro: None,
+            rows: vec![
+                ShortcutRow::key(
+                    locale.text("sc_focus_explorer"),
+                    &[&["Ctrl", "Shift", "E"]],
+                    "explorer file tree sidebar wenjianshu",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_tree_nav"),
+                    &[&["↑", "↓", "←", "→"]],
+                    "arrow navigate expand collapse",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_tree_enter"),
+                    &[&["Enter"]],
+                    "open pin folder expand",
+                ),
+                ShortcutRow::key(locale.text("tree_rename"), &[&["F2"]], "rename chongmingming"),
+                ShortcutRow::key(
+                    locale.text("tree_delete_ok"),
+                    &[&["Delete"]],
+                    "delete trash recycle bin shanchu huishouzhan",
+                ),
+                ShortcutRow::key(locale.text("sc_tree_escape"), &[&["Esc"]], "escape return editor"),
+            ],
+        },
+        ShortcutSection {
+            title: locale.text("sc_group_editing"),
+            intro: None,
+            rows: vec![
+                ShortcutRow::key(
+                    locale.text("sc_undo_redo"),
+                    &[&["Ctrl", "Z"], &["Ctrl", "Y"]],
+                    "undo redo ctrl+shift+z chexiao chongzuo",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_clipboard"),
+                    &[&["Ctrl", "C"], &["X"], &["V"]],
+                    "copy cut paste fuzhi jianqie zhantie",
+                ),
+                ShortcutRow::key(
+                    locale.text("ctx_copy_md"),
+                    &[&["Ctrl", "Shift", "C"]],
+                    "copy markdown",
+                ),
+                ShortcutRow::key(locale.text("sc_select_all"), &[&["Ctrl", "A"]], "select all quanxuan"),
+                ShortcutRow::key(
+                    locale.text("sc_word_nav"),
+                    &[&["Ctrl", "←/→"], &["Ctrl", "Backspace"]],
+                    "word move delete",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_doc_edges"),
+                    &[&["Ctrl", "Home"], &["End"]],
+                    "document start end top bottom",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_soft_break"),
+                    &[&["Shift", "Enter"]],
+                    "hard break newline huanhang",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_ctrl_enter"),
+                    &[&["Ctrl", "Enter"]],
+                    "exit code block new paragraph",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_move_block"),
+                    &[&["Alt", "↑"], &["Alt", "↓"]],
+                    "move block up down shangyi xiayi",
+                ),
+            ],
+        },
+        ShortcutSection {
+            title: locale.text("sc_group_format"),
+            intro: None,
+            rows: vec![
+                ShortcutRow::key(locale.text("sc_bold"), &[&["Ctrl", "B"]], "bold jiacu cuti"),
+                ShortcutRow::key(locale.text("sc_italic"), &[&["Ctrl", "I"]], "italic xieti"),
+                ShortcutRow::key(
+                    locale.text("sc_strike"),
+                    &[&["Alt", "Shift", "5"]],
+                    "strikethrough shanchuxian",
+                ),
+                ShortcutRow::key(locale.text("sc_inline_code"), &[&["Ctrl", "`"]], "inline code daima"),
+                ShortcutRow::key(locale.text("sc_link"), &[&["Ctrl", "K"]], "link url lianjie"),
+                ShortcutRow::key(locale.text("fmt_table"), &[&["Ctrl", "T"]], "table biaoge"),
+                ShortcutRow::key(
+                    locale.text("sc_headings"),
+                    &[&["Ctrl", "0–6"]],
+                    "heading paragraph h1 h2 h3 biaoti zhengwen",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_indent"),
+                    &[&["Tab"], &["Shift", "Tab"]],
+                    "indent outdent list suojin",
+                ),
+            ],
+        },
+        ShortcutSection {
+            title: locale.text("sc_group_markdown"),
+            intro: Some(locale.text("sc_markdown_intro")),
+            rows: vec![
+                ShortcutRow::syntax(
+                    "icons/sparkles.svg",
+                    locale.text("sc_md_slash"),
+                    &[&["/"]],
+                    "slash command insert xiegang",
+                ),
+                ShortcutRow::syntax(
+                    "icons/square-code.svg",
+                    locale.text("sc_md_fence"),
+                    &[&["```"]],
+                    "code block language daimakuai",
+                ),
+                ShortcutRow::syntax(
+                    "icons/heading-1.svg",
+                    locale.text("sc_md_heading"),
+                    md_heading,
+                    "heading h1 h2 h3 # biaoti",
+                ),
+                ShortcutRow::syntax(
+                    "icons/list.svg",
+                    locale.text("blk_bullet"),
+                    md_bullet,
+                    "bullet list - * wuxuliebiao",
+                ),
+                ShortcutRow::syntax(
+                    "icons/list-ordered.svg",
+                    locale.text("blk_ordered"),
+                    md_ordered,
+                    "ordered list 1. youxuliebiao",
+                ),
+                ShortcutRow::syntax(
+                    "icons/list-todo.svg",
+                    locale.text("blk_task"),
+                    md_task,
+                    "task todo checkbox [] [x] renwu daiban",
+                ),
+                ShortcutRow::syntax(
+                    "icons/text-quote.svg",
+                    locale.text("blk_quote"),
+                    md_quote,
+                    "blockquote > yinyong",
+                ),
+                ShortcutRow::syntax(
+                    "icons/info.svg",
+                    locale.text("fmt_alert"),
+                    md_alert,
+                    "callout alert note tip warning [!tip] tishikuai",
+                ),
+                ShortcutRow::syntax(
+                    "icons/separator-horizontal.svg",
+                    locale.text("fmt_divider"),
+                    &[&["---"]],
+                    "divider hr rule fengexian",
+                ),
+                ShortcutRow::syntax(
+                    "icons/bold.svg",
+                    locale.text("sc_md_bold_italic"),
+                    md_bold,
+                    "bold italic ** * jiacu xieti",
+                ),
+                ShortcutRow::syntax(
+                    "icons/strikethrough.svg",
+                    locale.text("sc_md_strike_mark"),
+                    md_strike,
+                    "strikethrough highlight mark ~~ == gaoliang shanchuxian",
+                ),
+                ShortcutRow::syntax(
+                    "icons/code.svg",
+                    locale.text("sc_md_code_math"),
+                    md_code,
+                    "inline code math latex ` $ $$ gongshi",
+                ),
+            ],
+        },
+    ]
+}
+
+fn render_keycap(text: &'static str, pal: Palette) -> impl IntoElement {
+    div()
+        .flex_none()
+        .h(px(20.))
+        .min_w(px(20.))
+        .px(px(5.))
+        .rounded(px(5.))
+        .bg(pal.hover_bg)
+        .border_1()
+        .border_color(pal.subtle_border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.))
+        .text_color(pal.text_muted)
+        .child(text)
+}
+
+fn render_key_combos(combos: &'static [KeyCombo], pal: Palette) -> impl IntoElement {
+    let mut row = h_flex()
+        .flex_none()
+        .max_w(px(152.))
+        .flex_wrap()
+        .justify_end()
+        .items_center()
+        .gap(px(3.));
+    for (ci, combo) in combos.iter().enumerate() {
+        if ci > 0 {
+            row = row.child(
+                div()
+                    .px(px(1.))
+                    .text_size(px(11.))
+                    .text_color(pal.text_dimmed)
+                    .child("/"),
+            );
+        }
+        for key in *combo {
+            row = row.child(render_keycap(key, pal));
+        }
+    }
+    row
+}
+
+impl MarkdownWorkspace {
+    pub(in crate::workspace) fn set_shortcuts_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shortcuts_open == open {
+            return;
+        }
+        self.shortcuts_open = open;
+        self.shortcuts_tween
+            .animate_to(if open { SHORTCUTS_DRAWER_W + theme::GAP } else { 0.0 });
+        if !open {
+            if !self.shortcuts_filter_input.read(cx).value().is_empty() {
+                self.shortcuts_filter_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            if !self.show_home && !window.has_active_dialog(cx) {
+                self.focus_active_editor(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn render_shortcuts_drawer(
+        &self,
+        pal: Palette,
+        anim_outer_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if anim_outer_w <= 0.5 {
+            return None;
+        }
+        let locale = Self::locale(cx);
+        let full_outer_w = SHORTCUTS_DRAWER_W + theme::GAP;
+        let opacity = (anim_outer_w / full_outer_w).clamp(0.0, 1.0);
+        let query = self
+            .shortcuts_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+
+        let sections = shortcut_sections(locale);
+        let mut content = v_flex().w_full().gap(px(2.));
+        let mut shown_sections = 0usize;
+
+        for section in sections {
+            let matched: Vec<ShortcutRow> = section
+                .rows
+                .into_iter()
+                .filter(|row| row.matches(&query))
+                .collect();
+            if matched.is_empty() {
+                continue;
+            }
+            if shown_sections > 0 {
+                content = content.child(Separator::horizontal().my(px(12.)));
+            }
+            shown_sections += 1;
+
+            content = content.child(
+                div()
+                    .pb(px(4.))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text_dimmed)
+                    .child(section.title),
+            );
+            if let Some(intro) = section.intro.filter(|_| query.is_empty()) {
+                content = content.child(
+                    div()
+                        .pb(px(6.))
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(pal.text_muted)
+                        .child(intro),
+                );
+            }
+            for item in matched {
+                content = content.child(
+                    h_flex()
+                        .w_full()
+                        .min_h(px(30.))
+                        .py(px(4.))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(8.))
+                                .when_some(item.icon, |d, icon_path| {
+                                    d.child(
+                                        Icon::default()
+                                            .path(icon_path)
+                                            .size(px(14.))
+                                            .flex_shrink_0()
+                                            .text_color(pal.text_muted),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.5))
+                                        .line_height(px(18.))
+                                        .text_color(pal.text)
+                                        .child(item.label),
+                                ),
+                        )
+                        .child(render_key_combos(item.combos, pal)),
+                );
+            }
+        }
+
+        if shown_sections == 0 {
+            content = content.child(
+                div()
+                    .w_full()
+                    .py(px(28.))
+                    .text_xs()
+                    .text_center()
+                    .text_color(pal.text_dimmed)
+                    .child(locale.text("shortcuts_no_match")),
+            );
+        }
+
+        let card = v_flex()
+            .flex_none()
+            .w(px(SHORTCUTS_DRAWER_W))
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .rounded(px(theme::PANEL_RADIUS))
+            .bg(pal.sidebar_bg)
+            .border_1()
+            .border_color(pal.panel_border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_none()
+                    .h(px(PANEL_HEADER_HEIGHT))
+                    .items_center()
+                    .justify_between()
+                    .pl(px(12.))
+                    .pr(px(8.))
+                    .border_b_1()
+                    .border_color(pal.subtle_border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .min_w_0()
+                            .child(
+                                Icon::default()
+                                    .path("icons/keyboard.svg")
+                                    .size(px(15.))
+                                    .flex_shrink_0()
+                                    .text_color(pal.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(locale.text("menu_shortcuts")),
+                            ),
+                    )
+                    .child(
+                        Button::new("btn-shortcuts-close")
+                            .ghost()
+                            .w(px(PANEL_HEADER_BTN_SIZE))
+                            .h(px(PANEL_HEADER_BTN_SIZE))
+                            .rounded(px(6.))
+                            .p_0()
+                            .child(
+                                Icon::default()
+                                    .path("icons/x.svg")
+                                    .size(px(15.))
+                                    .text_color(pal.text_muted),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_shortcuts_open(false, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(pal.subtle_border)
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key.as_str() == "escape" {
+                            if !this.shortcuts_filter_input.read(cx).value().is_empty() {
+                                this.shortcuts_filter_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                            } else {
+                                this.set_shortcuts_open(false, window, cx);
+                            }
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(8.))
+                            .bg(pal.card_surface)
+                            .border_1()
+                            .border_color(pal.border)
+                            .px(px(2.))
+                            .child(
+                                Input::new(&self.shortcuts_filter_input)
+                                    .small()
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .cleanable(true)
+                                    .prefix(
+                                        Icon::default()
+                                            .path("icons/search.svg")
+                                            .size(px(13.5))
+                                            .text_color(pal.text_dimmed),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("shortcuts-drawer-body")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.shortcuts_scroll)
+                            .px(px(14.))
+                            .pt(px(10.))
+                            .pb(px(20.))
+                            .child(content),
+                    )
+                    .vertical_scrollbar(&self.shortcuts_scroll),
+            );
+
+        Some(
+            h_flex()
+                .flex_none()
+                .w(px(anim_outer_w))
+                .h_full()
+                .overflow_hidden()
+                .opacity(opacity)
+                .child(div().flex_none().w(px(theme::GAP)).h_full())
+                .child(card)
+                .into_any_element(),
+        )
+    }
+}

@@ -1,0 +1,401 @@
+//! 基于 `gpui-kit` 的 Markdown WYSIWYG 样式配置、GitHub Alert 解析与行内原子渲染插件：
+//! - 紧凑舒适的行高与段落/表格/代码块样式（`wysiwyg_base_text_view_style`）
+//! - GFM 提示块（`[!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]`）解析与配色
+//! - 行内原子渲染（行内公式 MathJax、上标、下标、脚注编号），通过 `OnceLock` 单例复用
+
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::text::{
+    InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
+    MarkdownPlugin,
+};
+use gpui_kit::{
+    App, FontWeight, HighlightStyle, Hsla, ImageSource, ParentElement, Pixels, SharedUri,
+    StyleRefinement, Styled, Window, div, img, px, relative, rems, rgb, rgba,
+};
+use markdown::mdast;
+
+use crate::media::image_cache;
+use crate::media::mermaid_engine::{self, MathStatus};
+
+/// 正文默认字号与行高（1.6×，中文段落读起来不挤）。
+pub const BODY_FONT_SIZE: f32 = 15.5;
+/// 表格单元格内边距单一数据源（`wysiwyg_base_text_view_style` 渲染与 `wysiwyg::TableGrid` 命中测试共用）。
+pub const TABLE_CELL_PAD_X: f32 = 12.0;
+pub const TABLE_CELL_PAD_Y: f32 = 7.0;
+
+/// 行内原子节点的名字：公式、上标、下标、脚注编号（richtext 生成，这里渲染）
+pub const INLINE_MATH_NODE: &str = "md-inline-math";
+pub const SUP_NODE: &str = "md-sup";
+pub const SUB_NODE: &str = "md-sub";
+pub const FOOTNOTE_REF_NODE: &str = "md-footnote-ref";
+
+pub fn body_line_height(font_size: f32) -> f32 {
+    (font_size * 1.6).round()
+}
+
+pub fn heading_font_size_scaled(level: u8, body_size: f32) -> Pixels {
+    let scale = (body_size / BODY_FONT_SIZE).clamp(0.82, 1.35);
+    let base = match level {
+        1 => 27.0,
+        2 => 21.5,
+        3 => 18.0,
+        4 => 16.0,
+        5 => 15.0,
+        _ => 14.0,
+    };
+    px((base * scale).round())
+}
+
+/// 为 `editor_host::RenderContext` 构建与外层卡片无缝融合的 `gpui_base::TextViewStyle`：
+/// - `paragraph_gap = 0rem`：消除 `gpui-base` 默认 12px 隐藏段距与外层容器叠加导致的过宽行距
+/// - 去掉表格 `Overflow::Scroll`（避免多个表格碰撞同一 `ScrollHandle` ID 导致表格内图片裁切丢失）
+/// - 去掉代码块内部多余边框与背景，保留顶部 38px 给外层透明融合卡片头
+pub fn wysiwyg_base_text_view_style(
+    base: gpui_kit::base::text::TextViewStyle,
+    font_size: f32,
+    dark: bool,
+) -> gpui_kit::base::text::TextViewStyle {
+    let mut code_block = StyleRefinement::default();
+    code_block.background = Some(gpui_kit::transparent_black().into());
+    code_block.border_widths.top = Some(px(0.).into());
+    code_block.border_widths.right = Some(px(0.).into());
+    code_block.border_widths.bottom = Some(px(0.).into());
+    code_block.border_widths.left = Some(px(0.).into());
+    // 不再有整行标题栏（语言名和按钮挂在右上角），上下留白一样
+    code_block.padding.top = Some(px(14.).into());
+    code_block.padding.bottom = Some(px(14.).into());
+    // 左边留出行号区：三位数行号 + 和代码之间的空（行号画在 code_line_numbers_overlay）
+    code_block.padding.left = Some(px((font_size * 0.875 * 0.9 * 0.6 * 3.0 + 12.0 + 12.0).round()).into());
+    code_block.padding.right = Some(px(16.).into());
+    code_block.text.line_height = Some(relative(1.5).into());
+    code_block.text.font_fallbacks = Some(crate::ui::theme::mono_fallbacks());
+    code_block.text.font_family = Some(crate::ui::theme::MONO_FONT.into());
+    // 浅底上 Regular 偏细发虚，用 Medium；深底上浅色字本来就显粗，Regular 正好
+    code_block.text.font_weight = Some(if dark { FontWeight::NORMAL } else { FontWeight::MEDIUM });
+    code_block.corner_radii.top_left = Some(px(0.).into());
+    code_block.corner_radii.top_right = Some(px(0.).into());
+    code_block.corner_radii.bottom_left = Some(px(0.).into());
+    code_block.corner_radii.bottom_right = Some(px(0.).into());
+
+    let mut table_cell = base.table_cell().clone();
+    table_cell.padding.left = Some(px(TABLE_CELL_PAD_X).into());
+    table_cell.padding.right = Some(px(TABLE_CELL_PAD_X).into());
+    table_cell.padding.top = Some(px(TABLE_CELL_PAD_Y).into());
+    table_cell.padding.bottom = Some(px(TABLE_CELL_PAD_Y).into());
+
+    base.with_paragraph_gap(rems(0.0))
+        .with_code_background(gpui_kit::transparent_black())
+        .with_code_block(code_block)
+        .with_table_head(table_head_style(dark))
+        .with_table_cell(table_cell)
+        .with_heading(move |level| {
+            let mut s = StyleRefinement::default();
+            s.text.font_size = Some(heading_font_size_scaled(level, font_size).into());
+            s.text.font_weight = Some(FontWeight::BOLD);
+            s
+        })
+        .with_inline_code(inline_code_style(dark))
+        .with_blockquote_style(blockquote_style(dark))
+        .with_dark(dark)
+}
+
+/// 引用竖线加粗加深一档：默认 2px 边框色太淡，和正文分不开
+fn blockquote_style(dark: bool) -> StyleRefinement {
+    let mut s = StyleRefinement::default();
+    s.border_widths.left = Some(px(3.).into());
+    s.border_color = Some(crate::ui::theme::quote_bar(dark));
+    s
+}
+
+/// 行内代码不用彩色字，等宽字体加一层浅底就够分辨。
+fn inline_code_style(dark: bool) -> HighlightStyle {
+    HighlightStyle {
+        color: None,
+        background_color: Some(if dark {
+            rgba(0xffffff1a).into()
+        } else {
+            rgb(0xeff1f3).into()
+        }),
+        ..Default::default()
+    }
+}
+
+/// 表头用正文色加粗；默认的表头字色在深色纸面上几乎看不见。
+fn table_head_style(dark: bool) -> StyleRefinement {
+    let mut head = StyleRefinement::default();
+    head.text.color = Some(Hsla::from(if dark { rgb(0xe8e9ec) } else { rgb(0x1f2328) }));
+    head.text.font_weight = Some(FontWeight::SEMIBOLD);
+    head
+}
+
+// ============================================================================
+// 1. GFM Alert 提示块类型与解析（[!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION]）
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl AlertKind {
+    pub const ALL: [Self; 5] = [
+        Self::Note,
+        Self::Tip,
+        Self::Important,
+        Self::Warning,
+        Self::Caution,
+    ];
+
+    pub fn parse_tag(tag: &str) -> Option<Self> {
+        match tag.trim().to_ascii_uppercase().as_str() {
+            "[!NOTE]" => Some(Self::Note),
+            "[!TIP]" => Some(Self::Tip),
+            "[!IMPORTANT]" => Some(Self::Important),
+            "[!WARNING]" => Some(Self::Warning),
+            "[!CAUTION]" => Some(Self::Caution),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Note => "NOTE",
+            Self::Tip => "TIP",
+            Self::Important => "IMPORTANT",
+            Self::Warning => "WARNING",
+            Self::Caution => "CAUTION",
+        }
+    }
+
+    pub fn localized_label(self, locale: crate::ui::i18n::Locale) -> &'static str {
+        match self {
+            Self::Note => locale.text("alert_note"),
+            Self::Tip => locale.text("alert_tip"),
+            Self::Important => locale.text("alert_important"),
+            Self::Warning => locale.text("alert_warning"),
+            Self::Caution => locale.text("alert_caution"),
+        }
+    }
+
+    pub fn icon_path(self) -> &'static str {
+        match self {
+            Self::Note => "icons/info.svg",
+            Self::Tip => "icons/lightbulb.svg",
+            Self::Important => "icons/message-square-warning.svg",
+            Self::Warning => "icons/triangle-alert.svg",
+            Self::Caution => "icons/octagon-alert.svg",
+        }
+    }
+
+    pub fn colors(self, dark: bool) -> (Hsla, Hsla) {
+        match (self, dark) {
+            (Self::Note, false) => (rgb(0x2563eb).into(), rgb(0xeff6ff).into()),
+            (Self::Note, true) => (rgb(0x60a5fa).into(), rgba(0x2563eb22).into()),
+            (Self::Tip, false) => (rgb(0x16a34a).into(), rgb(0xf0fdf4).into()),
+            (Self::Tip, true) => (rgb(0x4ade80).into(), rgba(0x16a34a22).into()),
+            (Self::Important, false) => (rgb(0x7c3aed).into(), rgb(0xf5f3ff).into()),
+            (Self::Important, true) => (rgb(0xa78bfa).into(), rgba(0x7c3aed24).into()),
+            (Self::Warning, false) => (rgb(0xd97706).into(), rgb(0xfffbeb).into()),
+            (Self::Warning, true) => (rgb(0xfbbf24).into(), rgba(0xd9770624).into()),
+            (Self::Caution, false) => (rgb(0xdc2626).into(), rgb(0xfef2f2).into()),
+            (Self::Caution, true) => (rgb(0xf87171).into(), rgba(0xdc262624).into()),
+        }
+    }
+}
+
+/// 从引用块的原始 Markdown 源码提取 `[!KIND]` 标记、可选自定义 Emoji、标题与正文。
+/// 标准 GFM `> [!TIP]\n> 正文` 返回 `emoji = None`；带自定义表情 `> [!TIP] 🔥\n> 正文` 返回 `emoji = Some("🔥")`。
+pub fn parse_alert_blockquote_source_with_emoji(
+    raw: &str,
+) -> Option<(AlertKind, Option<String>, String, String)> {
+    let mut lines: Vec<&str> = raw
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let stripped = trimmed.strip_prefix('>').unwrap_or(trimmed);
+            stripped.strip_prefix(' ').unwrap_or(stripped)
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let first = lines[0].trim();
+    let (tag, inline_rest) = match first.split_once(char::is_whitespace) {
+        Some((t, r)) => (t, r.trim()),
+        None => (first, ""),
+    };
+    let kind = AlertKind::parse_tag(tag)?;
+    let title = kind.label().to_string();
+    lines.remove(0);
+
+    let (emoji, body_first) = if !inline_rest.is_empty() && crate::markdown::emoji::is_single_emoji(inline_rest) {
+        (Some(inline_rest.to_string()), "")
+    } else {
+        (None, inline_rest)
+    };
+
+    let mut body = String::new();
+    if !body_first.is_empty() {
+        body.push_str(body_first);
+        if !lines.is_empty() {
+            body.push('\n');
+        }
+    }
+    body.push_str(&lines.join("\n"));
+    Some((kind, emoji, title, body.trim().to_string()))
+}
+
+/// 从引用块的原始 Markdown 源码提取 `[!KIND]` 标记与正文。
+pub fn parse_alert_blockquote_source(raw: &str) -> Option<(AlertKind, String, String)> {
+    let (kind, _, title, body) = parse_alert_blockquote_source_with_emoji(raw)?;
+    Some((kind, title, body))
+}
+
+// ============================================================================
+// 2. 行内原子渲染插件（上标、下标、脚注编号、MathJax 行内公式）
+// ============================================================================
+
+struct InlineAtomPlugin {
+    name: &'static str,
+}
+
+impl MarkdownPlugin for InlineAtomPlugin {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn parse(&self, node: &mdast::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        match (self.name, node) {
+            (INLINE_MATH_NODE, mdast::Node::InlineMath(math)) => Some(
+                MarkdownNode::new(INLINE_MATH_NODE, math.value.clone())
+                    .text(math.value.clone())
+                    .markdown(cx.node_source(node).unwrap_or(math.value.as_str())),
+            ),
+            _ => None,
+        }
+    }
+
+    fn render_inline(
+        &self,
+        node: &MarkdownNode,
+        context: &InlineRenderContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<InlineElement> {
+        let size = context.font_size();
+        let text = node.as_text().to_string();
+        let small = size * 0.72;
+        let theme = cx.theme();
+        match self.name {
+            SUP_NODE | FOOTNOTE_REF_NODE => {
+                let color = if self.name == FOOTNOTE_REF_NODE {
+                    theme.link
+                } else {
+                    context.text_style().color
+                };
+                // 盒子比小字高出一截、字贴顶，基线落在盒子底部：小字就被抬高
+                let lift = size * 0.34;
+                let el = div()
+                    .h(small + lift)
+                    .text_size(small)
+                    .line_height(small)
+                    .text_color(color)
+                    .child(text);
+                Some(InlineElement::new(el).with_baseline(small + lift))
+            }
+            SUB_NODE => {
+                let el = div()
+                    .text_size(small)
+                    .line_height(small)
+                    .text_color(context.text_style().color)
+                    .child(text);
+                Some(InlineElement::new(el).with_baseline(small * 0.55))
+            }
+            _ => {
+                // 行内公式：MathJax 出的图，基线和正文对齐；还没出图、没有 WebView2 或写错时显示源码
+                let color = context.text_style().color;
+                let status = mermaid_engine::render_math(
+                    &text,
+                    false,
+                    f32::from(size),
+                    color,
+                    window.scale_factor(),
+                    cx,
+                );
+                if let MathStatus::Ready(math) = status {
+                    let el = img(ImageSource::Render(math.cached.render_image.clone()))
+                        .w(px(math.width))
+                        .h(px(math.height));
+                    return Some(InlineElement::new(el).with_baseline(px(math.baseline)));
+                }
+                let theme = cx.theme();
+                let el = div()
+                    .px(px(3.))
+                    .rounded(px(3.))
+                    .bg(theme.muted)
+                    .font(crate::ui::theme::mono_font())
+                    .text_size(size * 0.9)
+                    .child(text);
+                Some(InlineElement::new(el))
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. 图片加载解析器 & 单例 MarkdownExtensions
+// ============================================================================
+
+pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSource {
+    image_cache::resolve_image_source(uri, base_dir)
+}
+
+/// 全局单例 `MarkdownExtensions`（仅注册 4 个无状态行内原子插件，无需按标签/路径反复重建）。
+pub fn markdown_extensions() -> Arc<MarkdownExtensions> {
+    static EXT: OnceLock<Arc<MarkdownExtensions>> = OnceLock::new();
+    EXT.get_or_init(|| {
+        Arc::new(
+            MarkdownExtensions::default()
+                .plugin(InlineAtomPlugin { name: SUP_NODE })
+                .plugin(InlineAtomPlugin { name: SUB_NODE })
+                .plugin(InlineAtomPlugin { name: FOOTNOTE_REF_NODE })
+                .plugin(InlineAtomPlugin { name: INLINE_MATH_NODE }),
+        )
+    })
+    .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_blockquote_parser_detects_all_github_types() {
+        let sample = "> [!TIP]\n> Use **Ctrl+/** to switch modes.\n> Second line.";
+        let (kind, title, body) = parse_alert_blockquote_source(sample).unwrap();
+        assert_eq!(kind, AlertKind::Tip);
+        assert_eq!(title, "TIP");
+        assert!(body.contains("**Ctrl+/**"));
+        assert!(body.contains("Second line."));
+
+        assert!(parse_alert_blockquote_source("> Regular quote").is_none());
+        assert_eq!(AlertKind::parse_tag("[!warning]"), Some(AlertKind::Warning));
+        assert_eq!(AlertKind::parse_tag("[!caution]"), Some(AlertKind::Caution));
+    }
+
+    #[test]
+    fn mermaid_renderer_produces_valid_image() {
+        let src = "flowchart LR\n  A[Start] --> B[End]";
+        let diagram = mermaid_engine::render_mermaid_fallback_sync(src, false)
+            .expect("mermaid renders");
+        assert!(diagram.width > 10.0);
+        assert!(diagram.height > 10.0);
+    }
+}

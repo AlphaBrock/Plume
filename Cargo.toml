@@ -1,0 +1,70 @@
+[package]
+name = "plume"
+version = "0.3.1"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "Plume"
+path = "src/main.rs"
+
+[dependencies]
+# 启用 syntect 为代码块与源码模式提供 150+ 语言语法高亮
+gpui-kit = { version = "=0.12.0", features = ["syntect"] }
+anyhow = "1"
+bytes = "1"
+futures = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+markdown = "1"
+mermaid-svg = "0.7"
+miniz_oxide = "0.9"
+notify = "8"
+raw-window-handle = "0.6"
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny-skia = "0.11"
+emojis = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "UI_ViewManagement",
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# build.rs 用 src/icon.rs 把 icon.svg 编成 exe 的图标资源与版本信息
+[build-dependencies]
+resvg = { version = "0.45", default-features = false }
+
+[profile.release]
+strip = true
+lto = "thin"
+
+# 让 GPUI 能在 Windows Server 2016 / 1607 上运行并修复 PopUp 窗口样式
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows-0.3.15" }
+
+[dev-dependencies]
+# 只在往返测试里当语义对照
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

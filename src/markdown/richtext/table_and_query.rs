@@ -1,0 +1,498 @@
+//! 表格行列/尺寸/对齐编辑，以及大纲、统计、搜索替换、`editor_host` 节点与有序列表编号查询。
+
+use super::*;
+use std::ops::Range;
+
+impl RichDoc {
+    /// 在表格末尾加一行（最后一行按回车时用）。
+    pub fn table_add_row(&mut self, block_index: usize) {
+        let at = match self.blocks.get(block_index) {
+            Some(RichBlock::Table { rows, .. }) => rows.len(),
+            _ => return,
+        };
+        self.table_insert_row(block_index, at);
+    }
+
+    /// 在第 `at` 个数据行的位置插入空行（at 等于行数时加在末尾）。
+    pub fn table_insert_row(&mut self, block_index: usize, at: usize) {
+        if !matches!(self.blocks.get(block_index), Some(RichBlock::Table { .. })) {
+            return;
+        }
+        self.push_undo();
+        if let Some(RichBlock::Table { headers, rows, .. }) = self.blocks.get_mut(block_index) {
+            let at = at.min(rows.len());
+            rows.insert(at, vec![RichText::default(); headers.len()]);
+        }
+        self.dirty = true;
+    }
+
+    /// 在第 `at` 列的位置插入一列（表头写 Column N，对齐方式默认）。
+    pub fn table_insert_col(&mut self, block_index: usize, at: usize) {
+        if !matches!(self.blocks.get(block_index), Some(RichBlock::Table { .. })) {
+            return;
+        }
+        self.push_undo();
+        if let Some(RichBlock::Table {
+            alignments,
+            headers,
+            rows,
+            ..
+        }) = self.blocks.get_mut(block_index)
+        {
+            let at = at.min(headers.len());
+            alignments.insert(at.min(alignments.len()), TableAlign::None);
+            headers.insert(at, RichText::plain(format!("Column {}", headers.len() + 1)));
+            for row in rows.iter_mut() {
+                let at = at.min(row.len());
+                row.insert(at, RichText::default());
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// 删掉第 `row` 个数据行；只剩一行时不删。返回是否删了。
+    pub fn table_remove_row(&mut self, block_index: usize, row: usize) -> bool {
+        match self.blocks.get(block_index) {
+            Some(RichBlock::Table { rows, .. }) if rows.len() > 1 && row < rows.len() => {}
+            _ => return false,
+        }
+        self.push_undo();
+        if let Some(RichBlock::Table { rows, .. }) = self.blocks.get_mut(block_index) {
+            rows.remove(row);
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// 删掉第 `col` 列；只剩一列时不删。返回是否删了。
+    pub fn table_remove_col(&mut self, block_index: usize, col: usize) -> bool {
+        match self.blocks.get(block_index) {
+            Some(RichBlock::Table { headers, .. }) if headers.len() > 1 && col < headers.len() => {}
+            _ => return false,
+        }
+        self.push_undo();
+        if let Some(RichBlock::Table {
+            alignments,
+            headers,
+            rows,
+            ..
+        }) = self.blocks.get_mut(block_index)
+        {
+            if col < alignments.len() {
+                alignments.remove(col);
+            }
+            headers.remove(col);
+            for row in rows.iter_mut() {
+                if col < row.len() {
+                    row.remove(col);
+                }
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// 自由调整表格行列尺寸（`new_total_rows` 包含表头行，最少 1 列 2 行；保留已有单元格内容）。
+    pub fn table_resize(&mut self, block_index: usize, new_cols: usize, new_total_rows: usize) -> bool {
+        let cols = new_cols.clamp(1, 20);
+        let body_rows = new_total_rows.clamp(2, 50) - 1;
+        let same = match self.blocks.get(block_index) {
+            Some(RichBlock::Table { headers, rows, .. }) => {
+                headers.len() == cols && rows.len() == body_rows
+            }
+            _ => return false,
+        };
+        if same {
+            return false;
+        }
+        self.push_undo();
+        if let Some(RichBlock::Table {
+            alignments,
+            headers,
+            rows,
+            ..
+        }) = self.blocks.get_mut(block_index)
+        {
+            alignments.resize(cols, TableAlign::None);
+            headers.resize_with(cols, RichText::default);
+            for row in rows.iter_mut() {
+                row.resize_with(cols, RichText::default);
+            }
+            rows.resize_with(body_rows, || vec![RichText::default(); cols]);
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// 把数据行 `from`（左闭右开）整体挪到插入点 `to`（按挪动前的行序，取值 `0..=行数`）。
+    /// 落点在原区间内（含两端）时不动；返回挪动后这几行的新起始下标。
+    pub fn table_move_rows(&mut self, block_index: usize, from: Range<usize>, to: usize) -> Option<usize> {
+        let len = match self.blocks.get(block_index) {
+            Some(RichBlock::Table { rows, .. }) => rows.len(),
+            _ => return None,
+        };
+        if from.is_empty() || from.end > len || to > len || (from.start..=from.end).contains(&to) {
+            return None;
+        }
+        self.push_undo();
+        let Some(RichBlock::Table { rows, .. }) = self.blocks.get_mut(block_index) else {
+            return None;
+        };
+        let start = move_span(rows, from, to);
+        self.dirty = true;
+        Some(start)
+    }
+
+    /// 把列 `from`（左闭右开）整体挪到插入点 `to`（`0..=列数`），对齐方式跟着列走；返回新起始列。
+    pub fn table_move_cols(&mut self, block_index: usize, from: Range<usize>, to: usize) -> Option<usize> {
+        let len = match self.blocks.get(block_index) {
+            Some(RichBlock::Table { headers, .. }) => headers.len(),
+            _ => return None,
+        };
+        if from.is_empty() || from.end > len || to > len || (from.start..=from.end).contains(&to) {
+            return None;
+        }
+        self.push_undo();
+        let Some(RichBlock::Table {
+            alignments,
+            headers,
+            rows,
+            ..
+        }) = self.blocks.get_mut(block_index)
+        else {
+            return None;
+        };
+        alignments.resize(len, TableAlign::None);
+        let start = move_span(alignments, from.clone(), to);
+        move_span(headers, from.clone(), to);
+        for row in rows.iter_mut() {
+            row.resize_with(len, RichText::default);
+            move_span(row, from.clone(), to);
+        }
+        self.dirty = true;
+        Some(start)
+    }
+
+    /// 一次删掉多行数据行（单步撤销），至少留一行；返回是否删了。
+    pub fn table_remove_rows(&mut self, block_index: usize, range: Range<usize>) -> bool {
+        match self.blocks.get(block_index) {
+            Some(RichBlock::Table { rows, .. })
+                if !range.is_empty() && range.end <= rows.len() && rows.len() > range.len() => {}
+            _ => return false,
+        }
+        self.push_undo();
+        if let Some(RichBlock::Table { rows, .. }) = self.blocks.get_mut(block_index) {
+            rows.drain(range);
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// 一次删掉多列（单步撤销），至少留一列；返回是否删了。
+    pub fn table_remove_cols(&mut self, block_index: usize, range: Range<usize>) -> bool {
+        match self.blocks.get(block_index) {
+            Some(RichBlock::Table { headers, .. })
+                if !range.is_empty() && range.end <= headers.len() && headers.len() > range.len() => {}
+            _ => return false,
+        }
+        self.push_undo();
+        if let Some(RichBlock::Table {
+            alignments,
+            headers,
+            rows,
+            ..
+        }) = self.blocks.get_mut(block_index)
+        {
+            let clip = |len: usize| range.start.min(len)..range.end.min(len);
+            alignments.drain(clip(alignments.len()));
+            headers.drain(range.clone());
+            for row in rows.iter_mut() {
+                row.drain(clip(row.len()));
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// 清空矩形区域里的单元格内容（行号 0 是表头，`k` 是第 `k - 1` 个数据行）；全空时不记撤销。
+    pub fn table_clear_cells(&mut self, block_index: usize, rows_rng: Range<usize>, cols_rng: Range<usize>) -> bool {
+        let any = match self.blocks.get(block_index) {
+            Some(RichBlock::Table { headers, rows, .. }) => rows_rng.clone().any(|r| {
+                let line = if r == 0 { Some(headers) } else { rows.get(r - 1) };
+                line.is_some_and(|line| cols_rng.clone().any(|c| line.get(c).is_some_and(|t| !t.is_empty())))
+            }),
+            _ => false,
+        };
+        if !any {
+            return false;
+        }
+        self.push_undo();
+        if let Some(RichBlock::Table { headers, rows, .. }) = self.blocks.get_mut(block_index) {
+            for r in rows_rng {
+                let line = if r == 0 { Some(&mut *headers) } else { rows.get_mut(r - 1) };
+                if let Some(line) = line {
+                    for c in cols_rng.clone() {
+                        if let Some(cell) = line.get_mut(c) {
+                            *cell = RichText::default();
+                        }
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// 矩形区域单元格转成一张 GFM 表格（选区不含表头时第一行当表头），对齐方式跟着列走。
+    pub fn table_cells_markdown(&self, block_index: usize, rows_rng: Range<usize>, cols_rng: Range<usize>) -> Option<String> {
+        let Some(RichBlock::Table {
+            id,
+            alignments,
+            headers,
+            rows,
+        }) = self.blocks.get(block_index)
+        else {
+            return None;
+        };
+        let pick = |line: &Vec<RichText>| -> Vec<RichText> {
+            cols_rng.clone().map(|c| line.get(c).cloned().unwrap_or_default()).collect()
+        };
+        let mut lines: Vec<Vec<RichText>> = rows_rng
+            .filter_map(|r| if r == 0 { Some(headers) } else { rows.get(r - 1) })
+            .map(pick)
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let head = lines.remove(0);
+        let sub = RichBlock::Table {
+            id: *id,
+            alignments: cols_rng
+                .clone()
+                .map(|c| alignments.get(c).copied().unwrap_or(TableAlign::None))
+                .collect(),
+            headers: head,
+            rows: lines,
+        };
+        Some(sub.to_markdown())
+    }
+
+    /// 批量设置表格多列的对齐方式（单步撤销；所选列全部已为该对齐时统一恢复默认 `None`）。
+    pub fn table_set_cols_align(
+        &mut self,
+        block_index: usize,
+        cols: &[usize],
+        align: TableAlign,
+    ) -> bool {
+        let Some(RichBlock::Table {
+            alignments,
+            headers,
+            ..
+        }) = self.blocks.get(block_index)
+        else {
+            return false;
+        };
+        let ncols = headers.len();
+        let mut target: Vec<usize> = cols.iter().copied().filter(|&c| c < ncols).collect();
+        target.sort_unstable();
+        target.dedup();
+        if target.is_empty() {
+            return false;
+        }
+        let all_same = target
+            .iter()
+            .all(|&c| alignments.get(c).copied().unwrap_or(TableAlign::None) == align);
+        let next = if all_same { TableAlign::None } else { align };
+        self.push_undo();
+        if let Some(RichBlock::Table {
+            alignments,
+            headers,
+            ..
+        }) = self.blocks.get_mut(block_index)
+        {
+            if alignments.len() < headers.len() {
+                alignments.resize(headers.len(), TableAlign::None);
+            }
+            for col in target {
+                alignments[col] = next;
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    pub fn outline(&self) -> Vec<OutlineItem> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(block_index, block)| match block {
+                RichBlock::Heading { level, content, .. } => Some(OutlineItem {
+                    block_index,
+                    level: *level,
+                    title: content.plain_text().trim().to_string(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 字数统计。每块的结果按内容缓存在 `cache` 里（块没变就不重算），打字时只重算光标所在块。
+    pub fn stats_with(&self, cache: &mut HashMap<u64, (RichBlock, usize, usize)>) -> DocStats {
+        let mut words = 0usize;
+        let mut chars = 0usize;
+        for block in &self.blocks {
+            let id = block.id();
+            let (w, c) = match cache.get(&id) {
+                Some((cached, w, c)) if cached == block => (*w, *c),
+                _ => {
+                    let (w, c) = block_stats(block);
+                    cache.insert(id, (block.clone(), w, c));
+                    (w, c)
+                }
+            };
+            words += w;
+            chars += c;
+        }
+        if cache.len() > self.blocks.len() * 2 + 64 {
+            let live: HashSet<u64> = self.blocks.iter().map(RichBlock::id).collect();
+            cache.retain(|id, _| live.contains(id));
+        }
+        DocStats {
+            words,
+            chars,
+            lines: self.blocks.len(),
+        }
+    }
+
+    pub fn search(&self, query: &str) -> Vec<SearchHit> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for (leaf_key, addr) in self.ordered_leaves() {
+            let block_index = addr.block_index();
+            let text = self.leaf_rendered_text(addr);
+            let lower = text.to_lowercase();
+            // 仅当大小写转换不改变字节长度时直接映射（中英文 ASCII 均成立），否则按字符回退
+            if lower.len() == text.len() {
+                let mut from = 0usize;
+                while let Some(rel) = lower[from..].find(&q) {
+                    let start = from + rel;
+                    let end = start + q.len();
+                    hits.push(SearchHit {
+                        block_index,
+                        leaf_key,
+                        addr,
+                        byte_range: start..end,
+                    });
+                    from = end;
+                }
+            } else if lower.contains(&q) {
+                hits.push(SearchHit {
+                    block_index,
+                    leaf_key,
+                    addr,
+                    byte_range: 0..text.len(),
+                });
+            }
+        }
+        hits
+    }
+
+    /// 替换查找栏高亮的那些匹配（看得见的文字，规则和 [`Self::search`] 一样），
+    /// 不碰链接地址、图片路径和 Markdown 语法；替换后的文字沿用被替换文字的样式。整次替换算一步撤销。
+    pub fn replace_all(&mut self, query: &str, replacement: &str) -> usize {
+        // 先收起光标处露出的符号，免得把露出的链接地址、语法符号也当成文字替换
+        self.clear_reveal();
+        let hits: Vec<SearchHit> = self
+            .search(query)
+            .into_iter()
+            .filter(|hit| {
+                // 大小写转换会改变字节长度的文字无法精确定位，search 给的是整段范围，不替换
+                let text = self.leaf_rendered_text(hit.addr);
+                text.to_lowercase().len() == text.len()
+            })
+            .collect();
+        if hits.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        // 同一段里从后往前替换，前面匹配的位置不受影响
+        for hit in hits.iter().rev() {
+            let range = hit.byte_range.clone();
+            if let LeafAddr::Block(idx) = hit.addr {
+                if let Some(RichBlock::CodeBlock { code: raw, .. } | RichBlock::Frontmatter { yaml: raw, .. } | RichBlock::MathBlock { tex: raw, .. } | RichBlock::HtmlBlock { html: raw, .. } | RichBlock::Definition { text: raw, .. }) =
+                    self.blocks.get_mut(idx)
+                {
+                    raw.replace_range(range, replacement);
+                    continue;
+                }
+            }
+            if let Some(rt) = self.leaf_rich_text_mut(hit.addr) {
+                rt.replace_keep_style(range, replacement);
+            }
+        }
+        self.dirty = true;
+        hits.len()
+    }
+
+    /// 源码模式下的全部替换：用户看到的就是 Markdown 原文，直接替换原文。
+    pub fn replace_all_in_source(&mut self, query: &str, replacement: &str) -> usize {
+        if query.is_empty() {
+            return 0;
+        }
+        let raw = self.to_markdown();
+        let count = raw.matches(query).count();
+        if count == 0 {
+            return 0;
+        }
+        let replaced = raw.replace(query, replacement);
+        self.replace_from_markdown(&replaced);
+        count
+    }
+
+    /// 供 `editor_host` 渲染用的 `Vec<(block_index, BlockNode)>`（不含 Mermaid 特殊块）。
+    /// 只给要画的块（`render[i]` 为真）建编辑器节点。
+    pub fn build_editor_host_blocks(&self, render: &[bool]) -> Vec<(usize, Option<BlockNode>)> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| render.get(*i).copied().unwrap_or(true))
+            .map(|(i, b)| (i, b.to_gpui_block()))
+            .collect()
+    }
+
+    /// 有序列表各项显示的编号：第一项用自己的编号，后面依次加一（和 CommonMark 一样），
+    /// 中间插入、删除一项后编号自动接上，文件里的编号不用改写。
+    pub fn display_numbers(&self) -> HashMap<usize, u32> {
+        let mut out = HashMap::new();
+        let mut counters: HashMap<u8, u32> = HashMap::new();
+        for (i, b) in self.blocks.iter().enumerate() {
+            let continuation = self.nest_of(i).iter().any(|c| matches!(c, Ctn::Item(_)));
+            match b {
+                RichBlock::OrderedListItem { indent, number, .. } => {
+                    let n = counters.get(indent).map_or(*number, |prev| prev + 1);
+                    counters.retain(|l, _| *l <= *indent);
+                    counters.insert(*indent, n);
+                    out.insert(i, n);
+                }
+                RichBlock::BulletListItem { indent, .. } | RichBlock::TaskListItem { indent, .. } => {
+                    counters.retain(|l, _| *l < *indent);
+                }
+                _ if continuation => {}
+                _ => counters.clear(),
+            }
+        }
+        out
+    }
+}
+
+/// 把 `v[from]` 整段挪到插入点 `to`（按挪动前的下标），返回这段的新起始下标。
+pub(super) fn move_span<T>(v: &mut Vec<T>, from: Range<usize>, to: usize) -> usize {
+    let n = from.len();
+    let moved: Vec<T> = v.drain(from.clone()).collect();
+    let at = if to > from.start { to - n } else { to };
+    v.splice(at..at, moved);
+    at
+}

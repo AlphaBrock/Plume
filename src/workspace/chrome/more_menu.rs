@@ -1,0 +1,455 @@
+//! 顶栏右侧统一 `…` 更多菜单浮层（源码模式/阅读设置/字体调节/导出与常用文档命令）。
+
+use super::super::*;
+
+impl MarkdownWorkspace {
+    pub(in crate::workspace) fn render_more_popover(
+        &self,
+        pal: Palette,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // 统一 `…` 菜单浮层（与左侧块菜单统一：floating_panel 12px 圆角 + 34px 行高 + 进场动效）
+        let weak_more = cx.entity().downgrade();
+        let more_popover = Popover::new("doc-more-popover")
+            .anchor(Anchor::TopRight)
+            .appearance(false)
+            .p_0()
+            .trigger(
+                Button::new("btn-more")
+                    .ghost()
+                    .w(px(32.))
+                    .h(px(30.))
+                    .p_0()
+                    .tooltip(locale.text("tip_more"))
+                    .child(Icon::default().path("icons/ellipsis.svg").size(px(17.5)).flex_shrink_0().text_color(pal.text)),
+            )
+            .content(move |state, _, cx| {
+                let (in_home, is_source, font_size, wide, focus, typewriter, format_bar) = weak_more
+                    .read_with(cx, |ws, _| {
+                        (
+                            ws.show_home,
+                            ws.mode == EditorViewMode::SourceCode,
+                            ws.font_size(),
+                            ws.prefs.wide_paper,
+                            ws.prefs.focus_mode,
+                            ws.prefs.typewriter_mode,
+                            ws.prefs.format_bar_open,
+                        )
+                    })
+                    .unwrap_or((false, false, 15.5, false, false, false, false));
+
+                let pop_ent = cx.entity();
+                let menu_row = |id: &'static str,
+                                icon_path: &'static str,
+                                label: &'static str,
+                                right_el: Option<AnyElement>,
+                                disabled: bool| {
+                    h_flex()
+                        .id(id)
+                        .w_full()
+                        .h(px(34.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .text_size(px(13.))
+                        .text_color(if disabled { pal.text_dimmed } else { pal.text })
+                        .when(!disabled, |d| {
+                            d.cursor_pointer().hover(move |s| s.bg(pal.hover_bg))
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .min_w_0()
+                                .child(
+                                    Icon::default()
+                                        .path(icon_path)
+                                        .size(px(16.))
+                                        .flex_shrink_0()
+                                        .text_color(if disabled {
+                                            pal.text_dimmed
+                                        } else {
+                                            pal.text_muted
+                                        }),
+                                )
+                                .child(div().truncate().child(label)),
+                        )
+                        .when_some(right_el, |d, r| d.child(r))
+                };
+
+                let shortcut_hint = |spec: &'static str| {
+                    Kbd::new(Keystroke::parse(spec).unwrap_or_default())
+                        .appearance(false)
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(pal.text_dimmed)
+                        .into_any_element()
+                };
+
+                // 行高、图标和内边距与 / 菜单、右键菜单一致（menu.rs）
+                let mut body = v_flex()
+                    .w(px(268.))
+                    .p(px(8.))
+                    .gap(px(2.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+                if !in_home {
+                    let w_src = weak_more.clone();
+                    let w_wide = weak_more.clone();
+                    let w_tw = weak_more.clone();
+                    let w_focus = weak_more.clone();
+                    let w_fmt = weak_more.clone();
+                    let w_dec = weak_more.clone();
+                    let w_inc = weak_more.clone();
+                    let w_rst = weak_more.clone();
+
+                    body = body
+                        .child(menu_row(
+                            "more-source",
+                            "icons/code-xml.svg",
+                            locale.text("source_mode"),
+                            Some(
+                                Switch::new("sw-source-mode")
+                                    .small()
+                                    .checked(is_source)
+                                    .on_change(move |checked, window, cx| {
+                                        let next = if *checked {
+                                            EditorViewMode::SourceCode
+                                        } else {
+                                            EditorViewMode::Wysiwyg
+                                        };
+                                        let _ = w_src.update(cx, |ws, cx| {
+                                            ws.set_mode(next, window, cx);
+                                        });
+                                    })
+                                    .into_any_element(),
+                            ),
+                            false,
+                        ))
+                        .child(menu_row(
+                            "more-wide",
+                            "icons/maximize-2.svg",
+                            locale.text("reader_wide_paper"),
+                            Some(
+                                Switch::new("sw-wide-paper")
+                                    .small()
+                                    .checked(wide)
+                                    .on_change(move |checked, _, cx| {
+                                        let checked = *checked;
+                                        let _ = w_wide.update(cx, |ws, cx| {
+                                            ws.prefs.wide_paper = checked;
+                                            storage::save_prefs(&ws.prefs);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .into_any_element(),
+                            ),
+                            false,
+                        ))
+                        .child(menu_row(
+                            "more-tw",
+                            "icons/type.svg",
+                            locale.text("reader_typewriter_mode"),
+                            Some(
+                                Switch::new("sw-typewriter-mode")
+                                    .small()
+                                    .checked(typewriter)
+                                    .on_change(move |checked, _, cx| {
+                                        let checked = *checked;
+                                        let _ = w_tw.update(cx, |ws, cx| {
+                                            ws.prefs.typewriter_mode = checked;
+                                            storage::save_prefs(&ws.prefs);
+                                            ws.ensure_caret_visible();
+                                            cx.notify();
+                                        });
+                                    })
+                                    .into_any_element(),
+                            ),
+                            false,
+                        ))
+                        .child(menu_row(
+                            "more-focus",
+                            "icons/eye.svg",
+                            locale.text("reader_focus_mode"),
+                            Some(
+                                Switch::new("sw-focus-mode")
+                                    .small()
+                                    .checked(focus)
+                                    .on_change(move |checked, _, cx| {
+                                        let checked = *checked;
+                                        let _ = w_focus.update(cx, |ws, cx| {
+                                            ws.prefs.focus_mode = checked;
+                                            storage::save_prefs(&ws.prefs);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .into_any_element(),
+                            ),
+                            false,
+                        ))
+                        .child(menu_row(
+                            "more-fmtbar",
+                            "icons/panel-top.svg",
+                            locale.text("menu_format_bar"),
+                            Some(
+                                Switch::new("sw-format-bar")
+                                    .small()
+                                    .checked(format_bar)
+                                    .disabled(is_source)
+                                    .on_change(move |checked, _, cx| {
+                                        let checked = *checked;
+                                        let _ = w_fmt.update(cx, |ws, cx| {
+                                            ws.set_format_bar_open(checked, cx);
+                                        });
+                                    })
+                                    .into_any_element(),
+                            ),
+                            is_source,
+                        ))
+                        .child(menu_row(
+                            "more-fontsize",
+                            "icons/a-large-small.svg",
+                            locale.text("reader_font_size"),
+                            Some(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        Button::new("btn-font-dec")
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .icon(lucide_icon("icons/minus.svg"))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = w_dec.update(cx, |ws, cx| {
+                                                    ws.prefs.font_size =
+                                                        (ws.font_size() - 0.5).clamp(13.0, 20.0);
+                                                    storage::save_prefs(&ws.prefs);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("btn-font-reset")
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .px(px(4.))
+                                            .text_size(px(11.5))
+                                            .text_color(pal.text_muted)
+                                            .label(format!("{font_size:.1}"))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = w_rst.update(cx, |ws, cx| {
+                                                    ws.prefs.font_size =
+                                                        plugins_md::BODY_FONT_SIZE;
+                                                    storage::save_prefs(&ws.prefs);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("btn-font-inc")
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .icon(lucide_icon("icons/plus.svg"))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = w_inc.update(cx, |ws, cx| {
+                                                    ws.prefs.font_size =
+                                                        (ws.font_size() + 0.5).clamp(13.0, 20.0);
+                                                    storage::save_prefs(&ws.prefs);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .into_any_element(),
+                            ),
+                            false,
+                        ))
+                        .child(Separator::horizontal().my(px(4.)));
+                }
+
+                let close_and_run = |action: PaletteAction| {
+                    let w = weak_more.clone();
+                    let pop = pop_ent.clone();
+                    move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+                        pop.update(cx, |s, cx| s.dismiss(window, cx));
+                        let act = action.clone();
+                        let _ = w.update(cx, |this, cx| {
+                            this.run_palette_action(act, window, cx);
+                        });
+                    }
+                };
+
+                let w_find = weak_more.clone();
+                let pop_find = pop_ent.clone();
+                let w_cmd = weak_more.clone();
+                let pop_cmd = pop_ent.clone();
+                let w_copymd = weak_more.clone();
+                let pop_copymd = pop_ent.clone();
+                let w_shortcuts = weak_more.clone();
+                let pop_shortcuts = pop_ent.clone();
+                let w_settings = weak_more.clone();
+                let pop_settings = pop_ent.clone();
+
+                let _ = state;
+                body = body
+                    .when(!in_home, |d| {
+                        d.child(
+                            menu_row(
+                                "more-find",
+                                "icons/search.svg",
+                                locale.text("menu_find_replace"),
+                                Some(shortcut_hint("ctrl-f")),
+                                false,
+                            )
+                            .on_click(move |_, window, cx| {
+                                pop_find.update(cx, |s, cx| s.dismiss(window, cx));
+                                let _ = w_find.update(cx, |this, cx| {
+                                    this.open_find_panel(false, window, cx);
+                                });
+                            }),
+                        )
+                    })
+                    .child(
+                        menu_row(
+                            "more-cmd",
+                            "icons/command.svg",
+                            locale.text("menu_command_palette"),
+                            Some(shortcut_hint("ctrl-p")),
+                            false,
+                        )
+                        .on_click(move |_, window, cx| {
+                            pop_cmd.update(cx, |s, cx| s.dismiss(window, cx));
+                            let _ = w_cmd.update(cx, |this, cx| {
+                                this.open_command_palette(window, cx);
+                            });
+                        }),
+                    )
+                    .child(Separator::horizontal().my(px(4.)))
+                    .child(
+                        menu_row(
+                            "more-open",
+                            "icons/folder-open.svg",
+                            locale.text("btn_open"),
+                            Some(shortcut_hint("ctrl-o")),
+                            false,
+                        )
+                        .on_click(close_and_run(PaletteAction::OpenDialog)),
+                    )
+                    .when(!in_home, |d| {
+                        d.child(
+                            menu_row(
+                                "more-save",
+                                "icons/save.svg",
+                                locale.text("btn_save"),
+                                Some(shortcut_hint("ctrl-s")),
+                                false,
+                            )
+                            .on_click(close_and_run(PaletteAction::Save)),
+                        )
+                        .child(
+                            menu_row(
+                                "more-save-as",
+                                "icons/save.svg",
+                                locale.text("cmd_save_as"),
+                                Some(shortcut_hint("ctrl-shift-s")),
+                                false,
+                            )
+                            .on_click(close_and_run(PaletteAction::SaveAs)),
+                        )
+                        .child(
+                            menu_row(
+                                "more-export",
+                                "icons/download.svg",
+                                locale.text("export_html"),
+                                None,
+                                false,
+                            )
+                            .on_click(close_and_run(PaletteAction::ExportHtml)),
+                        )
+                        .child(
+                            menu_row(
+                                "more-export-pdf",
+                                "icons/file-down.svg",
+                                locale.text("export_pdf"),
+                                None,
+                                false,
+                            )
+                            .on_click(close_and_run(PaletteAction::ExportPdf)),
+                        )
+                        .child(
+                            menu_row(
+                                "more-export-docx",
+                                "icons/file-text.svg",
+                                locale.text("export_docx"),
+                                None,
+                                false,
+                            )
+                            .on_click(close_and_run(PaletteAction::ExportDocx)),
+                        )
+                        .child(
+                            menu_row(
+                                "more-copy-md",
+                                "icons/copy.svg",
+                                locale.text("ctx_copy_md"),
+                                None,
+                                false,
+                            )
+                            .on_click(move |_, window, cx| {
+                                pop_copymd.update(cx, |s, cx| s.dismiss(window, cx));
+                                let _ = w_copymd.update(cx, |this, cx| {
+                                    let md = this.current_markdown(cx);
+                                    Self::copy_with_notice(md, window, cx);
+                                });
+                            }),
+                        )
+                    })
+                    .child(Separator::horizontal().my(px(4.)))
+                    .child(
+                        menu_row(
+                            "more-shortcuts",
+                            "icons/keyboard.svg",
+                            locale.text("menu_shortcuts"),
+                            Some(shortcut_hint("ctrl-shift-/")),
+                            false,
+                        )
+                        .on_click(move |_, window, cx| {
+                            pop_shortcuts.update(cx, |s, cx| s.dismiss(window, cx));
+                            let _ = w_shortcuts.update(cx, |this, cx| {
+                                let next = !this.shortcuts_open;
+                                this.set_shortcuts_open(next, window, cx);
+                            });
+                        }),
+                    )
+                    .child(
+                        menu_row(
+                            "more-settings",
+                            "icons/settings.svg",
+                            locale.text("settings_title"),
+                            Some(shortcut_hint("ctrl-,")),
+                            false,
+                        )
+                        .on_click(move |_, window, cx| {
+                            pop_settings.update(cx, |s, cx| s.dismiss(window, cx));
+                            let _ = w_settings.update(cx, |this, cx| {
+                                this.open_settings_page(None, window, cx);
+                            });
+                        }),
+                    );
+
+                motion::animate_popover(
+                    theme::floating_panel(cx)
+                        .overflow_hidden()
+                        .child(body),
+                    "doc-more-anim",
+                    4.0,
+                )
+            });
+
+        more_popover.into_any_element()
+    }
+}

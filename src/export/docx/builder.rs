@@ -1,0 +1,1332 @@
+//! 将 `markdown-rs` GFM + Math + Frontmatter AST 编译为高保真 Microsoft Word OOXML 正文。
+//!
+//! 覆盖全部编辑器特性：
+//! - 原生 `Heading1`–`Heading6` + 书签锚点 + Word 自动目录域（`[TOC]`）
+//! - 富文本行内样式（粗体/斜体/删除线/下划线/荧光高亮/上下标/按键 `<kbd>`/行内代码/Emoji 短码/超链接/硬换行）
+//! - 复用 `crate::markdown::highlight` 的语法高亮代码块（浅色配色，保留缩进与语言标签）
+//! - GitHub 5 种提示块与自定义 Emoji 高亮块（柔和底纹 + 左侧 3pt 主题色竖条）
+//! - 精确 `w:tblGrid` + `w:tblHeader` + `w:cantSplit` + 左中右对齐的 GFM 表格
+//! - 真多级列表（`numbering.xml`）与任务清单复选框
+//! - 原生可编辑 OMML 公式（MathJax MathML 优先 + 纯 Rust 离线回退 + SVG 高清图兜底）
+//! - Mermaid v11 / `mermaid-svg` 双轨矢量图嵌入（`asvg:svgBlip` + 2× PNG 兜底）
+//! - 原生 Word 脚注（`word/footnotes.xml`）
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use markdown::mdast::{AlignKind, Blockquote, Code, Heading, List, ListItem, Node, Table};
+
+use crate::markdown::highlight;
+use crate::markdown::inline::{self, Kind as InlineKind};
+use crate::markdown::lang;
+use crate::media::mermaid_engine;
+use crate::markdown::style::AlertKind;
+
+use super::DocxPreloaded;
+use super::math_omml::compile_formula_to_omml;
+use super::media::MediaRegistry;
+use super::ooxml_parts::{
+    BULLET_NUM_ID, DocRelationship, FIRST_DYNAMIC_RID, FIRST_ORDERED_NUM_ID, FootnoteItem,
+    OrderedListDef, REL_HYPERLINK,
+};
+use super::xml::{CONTENT_W_DXA, write_rfonts, write_text_run, write_w_t, xml_escape};
+
+#[derive(Clone, Copy, Default)]
+struct RunStyle {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    underline: bool,
+    highlight_bg: Option<&'static str>,
+    sup: bool,
+    sub: bool,
+    inline_code: bool,
+    kbd: bool,
+    color: Option<&'static str>,
+}
+
+impl RunStyle {
+    fn to_rpr_inner(self) -> String {
+        let mut s = String::new();
+        if self.inline_code {
+            s.push_str("<w:rStyle w:val=\"InlineCode\"/>");
+        } else if self.kbd {
+            write_rfonts(&mut s, "Consolas", "Microsoft YaHei");
+        }
+        if self.bold {
+            s.push_str("<w:b/><w:bCs/>");
+        }
+        if self.italic {
+            s.push_str("<w:i/><w:iCs/>");
+        }
+        if self.strike {
+            s.push_str("<w:strike/>");
+        }
+        if let Some(color) = self.color {
+            let _ = write!(s, "<w:color w:val=\"{color}\"/>");
+        }
+        if self.kbd {
+            s.push_str("<w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/>");
+        }
+        if self.underline {
+            s.push_str("<w:u w:val=\"single\"/>");
+        }
+        if self.kbd {
+            s.push_str("<w:bdr w:val=\"single\" w:sz=\"4\" w:space=\"1\" w:color=\"D0D7DE\"/>");
+            s.push_str("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F4F6\"/>");
+        } else if let Some(fill) = self.highlight_bg {
+            let _ = write!(s, "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{fill}\"/>");
+        }
+        if self.sup {
+            s.push_str("<w:vertAlign w:val=\"superscript\"/>");
+        } else if self.sub {
+            s.push_str("<w:vertAlign w:val=\"subscript\"/>");
+        }
+        s
+    }
+}
+
+struct HeadingEntry {
+    depth: u8,
+    title: String,
+    /// 和 HTML 导出同一套规则生成的锚点名，文内 `#锚点` 链接按它找书签
+    slug: String,
+    bookmark: String,
+}
+
+#[derive(Clone, Copy)]
+struct ListContext {
+    num_id: u32,
+    level: u32,
+}
+
+pub struct DocxBuilder<'a> {
+    base_dir: Option<&'a Path>,
+    preloaded: &'a DocxPreloaded,
+    pub body_xml: String,
+    pub rels: Vec<DocRelationship>,
+    pub footnote_rels: Vec<DocRelationship>,
+    pub media: MediaRegistry,
+    pub ordered_lists: Vec<OrderedListDef>,
+    pub footnotes: Vec<FootnoteItem>,
+    next_rid: u32,
+    next_footnote_rid: u32,
+    in_footnote: bool,
+    /// 当前容器里图片最多能占的宽度（px @ 96 DPI）：正文是版心宽度，表格单元格里是单元格内容宽度
+    image_max_px: f32,
+    /// 当前所在框（正文版心、提示块单元格、表格单元格）的宽度（dxa）
+    container_w_dxa: u32,
+    /// 在当前框里的左缩进（dxa）：列表项里第二段起的内容要跟着列表缩进
+    block_indent_dxa: u32,
+    next_ordered_num_id: u32,
+    next_bookmark_id: u32,
+    next_footnote_id: u32,
+    headings: Vec<HeadingEntry>,
+    heading_cursor: usize,
+    used_slugs: Vec<String>,
+    link_defs: HashMap<String, String>,
+    footnote_defs: HashMap<String, Vec<Node>>,
+    assigned_footnotes: HashMap<String, u32>,
+}
+
+impl<'a> DocxBuilder<'a> {
+    pub fn new(base_dir: Option<&'a Path>, preloaded: &'a DocxPreloaded) -> Self {
+        Self {
+            base_dir,
+            preloaded,
+            body_xml: String::with_capacity(32 * 1024),
+            rels: Vec::new(),
+            footnote_rels: Vec::new(),
+            media: MediaRegistry::new(),
+            ordered_lists: Vec::new(),
+            footnotes: Vec::new(),
+            next_rid: FIRST_DYNAMIC_RID,
+            next_footnote_rid: 1,
+            in_footnote: false,
+            image_max_px: BODY_IMAGE_MAX_PX,
+            container_w_dxa: CONTENT_W_DXA,
+            block_indent_dxa: 0,
+            next_ordered_num_id: FIRST_ORDERED_NUM_ID,
+            next_bookmark_id: 1,
+            next_footnote_id: 1,
+            headings: Vec::new(),
+            heading_cursor: 0,
+            used_slugs: Vec::new(),
+            link_defs: HashMap::new(),
+            footnote_defs: HashMap::new(),
+            assigned_footnotes: HashMap::new(),
+        }
+    }
+
+    fn add_rel(&mut self, mut rel: DocRelationship) -> String {
+        if self.in_footnote {
+            let id = format!("rId{}", self.next_footnote_rid);
+            self.next_footnote_rid += 1;
+            rel.id = id.clone();
+            self.footnote_rels.push(rel);
+            id
+        } else {
+            let id = format!("rId{}", self.next_rid);
+            self.next_rid += 1;
+            rel.id = id.clone();
+            self.rels.push(rel);
+            id
+        }
+    }
+
+    fn alloc_bookmark_id(&mut self) -> u32 {
+        let id = self.next_bookmark_id;
+        self.next_bookmark_id += 1;
+        id
+    }
+
+    pub fn build(&mut self, root: &Node) {
+        self.prescan(root);
+        if let Some(children) = root.children() {
+            let mut body = String::with_capacity(32 * 1024);
+            self.emit_blocks(children, &mut body, None, false, None);
+            self.body_xml = body;
+        }
+    }
+
+    fn prescan(&mut self, node: &Node) {
+        match node {
+            Node::Heading(h) => {
+                let idx = self.headings.len() + 1;
+                let title = plain_text_of(node).trim().to_string();
+                let slug = crate::export::html::slugify(&node.to_string(), &mut self.used_slugs);
+                self.headings.push(HeadingEntry {
+                    depth: h.depth,
+                    title,
+                    slug,
+                    bookmark: format!("_Toc_{idx}"),
+                });
+            }
+            Node::Definition(def) => {
+                self.link_defs
+                    .insert(def.identifier.to_ascii_lowercase(), def.url.clone());
+            }
+            Node::FootnoteDefinition(fdef) => {
+                self.footnote_defs
+                    .insert(fdef.identifier.to_ascii_lowercase(), fdef.children.clone());
+            }
+            _ => {}
+        }
+        if let Some(children) = node.children() {
+            for ch in children {
+                self.prescan(ch);
+            }
+        }
+    }
+
+    fn emit_blocks(
+        &mut self,
+        nodes: &[Node],
+        out: &mut String,
+        list_ctx: Option<ListContext>,
+        in_quote: bool,
+        tight_p_after: Option<u32>,
+    ) {
+        for node in nodes {
+            match node {
+                Node::Yaml(_) | Node::Toml(_) | Node::Definition(_) | Node::FootnoteDefinition(_) => {}
+                Node::Heading(h) => self.emit_heading(h, out),
+                Node::Paragraph(p) => {
+                    if list_ctx.is_none()
+                        && !in_quote
+                        && plain_text_of(node).trim().eq_ignore_ascii_case("[TOC]")
+                    {
+                        self.emit_toc(out);
+                    } else {
+                        let mut ppr = String::new();
+                        if in_quote {
+                            ppr.push_str("<w:pStyle w:val=\"Quote\"/>");
+                            if self.block_indent_dxa > 0 {
+                                // Quote 样式自带左 240 右 120，叠加列表缩进
+                                let _ = write!(
+                                    ppr,
+                                    "<w:ind w:left=\"{}\" w:right=\"120\"/>",
+                                    240 + self.block_indent_dxa
+                                );
+                            }
+                        } else if let Some(ctx) = list_ctx {
+                            let _ = write!(
+                                ppr,
+                                "<w:pStyle w:val=\"ListParagraph\"/><w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"{}\"/></w:numPr>",
+                                ctx.level.min(8),
+                                ctx.num_id
+                            );
+                        } else {
+                            ppr.push_str(&self.ind_xml());
+                        }
+                        if let Some(after) = tight_p_after {
+                            let _ = write!(
+                                ppr,
+                                "<w:spacing w:before=\"0\" w:after=\"{after}\" w:line=\"320\" w:lineRule=\"auto\"/>"
+                            );
+                        }
+                        self.emit_paragraph(&p.children, &ppr, RunStyle::default(), out);
+                    }
+                }
+                Node::Blockquote(bq) => self.emit_blockquote(bq, out),
+                Node::List(list) => {
+                    let next_level = list_ctx.map_or(0, |c| (c.level + 1).min(8));
+                    self.emit_list(list, next_level, out);
+                }
+                Node::Code(code) => self.emit_code_block(code, out),
+                Node::Math(math) => self.emit_display_math(&math.value, out),
+                Node::Table(table) => self.emit_table(table, out),
+                Node::ThematicBreak(_) => {
+                    let ind = self.ind_xml();
+                    let _ = writeln!(
+                        out,
+                        "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"D0D7DE\"/></w:pBdr><w:spacing w:before=\"120\" w:after=\"160\"/>{ind}</w:pPr></w:p>"
+                    );
+                }
+                Node::Html(html) => self.emit_html_block(&html.value, out),
+                _ => {
+                    if let Some(kids) = node.children() {
+                        self.emit_blocks(kids, out, list_ctx, in_quote, tight_p_after);
+                    }
+                }
+            }
+        }
+    }
+
+    fn emit_heading(&mut self, h: &Heading, out: &mut String) {
+        let level = h.depth.clamp(1, 6);
+        let bookmark = self
+            .headings
+            .get(self.heading_cursor)
+            .map(|e| e.bookmark.clone())
+            .unwrap_or_else(|| format!("_Toc_{}", self.heading_cursor + 1));
+        self.heading_cursor += 1;
+        let bm_id = self.alloc_bookmark_id();
+
+        let _ = write!(
+            out,
+            "<w:p><w:pPr><w:pStyle w:val=\"Heading{level}\"/></w:pPr><w:bookmarkStart w:id=\"{bm_id}\" w:name=\"{bookmark}\"/>"
+        );
+        self.emit_inlines(&h.children, RunStyle::default(), out);
+        let _ = writeln!(out, "<w:bookmarkEnd w:id=\"{bm_id}\"/></w:p>");
+    }
+
+    /// 输出 Word 原生目录内容控件（`<w:sdt>` + `TOC \o "1-3" \h \z \u`），预填充可点击跳转目录项：
+    /// 打开时零弹窗直接显示可点击目录，点击目录区域时 Word 自动浮现原生「更新目录」按钮。
+    fn emit_toc(&mut self, out: &mut String) {
+        out.push_str(
+            "<w:sdt>\
+             <w:sdtPr><w:docPartObj><w:docPartGallery w:val=\"Table of Contents\"/><w:docPartUnique/></w:docPartObj></w:sdtPr>\
+             <w:sdtContent>\
+             <w:p><w:pPr><w:pStyle w:val=\"TOC1\"/></w:pPr>\
+             <w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>\
+             <w:r><w:instrText xml:space=\"preserve\"> TOC \\o \"1-3\" \\h \\z \\u </w:instrText></w:r>\
+             <w:r><w:fldChar w:fldCharType=\"separate\"/></w:r></w:p>\n",
+        );
+        let entries: Vec<(u8, String, String)> = self
+            .headings
+            .iter()
+            .filter(|h| h.depth <= 3)
+            .map(|h| (h.depth, h.title.clone(), h.bookmark.clone()))
+            .collect();
+        for (depth, title, bookmark) in entries {
+            let style = match depth {
+                1 => "TOC1",
+                2 => "TOC2",
+                _ => "TOC3",
+            };
+            let _ = write!(
+                out,
+                "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/></w:pPr><w:hyperlink w:anchor=\"{bookmark}\" w:history=\"1\"><w:r><w:rPr><w:rStyle w:val=\"Hyperlink\"/></w:rPr>"
+            );
+            write_w_t(out, &title);
+            out.push_str("</w:r></w:hyperlink></w:p>\n");
+        }
+        out.push_str(
+            "<w:p><w:pPr><w:spacing w:after=\"120\"/></w:pPr><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>\
+             </w:sdtContent></w:sdt>\n",
+        );
+    }
+
+    fn emit_blockquote(&mut self, bq: &Blockquote, out: &mut String) {
+        if let Some((kind, emoji, mut first_rest)) = detect_alert_blockquote(bq) {
+            let (accent_hex, fill_hex) = alert_hex_colors(kind);
+            // Word 会把 3pt 左侧色条算在表格宽度外，右边缘因此多出约 1pt，宽度先扣掉这部分
+            let tbl_w = self.block_w().saturating_sub(ALERT_BAR_OVERHANG_DXA);
+            let tbl_ind = self.tbl_ind_xml();
+            let title_text = match emoji {
+                Some(em) => format!("{em} {}", kind.label()),
+                None => kind.label().to_string(),
+            };
+            let _ = write!(
+                out,
+                "<w:tbl>\
+                 <w:tblPr>\
+                 <w:tblW w:w=\"{tbl_w}\" w:type=\"dxa\"/>{tbl_ind}\
+                 <w:tblBorders>\
+                 <w:top w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>\
+                 <w:left w:val=\"single\" w:sz=\"24\" w:space=\"0\" w:color=\"{accent_hex}\"/>\
+                 <w:bottom w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>\
+                 <w:right w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>\
+                 </w:tblBorders>\
+                 <w:tblLayout w:type=\"fixed\"/>\
+                 <w:tblCellMar><w:top w:w=\"120\" w:type=\"dxa\"/><w:left w:w=\"180\" w:type=\"dxa\"/><w:bottom w:w=\"120\" w:type=\"dxa\"/><w:right w:w=\"160\" w:type=\"dxa\"/></w:tblCellMar>\
+                 </w:tblPr>\
+                 <w:tblGrid><w:gridCol w:w=\"{tbl_w}\"/></w:tblGrid>\
+                 <w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc>\
+                 <w:tcPr><w:tcW w:w=\"{tbl_w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{fill_hex}\"/></w:tcPr>"
+            );
+            // 提示块标题行
+            let _ = write!(
+                out,
+                "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"60\" w:line=\"300\" w:lineRule=\"auto\"/></w:pPr><w:r><w:rPr><w:b/><w:bCs/><w:color w:val=\"{accent_hex}\"/></w:rPr>"
+            );
+            write_w_t(out, &title_text);
+            out.push_str("</w:r></w:p>");
+            // 提示块首段余下内容 + 后续块：内容在单元格里，图片宽度要扣掉左右内边距和左侧色条
+            let outer_max = self.shrink_image_max(ALERT_INSET_X_DXA);
+            let outer_box = self.enter_box(tbl_w.saturating_sub(ALERT_INSET_X_DXA));
+            let has_more_blocks = bq.children.len() > 1;
+            if !first_rest.is_empty() {
+                let after = if has_more_blocks { 80 } else { 0 };
+                let ppr = format!(
+                    "<w:spacing w:before=\"0\" w:after=\"{after}\" w:line=\"340\" w:lineRule=\"auto\"/>"
+                );
+                let rest_nodes = std::mem::take(&mut first_rest);
+                self.emit_paragraph(&rest_nodes, &ppr, RunStyle::default(), out);
+            }
+            if has_more_blocks {
+                self.emit_blocks(&bq.children[1..], out, None, false, Some(60));
+            }
+            self.image_max_px = outer_max;
+            self.leave_box(outer_box);
+            out.push_str("</w:tc></w:tr></w:tbl>\n");
+            // 表格后补微距，避免紧邻下个表格合并
+            out.push_str(
+                "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"80\" w:line=\"120\" w:lineRule=\"exact\"/></w:pPr></w:p>\n",
+            );
+            return;
+        }
+        // 引用段落左右有缩进（Quote 样式），图片宽度跟着扣掉
+        let outer_max = self.shrink_image_max(QUOTE_INSET_X_DXA);
+        self.emit_blocks(&bq.children, out, None, true, None);
+        self.image_max_px = outer_max;
+    }
+
+    /// 进入有缩进的容器前，把图片最大宽度扣掉 `inset_dxa`，返回原值，出容器时还原
+    fn shrink_image_max(&mut self, inset_dxa: u32) -> f32 {
+        let outer = self.image_max_px;
+        self.image_max_px = (outer - inset_dxa as f32 / DXA_PER_PX).max(MIN_IMAGE_PX);
+        outer
+    }
+
+    /// 当前块可用的宽度（dxa）：所在框宽度减去左缩进
+    fn block_w(&self) -> u32 {
+        self.container_w_dxa.saturating_sub(self.block_indent_dxa).max(1440)
+    }
+
+    /// 段落的左缩进（列表项第二段起的内容），没有缩进时为空
+    fn ind_xml(&self) -> String {
+        if self.block_indent_dxa == 0 {
+            String::new()
+        } else {
+            format!("<w:ind w:left=\"{}\"/>", self.block_indent_dxa)
+        }
+    }
+
+    /// 表格（代码块、提示块、普通表格）的左缩进，没有缩进时为空
+    fn tbl_ind_xml(&self) -> String {
+        if self.block_indent_dxa == 0 {
+            String::new()
+        } else {
+            format!("<w:tblInd w:w=\"{}\" w:type=\"dxa\"/>", self.block_indent_dxa)
+        }
+    }
+
+    /// 进入一个新框（提示块、表格单元格）：框宽换成 `width_dxa`，缩进清零；返回原值给 `leave_box` 还原
+    fn enter_box(&mut self, width_dxa: u32) -> (u32, u32) {
+        let outer = (self.container_w_dxa, self.block_indent_dxa);
+        self.container_w_dxa = width_dxa.max(1440);
+        self.block_indent_dxa = 0;
+        outer
+    }
+
+    fn leave_box(&mut self, outer: (u32, u32)) {
+        (self.container_w_dxa, self.block_indent_dxa) = outer;
+    }
+
+    /// 列表项第二段起的内容（段落、图片、代码块、引用、表格等）跟着列表第 `level` 层的文字缩进
+    fn emit_list_continuation(&mut self, node: &Node, level: u32, out: &mut String) {
+        let indent = list_indent_dxa(level);
+        let outer_indent = self.block_indent_dxa;
+        // 图片最大宽度已经按外层缩进扣过了，这里只扣多出来的部分
+        let outer_max = self.shrink_image_max(indent.saturating_sub(outer_indent));
+        self.block_indent_dxa = indent;
+        self.emit_blocks(std::slice::from_ref(node), out, None, false, None);
+        self.block_indent_dxa = outer_indent;
+        self.image_max_px = outer_max;
+    }
+
+    fn emit_list(&mut self, list: &List, level: u32, out: &mut String) {
+        let num_id = if list.ordered {
+            let id = self.next_ordered_num_id;
+            self.next_ordered_num_id += 1;
+            self.ordered_lists.push(OrderedListDef {
+                num_id: id,
+                start: list.start.unwrap_or(1),
+            });
+            id
+        } else {
+            BULLET_NUM_ID
+        };
+
+        for item_node in &list.children {
+            let Node::ListItem(item) = item_node else {
+                continue;
+            };
+            self.emit_list_item(item, ListContext { num_id, level }, out);
+        }
+    }
+
+    fn emit_list_item(&mut self, item: &ListItem, ctx: ListContext, out: &mut String) {
+        // 任务清单项（`- [x]` / `- [ ]`）：使用清晰复选框符号 + 悬挂缩进
+        if let Some(checked) = item.checked {
+            let indent_left = list_indent_dxa(ctx.level);
+            let mut emitted_box = false;
+            for child in &item.children {
+                match child {
+                    Node::Paragraph(p) if !emitted_box => {
+                        emitted_box = true;
+                        let _ = write!(
+                            out,
+                            "<w:p><w:pPr><w:pStyle w:val=\"ListParagraph\"/><w:ind w:left=\"{indent_left}\" w:hanging=\"280\"/></w:pPr>"
+                        );
+                        let (glyph, color) = if checked {
+                            ("☑ ", "2563EB")
+                        } else {
+                            ("☐ ", "6B7280")
+                        };
+                        let _ = write!(out, "<w:r><w:rPr><w:color w:val=\"{color}\"/></w:rPr>");
+                        write_w_t(out, glyph);
+                        out.push_str("</w:r>");
+                        let outer_max = self.shrink_image_max(indent_left);
+                        self.emit_inlines(&p.children, RunStyle::default(), out);
+                        self.image_max_px = outer_max;
+                        out.push_str("</w:p>\n");
+                    }
+                    Node::List(sub) => {
+                        self.emit_list(sub, (ctx.level + 1).min(8), out);
+                    }
+                    other => self.emit_list_continuation(other, ctx.level, out),
+                }
+            }
+            return;
+        }
+
+        let mut used_num = false;
+        for child in &item.children {
+            match child {
+                Node::Paragraph(p) if !used_num => {
+                    used_num = true;
+                    let ppr = format!(
+                        "<w:pStyle w:val=\"ListParagraph\"/><w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"{}\"/></w:numPr>",
+                        ctx.level.min(8),
+                        ctx.num_id
+                    );
+                    // 列表段落左缩进和编号定义一致（`list_indent_dxa`），图片宽度跟着扣掉
+                    let outer_max = self.shrink_image_max(list_indent_dxa(ctx.level));
+                    self.emit_paragraph(&p.children, &ppr, RunStyle::default(), out);
+                    self.image_max_px = outer_max;
+                }
+                Node::List(sub) => {
+                    self.emit_list(sub, (ctx.level + 1).min(8), out);
+                }
+                other => self.emit_list_continuation(other, ctx.level, out),
+            }
+        }
+    }
+
+    fn emit_code_block(&mut self, code: &Code, out: &mut String) {
+        let raw_lang = code.lang.as_deref().unwrap_or("").trim();
+        if raw_lang.eq_ignore_ascii_case("mermaid") {
+            let trimmed = code.value.trim();
+            let svg = self
+                .preloaded
+                .mermaid_svg
+                .get(trimmed)
+                .cloned()
+                .or_else(|| mermaid_engine::mermaid_svg_for_export(trimmed, false));
+            if let Some(svg_str) = svg {
+                let max_px = self.image_max_px;
+                let mut new_rels = Vec::new();
+                let mut alloc = |mut r: DocRelationship| {
+                    let id = format!("rId{}", self.next_rid);
+                    self.next_rid += 1;
+                    r.id = id.clone();
+                    new_rels.push(r);
+                    id
+                };
+                if let Some(drawing) =
+                    self.media
+                        .embed_svg(&svg_str, "Mermaid Diagram", max_px, 2.0, &mut alloc)
+                {
+                    self.rels.extend(new_rels);
+                    let ind = self.ind_xml();
+                    let _ = writeln!(
+                        out,
+                        "<w:p><w:pPr><w:spacing w:before=\"120\" w:after=\"120\"/>{ind}<w:jc w:val=\"center\"/></w:pPr><w:r>{drawing}</w:r></w:p>"
+                    );
+                    return;
+                }
+            }
+        }
+        if raw_lang.eq_ignore_ascii_case("math") {
+            self.emit_display_math(&code.value, out);
+            return;
+        }
+
+        let display_lang = lang::lookup(raw_lang)
+            .map(|spec| spec.label.to_string())
+            .unwrap_or_else(|| raw_lang.to_string());
+        let show_lang = !display_lang.is_empty()
+            && !display_lang.eq_ignore_ascii_case("plain text")
+            && !raw_lang.eq_ignore_ascii_case("text")
+            && !raw_lang.eq_ignore_ascii_case("plaintext");
+
+        let tbl_w = self.block_w();
+        let tbl_ind = self.tbl_ind_xml();
+        let _ = write!(
+            out,
+            "<w:tbl>\
+             <w:tblPr>\
+             <w:tblW w:w=\"{tbl_w}\" w:type=\"dxa\"/>{tbl_ind}\
+             <w:tblBorders>\
+             <w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
+             <w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
+             <w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
+             <w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
+             <w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
+             </w:tblBorders>\
+             <w:tblLayout w:type=\"fixed\"/>\
+             <w:tblCellMar><w:top w:w=\"120\" w:type=\"dxa\"/><w:left w:w=\"180\" w:type=\"dxa\"/><w:bottom w:w=\"120\" w:type=\"dxa\"/><w:right w:w=\"180\" w:type=\"dxa\"/></w:tblCellMar>\
+             </w:tblPr>\
+             <w:tblGrid><w:gridCol w:w=\"{tbl_w}\"/></w:tblGrid>"
+        );
+
+        if show_lang {
+            let _ = write!(
+                out,
+                "<w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc>\
+                 <w:tcPr><w:tcW w:w=\"{tbl_w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"EEF2F6\"/><w:tcMar><w:top w:w=\"60\" w:type=\"dxa\"/><w:bottom w:w=\"60\" w:type=\"dxa\"/></w:tcMar></w:tcPr>\
+                 <w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/></w:pPr>\
+                 <w:r><w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:eastAsia=\"Microsoft YaHei\"/><w:b/><w:color w:val=\"6B7280\"/><w:sz w:val=\"16\"/><w:szCs w:val=\"16\"/></w:rPr>"
+            );
+            write_w_t(out, &display_lang);
+            out.push_str("</w:r></w:p></w:tc></w:tr>");
+        }
+
+        let _ = write!(
+            out,
+            "<w:tr><w:tc><w:tcPr><w:tcW w:w=\"{tbl_w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F6F8FA\"/></w:tcPr>\
+             <w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"276\" w:lineRule=\"auto\"/></w:pPr>"
+        );
+
+        let text = code.value.trim_end_matches('\n');
+        let spans = highlight::spans(raw_lang, text, false);
+        let mut base_rpr = String::new();
+        write_rfonts(&mut base_rpr, "Consolas", "Microsoft YaHei");
+        base_rpr.push_str("<w:color w:val=\"24292F\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/>");
+
+        let mut cursor = 0usize;
+        for (range, hex, italic) in spans {
+            if range.start > cursor {
+                write_text_run(out, &base_rpr, &text[cursor..range.start]);
+            }
+            if range.end > range.start {
+                let mut rpr = String::new();
+                write_rfonts(&mut rpr, "Consolas", "Microsoft YaHei");
+                if italic {
+                    rpr.push_str("<w:i/><w:iCs/>");
+                }
+                let _ = write!(
+                    rpr,
+                    "<w:color w:val=\"{hex:06X}\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/>"
+                );
+                write_text_run(out, &rpr, &text[range.start..range.end]);
+                cursor = range.end;
+            }
+        }
+        if cursor < text.len() {
+            write_text_run(out, &base_rpr, &text[cursor..]);
+        }
+        out.push_str("</w:p></w:tc></w:tr></w:tbl>\n");
+        out.push_str(
+            "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"80\" w:line=\"120\" w:lineRule=\"exact\"/></w:pPr></w:p>\n",
+        );
+    }
+
+    fn emit_display_math(&mut self, tex: &str, out: &mut String) {
+        let trimmed = tex.trim();
+        let pre_mml = self
+            .preloaded
+            .mathml
+            .get(&(trimmed.to_string(), true))
+            .map(String::as_str);
+        if let Some(omml) = compile_formula_to_omml(trimmed, pre_mml, true) {
+            let ind = self.ind_xml();
+            let _ = writeln!(
+                out,
+                "<w:p><w:pPr><w:spacing w:before=\"120\" w:after=\"120\"/>{ind}<w:jc w:val=\"center\"/></w:pPr>{omml}</w:p>"
+            );
+            return;
+        }
+        // 第三级兜底：若已缓存 MathJax SVG，则光栅化 3× 高清图嵌入
+        if let Some(svg) = mermaid_engine::math_svg_for_export(trimmed, true) {
+            let colored = svg.replace("currentColor", "#1F2328");
+            let max_px = self.image_max_px.min(540.0);
+            let mut new_rels = Vec::new();
+            let mut alloc = |mut r: DocRelationship| {
+                let id = format!("rId{}", self.next_rid);
+                self.next_rid += 1;
+                r.id = id.clone();
+                new_rels.push(r);
+                id
+            };
+            if let Some(drawing) = self.media.embed_svg(&colored, trimmed, max_px, 3.0, &mut alloc) {
+                self.rels.extend(new_rels);
+                let ind = self.ind_xml();
+                let _ = writeln!(
+                    out,
+                    "<w:p><w:pPr><w:spacing w:before=\"120\" w:after=\"120\"/>{ind}<w:jc w:val=\"center\"/></w:pPr><w:r>{drawing}</w:r></w:p>"
+                );
+                return;
+            }
+        }
+        let mut rpr = String::new();
+        write_rfonts(&mut rpr, "Cambria Math", "Microsoft YaHei");
+        rpr.push_str("<w:i/>");
+        let ind = self.ind_xml();
+        let _ = write!(out, "<w:p><w:pPr><w:spacing w:before=\"100\" w:after=\"100\"/>{ind}<w:jc w:val=\"center\"/></w:pPr>");
+        write_text_run(out, &rpr, trimmed);
+        out.push_str("</w:p>\n");
+    }
+
+    fn emit_inline_math(&mut self, tex: &str, out: &mut String) {
+        let trimmed = tex.trim();
+        let pre_mml = self
+            .preloaded
+            .mathml
+            .get(&(trimmed.to_string(), false))
+            .map(String::as_str);
+        if let Some(omml) = compile_formula_to_omml(trimmed, pre_mml, false) {
+            out.push_str(&omml);
+            return;
+        }
+        let mut rpr = String::new();
+        write_rfonts(&mut rpr, "Cambria Math", "Microsoft YaHei");
+        rpr.push_str("<w:i/>");
+        write_text_run(out, &rpr, trimmed);
+    }
+
+    /// 输出严格对齐 `w:tblGrid` + `w:tcW`、表头跨页重复（`w:tblHeader`）与防跨页腰斩（`w:cantSplit`）的 GFM 表格。
+    fn emit_table(&mut self, table: &Table, out: &mut String) {
+        let rows: Vec<&Vec<Node>> = table
+            .children
+            .iter()
+            .filter_map(|r| match r {
+                Node::TableRow(tr) => Some(&tr.children),
+                _ => None,
+            })
+            .collect();
+        let col_count = rows
+            .iter()
+            .map(|r| r.len())
+            .max()
+            .unwrap_or(table.align.len())
+            .max(1);
+        let tbl_w = self.block_w();
+        let tbl_ind = self.tbl_ind_xml();
+        let col_widths = compute_table_col_widths(&rows, col_count, tbl_w);
+
+        let _ = write!(
+            out,
+            "<w:tbl>\
+             <w:tblPr>\
+             <w:tblW w:w=\"{tbl_w}\" w:type=\"dxa\"/>{tbl_ind}\
+             <w:tblBorders>\
+             <w:top w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"D0D7DE\"/>\
+             <w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D0D7DE\"/>\
+             <w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"D0D7DE\"/>\
+             <w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D0D7DE\"/>\
+             <w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
+             <w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
+             </w:tblBorders>\
+             <w:tblLayout w:type=\"fixed\"/>\
+             <w:tblCellMar><w:top w:w=\"90\" w:type=\"dxa\"/><w:left w:w=\"130\" w:type=\"dxa\"/><w:bottom w:w=\"90\" w:type=\"dxa\"/><w:right w:w=\"130\" w:type=\"dxa\"/></w:tblCellMar>\
+             </w:tblPr><w:tblGrid>"
+        );
+        for &w in &col_widths {
+            let _ = write!(out, "<w:gridCol w:w=\"{w}\"/>");
+        }
+        out.push_str("</w:tblGrid>");
+
+        for (r_idx, row_cells) in rows.iter().enumerate() {
+            let is_header = r_idx == 0;
+            out.push_str("<w:tr><w:trPr>");
+            if is_header {
+                out.push_str("<w:tblHeader/>");
+            }
+            out.push_str("<w:cantSplit/></w:trPr>");
+
+            for col in 0..col_count {
+                let w = col_widths[col];
+                let jc = match table.align.get(col).copied().unwrap_or(AlignKind::None) {
+                    AlignKind::Center => "center",
+                    AlignKind::Right => "right",
+                    AlignKind::Left | AlignKind::None => "left",
+                };
+                let _ = write!(
+                    out,
+                    "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>"
+                );
+                if is_header {
+                    out.push_str("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F6F8FA\"/>");
+                }
+                out.push_str("<w:vAlign w:val=\"center\"/></w:tcPr>");
+                let ppr = format!(
+                    "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"300\" w:lineRule=\"auto\"/><w:jc w:val=\"{jc}\"/>"
+                );
+                let style = RunStyle {
+                    bold: is_header,
+                    ..RunStyle::default()
+                };
+                if let Some(Node::TableCell(cell)) = row_cells.get(col) {
+                    // 表格是固定列宽，图片要缩到单元格内容宽度以内，否则会撑出单元格被裁掉
+                    let body_max = std::mem::replace(&mut self.image_max_px, cell_image_max_px(w));
+                    let outer_box = self.enter_box(w.saturating_sub(CELL_MARGIN_X_DXA));
+                    self.emit_paragraph(&cell.children, &ppr, style, out);
+                    self.leave_box(outer_box);
+                    self.image_max_px = body_max;
+                } else {
+                    let _ = write!(out, "<w:p><w:pPr>{ppr}</w:pPr></w:p>");
+                }
+                out.push_str("</w:tc>");
+            }
+            out.push_str("</w:tr>");
+        }
+        out.push_str("</w:tbl>\n");
+        out.push_str(
+            "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"80\" w:line=\"120\" w:lineRule=\"exact\"/></w:pPr></w:p>\n",
+        );
+    }
+
+    fn emit_html_block(&mut self, html: &str, out: &mut String) {
+        let lower = html.to_ascii_lowercase();
+        if let Some(src) = extract_html_attr(html, "src") {
+            if lower.contains("<img") {
+                let alt = extract_html_attr(html, "alt").unwrap_or_default();
+                let max_px = self.image_max_px;
+                let want_px = html_img_width(html, max_px);
+                let mut new_rels = Vec::new();
+                let mut alloc = |mut r: DocRelationship| {
+                    let id = format!("rId{}", self.next_rid);
+                    self.next_rid += 1;
+                    r.id = id.clone();
+                    new_rels.push(r);
+                    id
+                };
+                if let Some(drawing) =
+                    self.media
+                        .embed_image_src(&src, &alt, self.base_dir, max_px, want_px, &mut alloc)
+                {
+                    self.rels.extend(new_rels);
+                    let ind = self.ind_xml();
+                    let _ = writeln!(
+                        out,
+                        "<w:p><w:pPr><w:spacing w:before=\"80\" w:after=\"80\"/>{ind}<w:jc w:val=\"center\"/></w:pPr><w:r>{drawing}</w:r></w:p>"
+                    );
+                    return;
+                }
+            } else if lower.contains("<video") {
+                let label = format!("🎬 [Video: {src}]");
+                let ind = self.ind_xml();
+                let _ = write!(out, "<w:p><w:pPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F4F6\"/>{ind}</w:pPr>");
+                write_text_run(out, "<w:color w:val=\"57606A\"/>", &label);
+                out.push_str("</w:p>\n");
+                return;
+            }
+        }
+        if lower.contains("<hr") {
+            let ind = self.ind_xml();
+            let _ = writeln!(
+                out,
+                "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"D0D7DE\"/></w:pBdr>{ind}</w:pPr></w:p>"
+            );
+        }
+    }
+
+    fn emit_paragraph(
+        &mut self,
+        children: &[Node],
+        ppr_inner: &str,
+        base_style: RunStyle,
+        out: &mut String,
+    ) {
+        out.push_str("<w:p>");
+        if !ppr_inner.is_empty() {
+            out.push_str("<w:pPr>");
+            out.push_str(ppr_inner);
+            out.push_str("</w:pPr>");
+        }
+        self.emit_inlines(children, base_style, out);
+        out.push_str("</w:p>\n");
+    }
+
+    fn emit_inlines(&mut self, nodes: &[Node], base_style: RunStyle, out: &mut String) {
+        let mut style = base_style;
+        for node in nodes {
+            match node {
+                Node::Text(t) => self.emit_styled_text_with_extras(&t.value, style, out),
+                Node::Strong(s) => {
+                    let next = RunStyle { bold: true, ..style };
+                    self.emit_inlines(&s.children, next, out);
+                }
+                Node::Emphasis(e) => {
+                    let next = RunStyle { italic: true, ..style };
+                    self.emit_inlines(&e.children, next, out);
+                }
+                Node::Delete(d) => {
+                    let next = RunStyle { strike: true, ..style };
+                    self.emit_inlines(&d.children, next, out);
+                }
+                Node::InlineCode(c) => {
+                    let next = RunStyle { inline_code: true, ..style };
+                    write_text_run(out, &next.to_rpr_inner(), &c.value);
+                }
+                Node::InlineMath(m) => self.emit_inline_math(&m.value, out),
+                Node::Break(_) => out.push_str("<w:r><w:br/></w:r>"),
+                Node::Link(link) => self.emit_hyperlink(&link.url, &link.children, style, out),
+                Node::LinkReference(lref) => {
+                    if let Some(url) = self.link_defs.get(&lref.identifier.to_ascii_lowercase()).cloned() {
+                        self.emit_hyperlink(&url, &lref.children, style, out);
+                    } else {
+                        self.emit_inlines(&lref.children, style, out);
+                    }
+                }
+                Node::Image(img) => self.emit_inline_image(&img.url, &img.alt, None, out),
+                Node::ImageReference(iref) => {
+                    if let Some(url) = self.link_defs.get(&iref.identifier.to_ascii_lowercase()).cloned() {
+                        self.emit_inline_image(&url, &iref.alt, None, out);
+                    }
+                }
+                Node::FootnoteReference(fref) => {
+                    self.emit_footnote_ref(&fref.identifier, out);
+                }
+                Node::Html(html) => {
+                    self.apply_inline_html(&html.value, &mut style, out);
+                }
+                _ => {
+                    if let Some(kids) = node.children() {
+                        self.emit_inlines(kids, style, out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 识别并渲染编辑器扩展行内语法：`==荧光高亮==`、`^上标^`、`:emoji:`。
+    fn emit_styled_text_with_extras(&self, text: &str, style: RunStyle, out: &mut String) {
+        let patterns = inline::find_patterns(text);
+        if patterns.is_empty() {
+            write_text_run(out, &style.to_rpr_inner(), text);
+            return;
+        }
+        let mut cursor = 0usize;
+        for pat in patterns {
+            let full_start = pat.open.start;
+            let full_end = pat.close.end;
+            if full_start < cursor || full_end > text.len() {
+                continue;
+            }
+            if full_start > cursor {
+                write_text_run(out, &style.to_rpr_inner(), &text[cursor..full_start]);
+            }
+            match pat.kind {
+                InlineKind::Highlight => {
+                    let inner = &text[pat.open.end..pat.close.start];
+                    let next = RunStyle {
+                        highlight_bg: Some("FEF08A"),
+                        ..style
+                    };
+                    write_text_run(out, &next.to_rpr_inner(), inner);
+                }
+                InlineKind::Sup => {
+                    let inner = &text[pat.open.end..pat.close.start];
+                    let next = RunStyle { sup: true, ..style };
+                    write_text_run(out, &next.to_rpr_inner(), inner);
+                }
+                InlineKind::Emoji => {
+                    if let Some(em) = pat.emoji {
+                        write_text_run(out, &style.to_rpr_inner(), em);
+                    } else {
+                        write_text_run(out, &style.to_rpr_inner(), &text[full_start..full_end]);
+                    }
+                }
+                _ => {
+                    write_text_run(out, &style.to_rpr_inner(), &text[full_start..full_end]);
+                }
+            }
+            cursor = full_end;
+        }
+        if cursor < text.len() {
+            write_text_run(out, &style.to_rpr_inner(), &text[cursor..]);
+        }
+    }
+
+    fn apply_inline_html(&mut self, raw: &str, style: &mut RunStyle, out: &mut String) {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("<br") {
+            out.push_str("<w:r><w:br/></w:r>");
+        } else if lower.starts_with("<img") {
+            if let Some(src) = extract_html_attr(trimmed, "src") {
+                let alt = extract_html_attr(trimmed, "alt").unwrap_or_default();
+                let want_px = html_img_width(trimmed, self.image_max_px);
+                self.emit_inline_image(&src, &alt, want_px, out);
+            }
+        } else if lower.starts_with("<u") && !lower.starts_with("</") {
+            style.underline = true;
+        } else if lower.starts_with("</u") {
+            style.underline = false;
+        } else if (lower.starts_with("<b") || lower.starts_with("<strong")) && !lower.starts_with("</") {
+            style.bold = true;
+        } else if lower.starts_with("</b") || lower.starts_with("</strong") {
+            style.bold = false;
+        } else if (lower.starts_with("<i") || lower.starts_with("<em")) && !lower.starts_with("</") {
+            style.italic = true;
+        } else if lower.starts_with("</i") || lower.starts_with("</em") {
+            style.italic = false;
+        } else if (lower.starts_with("<s") || lower.starts_with("<del")) && !lower.starts_with("<sub") && !lower.starts_with("<sup") && !lower.starts_with("</") {
+            style.strike = true;
+        } else if (lower.starts_with("</s") || lower.starts_with("</del")) && !lower.starts_with("</sub") && !lower.starts_with("</sup") {
+            style.strike = false;
+        } else if lower.starts_with("<sup") {
+            style.sup = true;
+        } else if lower.starts_with("</sup") {
+            style.sup = false;
+        } else if lower.starts_with("<sub") {
+            style.sub = true;
+        } else if lower.starts_with("</sub") {
+            style.sub = false;
+        } else if lower.starts_with("<mark") {
+            style.highlight_bg = Some("FEF08A");
+        } else if lower.starts_with("</mark") {
+            style.highlight_bg = None;
+        } else if lower.starts_with("<kbd") {
+            style.kbd = true;
+        } else if lower.starts_with("</kbd") {
+            style.kbd = false;
+        }
+    }
+
+    /// 文内锚点对应的标题书签：先按 slug 精确匹配（含 URL 解码后），再按标题文字或 slug 忽略大小写匹配。
+    fn heading_bookmark_for(&self, anchor: &str) -> Option<String> {
+        let decoded = crate::media::image_cache::percent_decode_utf8(anchor);
+        let candidates = [anchor.trim(), decoded.trim()];
+        self.headings
+            .iter()
+            .find(|h| candidates.iter().any(|a| h.slug == *a))
+            .or_else(|| {
+                self.headings.iter().find(|h| {
+                    candidates.iter().any(|a| {
+                        !a.is_empty() && (h.slug.eq_ignore_ascii_case(a) || h.title.eq_ignore_ascii_case(a))
+                    })
+                })
+            })
+            .map(|h| h.bookmark.clone())
+    }
+
+    fn emit_hyperlink(&mut self, url: &str, children: &[Node], style: RunStyle, out: &mut String) {
+        let trimmed = url.trim();
+        let link_style = RunStyle {
+            underline: true,
+            color: Some("2563EB"),
+            ..style
+        };
+        if let Some(anchor) = trimmed.strip_prefix('#') {
+            // 书签名是 `_Toc_N`，要先把锚点对到标题上；对不上的锚点在 Word 里点了没反应，干脆当普通文字
+            let Some(bookmark) = self.heading_bookmark_for(anchor) else {
+                self.emit_inlines(children, style, out);
+                return;
+            };
+            let safe_anchor = xml_escape(&bookmark);
+            let _ = write!(out, "<w:hyperlink w:anchor=\"{safe_anchor}\" w:history=\"1\">");
+            self.emit_inlines(children, link_style, out);
+            out.push_str("</w:hyperlink>");
+            return;
+        }
+        if trimmed.is_empty() {
+            self.emit_inlines(children, style, out);
+            return;
+        }
+        let rid = self.add_rel(DocRelationship {
+            id: String::new(),
+            rel_type: REL_HYPERLINK,
+            target: trimmed.to_string(),
+            external: true,
+        });
+        let _ = write!(out, "<w:hyperlink r:id=\"{rid}\" w:history=\"1\">");
+        self.emit_inlines(children, link_style, out);
+        out.push_str("</w:hyperlink>");
+    }
+
+    fn emit_inline_image(&mut self, src: &str, alt: &str, want_px: Option<f32>, out: &mut String) {
+        let in_fn = self.in_footnote;
+        let max_px = self.image_max_px;
+        let next_id_ref = if in_fn {
+            &mut self.next_footnote_rid
+        } else {
+            &mut self.next_rid
+        };
+        let mut new_rels = Vec::new();
+        let mut alloc = |mut r: DocRelationship| {
+            let id = format!("rId{}", *next_id_ref);
+            *next_id_ref += 1;
+            r.id = id.clone();
+            new_rels.push(r);
+            id
+        };
+        if let Some(drawing) = self.media.embed_image_src(src, alt, self.base_dir, max_px, want_px, &mut alloc) {
+            if in_fn {
+                self.footnote_rels.extend(new_rels);
+            } else {
+                self.rels.extend(new_rels);
+            }
+            let _ = write!(out, "<w:r>{drawing}</w:r>");
+        } else if !alt.is_empty() {
+            write_text_run(out, "<w:color w:val=\"6B7280\"/><w:i/>", &format!("[{alt}]"));
+        }
+    }
+
+    fn emit_footnote_ref(&mut self, ident: &str, out: &mut String) {
+        let key = ident.to_ascii_lowercase();
+        let id = if let Some(&existing) = self.assigned_footnotes.get(&key) {
+            existing
+        } else {
+            let id = self.next_footnote_id;
+            self.next_footnote_id += 1;
+            self.assigned_footnotes.insert(key.clone(), id);
+            let def_nodes = self.footnote_defs.get(&key).cloned().unwrap_or_default();
+            let mut fn_xml = String::new();
+            let prev_in_fn = self.in_footnote;
+            self.in_footnote = true;
+            if def_nodes.is_empty() {
+                fn_xml.push_str(
+                    "<w:p><w:pPr><w:pStyle w:val=\"FootnoteText\"/></w:pPr><w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteRef/></w:r></w:p>",
+                );
+            } else {
+                let mut first = true;
+                for n in &def_nodes {
+                    if let Node::Paragraph(p) = n {
+                        fn_xml.push_str("<w:p><w:pPr><w:pStyle w:val=\"FootnoteText\"/></w:pPr>");
+                        if first {
+                            first = false;
+                            fn_xml.push_str(
+                                "<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteRef/></w:r><w:r><w:t xml:space=\"preserve\"> </w:t></w:r>",
+                            );
+                        }
+                        self.emit_inlines(&p.children, RunStyle::default(), &mut fn_xml);
+                        fn_xml.push_str("</w:p>");
+                    }
+                }
+            }
+            self.in_footnote = prev_in_fn;
+            self.footnotes.push(FootnoteItem {
+                id,
+                paragraphs_xml: fn_xml,
+            });
+            id
+        };
+        let _ = write!(
+            out,
+            "<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteReference w:id=\"{id}\"/></w:r>"
+        );
+    }
+}
+
+fn alert_hex_colors(kind: AlertKind) -> (&'static str, &'static str) {
+    match kind {
+        AlertKind::Note => ("2563EB", "EFF6FF"),
+        AlertKind::Tip => ("16A34A", "F0FDF4"),
+        AlertKind::Important => ("7C3AED", "F5F3FF"),
+        AlertKind::Warning => ("D97706", "FFFBEB"),
+        AlertKind::Caution => ("DC2626", "FEF2F2"),
+    }
+}
+
+/// 识别 GitHub 提示块（如 `> [!TIP]\n> 正文` 或带自定义表情 `> [!TIP] 🚀\n> 正文`），
+/// 返回 `(提示块类型, 可选自定义 Emoji, 首段剥离标记后剩余的行内节点)`。
+fn detect_alert_blockquote(bq: &Blockquote) -> Option<(AlertKind, Option<String>, Vec<Node>)> {
+    let Node::Paragraph(first_p) = bq.children.first()? else {
+        return None;
+    };
+    let Node::Text(first_t) = first_p.children.first()? else {
+        return None;
+    };
+    let text = &first_t.value;
+    if !text.starts_with("[!") {
+        return None;
+    }
+    let close_bracket = text.find(']')?;
+    let kind = AlertKind::parse_tag(&text[..=close_bracket])?;
+    let after = &text[close_bracket + 1..];
+    if !matches!(after.chars().next(), Some(' ' | '\t' | '\n' | '\r') | None) {
+        return None;
+    }
+    let trimmed_inline = after.trim_start_matches([' ', '\t']);
+    let line_end = trimmed_inline.find('\n').unwrap_or(trimmed_inline.len());
+    let first_line_rest = trimmed_inline[..line_end].trim();
+    let (emoji, body_tail) = if !first_line_rest.is_empty() && crate::markdown::emoji::is_single_emoji(first_line_rest) {
+        let tail = trimmed_inline[line_end..]
+            .strip_prefix('\n')
+            .unwrap_or(&trimmed_inline[line_end..]);
+        (Some(first_line_rest.to_string()), tail)
+    } else {
+        let tail = after.strip_prefix('\n').unwrap_or(after.trim_start_matches([' ', '\t']));
+        (None, tail)
+    };
+
+    let mut remaining = Vec::new();
+    if !body_tail.is_empty() {
+        remaining.push(Node::Text(markdown::mdast::Text {
+            value: body_tail.to_string(),
+            position: None,
+        }));
+    }
+    // 若紧跟着是 Soft/Hard Break（例如 `[!TIP] 🚀  \n正文`），吞掉第一条紧接换行
+    let mut rest_iter = first_p.children[1..].iter().peekable();
+    if remaining.is_empty() && matches!(rest_iter.peek(), Some(Node::Break(_))) {
+        rest_iter.next();
+    }
+    remaining.extend(rest_iter.cloned());
+    Some((kind, emoji, remaining))
+}
+
+/// 按各列视觉字符权重分配列宽，确保总和严格等于表格宽度 `total_w`（`w:tblGrid` 与 `w:tcW` 零偏差）。
+fn compute_table_col_widths(rows: &[&Vec<Node>], col_count: usize, total_w: u32) -> Vec<u32> {
+    let mut weights = vec![4usize; col_count];
+    for row in rows {
+        for (c, cell) in row.iter().enumerate().take(col_count) {
+            let len: usize = plain_text_of(cell)
+                .chars()
+                .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                .sum();
+            weights[c] = weights[c].max(len.clamp(4, 48)).max(image_weight_of(cell));
+        }
+    }
+    let total_weight: usize = weights.iter().sum::<usize>().max(1);
+    let min_col = (total_w / (col_count as u32 * 2)).clamp(720, 1440);
+    let mut widths: Vec<u32> = weights
+        .iter()
+        .map(|&w| {
+            let share = ((total_w as u64) * (w as u64) / (total_weight as u64)) as u32;
+            share.max(min_col)
+        })
+        .collect();
+    // 归一化使列宽之和严格等于 total_w
+    let sum: u32 = widths.iter().sum();
+    if sum != total_w && sum > 0 {
+        let mut adjusted: Vec<u32> = widths
+            .iter()
+            .map(|&w| ((w as u64) * (total_w as u64) / (sum as u64)) as u32)
+            .collect();
+        let rem = total_w.saturating_sub(adjusted.iter().sum());
+        if let Some(last) = adjusted.last_mut() {
+            *last += rem;
+        }
+        widths = adjusted;
+    }
+    widths
+}
+
+/// 正文里图片的最大宽度（px）：版心宽度约 601px
+const BODY_IMAGE_MAX_PX: f32 = 600.0;
+/// 96 DPI 下 1px = 15 dxa
+const DXA_PER_PX: f32 = 15.0;
+/// 图片缩得再小也保留的宽度（px），避免层层缩进后变成 0
+const MIN_IMAGE_PX: f32 = 16.0;
+/// 表格单元格左右内边距之和（dxa），和 `tblCellMar` 一致
+const CELL_MARGIN_X_DXA: u32 = 130 * 2;
+/// 引用块 Quote 样式的左右缩进（dxa），和 `ooxml_parts` 里的样式一致
+const QUOTE_INSET_X_DXA: u32 = 240 + 120;
+/// 提示块单元格左右内边距 180 + 160，加上 3pt 左侧色条（dxa）
+const ALERT_INSET_X_DXA: u32 = 180 + 160 + 60;
+/// 提示块左侧 3pt 色条让表格右边缘超出版心的量（dxa，Word 2013+ 排版实测约 1.1pt）
+const ALERT_BAR_OVERHANG_DXA: u32 = 24;
+
+/// 列表第 `level` 层段落的左缩进（dxa）：编号定义（`ooxml_parts`）和图片限宽共用
+pub(super) fn list_indent_dxa(level: u32) -> u32 {
+    420 + level.min(8) * 360
+}
+
+/// 单元格里图片的最大宽度（px）：列宽减去左右内边距
+fn cell_image_max_px(col_w_dxa: u32) -> f32 {
+    (col_w_dxa.saturating_sub(CELL_MARGIN_X_DXA) as f32 / DXA_PER_PX).max(MIN_IMAGE_PX)
+}
+
+/// 单元格里有图片时，这一列分列宽时的权重：只看文字长度的话，只放图片的列会被分得最窄。
+/// 写了 `width` 的按宽度折算（约 10px 一份），没写的按中等宽度算
+fn image_weight_of(node: &Node) -> usize {
+    match node {
+        Node::Image(_) | Node::ImageReference(_) => 32,
+        Node::Html(h) if h.value.to_ascii_lowercase().contains("<img") => {
+            html_img_width(&h.value, BODY_IMAGE_MAX_PX)
+                .map_or(32, |w| ((w / 10.0) as usize).clamp(8, 48))
+        }
+        _ => node
+            .children()
+            .map(|kids| kids.iter().map(image_weight_of).max().unwrap_or(0))
+            .unwrap_or(0),
+    }
+}
+
+/// `<img width="320">` / `width="320px"` / `width="50%"` 解析成显示宽度（px）；百分比按容器宽度算
+fn html_img_width(tag: &str, container_px: f32) -> Option<f32> {
+    let raw = extract_html_attr(tag, "width")?;
+    let raw = raw.trim();
+    let px = if let Some(pct) = raw.strip_suffix('%') {
+        pct.trim().parse::<f32>().ok()? / 100.0 * container_px
+    } else {
+        raw.trim_end_matches("px").trim().parse::<f32>().ok()?
+    };
+    (px.is_finite() && px > 0.0).then_some(px)
+}
+
+fn plain_text_of(node: &Node) -> String {
+    match node {
+        Node::Text(t) => t.value.clone(),
+        Node::InlineCode(c) => c.value.clone(),
+        Node::InlineMath(m) => m.value.clone(),
+        Node::Math(m) => m.value.clone(),
+        Node::Code(c) => c.value.clone(),
+        _ => node
+            .children()
+            .map(|kids| kids.iter().map(plain_text_of).collect::<String>())
+            .unwrap_or_default(),
+    }
+}
+
+fn extract_html_attr(tag: &str, attr: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{attr}={quote}");
+        let lower_tag = tag.to_ascii_lowercase();
+        if let Some(at) = lower_tag.find(&needle) {
+            let val_start = at + needle.len();
+            if let Some(end_rel) = tag[val_start..].find(quote) {
+                return Some(tag[val_start..val_start + end_rel].to_string());
+            }
+        }
+    }
+    None
+}

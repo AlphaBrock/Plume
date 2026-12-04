@@ -1,0 +1,330 @@
+//! 顶部透明标题栏（含主页视图/排序与搜索按钮、17px 窗口控制钮）与居中格式工具栏。
+
+use super::super::*;
+
+impl MarkdownWorkspace {
+    // ---- 顶栏界面渲染 ----
+
+    /// 顶栏只有一行（全透明标题栏 + 简洁右侧图标按钮 + 等比例窗口控制按钮）：
+    /// 左边主页入口、侧栏开关与当前文档标题；右边仅保留 `+`、`🔍`、`…` 三个极简图标按钮与放大的最小化/最大化/关闭按钮。
+    pub(in crate::workspace) fn render_top_bar(
+        &self,
+        pal: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let locale = Self::locale(cx);
+        let title = if self.show_home {
+            if self.home_settings_open {
+                locale.text("settings_title").to_string()
+            } else {
+                let folder_suffix = self
+                    .home_browse_dir
+                    .as_ref()
+                    .or(self.folder_root.as_ref())
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str());
+                match folder_suffix {
+                    Some(name) => format!("{}  ·  {name}", locale.text("home_title")),
+                    None => locale.text("home_title").to_string(),
+                }
+            }
+        } else {
+            String::new()
+        };
+        let workspace_name = self
+            .folder_root
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        let top_icon = |path: &'static str, color: Hsla| {
+            Icon::default()
+                .path(path)
+                .size(px(17.5))
+                .flex_shrink_0()
+                .text_color(color)
+        };
+
+        let left = h_flex()
+            .min_w_0()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                h_flex().occlude().child(
+                    Button::new("btn-toggle-home")
+                        .ghost()
+                        .w(px(32.))
+                        .h(px(30.))
+                        .p_0()
+                        .selected(self.show_home)
+                        .tooltip(locale.text("tip_home"))
+                        .child(top_icon(
+                            "icons/house.svg",
+                            if self.show_home { pal.accent } else { pal.text },
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.show_home && this.home_settings_open {
+                                this.close_settings_page(cx);
+                            } else {
+                                let next = !this.show_home;
+                                this.toggle_home_page(next, window, cx);
+                            }
+                        })),
+                ),
+            )
+            // 侧栏开着时收起按钮在侧栏里，这里只在收起后给一个展开入口
+            .when(!self.show_home && !self.prefs.sidebar_open, |d| {
+                d.child(
+                    h_flex().occlude().child(
+                        Button::new("btn-toggle-sidebar")
+                            .ghost()
+                            .w(px(32.))
+                            .h(px(30.))
+                            .p_0()
+                            .tooltip(locale.text("tip_sidebar"))
+                            .child(top_icon("icons/panel-left-open.svg", pal.text))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_sidebar_open(true, cx);
+                            })),
+                    ),
+                )
+            })
+            .when(self.show_home, |d| {
+                d.child(
+                    div()
+                        .pl(px(4.))
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text)
+                        .child(title),
+                )
+            })
+            .when_some(workspace_name.filter(|_| !self.show_home), |d, name| {
+                let key = menu_key("workspace-switch", 0);
+                let open = self.app_menu_key() == Some(key);
+                d.child(
+                    h_flex().occlude().child(self.menu_trigger(
+                        key,
+                        tool_tip(
+                            tool_cell("btn-workspace-switch", pal, open)
+                                .gap(px(4.))
+                                .px(px(8.))
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .child(div().max_w(px(260.)).truncate().child(name))
+                                .child(
+                                    Icon::default()
+                                        .path("icons/chevron-down.svg")
+                                        .size(px(13.))
+                                        .text_color(pal.text_dimmed),
+                                ),
+                            locale.text("tab_workspace_tip"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let entries = this.workspace_switch_menu(cx);
+                            this.toggle_trigger_menu(key, Anchor::TopLeft, entries, cx);
+                        })),
+                    )),
+                )
+            })
+            .when(!self.show_home && self.mode == EditorViewMode::SourceCode, |d| {
+                d.child(
+                    Tag::custom(pal.accent.opacity(0.12), pal.accent, transparent_black())
+                        .xsmall()
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .px(px(7.))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(locale.text("source_mode")),
+                )
+            });
+
+        let more_popover = self.render_more_popover(pal, locale, cx);
+
+        // 主页顶栏右侧「视图与排序」整合浮层（设置页不显示）
+        let home_view_popover = (self.show_home && !self.home_settings_open).then(|| {
+            let cur_grid = self.prefs.home_grid;
+            self.menu_trigger(
+                menu_key("home-view", 0),
+                Button::new("btn-home-view")
+                .ghost()
+                .w(px(32.))
+                .h(px(30.))
+                .p_0()
+                .tooltip(locale.text("tip_home_view"))
+                .child(top_icon(
+                    if cur_grid {
+                        "icons/layout-grid.svg"
+                    } else {
+                        "icons/list.svg"
+                    },
+                    pal.text,
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let entries = this.home_view_menu(cx);
+                    this.toggle_trigger_menu(menu_key("home-view", 0), Anchor::TopRight, entries, cx);
+                })),
+            )
+        });
+
+        let home_search_active =
+            self.home_search_open || !self.home_search_input.read(cx).value().trim().is_empty();
+
+        // 顶部右侧极简图标按钮：主页为 `+` / `⊞` / `🔍` / `…`，文档页为 `+` / `🔍` / `…`
+        let right = h_flex()
+            .occlude()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(4.))
+            .pr(px(8.))
+            .child(
+                Button::new("btn-top-new")
+                    .ghost()
+                    .w(px(32.))
+                    .h(px(30.))
+                    .p_0()
+                    .tooltip(locale.text("tip_new_doc"))
+                    .child(top_icon("icons/plus.svg", pal.text))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.new_file_immediate(window, cx);
+                    })),
+            )
+            .when_some(home_view_popover, |d, pop| d.child(pop))
+            .when(self.show_home && !self.home_settings_open, |d| {
+                d.child(
+                    Button::new("btn-home-search")
+                        .ghost()
+                        .w(px(32.))
+                        .h(px(30.))
+                        .p_0()
+                        .selected(home_search_active)
+                        .tooltip(locale.text("tip_home_search"))
+                        .child(top_icon(
+                            "icons/search.svg",
+                            if home_search_active {
+                                pal.accent
+                            } else {
+                                pal.text
+                            },
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_home_search(window, cx);
+                        })),
+                )
+            })
+            .when(!self.show_home, |d| {
+                d.child(
+                    Button::new("btn-find")
+                        .ghost()
+                        .w(px(32.))
+                        .h(px(30.))
+                        .p_0()
+                        .selected(self.find_open)
+                        .tooltip(locale.text("tip_find"))
+                        .child(top_icon(
+                            "icons/search.svg",
+                            if self.find_open { pal.accent } else { pal.text },
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_find_bar(window, cx);
+                        })),
+                )
+            })
+            .child(more_popover)
+            .child(Separator::vertical().h(px(16.)).ml(px(6.)));
+
+        // 右上角系统窗口控制按钮（最小化 / 最大化-还原 / 关闭）：图标同步放大至 17px，
+        // 同时补齐与 gpui-kit TitleBar 对齐的按下态与拖拽抑制选区保护。
+        let is_maximized = window.is_maximized();
+        let hover_bg = cx.theme().secondary_hover;
+        let active_bg = cx.theme().secondary_active;
+        let danger_bg = cx.theme().danger;
+        let danger_active_bg = cx.theme().danger_active;
+        let danger_fg = cx.theme().danger_foreground;
+        let win_controls = h_flex()
+            .flex_shrink_0()
+            .h_full()
+            .items_center()
+            .child(
+                div()
+                    .id("win-ctl-min")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(44.))
+                    .h_full()
+                    .text_color(pal.text)
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
+                    .window_control_area(WindowControlArea::Min)
+                    .child(lucide_icon("icons/window-minimize.svg").size(px(17.))),
+            )
+            .child(
+                div()
+                    .id("win-ctl-max")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(44.))
+                    .h_full()
+                    .text_color(pal.text)
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
+                    .window_control_area(WindowControlArea::Max)
+                    .child(
+                        lucide_icon(if is_maximized {
+                            "icons/window-restore.svg"
+                        } else {
+                            "icons/window-maximize.svg"
+                        })
+                        .size(px(17.)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("win-ctl-close")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(46.))
+                    .h_full()
+                    .text_color(pal.text)
+                    .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
+                    .active(move |s| s.bg(danger_active_bg).text_color(danger_fg))
+                    .window_control_area(WindowControlArea::Close)
+                    .child(lucide_icon("icons/window-close.svg").size(px(17.))),
+            );
+
+        h_flex()
+            .id("custom-title-bar")
+            .flex_shrink_0()
+            .w_full()
+            .h(px(38.))
+            .items_center()
+            .justify_between()
+            .bg(transparent_black())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                // 对齐 gpui-kit TitleBar：Windows 标题栏命中拖拽会吞掉 mouse_up，必须抑制文本选区
+                GlobalState::suppress_text_selection(cx);
+            })
+            .child(
+                h_flex()
+                    .id("title-bar-drag")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .pl(px(12.))
+                    .items_center()
+                    .justify_between()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(left)
+                    .child(right),
+            )
+            .child(win_controls)
+    }
+
+}

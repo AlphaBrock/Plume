@@ -1,0 +1,418 @@
+//! 行内 Markdown 以源码为准：用 markdown-rs 解析出显示文本、样式、原子（图片、公式、上下标、脚注编号）
+//! 和“显示偏移 ↔ 源码偏移”对照表。光标所在的元素露出语法符号，其余元素隐藏符号。
+//!
+//! 源码里的一个字节要么原样显示（exact，逐字节对应），要么被隐藏（语法符号），要么折成一个显示单元
+//! （opaque：转义 `\*`、实体 `&copy;`、图片、公式、硬换行）。
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use markdown::mdast::Node;
+use markdown::{ParseOptions, to_mdast};
+
+/// 原子（图片、公式、上下标、脚注编号）在显示文本里的占位符，和 editor_host 一致占 3 字节。
+pub const ATOM_CHAR: char = '\u{FFFC}';
+pub const ATOM_LEN: usize = 3;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub underline: bool,
+    pub highlight: bool,
+    pub link: Option<String>,
+    /// 露出的语法符号
+    pub marker: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Atom {
+    Image {
+        alt: String,
+        url: String,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
+    Math {
+        tex: String,
+    },
+    Sup {
+        text: String,
+    },
+    Sub {
+        text: String,
+    },
+    FootnoteRef {
+        label: String,
+        number: usize,
+    },
+}
+
+impl Atom {
+    /// 统计、搜索、大纲里用的文字
+    pub fn plain(&self) -> String {
+        match self {
+            Atom::Image { alt, .. } => alt.clone(),
+            Atom::Math { tex } => tex.clone(),
+            Atom::Sup { text } | Atom::Sub { text } => text.clone(),
+            Atom::FootnoteRef { number, .. } => number.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Strong,
+    Emphasis,
+    Delete,
+    Code,
+    Link,
+    Image,
+    Math,
+    Highlight,
+    Sup,
+    Sub,
+    /// `<u>`、`<kbd>`、`<b>` 这类成对 HTML 标签
+    HtmlPair,
+    FootnoteRef,
+    Break,
+    Comment,
+    Emoji,
+}
+
+impl Kind {
+    /// 拆段落、删除时可以在中间断开、两边各补符号的元素
+    fn splittable(self) -> bool {
+        matches!(
+            self,
+            Kind::Strong
+                | Kind::Emphasis
+                | Kind::Delete
+                | Kind::Code
+                | Kind::Link
+                | Kind::Highlight
+                | Kind::HtmlPair
+                | Kind::Sup
+                | Kind::Sub
+        )
+    }
+
+    /// 两段拼接时首尾相同的符号可以合并
+    fn mergeable(self) -> bool {
+        matches!(
+            self,
+            Kind::Strong | Kind::Emphasis | Kind::Delete | Kind::Highlight | Kind::HtmlPair
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Elem {
+    pub kind: Kind,
+    /// 整个元素的源码范围
+    pub src: Range<usize>,
+    /// 内容范围（不含两侧符号）；原子元素等于整个范围
+    pub inner: Range<usize>,
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub alt: Option<String>,
+    /// 引用式链接/图片的标签
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Seg {
+    disp: Range<usize>,
+    src: Range<usize>,
+    exact: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InlineView {
+    pub display: String,
+    pub runs: Vec<(Range<usize>, Style)>,
+    /// (显示偏移, 原子)，按偏移排序
+    pub atoms: Vec<(usize, Atom)>,
+    /// 所有元素，按源码起点排序
+    pub elems: Vec<Elem>,
+    segs: Vec<Seg>,
+    src_len: usize,
+}
+
+/// 只解析行内：关掉会把段落变成别的块的构造，保留定义（引用式链接、脚注靠它解析）
+fn inline_options() -> ParseOptions {
+    let mut opts = ParseOptions::gfm();
+    let c = &mut opts.constructs;
+    c.heading_atx = false;
+    c.heading_setext = false;
+    c.list_item = false;
+    c.block_quote = false;
+    c.code_indented = false;
+    c.code_fenced = false;
+    c.thematic_break = false;
+    c.html_flow = false;
+    c.gfm_table = false;
+    c.gfm_task_list_item = false;
+    c.math_flow = false;
+    c.math_text = true;
+    c.frontmatter = false;
+    opts
+}
+
+fn pos(node: &Node) -> Option<Range<usize>> {
+    node.position().map(|p| p.start.offset..p.end.offset)
+}
+
+/// 定义里的脚注按出现顺序编号
+fn footnote_numbers(defs: &str) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for line in defs.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("[^") {
+            if let Some(end) = rest.find("]:") {
+                let label = rest[..end].to_lowercase();
+                let n = map.len() + 1;
+                map.entry(label).or_insert(n);
+            }
+        }
+    }
+    map
+}
+
+/// 脚注定义在正文里显示的编号（和引用处的上标一致）
+pub fn footnote_number(defs: &str, label: &str) -> Option<usize> {
+    footnote_numbers(defs).get(&label.to_lowercase()).copied()
+}
+
+const FORMAT_TAGS: &[&str] = &[
+    "b", "strong", "i", "em", "s", "del", "strike", "u", "ins", "mark", "kbd", "sup", "sub", "code",
+];
+
+/// `<tag ...>` → 小写标签名（只认格式标签）
+fn open_tag(html: &str) -> Option<String> {
+    let rest = html.strip_prefix('<')?;
+    if rest.starts_with('/') || rest.starts_with('!') {
+        return None;
+    }
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if !html.ends_with('>') || html.ends_with("/>") {
+        return None;
+    }
+    FORMAT_TAGS.contains(&name.as_str()).then_some(name)
+}
+
+fn is_close_tag(html: &str, name: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.trim_end_matches('>').trim() == format!("</{name}")
+}
+
+fn is_br(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.starts_with("<br") && lower[3..].trim_start_matches(['/', ' ']).starts_with('>')
+}
+
+pub fn html_attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(name) {
+        let at = from + i;
+        let before_ok = at > 0 && lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let rest = lower[at + name.len()..].trim_start();
+        if before_ok && rest.starts_with('=') {
+            let vstart = tag.len() - rest.len() + 1;
+            let v = tag[vstart..].trim_start();
+            let v_off = tag.len() - v.len();
+            return Some(match v.chars().next() {
+                Some(q @ ('"' | '\'')) => {
+                    let end = tag[v_off + 1..].find(q).map_or(tag.len(), |e| v_off + 1 + e);
+                    tag[v_off + 1..end].to_string()
+                }
+                _ => tag[v_off..]
+                    .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
+        from = at + name.len();
+    }
+    None
+}
+
+
+mod builder;
+mod ops;
+mod scan;
+#[cfg(test)]
+mod tests;
+
+pub use ops::{delete, link_dest, merge, slice, split, unwrap_kind, wrap_range};
+pub(crate) use scan::find_patterns;
+use builder::Builder;
+use scan::{Piece, align};
+
+/// 解析行内源码。`defs` 是文档里的链接定义和脚注定义原文，`reveal` 是光标的源码偏移，
+/// `focused` 表示光标在这一段里（软换行显示成换行）。
+pub fn build(src: &str, defs: &str, reveal: Option<usize>, focused: bool) -> InlineView {
+    let mut b = Builder {
+        src,
+        reveal,
+        focused,
+        fn_numbers: footnote_numbers(defs),
+        defs_map: HashMap::new(),
+        view: InlineView {
+            src_len: src.len(),
+            ..Default::default()
+        },
+        cursor: 0,
+    };
+    if !src.is_empty() {
+        let text = if defs.is_empty() {
+            src.to_string()
+        } else {
+            format!("{src}\n\n{defs}")
+        };
+        if let Ok(root) = to_mdast(&text, &inline_options()) {
+            let kids = root.children().cloned().unwrap_or_default();
+            for k in &kids {
+                if let Node::Definition(d) = k {
+                    b.defs_map
+                        .entry(d.identifier.to_lowercase())
+                        .or_insert((d.url.clone(), d.title.clone()));
+                }
+            }
+            let plain = Style::default();
+            for k in &kids {
+                let Some(r) = pos(k) else { continue };
+                if r.end > src.len() {
+                    break;
+                }
+                if let Node::Paragraph(p) = k {
+                    b.children(&p.children, &plain);
+                }
+            }
+        }
+    }
+    let end = src.len();
+    b.gap_to(end, &Style::default());
+    let mut view = b.view;
+    view.elems.sort_by_key(|e| (e.src.start, std::cmp::Reverse(e.src.end)));
+    view
+}
+
+impl InlineView {
+    /// 显示偏移 → 源码偏移。落在被隐藏的符号两侧时，`right` 为假取靠前的位置（符号之前/内容之内），
+    /// 为真取靠后的位置。
+    pub fn to_src(&self, d: usize, right: bool) -> usize {
+        let mut best: Option<usize> = None;
+        let mut take = |v: usize| {
+            best = Some(match best {
+                None => v,
+                Some(b) if right => b.max(v),
+                Some(b) => b.min(v),
+            });
+        };
+        // 开头和结尾在所有元素之外：在段落末尾接着打字不会落进加粗、代码里
+        if d >= self.display.len() {
+            return self.src_len;
+        }
+        if d == 0 {
+            return 0;
+        }
+        for seg in &self.segs {
+            if seg.disp.start < d && d < seg.disp.end {
+                if seg.exact {
+                    return seg.src.start + (d - seg.disp.start);
+                }
+                take(if right { seg.src.end } else { seg.src.start });
+            }
+            if seg.disp.end == d {
+                take(seg.src.end);
+            }
+            if seg.disp.start == d {
+                take(seg.src.start);
+            }
+        }
+        best.unwrap_or(if right { self.src_len } else { 0 })
+    }
+
+    /// 源码偏移 → 显示偏移。被隐藏的源码落到相邻显示位置。
+    pub fn to_disp(&self, s: usize) -> usize {
+        let mut last_end = 0;
+        for seg in &self.segs {
+            if seg.src.start <= s && s <= seg.src.end && !(seg.src.is_empty() && s != seg.src.start) {
+                if seg.exact {
+                    return seg.disp.start + (s - seg.src.start);
+                }
+                if s == seg.src.end && !seg.src.is_empty() {
+                    return seg.disp.end;
+                }
+                return seg.disp.start;
+            }
+            if seg.src.end <= s {
+                last_end = seg.disp.end;
+            }
+        }
+        last_end.min(self.display.len())
+    }
+
+    /// 显示范围内每个字都有某种样式
+    pub fn all_have(&self, range: Range<usize>, f: impl Fn(&Style) -> bool) -> bool {
+        if range.is_empty() {
+            return false;
+        }
+        let mut covered = range.start;
+        for (r, s) in &self.runs {
+            if r.end <= range.start || r.start >= range.end {
+                continue;
+            }
+            if r.start > covered || !(f(s) || s.marker) {
+                return false;
+            }
+            covered = covered.max(r.end);
+        }
+        covered >= range.end
+    }
+
+    pub fn any_have(&self, range: Range<usize>, f: impl Fn(&Style) -> bool) -> bool {
+        self.runs
+            .iter()
+            .any(|(r, s)| r.start < range.end && range.start < r.end && f(s))
+    }
+
+    /// 显示文字里的原子换成文字（大纲、统计、搜索用）
+    pub fn plain(&self) -> String {
+        let mut out = String::new();
+        let mut last = 0;
+        for (at, atom) in &self.atoms {
+            out.push_str(&self.display[last..*at]);
+            out.push_str(&atom.plain());
+            last = at + ATOM_LEN;
+        }
+        out.push_str(&self.display[last.min(self.display.len())..]);
+        out
+    }
+
+    /// 判断显示偏移 `d` 是否落在零源码宽度的合成预览片段内（例如露出图片源码后附加的换行与图片预览原子）。
+    pub fn is_synthetic_offset(&self, d: usize) -> bool {
+        if d == 0 {
+            return false;
+        }
+        let touches_real = self
+            .segs
+            .iter()
+            .any(|s| !s.src.is_empty() && s.disp.start <= d && d <= s.disp.end);
+        !touches_real
+            && self
+                .segs
+                .iter()
+                .any(|s| s.src.is_empty() && s.disp.start <= d && d <= s.disp.end)
+    }
+}
+

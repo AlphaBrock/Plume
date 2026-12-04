@@ -1,0 +1,228 @@
+//! 图片编解码（PNG/光栅图缩放/SVG 2× 光栅化/data: URI 解码与矢量占位图）。
+
+use std::io::Cursor;
+use std::sync::{Arc, OnceLock};
+
+use gpui_kit::RenderImage;
+use image::{Frame, RgbaImage};
+use resvg::usvg;
+use tiny_skia::{Pixmap, Transform};
+
+use super::*;
+
+pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let img = RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "invalid RGBA buffer".to_string())?;
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+pub fn rgba_to_render_image(rgba: &[u8], width: u32, height: u32) -> Option<Arc<RenderImage>> {
+    // GPUI 的 RenderImage 像素格式为 BGRA，交换 R/B 通道
+    let mut bgra = rgba.to_vec();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let img = RgbaImage::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
+}
+
+fn looks_like_svg(bytes: &[u8], hint: Option<&str>) -> bool {
+    if hint.is_some_and(|h| {
+        h.to_ascii_lowercase().contains("svg") || h.to_ascii_lowercase().ends_with(".svg")
+    }) {
+        return true;
+    }
+    let prefix = bytes
+        .iter()
+        .copied()
+        .take(512)
+        .collect::<Vec<_>>();
+    let s = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
+    s.contains("<svg")
+}
+
+/// 使用 `resvg` 将 SVG 字节流光栅化为高清 `CachedImage`（含 `RenderImage` 与 PNG/RGBA 像素），返回 `(CachedImage, logical_w, logical_h)`。
+pub fn rasterize_svg_bytes(
+    svg_bytes: &[u8],
+    max_width: f32,
+    scale: f32,
+) -> Result<(CachedImage, f32, f32), String> {
+    let options = usvg::Options {
+        fontdb: system_fontdb().clone(),
+        font_family: platform::UI_FONT.to_string(),
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(svg_bytes, &options).map_err(|e| e.to_string())?;
+    let raw_w = tree.size().width().max(1.0);
+    let raw_h = tree.size().height().max(1.0);
+    let fit = if raw_w > max_width {
+        max_width / raw_w
+    } else {
+        1.0
+    };
+    let logical_w = (raw_w * fit).max(1.0);
+    let logical_h = (raw_h * fit).max(1.0);
+    let px_w = ((logical_w * scale).round() as u32).clamp(1, 3200);
+    let px_h = ((logical_h * scale).round() as u32).clamp(1, 3200);
+    let mut pixmap = Pixmap::new(px_w, px_h).ok_or_else(|| "invalid svg dimensions".to_string())?;
+    let sx = px_w as f32 / raw_w;
+    let sy = px_h as f32 / raw_h;
+    resvg::render(&tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
+
+    // tiny-skia 输出预乘 RGBA，反预乘后得到标准直通 RGBA
+    let mut rgba = Vec::with_capacity((px_w as usize) * (px_h as usize) * 4);
+    for pixel in pixmap.pixels() {
+        let c = pixel.demultiply();
+        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    let render_image =
+        rgba_to_render_image(&rgba, px_w, px_h).ok_or_else(|| "RenderImage failed".to_string())?;
+    Ok((
+        CachedImage {
+            render_image,
+            width: px_w,
+            height: px_h,
+        },
+        logical_w,
+        logical_h,
+    ))
+}
+
+/// 按编辑区清晰度与像素预算计算光栅图的目标解码尺寸：
+/// - 普通阅读列 704px、宽屏 984px，宽度上限 1600px 在 HiDPI 下仍保持锐利且显示宽度与原图一致；
+/// - 同时限制高度与总像素数，防止超长或超高分辨率截图单张占用数十 MB。
+pub(super) fn scaled_decode_dims(width: u32, height: u32) -> Option<(u32, u32)> {
+    let mut scale = 1.0f64;
+    if width > MAX_DECODE_WIDTH {
+        scale = scale.min(f64::from(MAX_DECODE_WIDTH) / f64::from(width));
+    }
+    if height > MAX_DECODE_HEIGHT {
+        scale = scale.min(f64::from(MAX_DECODE_HEIGHT) / f64::from(height));
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_DECODE_PIXELS {
+        scale = scale.min((MAX_DECODE_PIXELS as f64 / pixels as f64).sqrt());
+    }
+    if scale >= 1.0 {
+        return None;
+    }
+    let tw = ((f64::from(width) * scale).round() as u32).max(1);
+    let th = ((f64::from(height) * scale).round() as u32).max(1);
+    Some((tw, th))
+}
+
+/// 将任意支持的图片字节流（PNG/JPEG/GIF/WebP/BMP/ICO/SVG）解码为 `CachedImage`。
+pub fn decode_image_bytes(bytes: &[u8], hint: Option<&str>) -> Result<CachedImage, String> {
+    if bytes.is_empty() {
+        return Err("empty image data".to_string());
+    }
+    if looks_like_svg(bytes, hint) {
+        let (img, _, _) = rasterize_svg_bytes(bytes, 760.0, 2.0)?;
+        return Ok(img);
+    }
+
+    let mut dyn_img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    // 限制极端分辨率图片内存占用，同时保持清晰度
+    if let Some((tw, th)) = scaled_decode_dims(dyn_img.width(), dyn_img.height()) {
+        dyn_img = dyn_img.thumbnail(tw, th);
+    }
+    let rgba_img = dyn_img.to_rgba8();
+    let (w, h) = (rgba_img.width(), rgba_img.height());
+    let rgba_bytes = rgba_img.into_raw();
+    let render_image =
+        rgba_to_render_image(&rgba_bytes, w, h).ok_or_else(|| "RenderImage failed".to_string())?;
+
+    Ok(CachedImage {
+        render_image,
+        width: w,
+        height: h,
+    })
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn decode_data_uri(uri: &str) -> Result<CachedImage, String> {
+    let rest = uri.strip_prefix("data:").ok_or("not a data URI")?;
+    let (meta, payload) = rest.split_once(',').ok_or("malformed data URI")?;
+    let is_base64 = meta
+        .split(';')
+        .any(|p| p.trim().eq_ignore_ascii_case("base64"));
+    let mime = meta.split(';').next().unwrap_or("").trim();
+    let bytes = if is_base64 {
+        decode_base64(payload).ok_or("invalid base64 image")?
+    } else {
+        percent_decode_utf8(payload).into_bytes()
+    };
+    decode_image_bytes(&bytes, Some(mime))
+}
+
+fn render_badge_svg(svg: &str, w: u32, h: u32) -> Arc<RenderImage> {
+    if let Ok((cached, _, _)) = rasterize_svg_bytes(svg.as_bytes(), w as f32, 1.0) {
+        return cached.render_image;
+    }
+    let rgba = vec![235u8; (w as usize) * (h as usize) * 4];
+    rgba_to_render_image(&rgba, w, h).expect("fallback badge")
+}
+
+/// 清晰的“图片加载中”占位卡片（质数尺寸 163×37，确保真实图片就绪后必触发布局更新）。
+pub(super) fn loading_placeholder_image() -> Arc<RenderImage> {
+    static IMG: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    IMG.get_or_init(|| {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="163" height="37" viewBox="0 0 163 37">
+  <rect x="0.5" y="0.5" width="162" height="36" rx="7" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="12" y="10" width="16" height="16" rx="3" fill="none" stroke="#64748b" stroke-width="1.4"/>
+  <circle cx="17" cy="15" r="1.6" fill="#64748b"/>
+  <path d="M13 24 L18 19 L21 22 L24 18 L27 24" fill="none" stroke="#64748b" stroke-width="1.3" stroke-linejoin="round"/>
+  <text x="36" y="23" font-size="12" fill="#475569">Loading image...</text>
+</svg>"##;
+        render_badge_svg(svg, 163, 37)
+    })
+    .clone()
+}
+
+/// 清晰的“图片加载失败”占位卡片（尺寸 181×39，点击图片后可点“重新加载”重试）。
+pub(super) fn error_placeholder_image() -> Arc<RenderImage> {
+    static IMG: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    IMG.get_or_init(|| {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="181" height="39" viewBox="0 0 181 39">
+  <rect x="0.5" y="0.5" width="180" height="38" rx="7" fill="#fef2f2" stroke="#fca5a5" stroke-width="1"/>
+  <circle cx="20" cy="19.5" r="8" fill="none" stroke="#dc2626" stroke-width="1.5"/>
+  <path d="M17 16.5 L23 22.5 M23 16.5 L17 22.5" stroke="#dc2626" stroke-width="1.5" stroke-linecap="round"/>
+  <text x="36" y="24" font-size="12" fill="#b91c1c">Image load failed</text>
+</svg>"##;
+        render_badge_svg(svg, 181, 39)
+    })
+    .clone()
+}
+

@@ -1,0 +1,549 @@
+//! 模态弹窗（通用确认 AlertDialog、表格/链接/网络图片弹窗）与浮层外点关闭防抖。
+
+use super::super::*;
+
+impl MarkdownWorkspace {
+    /// 通用弹窗底部「取消 / 确定」操作栏（使用 `gpui-kit` 原生 `DialogFooter` + `Button`）。
+    /// `gpui-kit` 的普通 `Dialog` 不会根据 `button_props` 渲染按钮，故由所有表单弹窗统一复用此方法。
+    pub(in crate::workspace) fn dialog_action_footer(
+        id_prefix: &'static str,
+        cancel: &'static str,
+        ok: &'static str,
+        danger: bool,
+        submit: Rc<dyn Fn(&mut Window, &mut App) -> bool>,
+    ) -> DialogFooter {
+        let ok_btn = action_button(gpui_kit::SharedString::from(format!("{id_prefix}-ok")))
+            .label(ok);
+        let ok_btn = if danger { ok_btn.danger() } else { ok_btn.primary() };
+        DialogFooter::new()
+            .font(theme::ui_font())
+            .w_full()
+            .justify_end()
+            .gap_2()
+            .child(
+                action_button(gpui_kit::SharedString::from(format!("{id_prefix}-cancel")))
+                    .outline()
+                    .label(cancel)
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            )
+            .child(ok_btn.on_click(move |_, window, cx| {
+                if submit(window, cx) {
+                    window.close_dialog(cx);
+                }
+            }))
+    }
+
+    pub(in crate::workspace) fn open_confirm_alert_dialog<F>(
+        title: String,
+        desc: &'static str,
+        build_footer: F,
+        window: &mut Window,
+        cx: &mut App,
+    ) where
+        F: Fn(DialogFooter, &mut Window, &mut App) -> DialogFooter + 'static,
+    {
+        let build_footer = Rc::new(build_footer);
+        window.open_alert_dialog(cx, move |alert, window, cx| {
+            let dark = theme::is_dark(cx);
+            let border_c = rgba(if dark { 0xffffff1a } else { 0x0f172a14 });
+            let footer = build_footer(
+                DialogFooter::new()
+                    .font(theme::ui_font())
+                    .w_full()
+                    .items_center()
+                    .px(px(24.))
+                    .pt(px(20.))
+                    .pb(px(24.)),
+                window,
+                cx,
+            );
+            let title = title.clone();
+            alert
+                .close_button(false)
+                .keyboard(true)
+                .centered()
+                .width(px(420.))
+                .p_0()
+                .gap_0()
+                .rounded(px(12.))
+                .bg(cx.theme().popover)
+                .border_color(border_c)
+                .overflow_hidden()
+                .content(move |content, _, cx| {
+                    let pal = theme::palette(cx);
+                    content.child(
+                        v_flex()
+                            .font(theme::ui_font())
+                            .w_full()
+                            .gap(px(8.))
+                            .px(px(24.))
+                            .pt(px(24.))
+                            .child(
+                                DialogTitle::new()
+                                    .text_size(px(16.))
+                                    .line_height(px(24.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(title.clone()),
+                            )
+                            .child(
+                                DialogDescription::new()
+                                    .text_size(px(13.5))
+                                    .line_height(px(21.))
+                                    .text_color(pal.text_muted)
+                                    .child(desc),
+                            ),
+                    )
+                })
+                .footer(footer)
+        });
+    }
+
+    /// `Ctrl+T` 插入表格弹窗（支持列数/行数输入与快捷网格点选）。
+    pub(in crate::workspace) fn open_table_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_home {
+            return;
+        }
+        self.close_transient_overlays();
+        let locale = Self::locale(cx);
+        let cols_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("3")
+                .validate(|t, _| t.chars().all(|c| c.is_ascii_digit()))
+        });
+        let rows_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("4")
+                .validate(|t, _| t.chars().all(|c| c.is_ascii_digit()))
+        });
+        let focus_guard = Rc::new(Cell::new(true));
+        let hover_cell: Rc<Cell<Option<(usize, usize)>>> = Rc::new(Cell::new(None));
+        let weak = cx.entity().downgrade();
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus_guard.replace(false) {
+                let fh = cols_input.focus_handle(cx);
+                window.defer(cx, move |window, cx| fh.focus(window, cx));
+            }
+            let cur_cols = cols_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(3)
+                .clamp(1, 20);
+            let cur_rows = rows_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(4)
+                .clamp(2, 50);
+            let (preview_cols, preview_rows) = hover_cell.get().unwrap_or((cur_cols, cur_rows));
+            let dark = theme::is_dark(cx);
+            let hdr_on: Hsla = rgb(if dark { 0xd4d4d8 } else { 0x3f3f46 }).into();
+            let hdr_off: Hsla = rgb(if dark { 0x3f3f46 } else { 0xd4d4d8 }).into();
+            let body_on: Hsla = rgb(if dark { 0x71717a } else { 0x9ca3af }).into();
+            let body_off: Hsla = if dark {
+                rgba(0xffffff0a).into()
+            } else {
+                rgb(0xf4f4f5).into()
+            };
+            let cell_bd: Hsla = if dark {
+                rgba(0xffffff1a).into()
+            } else {
+                rgb(0xd4d4d8).into()
+            };
+
+            let mut grid = v_flex().gap(px(3.)).items_center();
+            for r in 1..=6usize {
+                let mut row_el = h_flex().gap(px(3.));
+                for c in 1..=6usize {
+                    let selected = c <= preview_cols && r <= preview_rows;
+                    let fill = match (r == 1, selected) {
+                        (true, true) => hdr_on,
+                        (true, false) => hdr_off,
+                        (false, true) => body_on,
+                        (false, false) => body_off,
+                    };
+                    let hc = hover_cell.clone();
+                    let w_pick = weak.clone();
+                    row_el = row_el.child(
+                        div()
+                            .id(("dlg-tbl-cell", r * 16 + c))
+                            .size(px(20.))
+                            .rounded(px(3.))
+                            .bg(fill)
+                            .border_1()
+                            .border_color(cell_bd)
+                            .cursor_pointer()
+                            .on_hover(move |hovering, window, _cx| {
+                                if *hovering {
+                                    hc.set(Some((c, r.max(2))));
+                                    window.refresh();
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let _ = w_pick.update(cx, |this, cx| {
+                                    this.insert_table_sized(c, r.max(2), window, cx);
+                                });
+                            }),
+                    );
+                }
+                grid = grid.child(row_el);
+            }
+
+            let cols_in = cols_input.clone();
+            let rows_in = rows_input.clone();
+            let weak_ok = weak.clone();
+            let submit: Rc<dyn Fn(&mut Window, &mut App) -> bool> = Rc::new(move |window, cx| {
+                let cols = cols_in
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(3)
+                    .clamp(1, 20);
+                let rows = rows_in
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(4)
+                    .clamp(2, 50);
+                let _ = weak_ok.update(cx, |this, cx| {
+                    this.insert_table_sized(cols, rows, window, cx);
+                });
+                true
+            });
+            let submit_enter = submit.clone();
+            dialog
+                .centered()
+                .w(px(340.))
+                .title(locale.text("table_dialog_title"))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(locale.text("table_cols_label")),
+                                        )
+                                        .child(Input::new(&cols_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .pt(px(18.))
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("×"),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(locale.text("table_rows_label")),
+                                        )
+                                        .child(Input::new(&rows_input).small()),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .pt(px(4.))
+                                .pb(px(2.))
+                                .child(grid)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{preview_cols} × {preview_rows}")),
+                                ),
+                        ),
+                )
+                .footer(Self::dialog_action_footer(
+                    "table-dlg",
+                    locale.text("cancel"),
+                    locale.text("table_insert_ok"),
+                    false,
+                    submit,
+                ))
+                .on_ok(move |_, window, cx| submit_enter(window, cx))
+        });
+    }
+
+    // ---- gpui-kit 原生弹窗体系：未保存确认、编辑链接、网络图片、全局命令面板 ----
+
+    pub(in crate::workspace) fn open_link_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != EditorViewMode::Wysiwyg {
+            self.source_editor.update(cx, |ed, cx| {
+                let sel = ed.selected_value().to_string();
+                let repl = if sel.is_empty() {
+                    "[link](https://)".to_string()
+                } else {
+                    format!("[{sel}](https://)")
+                };
+                ed.replace(repl, window, cx);
+            });
+            return;
+        }
+        let locale = Self::locale(cx);
+        let Some(addr) = self.cursor_leaf else {
+            return;
+        };
+        let sel = self.selected_byte_range();
+        let (target_range, init_text, init_url) = if let Some(rt) = self.doc.leaf_rich_text(addr) {
+            if !sel.is_empty() {
+                let text = rt.slice(sel.clone()).plain_text();
+                let existing_url = rt.link_at(sel.start).map(|(_, _, u)| u).unwrap_or_default();
+                (sel, text, existing_url)
+            } else if let Some((lrange, ltext, lurl)) = rt.link_at(self.cursor_head.index) {
+                (lrange, ltext, lurl)
+            } else {
+                let pos = self.cursor_head.index;
+                (pos..pos, String::new(), "https://".to_string())
+            }
+        } else {
+            return;
+        };
+
+        let text_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(locale.text("link_text_placeholder"))
+                .default_value(init_text)
+        });
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(locale.text("link_url_placeholder"))
+                .default_value(if init_url.is_empty() {
+                    "https://".to_string()
+                } else {
+                    init_url
+                })
+        });
+        let focus_guard = Rc::new(Cell::new(true));
+        let weak = cx.entity().downgrade();
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus_guard.replace(false) {
+                let target_focus = if text_input.read(cx).value().is_empty() {
+                    text_input.focus_handle(cx)
+                } else {
+                    url_input.focus_handle(cx)
+                };
+                window.defer(cx, move |window, cx| {
+                    target_focus.focus(window, cx);
+                });
+            }
+            let text_in = text_input.clone();
+            let url_in = url_input.clone();
+            let weak_ok = weak.clone();
+            let range_ok = target_range.clone();
+            let submit: Rc<dyn Fn(&mut Window, &mut App) -> bool> = Rc::new(move |window, cx| {
+                let link_text = text_in.read(cx).value().trim().to_string();
+                let link_url = url_in.read(cx).value().trim().to_string();
+                if link_url.is_empty() {
+                    return false;
+                }
+                let display = if link_text.is_empty() {
+                    link_url.clone()
+                } else {
+                    link_text
+                };
+                let _ = weak_ok.update(cx, |this, cx| {
+                    this.doc.push_undo();
+                    if let Some(rt) = this.doc.leaf_rich_text_mut(addr) {
+                        let end = rt.replace_with_link(range_ok.clone(), &display, &link_url);
+                        this.doc.dirty = true;
+                        this.doc.bump_revision();
+                        this.place_caret(addr, Caret::new(end), false);
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }
+                });
+                true
+            });
+            let submit_enter = submit.clone();
+            dialog
+                .centered()
+                .w(px(440.))
+                .title(locale.text("link_dialog_title"))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(Input::new(&text_input).cleanable(true))
+                        .child(
+                            Input::new(&url_input)
+                                .prefix(lucide_icon("icons/globe.svg"))
+                                .cleanable(true),
+                        ),
+                )
+                .footer(Self::dialog_action_footer(
+                    "link-dlg",
+                    locale.text("cancel"),
+                    locale.text("link_apply"),
+                    false,
+                    submit,
+                ))
+                .on_ok(move |_, window, cx| submit_enter(window, cx))
+        });
+    }
+
+    pub(in crate::workspace) fn open_image_url_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = Self::locale(cx);
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.text("image_url_placeholder"))
+        });
+        let alt_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.text("image_alt_placeholder"))
+        });
+        let focus_guard = Rc::new(Cell::new(true));
+        let weak = cx.entity().downgrade();
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus_guard.replace(false) {
+                let fh = url_input.focus_handle(cx);
+                window.defer(cx, move |window, cx| fh.focus(window, cx));
+            }
+            let url_in = url_input.clone();
+            let alt_in = alt_input.clone();
+            let weak_ok = weak.clone();
+            let submit: Rc<dyn Fn(&mut Window, &mut App) -> bool> = Rc::new(move |window, cx| {
+                let url = url_in.read(cx).value().trim().to_string();
+                if url.is_empty() {
+                    return false;
+                }
+                let alt = alt_in.read(cx).value().trim().to_string();
+                let alt = if alt.is_empty() {
+                    "image".to_string()
+                } else {
+                    alt
+                };
+                let _ = weak_ok.update(cx, |this, cx| {
+                    this.insert_image_raw(alt, url, window, cx);
+                });
+                true
+            });
+            let submit_enter = submit.clone();
+            dialog
+                .centered()
+                .w(px(460.))
+                .title(locale.text("image_dialog_title"))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            Input::new(&url_input)
+                                .prefix(lucide_icon("icons/globe.svg"))
+                                .cleanable(true),
+                        )
+                        .child(Input::new(&alt_input).cleanable(true)),
+                )
+                .footer(Self::dialog_action_footer(
+                    "image-dlg",
+                    locale.text("cancel"),
+                    locale.text("image_insert_ok"),
+                    false,
+                    submit,
+                ))
+                .on_ok(move |_, window, cx| submit_enter(window, cx))
+        });
+    }
+
+
+    /// 在浮层外按下鼠标（左右键都算）时收起它。搜索框里已经输了内容就留着，结果还要看。
+    pub(in crate::workspace) fn dismiss_on_outside(&mut self, kind: OverlayKind, window: &mut Window, cx: &mut Context<Self>) {
+        let closed = match kind {
+            OverlayKind::Slash => self.slash_menu.take().is_some(),
+            OverlayKind::Fence => self.fence_menu.take().is_some(),
+            OverlayKind::Block(_) => self.block_menu.take().is_some(),
+            OverlayKind::Emoji(_) => self.emoji_picker.take().is_some(),
+            OverlayKind::HomeSearch => {
+                let empty = self.home_search_input.read(cx).value().is_empty();
+                let close = self.home_search_open && empty;
+                if close {
+                    self.home_search_open = false;
+                }
+                close
+            }
+            OverlayKind::Menu(key) => {
+                let open = self.app_menu_key() == Some(key);
+                if open {
+                    self.close_app_menu(cx);
+                }
+                open
+            }
+            OverlayKind::Find => {
+                let empty = self.find_input.read(cx).value().is_empty();
+                let close = self.find_open && empty;
+                if close {
+                    self.find_open = false;
+                    self.search_hits.clear();
+                }
+                close
+            }
+        };
+        if closed {
+            self.last_out_dismiss = Some((kind, Instant::now()));
+            // 输入框随浮层收起了，焦点交回编辑区；点的是别的输入框时它随后会自己拿走焦点
+            if matches!(kind, OverlayKind::Emoji(_) | OverlayKind::HomeSearch | OverlayKind::Find) {
+                window.focus(&self.focus_handle, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// 这个浮层是不是刚被同一次点击收起（点的正好是它的触发按钮），是的话触发按钮不要再打开。
+    pub(in crate::workspace) fn just_dismissed(&mut self, kind: OverlayKind) -> bool {
+        matches!(
+            self.last_out_dismiss.take(),
+            Some((k, at)) if k == kind && at.elapsed() < Duration::from_millis(600)
+        )
+    }
+
+
+    pub(in crate::workspace) fn toggle_home_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home_search_open {
+            self.close_home_search(window, cx);
+        } else if !self.just_dismissed(OverlayKind::HomeSearch) {
+            self.open_home_search(window, cx);
+        }
+    }
+
+    pub(in crate::workspace) fn open_home_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.home_search_open {
+            self.home_search_anim_epoch = self.home_search_anim_epoch.wrapping_add(1);
+        }
+        self.home_search_open = true;
+        self.home_search_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn close_home_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.home_search_open = false;
+        let has_val = !self.home_search_input.read(cx).value().is_empty();
+        if has_val {
+            self.home_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+}

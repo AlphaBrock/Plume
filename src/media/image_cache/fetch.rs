@@ -1,0 +1,434 @@
+//! 图片缓存读写、远程拉取、本地异步加载与 GPUI `ImageSource` 解析。
+
+use std::path::Path;
+use std::sync::Arc;
+
+use gpui_kit::{ImageSource, SharedUri};
+
+use crate::platform;
+use super::*;
+use super::decode::{decode_data_uri, error_placeholder_image, loading_placeholder_image};
+
+/// 预写入缓存（例如粘贴剪贴板图片后立即可见，零闪烁）。
+pub fn seed_cached_image(raw_uri: &str, base_dir: Option<&Path>, img: CachedImage) {
+    let norm = normalize_uri(raw_uri);
+    let key = cache_key_for(&norm, base_dir);
+    if let Ok(mut s) = store().lock() {
+        s.insert(key, CacheEntry::Ready(Arc::new(img)));
+    }
+}
+
+/// 获取已解码的图片（供 `Ctrl+C` 与“复制图片”直接写入系统剪贴板）。
+pub fn get_cached_image(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<CachedImage>> {
+    let norm = normalize_uri(raw_uri);
+    let key = cache_key_for(&norm, base_dir);
+    if let Ok(s) = store().lock() {
+        if let Some(stored) = s.entries.get(&key) {
+            if let CacheEntry::Ready(img) | CacheEntry::Reloading(img) = &stored.entry {
+                return Some(img.clone());
+            }
+        }
+    }
+    None
+}
+
+/// 清除单张图片的磁盘缓存并在后台重新加载：
+/// 若图片当前已解码，则在后台重载完成前保留旧图尺寸与画面（`CacheEntry::Reloading`），
+/// 避免回退为 163×37 加载占位图导致总文档高度骤减、滚动条莫名向上跳动。
+pub fn invalidate_image(raw_uri: &str, base_dir: Option<&Path>) {
+    let norm = normalize_uri(raw_uri);
+    if norm.is_empty() {
+        return;
+    }
+    let key = cache_key_for(&norm, base_dir);
+    if is_remote_uri(&norm) {
+        if let Some(path) = disk_cache_path(&norm) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    let previous_ready = if let Ok(mut s) = store().lock() {
+        match s.entries.get(&key).map(|st| st.entry.clone()) {
+            Some(CacheEntry::Loading) => return,
+            Some(CacheEntry::Ready(img) | CacheEntry::Reloading(img)) => {
+                s.insert(key.clone(), CacheEntry::Reloading(img.clone()));
+                Some(img)
+            }
+            _ => {
+                s.entries.remove(&key);
+                s.order.retain(|k| k != &key);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if previous_ready.is_none() {
+        notify_ui_refresh();
+        return;
+    }
+
+    // 已有旧图时在后台静默重载，解码完成后再无缝替换并刷新 UI，零塌陷零跳动
+    let base_owned = base_dir.map(Path::to_path_buf);
+    let norm_owned = norm;
+    let key_owned = key;
+    run_bounded_image_job(move || {
+        let res = if norm_owned.starts_with("data:") {
+            decode_data_uri(&norm_owned)
+        } else if is_remote_uri(&norm_owned) {
+            fetch_and_decode_remote(&norm_owned)
+        } else if let Some(path) = resolve_local_image_path(&norm_owned, base_owned.as_deref()) {
+            std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| decode_image_bytes(&bytes, path.to_str()))
+        } else {
+            Err("image not found".to_string())
+        };
+        if let Ok(mut s) = store().lock() {
+            match res {
+                Ok(img) => s.insert_completed(key_owned, CacheEntry::Ready(Arc::new(img))),
+                Err(_) => s.insert_completed(key_owned, CacheEntry::Failed),
+            }
+        }
+        notify_ui_refresh();
+    });
+}
+
+/// 供后台同步拉取并解码（例如在用户复制尚未加载完成的图片时使用）。
+pub fn load_image_blocking(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc<CachedImage>, String> {
+    if let Some(hit) = get_cached_image(raw_uri, base_dir) {
+        return Ok(hit);
+    }
+    let norm = normalize_uri(raw_uri);
+    let key = cache_key_for(&norm, base_dir);
+    let decoded = if norm.starts_with("data:") {
+        decode_data_uri(&norm)?
+    } else if is_remote_uri(&norm) {
+        fetch_and_decode_remote(&norm)?
+    } else if let Some(path) = resolve_local_image_path(&norm, base_dir) {
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        decode_image_bytes(&bytes, path.to_str())?
+    } else {
+        return Err(format!("image not found: {raw_uri}"));
+    };
+    let arc = Arc::new(decoded);
+    if let Ok(mut s) = store().lock() {
+        s.insert(key, CacheEntry::Ready(arc.clone()));
+    }
+    notify_ui_refresh();
+    Ok(arc)
+}
+
+fn fetch_and_decode_remote(url: &str) -> Result<CachedImage, String> {
+    // 1. 先检查磁盘缓存
+    if let Some(disk_path) = disk_cache_path(url) {
+        if let Ok(cached_bytes) = std::fs::read(&disk_path) {
+            if let Ok(decoded) = decode_image_bytes(&cached_bytes, Some(url)) {
+                return Ok(decoded);
+            }
+            let _ = std::fs::remove_file(&disk_path);
+        }
+    }
+    // 2. 通过原生 WinHTTP 下载（自动代理 + TLS 1.2/1.3 回退 + 自动解压）
+    #[cfg(windows)]
+    let (status, content_type, bytes) =
+        platform::fetch_url_bytes(url, "GET").map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
+    let (status, content_type, bytes): (u16, Option<String>, Vec<u8>) =
+        return Err("remote image fetch requires Windows WinHTTP".to_string());
+
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status} for {url}"));
+    }
+    let hint = content_type.as_deref().or(Some(url));
+    let decoded = decode_image_bytes(&bytes, hint)?;
+    write_disk_cache(url, &bytes);
+    Ok(decoded)
+}
+
+/// 供 `editor_host::RenderContext` 与 `TextView::image_source` 统一调用的图片解析入口：
+/// 始终返回立即可测量的 `ImageSource::Render(...)`，加载完成后自动唤醒界面刷新。
+pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSource {
+    let norm = normalize_uri(uri.as_ref());
+    if norm.is_empty() {
+        return ImageSource::Render(error_placeholder_image());
+    }
+
+    let key = cache_key_for(&norm, base_dir);
+    if let Ok(mut s) = store().lock() {
+        let hit = s.entries.get(&key).map(|st| match &st.entry {
+            CacheEntry::Ready(img) | CacheEntry::Reloading(img) => {
+                ImageSource::Render(img.render_image.clone())
+            }
+            CacheEntry::Loading => ImageSource::Render(loading_placeholder_image()),
+            CacheEntry::Failed => ImageSource::Render(error_placeholder_image()),
+        });
+        if let Some(src) = hit {
+            s.touch_entry(&key);
+            return src;
+        }
+    }
+
+    // 1. 内联 data: URI（已在内存中，直接同步解码）
+    if norm.starts_with("data:") {
+        return match decode_data_uri(&norm) {
+            Ok(img) => {
+                let arc = Arc::new(img);
+                let render = arc.render_image.clone();
+                if let Ok(mut s) = store().lock() {
+                    s.insert(key, CacheEntry::Ready(arc));
+                }
+                ImageSource::Render(render)
+            }
+            Err(_) => {
+                if let Ok(mut s) = store().lock() {
+                    s.insert(key, CacheEntry::Failed);
+                }
+                ImageSource::Render(error_placeholder_image())
+            }
+        };
+    }
+
+    // 2. 本地文件
+    if !is_remote_uri(&norm) {
+        let Some(path) = resolve_local_image_path(&norm, base_dir) else {
+            if let Ok(mut s) = store().lock() {
+                s.insert(key, CacheEntry::Failed);
+            }
+            return ImageSource::Render(error_placeholder_image());
+        };
+        let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
+        if file_len <= SYNC_LOCAL_MAX_BYTES {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if let Ok(img) = decode_image_bytes(&bytes, path.to_str()) {
+                    let arc = Arc::new(img);
+                    let render = arc.render_image.clone();
+                    if let Ok(mut s) = store().lock() {
+                        s.insert(key, CacheEntry::Ready(arc));
+                    }
+                    return ImageSource::Render(render);
+                }
+            }
+        }
+        // 大图在后台线程读取与解码，避免卡顿 UI 线程
+        if let Ok(mut s) = store().lock() {
+            s.insert(key.clone(), CacheEntry::Loading);
+        }
+        run_bounded_image_job(move || {
+            let res = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| decode_image_bytes(&bytes, path.to_str()));
+            if let Ok(mut s) = store().lock() {
+                match res {
+                    Ok(img) => s.insert_completed(key, CacheEntry::Ready(Arc::new(img))),
+                    Err(_) => s.insert_completed(key, CacheEntry::Failed),
+                }
+            }
+            notify_ui_refresh();
+        });
+        return ImageSource::Render(loading_placeholder_image());
+    }
+
+    // 3. 远程 HTTP/HTTPS 图片：标记 Loading 并在后台线程拉取 + 落盘缓存 + 解码
+    if let Ok(mut s) = store().lock() {
+        s.insert(key.clone(), CacheEntry::Loading);
+    }
+    let url_owned = norm;
+    run_bounded_image_job(move || {
+        let res = fetch_and_decode_remote(&url_owned);
+        if let Ok(mut s) = store().lock() {
+            match res {
+                Ok(img) => s.insert_completed(key, CacheEntry::Ready(Arc::new(img))),
+                Err(_) => s.insert_completed(key, CacheEntry::Failed),
+            }
+        }
+        notify_ui_refresh();
+    });
+    ImageSource::Render(loading_placeholder_image())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_handles_utf8_chinese_and_spaces() {
+        assert_eq!(
+            percent_decode_utf8("assets/%E6%88%AA%E5%9B%BE%201.png"),
+            "assets/截图 1.png"
+        );
+        assert_eq!(percent_decode_utf8("plain_100%_name.png"), "plain_100%_name.png");
+    }
+
+    #[test]
+    fn normalize_uri_handles_protocol_relative_and_angle_brackets() {
+        assert_eq!(
+            normalize_uri(" <//cdn.example.com/a.png> "),
+            "https://cdn.example.com/a.png"
+        );
+    }
+
+    #[test]
+    fn rasterize_svg_produces_valid_png_and_render_image() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>"#;
+        let (cached, w, h) = rasterize_svg_bytes(svg, 760.0, 2.0).unwrap();
+        assert_eq!((w as u32, h as u32), (40, 20));
+        assert_eq!((cached.width, cached.height), (80, 40));
+        assert!(cached.to_png().unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(cached.to_rgba().unwrap().len(), 80 * 40 * 4);
+    }
+
+    #[test]
+    fn invalidate_ready_image_keeps_existing_image_while_reloading() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="blue"/></svg>"#;
+        let (cached, _, _) = rasterize_svg_bytes(svg, 760.0, 1.0).unwrap();
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            base64_encode(&cached.to_png().unwrap())
+        );
+        let expected_size = (cached.width, cached.height);
+        seed_cached_image(&data_uri, None, cached);
+
+        invalidate_image(&data_uri, None);
+
+        // 刚触发重载时必须立即仍能命中旧图尺寸（不得退化为 163×37 加载占位图导致视口上跳）
+        let immediate = get_cached_image(&data_uri, None).expect("cached image preserved during reload");
+        assert_eq!((immediate.width, immediate.height), expected_size);
+
+        // 等待后台解码完成，仍保持正确尺寸并转为 Ready
+        for _ in 0..50 {
+            if let Ok(s) = store().lock() {
+                let key = cache_key_for(&normalize_uri(&data_uri), None);
+                if matches!(s.entries.get(&key).map(|st| &st.entry), Some(CacheEntry::Ready(_))) {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let reloaded = get_cached_image(&data_uri, None).expect("reloaded image ready");
+        assert_eq!((reloaded.width, reloaded.height), expected_size);
+    }
+
+    fn make_dummy_cached(w: u32, h: u32) -> Arc<CachedImage> {
+        // 复用 1×1 RenderImage，但声明真实像素宽高以零开销模拟大图字节预算。
+        let render_image = super::super::decode::rgba_to_render_image(&[0, 0, 0, 255], 1, 1)
+            .expect("1x1 dummy render image");
+        Arc::new(CachedImage {
+            render_image,
+            width: w,
+            height: h,
+        })
+    }
+
+    #[test]
+    fn active_frame_images_never_thrash_and_offscreen_images_evict_cleanly() {
+        // 复现图片很多的长文档场景：20 张大图合计 200MB，超过 128MB 字节预算。
+        // 在同一渲染帧内的活跃工作集必须被钉住（零淘汰、零重载死循环）；
+        // 滚离视野 2 帧后，旧图必须按真 LRU 正常淘汰回收到预算内。
+        let budget_bytes = 64 * 1024 * 1024; // 64 MB
+        let mut s = ImageStore::default();
+        s.begin_render_frame(); // frame 1
+
+        // 模拟一帧内有 10 张 10MB 大图（总计 100MB > 64MB）先后加载完成
+        for i in 0..10 {
+            let key = format!("https://example.com/img-{i}.png");
+            s.insert_with_budget(key.clone(), CacheEntry::Loading, false, 96, budget_bytes);
+            // 1600×1600×4 = 10.24MB
+            let img = make_dummy_cached(1600, 1600);
+            s.insert_with_budget(key, CacheEntry::Ready(img), true, 96, budget_bytes);
+        }
+        // 全部 10 张都在 frame 1 内活跃，必须全部保留，不得互相淘汰触发无限上下跳动
+        assert_eq!(s.entries.len(), 10);
+
+        // 下一帧再次渲染这 10 张图，全部命中缓存并更新 LRU，零缺失
+        s.begin_render_frame(); // frame 2
+        for i in 0..10 {
+            let key = format!("https://example.com/img-{i}.png");
+            assert!(
+                matches!(s.entries.get(&key).map(|st| &st.entry), Some(CacheEntry::Ready(_))),
+                "active image {i} must stay cached across frames"
+            );
+            s.touch_entry(&key);
+        }
+
+        // 用户滚动到文档下方（接下来的 2 帧不再访问 img-0..img-7，只保留 img-8..img-9）
+        s.begin_render_frame(); // frame 3
+        s.touch_entry("https://example.com/img-8.png");
+        s.touch_entry("https://example.com/img-9.png");
+        s.begin_render_frame(); // frame 4
+        s.touch_entry("https://example.com/img-8.png");
+        s.touch_entry("https://example.com/img-9.png");
+
+        // 新进入视口的 img-10 加载完成时，离屏旧图 img-0..img-4 必须被回收至 <= 64MB，
+        // 而仍活跃的 img-8、img-9、img-10 必须保留
+        let new_img = make_dummy_cached(1600, 1600);
+        s.insert_with_budget(
+            "https://example.com/img-10.png".to_string(),
+            CacheEntry::Ready(new_img),
+            false,
+            96,
+            budget_bytes,
+        );
+        assert!(s.total_bytes <= budget_bytes);
+        assert!(s.entries.contains_key("https://example.com/img-8.png"));
+        assert!(s.entries.contains_key("https://example.com/img-9.png"));
+        assert!(s.entries.contains_key("https://example.com/img-10.png"));
+        assert!(!s.entries.contains_key("https://example.com/img-0.png"));
+    }
+
+    #[test]
+    fn byte_eviction_never_drops_loading_or_failed_entries() {
+        let budget_bytes = 12 * 1024 * 1024;
+        let mut s = ImageStore::default();
+        s.begin_render_frame(); // frame 1
+        s.insert_with_budget("loading".to_string(), CacheEntry::Loading, false, 96, budget_bytes);
+        s.insert_with_budget("failed".to_string(), CacheEntry::Failed, false, 96, budget_bytes);
+        s.insert_with_budget(
+            "old-big".to_string(),
+            CacheEntry::Ready(make_dummy_cached(1600, 1600)),
+            false,
+            96,
+            budget_bytes,
+        );
+        // 推进 2 帧使 old-big 过期
+        s.begin_render_frame();
+        s.begin_render_frame();
+        // 插入新大图超过预算：应淘汰 old-big，而 0 字节的 Loading 与 Failed 不得被淘汰
+        s.insert_with_budget(
+            "new-big".to_string(),
+            CacheEntry::Ready(make_dummy_cached(1600, 1600)),
+            false,
+            96,
+            budget_bytes,
+        );
+        assert!(!s.entries.contains_key("old-big"));
+        assert!(s.entries.contains_key("new-big"));
+        assert!(s.entries.contains_key("loading"));
+        assert!(s.entries.contains_key("failed"));
+    }
+
+    #[test]
+    fn scaled_decode_dims_reduces_large_screenshots_and_preserves_small_images() {
+        assert_eq!(super::super::decode::scaled_decode_dims(2400, 1425), Some((1600, 950)));
+        assert_eq!(super::super::decode::scaled_decode_dims(2560, 1229), Some((1600, 768)));
+        assert_eq!(super::super::decode::scaled_decode_dims(1130, 270), None);
+        assert_eq!(super::super::decode::scaled_decode_dims(800, 600), None);
+    }
+
+    fn base64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+        }
+        out
+    }
+}

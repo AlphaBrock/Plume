@@ -1,0 +1,727 @@
+//! 统一的自绘菜单：右键菜单和各处下拉按钮都用它，外观照 `/` 斜杠菜单
+//! （浮动面板 12px 圆角，列表 8px 内边距，行 8×7 内边距、6px 圆角，13px 字，16px 彩色图标，
+//! 分组标题 11.5px 灰字，子菜单在所在行右侧展开）。
+//!
+//! 菜单项在打开时按当时的状态生成（比如有没有选中文字），点外面、按 Esc、滚动编辑区或切走窗口都会关。
+//! 焦点不挪到菜单上，方向键和回车在根节点捕获处理，和斜杠菜单一样。
+
+use gpui_kit::{Div, SharedString};
+
+use super::super::*;
+
+pub(in crate::workspace) type MenuAction = Rc<dyn Fn(&mut MarkdownWorkspace, &mut Window, &mut Context<MarkdownWorkspace>)>;
+
+#[derive(Clone, Copy)]
+pub(in crate::workspace) struct MenuIcon {
+    path: &'static str,
+    color: Option<Hsla>,
+}
+
+#[derive(Clone)]
+pub(in crate::workspace) enum MenuEntry {
+    Item {
+        icon: Option<MenuIcon>,
+        label: SharedString,
+        danger: bool,
+        disabled: bool,
+        checked: bool,
+        action: MenuAction,
+    },
+    Submenu {
+        icon: Option<MenuIcon>,
+        label: SharedString,
+        entries: Rc<Vec<MenuEntry>>,
+    },
+    Label(SharedString),
+    Separator,
+}
+
+impl MenuEntry {
+    pub(in crate::workspace) fn item(
+        label: impl Into<SharedString>,
+        action: impl Fn(&mut MarkdownWorkspace, &mut Window, &mut Context<MarkdownWorkspace>) + 'static,
+    ) -> Self {
+        Self::Item {
+            icon: None,
+            label: label.into(),
+            danger: false,
+            disabled: false,
+            checked: false,
+            action: Rc::new(action),
+        }
+    }
+
+    pub(in crate::workspace) fn submenu(label: impl Into<SharedString>, entries: Vec<MenuEntry>) -> Self {
+        Self::Submenu {
+            icon: None,
+            label: label.into(),
+            entries: Rc::new(entries),
+        }
+    }
+
+    pub(in crate::workspace) fn label(text: impl Into<SharedString>) -> Self {
+        Self::Label(text.into())
+    }
+
+    pub(in crate::workspace) fn separator() -> Self {
+        Self::Separator
+    }
+
+    /// 图标；`color` 为 `None` 时用弱化的文字色。
+    pub(in crate::workspace) fn icon(mut self, path: &'static str, color: Option<Hsla>) -> Self {
+        let new = Some(MenuIcon { path, color });
+        match &mut self {
+            Self::Item { icon, .. } | Self::Submenu { icon, .. } => *icon = new,
+            _ => {}
+        }
+        self
+    }
+
+    pub(in crate::workspace) fn danger(mut self) -> Self {
+        if let Self::Item { danger, .. } = &mut self {
+            *danger = true;
+        }
+        self
+    }
+
+    pub(in crate::workspace) fn disabled(mut self, value: bool) -> Self {
+        if let Self::Item { disabled, .. } = &mut self {
+            *disabled = value;
+        }
+        self
+    }
+
+    pub(in crate::workspace) fn checked(mut self, value: bool) -> Self {
+        if let Self::Item { checked, .. } = &mut self {
+            *checked = value;
+        }
+        self
+    }
+
+    /// 键盘能停在上面的项（可点的菜单项和子菜单）
+    fn is_actionable(&self) -> bool {
+        match self {
+            Self::Item { disabled, .. } => !disabled,
+            Self::Submenu { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn has_icon(&self) -> bool {
+        matches!(self, Self::Item { icon: Some(_), .. } | Self::Submenu { icon: Some(_), .. })
+    }
+}
+
+/// 一个打开着的菜单
+pub(in crate::workspace) struct AppMenuState {
+    /// 打开它的位置（同一个下拉按钮再点一次就是关）
+    key: u64,
+    anchor: Point<Pixels>,
+    corner: Anchor,
+    entries: Rc<Vec<MenuEntry>>,
+    min_w: Pixels,
+    /// 键盘或鼠标停留的主列表项
+    selected: Option<usize>,
+    open_sub: Option<usize>,
+    sub_selected: Option<usize>,
+    /// 方向键正在子菜单里移动
+    in_sub: bool,
+    epoch: usize,
+}
+
+/// 菜单位置的唯一键：按标签和编号（比如块 id）算一个哈希
+pub(in crate::workspace) fn menu_key(tag: &str, n: u64) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in tag.bytes().chain(n.to_le_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// 菜单渲染时需要记下的几处边界：下拉按钮、子菜单所在行、子菜单面板
+#[derive(Default)]
+pub(in crate::workspace) struct MenuGeometry {
+    triggers: HashMap<u64, Bounds<Pixels>>,
+    sub_rows: HashMap<usize, Bounds<Pixels>>,
+    sub_panel: Option<Bounds<Pixels>>,
+}
+
+impl MarkdownWorkspace {
+    /// 包住一个下拉按钮，记下它的位置，菜单就挂在它下面。
+    pub(in crate::workspace) fn menu_trigger(&self, key: u64, trigger: impl IntoElement) -> Div {
+        let geometry = self.menu_geometry.clone();
+        div()
+            .on_prepaint(move |bounds, _, _| {
+                geometry.borrow_mut().triggers.insert(key, bounds);
+            })
+            .child(trigger)
+    }
+
+    /// 右键菜单：在鼠标位置打开。
+    pub(in crate::workspace) fn open_context_menu(
+        &mut self,
+        key: u64,
+        position: Point<Pixels>,
+        entries: Vec<MenuEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_app_menu(key, position, Anchor::TopLeft, px(196.), entries, cx);
+    }
+
+    /// 下拉按钮：在按钮下方打开；菜单开着时再点就是关。
+    /// `corner` 为 `TopRight` 时菜单右边和按钮右边对齐（按钮靠窗口右侧时用）。
+    pub(in crate::workspace) fn toggle_trigger_menu(
+        &mut self,
+        key: u64,
+        corner: Anchor,
+        entries: Vec<MenuEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_menu.as_ref().is_some_and(|m| m.key == key) {
+            self.close_app_menu(cx);
+            return;
+        }
+        // 同一次点击已经因为“点了外面”把它关了：这次是想关掉
+        if self.just_dismissed(OverlayKind::Menu(key)) {
+            return;
+        }
+        let Some(bounds) = self.menu_geometry.borrow().triggers.get(&key).copied() else {
+            return;
+        };
+        let anchor = match corner {
+            Anchor::TopRight => point(bounds.right(), bounds.bottom() + px(4.)),
+            _ => point(bounds.left(), bounds.bottom() + px(4.)),
+        };
+        self.show_app_menu(key, anchor, corner, px(176.), entries, cx);
+    }
+
+    fn show_app_menu(
+        &mut self,
+        key: u64,
+        anchor: Point<Pixels>,
+        corner: Anchor,
+        min_w: Pixels,
+        entries: Vec<MenuEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        // 菜单和其它自绘浮层同时只开一个
+        self.slash_menu = None;
+        self.fence_menu = None;
+        self.block_menu = None;
+        self.emoji_picker = None;
+        self.app_menu_epoch = self.app_menu_epoch.wrapping_add(1);
+        self.menu_geometry.borrow_mut().sub_rows.clear();
+        self.app_menu = Some(AppMenuState {
+            key,
+            anchor,
+            corner,
+            entries: Rc::new(entries),
+            min_w,
+            selected: None,
+            open_sub: None,
+            sub_selected: None,
+            in_sub: false,
+            epoch: self.app_menu_epoch,
+        });
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn app_menu_key(&self) -> Option<u64> {
+        self.app_menu.as_ref().map(|m| m.key)
+    }
+
+    pub(in crate::workspace) fn close_app_menu(&mut self, cx: &mut Context<Self>) {
+        if self.app_menu.take().is_some() {
+            self.menu_geometry.borrow_mut().sub_panel = None;
+            cx.notify();
+        }
+    }
+
+    /// 点了菜单项：先关菜单，再执行（执行时可能会打开弹窗或别的浮层）。
+    fn run_menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_app_menu(cx);
+        action(self, window, cx);
+        cx.notify();
+    }
+
+    /// 菜单开着时在根节点先处理方向键、回车和 Esc；处理了返回 true。
+    pub(in crate::workspace) fn handle_app_menu_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.app_menu.as_mut() else {
+            return false;
+        };
+        let sub_entries = menu.open_sub.and_then(|ix| match menu.entries.get(ix) {
+            Some(MenuEntry::Submenu { entries, .. }) => Some(entries.clone()),
+            _ => None,
+        });
+        let step = |entries: &[MenuEntry], from: Option<usize>, down: bool| -> Option<usize> {
+            let actionable: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].is_actionable()).collect();
+            if actionable.is_empty() {
+                return None;
+            }
+            let pos = from.and_then(|f| actionable.iter().position(|&i| i == f));
+            Some(match (pos, down) {
+                (None, true) => actionable[0],
+                (None, false) => actionable[actionable.len() - 1],
+                (Some(p), true) => actionable[(p + 1) % actionable.len()],
+                (Some(p), false) => actionable[(p + actionable.len() - 1) % actionable.len()],
+            })
+        };
+        match key {
+            "escape" => {
+                if menu.in_sub {
+                    menu.in_sub = false;
+                    menu.open_sub = None;
+                    menu.sub_selected = None;
+                    cx.notify();
+                } else {
+                    self.close_app_menu(cx);
+                }
+            }
+            "down" | "up" => {
+                let down = key == "down";
+                if menu.in_sub {
+                    if let Some(entries) = &sub_entries {
+                        menu.sub_selected = step(entries, menu.sub_selected, down);
+                    }
+                } else {
+                    menu.selected = step(&menu.entries, menu.selected, down);
+                    menu.open_sub = None;
+                }
+                cx.notify();
+            }
+            "right" => {
+                if !menu.in_sub {
+                    if let Some(ix) = menu.selected {
+                        if let Some(MenuEntry::Submenu { entries, .. }) = menu.entries.get(ix) {
+                            let first = step(entries, None, true);
+                            menu.open_sub = Some(ix);
+                            menu.in_sub = true;
+                            menu.sub_selected = first;
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            "left" => {
+                if menu.in_sub {
+                    menu.in_sub = false;
+                    menu.sub_selected = None;
+                    cx.notify();
+                }
+            }
+            "enter" => {
+                let target = if menu.in_sub {
+                    sub_entries.as_ref().and_then(|e| menu.sub_selected.and_then(|i| e.get(i).cloned()))
+                } else {
+                    menu.selected.and_then(|i| menu.entries.get(i).cloned())
+                };
+                match target {
+                    Some(MenuEntry::Item { action, disabled: false, .. }) => {
+                        self.run_menu_action(action, window, cx);
+                    }
+                    Some(MenuEntry::Submenu { entries, .. }) => {
+                        let first = step(&entries, None, true);
+                        menu.open_sub = menu.selected;
+                        menu.in_sub = true;
+                        menu.sub_selected = first;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }
+            // 其它按键：关掉菜单，按键照常交给编辑区
+            _ => {
+                self.close_app_menu(cx);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 在根节点渲染打开着的菜单（主列表 + 子菜单）。
+    pub(in crate::workspace) fn render_app_menu(&self, pal: Palette, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.app_menu.as_ref()?;
+        let viewport = window.viewport_size();
+        let max_h = (viewport.height - px(24.)).max(px(120.));
+        let key = menu.key;
+
+        let main_list = self.render_menu_list(
+            menu.entries.clone(),
+            menu.selected,
+            menu.open_sub,
+            false,
+            menu.min_w,
+            max_h,
+            pal,
+            cx,
+        );
+        let geometry = self.menu_geometry.clone();
+        let main_panel = theme::floating_panel(cx)
+            .occlude()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            // 点在主菜单和子菜单以外的地方才关
+            .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                let in_sub = geometry.borrow().sub_panel.is_some_and(|b| b.contains(&ev.position));
+                if !in_sub {
+                    this.dismiss_on_outside(OverlayKind::Menu(key), window, cx);
+                }
+            }))
+            .child(main_list);
+        let main = deferred(
+            anchored()
+                .position(menu.anchor)
+                .anchor(menu.corner)
+                .snap_to_window_with_margin(px(8.))
+                .child(motion::animate_popover(main_panel, ("app-menu-anim", menu.epoch), 6.0)),
+        )
+        .with_priority(4);
+
+        let sub_entries = menu.open_sub.and_then(|ix| match menu.entries.get(ix) {
+            Some(MenuEntry::Submenu { entries, .. }) => Some((ix, entries.clone())),
+            _ => None,
+        });
+        let sub = sub_entries.and_then(|(ix, entries)| {
+            let row = self.menu_geometry.borrow().sub_rows.get(&ix).copied()?;
+            let sub_w = self
+                .menu_geometry
+                .borrow()
+                .sub_panel
+                .map_or(px(200.), |b| b.size.width);
+            // 右边放不下就放到左边
+            let (pos, corner) = if row.right() + px(14.) + sub_w > viewport.width {
+                (point(row.left() - px(14.), row.top() - px(9.)), Anchor::TopRight)
+            } else {
+                (point(row.right() + px(14.), row.top() - px(9.)), Anchor::TopLeft)
+            };
+            let list = self.render_menu_list(entries, menu.sub_selected, None, true, px(168.), max_h, pal, cx);
+            let geometry = self.menu_geometry.clone();
+            let panel = theme::floating_panel(cx)
+                .occlude()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_prepaint(move |bounds, _, _| geometry.borrow_mut().sub_panel = Some(bounds))
+                .child(list);
+            Some(
+                deferred(
+                    anchored()
+                        .position(pos)
+                        .anchor(corner)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(motion::animate_popover(panel, ("app-submenu-anim", ix), 4.0)),
+                )
+                .with_priority(5),
+            )
+        });
+        if sub.is_none() {
+            self.menu_geometry.borrow_mut().sub_panel = None;
+        }
+
+        Some(div().child(main).children(sub).into_any_element())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_menu_list(
+        &self,
+        entries: Rc<Vec<MenuEntry>>,
+        selected: Option<usize>,
+        open_sub: Option<usize>,
+        is_sub: bool,
+        min_w: Pixels,
+        max_h: Pixels,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let danger_c = cx.theme().danger;
+        let reserve_icon = entries.iter().any(MenuEntry::has_icon);
+        let mut list = v_flex()
+            .id(if is_sub { "app-submenu-list" } else { "app-menu-list" })
+            .min_w(min_w)
+            .max_w(px(320.))
+            .max_h(max_h)
+            .p(px(8.))
+            .gap(px(2.));
+        for (ix, entry) in entries.iter().enumerate() {
+            match entry {
+                MenuEntry::Label(text) => {
+                    list = list.child(
+                        div()
+                            .px(px(4.))
+                            .pt(px(if ix == 0 { 0. } else { 6. }))
+                            .pb(px(4.))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text_dimmed)
+                            .child(text.clone()),
+                    );
+                }
+                MenuEntry::Separator => {
+                    list = list.child(div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(pal.subtle_border));
+                }
+                MenuEntry::Item { icon, label, danger, disabled, checked, action } => {
+                    let (danger, disabled, checked) = (*danger, *disabled, *checked);
+                    let text_color = if disabled {
+                        pal.text_dimmed
+                    } else if danger {
+                        danger_c
+                    } else {
+                        pal.text
+                    };
+                    let icon_color = |c: Option<Hsla>| {
+                        if disabled {
+                            pal.text_dimmed
+                        } else if danger {
+                            danger_c
+                        } else {
+                            c.unwrap_or(pal.text_muted)
+                        }
+                    };
+                    let action = action.clone();
+                    let is_sel = selected == Some(ix);
+                    list = list.child(
+                        h_flex()
+                            .id(("app-menu-row", ix + if is_sub { 10_000 } else { 0 }))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(8.))
+                            .py(px(7.))
+                            .rounded(px(6.))
+                            .text_size(px(13.))
+                            .text_color(text_color)
+                            .when(is_sel && !disabled, |d| d.bg(pal.muted_surface))
+                            .when(!disabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(move |s| s.bg(pal.hover_bg))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.run_menu_action(action.clone(), window, cx);
+                                    }))
+                            })
+                            .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                                if !*hovering {
+                                    return;
+                                }
+                                if let Some(m) = &mut this.app_menu {
+                                    let changed = if is_sub {
+                                        m.sub_selected != Some(ix)
+                                    } else {
+                                        m.selected != Some(ix) || m.open_sub.is_some() || m.in_sub
+                                    };
+                                    if !changed {
+                                        return;
+                                    }
+                                    if is_sub {
+                                        m.sub_selected = Some(ix);
+                                    } else {
+                                        m.selected = Some(ix);
+                                        m.open_sub = None;
+                                        m.in_sub = false;
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .min_w_0()
+                                    .when(reserve_icon, |d| {
+                                        d.child(match icon {
+                                            Some(icon) => Icon::default()
+                                                .path(icon.path)
+                                                .size(px(16.))
+                                                .flex_shrink_0()
+                                                .text_color(icon_color(icon.color))
+                                                .into_any_element(),
+                                            None => div().size(px(16.)).flex_shrink_0().into_any_element(),
+                                        })
+                                    })
+                                    .child(div().truncate().child(label.clone())),
+                            )
+                            .when(checked, |d| {
+                                d.child(
+                                    Icon::default()
+                                        .path("icons/check.svg")
+                                        .size(px(14.))
+                                        .flex_shrink_0()
+                                        .text_color(pal.accent),
+                                )
+                            }),
+                    );
+                }
+                MenuEntry::Submenu { icon, label, .. } => {
+                    let is_open = open_sub == Some(ix);
+                    let is_sel = selected == Some(ix);
+                    let geometry = self.menu_geometry.clone();
+                    list = list.child(
+                        h_flex()
+                            .id(("app-menu-sub", ix))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(8.))
+                            .py(px(7.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .text_color(pal.text)
+                            .when(is_open || is_sel, |d| d.bg(pal.muted_surface))
+                            .hover(move |s| s.bg(pal.hover_bg))
+                            .on_prepaint(move |bounds, _, _| {
+                                geometry.borrow_mut().sub_rows.insert(ix, bounds);
+                            })
+                            .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                                if *hovering {
+                                    if let Some(m) = &mut this.app_menu {
+                                        if m.open_sub != Some(ix) {
+                                            m.open_sub = Some(ix);
+                                            m.selected = Some(ix);
+                                            m.in_sub = false;
+                                            m.sub_selected = None;
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(m) = &mut this.app_menu {
+                                    m.open_sub = Some(ix);
+                                    m.selected = Some(ix);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .min_w_0()
+                                    .when(reserve_icon, |d| {
+                                        d.child(match icon {
+                                            Some(icon) => Icon::default()
+                                                .path(icon.path)
+                                                .size(px(16.))
+                                                .flex_shrink_0()
+                                                .text_color(icon.color.unwrap_or(pal.text_muted))
+                                                .into_any_element(),
+                                            None => div().size(px(16.)).flex_shrink_0().into_any_element(),
+                                        })
+                                    })
+                                    .child(div().truncate().child(label.clone())),
+                            )
+                            .child(
+                                Icon::default()
+                                    .path("icons/chevron-right.svg")
+                                    .size(px(13.5))
+                                    .flex_shrink_0()
+                                    .text_color(pal.text_dimmed),
+                            ),
+                    );
+                }
+            }
+        }
+        list.overflow_y_scrollbar().into_any_element()
+    }
+}
+
+/// 所有编辑器浮动/行内工具条（格式栏、表格栏、选区条、图片属性条、链接条）共用的底板。
+/// `inline = true` 时使用轻一档的 `card_shadow`，避免在文档流或格式栏裁剪区里阴影被切。
+pub(in crate::workspace) fn floating_toolbar(cx: &App, inline: bool) -> Div {
+    let mut panel = theme::floating_panel(cx)
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .p(px(4.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    if inline {
+        panel = panel.shadow(theme::card_shadow(cx));
+    }
+    panel
+}
+
+/// 工具栏内嵌输入框容器：与 `tool_cell` 保持完全一致的 30px 高度与 7px 圆角，内部复用 gpui-kit 原生 `Input`。
+pub(in crate::workspace) fn toolbar_input_box(
+    pal: Palette,
+    input: &Entity<InputState>,
+    prefix_icon: Option<&'static str>,
+) -> Div {
+    let mut field = Input::new(input)
+        .small()
+        .appearance(false)
+        .bordered(false)
+        .cleanable(true);
+    if let Some(path) = prefix_icon {
+        field = field.prefix(
+            Icon::default()
+                .path(path)
+                .size(px(14.))
+                .text_color(pal.text_dimmed),
+        );
+    }
+    h_flex()
+        .h(px(30.))
+        .items_center()
+        .rounded(px(7.))
+        .bg(pal.muted_surface)
+        .border_1()
+        .border_color(pal.subtle_border)
+        .px(px(2.))
+        .text_size(px(13.))
+        .child(div().flex_1().min_w_0().child(field))
+}
+
+/// 浮动工具栏（格式栏、表格栏、选区条、图片属性条、链接条）的按钮格子，和 / 菜单顶部的图标格同一套：
+/// 圆角 7、图标 16px 弱化色，悬停 `hover_bg`，选中时 `muted_surface` 底 + 细描边。
+pub(in crate::workspace) fn tool_cell(
+    id: impl Into<gpui_kit::ElementId>,
+    pal: Palette,
+    active: bool,
+) -> gpui_kit::Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .h(px(30.))
+        .min_w(px(32.))
+        .px(px(7.))
+        .rounded(px(7.))
+        .border_1()
+        .text_size(px(13.))
+        .cursor_pointer()
+        .when(active, |d| d.bg(pal.muted_surface).border_color(pal.border).text_color(pal.text))
+        .when(!active, |d| d.border_color(gpui_kit::transparent_black()).text_color(pal.text_muted))
+        .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
+}
+
+/// 工具栏纯图标按钮（32×30，16px 图标 + 悬停提示），供所有浮动工具条复用。
+pub(in crate::workspace) fn tool_icon_btn(
+    id: impl Into<gpui_kit::ElementId>,
+    pal: Palette,
+    active: bool,
+    icon: &'static str,
+    tip: &'static str,
+) -> gpui_kit::Stateful<Div> {
+    tool_tip(tool_cell(id, pal, active).w(px(32.)).px_0().child(tool_icon(icon)), tip)
+}
+
+/// 工具栏格子里的 16px 图标（颜色跟随格子的文字色）。
+pub(in crate::workspace) fn tool_icon(path: &'static str) -> Icon {
+    Icon::default().path(path).size(px(16.)).flex_shrink_0()
+}
+
+/// 工具栏格子的悬停提示。
+pub(in crate::workspace) fn tool_tip(cell: gpui_kit::Stateful<Div>, tip: &'static str) -> gpui_kit::Stateful<Div> {
+    cell.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+}
+
+/// 工具栏分组之间的竖线（委托给 `gpui-kit` 原生 `Separator::vertical()`）。
+pub(in crate::workspace) fn tool_divider(pal: Palette) -> gpui_kit::component::separator::Separator {
+    gpui_kit::component::separator::Separator::vertical()
+        .h(px(18.))
+        .mx(px(4.))
+        .color(pal.subtle_border)
+}

@@ -1,0 +1,259 @@
+//! 已打开文档的外部磁盘变更同步：
+//! - 外部删除已打开文档：自动标为已删除（划掉原名、保留内存正文、标为未保存），避免静默丢稿
+//! - 外部修改已打开文档：若标签无未保存改动（`!dirty`）且内容确有变化，静默自动重载并轻提示；
+//!   若存在未保存改动则保留用户输入，仅提示磁盘已有更新
+
+use super::*;
+
+enum ExternalTabChange {
+    Deleted {
+        tab_id: u64,
+        path: PathBuf,
+    },
+    Reloaded {
+        tab_id: u64,
+        path: PathBuf,
+        stamp: Option<DiskStamp>,
+        text: String,
+        format: FileFormat,
+    },
+    Conflict {
+        tab_id: u64,
+        path: PathBuf,
+        stamp: Option<DiskStamp>,
+    },
+}
+
+/// `(标签 id, 路径, 已知的磁盘快照, 是否有未保存改动)`
+type TabProbe = (u64, PathBuf, Option<DiskStamp>, bool);
+
+/// 文件看起来被删时，隔多久再查一次
+const DELETE_RECHECK_DELAY: Duration = Duration::from_millis(400);
+
+/// 后台核对单个标签的磁盘状态：没变化返回 `None`，否则连同原始探测参数一起返回（判定删除时要重查）。
+fn probe_tab(probe: TabProbe) -> Option<(ExternalTabChange, TabProbe)> {
+    let (tab_id, path, known_stamp, dirty) = probe.clone();
+    if !path.is_file() {
+        return Some((ExternalTabChange::Deleted { tab_id, path }, probe));
+    }
+    let cur_stamp = file_disk_stamp(&path);
+    if known_stamp.is_some() && cur_stamp == known_stamp {
+        return None;
+    }
+    let change = if dirty {
+        ExternalTabChange::Conflict {
+            tab_id,
+            path,
+            stamp: cur_stamp,
+        }
+    } else {
+        let (text, format) = fileio::read(&path).ok()?;
+        ExternalTabChange::Reloaded {
+            tab_id,
+            path,
+            stamp: cur_stamp,
+            text,
+            format,
+        }
+    };
+    Some((change, probe))
+}
+
+impl MarkdownWorkspace {
+    /// 后台检查所有已打开的磁盘文件标签：零阻塞对比 `(mtime, len)`，仅对真正变化的干净文档读盘重载。
+    pub(in crate::workspace) fn sync_open_tabs_from_disk(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let probes: Vec<TabProbe> = (0..self.tabs.len())
+            .filter_map(|ix| {
+                let doc = self.tab_doc(ix);
+                let path = doc.file_path.clone()?;
+                Some((self.tabs[ix].id, path, self.tab_disk_stamp(ix), doc.dirty))
+            })
+            .collect();
+        if probes.is_empty() {
+            return;
+        }
+
+        cx.spawn_in(window, async move |this, cx| {
+            let first = cx
+                .background_spawn(async move {
+                    probes.into_iter().filter_map(probe_tab).collect::<Vec<_>>()
+                })
+                .await;
+
+            // 有的编辑器保存时先删原文件再把临时文件改名回来，文件会短暂不存在。
+            // 看起来被删的标签隔一会儿再查两次，确实一直不在才算删除；文件回来了就按修改处理
+            let (mut changes, mut missing): (Vec<_>, Vec<_>) = first
+                .into_iter()
+                .partition(|(change, _)| !matches!(change, ExternalTabChange::Deleted { .. }));
+            for _ in 0..2 {
+                if missing.is_empty() {
+                    break;
+                }
+                cx.background_executor().timer(DELETE_RECHECK_DELAY).await;
+                let retry: Vec<TabProbe> = missing.into_iter().map(|(_, probe)| probe).collect();
+                let rechecked = cx
+                    .background_spawn(async move {
+                        retry.into_iter().filter_map(probe_tab).collect::<Vec<_>>()
+                    })
+                    .await;
+                let (back, still_missing): (Vec<_>, Vec<_>) = rechecked
+                    .into_iter()
+                    .partition(|(change, _)| !matches!(change, ExternalTabChange::Deleted { .. }));
+                changes.extend(back);
+                missing = still_missing;
+            }
+            changes.extend(missing);
+            let changes: Vec<ExternalTabChange> = changes.into_iter().map(|(change, _)| change).collect();
+
+            if changes.is_empty() {
+                return;
+            }
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.apply_external_tab_changes(changes, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_external_tab_changes(
+        &mut self,
+        changes: Vec<ExternalTabChange>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = Self::locale(cx);
+        let mut session_changed = false;
+        let mut ui_changed = false;
+
+        for change in changes {
+            match change {
+                ExternalTabChange::Deleted { tab_id, path } => {
+                    let Some(ix) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                        continue;
+                    };
+                    if !self
+                        .tab_doc(ix)
+                        .file_path
+                        .as_deref()
+                        .is_some_and(|p| same_path(p, &path))
+                        || path.is_file()
+                    {
+                        continue;
+                    }
+                    let is_active = ix == self.active_tab;
+                    if is_active {
+                        self.discard_recovery();
+                    }
+                    self.detach_tab_at(ix);
+                    session_changed = true;
+                    ui_changed = true;
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    window.push_notification(
+                        Notification::warning(locale.format("tab_deleted_externally_notice", "name", &name)),
+                        cx,
+                    );
+                }
+                ExternalTabChange::Reloaded {
+                    tab_id,
+                    path,
+                    stamp,
+                    text,
+                    format,
+                } => {
+                    let Some(ix) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                        continue;
+                    };
+                    {
+                        let doc = self.tab_doc(ix);
+                        if doc.dirty
+                            || !doc
+                                .file_path
+                                .as_deref()
+                                .is_some_and(|p| same_path(p, &path))
+                        {
+                            continue;
+                        }
+                    }
+                    self.set_tab_disk_stamp(tab_id, stamp);
+                    let current_md = if ix == self.active_tab {
+                        self.current_markdown(cx)
+                    } else {
+                        self.tab_doc(ix).to_markdown()
+                    };
+                    if current_md == text {
+                        continue;
+                    }
+                    let mut reloaded = RichDoc::from_markdown(&text, Some(path.clone()));
+                    reloaded.file_format = format;
+                    reloaded.dirty = false;
+                    if ix == self.active_tab {
+                        let prev_scroll = self.scroll_handle.offset();
+                        self.doc = reloaded;
+                        self.measured.borrow_mut().blocks.clear();
+                        self.collapsed_code_blocks.clear();
+                        self.reset_doc_view_state();
+                        self.clamp_cursor_after_doc_change();
+                        self.scroll_handle.set_offset(prev_scroll);
+                        if self.mode != EditorViewMode::Wysiwyg {
+                            self.sync_source_editor_from_doc(false, window, cx);
+                        }
+                    } else {
+                        self.tabs[ix].doc = reloaded;
+                        self.tabs[ix].measured.blocks.clear();
+                        self.tabs[ix].collapsed_code_blocks.clear();
+                    }
+                    ui_changed = true;
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    window.push_notification(
+                        Notification::info(locale.format("tab_reloaded_externally_notice", "name", &name)),
+                        cx,
+                    );
+                }
+                ExternalTabChange::Conflict {
+                    tab_id,
+                    path,
+                    stamp,
+                } => {
+                    let Some(ix) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                        continue;
+                    };
+                    if !self
+                        .tab_doc(ix)
+                        .file_path
+                        .as_deref()
+                        .is_some_and(|p| same_path(p, &path))
+                    {
+                        continue;
+                    }
+                    self.set_tab_disk_stamp(tab_id, stamp);
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    window.push_notification(
+                        Notification::warning(locale.format("tab_external_conflict_notice", "name", &name)),
+                        cx,
+                    );
+                }
+            }
+        }
+
+        if session_changed {
+            self.save_session();
+        }
+        if ui_changed {
+            cx.notify();
+        }
+    }
+}

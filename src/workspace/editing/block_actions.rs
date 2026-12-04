@@ -1,0 +1,606 @@
+//! 块级插入命令、斜杠 `/` 菜单过滤与执行、自定义 Emoji 选择器联动。
+
+use super::super::*;
+
+impl MarkdownWorkspace {
+    /// 插入新块后将光标定位到 `addr` 开头并恢复编辑器焦点；
+    /// 仅在光标超出当前视口时微调滚动，绝不强制把新块顶到视口顶部。
+    pub(in crate::workspace) fn focus_inserted_leaf(
+        &mut self,
+        addr: LeafAddr,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.place_caret(addr, Caret::new(0), false);
+        window.focus(&self.focus_handle, cx);
+        self.schedule_caret_reveal(window, cx);
+    }
+
+    /// 源码模式下直接把 Markdown 片段插进源码编辑器；返回 `true` 表示已在源码模式处理完毕。
+    fn insert_source_snippet(&mut self, snippet: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.mode == EditorViewMode::Wysiwyg {
+            return false;
+        }
+        let text = snippet.to_string();
+        self.source_editor.update(cx, |s, cx| {
+            s.insert(text, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    pub(in crate::workspace) fn insert_alert(&mut self, kind: AlertKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != EditorViewMode::Wysiwyg {
+            let sample = Self::locale(cx).text("alert_sample");
+            let tag = kind.label();
+            self.insert_source_snippet(&format!("\n> [!{tag}]\n> {sample}\n"), window, cx);
+            return;
+        }
+        let idx = self.current_block_index();
+        let sample = Self::locale(cx).text("alert_sample").to_string();
+        let next = self.doc.insert_alert_block(idx, kind, &sample);
+        self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn insert_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.insert_source_snippet("\n```rust\n\n```\n", window, cx) {
+            return;
+        }
+        let idx = self.current_block_index();
+        let next = self.doc.insert_code_block(idx, "rust");
+        self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn insert_mermaid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != EditorViewMode::Wysiwyg {
+            let tpl = mermaid_template_source("flow");
+            self.insert_source_snippet(&format!("\n```mermaid\n{tpl}\n```\n"), window, cx);
+            return;
+        }
+        let idx = self.current_block_index();
+        let next = self.doc.insert_mermaid_block(idx);
+        self.place_caret(LeafAddr::Block(next), Caret::new(0), false);
+        if let Some(RichBlock::CodeBlock { id, code, .. }) = self.doc.blocks.get(next) {
+            let id = *id;
+            let code = code.clone();
+            self.editing_mermaid_id = Some(id);
+            self.with_sync_suppressed(|this| {
+                this.mermaid_input.update(cx, |s, cx| {
+                    s.set_value(code, window, cx);
+                    s.focus(window, cx);
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn insert_math_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.insert_source_snippet("\n$$\n\n$$\n", window, cx) {
+            return;
+        }
+        let idx = self.current_block_index();
+        let next = self.doc.insert_math_block(idx);
+        self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn insert_table_sized(
+        &mut self,
+        cols: usize,
+        total_rows: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode != EditorViewMode::Wysiwyg {
+            let cols = cols.clamp(1, 20);
+            let body_rows = total_rows.clamp(2, 50) - 1;
+            let header = format!("|{}|", "  |".repeat(cols));
+            let sep = format!("|{}|", " --- |".repeat(cols));
+            let mut md = format!("\n{header}\n{sep}\n");
+            for _ in 0..body_rows {
+                md.push_str(&header);
+                md.push('\n');
+            }
+            self.source_editor.update(cx, |s, cx| {
+                s.insert(md, window, cx);
+                s.focus(window, cx);
+            });
+            cx.notify();
+            return;
+        }
+        let idx = self.current_block_index();
+        let next = self.doc.insert_table_sized(idx, cols, total_rows);
+        let addr = LeafAddr::TableCell {
+            block: next,
+            row: None,
+            col: 0,
+        };
+        self.focus_inserted_leaf(addr, window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn insert_divider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.insert_source_snippet("\n---\n\n", window, cx) {
+            return;
+        }
+        let idx = self.current_block_index();
+        let next = self.doc.insert_thematic_break(idx);
+        self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn apply_block_move(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let idx = self.current_block_index();
+        let moved = if up {
+            self.doc.move_block_up(idx)
+        } else {
+            self.doc.move_block_down(idx)
+        };
+        if let Some(new_idx) = moved {
+            let addr = LeafAddr::Block(new_idx);
+            self.place_caret(addr, Caret::new(0), false);
+            window.focus(&self.focus_handle, cx);
+            self.schedule_caret_reveal(window, cx);
+            cx.notify();
+        }
+    }
+
+    // ---- `/` 斜杠快速插入菜单（6 列基础网格与彩色常用列表） ----
+
+    pub(in crate::workspace) fn filtered_slash_indices(&self, locale: Locale) -> Vec<usize> {
+        let Some(slash) = &self.slash_menu else {
+            return Vec::new();
+        };
+        let q = slash.query.trim().to_lowercase();
+        if q.is_empty() {
+            let mut out = Vec::with_capacity(SLASH_GRID_INDICES.len() + SLASH_COMMON_INDICES.len());
+            out.extend_from_slice(SLASH_GRID_INDICES);
+            out.extend_from_slice(SLASH_COMMON_INDICES);
+            return out;
+        }
+        let mut ranked: Vec<(u8, usize)> = Vec::new();
+        for (i, spec) in SLASH_SPECS.iter().enumerate() {
+            let label = Self::slash_label(locale, spec.kind).to_lowercase();
+            let score = if label.starts_with(&q) {
+                0
+            } else if spec.keywords.iter().any(|k| k.eq_ignore_ascii_case(&q)) {
+                1
+            } else if spec
+                .keywords
+                .iter()
+                .any(|k| k.to_lowercase().starts_with(&q))
+            {
+                2
+            } else if label.contains(&q)
+                || spec.keywords.iter().any(|k| k.to_lowercase().contains(&q))
+            {
+                3
+            } else {
+                continue;
+            };
+            ranked.push((score, i));
+        }
+        ranked.sort_by_key(|&(score, idx)| (score, idx));
+        ranked.into_iter().map(|(_, idx)| idx).collect()
+    }
+
+    pub(in crate::workspace) fn sync_slash_query_after_edit(&mut self, addr: LeafAddr, caret: usize, cx: &App) {
+        let Some((slash_addr, trigger)) = self
+            .slash_menu
+            .as_ref()
+            .map(|s| (s.addr, s.trigger_offset))
+        else {
+            return;
+        };
+        if slash_addr != addr {
+            self.slash_menu = None;
+            return;
+        }
+        let Some(trigger) = trigger else {
+            return;
+        };
+        let text = self.doc.leaf_rendered_text(addr);
+        let slash_len = if text.get(trigger..).is_some_and(|s| s.starts_with('/')) {
+            1
+        } else if text.get(trigger..).is_some_and(|s| s.starts_with('／')) {
+            '／'.len_utf8()
+        } else {
+            self.slash_menu = None;
+            return;
+        };
+        if caret < trigger + slash_len {
+            self.slash_menu = None;
+            return;
+        }
+        let end = clamp_str_boundary(&text, caret);
+        let q = &text[trigger + slash_len..end];
+        if q.contains('\n') || q.len() > 24 || (q.contains(' ') && q.len() > 1) {
+            self.slash_menu = None;
+            return;
+        }
+        if let Some(slash) = self.slash_menu.as_mut() {
+            slash.query = q.to_string();
+            slash.sub = None;
+        }
+        let count = self.filtered_slash_indices(Self::locale(cx)).len();
+        if let Some(slash) = self.slash_menu.as_mut() {
+            if count == 0 {
+                slash.selected = 0;
+            } else {
+                slash.selected = slash.selected.min(count - 1);
+            }
+        }
+    }
+
+    pub(in crate::workspace) fn insert_alert_with_emoji(
+        &mut self,
+        kind: AlertKind,
+        emoji: Option<String>,
+        open_emoji_picker_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode != EditorViewMode::Wysiwyg {
+            let sample = Self::locale(cx).text("alert_sample");
+            let prefix = emoji
+                .as_deref()
+                .map(|em| format!("{em} "))
+                .unwrap_or_default();
+            self.insert_source_snippet(&format!("\n> [!TIP]\n> {prefix}{sample}\n"), window, cx);
+            return;
+        }
+        let prev_origin = self
+            .cursor_leaf
+            .and_then(|a| self.doc.leaf_key_for(a))
+            .and_then(|k| self.geometries.borrow().get(&k).map(|g| g.bounds().origin));
+        let idx = self.current_block_index();
+        let sample = Self::locale(cx).text("alert_sample").to_string();
+        let next = self.doc.insert_alert_with_emoji(idx, kind, emoji, &sample);
+        let new_id = self.doc.blocks.get(next).map(RichBlock::id);
+        self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
+        if open_emoji_picker_after {
+            if let Some(bid) = new_id {
+                let anchor = prev_origin.unwrap_or_else(|| point(px(320.), px(200.)));
+                self.open_emoji_picker(EmojiTarget::AlertBlock(bid), anchor, window, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn insert_toc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.insert_source_snippet("\n[TOC]\n\n", window, cx) {
+            return;
+        }
+        let idx = self.current_block_index();
+        let next = self.doc.insert_toc_block(idx);
+        let pid = self.doc.alloc_id();
+        let after = self.doc.insert_block_after(
+            next,
+            RichBlock::Paragraph {
+                id: pid,
+                content: RichText::default(),
+            },
+        );
+        self.focus_inserted_leaf(LeafAddr::Block(after), window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn edit_toc_block_by_id(
+        &mut self,
+        block_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.doc.blocks.iter().position(|b| b.id() == block_id) else {
+            return;
+        };
+        self.block_menu = None;
+        if let Some((addr, offset)) = self.doc.edit_toc_as_paragraph(idx) {
+            self.place_caret(addr, Caret::new(offset), false);
+            window.focus(&self.focus_handle, cx);
+            self.schedule_caret_reveal(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::workspace) fn delete_toc_block_by_id(
+        &mut self,
+        block_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.doc.blocks.iter().position(|b| b.id() == block_id) else {
+            return;
+        };
+        self.block_menu = None;
+        let next = self.doc.delete_block(idx);
+        self.place_caret(LeafAddr::Block(next), Caret::new(0), false);
+        self.clamp_cursor_after_doc_change();
+        window.focus(&self.focus_handle, cx);
+        self.schedule_caret_reveal(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn insert_footnote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != EditorViewMode::Wysiwyg {
+            let sample = Self::locale(cx).text("footnote_sample");
+            self.insert_source_snippet(&format!("\n[^1]: {sample}\n"), window, cx);
+            return;
+        }
+        let idx = self.current_block_index();
+        let sample = Self::locale(cx).text("footnote_sample").to_string();
+        let next = self.doc.insert_footnote_block(idx, &sample);
+        self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn insert_html_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.insert_source_snippet("\n<div>\n  \n</div>\n", window, cx) {
+            return;
+        }
+        let idx = self.current_block_index();
+        let next = self.doc.insert_html_block(idx);
+        self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn insert_inline_math(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.insert_source_snippet("$E = mc^2$", window, cx) {
+            return;
+        }
+        let addr = self.cursor_leaf.unwrap_or(LeafAddr::Block(0));
+        let range = self.selected_byte_range();
+        let (pos, _) = self.doc.replace_in_leaf(addr, range, "$E = mc^2$");
+        self.place_caret(addr, Caret::new(pos), false);
+        window.focus(&self.focus_handle, cx);
+        self.schedule_caret_reveal(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn open_emoji_picker(
+        &mut self,
+        target: EmojiTarget,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 点表情按钮时表情面板刚因为“点了外部”收起：这次点击是想关掉它
+        if self.just_dismissed(OverlayKind::Emoji(target)) {
+            return;
+        }
+        self.close_anchored_overlays();
+        self.emoji_anim_epoch = self.emoji_anim_epoch.wrapping_add(1);
+        self.with_sync_suppressed(|this| {
+            this.emoji_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        });
+        self.emoji_picker = Some(EmojiPickerState {
+            target,
+            category_idx: 0,
+            anchor,
+        });
+        let fh = self.emoji_search_input.focus_handle(cx);
+        window.defer(cx, move |window, cx| fh.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn apply_picked_emoji(
+        &mut self,
+        glyph: &str,
+        record: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = self.emoji_picker.take() else {
+            return;
+        };
+        if record {
+            self.prefs.record_emoji(glyph);
+            storage::save_prefs(&self.prefs);
+        }
+        match picker.target {
+            EmojiTarget::Inline(addr, offset) => {
+                let text = self.doc.leaf_rendered_text(addr);
+                let pos = clamp_str_boundary(&text, offset);
+                let (new_pos, _) = self.doc.replace_in_leaf(addr, pos..pos, glyph);
+                self.place_caret(addr, Caret::new(new_pos), false);
+                window.focus(&self.focus_handle, cx);
+                self.schedule_caret_reveal(window, cx);
+            }
+            EmojiTarget::AlertBlock(block_id) => {
+                if let Some(idx) = self.doc.blocks.iter().position(|b| b.id() == block_id) {
+                    let next_emoji = if glyph.is_empty() {
+                        None
+                    } else {
+                        Some(glyph.to_string())
+                    };
+                    self.doc.set_alert_emoji(idx, next_emoji);
+                }
+                window.focus(&self.focus_handle, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn insert_custom_emoji_callout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.emoji_seed = self.emoji_seed.wrapping_add(1);
+        let em = emoji::random_emoji(self.emoji_seed).to_string();
+        self.insert_alert_with_emoji(AlertKind::Tip, Some(em), true, window, cx);
+    }
+
+    pub(in crate::workspace) fn execute_slash_kind(&mut self, kind: SlashKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.execute_slash_kind_sized(kind, None, window, cx);
+    }
+
+    pub(in crate::workspace) fn execute_slash_kind_sized(
+        &mut self,
+        kind: SlashKind,
+        table_size: Option<(usize, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let slash = self.slash_menu.take();
+        let caret_anchor = self
+            .cursor_leaf
+            .and_then(|a| self.doc.leaf_key_for(a))
+            .and_then(|k| {
+                let geoms = self.geometries.borrow();
+                let g = geoms.get(&k)?;
+                let p = g.position_for_index(self.cursor_head.index);
+                Some(point(p.x, p.y + g.line_height().max(px(20.)) + px(4.)))
+            })
+            .unwrap_or_else(|| point(px(300.), px(200.)));
+
+        if let Some(s) = slash {
+            if let Some(trigger) = s.trigger_offset {
+                let text = self.doc.leaf_rendered_text(s.addr);
+                let end = clamp_str_boundary(&text, self.cursor_head.index).max(trigger);
+                if trigger < end {
+                    let (pos, _) = self.doc.replace_in_leaf(s.addr, trigger..end, "");
+                    self.place_caret(s.addr, Caret::new(pos), false);
+                }
+            } else {
+                self.place_caret(s.addr, Caret::new(0), false);
+            }
+        }
+
+        let idx = self.current_block_index();
+        match kind {
+            SlashKind::Paragraph => self.doc.set_heading_level(idx, 0),
+            SlashKind::Heading(level) => self.doc.set_heading_level(idx, level),
+            SlashKind::Bullet => self.doc.toggle_bullet_list(idx),
+            SlashKind::Ordered => self.doc.toggle_ordered_list(idx),
+            SlashKind::Task => self.doc.toggle_task_list(idx),
+            SlashKind::Quote => self.doc.toggle_blockquote(idx),
+            SlashKind::CalloutMenu => {
+                self.insert_alert(AlertKind::Tip, window, cx);
+                return;
+            }
+            SlashKind::Alert(ak) => {
+                self.insert_alert(ak, window, cx);
+                return;
+            }
+            SlashKind::AlertEmoji => {
+                self.emoji_seed = self.emoji_seed.wrapping_add(1);
+                let em = emoji::random_emoji(self.emoji_seed).to_string();
+                self.insert_alert_with_emoji(AlertKind::Tip, Some(em), true, window, cx);
+                return;
+            }
+            SlashKind::Emoji => {
+                let addr = self.cursor_leaf.unwrap_or(LeafAddr::Block(idx));
+                self.open_emoji_picker(
+                    EmojiTarget::Inline(addr, self.cursor_head.index),
+                    caret_anchor,
+                    window,
+                    cx,
+                );
+                return;
+            }
+            SlashKind::CodeBlock => {
+                self.insert_code_block(window, cx);
+                return;
+            }
+            SlashKind::Mermaid => {
+                self.insert_mermaid(window, cx);
+                return;
+            }
+            SlashKind::MathBlock => {
+                self.insert_math_block(window, cx);
+                return;
+            }
+            SlashKind::InlineMath => {
+                self.insert_inline_math(window, cx);
+                return;
+            }
+            SlashKind::Table => {
+                if let Some((cols, rows)) = table_size {
+                    self.insert_table_sized(cols, rows, window, cx);
+                } else {
+                    self.open_table_dialog(window, cx);
+                }
+                return;
+            }
+            SlashKind::ImageLocal => {
+                self.insert_image_dialog(window, cx);
+                return;
+            }
+            SlashKind::ImageUrl => {
+                self.open_image_url_dialog(window, cx);
+                return;
+            }
+            SlashKind::VideoLocal => {
+                self.insert_video_dialog(window, cx);
+                return;
+            }
+            SlashKind::Divider => {
+                self.insert_divider(window, cx);
+                return;
+            }
+            SlashKind::Link => {
+                self.open_link_dialog(window, cx);
+                return;
+            }
+            SlashKind::Toc => {
+                self.insert_toc(window, cx);
+                return;
+            }
+            SlashKind::Footnote => {
+                self.insert_footnote(window, cx);
+                return;
+            }
+            SlashKind::HtmlBlock => {
+                self.insert_html_block(window, cx);
+                return;
+            }
+        }
+        window.focus(&self.focus_handle, cx);
+        self.schedule_caret_reveal(window, cx);
+        cx.notify();
+    }
+
+    /// 在指定块下方插入任意块（供左侧块菜单「在下方添加 >」使用）。
+    pub(in crate::workspace) fn insert_kind_below_block(
+        &mut self,
+        after_idx: usize,
+        kind: SlashKind,
+        table_size: Option<(usize, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.block_menu = None;
+        let clamped = after_idx.min(self.doc.blocks.len().saturating_sub(1));
+        match kind {
+            SlashKind::Paragraph
+            | SlashKind::Heading(_)
+            | SlashKind::Bullet
+            | SlashKind::Ordered
+            | SlashKind::Task
+            | SlashKind::Quote
+            | SlashKind::InlineMath
+            | SlashKind::Emoji => {
+                let pid = self.doc.alloc_id();
+                let p_idx = self.doc.insert_block_after(
+                    clamped,
+                    RichBlock::Paragraph {
+                        id: pid,
+                        content: RichText::default(),
+                    },
+                );
+                let addr = LeafAddr::Block(p_idx);
+                self.place_caret(addr, Caret::new(0), false);
+                self.execute_slash_kind_sized(kind, table_size, window, cx);
+            }
+            _ => {
+                self.place_caret(LeafAddr::Block(clamped), Caret::new(0), false);
+                self.execute_slash_kind_sized(kind, table_size, window, cx);
+            }
+        }
+    }
+
+    // ---- WYSIWYG 鼠标命中与拖拽选区 ----
+
+}

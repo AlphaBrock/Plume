@@ -1,0 +1,150 @@
+//! Windows 单实例命名管道 IPC：
+//! 当 Plume 已经在运行时，用户在资源管理器双击 `.md` 或通过右键菜单「使用 Plume 打开」另一篇文档，
+//! 新进程会把待打开的路径通过每用户命名管道发给已有实例（在新标签页打开并置前窗口），随后安静退出。
+
+use std::path::PathBuf;
+use std::thread;
+
+use futures::channel::mpsc;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE, FILE_SHARE_NONE, FlushFileBuffers,
+    OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+    PIPE_WAIT, WaitNamedPipeW,
+};
+use windows::core::HSTRING;
+
+const PIPE_BUFFER: u32 = 16 * 1024;
+const MAX_PAYLOAD: usize = 256 * 1024;
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn pipe_name() -> String {
+    let raw_user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+    let safe_user: String = raw_user
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!(r"\\.\pipe\Plume.SingleInstance.{safe_user}")
+}
+
+/// 尝试将待打开路径（可为空，仅唤醒窗口）发送给正在运行的 Plume 实例。
+/// 返回 `true` 表示已有实例接收成功，调用方可以直接退出。
+pub fn try_forward_to_existing(paths: &[PathBuf]) -> bool {
+    let name = HSTRING::from(pipe_name());
+    let payload = serde_json::to_vec(
+        &paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| b"[]".to_vec());
+
+    for attempt in 0..2 {
+        let handle = unsafe {
+            CreateFileW(
+                &name,
+                FILE_GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        };
+        match handle {
+            Ok(h) if h != INVALID_HANDLE_VALUE => {
+                let guard = HandleGuard(h);
+                let mut written = 0u32;
+                let ok = unsafe { WriteFile(guard.0, Some(&payload), Some(&mut written), None) }
+                    .is_ok();
+                let _ = unsafe { FlushFileBuffers(guard.0) };
+                return ok;
+            }
+            _ => {
+                if attempt == 0 && unsafe { GetLastError() } == ERROR_PIPE_BUSY {
+                    let _ = unsafe { WaitNamedPipeW(&name, 800) };
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// 启动后台命名管道监听线程，接收来自后续实例的打开路径请求。
+pub fn spawn_listener() -> mpsc::UnboundedReceiver<Vec<PathBuf>> {
+    let (tx, rx) = mpsc::unbounded();
+    let name_str = pipe_name();
+    thread::spawn(move || {
+        let name = HSTRING::from(name_str);
+        loop {
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    &name,
+                    PIPE_ACCESS_INBOUND,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    8,
+                    PIPE_BUFFER,
+                    PIPE_BUFFER,
+                    0,
+                    None,
+                )
+            };
+            if pipe == INVALID_HANDLE_VALUE {
+                break;
+            }
+            let guard = HandleGuard(pipe);
+            let connected = unsafe { ConnectNamedPipe(guard.0, None) }.is_ok()
+                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            if !connected {
+                continue;
+            }
+
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let mut read = 0u32;
+                let res = unsafe { ReadFile(guard.0, Some(&mut chunk), Some(&mut read), None) };
+                if res.is_ok() && read > 0 {
+                    let take = (read as usize).min(MAX_PAYLOAD.saturating_sub(buf.len()));
+                    buf.extend_from_slice(&chunk[..take]);
+                    if buf.len() >= MAX_PAYLOAD {
+                        break;
+                    }
+                } else {
+                    if unsafe { GetLastError() } != ERROR_BROKEN_PIPE {
+                        break;
+                    }
+                    break;
+                }
+            }
+            let _ = unsafe { DisconnectNamedPipe(guard.0) };
+
+            if let Ok(strings) = serde_json::from_slice::<Vec<String>>(&buf) {
+                let paths: Vec<PathBuf> = strings.into_iter().map(PathBuf::from).collect();
+                if tx.unbounded_send(paths).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}

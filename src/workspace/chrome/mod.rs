@@ -1,0 +1,12 @@
+//! 窗口外框、菜单、工具栏、侧栏、查找替换、命令面板、快捷键抽屉与模态弹窗。
+
+pub(in crate::workspace) mod command_palette;
+pub(in crate::workspace) mod dialogs;
+pub(in crate::workspace) mod find_panel;
+pub(in crate::workspace) mod format_bar;
+pub(in crate::workspace) mod menu;
+pub(in crate::workspace) mod menu_entries;
+pub(in crate::workspace) mod more_menu;
+pub(in crate::workspace) mod shortcuts_drawer;
+pub(in crate::workspace) mod sidebar_view;
+pub(in crate::workspace) mod top_bar;

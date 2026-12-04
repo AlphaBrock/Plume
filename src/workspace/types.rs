@@ -1,0 +1,618 @@
+//! 工作区内部枚举、浮层状态结构、斜杠菜单目录表与通用度量/格式化辅助函数。
+
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SidebarTab {
+    Outline,
+    Files,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditorViewMode {
+    Wysiwyg,
+    SourceCode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HomeTab {
+    AllDocs,
+    Recent,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SettingsPage {
+    #[default]
+    General,
+    Editor,
+    Storage,
+    About,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum UpdateCheckState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        url: String,
+    },
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlashKind {
+    Paragraph,
+    Heading(u8),
+    Bullet,
+    Ordered,
+    Task,
+    Quote,
+    /// 统一「高亮块 >」子菜单入口（包含 NOTE / TIP / IMPORTANT / WARNING / CAUTION 与自定义表情高亮块）
+    CalloutMenu,
+    Alert(AlertKind),
+    AlertEmoji,
+    Emoji,
+    CodeBlock,
+    Mermaid,
+    MathBlock,
+    InlineMath,
+    Table,
+    ImageLocal,
+    ImageUrl,
+    VideoLocal,
+    Divider,
+    Link,
+    Toc,
+    Footnote,
+    HtmlBlock,
+}
+
+pub(super) struct SlashSpec {
+    pub(super) kind: SlashKind,
+    pub(super) icon: &'static str,
+    /// 彩色列表图标颜色
+    pub(super) color: u32,
+    pub(super) keywords: &'static [&'static str],
+}
+
+pub(super) const SLASH_SPECS: &[SlashSpec] = &[
+    // 0
+    SlashSpec {
+        kind: SlashKind::Paragraph,
+        icon: "icons/type.svg",
+        color: 0x3b82f6,
+        keywords: &["text", "paragraph", "p", "zhengwen", "zw", "wenben", "正文", "段落"],
+    },
+    // 1
+    SlashSpec {
+        kind: SlashKind::Heading(1),
+        icon: "icons/heading-1.svg",
+        color: 0x3b82f6,
+        keywords: &["h1", "heading1", "title", "biaoti", "yiji", "bt", "一级标题", "大标题"],
+    },
+    // 2
+    SlashSpec {
+        kind: SlashKind::Heading(2),
+        icon: "icons/heading-2.svg",
+        color: 0x3b82f6,
+        keywords: &["h2", "heading2", "biaoti", "erji", "二级标题"],
+    },
+    // 3
+    SlashSpec {
+        kind: SlashKind::Heading(3),
+        icon: "icons/heading-3.svg",
+        color: 0x3b82f6,
+        keywords: &["h3", "heading3", "biaoti", "sanji", "三级标题"],
+    },
+    // 4
+    SlashSpec {
+        kind: SlashKind::Heading(4),
+        icon: "icons/heading-4.svg",
+        color: 0x3b82f6,
+        keywords: &["h4", "heading4", "biaoti", "siji", "四级标题"],
+    },
+    // 5
+    SlashSpec {
+        kind: SlashKind::Heading(5),
+        icon: "icons/heading-5.svg",
+        color: 0x3b82f6,
+        keywords: &["h5", "heading5", "biaoti", "wuji", "五级标题"],
+    },
+    // 6
+    SlashSpec {
+        kind: SlashKind::Heading(6),
+        icon: "icons/heading-6.svg",
+        color: 0x3b82f6,
+        keywords: &["h6", "heading6", "biaoti", "liuji", "六级标题"],
+    },
+    // 7
+    SlashSpec {
+        kind: SlashKind::Ordered,
+        icon: "icons/list-ordered.svg",
+        color: 0x6366f1,
+        keywords: &["ol", "ordered", "number", "youxu", "yx", "有序列表"],
+    },
+    // 8
+    SlashSpec {
+        kind: SlashKind::Bullet,
+        icon: "icons/list.svg",
+        color: 0x6366f1,
+        keywords: &["ul", "bullet", "list", "liebiao", "wuxu", "wx", "无序列表", "列表"],
+    },
+    // 9
+    SlashSpec {
+        kind: SlashKind::Task,
+        icon: "icons/square-check.svg",
+        color: 0x6366f1,
+        keywords: &["todo", "task", "check", "checkbox", "daiban", "renwu", "rw", "db", "待办", "任务", "勾选"],
+    },
+    // 10
+    SlashSpec {
+        kind: SlashKind::CodeBlock,
+        icon: "icons/braces.svg",
+        color: 0x22c55e,
+        keywords: &["code", "fence", "daima", "dmk", "dm", "代码块"],
+    },
+    // 11
+    SlashSpec {
+        kind: SlashKind::Quote,
+        icon: "icons/quote.svg",
+        color: 0x64748b,
+        keywords: &["quote", "blockquote", "yinyong", "yy", "引用"],
+    },
+    // 12
+    SlashSpec {
+        kind: SlashKind::Table,
+        icon: "icons/table.svg",
+        color: 0x10b981,
+        keywords: &["table", "grid", "biaoge", "bg", "表格"],
+    },
+    // 13
+    SlashSpec {
+        kind: SlashKind::CalloutMenu,
+        icon: "icons/sparkles.svg",
+        color: 0xf97316,
+        keywords: &["callout", "alert", "highlight", "gaoliang", "glk", "tishi", "高亮块", "提示块"],
+    },
+    // 14
+    SlashSpec {
+        kind: SlashKind::Emoji,
+        icon: "icons/face-slightly-smiling-plus.svg",
+        color: 0xf59e0b,
+        keywords: &["emoji", "smiley", "icon", "biaoqing", "bq", "表情", "表情符号"],
+    },
+    // 15
+    SlashSpec {
+        kind: SlashKind::ImageLocal,
+        icon: "icons/image.svg",
+        color: 0xf59e0b,
+        keywords: &["image", "img", "photo", "tupian", "tp", "图片", "本地图片"],
+    },
+    // 16
+    SlashSpec {
+        kind: SlashKind::ImageUrl,
+        icon: "icons/globe.svg",
+        color: 0x0ea5e9,
+        keywords: &["url", "web", "image", "wangluo", "wl", "网络图片"],
+    },
+    // 17
+    SlashSpec {
+        kind: SlashKind::Mermaid,
+        icon: "icons/git-branch.svg",
+        color: 0x8b5cf6,
+        keywords: &["mermaid", "diagram", "chart", "flow", "liuchengtu", "lct", "图表", "流程图"],
+    },
+    // 18
+    SlashSpec {
+        kind: SlashKind::MathBlock,
+        icon: "icons/sigma.svg",
+        color: 0xec4899,
+        keywords: &["math", "latex", "katex", "formula", "gongshi", "gs", "公式", "数学公式"],
+    },
+    // 19
+    SlashSpec {
+        kind: SlashKind::InlineMath,
+        icon: "icons/square-sigma.svg",
+        color: 0xd946ef,
+        keywords: &["inline", "math", "tex", "hangnei", "行内公式"],
+    },
+    // 20
+    SlashSpec {
+        kind: SlashKind::Link,
+        icon: "icons/link.svg",
+        color: 0x06b6d4,
+        keywords: &["link", "href", "url", "lianjie", "lj", "链接"],
+    },
+    // 21
+    SlashSpec {
+        kind: SlashKind::Divider,
+        icon: "icons/separator-horizontal.svg",
+        color: 0x64748b,
+        keywords: &["hr", "divider", "line", "fengexian", "fgx", "分割线", "分隔线"],
+    },
+    // 22
+    SlashSpec {
+        kind: SlashKind::Toc,
+        icon: "icons/table-of-contents.svg",
+        color: 0x0284c7,
+        keywords: &["toc", "outline", "contents", "mulu", "ml", "目录"],
+    },
+    // 23
+    SlashSpec {
+        kind: SlashKind::Footnote,
+        icon: "icons/bookmark-plus.svg",
+        color: 0x64748b,
+        keywords: &["footnote", "ref", "jiaozhu", "jz", "脚注"],
+    },
+    // 24
+    SlashSpec {
+        kind: SlashKind::HtmlBlock,
+        icon: "icons/file-code.svg",
+        color: 0x64748b,
+        keywords: &["html", "raw", "embed", "网页"],
+    },
+    // 25..30：高亮块子项（空查询折叠在「高亮块 >」子菜单内，输入关键字时可直接搜索命中）
+    SlashSpec {
+        kind: SlashKind::Alert(AlertKind::Note),
+        icon: "icons/info.svg",
+        color: 0x2563eb,
+        keywords: &["note", "info", "callout", "xinxi", "xx", "信息", "提示"],
+    },
+    SlashSpec {
+        kind: SlashKind::Alert(AlertKind::Tip),
+        icon: "icons/lightbulb.svg",
+        color: 0x16a34a,
+        keywords: &["tip", "callout", "jiqiao", "jq", "技巧", "提示"],
+    },
+    SlashSpec {
+        kind: SlashKind::Alert(AlertKind::Important),
+        icon: "icons/message-square-warning.svg",
+        color: 0x7c3aed,
+        keywords: &["important", "callout", "zhongyao", "zy", "重要"],
+    },
+    SlashSpec {
+        kind: SlashKind::Alert(AlertKind::Warning),
+        icon: "icons/triangle-alert.svg",
+        color: 0xd97706,
+        keywords: &["warning", "warn", "callout", "jinggao", "jg", "警告"],
+    },
+    SlashSpec {
+        kind: SlashKind::Alert(AlertKind::Caution),
+        icon: "icons/octagon-alert.svg",
+        color: 0xdc2626,
+        keywords: &["caution", "danger", "callout", "weixian", "wx", "危险", "警示"],
+    },
+    SlashSpec {
+        kind: SlashKind::AlertEmoji,
+        icon: "icons/sparkles.svg",
+        color: 0xf97316,
+        keywords: &["callout", "emoji", "custom", "gaoliang", "表情高亮块", "自定义高亮块"],
+    },
+    // 31：本地视频（支持拖拽、粘贴与行内直接播放）
+    SlashSpec {
+        kind: SlashKind::VideoLocal,
+        icon: "icons/video.svg",
+        color: 0x0ea5e9,
+        keywords: &["video", "movie", "mp4", "webm", "media", "shipin", "sp", "视频", "本地视频"],
+    },
+];
+
+/// 空查询时顶部 6 列「基础」图标网格（2 行 × 6 列 = 12 项，整齐紧凑）
+pub(super) const SLASH_GRID_INDICES: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+pub(super) const SLASH_GRID_COLS: usize = 6;
+/// 空查询时下方「常用」彩色列表（表格、高亮块子菜单、表情符号、图片、视频等常用 Markdown 元素）
+pub(super) const SLASH_COMMON_INDICES: &[usize] = &[12, 13, 14, 15, 16, 31, 10, 17, 18, 19, 20, 21, 22, 23, 24];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlashSub {
+    TableSize,
+    Callout,
+}
+
+#[derive(Clone)]
+pub(super) struct SlashMenuState {
+    pub(super) addr: LeafAddr,
+    /// `/` 字符所在字节偏移；若是通过左侧 `+` 手柄打开，则为 `None`（不删除正文字符）。
+    pub(super) trigger_offset: Option<usize>,
+    pub(super) query: String,
+    pub(super) selected: usize,
+    pub(super) sub: Option<SlashSub>,
+    pub(super) table_hover: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EmojiTarget {
+    /// 在正文当前光标处插入表情符号
+    Inline(LeafAddr, usize),
+    /// 修改指定高亮块（Alert）的自定义 Emoji 图标
+    AlertBlock(u64),
+}
+
+/// 点外部会自动收起的自绘浮层；记下刚收起的是哪个，避免同一次点击落在触发按钮上又把它打开。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OverlayKind {
+    Slash,
+    Fence,
+    Block(u64),
+    Emoji(EmojiTarget),
+    HomeSearch,
+    Find,
+    /// 自绘菜单（右键菜单、下拉按钮），带菜单键
+    Menu(u64),
+}
+
+#[derive(Clone)]
+pub(super) struct EmojiPickerState {
+    pub(super) target: EmojiTarget,
+    /// 0 = 最近，1..=7 对应 `emoji::categories()` 的 7 个分类
+    pub(super) category_idx: usize,
+    pub(super) anchor: Point<Pixels>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlockMenuSub {
+    AddBelow,
+    AddBelowTable,
+    AddBelowCallout,
+}
+
+#[derive(Clone)]
+pub(super) struct BlockMenuState {
+    pub(super) block_idx: usize,
+    pub(super) block_id: u64,
+    pub(super) anchor: Point<Pixels>,
+    pub(super) sub: Option<BlockMenuSub>,
+    pub(super) table_hover: Option<(usize, usize)>,
+}
+
+/// 输入 ```` ``` ```` 后的代码块语言自动补全浮层状态
+#[derive(Clone)]
+pub(super) struct FenceMenuState {
+    pub(super) addr: LeafAddr,
+    pub(super) query: String,
+    pub(super) selected: usize,
+}
+
+/// 侧边栏顶栏与编辑器文档标签栏的统一高度（紧凑 35px = 34px 内容区 + 1px 底部分隔线，左右齐平）。
+pub(super) const PANEL_HEADER_HEIGHT: f32 = 35.0;
+
+/// 侧边栏收起按钮与标签栏列表下拉按钮的统一尺寸。
+pub(super) const PANEL_HEADER_BTN_SIZE: f32 = 26.0;
+
+/// 浮动格式工具栏展开总高度（含上下留白与阴影空间）。
+pub(super) const FORMAT_BAR_HEIGHT: f32 = 54.0;
+
+/// 命令面板浮层快照（以编辑器区域居中定位，而非全局窗口居中）。
+pub(super) struct CommandPaletteOverlay {
+    pub(super) group_specs: Rc<Vec<(String, Vec<CommandItem>)>>,
+    pub(super) action_matrix: Rc<Vec<Vec<PaletteAction>>>,
+    pub(super) anim_epoch: u64,
+}
+
+#[derive(Clone)]
+pub(super) enum PaletteAction {
+    GoHome,
+    OpenSettings,
+    JumpHeading(usize),
+    OpenFile(PathBuf),
+    NewFile,
+    OpenDialog,
+    Save,
+    SaveAs,
+    ExportHtml,
+    ExportPdf,
+    ExportDocx,
+    OpenSample,
+    ToggleFind,
+    SetMode(EditorViewMode),
+    ToggleSidebar,
+    ToggleShortcuts,
+    ToggleFocus,
+    ToggleTypewriter,
+    ToggleWidePaper,
+    InsertCodeBlock,
+    InsertMermaid,
+    InsertMathBlock,
+    InsertTable,
+    InsertAlert(AlertKind),
+    InsertDivider,
+}
+
+/// 硬换行（Shift+Enter）插入的文字。
+pub(super) const HARD_BREAK_STR: &str = "\r";
+
+/// 显示文本的 UTF-8 / UTF-16 偏移换算（输入法接口用），不做 Markdown 解析
+pub(super) struct TextUnits(String);
+
+impl TextUnits {
+    pub(super) fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    pub(super) fn utf8_to_utf16(&self, byte_offset: usize) -> usize {
+        utf8_to_utf16_in(&self.0, byte_offset)
+    }
+
+    pub(super) fn utf16_to_utf8(&self, utf16_offset: usize) -> usize {
+        utf16_to_utf8_in(&self.0, utf16_offset)
+    }
+}
+
+pub(super) fn lucide_icon(path: &'static str) -> Icon {
+    Icon::default().path(path)
+}
+
+/// 标准操作按钮（弹窗保存/确认、主页主要操作按钮共用：34px 高、16px 横向内边距、7px 圆角、14px 字号）。
+pub(super) fn action_button(id: impl Into<gpui_kit::ElementId>) -> Button {
+    Button::new(id)
+        .h(px(34.))
+        .px(px(16.))
+        .rounded(px(7.))
+        .text_size(px(14.))
+}
+
+pub(super) fn ensure_extension(path: PathBuf, ext: &str) -> PathBuf {
+    if path.extension().is_none() {
+        path.with_extension(ext)
+    } else {
+        path
+    }
+}
+
+pub(super) fn mermaid_template_source(kind: &str) -> &'static str {
+    match kind {
+        "seq" => "sequenceDiagram\n    participant U as User\n    participant S as Server\n    U->>S: Request\n    S-->>U: Response",
+        "state" => "stateDiagram-v2\n    [*] --> Draft\n    Draft --> Review\n    Review --> Published\n    Published --> [*]",
+        "class" => "classDiagram\n    class Document {\n        +String title\n        +render()\n    }\n    class Block\n    Document --> Block",
+        "er" => "erDiagram\n    USER ||--o{ NOTE : writes\n    NOTE ||--|{ TAG : has",
+        _ => "flowchart LR\n    A[Start] --> B{Ready?}\n    B -->|Yes| C[Ship]\n    B -->|No| D[Polish]",
+    }
+}
+
+/// 全局持有当前工作区的弱引用，便于收到 shutdown / EOF 时同步写出恢复数据。
+
+/// 虚拟化的高度缓存：环境（视口宽、字号、宽版）变了全部作废。
+#[derive(Default)]
+pub(super) struct MeasureCache {
+    pub(super) env: (u32, u32, bool),
+    pub(super) blocks: HashMap<u64, Measured>,
+}
+
+pub(super) struct Measured {
+    pub(super) key: MeasureKey,
+    pub(super) height: f32,
+}
+
+/// 块的高度取决于这些：内容、所在容器、交互状态（光标在不在里面、是否在编辑等）、异步内容的出图进度。
+#[derive(Clone, PartialEq)]
+pub(super) struct MeasureKey {
+    pub(super) block: RichBlock,
+    pub(super) nest: Vec<Ctn>,
+    /// 是不是引用的第一块 / 最后一块（决定进出引用时多留的那段空白）
+    pub(super) edges: (bool, bool),
+    pub(super) state: [bool; 7],
+    pub(super) epoch: u64,
+}
+
+/// 设了 PLUME_NO_VIRTUAL 时每块都画（对照截图、排查问题用）。
+pub(super) fn virtualization_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("PLUME_NO_VIRTUAL").is_some_and(|v| !v.is_empty()))
+}
+
+/// 块里有没有要异步出图的东西（图片、Mermaid、公式、视频封面）：有的话出图后高度会变。
+pub(super) fn block_has_async_content(block: &RichBlock) -> bool {
+    if block.video_src().is_some() {
+        return true;
+    }
+    let text_async = |rt: &RichText| {
+        let s = rt.src();
+        s.contains("![") || s.contains('$') || s.contains("<img") || s.contains("<IMG")
+    };
+    match block {
+        RichBlock::MathBlock { .. } => true,
+        RichBlock::CodeBlock { .. } => block.is_mermaid(),
+        RichBlock::Table { headers, rows, .. } => {
+            headers.iter().chain(rows.iter().flatten()).any(text_async)
+        }
+        _ => block.rich_text().is_some_and(text_async),
+    }
+}
+
+/// 没量过的块的粗估高度（只影响第一帧之前的滚动条和跳转估算；没量过的块在进入虚拟窗口后会实测更新）。
+pub(super) fn estimate_block_height(block: &RichBlock, line_height: f32) -> f32 {
+    if block.video_src().is_some() {
+        return 410.0;
+    }
+    let has_img = |rt: &RichText| {
+        let s = rt.src();
+        s.contains("![") || s.contains("<img") || s.contains("<IMG")
+    };
+    match block {
+        RichBlock::CodeBlock { .. } if block.is_mermaid() => 320.0,
+        RichBlock::CodeBlock { code, .. } => 58.0 + code.lines().count().max(1) as f32 * 20.0,
+        RichBlock::Table { headers, rows, .. } => {
+            let mut h = 20.0 + if headers.iter().any(has_img) { 200.0 } else { 41.0 };
+            for row in rows {
+                h += if row.iter().any(has_img) { 220.0 } else { 41.0 };
+            }
+            h
+        }
+        RichBlock::MathBlock { .. } => 80.0,
+        RichBlock::ThematicBreak { .. } => 28.0,
+        _ => {
+            if block.rich_text().is_some_and(has_img) {
+                return 340.0;
+            }
+            // 用字节长度粗估字符数（零解析），避免冷启动或改窗宽时触发全文档 to_mdast
+            let est_chars = block.rich_text().map_or(1, |rt| (rt.src().len() / 2).max(1));
+            10.0 + (est_chars as f32 / 40.0).ceil().max(1.0) * line_height
+        }
+    }
+}
+
+/// 块的上下外边距（px）。画块时用它，量高度时也用它，两边必须一致。
+/// Mermaid 卡片、视频卡片和目录不走普通段落间距，它们自己的外边距也写在这里。
+/// 进出引用块时多留的空白：引用不和前后的列表、表格挤在一起
+const QUOTE_EDGE: f32 = 6.0;
+
+/// 第 `i` 块是不是一段引用的开头 / 结尾（前 / 后一块不在引用里）
+pub(super) fn quote_edges(doc: &RichDoc, i: usize) -> (bool, bool) {
+    let quoted = |k: usize| {
+        matches!(doc.blocks.get(k), Some(RichBlock::Blockquote { .. })) || doc.nest_of(k).contains(&Ctn::Quote)
+    };
+    if !quoted(i) {
+        return (false, false);
+    }
+    (i > 0 && !quoted(i - 1), i + 1 < doc.blocks.len() && !quoted(i + 1))
+}
+
+/// 第 `i` 块在文档流里的上下外边距：块本身的边距，加上进出引用的空白
+pub(super) fn flow_margins(doc: &RichDoc, i: usize) -> (f32, f32) {
+    let Some(block) = doc.blocks.get(i) else {
+        return (0.0, 0.0);
+    };
+    let (mut mt, mut mb) = block_margins(block);
+    let (first, last) = quote_edges(doc, i);
+    if first {
+        mt += QUOTE_EDGE;
+    }
+    if last {
+        mb += QUOTE_EDGE;
+    }
+    (mt, mb)
+}
+
+pub(super) fn block_margins(block: &RichBlock) -> (f32, f32) {
+    if block.video_src().is_some() {
+        return (8.0, 10.0);
+    }
+    match block {
+        RichBlock::CodeBlock { .. } if block.is_mermaid() => (8.0, 8.0),
+        RichBlock::Toc { .. } => (6.0, 10.0),
+        RichBlock::Heading { level: 1, .. } => (22.0, 10.0),
+        RichBlock::Heading { level: 2, .. } => (20.0, 8.0),
+        RichBlock::Heading { .. } => (14.0, 4.0),
+        RichBlock::BulletListItem { .. }
+        | RichBlock::OrderedListItem { .. }
+        | RichBlock::TaskListItem { .. } => (2.0, 2.0),
+        RichBlock::CodeBlock { .. } | RichBlock::Table { .. } => (8.0, 10.0),
+        RichBlock::ThematicBreak { .. } => (20.0, 20.0),
+        _ => (4.0, 8.0),
+    }
+}
+
+/// 表格工具条的四个操作。
+#[derive(Clone, Copy)]
+pub(super) enum TableEdit {
+    RowAbove,
+    RowBelow,
+    ColLeft,
+    ColRight,
+    RemoveRow,
+    RemoveCol,
+}
+

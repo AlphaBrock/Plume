@@ -1,0 +1,440 @@
+//! 所见即所得编辑核心：光标/选区管理、块级插入、键鼠交互、剪贴板粘贴与中文输入法（IME）桥接。
+
+mod block_actions;
+mod ime;
+pub(crate) mod keymap;
+mod navigation;
+mod pointer_clipboard;
+
+use super::*;
+
+impl MarkdownWorkspace {
+    pub(in crate::workspace) fn reset_caret_blink(&mut self) {
+        self.caret_blink_on = true;
+        self.caret_blink_epoch = self.caret_blink_epoch.wrapping_add(1);
+    }
+
+    /// 光标所在叶子里被选中的字节范围。跨块选区时只是光标这一端所在叶子的那部分。
+    pub(in crate::workspace) fn selected_byte_range(&self) -> Range<usize> {
+        if let (Some(anchor), Some(head)) = (self.anchor_pos(), self.head_pos()) {
+            if anchor.leaf != head.leaf {
+                let len = self.doc.leaf_rendered_text(head.leaf).len();
+                return match self.doc.order_positions(anchor, head) {
+                    Some((start, _)) if start == anchor => 0..head.offset,
+                    _ => head.offset..len,
+                };
+            }
+        }
+        let a = self.cursor_anchor;
+        let b = self.cursor_head.index;
+        a.min(b)..a.max(b)
+    }
+
+    pub(in crate::workspace) fn anchor_pos(&self) -> Option<DocPos> {
+        Some(DocPos {
+            leaf: self.anchor_leaf.or(self.cursor_leaf)?,
+            offset: self.cursor_anchor,
+        })
+    }
+
+    pub(in crate::workspace) fn head_pos(&self) -> Option<DocPos> {
+        Some(DocPos {
+            leaf: self.cursor_leaf?,
+            offset: self.cursor_head.index,
+        })
+    }
+
+    /// 两端在不同叶子的选区，按文档顺序返回 (开始, 结束)。
+    pub(in crate::workspace) fn cross_selection(&self) -> Option<(DocPos, DocPos)> {
+        let (anchor, head) = (self.anchor_pos()?, self.head_pos()?);
+        if anchor.leaf == head.leaf {
+            return None;
+        }
+        self.doc.order_positions(anchor, head)
+    }
+
+    pub(in crate::workspace) fn has_selection(&self) -> bool {
+        self.cross_selection().is_some() || !self.selected_byte_range().is_empty()
+    }
+
+    /// 有跨块选区就先删掉，光标落到删除处。返回是否删了。
+    pub(in crate::workspace) fn delete_cross_selection(&mut self) -> bool {
+        let Some((start, end)) = self.cross_selection() else {
+            return false;
+        };
+        self.sync_doc_cursor();
+        let pos = self.doc.delete_across(start, end);
+        self.selected_image = None;
+        self.slash_menu = None;
+        self.place_caret(pos.leaf, Caret::new(pos.offset), false);
+        true
+    }
+
+    /// 输入框（Mermaid 源码、图片地址等）改内容前调用：同一个输入框连续修改只记一步撤销。
+    pub(in crate::workspace) fn record_input_undo(&mut self, target: u64) {
+        if self.input_undo != Some((target, self.doc.undo_depth())) {
+            self.doc.push_undo();
+            self.input_undo = Some((target, self.doc.undo_depth()));
+        }
+    }
+
+    pub(in crate::workspace) fn current_block_index(&self) -> usize {
+        match self.cursor_leaf {
+            Some(LeafAddr::Block(i)) | Some(LeafAddr::TableCell { block: i, .. }) => {
+                i.min(self.doc.blocks.len().saturating_sub(1))
+            }
+            None => 0,
+        }
+    }
+
+    pub(in crate::workspace) fn sync_doc_cursor(&mut self) {
+        // 露出符号：光标落点决定哪些元素露出原文，显示文本跟着变，偏移要换算
+        if self.ime_marked_range.is_none() {
+            let (anchor, head) = self.doc.sync_reveal(
+                self.cursor_leaf,
+                self.cursor_head.index,
+                self.anchor_leaf,
+                self.cursor_anchor,
+            );
+            self.cursor_anchor = anchor;
+            self.cursor_head.index = head;
+        }
+        self.doc.set_cursor_snapshot(
+            self.cursor_leaf,
+            self.cursor_anchor,
+            self.cursor_head.index,
+        );
+    }
+
+    pub(in crate::workspace) fn place_caret(&mut self, addr: LeafAddr, caret: Caret, keep_anchor: bool) {
+        let text = self.doc.leaf_rendered_text(addr);
+        let clamped_idx = clamp_str_boundary(&text, caret.index);
+        let clamped = Caret {
+            index: clamped_idx,
+            affinity: caret.affinity,
+        };
+        if keep_anchor {
+            // 扩展选区：跨到别的叶子时记下锚点原来所在的叶子
+            if self.anchor_leaf.is_none() && self.cursor_leaf != Some(addr) {
+                self.anchor_leaf = self.cursor_leaf;
+            }
+        } else {
+            self.anchor_leaf = None;
+            self.cursor_anchor = clamped.index;
+        }
+        self.cursor_leaf = Some(addr);
+        if self.anchor_leaf == Some(addr) {
+            self.anchor_leaf = None;
+        }
+        self.cursor_head = clamped;
+        self.ime_marked_range = None;
+        self.sync_doc_cursor();
+        self.reset_caret_blink();
+    }
+
+    /// 查找指定块索引之前最近的可编辑叶子及其末尾偏移（退格删空段/空代码块时绝不跳回首行）。
+    pub(in crate::workspace) fn prev_editable_leaf_before(&self, removed_idx: usize) -> Option<(LeafAddr, usize)> {
+        let leaves = self.doc.ordered_leaves();
+        let target = leaves
+            .iter()
+            .rev()
+            .find(|(_, a)| a.block_index() < removed_idx)
+            .or_else(|| leaves.first())
+            .map(|(_, a)| *a)?;
+        let len = self.doc.leaf_rendered_text(target).len();
+        Some((target, len))
+    }
+
+    /// 表格工具条：在光标所在单元格处插入/删除行列（光标不在这张表里时按末尾处理），
+    /// 做完后光标落到原来那一格（或它挪到的位置）。
+    pub(in crate::workspace) fn table_edit_at_cursor(&mut self, block: usize, edit: TableEdit) {
+        let (rows, cols) = match self.doc.blocks.get(block) {
+            Some(RichBlock::Table { rows, headers, .. }) => (rows.len(), headers.len()),
+            _ => return,
+        };
+        let (row, col) = match self.cursor_leaf {
+            Some(LeafAddr::TableCell { block: b, row, col }) if b == block => (row, col),
+            _ => (rows.checked_sub(1), cols.saturating_sub(1)),
+        };
+        let target = match edit {
+            // 在当前行上面/下面插一行（表头上面没有行，按第一行处理），光标跟到新行
+            TableEdit::RowAbove | TableEdit::RowBelow => {
+                let at = match (edit, row) {
+                    (TableEdit::RowAbove, Some(r)) => r,
+                    (_, None) => 0,
+                    (_, Some(r)) => r + 1,
+                };
+                self.doc.table_insert_row(block, at);
+                (Some(at), col)
+            }
+            // 在当前列左边/右边插一列，光标跟到新列
+            TableEdit::ColLeft | TableEdit::ColRight => {
+                let at = if matches!(edit, TableEdit::ColLeft) { col } else { col + 1 };
+                self.doc.table_insert_col(block, at);
+                (row, at)
+            }
+            // 删当前行（表头不能删，此时删最后一行）
+            TableEdit::RemoveRow => {
+                let r = row.unwrap_or(rows.saturating_sub(1));
+                if !self.doc.table_remove_row(block, r) {
+                    return;
+                }
+                (row.map(|_| r.min(rows - 2)), col)
+            }
+            TableEdit::RemoveCol => {
+                if !self.doc.table_remove_col(block, col) {
+                    return;
+                }
+                (row, col.min(cols - 2))
+            }
+        };
+        self.place_caret(
+            LeafAddr::TableCell {
+                block,
+                row: target.0,
+                col: target.1,
+            },
+            Caret::new(0),
+            false,
+        );
+        self.clamp_cursor_after_doc_change();
+    }
+
+    pub(in crate::workspace) fn clamp_cursor_after_doc_change(&mut self) {
+        let Some(addr) = self.cursor_leaf else {
+            return;
+        };
+        let leaves = self.doc.ordered_leaves();
+        let is_valid_leaf = leaves.iter().any(|(_, a)| *a == addr);
+        if !is_valid_leaf {
+            let old_block = addr.block_index();
+            // 优先落到原位置之前最近的可编辑叶子末尾，其次落到其后最近叶子开头，绝不盲目跳回 Block(0)
+            let nearest = leaves
+                .iter()
+                .rev()
+                .find(|(_, a)| a.block_index() <= old_block)
+                .map(|(_, a)| (*a, true))
+                .or_else(|| leaves.first().map(|(_, a)| (*a, false)));
+            if let Some((target, to_end)) = nearest {
+                let len = if to_end {
+                    self.doc.leaf_rendered_text(target).len()
+                } else {
+                    0
+                };
+                self.cursor_leaf = Some(target);
+                self.anchor_leaf = None;
+                self.cursor_anchor = len;
+                self.cursor_head = Caret::new(len);
+            } else {
+                self.cursor_leaf = None;
+                self.anchor_leaf = None;
+                self.cursor_anchor = 0;
+                self.cursor_head = Caret::new(0);
+            }
+            self.sync_doc_cursor();
+            return;
+        }
+        let text = self.doc.leaf_rendered_text(addr);
+        let len = text.len();
+        self.anchor_leaf = None;
+        self.cursor_anchor = clamp_str_boundary(&text, self.cursor_anchor.min(len));
+        self.cursor_head.index = clamp_str_boundary(&text, self.cursor_head.index.min(len));
+        self.sync_doc_cursor();
+    }
+
+    pub(in crate::workspace) fn apply_code_lang_by_id(
+        &mut self,
+        block_id: u64,
+        new_lang: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_doc_cursor();
+        let trimmed = new_lang.trim().to_string();
+        let changed = self.doc.set_code_block_lang_by_id(block_id, trimmed.clone());
+        self.editing_code_lang_id = None;
+        if changed && trimmed.eq_ignore_ascii_case("mermaid") {
+            self.clamp_cursor_after_doc_change();
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn commit_code_lang_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(block_id) = self.editing_code_lang_id else {
+            return;
+        };
+        let typed = self.code_lang_input.read(cx).value().trim().to_string();
+        let chosen = if typed.is_empty() {
+            String::new()
+        } else {
+            let matches = lang::filter_languages(&typed);
+            if matches.first().is_some_and(|spec| {
+                spec.token.eq_ignore_ascii_case(&typed)
+                    || spec.label.eq_ignore_ascii_case(&typed)
+                    || spec.aliases.iter().any(|a| a.eq_ignore_ascii_case(&typed))
+                    || matches.len() == 1
+                    || spec.token.starts_with(&typed.to_ascii_lowercase())
+            }) {
+                matches[0].token.to_string()
+            } else {
+                typed
+            }
+        };
+        self.apply_code_lang_by_id(block_id, chosen, window, cx);
+    }
+
+    pub(in crate::workspace) fn apply_table_resize_from_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(block_id) = self.table_resize_block_id else {
+            return;
+        };
+        let Some(idx) = self.doc.blocks.iter().position(|b| b.id() == block_id) else {
+            self.table_resize_block_id = None;
+            cx.notify();
+            return;
+        };
+        let (cur_cols, cur_total_rows) = match self.doc.blocks.get(idx) {
+            Some(RichBlock::Table { headers, rows, .. }) => (headers.len(), rows.len() + 1),
+            _ => return,
+        };
+        let cols = self
+            .table_cols_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(cur_cols)
+            .clamp(1, 20);
+        let total_rows = self
+            .table_rows_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(cur_total_rows)
+            .clamp(2, 50);
+        self.resize_table_block(idx, cols, total_rows, window, cx);
+    }
+
+    pub(in crate::workspace) fn resize_table_block(
+        &mut self,
+        idx: usize,
+        cols: usize,
+        total_rows: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_doc_cursor();
+        self.doc.table_resize(idx, cols, total_rows);
+        self.table_resize_block_id = None;
+        self.table_resize_hover = None;
+        self.clamp_cursor_after_doc_change();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// 同步输入 ```` ``` ```` 后的语言下拉匹配状态（仅普通段落行首 ```` ``` ```` 触发）。
+    pub(in crate::workspace) fn sync_fence_menu(&mut self, addr: LeafAddr, caret: usize) {
+        let LeafAddr::Block(idx) = addr else {
+            self.fence_menu = None;
+            return;
+        };
+        if !matches!(self.doc.blocks.get(idx), Some(RichBlock::Paragraph { .. })) {
+            self.fence_menu = None;
+            return;
+        }
+        let text = self.doc.leaf_rendered_text(addr);
+        let end = clamp_str_boundary(&text, caret);
+        let prefix = &text[..end];
+        let Some(after_ticks) = prefix.strip_prefix("```") else {
+            self.fence_menu = None;
+            return;
+        };
+        if after_ticks.contains('`') || after_ticks.contains('\n') || after_ticks.len() > 24 {
+            self.fence_menu = None;
+            return;
+        }
+        let query = after_ticks.trim().to_string();
+        let count = lang::filter_languages(&query).len();
+        let selected = self
+            .fence_menu
+            .as_ref()
+            .filter(|f| f.addr == addr)
+            .map_or(0, |f| if count == 0 { 0 } else { f.selected.min(count - 1) });
+        self.fence_menu = Some(FenceMenuState {
+            addr,
+            query,
+            selected,
+        });
+    }
+
+    pub(in crate::workspace) fn apply_fence_language(
+        &mut self,
+        lang_token: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.fence_menu.take() else {
+            return;
+        };
+        let LeafAddr::Block(idx) = fence.addr else {
+            return;
+        };
+        if idx >= self.doc.blocks.len() {
+            return;
+        }
+        self.sync_doc_cursor();
+        self.doc.push_undo();
+        let id = self.doc.blocks[idx].id();
+        let is_mmd = lang_token.eq_ignore_ascii_case("mermaid");
+        self.doc.blocks[idx] = RichBlock::CodeBlock {
+            id,
+            lang: lang_token,
+            code: String::new(),
+        };
+        self.doc.dirty = true;
+        if is_mmd {
+            self.editing_mermaid_id = Some(id);
+            self.with_sync_suppressed(|this| {
+                this.mermaid_input.update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                    s.focus(window, cx);
+                });
+            });
+        } else {
+            self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
+            window.focus(&self.focus_handle, cx);
+        }
+        self.schedule_caret_reveal(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn set_mode(&mut self, next: EditorViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == next {
+            return;
+        }
+        self.close_anchored_overlays();
+        self.cancel_smooth_scroll();
+        let was_wysiwyg = self.mode == EditorViewMode::Wysiwyg;
+        if was_wysiwyg && next != EditorViewMode::Wysiwyg {
+            self.stop_inline_video();
+            self.editing_video_id = None;
+            self.editing_mermaid_id = None;
+            self.selected_image = None;
+            self.ime_marked_range = None;
+            self.sync_source_editor_from_doc(true, window, cx);
+        } else if !was_wysiwyg && next == EditorViewMode::Wysiwyg {
+            let raw = self.source_editor.read(cx).value().to_string();
+            let was_dirty = self.doc.dirty;
+            let rebuilt = RichDoc::from_markdown(&raw, self.doc.file_path.clone());
+            self.doc.adopt_content(rebuilt);
+            self.doc.dirty = was_dirty;
+            self.geometries.borrow_mut().clear();
+            self.clamp_cursor_after_doc_change();
+            window.focus(&self.focus_handle, cx);
+        }
+        self.mode = next;
+        cx.notify();
+    }
+
+}

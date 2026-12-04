@@ -1,0 +1,557 @@
+//! 块级节点 `RichBlock`、`LeafAddr` 与稳定 `leaf_key` 编解码、块级序列化及 `editor_host` 节点映射。
+
+use super::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RichBlock {
+    Frontmatter {
+        id: u64,
+        yaml: String,
+    },
+    Heading {
+        id: u64,
+        level: u8,
+        content: RichText,
+    },
+    Paragraph {
+        id: u64,
+        content: RichText,
+    },
+    Blockquote {
+        id: u64,
+        content: RichText,
+    },
+    Alert {
+        id: u64,
+        kind: AlertKind,
+        emoji: Option<String>,
+        content: RichText,
+    },
+    BulletListItem {
+        id: u64,
+        indent: u8,
+        content: RichText,
+    },
+    OrderedListItem {
+        id: u64,
+        indent: u8,
+        number: u32,
+        content: RichText,
+    },
+    TaskListItem {
+        id: u64,
+        indent: u8,
+        checked: bool,
+        content: RichText,
+    },
+    CodeBlock {
+        id: u64,
+        lang: String,
+        code: String,
+    },
+    Table {
+        id: u64,
+        alignments: Vec<TableAlign>,
+        headers: Vec<RichText>,
+        rows: Vec<Vec<RichText>>,
+    },
+    ThematicBreak {
+        id: u64,
+    },
+    /// `$$` 公式块（原文编辑，下方出图）
+    MathBlock {
+        id: u64,
+        tex: String,
+    },
+    /// 整段 HTML（原文编辑）
+    HtmlBlock {
+        id: u64,
+        html: String,
+    },
+    /// 链接定义 `[ref]: url`（原文编辑）
+    Definition {
+        id: u64,
+        text: String,
+    },
+    /// 脚注定义 `[^label]: 内容`
+    FootnoteDef {
+        id: u64,
+        label: String,
+        content: RichText,
+    },
+    /// `[TOC]`：显示标题目录，不可编辑
+    Toc {
+        id: u64,
+    },
+}
+
+/// 精确定位文档中任意可编辑叶子（普通块或表格单元格）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LeafAddr {
+    Block(usize),
+    TableCell {
+        block: usize,
+        /// None = 表头，Some(r) = 数据行
+        row: Option<usize>,
+        col: usize,
+    },
+}
+
+impl LeafAddr {
+    #[inline]
+    pub fn block_index(self) -> usize {
+        match self {
+            Self::Block(i) | Self::TableCell { block: i, .. } => i,
+        }
+    }
+}
+
+pub fn encode_block_leaf_key(block_id: u64) -> u64 {
+    block_id << 20
+}
+
+pub fn encode_table_cell_key(block_id: u64, row: Option<usize>, col: usize) -> u64 {
+    let row_code = match row {
+        None => 1u64,
+        Some(r) => (r as u64 + 2).min(1023),
+    };
+    (block_id << 20) | (row_code << 10) | ((col as u64) & 0x3ff)
+}
+
+impl RichBlock {
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Frontmatter { id, .. }
+            | Self::Heading { id, .. }
+            | Self::Paragraph { id, .. }
+            | Self::Blockquote { id, .. }
+            | Self::Alert { id, .. }
+            | Self::BulletListItem { id, .. }
+            | Self::OrderedListItem { id, .. }
+            | Self::TaskListItem { id, .. }
+            | Self::CodeBlock { id, .. }
+            | Self::Table { id, .. }
+            | Self::ThematicBreak { id }
+            | Self::MathBlock { id, .. }
+            | Self::HtmlBlock { id, .. }
+            | Self::Definition { id, .. }
+            | Self::FootnoteDef { id, .. }
+            | Self::Toc { id } => *id,
+        }
+    }
+
+    /// 测试用：去掉 id，只比较内容。
+    #[cfg(test)]
+    pub fn without_id(&self) -> RichBlock {
+        let mut block = self.clone();
+        match &mut block {
+            Self::Frontmatter { id, .. }
+            | Self::Heading { id, .. }
+            | Self::Paragraph { id, .. }
+            | Self::Blockquote { id, .. }
+            | Self::Alert { id, .. }
+            | Self::BulletListItem { id, .. }
+            | Self::OrderedListItem { id, .. }
+            | Self::TaskListItem { id, .. }
+            | Self::CodeBlock { id, .. }
+            | Self::Table { id, .. }
+            | Self::ThematicBreak { id }
+            | Self::MathBlock { id, .. }
+            | Self::HtmlBlock { id, .. }
+            | Self::Definition { id, .. }
+            | Self::FootnoteDef { id, .. }
+            | Self::Toc { id } => *id = 0,
+        }
+        block
+    }
+
+    pub fn is_list_item(&self) -> bool {
+        matches!(
+            self,
+            Self::BulletListItem { .. } | Self::OrderedListItem { .. } | Self::TaskListItem { .. }
+        )
+    }
+
+    pub fn is_mermaid(&self) -> bool {
+        matches!(self, Self::CodeBlock { lang, .. } if code_lang(lang).eq_ignore_ascii_case("mermaid"))
+    }
+
+    /// 若当前块为 `<video ...>` HTML 块或独立 `<video ...></video>` 段落，返回解析出的视频源地址。
+    /// （CommonMark 规范中单行 `<video ...></video>` 会归为段落内联 HTML，多行 `<video>\n<source ...>\n</video>` 归为 HTML 块，两者均完整兼容）
+    /// 采用零分配前缀/后缀检查，避免每帧虚拟化遍历对全文档所有段落分配小写副本。
+    pub fn video_src(&self) -> Option<String> {
+        match self {
+            Self::HtmlBlock { html, .. } => {
+                if !html.as_bytes().contains(&b'<') {
+                    return None;
+                }
+                extract_video_src(html)
+            }
+            Self::Paragraph { content, .. } => {
+                let t = content.src().trim();
+                let bytes = t.as_bytes();
+                if bytes.len() >= 15
+                    && bytes[0] == b'<'
+                    && bytes[..6].eq_ignore_ascii_case(b"<video")
+                    && bytes[bytes.len() - 8..].eq_ignore_ascii_case(b"</video>")
+                {
+                    extract_video_src(t)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// 按原文编辑的叶子（代码、Frontmatter、公式、HTML、链接定义）的文字
+    pub fn raw_text(&self) -> Option<&String> {
+        match self {
+            Self::CodeBlock { code, .. }
+            | Self::Frontmatter { yaml: code, .. }
+            | Self::MathBlock { tex: code, .. }
+            | Self::HtmlBlock { html: code, .. }
+            | Self::Definition { text: code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    /// 测试里用来直接改源码块的原文。
+    pub fn raw_text_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::CodeBlock { code, .. }
+            | Self::Frontmatter { yaml: code, .. }
+            | Self::MathBlock { tex: code, .. }
+            | Self::HtmlBlock { html: code, .. }
+            | Self::Definition { text: code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    pub fn rich_text(&self) -> Option<&RichText> {
+        match self {
+            Self::Heading { content, .. }
+            | Self::Paragraph { content, .. }
+            | Self::Blockquote { content, .. }
+            | Self::Alert { content, .. }
+            | Self::BulletListItem { content, .. }
+            | Self::OrderedListItem { content, .. }
+            | Self::TaskListItem { content, .. }
+            | Self::FootnoteDef { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    pub fn rich_text_mut(&mut self) -> Option<&mut RichText> {
+        match self {
+            Self::Heading { content, .. }
+            | Self::Paragraph { content, .. }
+            | Self::Blockquote { content, .. }
+            | Self::Alert { content, .. }
+            | Self::BulletListItem { content, .. }
+            | Self::OrderedListItem { content, .. }
+            | Self::TaskListItem { content, .. }
+            | Self::FootnoteDef { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    /// 单独生成这一块的 Markdown（复制块时用）；列表项按每级两个空格缩进。
+    pub fn to_markdown(&self) -> String {
+        let leading = self.list_indent().map_or(0, |level| usize::from(level) * super::codec::LIST_INDENT);
+        self.to_markdown_at(leading, '-').0
+    }
+
+    /// 列表项的缩进层级，不是列表项时为 `None`。
+    pub fn list_indent(&self) -> Option<u8> {
+        match self {
+            Self::BulletListItem { indent, .. }
+            | Self::OrderedListItem { indent, .. }
+            | Self::TaskListItem { indent, .. } => Some(*indent),
+            _ => None,
+        }
+    }
+
+    /// 生成这一块的 Markdown。`leading` 是列表项、代码块每行行首的空格数；
+    /// 返回值第二项是列表项内容开始的列，续行和子列表要缩进到这一列。
+    pub(super) fn to_markdown_at(&self, leading: usize, bullet: char) -> (String, usize) {
+        let pad = " ".repeat(leading);
+        match self {
+            Self::Frontmatter { yaml, .. } => {
+                let mut out = String::from("---\n");
+                out.push_str(yaml);
+                if !yaml.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("---");
+                (out, 0)
+            }
+            Self::Heading { level, content, .. } => {
+                let body = escape_heading_end(content.to_markdown_in(InlineContext::SingleLine));
+                (
+                    format!("{} {body}", "#".repeat((*level).clamp(1, 6) as usize)),
+                    0,
+                )
+            }
+            Self::Paragraph { content, .. } => {
+                let md = content.to_markdown();
+                let lines: Vec<String> = md
+                    .split('\n')
+                    .enumerate()
+                    .map(|(k, line)| escape_line_start(line, k > 0, false))
+                    .collect();
+                (lines.join("\n"), 0)
+            }
+            // 引用里本解析器不再分块，列表、代码等嵌套写法以文字形式存着，原样写回
+            Self::Blockquote { content, .. } => (quote_lines(&content.to_markdown()), 0),
+            Self::Alert {
+                kind,
+                emoji,
+                content,
+                ..
+            } => {
+                let tag = match emoji.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+                    Some(em) => format!("> [!{}] {em}", kind.label()),
+                    None => format!("> [!{}]", kind.label()),
+                };
+                let body = content.to_markdown();
+                if body.is_empty() {
+                    (tag, 0)
+                } else {
+                    (format!("{tag}\n{}", quote_lines(&body)), 0)
+                }
+            }
+            Self::BulletListItem { content, .. } => {
+                list_item_markdown(&pad, &format!("{bullet} "), 2, content, true)
+            }
+            Self::OrderedListItem {
+                number, content, ..
+            } => {
+                let marker = format!("{number}. ");
+                let width = marker.len();
+                list_item_markdown(&pad, &marker, width, content, false)
+            }
+            Self::TaskListItem {
+                checked, content, ..
+            } => {
+                let marker = format!("{bullet} [{}] ", if *checked { 'x' } else { ' ' });
+                list_item_markdown(&pad, &marker, 2, content, false)
+            }
+            Self::CodeBlock { lang, code, .. } => {
+                let fence = if code.contains("```") { "~~~~" } else { "```" };
+                let mut out = format!("{fence}{}\n{code}", lang.trim());
+                if !code.is_empty() && !code.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(fence);
+                // 列表项里的代码块：每行加回原来的缩进
+                if leading > 0 {
+                    out = out
+                        .split('\n')
+                        .map(|line| {
+                            if line.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{pad}{line}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
+                (out, 0)
+            }
+            Self::Table {
+                alignments,
+                headers,
+                rows,
+                ..
+            } => {
+                let cells = |row: &[RichText]| {
+                    row.iter()
+                        .map(|cell| cell.to_markdown_in(InlineContext::TableCell))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                };
+                let mut out = format!(
+                    "| {} |\n| {} |",
+                    cells(headers),
+                    alignments
+                        .iter()
+                        .map(|a| match a {
+                            TableAlign::None => "---",
+                            TableAlign::Left => ":---",
+                            TableAlign::Center => ":---:",
+                            TableAlign::Right => "---:",
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                );
+                for row in rows {
+                    out.push_str("\n| ");
+                    out.push_str(&cells(row));
+                    out.push_str(" |");
+                }
+                (out, 0)
+            }
+            Self::ThematicBreak { .. } => ("---".to_string(), 0),
+            Self::MathBlock { tex, .. } => (format!("$$\n{}\n$$", tex.trim_end_matches('\n')), 0),
+            Self::HtmlBlock { html, .. } => (html.clone(), 0),
+            Self::Definition { text, .. } => (text.clone(), 0),
+            Self::FootnoteDef { label, content, .. } => {
+                // 续行缩进 4 格，留在脚注里
+                let body = content
+                    .to_markdown()
+                    .split('\n')
+                    .enumerate()
+                    .map(|(k, l)| if k == 0 || l.is_empty() { l.to_string() } else { format!("    {l}") })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (format!("[^{label}]: {body}"), 0)
+            }
+            Self::Toc { .. } => ("[TOC]".to_string(), 0),
+        }
+    }
+
+    pub fn searchable_text(&self) -> String {
+        match self {
+            Self::Frontmatter { yaml, .. } => yaml.clone(),
+            Self::Heading { content, .. }
+            | Self::Paragraph { content, .. }
+            | Self::Blockquote { content, .. }
+            | Self::Alert { content, .. }
+            | Self::BulletListItem { content, .. }
+            | Self::OrderedListItem { content, .. }
+            | Self::TaskListItem { content, .. } => content.plain_text(),
+            Self::CodeBlock { code, .. } => code.clone(),
+            Self::Table { headers, rows, .. } => {
+                let mut out = headers
+                    .iter()
+                    .map(RichText::plain_text)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for row in rows {
+                    out.push(' ');
+                    out.push_str(
+                        &row.iter()
+                            .map(RichText::plain_text)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
+                out
+            }
+            Self::ThematicBreak { .. } | Self::Toc { .. } => String::new(),
+            Self::MathBlock { tex: t, .. } | Self::HtmlBlock { html: t, .. } | Self::Definition { text: t, .. } => t.clone(),
+            Self::FootnoteDef { content, .. } => content.plain_text(),
+        }
+    }
+
+    /// 构造 `editor_host::BlockNode`（带稳定 `leaf_key`），用于零闪烁所见即所得渲染。
+    pub fn to_gpui_block(&self) -> Option<BlockNode> {
+        let key = encode_block_leaf_key(self.id());
+        match self {
+            Self::Frontmatter { yaml, .. } => Some(BlockNode::CodeBlock(
+                CodeBlock::new(
+                    SharedString::from(yaml.clone()),
+                    Some(SharedString::from("yaml")),
+                    None::<Span>,
+                )
+                .with_leaf_key(key),
+            )),
+            Self::Heading { level, content, .. } => Some(BlockNode::Heading {
+                level: *level,
+                children: content.to_gpui_paragraph(key, false),
+                span: None,
+            }),
+            Self::Paragraph { content, .. } => {
+                Some(BlockNode::Paragraph(content.to_gpui_paragraph(key, false)))
+            }
+            Self::Blockquote { content, .. } => Some(BlockNode::Blockquote {
+                children: vec![BlockNode::Paragraph(content.to_gpui_paragraph(key, false))],
+                span: None,
+            }),
+            Self::Alert { content, .. } => {
+                Some(BlockNode::Paragraph(content.to_gpui_paragraph(key, false)))
+            }
+            Self::BulletListItem { content, .. } => {
+                Some(BlockNode::Paragraph(content.to_gpui_paragraph(key, false)))
+            }
+            Self::OrderedListItem { content, .. } => {
+                Some(BlockNode::Paragraph(content.to_gpui_paragraph(key, false)))
+            }
+            Self::TaskListItem { checked, content, .. } => Some(BlockNode::Paragraph(
+                content.to_gpui_paragraph_styled(key, false, *checked),
+            )),
+            Self::CodeBlock { lang, code, .. } => {
+                if self.is_mermaid() {
+                    // Mermaid 由工作区渲染为实时矢量图表 + 可折叠源码抽屉
+                    return None;
+                }
+                // 信息串 `rust title="x"` 只拿第一个词做语言
+                let first = code_lang(lang);
+                let lang_opt = (!first.is_empty()).then(|| SharedString::from(first.to_string()));
+                Some(BlockNode::CodeBlock(
+                    CodeBlock::new(SharedString::from(code.clone()), lang_opt, None::<Span>)
+                        .with_leaf_key(key),
+                ))
+            }
+            Self::Table {
+                id,
+                alignments,
+                headers,
+                rows,
+            } => {
+                let mut gpui_rows = Vec::with_capacity(rows.len() + 1);
+                gpui_rows.push(
+                    headers
+                        .iter()
+                        .enumerate()
+                        .map(|(col, cell)| {
+                            cell.to_gpui_paragraph(encode_table_cell_key(*id, None, col), true)
+                        })
+                        .collect(),
+                );
+                for (r_idx, row) in rows.iter().enumerate() {
+                    gpui_rows.push(
+                        row.iter()
+                            .enumerate()
+                            .map(|(col, cell)| {
+                                cell.to_gpui_paragraph(
+                                    encode_table_cell_key(*id, Some(r_idx), col),
+                                    true,
+                                )
+                            })
+                            .collect(),
+                    );
+                }
+                let aligns = alignments
+                    .iter()
+                    .map(|a| match a {
+                        TableAlign::None | TableAlign::Left => ColumnAlign::Left,
+                        TableAlign::Center => ColumnAlign::Center,
+                        TableAlign::Right => ColumnAlign::Right,
+                    })
+                    .collect();
+                Some(BlockNode::Table(Table::new(gpui_rows, aligns)))
+            }
+            Self::ThematicBreak { .. } => Some(BlockNode::HorizontalRule { span: None }),
+            Self::MathBlock { tex: raw, .. } | Self::HtmlBlock { html: raw, .. } | Self::Definition { text: raw, .. } => {
+                let lang = match self {
+                    Self::MathBlock { .. } => "latex",
+                    Self::HtmlBlock { .. } => "html",
+                    _ => "markdown",
+                };
+                Some(BlockNode::CodeBlock(
+                    CodeBlock::new(SharedString::from(raw.clone()), Some(SharedString::from(lang)), None::<Span>)
+                        .with_leaf_key(key),
+                ))
+            }
+            Self::FootnoteDef { content, .. } => {
+                Some(BlockNode::Paragraph(content.to_gpui_paragraph(key, false)))
+            }
+            // 目录由工作区自己画
+            Self::Toc { .. } => None,
+        }
+    }
+}
+

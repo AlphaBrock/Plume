@@ -1,0 +1,697 @@
+//! 将 Markdown 导出为独立的 HTML 文档（供“导出 HTML”与“导出 PDF”共用同一套渲染管线）。
+//!
+//! 和编辑区一样用 markdown-rs 解析（GFM + 公式 + Frontmatter），并用同一套 `crate::markdown::highlight`
+//! 进行代码块语法高亮：
+//! - 代码块按语言做内联 `<span style="color:#...">` 语法高亮，附带语言标签；
+//! - 本地图片（如 `assets/...`）自动内联为 `data:<mime>;base64,...`，单文件 HTML 与离屏 PDF 都不丢图；
+//! - Mermaid 图表内嵌成矢量 SVG（优先用官方 Mermaid 缓存，否则纯 Rust 引擎出图）；
+//! - 公式内嵌 MathJax 出的 SVG（颜色跟随正文），未缓存公式保留源码；
+//! - 编辑区额外认的 `==高亮==`、`^上标^`、`:表情:` 只在文本节点里替换（代码里不动）；
+//! - `[TOC]` 生成目录，标题带锚点；附带 `@media print` 样式供 WebView2 A4 打印为 PDF。
+
+use std::fmt::Write as _;
+use std::fs;
+use std::ops::Range;
+use std::path::Path;
+
+use markdown::mdast::Node;
+
+use crate::markdown::highlight;
+use crate::media::image_cache;
+use crate::markdown::inline::{self, Kind};
+use crate::markdown::lang;
+use crate::media::mermaid_engine;
+use crate::markdown::style::AlertKind;
+
+const MAX_INLINE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+fn parse_options() -> markdown::ParseOptions {
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.math_text = true;
+    options.constructs.math_flow = true;
+    options.constructs.frontmatter = true;
+    options
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn unescape_html(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&amp;", "&")
+}
+
+fn walk<'a>(node: &'a Node, visit: &mut impl FnMut(&'a Node)) {
+    visit(node);
+    if let Some(children) = node.children() {
+        for child in children {
+            walk(child, visit);
+        }
+    }
+}
+
+/// 编辑区额外认的行内写法（高亮、上标、表情短码）换成 HTML；只改原文和值一致的文本节点。
+fn apply_text_extras(md: &str, tree: &Node) -> String {
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    walk(tree, &mut |node| {
+        let Node::Text(text) = node else {
+            return;
+        };
+        let Some(pos) = &text.position else {
+            return;
+        };
+        let start = pos.start.offset;
+        if md.get(start..pos.end.offset) != Some(text.value.as_str()) {
+            return;
+        }
+        for p in inline::find_patterns(&text.value) {
+            let open = start + p.open.start..start + p.open.end;
+            let close = start + p.close.start..start + p.close.end;
+            match p.kind {
+                Kind::Highlight => {
+                    edits.push((open, "<mark>".into()));
+                    edits.push((close, "</mark>".into()));
+                }
+                Kind::Sup => {
+                    edits.push((open, "<sup>".into()));
+                    edits.push((close, "</sup>".into()));
+                }
+                Kind::Emoji => {
+                    if let Some(emoji) = p.emoji {
+                        edits.push((open.start..close.end, emoji.into()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    let mut out = md.to_string();
+    for (range, with) in edits {
+        out.replace_range(range, &with);
+    }
+    out
+}
+
+/// 标题锚点：小写，空白变 `-`，只留字母数字（含中文）和 `-` `_`，重名加序号。
+pub(crate) fn slugify(title: &str, used: &mut Vec<String>) -> String {
+    let mut slug: String = title
+        .trim()
+        .chars()
+        .filter_map(|c| {
+            if c.is_whitespace() {
+                Some('-')
+            } else if c.is_alphanumeric() || c == '-' || c == '_' {
+                Some(c.to_lowercase().next().unwrap_or(c))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if slug.is_empty() {
+        slug = "section".to_string();
+    }
+    let base = slug.clone();
+    let mut n = 1;
+    while used.contains(&slug) {
+        slug = format!("{base}-{n}");
+        n += 1;
+    }
+    used.push(slug.clone());
+    slug
+}
+
+/// 把 `open … close` 包着的片段交给 `f` 换掉；`f` 返回 None 时原样保留。
+fn replace_wrapped(
+    html: &str,
+    open: &str,
+    close: &str,
+    mut f: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find(open) {
+        let body_start = at + open.len();
+        let Some(rel_end) = rest[body_start..].find(close) else {
+            break;
+        };
+        let body_end = body_start + rel_end;
+        out.push_str(&rest[..at]);
+        match f(&rest[body_start..body_end]) {
+            Some(replacement) => out.push_str(&replacement),
+            None => out.push_str(&rest[at..body_end + close.len()]),
+        }
+        rest = &rest[body_end + close.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 把所有剩余带语言标识的 `<pre><code class="language-...">…</code></pre>` 用 `crate::markdown::highlight` 上色。
+/// 在代码块顶部放一行浅色语言标签，再输出带内联 `style="color:#..."` 的代码。
+fn highlight_code_blocks(html: &str, dark: bool) -> String {
+    const PREFIX: &str = "<pre><code class=\"language-";
+    const CLOSE: &str = "</code></pre>";
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find(PREFIX) {
+        let lang_start = at + PREFIX.len();
+        let Some(quote_rel) = rest[lang_start..].find("\">") else {
+            break;
+        };
+        let lang_end = lang_start + quote_rel;
+        let body_start = lang_end + 2;
+        let Some(close_rel) = rest[body_start..].find(CLOSE) else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        out.push_str(&rest[..at]);
+
+        let class_tail = &rest[lang_start..lang_end];
+        let raw_lang = unescape_html(class_tail.split_whitespace().next().unwrap_or(""));
+        let raw_code = unescape_html(&rest[body_start..body_end]);
+        let highlighted = highlight::highlight_html(&raw_lang, &raw_code, dark);
+        let display_lang = lang::lookup(&raw_lang)
+            .map(|spec| spec.label.to_string())
+            .unwrap_or_else(|| raw_lang.clone());
+        let is_plain = display_lang.is_empty()
+            || display_lang.eq_ignore_ascii_case("plain text")
+            || raw_lang.eq_ignore_ascii_case("text")
+            || raw_lang.eq_ignore_ascii_case("plaintext");
+
+        out.push_str("<pre>");
+        if !is_plain {
+            let _ = write!(out, "<div class=\"code-lang\">{}</div>", escape_html(&display_lang));
+        }
+        let _ = write!(
+            out,
+            "<code class=\"language-{class_tail}\">{highlighted}</code></pre>"
+        );
+        rest = &rest[body_end + CLOSE.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn local_image_data_uri(raw_src: &str, base_dir: Option<&Path>) -> Option<String> {
+    let path = image_cache::resolve_local_image_path(raw_src, base_dir)?;
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_INLINE_IMAGE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let mime = match image::guess_format(&bytes) {
+        Ok(fmt) => fmt.to_mime_type(),
+        Err(_) if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") => "image/svg+xml",
+        Err(_) => match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("svg") => "image/svg+xml",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("gif") => "image/gif",
+            Some("webp") => "image/webp",
+            Some("bmp") => "image/bmp",
+            Some("ico") => "image/x-icon",
+            _ => "image/png",
+        },
+    };
+    Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
+}
+
+/// 将 `<img ... src="本地路径" ...>` 替换为内联 `data:` URI，
+/// 保证单文件 HTML 移动位置不丢图，且离屏 WebView2 打印 PDF 能正确加载相对路径资源。
+fn inline_local_images(html: &str, base_dir: Option<&Path>) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(img_at) = rest.find("<img ") {
+        let Some(tag_end_rel) = rest[img_at..].find('>') else {
+            break;
+        };
+        let tag_end = img_at + tag_end_rel + 1;
+        out.push_str(&rest[..img_at]);
+        let tag = &rest[img_at..tag_end];
+        if let Some(src_at) = tag.find("src=\"") {
+            let val_start = src_at + 5;
+            if let Some(val_end_rel) = tag[val_start..].find('"') {
+                let val_end = val_start + val_end_rel;
+                let raw_src = unescape_html(&tag[val_start..val_end]);
+                if let Some(uri) = local_image_data_uri(&raw_src, base_dir) {
+                    out.push_str(&tag[..val_start]);
+                    out.push_str(&uri);
+                    out.push_str(&tag[val_end..]);
+                    rest = &rest[tag_end..];
+                    continue;
+                }
+            }
+        }
+        out.push_str(tag);
+        rest = &rest[tag_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 把 GitHub 提示块（含可选自定义 Emoji，如 `> [!TIP] 🚀`）转换成带语义 class 的 callout HTML。
+fn transform_alerts(html: &str) -> String {
+    let mut out = html.to_string();
+    for kind in AlertKind::ALL {
+        let label = kind.label();
+        let cls = format!("alert-{}", label.to_ascii_lowercase());
+        let needle = format!("<blockquote>\n<p>[!{label}]");
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(at) = rest.find(&needle) {
+            rebuilt.push_str(&rest[..at]);
+            let after = &rest[at + needle.len()..];
+            // 仅匹配完整的标记（后接空白、换行或 `</p>`）
+            let next_ch = after.chars().next();
+            if !matches!(next_ch, Some(' ' | '\t' | '\n' | '<') | None) {
+                rebuilt.push_str(&needle);
+                rest = after;
+                continue;
+            }
+            // 提取可选自定义 Emoji（如 `[!TIP] 🚀\n正文`）
+            let trimmed_inline = after.trim_start_matches([' ', '\t']);
+            let first_line_end = trimmed_inline
+                .find(['\n', '<'])
+                .unwrap_or(trimmed_inline.len());
+            let first_token = trimmed_inline[..first_line_end].trim();
+            let (title_html, body_rest) = if !first_token.is_empty()
+                && crate::markdown::emoji::is_single_emoji(first_token)
+            {
+                let consumed = &trimmed_inline[first_line_end..];
+                let consumed = consumed.strip_prefix('\n').unwrap_or(consumed);
+                (format!("{} {label}", escape_html(first_token)), consumed)
+            } else {
+                let consumed = after.strip_prefix('\n').unwrap_or(after);
+                (label.to_string(), consumed)
+            };
+            let _ = write!(
+                rebuilt,
+                "<blockquote class=\"alert {cls}\">\n<p class=\"alert-title\">{title_html}</p><p>"
+            );
+            rest = body_rest;
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+    out
+}
+
+#[cfg(test)]
+pub fn markdown_to_html_body(markdown: &str, dark: bool) -> String {
+    markdown_to_html_body_with_base(markdown, dark, None)
+}
+
+pub fn markdown_to_html_body_with_base(
+    markdown: &str,
+    dark: bool,
+    base_dir: Option<&Path>,
+) -> String {
+    let parse = parse_options();
+    let tree = markdown::to_mdast(markdown, &parse).ok();
+    let source = match &tree {
+        Some(tree) => apply_text_extras(markdown, tree),
+        None => markdown.to_string(),
+    };
+    let options = markdown::Options {
+        parse,
+        compile: markdown::CompileOptions {
+            allow_dangerous_html: true,
+            gfm_tagfilter: true,
+            ..markdown::CompileOptions::gfm()
+        },
+    };
+    let mut body = markdown::to_html_with_options(&source, &options)
+        .unwrap_or_else(|_| format!("<pre>{}</pre>", escape_html(markdown)));
+
+    // 标题锚点 + [TOC] 目录（按文档里标题的顺序给 <hN> 依次加 id）
+    let mut headings: Vec<(u8, String)> = Vec::new();
+    if let Some(tree) = &tree {
+        walk(tree, &mut |node| {
+            if let Node::Heading(h) = node {
+                headings.push((h.depth, node.to_string()));
+            }
+        });
+    }
+    let mut used = Vec::new();
+    let mut toc = String::from("<nav class=\"toc\"><ul>");
+    let mut cursor = 0;
+    for (depth, title) in &headings {
+        let id = slugify(title, &mut used);
+        let tag = format!("<h{depth}>");
+        if let Some(rel) = body[cursor..].find(&tag) {
+            let at = cursor + rel;
+            let with_id = format!("<h{depth} id=\"{}\">", escape_html(&id));
+            body.replace_range(at..at + tag.len(), &with_id);
+            cursor = at + with_id.len();
+        }
+        toc.push_str(&format!(
+            "<li class=\"toc-h{depth}\"><a href=\"#{}\">{}</a></li>",
+            escape_html(&id),
+            escape_html(title)
+        ));
+    }
+    toc.push_str("</ul></nav>");
+    body = body.replace("<p>[TOC]</p>", &toc);
+
+    // 公式：MathJax 出过图的换成 SVG，没出过的保留源码
+    body = replace_wrapped(
+        &body,
+        "<pre><code class=\"language-math math-display\">",
+        "</code></pre>",
+        |tex| {
+            let svg = mermaid_engine::math_svg_for_export(&unescape_html(tex), true)?;
+            Some(format!("<div class=\"math-display\">{svg}</div>"))
+        },
+    );
+    body = replace_wrapped(
+        &body,
+        "<code class=\"language-math math-inline\">",
+        "</code>",
+        |tex| mermaid_engine::math_svg_for_export(&unescape_html(tex), false),
+    );
+    // Mermaid：内嵌矢量图；每张图的 id 换成唯一的，免得样式串到别的图上
+    let mut diagram = 0;
+    body = replace_wrapped(
+        &body,
+        "<pre><code class=\"language-mermaid\">",
+        "</code></pre>",
+        |src| {
+            let svg = mermaid_engine::mermaid_svg_for_export(&unescape_html(src), dark)?;
+            diagram += 1;
+            Some(format!(
+                "<figure class=\"mermaid\">{}</figure>",
+                unique_svg_ids(&svg, diagram)
+            ))
+        },
+    );
+
+    // 其余带语言标识的代码块：用与编辑器同一套语法高亮着色
+    body = highlight_code_blocks(&body, dark);
+    // 本地图片自动转 data URI（导出 HTML 独立便携，WebView2 打印 PDF 也能正常出图）
+    body = inline_local_images(&body, base_dir);
+    // 将 GitHub 提示块（含可选自定义 Emoji）转换成带语义 class 的 callout 样式
+    body = transform_alerts(&body);
+    body
+}
+
+/// 官方 Mermaid 的 SVG 根 id 形如 `mmd_12`，样式和箭头 id 都带着它；换成文档里唯一的。
+fn unique_svg_ids(svg: &str, n: usize) -> String {
+    let head = &svg[..svg.find('>').unwrap_or(0)];
+    let Some(at) = head.find(" id=\"") else {
+        return svg.to_string();
+    };
+    let rest = &head[at + 5..];
+    let Some(end) = rest.find('"') else {
+        return svg.to_string();
+    };
+    let old = &rest[..end];
+    // 只改官方 Mermaid 的 `mmd_N`：它带着请求序号，别的 id 是普通单词，整篇替换会误伤
+    if !old.starts_with("mmd_") || old.len() <= 4 {
+        return svg.to_string();
+    }
+    svg.replace(old, &format!("mmd-export-{n}"))
+}
+
+pub fn render_standalone_html(
+    title: &str,
+    markdown: &str,
+    dark: bool,
+    base_dir: Option<&Path>,
+) -> String {
+    let body = markdown_to_html_body_with_base(markdown, dark, base_dir);
+    let escaped_title = escape_html(title);
+    let (bg, fg, muted, border, code_bg, code_fg, link, mark_bg) = if dark {
+        (
+            "#1e1f22", "#e4e6eb", "#9ca3af", "#33363d", "#18191d", "#d4d7de", "#60a5fa", "#5b4a12",
+        )
+    } else {
+        (
+            "#ffffff", "#1f2328", "#64748b", "#e4e4e7", "#f8f9fa", "#374151", "#006cca", "#fff1a8",
+        )
+    };
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{escaped_title}</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  html {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+  body {{
+    margin: 0;
+    padding: 40px 24px 80px;
+    background: {bg};
+    color: {fg};
+    font-family: "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 15.5px;
+    line-height: 1.7;
+  }}
+  main {{
+    max-width: 820px;
+    margin: 0 auto;
+    word-wrap: break-word;
+  }}
+  h1, h2, h3, h4, h5, h6 {{
+    margin-top: 1.55em;
+    margin-bottom: 0.55em;
+    font-weight: 600;
+    line-height: 1.3;
+  }}
+  h1 {{ font-size: 1.85em; padding-bottom: 0.3em; border-bottom: 1px solid {border}; }}
+  h2 {{ font-size: 1.45em; padding-bottom: 0.25em; border-bottom: 1px solid {border}; }}
+  h3 {{ font-size: 1.2em; }}
+  a {{ color: {link}; text-decoration: none; }}
+  a:hover {{ text-decoration: underline; }}
+  mark {{ background: {mark_bg}; color: inherit; padding: 0 0.2em; border-radius: 3px; }}
+  blockquote {{
+    margin: 1em 0;
+    padding: 0.55em 1em;
+    border-left: 4px solid {border};
+    color: {muted};
+    background: {code_bg};
+    border-radius: 0 8px 8px 0;
+  }}
+  blockquote > :first-child {{ margin-top: 0; }}
+  blockquote > :last-child {{ margin-bottom: 0; }}
+  blockquote.alert .alert-title {{ font-weight: 700; margin: 0 0 0.35em 0; }}
+  blockquote.alert-note {{ border-left-color: #2563eb; }}
+  blockquote.alert-note .alert-title {{ color: #2563eb; }}
+  blockquote.alert-tip {{ border-left-color: #16a34a; }}
+  blockquote.alert-tip .alert-title {{ color: #16a34a; }}
+  blockquote.alert-important {{ border-left-color: #7c3aed; }}
+  blockquote.alert-important .alert-title {{ color: #7c3aed; }}
+  blockquote.alert-warning {{ border-left-color: #d97706; }}
+  blockquote.alert-warning .alert-title {{ color: #d97706; }}
+  blockquote.alert-caution {{ border-left-color: #dc2626; }}
+  blockquote.alert-caution .alert-title {{ color: #dc2626; }}
+  code {{
+    font-family: Consolas, "SF Mono", Menlo, "Microsoft YaHei UI", monospace;
+    font-size: 0.88em;
+    background: {code_bg};
+    padding: 0.14em 0.38em;
+    border-radius: 4px;
+  }}
+  pre {{
+    background: {code_bg};
+    color: {code_fg};
+    border: 1px solid {border};
+    border-radius: 8px;
+    padding: 12px 16px;
+    overflow-x: auto;
+    line-height: 1.55;
+  }}
+  pre .code-lang {{
+    font-family: "Microsoft YaHei UI", -apple-system, sans-serif;
+    font-size: 12px;
+    line-height: 1.4;
+    color: {muted};
+    margin-bottom: 6px;
+    user-select: none;
+  }}
+  pre code {{ background: none; padding: 0; font-size: 13.5px; color: inherit; }}
+  table {{
+    border-collapse: collapse;
+    width: 100%;
+    margin: 1.2em 0;
+  }}
+  th, td {{
+    border: 1px solid {border};
+    padding: 8px 12px;
+  }}
+  th:not([align]), td:not([align]) {{ text-align: left; }}
+  th {{ background: {code_bg}; font-weight: 600; }}
+  kbd {{
+    font-family: Consolas, "Microsoft YaHei UI", monospace;
+    font-size: 0.85em;
+    padding: 0.1em 0.45em;
+    border: 1px solid {border};
+    border-bottom-width: 2px;
+    border-radius: 4px;
+    background: {code_bg};
+  }}
+  hr {{ border: none; border-top: 1px solid {border}; margin: 2em 0; }}
+  img {{ max-width: 100%; height: auto; border-radius: 6px; }}
+  video {{ max-width: 100%; border-radius: 10px; background: #000; display: block; margin: 12px 0; }}
+  li:has(> input[type="checkbox"]:checked) {{ text-decoration: line-through; color: {muted}; }}
+  figure.mermaid {{ margin: 1.2em 0; text-align: center; overflow-x: auto; }}
+  figure.mermaid svg {{ max-width: 100%; height: auto; }}
+  .math-display {{ margin: 1em 0; text-align: center; overflow-x: auto; }}
+  :is(ol, ul) ol {{ list-style-type: lower-alpha; }}
+  :is(ol, ul) :is(ol, ul) ol {{ list-style-type: lower-roman; }}
+  :is(ol, ul) :is(ol, ul) :is(ol, ul) ol {{ list-style-type: decimal; }}
+  :is(ol, ul) :is(ol, ul) :is(ol, ul) :is(ol, ul) ol {{ list-style-type: lower-alpha; }}
+  :is(ol, ul) :is(ol, ul) :is(ol, ul) :is(ol, ul) :is(ol, ul) ol {{ list-style-type: lower-roman; }}
+  nav.toc ul {{ list-style: none; padding-left: 0; }}
+  nav.toc .toc-h2 {{ padding-left: 1.2em; }}
+  nav.toc .toc-h3 {{ padding-left: 2.4em; }}
+  nav.toc .toc-h4, nav.toc .toc-h5, nav.toc .toc-h6 {{ padding-left: 3.6em; }}
+  li:has(> input[type="checkbox"]) {{ list-style: none; margin-left: -1.4em; }}
+  li > input[type="checkbox"] {{ margin: 0 0.45em 0 0; vertical-align: -0.1em; }}
+  section.footnotes {{ margin-top: 2.5em; padding-top: 0.5em; border-top: 1px solid {border}; color: {muted}; font-size: 0.92em; }}
+  .sr-only {{ position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }}
+  @media print {{
+    body {{ padding: 0; background: #ffffff; }}
+    main {{ max-width: none; }}
+    pre {{ white-space: pre-wrap; word-break: break-word; overflow-x: visible; }}
+    pre, blockquote, table, figure.mermaid, .math-display, img {{ break-inside: avoid; }}
+    h1, h2, h3, h4 {{ break-after: avoid; }}
+  }}
+</style>
+</head>
+<body>
+<main>
+{body}
+</main>
+</body>
+</html>
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_export_renders_gfm_and_alerts() {
+        let html = render_standalone_html(
+            "Demo",
+            "# Hi\n\n> [!TIP]\n> Great tip\n\n| A | B |\n| - | - |\n| 1 | 2 |\n",
+            false,
+            None,
+        );
+        assert!(html.contains("<h1 id=\"hi\">Hi</h1>"));
+        assert!(html.contains("alert-tip"));
+        assert!(html.contains("<table>"));
+        assert!(html.contains("<title>Demo</title>"));
+    }
+
+    #[test]
+    fn html_export_matches_editor_syntax() {
+        let md = "---\ntitle: x\n---\n\n# 标题 一\n\n[TOC]\n\n## 第二节\n\n==高亮== x^2^ :smile: ~删~ 脚注[^1]\n\n`==不动==`\n\n```\n==代码里也不动==\n```\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\n[^1]: 说明\n";
+        let body = markdown_to_html_body(md, false);
+        assert!(!body.contains("title: x"), "frontmatter is not rendered");
+        assert!(body.contains("<h1 id=\"标题-一\">"));
+        assert!(body.contains("<nav class=\"toc\">") && body.contains("href=\"#第二节\""));
+        assert!(body.contains("<mark>高亮</mark>"));
+        assert!(body.contains("x<sup>2</sup>"));
+        assert!(body.contains("😄"));
+        assert!(body.contains("<del>删</del>"));
+        assert!(body.contains("<code>==不动==</code>"));
+        assert!(body.contains("==代码里也不动=="));
+        assert!(body.contains("<figure class=\"mermaid\"><svg"));
+        assert!(!body.contains("language-mermaid"));
+        assert!(body.contains("footnote") || body.contains("fn-1"));
+    }
+
+    #[test]
+    fn html_export_highlights_code_blocks_with_palette() {
+        let md = "```rust\nfn main() {\n    let s = \"hi\"; // comment\n}\n```\n\n```bash\nread -r agent_ip\nss -tin \"dst $agent_ip\"\n```\n";
+        let body = markdown_to_html_body(md, false);
+        assert!(body.contains("<div class=\"code-lang\">rust</div>"));
+        assert!(body.contains("<span style=\"color:#b2565c\">fn</span>"));
+        assert!(body.contains("<span style=\"color:#5f7e43\">main</span>"));
+        assert!(body.contains("<span style=\"color:#89713a\">&quot;hi&quot;</span>"));
+        assert!(body.contains("<span style=\"color:#8d9096;font-style:italic\">// comment</span>"));
+        assert!(body.contains("<div class=\"code-lang\">bash</div>"));
+        assert!(body.contains("<span style=\"color:#5f7e43\">read</span>"));
+        assert!(body.contains("<span style=\"color:#3878b1\">$agent_ip</span>"));
+    }
+
+    #[test]
+    fn html_export_inlines_local_images_as_data_uri() {
+        let dir = std::env::temp_dir().join(format!("plume-export-img-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let svg_path = dir.join("tiny.svg");
+        fs::write(&svg_path, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
+
+        let body = markdown_to_html_body_with_base("![pic](tiny.svg)\n", false, Some(&dir));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(body.contains("src=\"data:image/svg+xml;base64,"));
+    }
+
+    #[test]
+    fn uncached_formulas_keep_their_source() {
+        let body = markdown_to_html_body("行内 $\\notcached{q}$\n", false);
+        assert!(body.contains("\\notcached{q}"));
+    }
+
+    #[test]
+    fn built_in_sample_documents_render_cleanly_in_editor_and_html() {
+        for locale in [crate::ui::i18n::Locale::Chinese, crate::ui::i18n::Locale::English] {
+            let md = locale.text("home_sample_md");
+            let doc = crate::markdown::richtext::RichDoc::from_markdown(md, None);
+            assert!(doc.blocks.len() > 25, "sample guide should cover rich syntax blocks");
+            let html = render_standalone_html("Guide", md, false, None);
+            assert!(html.contains("<nav class=\"toc\">"));
+            assert!(html.contains("alert-note"));
+            assert!(html.contains("alert-tip"));
+            assert!(html.contains("alert-important"));
+            assert!(html.contains("alert-warning"));
+            assert!(html.contains("alert-caution"));
+            assert!(html.contains("<div class=\"code-lang\">rust</div>"));
+            assert!(html.contains("color:#b2565c"));
+            assert!(html.contains("<figure class=\"mermaid\"><svg"));
+            assert!(html.contains("@media print"));
+        }
+    }
+}

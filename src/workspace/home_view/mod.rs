@@ -1,0 +1,191 @@
+//! 主页文档总览（三层视觉层次：左侧 MicaAlt 玻璃导航栏、右侧画布内容区与右上角浮动搜索条）。
+
+mod doc_views;
+mod nav_rail;
+mod settings_view;
+
+use super::*;
+
+impl MarkdownWorkspace {
+    /// 主页文档总览（三层视觉层次：左侧 MicaAlt 玻璃导航栏 → 右侧中性浅灰画布 → 纯白带投影卡片）。
+    pub(super) fn render_home_page(
+        &self,
+        pal: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let locale = Self::locale(cx);
+        let is_zh = locale == Locale::Chinese;
+        let query = self.home_search_input.read(cx).value().trim().to_lowercase();
+        let card_shadow = theme::card_shadow(cx);
+
+        let has_active_doc = self.doc.file_path.is_some()
+            || self.doc.dirty
+            || self.doc.blocks.len() > 1
+            || self
+                .doc
+                .blocks
+                .first()
+                .and_then(RichBlock::rich_text)
+                .is_some_and(|rt| !rt.is_empty());
+
+        let base_docs: &[HomeDocItem] = match self.home_tab {
+            HomeTab::AllDocs => &self.home_snapshot.docs,
+            HomeTab::Recent => &self.home_snapshot.recent_docs,
+        };
+        let mut docs: Vec<HomeDocItem> = base_docs
+            .iter()
+            .filter(|d| {
+                query.is_empty()
+                    || d.title.to_lowercase().contains(&query)
+                    || d.file_name.to_lowercase().contains(&query)
+                    || d.preview_lines
+                        .iter()
+                        .any(|line| line.to_lowercase().contains(&query))
+                    || d.parent_label.to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+        match self.prefs.home_sort {
+            HomeSort::Modified => docs.sort_by(|a, b| {
+                let ord = a.modified_secs.cmp(&b.modified_secs);
+                if self.prefs.home_sort_desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }),
+            HomeSort::Name => docs.sort_by(|a, b| {
+                let ord = a.title.to_lowercase().cmp(&b.title.to_lowercase());
+                if self.prefs.home_sort_desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }),
+        }
+
+        let folders: Vec<HomeFolderItem> = if self.home_tab == HomeTab::AllDocs {
+            self.home_snapshot
+                .folders
+                .iter()
+                .filter(|f| query.is_empty() || f.name.to_lowercase().contains(&query))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let left_rail = self.render_home_nav_rail(pal, locale, has_active_doc, cx);
+        let (content_inner, active_scroll, scroll_id, anim_key): (gpui_kit::Div, &ScrollHandle, &'static str, (&'static str, u64)) =
+            if self.home_settings_open {
+                (
+                    self.render_settings_content(pal, locale, &card_shadow, window, cx),
+                    &self.settings_scroll,
+                    "home-settings-scroll",
+                    ("home-settings-anim", self.settings_anim_epoch),
+                )
+            } else {
+                (
+                    self.render_home_doc_area(pal, locale, is_zh, &query, &card_shadow, &folders, docs, cx),
+                    &self.home_scroll,
+                    "home-page-scroll",
+                    ("home-tab-anim", self.home_tab_anim_epoch),
+                )
+            };
+
+        // 点击顶栏右侧 🔍 或按下 Ctrl+F 时在主页右上角浮出搜索条（设置页不显示）
+        let home_search_overlay = (!self.home_settings_open && (self.home_search_open || !query.is_empty())).then(|| {
+            let bar = theme::floating_panel(cx)
+                .w(px(292.))
+                .h(px(38.))
+                .px(px(10.))
+                .rounded(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    this.dismiss_on_outside(OverlayKind::HomeSearch, window, cx)
+                }))
+                .child(
+                    Icon::default()
+                        .path("icons/search.svg")
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(pal.text_dimmed),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&self.home_search_input)
+                            .small()
+                            .appearance(false)
+                            .bordered(false)
+                            .cleanable(true),
+                    ),
+                )
+                .child(
+                    Button::new("btn-home-search-close")
+                        .ghost()
+                        .xsmall()
+                        .compact()
+                        .icon(lucide_icon("icons/x.svg"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_home_search(window, cx);
+                        })),
+                );
+            div()
+                .absolute()
+                .top(px(14.))
+                .right(px(24.))
+                .child(motion::animate_popover(
+                    bar,
+                    ("home-search-bar-anim", self.home_search_anim_epoch),
+                    -6.0,
+                ))
+        });
+
+        let right_panel = v_flex()
+            .id("home-drop-zone")
+            .relative()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .rounded(px(theme::PANEL_RADIUS))
+            .bg(pal.home_canvas_bg)
+            .border_1()
+            .border_color(pal.panel_border)
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_2().border_color(pal.accent)
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(scroll_id)
+                            .track_scroll(active_scroll)
+                            .size_full()
+                            .overflow_y_scroll()
+                            .child(motion::animate_view_enter(content_inner, anim_key)),
+                    )
+                    .vertical_scrollbar(active_scroll),
+            )
+            .when_some(home_search_overlay, |d, ov| d.child(ov));
+
+        h_flex()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .gap(px(theme::GAP))
+            .child(left_rail)
+            .child(right_panel)
+            .into_any_element()
+    }
+}

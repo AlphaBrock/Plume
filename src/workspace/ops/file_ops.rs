@@ -1,0 +1,619 @@
+//! 异步文件/目录读写、拖拽与粘贴媒体缓存、行内视频覆盖层与文档查找替换。
+
+use super::super::*;
+
+struct PdfExportProgressNotice;
+struct DocxExportProgressNotice;
+
+/// 导出 HTML / PDF 成功后弹出可点击的 `gpui-kit` 原生 `Notification`：
+/// 点击操作按钮或提示卡片均可在资源管理器中定位导出的文件并自动关闭提示。
+fn push_exported_notification(path: PathBuf, window: &mut Window, cx: &mut App) {
+    let locale = MarkdownWorkspace::locale(cx);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let title = locale.format("exported_notice", "name", &file_name);
+    let hint = locale.text("exported_reveal_hint");
+    let action_label = locale.text("exported_reveal_action");
+    let btn_id: gpui_kit::SharedString = format!("export-reveal-{}", path.display()).into();
+    let btn_path = path.clone();
+    let card_path = path;
+
+    window.push_notification(
+        Notification::new()
+            .with_type(NotificationType::Success)
+            .title(title)
+            .content(move |_, _, cx| {
+                div()
+                    .mt(px(2.))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint)
+                    .into_any_element()
+            })
+            .cursor_pointer()
+            .action(move |_, _, cx| {
+                let p = btn_path.clone();
+                Button::new(btn_id.clone())
+                    .outline()
+                    .icon(Icon::default().path("icons/folder-open.svg"))
+                    .label(action_label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        platform::reveal_in_explorer(&p);
+                        this.dismiss(window, cx);
+                    }))
+            })
+            .on_click(move |_, _, _| {
+                platform::reveal_in_explorer(&card_path);
+            }),
+        cx,
+    );
+}
+
+impl MarkdownWorkspace {
+    /// 新建空白文档（开一个新标签）
+    pub(in crate::workspace) fn new_file_immediate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = Self::locale(cx);
+        self.open_doc_in_tab(RichDoc::from_markdown("", None), false, window, cx);
+        window.push_notification(Notification::info(locale.text("new_doc_notice")), cx);
+    }
+
+    pub(in crate::workspace) fn sync_folder_views(
+        &mut self,
+        root: PathBuf,
+        entries: Vec<FileEntry>,
+        mut tree_nodes: Vec<TreeNode>,
+        cx: &mut Context<Self>,
+    ) {
+        // 同一个工作区重新扫描（保存、新建、改名后）：沿用用户原来展开/折叠的文件夹
+        let same_root = self
+            .folder_root
+            .as_deref()
+            .is_some_and(|old| sidebar::path_within(old, &root) && sidebar::path_within(&root, old));
+        if same_root {
+            let expanded = self.tree_expansion(cx);
+            sidebar::apply_tree_expansion(&mut tree_nodes, &expanded);
+        }
+        let root_str = root.to_string_lossy().into_owned();
+        self.prefs.add_workspace(&root_str);
+        self.prefs.last_folder = Some(root_str);
+        self.folder_root = Some(root);
+        self.sync_workspace_watcher();
+        self.file_entries = entries;
+        let tree_items = tree_nodes_to_items(&tree_nodes);
+        self.file_tree_state
+            .update(cx, |state, cx| state.set_items(tree_items, cx));
+    }
+
+    /// 目录树里当前展开的文件夹 id
+    pub(in crate::workspace) fn tree_expansion(&self, cx: &App) -> HashSet<String> {
+        let state = self.file_tree_state.read(cx);
+        let roots: Vec<_> = (0..)
+            .map_while(|ix| state.entry(ix))
+            .filter(|entry| entry.depth() == 0)
+            .map(|entry| entry.item().clone())
+            .collect();
+        let mut out = HashSet::new();
+        sidebar::collect_tree_expansion(&roots, &mut out);
+        out
+    }
+
+    /// 在目录树里展开到这个文件并滚过去（打开文档、新建文件后）
+    pub(in crate::workspace) fn reveal_in_tree(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let kind = if path.is_dir() { "dir" } else { "file" };
+        let id: gpui_kit::SharedString = format!("{kind}:{}", path.to_string_lossy()).into();
+        self.file_tree_state.update(cx, |state, cx| {
+            state.reveal_item(&id, gpui_kit::ScrollStrategy::Nearest, cx);
+            let ix = state.index_of(&id);
+            state.set_selected_index(ix, cx);
+        });
+    }
+
+    pub(in crate::workspace) fn apply_opened_document(
+        &mut self,
+        path: PathBuf,
+        content: String,
+        format: FileFormat,
+        folder_scan: Option<(PathBuf, Vec<FileEntry>, Vec<TreeNode>)>,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = Self::locale(cx);
+        // 读文件期间别处已经打开了它
+        if self.focus_open_tab(&path, preview, window, cx) {
+            return;
+        }
+        let recovery = storage::load_recovery_for(Some(&path.to_string_lossy()));
+        let recovered_at = recovery.as_ref().map(|r| r.saved_at.clone());
+        let doc = match recovery {
+            Some(recovery) => recovered_doc(recovery),
+            None => {
+                let mut doc = RichDoc::from_markdown(&content, Some(path.clone()));
+                doc.file_format = format;
+                doc
+            }
+        };
+        self.prefs.record_recent(&path.to_string_lossy());
+        if let Some((parent, entries, nodes)) = folder_scan {
+            self.sync_folder_views(parent, entries, nodes, cx);
+        }
+        self.open_doc_in_tab(doc, preview, window, cx);
+        self.status_notice =
+            recovered_at.map(|time| locale.format("recovered_notice", "time", &time));
+        storage::save_prefs(&self.prefs);
+        self.mark_home_dirty_or_refresh(cx);
+        cx.notify();
+    }
+
+    /// 打开文件（正式标签）
+    pub(in crate::workspace) fn open_file_from_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_file_with(path, false, window, cx);
+    }
+
+    /// 在目录树里单击：用预览标签打开
+    pub(in crate::workspace) fn open_file_preview(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_file_with(path, true, window, cx);
+    }
+
+    fn open_file_with(&mut self, path: PathBuf, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_open_tab(&path, preview, window, cx) {
+            return;
+        }
+        // 工作区里的文件直接打开，目录树不动；工作区外的才换根目录
+        let current_root = self.folder_root.clone();
+        let workspaces = self.prefs.workspaces.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let read_res = cx
+                .background_spawn(async move {
+                    let (content, format) = fileio::read(&path)?;
+                    let new_root = sidebar::root_for_opened_file(&path, current_root.as_deref(), &workspaces);
+                    let scanned = new_root.map(|root| {
+                        let nodes = scan_tree_nodes(&root);
+                        let entries = sidebar::tree_nodes_to_file_entries(&nodes);
+                        (root, entries, nodes)
+                    });
+                    Ok::<_, std::io::Error>((path, content, format, scanned))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match read_res {
+                Ok((path, content, format, scanned)) => {
+                    this.apply_opened_document(path, content, format, scanned, preview, window, cx);
+                }
+                Err(error) => {
+                    let msg = Self::locale(cx).format("error_notice", "error", &error);
+                    window.push_notification(Notification::error(msg), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::workspace) fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = Self::locale(cx).text("btn_open");
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.open_file_from_path(path.clone(), window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::workspace) fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = Self::locale(cx).text("open_folder");
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let (entries, nodes) = cx
+                .background_spawn({
+                    let folder = folder.clone();
+                    async move {
+                        let nodes = scan_tree_nodes(&folder);
+                        let entries = sidebar::tree_nodes_to_file_entries(&nodes);
+                        (entries, nodes)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.home_browse_dir = Some(folder.clone());
+                this.home_tab = HomeTab::AllDocs;
+                this.sync_folder_views(folder, entries, nodes, cx);
+                if !this.show_home {
+                    this.set_sidebar_open(true, cx);
+                    this.sidebar_tab = SidebarTab::Files;
+                }
+                storage::save_prefs(&this.prefs);
+                this.refresh_home_data(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 保存。`close_after` 为真时保存成功后关闭窗口（关窗时选了“保存”）。
+    pub(in crate::workspace) fn save_file(
+        &mut self,
+        save_as: bool,
+        close_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !close_after {
+            self.pending_close = None;
+        }
+        let tab_id = self.tabs[self.active_tab].id;
+        let content = self.current_markdown(cx);
+        let saved_hash = content_hash(&content);
+        let format = self.doc.file_format;
+        let existing = if save_as {
+            None
+        } else {
+            self.doc.file_path.clone()
+        };
+        let suggested = self.document_title(Self::locale(cx));
+        let start_dir = self
+            .asset_base_dir()
+            .filter(|p| p.is_dir())
+            .unwrap_or_default();
+        let current_root = self.folder_root.clone();
+        let first_save = self.doc.file_path.is_none();
+
+        if let Some(path) = existing {
+            cx.spawn_in(window, async move |this, cx| {
+                let (write_res, disk_stamp) = cx
+                    .background_spawn({
+                        let path = path.clone();
+                        async move {
+                            let res = fileio::write(&path, &content, format);
+                            let stamp = res.is_ok().then(|| tabs::file_disk_stamp(&path)).flatten();
+                            (res, stamp)
+                        }
+                    })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.finish_save(tab_id, path, write_res, disk_stamp, None, saved_hash, close_after, window, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let dialog = cx.prompt_for_new_path(&start_dir, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(raw_path))) = dialog.await else {
+                // 用户取消另存为时清理待关闭状态，防止后续任意保存意外触发关窗/关标签
+                let _ = this.update(cx, |this, _| {
+                    if close_after {
+                        this.pending_close = None;
+                    }
+                });
+                return;
+            };
+            let path = ensure_extension(raw_path, "md");
+            let write_res = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move {
+                        let relocated = match path.parent() {
+                            Some(_) if first_save => storage::relocate_cached_media(&content)?,
+                            _ => None,
+                        };
+                        let content = relocated.clone().unwrap_or(content);
+                        fileio::write(&path, &content, format)?;
+                        let stamp = tabs::file_disk_stamp(&path);
+                        let root = current_root.or_else(|| path.parent().map(Path::to_path_buf));
+                        let scanned = root.map(|r| {
+                            let nodes = scan_tree_nodes(&r);
+                            let entries = sidebar::tree_nodes_to_file_entries(&nodes);
+                            (r, entries, nodes)
+                        });
+                        Ok::<_, std::io::Error>((scanned, relocated, stamp))
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match write_res {
+                Ok((scanned, relocated, stamp)) => {
+                    let saved_hash = match relocated {
+                        Some(md) => {
+                            if this.tabs[this.active_tab].id == tab_id {
+                                this.adopt_saved_markdown(&md, window, cx);
+                            } else if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                tab.doc.replace_from_markdown(&md);
+                            }
+                            content_hash(&md)
+                        }
+                        None => saved_hash,
+                    };
+                    this.finish_save(tab_id, path, Ok(()), stamp, scanned, saved_hash, close_after, window, cx)
+                }
+                Err(err) => {
+                    this.finish_save(tab_id, path, Err(err), None, None, saved_hash, close_after, window, cx)
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 保存时改写了内容（媒体路径换成 assets/ 相对路径），让编辑区和源码区跟写进文件的一致。
+    fn adopt_saved_markdown(&mut self, md: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.doc.replace_from_markdown(md);
+        self.clamp_cursor_after_doc_change();
+        if self.mode != EditorViewMode::Wysiwyg {
+            let value = md.to_string();
+            self.with_sync_suppressed(|this| {
+                this.source_editor
+                    .update(cx, |s, cx| s.set_value(value, window, cx));
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::workspace) fn finish_save(
+        &mut self,
+        tab_id: u64,
+        path: PathBuf,
+        result: std::io::Result<()>,
+        disk_stamp: Option<tabs::DiskStamp>,
+        scanned: Option<(PathBuf, Vec<FileEntry>, Vec<TreeNode>)>,
+        saved_hash: u64,
+        close_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = Self::locale(cx);
+        // 保存期间切到了别的标签：结果记到原来那个标签上
+        if self.tabs[self.active_tab].id != tab_id {
+            if let (Ok(()), Some(tab)) = (&result, self.tabs.iter_mut().find(|t| t.id == tab_id)) {
+                tab.doc.file_path = Some(path.clone());
+                tab.doc.dirty = content_hash(&tab.doc.to_markdown()) != saved_hash;
+                tab.deleted_name = None;
+                tab.disk_stamp = disk_stamp;
+                storage::clear_recovery_for(Some(&path.to_string_lossy()));
+                self.prefs.record_recent(&path.to_string_lossy());
+                if let Some((root, entries, nodes)) = scanned {
+                    self.sync_folder_views(root, entries, nodes, cx);
+                }
+                self.save_session();
+                cx.notify();
+            }
+            return;
+        }
+        match result {
+            Ok(()) => {
+                // 旧路径（另存为、未命名）和新路径的恢复数据都不再需要
+                self.discard_recovery();
+                self.doc.file_path = Some(path.clone());
+                self.tabs[self.active_tab].deleted_name = None;
+                self.active_disk_stamp = disk_stamp;
+                self.discard_recovery();
+                // 保存期间又输入了内容，仍然算未保存
+                self.doc.dirty = content_hash(&self.current_markdown(cx)) != saved_hash;
+                self.status_notice = None;
+                self.prefs.record_recent(&path.to_string_lossy());
+                if let Some((root, entries, nodes)) = scanned {
+                    self.sync_folder_views(root, entries, nodes, cx);
+                }
+                storage::save_prefs(&self.prefs);
+                self.mark_home_dirty_or_refresh(cx);
+                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                window.push_notification(
+                    Notification::success(locale.format("saved_notice", "name", &file_name)),
+                    cx,
+                );
+                self.save_session();
+                if close_after && !self.doc.dirty {
+                    self.continue_pending_close(window, cx);
+                }
+            }
+            Err(error) => {
+                if close_after {
+                    self.pending_close = None;
+                }
+                let msg = locale.format("error_notice", "error", &error);
+                window.push_notification(Notification::error(msg), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn export_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = Self::locale(cx);
+        let title = self.document_title(locale);
+        let default_name = format!(
+            "{}.html",
+            title.trim_end_matches(".md").trim_end_matches(".markdown")
+        );
+        let base_dir = self.asset_base_dir().filter(|p| p.is_dir());
+        let start_dir = base_dir.clone().unwrap_or_default();
+        let md = self.current_markdown(cx);
+        let dark = cx.global::<Shell>().dark;
+
+        let dialog = cx.prompt_for_new_path(&start_dir, Some(&default_name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(raw_path))) = dialog.await else {
+                return;
+            };
+            let path = ensure_extension(raw_path, "html");
+            let write_res = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move {
+                        let html = export::render_standalone_html(
+                            &title,
+                            &md,
+                            dark,
+                            base_dir.as_deref(),
+                        );
+                        fs::write(&path, html)
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |_this, window, cx| {
+                let locale = Self::locale(cx);
+                match write_res {
+                    Ok(()) => push_exported_notification(path, window, cx),
+                    Err(error) => {
+                        let msg = locale.format("error_notice", "error", &error);
+                        window.push_notification(Notification::error(msg), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 导出 PDF：始终以浅色纸面生成同源独立 HTML，交由离屏 WebView2 按 A4 版式静默打印为 PDF。
+    pub(in crate::workspace) fn export_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = Self::locale(cx);
+        let title = self.document_title(locale);
+        let default_name = format!(
+            "{}.pdf",
+            title.trim_end_matches(".md").trim_end_matches(".markdown")
+        );
+        let base_dir = self.asset_base_dir().filter(|p| p.is_dir());
+        let start_dir = base_dir.clone().unwrap_or_default();
+        let md = self.current_markdown(cx);
+
+        let dialog = cx.prompt_for_new_path(&start_dir, Some(&default_name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(raw_path))) = dialog.await else {
+                return;
+            };
+            let path = ensure_extension(raw_path, "pdf");
+            let _ = this.update_in(cx, |_this, window, cx| {
+                window.push_notification(
+                    Notification::info(Self::locale(cx).text("exporting_pdf_notice"))
+                        .id::<PdfExportProgressNotice>()
+                        .autohide(false),
+                    cx,
+                );
+            });
+            let html = cx
+                .background_spawn(async move {
+                    export::render_standalone_html(
+                        &title,
+                        &md,
+                        false,
+                        base_dir.as_deref(),
+                    )
+                })
+                .await;
+            let pdf_res = crate::export::printing::export_pdf(html, path.clone(), cx).await;
+            let _ = this.update_in(cx, |_this, window, cx| {
+                window.remove_notification::<PdfExportProgressNotice>(cx);
+                let locale = Self::locale(cx);
+                match pdf_res {
+                    Ok(()) => push_exported_notification(path, window, cx),
+                    Err(crate::export::printing::PdfError::MissingRuntime) => {
+                        window.push_notification(
+                            Notification::error(locale.text("pdf_webview2_missing")),
+                            cx,
+                        );
+                    }
+                    Err(crate::export::printing::PdfError::Timeout) => {
+                        window.push_notification(
+                            Notification::error(locale.text("pdf_timeout")),
+                            cx,
+                        );
+                    }
+                    Err(crate::export::printing::PdfError::Failed(error)) => {
+                        let msg = locale.format("error_notice", "error", &error);
+                        window.push_notification(Notification::error(msg), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 导出 Word (.docx)：
+    /// 先通过共享离屏 WebView2（可用时）批量预取公式 MathML 与官方 Mermaid v11 SVG，
+    /// 再在后台线程编译为原生 ECMA-376 OOXML `.docx`（含原生可编辑 OMML 公式、双轨矢量图、高亮代码块与提示块）。
+    pub(in crate::workspace) fn export_docx(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = Self::locale(cx);
+        let title = self.document_title(locale);
+        let stem = title
+            .trim_end_matches(".md")
+            .trim_end_matches(".markdown")
+            .trim_end_matches(".txt");
+        let default_name = format!("{stem}.docx");
+        let base_dir = self.asset_base_dir().filter(|p| p.is_dir());
+        let start_dir = base_dir.clone().unwrap_or_default();
+        let md = self.current_markdown(cx);
+
+        let dialog = cx.prompt_for_new_path(&start_dir, Some(&default_name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(raw_path))) = dialog.await else {
+                return;
+            };
+            let path = ensure_extension(raw_path, "docx");
+            let _ = this.update_in(cx, |_this, window, cx| {
+                window.push_notification(
+                    Notification::info(Self::locale(cx).text("exporting_docx_notice"))
+                        .id::<DocxExportProgressNotice>()
+                        .autohide(false),
+                    cx,
+                );
+            });
+            let spec = crate::export::docx::collect_export_assets(&md);
+            let preloaded = crate::media::mermaid_engine::preload_for_docx(spec, cx).await;
+            let write_res = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move {
+                        let bytes = crate::export::docx::render_docx(
+                            &title,
+                            &md,
+                            base_dir.as_deref(),
+                            &preloaded,
+                        )?;
+                        fs::write(&path, bytes).map_err(|e| e.to_string())
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |_this, window, cx| {
+                window.remove_notification::<DocxExportProgressNotice>(cx);
+                let locale = Self::locale(cx);
+                match write_res {
+                    Ok(()) => push_exported_notification(path, window, cx),
+                    Err(error) => {
+                        let msg = locale.format("error_notice", "error", &error);
+                        window.push_notification(Notification::error(msg), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- 查找替换与撤销重做 ----
+
+}

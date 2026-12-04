@@ -1,0 +1,49 @@
+Plume — Third-Party Notices
+
+This application includes components from the following open-source projects:
+
+1. gpui-kit / gpui-component / gpui-base / gpui-kit-assets
+   License: Apache-2.0
+   Source: https://github.com/longbridge/gpui-kit
+
+2. gpui-pre / gpui-pre-windows (patched for Windows Server 2016 compatibility)
+   License: Apache-2.0
+
+3. syntect / two-face (via gpui-kit syntect feature)
+   License: MIT OR Apache-2.0
+
+4. Mermaid (mermaid.min.js v11.17.2)
+   License: MIT
+   Source: https://github.com/mermaid-js/mermaid
+
+5. mermaid-svg
+   License: MIT
+   Source: https://github.com/xmiksay/mermaid
+
+6. webview2-com / webview2-com-sys
+   License: MIT
+   Source: https://github.com/wravery/webview2-rs
+
+7. miniz_oxide
+   License: MIT OR Apache-2.0 OR Zlib
+
+8. markdown-rs / pulldown-cmark
+   License: MIT
+
+9. image / resvg / tiny-skia
+   License: MIT OR Apache-2.0 / MPL-2.0 / BSD-3-Clause
+
+10. serde / serde_json / futures / raw-window-handle / windows / anyhow / bytes
+    License: MIT OR Apache-2.0
+
+11. MathJax (es5/tex-svg-full.js v3.2.2, embedded as assets/mathjax-tex-svg-full.js.zlib)
+    License: Apache-2.0
+    Source: https://github.com/mathjax/MathJax
+
+12. emojis (emoji shortcode table)
+    License: (MIT OR Apache-2.0) AND Unicode-3.0
+    Source: https://github.com/rossmacarthur/emojis
+
+13. JetBrains Mono NL (fonts v2.304, embedded from assets/fonts/)
+    License: SIL Open Font License 1.1 (full text: assets/fonts/JetBrainsMono-OFL.txt)
+    Source: https://github.com/JetBrains/JetBrainsMono

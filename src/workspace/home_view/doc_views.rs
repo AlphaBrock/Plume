@@ -1,0 +1,605 @@
+//! 主页右侧文档内容区（面包屑页头、子文件夹卡片、空状态 `Empty` 与宫格/列表文档视图）。
+
+use super::super::*;
+
+impl MarkdownWorkspace {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_home_doc_area(
+        &self,
+        pal: Palette,
+        locale: Locale,
+        is_zh: bool,
+        query: &str,
+        card_shadow: &[gpui_kit::BoxShadow],
+        folders: &[HomeFolderItem],
+        docs: Vec<HomeDocItem>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let card_shadow = card_shadow.to_vec();
+        // ---- 右侧实心画布页头面包屑（回归 gpui-kit 原生 Breadcrumb / BreadcrumbItem） ----
+        let mut crumb_row = Breadcrumb::new()
+            .items_center()
+            .flex_wrap()
+            .min_w_0()
+            .text_size(px(17.))
+            .font_weight(FontWeight::SEMIBOLD);
+        if self.home_tab == HomeTab::AllDocs {
+            if let Some(root) = &self.folder_root {
+                let root_name = root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| root.to_string_lossy().into_owned());
+                let browse = self.home_browse_dir.as_ref().unwrap_or(root);
+                let rel_parts: Vec<(String, PathBuf)> = browse
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|rel| {
+                        let mut acc = root.clone();
+                        rel.components()
+                            .filter_map(|c| {
+                                let name = c.as_os_str().to_str()?.to_string();
+                                acc = acc.join(&name);
+                                Some((name, acc.clone()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let root_path = root.clone();
+                crumb_row = crumb_row.child(
+                    BreadcrumbItem::new(root_name)
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.home_browse_dir = Some(root_path.clone());
+                            this.refresh_home_data(cx);
+                            cx.notify();
+                        })),
+                );
+                for (seg, path) in rel_parts {
+                    crumb_row = crumb_row.child(
+                        BreadcrumbItem::new(seg)
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.home_browse_dir = Some(path.clone());
+                                this.refresh_home_data(cx);
+                                cx.notify();
+                            })),
+                    );
+                }
+            } else {
+                crumb_row = crumb_row.child(BreadcrumbItem::new(locale.text("home_title")));
+            }
+        } else {
+            crumb_row = crumb_row.child(BreadcrumbItem::new(locale.text("home_tab_recent")));
+        }
+
+        // 透明页头行（面包屑 + 文档数量徽标），无底色条遮挡右侧大卡片顶部圆角；
+        // 搜索、排序与视图切换已统一收进窗口顶栏右侧。
+        let header_row = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(crumb_row)
+                    .child(
+                        Tag::custom(pal.muted_surface, pal.text_muted, pal.subtle_border)
+                            .xsmall()
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .text_size(px(11.5))
+                            .child(locale.format("home_doc_count", "count", &docs.len())),
+                    ),
+            );
+
+        // 非空 Markdown 子文件夹卡片区（已过滤 0 篇文档目录，画面清爽有层次）
+        let folders_section = (!folders.is_empty()).then(|| {
+            let mut wrap = div().w_full().flex().flex_wrap().gap(px(12.));
+            for (ix, folder) in folders.iter().enumerate() {
+                let target_path = folder.path.clone();
+                let ctx_folder_path = folder.path.clone();
+                let count_label = locale.format("home_doc_count", "count", &folder.doc_count);
+                wrap = wrap.child(
+                    h_flex()
+                        .id(("home-folder", ix))
+                        .w(px(224.))
+                        .items_center()
+                        .gap(px(11.))
+                        .px(px(14.))
+                        .py(px(12.))
+                        .rounded(px(12.))
+                        .bg(pal.card_surface)
+                        .border_1()
+                        .border_color(pal.border)
+                        .shadow(card_shadow.clone())
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(pal.accent))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.home_browse_dir = Some(target_path.clone());
+                            this.refresh_home_data(cx);
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                let entries = this.tree_entry_menu(ctx_folder_path.clone(), true, cx);
+                                this.open_context_menu(menu_key("home-folder", ix as u64), ev.position, entries, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(34.))
+                                .rounded(px(8.))
+                                .bg(pal.accent.opacity(0.11))
+                                .flex_shrink_0()
+                                .child(
+                                    Icon::default()
+                                        .path("icons/folder.svg")
+                                        .size(px(16.))
+                                        .text_color(pal.accent),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text)
+                                        .child(folder.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(pal.text_dimmed)
+                                        .child(count_label),
+                                ),
+                        )
+                        .child(
+                            Icon::default()
+                                .path("icons/chevron-right.svg")
+                                .size(px(13.))
+                                .flex_shrink_0()
+                                .text_color(pal.text_dimmed),
+                        ),
+                );
+            }
+            v_flex()
+                .w_full()
+                .gap(px(10.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_muted)
+                                .child(locale.text("home_folders_heading")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(pal.text_dimmed)
+                                .child(folders.len().to_string()),
+                        ),
+                )
+                .child(wrap)
+        });
+
+        // 文档主体：带清晰标题分组与三层投影卡片
+        let doc_count = docs.len();
+        let docs_body: AnyElement = if docs.is_empty() {
+            let title_text = if !query.is_empty() {
+                locale.text("home_no_match")
+            } else if self.home_tab == HomeTab::AllDocs && self.folder_root.is_none() {
+                locale.text("home_empty_folder_title")
+            } else {
+                locale.text("home_empty_docs_title")
+            };
+            let desc_text = if !query.is_empty() {
+                locale.text("home_no_match_desc")
+            } else {
+                locale.text("home_empty_desc")
+            };
+            Empty::new()
+                .w_full()
+                .py(px(60.))
+                .px(px(24.))
+                .gap(px(14.))
+                .rounded(px(14.))
+                .bg(pal.card_surface)
+                .border_1()
+                .border_color(pal.border)
+                .shadow(card_shadow.clone())
+                .header(
+                    EmptyHeader::new()
+                        .media(
+                            EmptyMedia::new()
+                                .with_variant(EmptyMediaVariant::Icon)
+                                .size(px(46.))
+                                .rounded(px(12.))
+                                .bg(pal.muted_surface)
+                                .child(
+                                    Icon::default()
+                                        .path("icons/file-text.svg")
+                                        .size(px(20.))
+                                        .text_color(pal.text_muted),
+                                ),
+                        )
+                        .title(
+                            EmptyTitle::new()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .child(title_text),
+                        )
+                        .description(
+                            EmptyDescription::new()
+                                .text_size(px(12.5))
+                                .text_color(pal.text_muted)
+                                .child(desc_text),
+                        ),
+                )
+                .content(
+                    EmptyContent::new().pt(px(4.)).child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                action_button("home-empty-new")
+                                    .primary()
+                                    .icon(lucide_icon("icons/file-plus.svg"))
+                                    .label(locale.text("home_new_doc"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.new_file_immediate(window, cx);
+                                    })),
+                            )
+                            .child(
+                                action_button("home-empty-folder")
+                                    .outline()
+                                    .icon(lucide_icon("icons/folder-open.svg"))
+                                    .label(locale.text("open_folder"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_folder_dialog(window, cx);
+                                    })),
+                            )
+                            .child(
+                                action_button("home-empty-sample")
+                                    .ghost()
+                                    .icon(lucide_icon("icons/sparkles.svg"))
+                                    .label(locale.text("home_try_sample"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_welcome_sample(window, cx);
+                                    })),
+                            ),
+                    ),
+                )
+                .into_any_element()
+        } else if self.prefs.home_grid {
+            let mut grid = div().w_full().flex().flex_wrap().gap(px(16.));
+            for (ix, item) in docs.into_iter().enumerate() {
+                let open_path = item.path.clone();
+                let ctx_path = item.path.clone();
+                let time_str = home::format_relative_time(item.modified_secs, is_zh);
+                let mut preview_lines = v_flex().gap(px(4.)).overflow_hidden();
+                for line in item.preview_lines.iter().take(4) {
+                    preview_lines = preview_lines.child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.))
+                            .line_height(px(19.))
+                            .text_color(pal.text_muted)
+                            .child(line.clone()),
+                    );
+                }
+                if item.preview_lines.is_empty() {
+                    preview_lines = preview_lines.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(pal.text_dimmed)
+                            .child(locale.text("home_empty_preview")),
+                    );
+                }
+                let card = v_flex()
+                    .id(("home-doc-card", ix))
+                    .w(px(248.))
+                    .h(px(208.))
+                    .rounded(px(14.))
+                    .bg(pal.card_surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .shadow(card_shadow.clone())
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(pal.accent))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let p = open_path.clone();
+                        this.open_file_from_path(p.clone(), window, cx);
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .p(px(16.))
+                            .gap(px(8.))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(item.title),
+                            )
+                            .child(preview_lines),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(16.))
+                            .py(px(10.))
+                            .rounded_b(px(13.))
+                            .bg(pal.muted_surface.opacity(0.65))
+                            .border_t_1()
+                            .border_color(pal.subtle_border)
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when(item.has_code, |d| {
+                                        d.child(
+                                            Icon::default()
+                                                .path("icons/braces.svg")
+                                                .size(px(12.))
+                                                .flex_shrink_0()
+                                                .text_color(pal.accent),
+                                        )
+                                    })
+                                    .when(item.has_table, |d| {
+                                        d.child(
+                                            Icon::default()
+                                                .path("icons/table.svg")
+                                                .size(px(12.))
+                                                .flex_shrink_0()
+                                                .text_color(pal.text_muted),
+                                        )
+                                    })
+                                    .when(item.has_image, |d| {
+                                        d.child(
+                                            Icon::default()
+                                                .path("icons/image.svg")
+                                                .size(px(12.))
+                                                .flex_shrink_0()
+                                                .text_color(pal.text_muted),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(pal.text_dimmed)
+                                            .child(item.parent_label),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        Icon::default()
+                                            .path("icons/clock.svg")
+                                            .size(px(11.))
+                                            .text_color(pal.text_dimmed),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(pal.text_dimmed)
+                                            .child(time_str),
+                                    ),
+                            ),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            let entries = this.home_doc_menu(ctx_path.clone(), cx);
+                            this.open_context_menu(menu_key("home-doc", 0), ev.position, entries, cx);
+                        }),
+                    );
+                grid = grid.child(card);
+            }
+            v_flex()
+                .w_full()
+                .gap(px(12.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_muted)
+                                .child(locale.text("home_docs_heading")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(pal.text_dimmed)
+                                .child(doc_count.to_string()),
+                        ),
+                )
+                .child(grid)
+                .into_any_element()
+        } else {
+            let total_rows = docs.len();
+            let mut table = v_flex()
+                .w_full()
+                .rounded(px(12.))
+                .bg(pal.card_surface)
+                .border_1()
+                .border_color(pal.border)
+                .shadow(card_shadow.clone())
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(16.))
+                        .py(px(9.))
+                        .rounded_t(px(11.))
+                        .bg(pal.muted_surface)
+                        .border_b_1()
+                        .border_color(pal.border)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_muted)
+                        .child(div().flex_1().min_w_0().child(locale.text("home_col_name")))
+                        .child(div().w(px(130.)).child(locale.text("home_col_location")))
+                        .child(div().w(px(110.)).child(locale.text("home_col_modified")))
+                        .child(
+                            div()
+                                .w(px(72.))
+                                .text_right()
+                                .child(locale.text("home_col_size")),
+                        ),
+                );
+            for (ix, item) in docs.into_iter().enumerate() {
+                let open_path = item.path.clone();
+                let ctx_path = item.path.clone();
+                let is_last = ix + 1 == total_rows;
+                let time_str = home::format_relative_time(item.modified_secs, is_zh);
+                let size_str = home::format_file_size(item.size_bytes);
+                let first_line = item.preview_lines.first().cloned().unwrap_or_default();
+                table = table.child(
+                    h_flex()
+                        .id(("home-doc-row", ix))
+                        .w_full()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(16.))
+                        .py(px(11.))
+                        .when(!is_last, |d| d.border_b_1().border_color(pal.subtle_border))
+                        .when(is_last, |d| d.rounded_b(px(11.)))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.hover_bg))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let p = open_path.clone();
+                            this.open_file_from_path(p.clone(), window, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                let entries = this.home_doc_menu(ctx_path.clone(), cx);
+                                this.open_context_menu(
+                                    menu_key("home-doc-row", ix as u64),
+                                    ev.position,
+                                    entries,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    Icon::default()
+                                        .path("icons/file-text.svg")
+                                        .size(px(15.))
+                                        .flex_shrink_0()
+                                        .text_color(pal.text_muted),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.text)
+                                                .child(item.title),
+                                        )
+                                        .when(!first_line.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(pal.text_dimmed)
+                                                    .child(first_line),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(130.))
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(pal.text_muted)
+                                .child(item.parent_label),
+                        )
+                        .child(
+                            div()
+                                .w(px(110.))
+                                .text_size(px(12.))
+                                .text_color(pal.text_muted)
+                                .child(time_str),
+                        )
+                        .child(
+                            div()
+                                .w(px(72.))
+                                .text_right()
+                                .text_size(px(12.))
+                                .text_color(pal.text_dimmed)
+                                .child(size_str),
+                        ),
+                );
+            }
+            table.into_any_element()
+        };
+
+        let content_inner = v_flex()
+            .w_full()
+            .max_w(px(1120.))
+            .mx_auto()
+            .px(px(28.))
+            .pt(px(22.))
+            .pb(px(28.))
+            .gap(px(22.))
+            .child(header_row)
+            .when_some(folders_section, |d, sec| d.child(sec))
+            .child(docs_body);
+
+        content_inner
+    }
+}

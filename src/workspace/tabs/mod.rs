@@ -1,0 +1,726 @@
+//! 多标签页：每个打开的文档一个标签。
+//!
+//! 当前标签的文档和光标、滚动位置等就是工作区上那些字段（编辑代码照旧读 `self.doc`）；
+//! 切走时把它们收进 `tabs[active]`，切回来时再放回去。`tabs[active].doc` 平时只是个空占位。
+
+use super::*;
+
+/// 磁盘文件快照 `(修改时间, 字节大小)`，用于识别外部编辑并跳过自身保存引起的重复重载。
+pub(in crate::workspace) type DiskStamp = (std::time::SystemTime, u64);
+
+pub(in crate::workspace) fn file_disk_stamp(path: &Path) -> Option<DiskStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// 一个标签。当前标签的 `doc` 等字段是空占位，真正的内容在工作区上。
+pub(in crate::workspace) struct DocTab {
+    pub id: u64,
+    pub doc: RichDoc,
+    /// 预览标签：在目录树里单击文件时打开，下次单击别的文件会替换它；编辑或双击后固定
+    pub preview: bool,
+    /// 文件在目录树里被删掉后，标签继续显示原来的文件名（划掉），不全变成“未命名”分不清
+    pub deleted_name: Option<String>,
+    /// 打开或上次保存时的磁盘快照 `(mtime, len)`
+    pub disk_stamp: Option<DiskStamp>,
+    cursor_leaf: Option<LeafAddr>,
+    anchor_leaf: Option<LeafAddr>,
+    cursor_anchor: usize,
+    cursor_head: Caret,
+    scroll: Point<Pixels>,
+    collapsed_code_blocks: HashSet<u64>,
+    measured: MeasureCache,
+    recovery_hash: Option<u64>,
+}
+
+impl DocTab {
+    pub(in crate::workspace) fn new(id: u64, doc: RichDoc, preview: bool) -> Self {
+        let disk_stamp = doc.file_path.as_deref().and_then(file_disk_stamp);
+        Self {
+            id,
+            doc,
+            preview,
+            deleted_name: None,
+            disk_stamp,
+            cursor_leaf: Some(LeafAddr::Block(0)),
+            anchor_leaf: None,
+            cursor_anchor: 0,
+            cursor_head: Caret::new(0),
+            scroll: Point::default(),
+            collapsed_code_blocks: HashSet::new(),
+            measured: MeasureCache::default(),
+            recovery_hash: None,
+        }
+    }
+}
+
+/// 等“是否保存”问完之后要关的东西
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::workspace) enum PendingClose {
+    Window,
+    Tab(u64),
+}
+
+fn placeholder_doc() -> RichDoc {
+    RichDoc::from_markdown("", None)
+}
+
+/// 两个路径是否指同一个文件（Windows 不区分大小写）
+fn same_path(a: &Path, b: &Path) -> bool {
+    sidebar::path_within(a, b) && sidebar::path_within(b, a)
+}
+
+/// 按路径读一个文件成文档（上次异常退出留下的未保存内容优先）
+pub(in crate::workspace) fn read_doc(path: &Path) -> Option<RichDoc> {
+    if let Some(recovery) = storage::load_recovery_for(Some(&path.to_string_lossy())) {
+        return Some(recovered_doc(recovery));
+    }
+    let (text, format) = fileio::read(path).ok()?;
+    let mut doc = RichDoc::from_markdown(&text, Some(path.to_path_buf()));
+    doc.file_format = format;
+    Some(doc)
+}
+
+impl MarkdownWorkspace {
+    pub(in crate::workspace) fn alloc_tab_id(&mut self) -> u64 {
+        self.next_tab_id += 1;
+        self.next_tab_id
+    }
+
+    /// 第 `ix` 个标签的文档（当前标签读工作区上的那份）
+    pub(in crate::workspace) fn tab_doc(&self, ix: usize) -> &RichDoc {
+        if ix == self.active_tab { &self.doc } else { &self.tabs[ix].doc }
+    }
+
+    pub(in crate::workspace) fn find_tab_by_path(&self, path: &Path) -> Option<usize> {
+        (0..self.tabs.len()).find(|&ix| {
+            self.tab_doc(ix)
+                .file_path
+                .as_deref()
+                .is_some_and(|p| same_path(p, path))
+        })
+    }
+
+    /// 源码模式下以源码为准：收起标签前先把源码同步回文档
+    fn sync_source_into_doc(&mut self, cx: &App) {
+        if self.mode == EditorViewMode::Wysiwyg {
+            return;
+        }
+        let raw = self.source_editor.read(cx).value().to_string();
+        if raw == self.doc.to_markdown() {
+            return;
+        }
+        let was_dirty = self.doc.dirty;
+        let rebuilt = RichDoc::from_markdown(&raw, self.doc.file_path.clone());
+        self.doc.adopt_content(rebuilt);
+        self.doc.dirty = was_dirty;
+    }
+
+    /// 把当前标签的文档和视图状态收进 `tabs[active]`
+    fn stash_active(&mut self, cx: &App) {
+        self.sync_source_into_doc(cx);
+        let ix = self.active_tab;
+        let doc = std::mem::replace(&mut self.doc, placeholder_doc());
+        let measured = std::mem::take(&mut *self.measured.borrow_mut());
+        let tab = &mut self.tabs[ix];
+        tab.doc = doc;
+        tab.cursor_leaf = self.cursor_leaf;
+        tab.anchor_leaf = self.anchor_leaf;
+        tab.cursor_anchor = self.cursor_anchor;
+        tab.cursor_head = self.cursor_head;
+        tab.scroll = self.scroll_handle.offset();
+        tab.collapsed_code_blocks = std::mem::take(&mut self.collapsed_code_blocks);
+        tab.measured = measured;
+        tab.recovery_hash = self.last_recovery_hash;
+        tab.disk_stamp = self.active_disk_stamp;
+    }
+
+    /// 换文档时清掉只属于上一个文档的浮层、选中和缓存
+    pub(in crate::workspace) fn reset_doc_view_state(&mut self) {
+        self.ime_marked_range = None;
+        self.dragging = false;
+        self.close_anchored_overlays();
+        self.geometries.borrow_mut().clear();
+        self.block_tops.borrow_mut().clear();
+        self.last_math_preview.borrow_mut().clear();
+        self.cached_outline.borrow_mut().take();
+        self.cached_stats.borrow_mut().take();
+        self.cached_display_numbers.borrow_mut().take();
+        self.pending_scroll_leaf = None;
+        self.cancel_smooth_scroll();
+        self.stop_inline_video();
+        self.editing_video_id = None;
+        self.editing_mermaid_id = None;
+        self.selected_image = None;
+        self.last_recovery_rev = None;
+        self.input_undo = None;
+        self.search_hits.clear();
+        self.current_hit = 0;
+        self.outline_followed.set(None);
+        self.outline_scroll_anim.set(None);
+        self.reset_table_ui();
+        self.block_drag = None;
+        *self.block_motion.borrow_mut() = Default::default();
+    }
+
+    /// 将键盘焦点切回当前活动的编辑视图（所见即所得画布或源码编辑器）。
+    pub(in crate::workspace) fn focus_active_editor(&self, window: &mut Window, cx: &mut App) {
+        if self.mode != EditorViewMode::Wysiwyg {
+            self.source_editor.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    /// 把 `tabs[ix]` 放到工作区上成为当前标签
+    fn load_tab(&mut self, ix: usize, focus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = ix;
+        let tab = &mut self.tabs[ix];
+        let doc = std::mem::replace(&mut tab.doc, placeholder_doc());
+        let measured = std::mem::take(&mut tab.measured);
+        let collapsed = std::mem::take(&mut tab.collapsed_code_blocks);
+        let (cursor_leaf, anchor_leaf, cursor_anchor, cursor_head, scroll, recovery_hash, disk_stamp) = (
+            tab.cursor_leaf,
+            tab.anchor_leaf,
+            tab.cursor_anchor,
+            tab.cursor_head,
+            tab.scroll,
+            tab.recovery_hash,
+            tab.disk_stamp,
+        );
+        self.doc = doc;
+        *self.measured.borrow_mut() = measured;
+        self.collapsed_code_blocks = collapsed;
+        self.cursor_leaf = cursor_leaf;
+        self.anchor_leaf = anchor_leaf;
+        self.cursor_anchor = cursor_anchor;
+        self.cursor_head = cursor_head;
+        self.last_recovery_hash = recovery_hash;
+        self.active_disk_stamp = disk_stamp;
+        self.reset_doc_view_state();
+        self.clamp_cursor_after_doc_change();
+        self.scroll_handle.set_offset(scroll);
+        self.after_doc_swapped(focus_editor, window, cx);
+    }
+
+    /// 文档换了之后：同步源码区、焦点（预览保留在侧栏文件树、正式打开切回编辑区）、目录树选中、标签栏滚动
+    fn after_doc_swapped(&mut self, focus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_home = false;
+        self.status_notice = None;
+        if self.mode != EditorViewMode::Wysiwyg {
+            self.sync_source_editor_from_doc(focus_editor, window, cx);
+        } else if focus_editor {
+            window.focus(&self.focus_handle, cx);
+        }
+        if !focus_editor && !self.file_entries.is_empty() && !window.has_active_dialog(cx) {
+            self.file_tree_state.update(cx, |s, cx| s.focus(window, cx));
+        }
+        if let Some(path) = self.doc.file_path.clone() {
+            self.reveal_in_tree(&path, cx);
+        }
+        self.tab_scroll.scroll_to_item(self.active_tab);
+        self.save_session();
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn switch_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab_with_focus(ix, true, window, cx);
+    }
+
+    fn switch_tab_with_focus(&mut self, ix: usize, focus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        if ix == self.active_tab {
+            if self.show_home {
+                self.show_home = false;
+                cx.notify();
+            }
+            if focus_editor {
+                self.focus_active_editor(window, cx);
+            } else if !self.file_entries.is_empty() {
+                self.file_tree_state.update(cx, |s, cx| s.focus(window, cx));
+            }
+            return;
+        }
+        self.stash_active(cx);
+        self.load_tab(ix, focus_editor, window, cx);
+    }
+
+    /// 当前标签能不能直接被新打开的文档替换：没改过的预览标签，或者没改过的空白未命名文档
+    fn active_is_replaceable(&self) -> bool {
+        if self.doc.dirty {
+            return false;
+        }
+        self.tabs[self.active_tab].preview
+            || (self.doc.file_path.is_none() && self.doc.to_markdown().trim().is_empty())
+    }
+
+    /// 在标签里打开一个文档：能替换当前标签就替换，否则在当前标签右边开一个新的
+    pub(in crate::workspace) fn open_doc_in_tab(
+        &mut self,
+        doc: RichDoc,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_editor = !preview;
+        if self.active_is_replaceable() {
+            self.discard_recovery();
+            let ix = self.active_tab;
+            let id = self.alloc_tab_id();
+            self.tabs[ix] = DocTab::new(id, placeholder_doc(), preview);
+            self.active_disk_stamp = doc.file_path.as_deref().and_then(file_disk_stamp);
+            self.doc = doc;
+            self.measured.borrow_mut().blocks.clear();
+            self.collapsed_code_blocks.clear();
+            self.last_recovery_hash = None;
+            self.cursor_leaf = Some(LeafAddr::Block(0));
+            self.anchor_leaf = None;
+            self.cursor_anchor = 0;
+            self.cursor_head = Caret::new(0);
+            self.reset_doc_view_state();
+            self.scroll_handle.set_offset(Point::default());
+            self.after_doc_swapped(focus_editor, window, cx);
+            return;
+        }
+        self.stash_active(cx);
+        let id = self.alloc_tab_id();
+        let at = self.active_tab + 1;
+        self.tabs.insert(at, DocTab::new(id, doc, preview));
+        self.load_tab(at, focus_editor, window, cx);
+    }
+
+    /// 打开文件：已经开着就切过去（单击预览打开的、这次正式打开就固定下来并把焦点切回编辑区）
+    pub(in crate::workspace) fn focus_open_tab(&mut self, path: &Path, preview: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = self.find_tab_by_path(path) else {
+            return false;
+        };
+        if !preview {
+            self.tabs[ix].preview = false;
+        }
+        self.switch_tab_with_focus(ix, !preview, window, cx);
+        if self.show_home {
+            self.show_home = false;
+        }
+        cx.notify();
+        true
+    }
+
+    pub(in crate::workspace) fn pin_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(ix) {
+            if tab.preview {
+                tab.preview = false;
+                cx.notify();
+            }
+        }
+    }
+
+    /// 关闭标签：有未保存的修改先问
+    pub(in crate::workspace) fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        if self.tab_doc(ix).dirty {
+            let id = self.tabs[ix].id;
+            self.switch_tab(ix, window, cx);
+            self.prompt_unsaved(PendingClose::Tab(id), window, cx);
+            return;
+        }
+        self.remove_tab(ix, window, cx);
+    }
+
+    pub(in crate::workspace) fn close_tab_by_id(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|t| t.id == id) {
+            self.remove_tab(ix, window, cx);
+        }
+    }
+
+    /// 记下刚关闭的文件路径（供 `Ctrl+Shift+T` 恢复，去重并保留最近 20 条）
+    fn record_closed_tab(&mut self, path: PathBuf) {
+        self.closed_tabs.retain(|p| !same_path(p, &path));
+        self.closed_tabs.push(path);
+        if self.closed_tabs.len() > 20 {
+            let overflow = self.closed_tabs.len() - 20;
+            self.closed_tabs.drain(..overflow);
+        }
+    }
+
+    /// 重新打开最近关闭的文件标签（`Ctrl+Shift+T`）
+    pub(in crate::workspace) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(path) = self.closed_tabs.pop() {
+            if !path.is_file() {
+                continue;
+            }
+            self.open_file_from_path(path, window, cx);
+            return;
+        }
+    }
+
+    pub(super) fn tab_disk_stamp(&self, ix: usize) -> Option<DiskStamp> {
+        if ix == self.active_tab {
+            self.active_disk_stamp
+        } else {
+            self.tabs[ix].disk_stamp
+        }
+    }
+
+    pub(super) fn set_tab_disk_stamp(&mut self, id: u64, stamp: Option<DiskStamp>) {
+        if let Some(ix) = self.tabs.iter().position(|t| t.id == id) {
+            if ix == self.active_tab {
+                self.active_disk_stamp = stamp;
+            } else {
+                self.tabs[ix].disk_stamp = stamp;
+            }
+        }
+    }
+
+    /// 直接移除标签（不问是否保存）。最后一个标签关掉后留一个空白文档并回到主页
+    fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.tab_doc(ix).file_path.clone() {
+            self.record_closed_tab(path);
+        }
+        if self.tabs.len() == 1 {
+            let id = self.alloc_tab_id();
+            self.tabs[0] = DocTab::new(id, placeholder_doc(), false);
+            self.doc = placeholder_doc();
+            self.active_disk_stamp = None;
+            self.measured.borrow_mut().blocks.clear();
+            self.collapsed_code_blocks.clear();
+            self.last_recovery_hash = None;
+            self.cursor_leaf = Some(LeafAddr::Block(0));
+            self.anchor_leaf = None;
+            self.cursor_anchor = 0;
+            self.cursor_head = Caret::new(0);
+            self.reset_doc_view_state();
+            self.scroll_handle.set_offset(Point::default());
+            self.after_doc_swapped(true, window, cx);
+            self.show_home = true;
+            cx.notify();
+            return;
+        }
+        if ix == self.active_tab {
+            self.tabs.remove(ix);
+            let next = ix.min(self.tabs.len() - 1);
+            self.load_tab(next, true, window, cx);
+        } else {
+            self.tabs.remove(ix);
+            if ix < self.active_tab {
+                self.active_tab -= 1;
+            }
+            self.save_session();
+            cx.notify();
+        }
+    }
+
+    pub(in crate::workspace) fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.tabs.len();
+        if n < 2 {
+            return;
+        }
+        let next = if forward {
+            (self.active_tab + 1) % n
+        } else {
+            (self.active_tab + n - 1) % n
+        };
+        self.switch_tab(next, window, cx);
+    }
+
+    /// 拖动标签换位置
+    pub(in crate::workspace) fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let n = self.tabs.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        let active_id = self.tabs[self.active_tab].id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active_tab = self.tabs.iter().position(|t| t.id == active_id).unwrap_or(0);
+        self.save_session();
+        cx.notify();
+    }
+
+    /// 记下打开着的标签（下次启动恢复）
+    pub(in crate::workspace) fn save_session(&mut self) {
+        let paths: Vec<String> = (0..self.tabs.len())
+            .filter_map(|ix| self.tab_doc(ix).file_path.as_ref())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let active = self
+            .doc
+            .file_path
+            .as_ref()
+            .and_then(|p| paths.iter().position(|s| same_path(Path::new(s), p)))
+            .unwrap_or(0);
+        if self.prefs.open_tabs != paths || self.prefs.active_tab != active {
+            self.prefs.open_tabs = paths;
+            self.prefs.active_tab = active;
+            storage::save_prefs(&self.prefs);
+        }
+    }
+
+    /// 启动时恢复上次打开的标签。`opened` 是这次启动直接打开的文档（它排在恢复的标签后面并成为当前标签）
+    pub(in crate::workspace) fn restore_session(&mut self, opened_directly: bool) {
+        let saved = self.prefs.open_tabs.clone();
+        let saved_active = self.prefs.active_tab;
+        let current = self.doc.file_path.clone();
+        let mut restored: Vec<DocTab> = Vec::new();
+        let mut current_ix = None;
+        for (i, s) in saved.iter().enumerate() {
+            let path = PathBuf::from(s);
+            if current.as_deref().is_some_and(|c| same_path(c, &path)) {
+                current_ix = Some(restored.len());
+                let id = self.alloc_tab_id();
+                restored.push(DocTab::new(id, placeholder_doc(), false));
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(doc) = read_doc(&path) {
+                let id = self.alloc_tab_id();
+                let mut tab = DocTab::new(id, doc, false);
+                if i == saved_active && !opened_directly {
+                    tab.preview = false;
+                }
+                restored.push(tab);
+            }
+        }
+        if restored.is_empty() {
+            return;
+        }
+        // 当前文档（直接打开的，或空白未命名）放进标签列表
+        let keep_current = opened_directly || self.doc.dirty || current_ix.is_some();
+        let active = match current_ix {
+            Some(ix) => ix,
+            None if keep_current => {
+                let id = self.alloc_tab_id();
+                restored.push(DocTab::new(id, placeholder_doc(), false));
+                restored.len() - 1
+            }
+            None => {
+                // 没直接打开文档：上次的当前标签成为当前标签
+                let ix = saved_active.min(restored.len() - 1);
+                let stamp = restored[ix].disk_stamp;
+                let doc = std::mem::replace(&mut restored[ix].doc, placeholder_doc());
+                self.doc = doc;
+                self.active_disk_stamp = stamp;
+                ix
+            }
+        };
+        self.tabs = restored;
+        self.active_tab = active;
+    }
+
+    /// 关窗或关标签前问“是否保存”
+    pub(in crate::workspace) fn prompt_unsaved(&mut self, pending: PendingClose, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.pending_close = Some(pending);
+        self.command_palette = None;
+        let locale = Self::locale(cx);
+        let doc_title = self.document_title(locale);
+        let save_weak = cx.entity().downgrade();
+        let discard_weak = cx.entity().downgrade();
+        let cancel_weak = cx.entity().downgrade();
+        let save_label = locale.text("close_save");
+        Self::open_confirm_alert_dialog(
+            locale.format("unsaved_title", "name", &doc_title),
+            locale.text("close_unsaved_desc"),
+            move |footer, _, cx| {
+                let danger_c = cx.theme().danger;
+                let save_w = save_weak.clone();
+                let discard_w = discard_weak.clone();
+                let cancel_w = cancel_weak.clone();
+                footer
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        action_button("close-discard")
+                            .ghost()
+                            .text_color(danger_c)
+                            .label(locale.text("close_discard"))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let _ = discard_w.update(cx, |this, cx| {
+                                    this.discard_recovery();
+                                    this.doc.dirty = false;
+                                    this.continue_pending_close(window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                action_button("close-cancel")
+                                    .outline()
+                                    .label(locale.text("cancel"))
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let _ = cancel_w.update(cx, |this, _| this.pending_close = None);
+                                    }),
+                            )
+                            .child(
+                                action_button("close-save")
+                                    .primary()
+                                    .label(save_label)
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let _ = save_w.update(cx, |this, cx| {
+                                            this.save_file(false, true, window, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 当前文档保存或放弃之后，接着关窗口 / 关标签
+    pub(in crate::workspace) fn continue_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.pending_close.take() {
+            Some(PendingClose::Tab(id)) => self.close_tab_by_id(id, window, cx),
+            Some(PendingClose::Window) => {
+                // 还有别的标签没保存：切过去接着问
+                if let Some(ix) = (0..self.tabs.len()).find(|&ix| self.tab_doc(ix).dirty) {
+                    self.switch_tab(ix, window, cx);
+                    let weak = cx.entity().downgrade();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.prompt_unsaved(PendingClose::Window, window, cx));
+                    });
+                } else {
+                    self.save_session();
+                    window.remove_window();
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// 关窗：所有标签都保存了就直接关，否则从第一个没保存的开始挨个问
+    pub(in crate::workspace) fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = (0..self.tabs.len()).find(|&ix| self.tab_doc(ix).dirty) else {
+            self.save_session();
+            return true;
+        };
+        if window.has_active_dialog(cx) {
+            return false;
+        }
+        self.switch_tab(ix, window, cx);
+        self.prompt_unsaved(PendingClose::Window, window, cx);
+        false
+    }
+
+    /// 改名或移动了文件/文件夹：所有打开的标签、磁盘快照与最近关闭栈路径同步更新
+    pub(in crate::workspace) fn remap_tab_paths(&mut self, from: &Path, to: &Path) {
+        for ix in 0..self.tabs.len() {
+            let doc = if ix == self.active_tab { &mut self.doc } else { &mut self.tabs[ix].doc };
+            if let Some(p) = doc.file_path.as_deref() {
+                if let Some(next) = sidebar::remap_moved_path(p, from, to) {
+                    let stamp = file_disk_stamp(&next);
+                    doc.file_path = Some(next);
+                    if ix == self.active_tab {
+                        self.active_disk_stamp = stamp;
+                    } else {
+                        self.tabs[ix].disk_stamp = stamp;
+                    }
+                }
+            }
+        }
+        for p in &mut self.closed_tabs {
+            if let Some(next) = sidebar::remap_moved_path(p, from, to) {
+                *p = next;
+            }
+        }
+    }
+
+    /// 将单个已被删除的标签剥离磁盘路径、标为未保存并保留原名划掉（供手动删除与外部删除复用）。
+    pub(super) fn detach_tab_at(&mut self, ix: usize) {
+        let doc = if ix == self.active_tab { &mut self.doc } else { &mut self.tabs[ix].doc };
+        let name = doc
+            .file_path
+            .take()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        doc.dirty = true;
+        // 内容只剩内存里一份了，不能再被单击别的文件替换掉
+        self.tabs[ix].preview = false;
+        self.tabs[ix].deleted_name = name;
+        if ix == self.active_tab {
+            self.active_disk_stamp = None;
+        } else {
+            self.tabs[ix].disk_stamp = None;
+        }
+    }
+
+    /// 删除了文件/文件夹：打开着的相关文档变成未命名、标为未保存，内容不丢
+    pub(in crate::workspace) fn detach_deleted_tabs(&mut self, deleted: &Path) {
+        for ix in 0..self.tabs.len() {
+            if !self
+                .tab_doc(ix)
+                .file_path
+                .as_deref()
+                .is_some_and(|p| sidebar::path_within(p, deleted))
+            {
+                continue;
+            }
+            self.detach_tab_at(ix);
+        }
+        self.closed_tabs.retain(|p| !sidebar::path_within(p, deleted));
+    }
+
+    /// 标签上显示的名字：有路径用文件名，文件被删了用原名，否则“未命名”
+    pub(in crate::workspace) fn tab_title(&self, ix: usize, locale: Locale) -> String {
+        let doc = self.tab_doc(ix);
+        match (&doc.file_path, &self.tabs[ix].deleted_name) {
+            (None, Some(name)) => name.clone(),
+            _ => doc_title(doc, locale),
+        }
+    }
+
+    /// 这个标签的文件是不是在目录树里被删了（还没另存）
+    pub(super) fn tab_file_deleted(&self, ix: usize) -> bool {
+        self.tab_doc(ix).file_path.is_none() && self.tabs[ix].deleted_name.is_some()
+    }
+
+    /// 退出时：所有没保存的标签都写一份恢复数据
+    pub(in crate::workspace) fn save_all_recovery(&self, cx: &App) {
+        for ix in 0..self.tabs.len() {
+            if ix == self.active_tab {
+                if self.doc.dirty {
+                    let _ = storage::save_recovery(&self.recovery_data(cx));
+                } else {
+                    storage::clear_recovery_for(self.doc_path_key().as_deref());
+                }
+                continue;
+            }
+            let doc = &self.tabs[ix].doc;
+            if doc.dirty {
+                let _ = storage::save_recovery(&RecoveryData {
+                    file_path: doc.file_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    content: doc.to_markdown(),
+                    saved_at: platform::now_string(),
+                    bom: doc.file_format.bom,
+                    crlf: doc.file_format.crlf,
+                });
+            }
+        }
+    }
+}
+
+pub(in crate::workspace) fn doc_title(doc: &RichDoc, locale: Locale) -> String {
+    doc.file_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| locale.text("untitled").to_string())
+}
+
+
+mod bar_view;
+mod disk_sync;

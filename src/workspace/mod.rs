@@ -1,0 +1,680 @@
+//! 基于 `gpui-kit 0.12.0` 组件体系的所见即所得 Markdown 工作区：
+//! - 外壳与侧栏采用 MicaAlt 毛玻璃浮动面板，编辑纸面保持实心高对比度阅读平面
+//! - 主页文档总览（`Breadcrumb` 面包屑、`Empty` 空状态卡片、`Tag` 数量徽章与统一菜单浮层）
+//! - 编辑器顶部居中 `Toolbar` / `ToolbarGroup` 格式工具栏 + `Command` / `Kbd` / `FocusTrapElement` 命令面板
+//! - `/` 斜杠快速插入面板、块级操作菜单、Emoji 选择器、代码块语言检索与统一右键菜单
+//! - `AlertDialog` + `DialogTitle` / `DialogDescription` / `DialogFooter` 未保存与删除确认，链接/图片/表格弹窗
+//! - 原生 `Tree` 文件树、`TabBar`（segmented / underline）、`Clipboard`、`Notification`、`StatusBar`、`Scrollbar`、`Popover`、`Switch`、`Separator`、`Icon`
+//! - 所有文件/目录对话框均为 GPUI 原生异步调用 + 后台线程读写，零卡顿、零重入崩溃
+
+
+mod chrome;
+mod editing;
+mod editor_view;
+mod home_view;
+mod init;
+mod ops;
+mod overlays;
+mod state;
+mod tabs;
+mod types;
+
+use chrome::menu::{
+    self, MenuEntry, floating_toolbar, menu_key, tool_cell, tool_divider, tool_icon,
+    tool_icon_btn, tool_tip, toolbar_input_box,
+};
+use ops::{block_drag, table_ui};
+use tabs::{DocTab, PendingClose};
+use types::*;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::base::text::editor_host::{Caret, CaretAffinity, FlowPosition, RenderContext};
+use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
+use gpui_kit::component::dialog::{DialogDescription, DialogFooter, DialogTitle};
+use gpui_kit::component::empty::{
+    Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
+use gpui_kit::component::input::{
+    Editor, EditorState, GutterStyle, Input, InputEvent, InputState, Position, Textarea,
+    TextareaState,
+};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
+
+use gpui_kit::component::tree::{TreeEntry, TreeState, tree};
+use gpui_kit::component::{
+    ActiveTheme, Disableable, ElementExt, FocusTrapElement, GlobalState, Icon, IndexPath,
+    Selectable, Sizable, TitleBar, WindowExt, h_flex, v_flex,
+};
+use gpui_kit::{
+    Anchor, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
+    EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontWeight, Global, Hsla,
+    ImageSource, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, UTF16Selection,
+    UniformListScrollHandle, WeakEntity, Window, WindowAppearance, WindowBounds,
+    WindowControlArea, WindowOptions, anchored, deferred, div, img, point, prelude::*, px, rgb,
+    rgba, size, transparent_black, uniform_list,
+};
+
+use crate::Shell;
+use crate::export::html as export;
+use crate::markdown::{
+    TableAlign,
+    blocks::Ctn,
+    emoji, lang,
+    richtext::{
+        DocPos, HARD_BREAK, IMAGE_ATOM_CHAR, IMAGE_ATOM_LEN, InlineFormat, LeafAddr, RichBlock,
+        RichDoc, RichText, SearchHit, clamp_str_boundary, next_word_in_str, prev_word_in_str,
+        utf8_to_utf16_in, utf16_to_utf8_in, word_range_in,
+    },
+    style::{self as plugins_md, AlertKind},
+};
+use crate::media::{
+    image_cache,
+    mermaid_engine::{self, MathStatus, MermaidStatus},
+    video_player,
+};
+use crate::platform;
+use crate::storage::{
+    self, RecoveryData, WorkspacePrefs,
+    fileio::{self, FileFormat},
+    fs_watch::WorkspaceWatcher,
+    home::{self, HomeDocItem, HomeFolderItem, HomeSnapshot, HomeSort},
+    sidebar::{self, FileEntry, TreeNode, scan_tree_nodes, tree_nodes_to_items},
+};
+use crate::ui::{
+    i18n::Locale,
+    motion,
+    theme::{self, Palette},
+    wysiwyg::{LeafGeometries, WysiwygSurface, hit_test_leaves},
+};
+
+pub struct ActiveWorkspace(pub Option<WeakEntity<MarkdownWorkspace>>);
+impl Global for ActiveWorkspace {}
+
+pub(crate) use editing::keymap::bind_keys;
+
+pub fn save_recovery_on_exit(cx: &App) {
+    let Some(weak) = cx.try_global::<ActiveWorkspace>().and_then(|w| w.0.as_ref()) else {
+        return;
+    };
+    let Some(entity) = weak.upgrade() else {
+        return;
+    };
+    let workspace = entity.read(cx);
+    storage::save_prefs(&workspace.prefs);
+    workspace.save_all_recovery(cx);
+}
+
+fn content_hash(content: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(content, &mut hasher);
+    std::hash::Hasher::finish(&hasher)
+}
+
+/// 从恢复数据重建文档：标为未保存，路径和文件格式照旧。
+fn recovered_doc(recovery: RecoveryData) -> RichDoc {
+    let mut doc = RichDoc::from_markdown(&recovery.content, recovery.file_path.map(PathBuf::from));
+    doc.file_format = FileFormat {
+        bom: recovery.bom,
+        crlf: recovery.crlf,
+    };
+    doc.dirty = true;
+    doc
+}
+
+pub fn open(
+    cx: &mut App,
+    initial_paths: Vec<PathBuf>,
+    mut external_open_rx: futures::channel::mpsc::UnboundedReceiver<Vec<PathBuf>>,
+) {
+    let locale = cx.global::<Shell>().locale;
+    let bounds = Bounds::centered(None, size(px(1340.), px(860.)), cx);
+    let mut options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitleBar::title_bar_options()),
+        window_min_size: Some(size(px(820.), px(560.))),
+        ..Default::default()
+    };
+    if theme::is_glass(cx) {
+        if let Some(backdrop) = platform::backdrop() {
+            options.window_background = backdrop;
+        }
+    }
+    let dark = theme::is_dark(cx);
+
+    let mut initial_files = Vec::new();
+    let mut initial_dir = None;
+    for path in initial_paths {
+        if path.is_dir() {
+            if initial_dir.is_none() {
+                initial_dir = Some(path);
+            }
+        } else if path.is_file() {
+            initial_files.push(path);
+        }
+    }
+    let first_file = initial_files.first().cloned();
+    let extra_files: Vec<PathBuf> = initial_files.into_iter().skip(1).collect();
+
+    let result = gpui_kit::open_window(options, cx, move |window, cx| {
+        window.set_window_title(locale.text("window_title"));
+        platform::set_window_icon(window);
+        platform::set_dark_frame(window, dark);
+        let entity = cx.new(|cx| MarkdownWorkspace::new(first_file, initial_dir, window, cx));
+        if !extra_files.is_empty() {
+            entity.update(cx, |this, cx| {
+                for path in extra_files {
+                    this.open_file_from_path(path, window, cx);
+                }
+            });
+        }
+        cx.set_global(ActiveWorkspace(Some(entity.downgrade())));
+        // 有未保存的修改时，关窗先问要不要保存
+        let weak = entity.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.confirm_close(window, cx))
+                .unwrap_or(true)
+        });
+        entity
+    });
+
+    match result {
+        Ok((handle, entity)) => {
+            let is_glass = theme::is_glass(cx);
+            let _ = handle.update(cx, |_, window, cx| {
+                gpui_kit::base::Root::update(window, cx, |root, _, _| {
+                    if is_glass {
+                        root.style().background = Some(transparent_black().into());
+                    }
+                    root.style().text.font_family = Some(platform::UI_FONT.into());
+                    root.style().text.font_fallbacks = Some(theme::ui_fallbacks());
+                });
+            });
+
+            // 监听单实例命名管道：后续从资源管理器双击或右键打开的 .md 文件直接在已有窗口新标签打开并置前
+            let weak = entity.downgrade();
+            cx.spawn(async move |cx| {
+                use futures::StreamExt as _;
+                while let Some(paths) = external_open_rx.next().await {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        platform::bring_window_to_front(window);
+                        window.activate_window();
+                        let _ = weak.update(cx, |this, cx| {
+                            for path in paths {
+                                if path.is_dir() {
+                                    this.switch_workspace(path, cx);
+                                } else if path.is_file() {
+                                    this.open_file_from_path(path, window, cx);
+                                }
+                            }
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
+        Err(error) => {
+            eprintln!("failed to open Plume window: {error}");
+        }
+    }
+}
+
+pub struct MarkdownWorkspace {
+    doc: RichDoc,
+    prefs: WorkspacePrefs,
+    mode: EditorViewMode,
+    /// `true` 时显示主页文档总览，`false` 显示当前文档编辑器。
+    show_home: bool,
+    home_tab: HomeTab,
+    home_settings_open: bool,
+    settings_page: SettingsPage,
+    settings_scroll: ScrollHandle,
+    settings_anim_epoch: u64,
+    update_check: UpdateCheckState,
+    home_browse_dir: Option<PathBuf>,
+    home_snapshot: HomeSnapshot,
+    home_search_input: Entity<InputState>,
+    home_search_open: bool,
+    home_search_anim_epoch: u64,
+    home_scroll: ScrollHandle,
+    sidebar_tab: SidebarTab,
+    folder_root: Option<PathBuf>,
+    /// 操作系统级工作区目录监听器（Windows `ReadDirectoryChangesW` / Linux `inotify` / macOS `FSEvents`）
+    fs_watcher: WorkspaceWatcher,
+    file_entries: Vec<FileEntry>,
+    file_tree_state: Entity<TreeState>,
+    outline_filter_input: Entity<InputState>,
+    /// 常驻输入框的占位文字是按哪种语言写的；切换界面语言后要跟着换
+    placeholder_locale: Locale,
+
+    /// WYSIWYG 光标、选区与输入法状态（全文档统一在渲染态富文本上直接编辑）。
+    cursor_leaf: Option<LeafAddr>,
+    /// 选区锚点所在的叶子；`None` 表示和光标在同一个叶子。不同时就是跨块选区
+    anchor_leaf: Option<LeafAddr>,
+    cursor_anchor: usize,
+    cursor_head: Caret,
+    ime_marked_range: Option<Range<usize>>,
+    dragging: bool,
+    caret_blink_on: bool,
+    caret_blink_epoch: u64,
+    geometries: LeafGeometries,
+    /// 虚拟化：各块量到的外高（含上下外边距）和量的时候的状态
+    measured: Rc<RefCell<MeasureCache>>,
+    /// 上一帧各块顶部在滚动内容里的位置（最后一项是文档末尾），给跳转和大纲跟随用
+    block_tops: RefCell<Vec<f32>>,
+    /// 排版列里正文（块手柄区右边）的左边缘，窗口坐标；表格浮动条按它对齐，不受单元格对齐方式影响
+    content_left: Rc<Cell<f32>>,
+    /// 排版列里正文的右边缘（窗口坐标），拖块时插入线画到这里
+    content_right: Rc<Cell<f32>>,
+    /// 光标块还没排版、先按块的位置滚过去了；下一帧排版好再精确对齐一次
+    reveal_after_render: Cell<bool>,
+    /// 字数统计按块缓存及按 `(tab_id, revision)` 命中的 O(1) 文档级快照缓存
+    stats_cache: RefCell<HashMap<u64, (RichBlock, usize, usize)>>,
+    cached_stats: RefCell<Option<((u64, u64), crate::markdown::DocStats)>>,
+    cached_outline: RefCell<Option<((u64, u64), Arc<Vec<crate::markdown::OutlineItem>>)>>,
+    cached_display_numbers: RefCell<Option<((u64, u64), Arc<HashMap<usize, u32>>)>>,
+    /// 公式块最近一次画成功的图：改公式时新图出来之前先显示它，块不会一跳一跳
+    last_math_preview: RefCell<HashMap<u64, Arc<mermaid_engine::MathImage>>>,
+
+    /// 上一次已写盘的文档版本（WYSIWYG 模式下 O(1) 跳过重复序列化）
+    last_recovery_rev: Option<u64>,
+    /// 主页快照是否已过期（在编辑页保存/新建文件时不立即扫盘，切回主页再刷新）
+    home_snapshot_dirty: bool,
+    /// 窗口切回时的工作区重扫防抖时间戳
+    last_activation_rescan: Cell<Option<Instant>>,
+    /// 源码模式输入防抖序列号（避免逐键全量重解析与推送整文档撤销快照）
+    source_sync_seq: u64,
+    /// `/` 斜杠命令面板状态。
+    slash_menu: Option<SlashMenuState>,
+    /// ```` ``` ```` 围栏代码块语言下拉自动补全状态。
+    fence_menu: Option<FenceMenuState>,
+    /// 表格自由调整行列尺寸浮层状态。
+    table_resize_block_id: Option<u64>,
+    table_resize_hover: Option<(usize, usize)>,
+    table_cols_input: Entity<InputState>,
+    table_rows_input: Entity<InputState>,
+    /// 表格行列把手、插入点、单元格选区（见 table_ui.rs）
+    table_ui: table_ui::TableUi,
+    table_geom: table_ui::TableGeomSlot,
+    table_frames: table_ui::TableFrames,
+    /// 拖动块手柄调整块位置（见 block_drag.rs）
+    block_drag: Option<block_drag::BlockDrag>,
+    /// 拖动的动画（让位、卡片浮起、空位、落下后的底色），渲染时每帧走一步
+    block_motion: RefCell<block_drag::BlockMotion>,
+    /// 大纲/编辑滚动补偿与先快后慢平滑滚动缓动器。
+    pending_scroll_leaf: Option<LeafAddr>,
+    scroll_tween: motion::Tween,
+    scroll_anim_target: Option<LeafAddr>,
+    last_anim_scroll_y: Option<f32>,
+
+    /// 展开源码抽屉的 Mermaid 块 ID 及编辑器。
+    editing_mermaid_id: Option<u64>,
+    mermaid_input: Entity<TextareaState>,
+    /// 行内正在播放的视频块 ID / 源地址，以及展开 HTML 源码编辑的视频块 ID。
+    playing_video_id: Option<u64>,
+    /// 最近一次因点外部收起的浮层和时间
+    last_out_dismiss: Option<(OverlayKind, Instant)>,
+    /// 打开着的自绘菜单（右键菜单和下拉按钮共用，见 menu.rs）
+    app_menu: Option<menu::AppMenuState>,
+    app_menu_epoch: usize,
+    menu_geometry: Rc<RefCell<menu::MenuGeometry>>,
+    playing_video_src: Option<String>,
+    editing_video_id: Option<u64>,
+    video_source_input: Entity<TextareaState>,
+    /// 视频视口与编辑区滚动视口的最新布局边界（用于驱动嵌入式 WebView2 播放器跟随与裁剪）。
+    video_viewport_bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
+    editor_scroll_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// 正在打开语言选择下拉菜单的代码块 ID 及搜索输入框。
+    editing_code_lang_id: Option<u64>,
+    code_lang_input: Entity<InputState>,
+    /// 已折叠隐藏代码主体的代码块 ID 集合。
+    collapsed_code_blocks: HashSet<u64>,
+    /// 选中图片的编辑面板（点击图片原子时展示）。
+    selected_image: Option<(LeafAddr, usize)>,
+    image_url_input: Entity<InputState>,
+    image_alt_input: Entity<InputState>,
+
+    /// 源码模式 `EditorState`。
+    source_editor: Entity<EditorState>,
+
+    /// `Ctrl+P` 命令面板状态与编辑器居中浮层快照。
+    command_state: Entity<CommandState>,
+    command_palette: Option<CommandPaletteOverlay>,
+    command_palette_epoch: u64,
+    /// 命令面板焦点陷阱句柄（搭配 `gpui-kit` `FocusTrapElement` 防止 Tab 逃逸到背后控件）。
+    cmd_palette_focus: FocusHandle,
+    /// 行内视频播放器上次同步的 (block_id, rect, visible)，帧间未变时跳过冗余 HWND 同步。
+    last_video_sync: Rc<Cell<Option<(u64, (i32, i32, i32, i32), bool)>>>,
+
+    find_open: bool,
+    /// 查找浮层是否停留在「替换」标签页。
+    find_replace_tab: bool,
+    find_input: Entity<InputState>,
+    replace_input: Entity<InputState>,
+    search_hits: Vec<SearchHit>,
+    current_hit: usize,
+
+    /// 左侧块级操作菜单（2×6 转换网格 + 动作 + 在下方添加子菜单）。
+    block_menu: Option<BlockMenuState>,
+    /// 表情符号选择器（用于 `/` 插入表情或点击高亮块图标更换表情）。
+    emoji_picker: Option<EmojiPickerState>,
+    emoji_search_input: Entity<InputState>,
+    emoji_seed: u64,
+    /// 侧边栏、右侧快捷键抽屉与格式工具栏平滑开合动效器与拖拽状态。
+    sidebar_tween: motion::Tween,
+    sidebar_resizing: bool,
+    shortcuts_open: bool,
+    shortcuts_tween: motion::Tween,
+    shortcuts_filter_input: Entity<InputState>,
+    shortcuts_scroll: ScrollHandle,
+    format_bar_tween: motion::Tween,
+    /// 各浮层与视图切换的动效版本计数（仅在打开/切换时递增，避免输入时重复播动画）。
+    view_anim_epoch: u64,
+    sidebar_tab_anim_epoch: u64,
+    home_tab_anim_epoch: u64,
+    find_anim_epoch: u64,
+    slash_anim_epoch: u64,
+    block_menu_anim_epoch: u64,
+    emoji_anim_epoch: u64,
+
+    status_notice: Option<String>,
+    /// 上次写入恢复数据时内容的哈希，没变就不重复写
+    last_recovery_hash: Option<u64>,
+    /// Mermaid 源码、图片地址等输入框连续修改时只记一步撤销：(输入目标, 记录后的撤销深度)
+    input_undo: Option<(u64, usize)>,
+    suppress_sync: bool,
+    scroll_handle: ScrollHandle,
+    /// 大纲列表只画看得见的行（标题很多时每帧不用把几百行都建一遍）
+    outline_scroll: UniformListScrollHandle,
+    /// 大纲上次跟随到的标题：编辑器滚到新章节时才把大纲滚过去，用户自己翻大纲不会被拽回
+    outline_followed: Cell<Option<usize>>,
+    /// 大纲跟随的平滑滚动：(目标偏移, 上一帧设下的偏移)。用户自己滚了大纲（偏移对不上）就停
+    outline_scroll_anim: Cell<Option<(f32, f32)>>,
+    /// 多标签页（见 tabs.rs）：当前标签的内容在上面那些字段里，`tabs[active_tab]` 只是占位
+    tabs: Vec<DocTab>,
+    active_tab: usize,
+    next_tab_id: u64,
+    tab_scroll: ScrollHandle,
+    /// 最近关闭的文件标签栈（供 `Ctrl+Shift+T` 一键恢复，最多保留 20 条）
+    closed_tabs: Vec<PathBuf>,
+    /// 当前活动标签对应的磁盘文件快照 `(mtime, size)`（用于识别外部修改/删除并避免自身保存误重载）
+    active_disk_stamp: Option<tabs::DiskStamp>,
+    /// 正在问“是否保存”的关窗/关标签
+    pending_close: Option<PendingClose>,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for MarkdownWorkspace {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+
+impl Render for MarkdownWorkspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        image_cache::drain_dropped_images(window);
+        self.sync_placeholders(window, cx);
+        if self.doc.dirty {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.preview = false;
+            }
+        }
+
+        self.tick_smooth_scroll(window);
+
+        if self.sidebar_tween.is_moving()
+            || self.format_bar_tween.is_moving()
+            || self.shortcuts_tween.is_moving()
+        {
+            window.request_animation_frame();
+        }
+
+        let pal = theme::palette(cx);
+        let gap = px(theme::GAP);
+        let anim_outer_w = self.sidebar_tween.value().max(0.0);
+        let shortcuts_outer_w = self.shortcuts_tween.value().max(0.0);
+        let command_palette_overlay = self.render_command_palette_overlay(pal, anim_outer_w, cx);
+        let app_menu_overlay = self.render_app_menu(pal, window, cx);
+        let shortcuts_drawer = self.render_shortcuts_drawer(pal, shortcuts_outer_w, cx);
+
+        let workspace_body: AnyElement = if self.show_home {
+            self.render_home_page(pal, window, cx)
+        } else {
+            let main_area: AnyElement = match self.mode {
+                EditorViewMode::SourceCode => div()
+                    .flex_1()
+                    .w_full()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .pt(px(12.))
+                    .pl(px(12.))
+                    .child(
+                        Editor::new(&self.source_editor)
+                            .appearance(false)
+                            .bordered(false)
+                            .font(theme::mono_font())
+                            .gutter_style(
+                                GutterStyle::default()
+                                    .with_gap(px(16.))
+                                    .with_line_number_color(pal.text_dimmed)
+                                    .with_active_line_number_color(pal.text),
+                            )
+                            .size_full(),
+                    )
+                    .into_any_element(),
+
+                EditorViewMode::Wysiwyg => self.render_wysiwyg_document(pal, window, cx),
+            };
+
+            let fmt_h = self.format_bar_tween.value().max(0.0);
+            let show_format_bar =
+                self.mode == EditorViewMode::Wysiwyg && !self.prefs.focus_mode && fmt_h > 0.5;
+            let find_overlay = self.render_find_overlay(pal, cx);
+
+            // 编辑主面板使用实心不透明纸面（不使用 MicaAlt），同时原生支持拖拽图片与视频文件自动缓存渲染
+            let editor_column = v_flex()
+                .id("editor-drop-zone")
+                .relative()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .rounded(px(theme::PANEL_RADIUS))
+                .bg(pal.paper_bg)
+                .border_1()
+                .border_color(pal.panel_border)
+                .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style.border_2().border_color(pal.accent)
+                })
+                // 标签栏在编辑器卡片顶部，全高标签 + 底部强调指示条 + 1px 分隔线（专注模式下收起）
+                .when(!self.prefs.focus_mode, |d| d.child(self.render_tab_bar(pal, cx)))
+                .when(show_format_bar, |d| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .h(px(fmt_h))
+                            .overflow_hidden()
+                            .opacity((fmt_h / FORMAT_BAR_HEIGHT).clamp(0.0, 1.0))
+                            .child(self.render_format_bar(pal, cx)),
+                    )
+                })
+                .child(main_area)
+                .child(self.render_status_bar(pal, cx))
+                .when_some(find_overlay, |d, ov| d.child(ov));
+
+            // 侧边栏平滑开合动画（宽度裁剪 + 透明度缓动，内部保持目标宽度绝不抖动换行，展开时支持顺滑拖拽调宽）
+            let target_sidebar_w = self.prefs.sidebar_width.clamp(210.0, 420.0);
+            let full_outer_w = target_sidebar_w + theme::GAP;
+            let sidebar_visible = anim_outer_w > 0.5;
+            let sidebar_opacity = (anim_outer_w / full_outer_w).clamp(0.0, 1.0);
+            let can_resize = self.prefs.sidebar_open && !self.sidebar_tween.is_moving();
+
+            h_flex()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .when(sidebar_visible, |d| {
+                    d.child(
+                        h_flex()
+                            .flex_none()
+                            .w(px(anim_outer_w))
+                            .h_full()
+                            .overflow_hidden()
+                            .opacity(sidebar_opacity)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(target_sidebar_w))
+                                    .h_full()
+                                    .child(self.render_sidebar(pal, window, cx)),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-resize-handle")
+                                    .flex_none()
+                                    .w(gap)
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(can_resize, |h| {
+                                        h.cursor_col_resize()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.sidebar_resizing = true;
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(3.))
+                                                    .h(px(36.))
+                                                    .rounded(px(999.))
+                                                    .bg(if self.sidebar_resizing {
+                                                        pal.accent.opacity(0.75)
+                                                    } else {
+                                                        transparent_black()
+                                                    })
+                                                    .hover(move |s| s.bg(pal.accent.opacity(0.55))),
+                                            )
+                                    }),
+                            ),
+                    )
+                })
+                .child(editor_column)
+                .into_any_element()
+        };
+
+        self.sync_inline_video_overlay(window, cx);
+
+        v_flex()
+            .id("workspace-drop-zone")
+            .relative()
+            .font(theme::ui_font())
+            .track_focus(&self.focus_handle)
+            .key_context(editing::keymap::KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &editing::keymap::EditorTab, window, cx| this.on_editor_tab(false, window, cx)))
+            .on_action(cx.listener(|this, _: &editing::keymap::EditorShiftTab, window, cx| this.on_editor_tab(true, window, cx)))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.bg(pal.accent.opacity(0.08))
+            })
+            .on_drop(cx.listener(Self::on_external_paths_drop))
+            // 菜单开着时先接管方向键、回车和 Esc（焦点留在原处，和斜杠菜单一样）
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.app_menu.is_some() && this.handle_app_menu_key(ev.keystroke.key.as_str(), window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.sidebar_resizing {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let new_w = (f32::from(ev.position.x) - theme::GAP).clamp(210.0, 420.0);
+                        if (new_w - this.prefs.sidebar_width).abs() > 0.5 {
+                            this.prefs.sidebar_width = new_w;
+                            this.sidebar_tween.jump(new_w + theme::GAP);
+                            cx.notify();
+                        }
+                    } else {
+                        this.sidebar_resizing = false;
+                        storage::save_prefs(&this.prefs);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.sidebar_resizing {
+                        this.sidebar_resizing = false;
+                        storage::save_prefs(&this.prefs);
+                        cx.notify();
+                    }
+                }),
+            )
+            .size_full()
+            .bg(pal.canvas_bg)
+            .text_color(pal.text)
+            .child(self.render_top_bar(pal, window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .px(gap)
+                    .pb(gap)
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .size_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .child(motion::animate_view_enter(
+                                        div()
+                                            .size_full()
+                                            .min_w_0()
+                                            .min_h_0()
+                                            .child(workspace_body),
+                                        ("view-switch-anim", self.view_anim_epoch),
+                                    )),
+                            )
+                            .when_some(shortcuts_drawer, |d, drawer| d.child(drawer)),
+                    ),
+            )
+            .when_some(command_palette_overlay, |d, ov| d.child(ov))
+            .children(app_menu_overlay)
+    }
+}

@@ -1,0 +1,574 @@
+//! 鼠标点选/拖拽选区、行内格式切换、图片与文本复制/剪切/智能粘贴。
+
+use super::super::*;
+
+impl MarkdownWorkspace {
+    pub(in crate::workspace) fn on_wysiwyg_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        self.cancel_smooth_scroll();
+        self.slash_menu = None;
+        self.fence_menu = None;
+        self.block_menu = None;
+        self.emoji_picker = None;
+        self.table_resize_block_id = None;
+        self.table_resize_hover = None;
+        self.editing_code_lang_id = None;
+        // 表格行列把手、插入点优先
+        if self.table_ui_mouse_down(event, window, cx) {
+            return;
+        }
+        let prev_table_sel = self.table_ui.sel.take();
+        self.table_ui.press_cell = None;
+        if prev_table_sel.is_some() {
+            cx.notify();
+        }
+        let ordered = self.doc.ordered_leaves();
+        let geoms = self.geometries.borrow();
+
+        // 点击文档最底部空白区且末块非空段落时，自动在末尾追加可编辑空段落
+        // （虚拟化后视口里不一定画到了文档末尾：最后一个叶子有排版才算）
+        let last_leaf_drawn = ordered.last().is_some_and(|(k, _)| geoms.contains_key(k));
+        let max_bottom = geoms
+            .values()
+            .map(|g| g.bounds().bottom())
+            .fold(px(0.0), |a, b| a.max(b));
+        if last_leaf_drawn && event.position.y > max_bottom + px(28.0)
+            && !matches!(self.doc.blocks.last(), Some(RichBlock::Paragraph { content, .. }) if content.is_empty())
+        {
+            drop(geoms);
+            let new_idx = self.doc.append_trailing_paragraph();
+            self.selected_image = None;
+            self.place_caret(LeafAddr::Block(new_idx), Caret::new(0), false);
+            cx.notify();
+            return;
+        }
+
+        let table_align = |block_idx: usize, col: usize| match self.doc.blocks.get(block_idx) {
+            Some(RichBlock::Table { alignments, .. }) => {
+                alignments.get(col).copied().unwrap_or(TableAlign::None)
+            }
+            _ => TableAlign::None,
+        };
+        let hit = hit_test_leaves(&geoms, &ordered, table_align, event.position);
+        let Some((leaf_key, caret)) = hit else {
+            return;
+        };
+        let Some(addr) = self.doc.locate_leaf(leaf_key) else {
+            return;
+        };
+
+        // 检测任务列表复选框点击
+        if let LeafAddr::Block(idx) = addr {
+            if let Some(RichBlock::TaskListItem { checked, .. }) = self.doc.blocks.get(idx) {
+                if let Some(geom) = geoms.get(&leaf_key) {
+                    if event.position.x < geom.bounds().left() {
+                        let next_checked = !*checked;
+                        drop(geoms);
+                        self.doc.set_task_checked(idx, next_checked);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 检测内联图片原子点击
+        let atom_range = geoms.get(&leaf_key).and_then(|g| g.atom_at(event.position));
+        drop(geoms);
+
+        if let Some(range) = atom_range {
+            if let Some(rt) = self.doc.leaf_rich_text(addr) {
+                if let Some((piece_idx, alt, url)) = rt.image_at(range.start) {
+                    let alt_s = alt.to_string();
+                    let url_s = url.to_string();
+                    self.selected_image = Some((addr, piece_idx));
+                    self.with_sync_suppressed(|this| {
+                        this.image_alt_input
+                            .update(cx, |s, cx| s.set_value(alt_s, window, cx));
+                        this.image_url_input
+                            .update(cx, |s, cx| s.set_value(url_s, window, cx));
+                    });
+                    self.cursor_leaf = Some(addr);
+                    self.anchor_leaf = None;
+                    self.cursor_anchor = range.start;
+                    self.cursor_head = Caret::new(range.end);
+                    self.sync_doc_cursor();
+                    self.reset_caret_blink();
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            self.selected_image = None;
+        }
+
+        if event.click_count >= 3 {
+            // 三击选中整段
+            let len = self.doc.leaf_rendered_text(addr).len();
+            self.cursor_leaf = Some(addr);
+            self.anchor_leaf = None;
+            self.cursor_anchor = 0;
+            self.cursor_head = Caret::new(len);
+            self.dragging = false;
+            self.sync_doc_cursor();
+            self.reset_caret_blink();
+        } else if event.click_count == 2 {
+            // 双击选中单词
+            let range = if let Some(rt) = self.doc.leaf_rich_text(addr) {
+                rt.word_range_at(caret.index)
+            } else {
+                let text = self.doc.leaf_rendered_text(addr);
+                word_range_in(&text, caret.index)
+            };
+            self.cursor_leaf = Some(addr);
+            self.anchor_leaf = None;
+            self.cursor_anchor = range.start;
+            self.cursor_head = Caret::new(range.end);
+            self.dragging = false;
+            self.sync_doc_cursor();
+            self.reset_caret_blink();
+        } else {
+            // Shift 点同一张表的另一个格子：选成单元格区域
+            if event.modifiers.shift && self.table_shift_click(prev_table_sel, addr) {
+                cx.notify();
+                return;
+            }
+            self.place_caret(addr, caret, event.modifiers.shift);
+            self.dragging = true;
+            if matches!(addr, LeafAddr::TableCell { .. }) && !event.modifiers.shift {
+                self.table_ui.press_cell = Some((addr, caret));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn on_wysiwyg_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.block_drag_move(event, cx) || self.table_ui_mouse_move(event, cx) {
+            return;
+        }
+        if !self.dragging || event.pressed_button != Some(MouseButton::Left) {
+            self.dragging = false;
+            return;
+        }
+        // 拖到哪个叶子都行：锚点留在按下的位置，选区可以跨块
+        let ordered = self.doc.ordered_leaves();
+        let table_align = |block_idx: usize, col: usize| match self.doc.blocks.get(block_idx) {
+            Some(RichBlock::Table { alignments, .. }) => {
+                alignments.get(col).copied().unwrap_or(TableAlign::None)
+            }
+            _ => TableAlign::None,
+        };
+        let hit = hit_test_leaves(
+            &self.geometries.borrow(),
+            &ordered,
+            table_align,
+            event.position,
+        );
+        let Some((key, caret)) = hit else {
+            return;
+        };
+        let Some(addr) = self.doc.locate_leaf(key) else {
+            return;
+        };
+        // 从一个格子拖到同一张表的另一个格子：改成单元格区域选择
+        if self.table_drag_into_cell(addr, cx) {
+            return;
+        }
+        if self.cursor_leaf == Some(addr) && self.cursor_head == caret {
+            return;
+        }
+        self.place_caret(addr, caret, true);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn on_wysiwyg_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.block_drag_up(window, cx) || self.table_ui_mouse_up(cx) {
+            self.dragging = false;
+            return;
+        }
+        if self.dragging {
+            self.dragging = false;
+            cx.notify();
+        }
+    }
+
+    // ---- WYSIWYG 富文本格式化与编辑操作 ----
+
+    pub(in crate::workspace) fn apply_inline_format(
+        &mut self,
+        fmt: InlineFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode != EditorViewMode::Wysiwyg {
+            let (p, s) = match fmt {
+                InlineFormat::Bold => ("**", "**"),
+                InlineFormat::Italic => ("*", "*"),
+                InlineFormat::Strikethrough => ("~~", "~~"),
+                InlineFormat::Code => ("`", "`"),
+            };
+            self.source_editor.update(cx, |ed, cx| {
+                let sel = ed.selected_value().to_string();
+                let repl = if sel.is_empty() {
+                    format!("{p}text{s}")
+                } else {
+                    format!("{p}{sel}{s}")
+                };
+                ed.replace(repl, window, cx);
+            });
+            return;
+        }
+        if let Some((start, end)) = self.cross_selection() {
+            self.sync_doc_cursor();
+            self.doc.toggle_format_across(start, end, fmt);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        let Some(addr) = self.cursor_leaf else {
+            return;
+        };
+        let mut range = self.selected_byte_range();
+        if range.is_empty() {
+            if let Some(rt) = self.doc.leaf_rich_text(addr) {
+                range = rt.word_range_at(self.cursor_head.index);
+            }
+        }
+        if range.is_empty() {
+            return;
+        }
+        self.doc.push_undo();
+        if let Some(rt) = self.doc.leaf_rich_text_mut(addr) {
+            rt.toggle_format(range, fmt);
+            self.doc.dirty = true;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    /// 获取当前选中的图片信息（点击图片原子或选区恰好覆盖单张图片时均有效）。
+    pub(in crate::workspace) fn selected_image_info(&self) -> Option<(LeafAddr, usize, String, String)> {
+        if let Some((addr, piece_idx)) = self.selected_image {
+            if let Some(rt) = self.doc.leaf_rich_text(addr) {
+                if let Some((alt, url)) = rt.image_by_piece(piece_idx) {
+                    return Some((addr, piece_idx, alt.to_string(), url.to_string()));
+                }
+            }
+        }
+        let addr = self.cursor_leaf?;
+        let range = self.selected_byte_range();
+        if range.len() == IMAGE_ATOM_LEN {
+            if let Some(rt) = self.doc.leaf_rich_text(addr) {
+                if let Some((piece_idx, alt, url)) = rt.image_at(range.start) {
+                    return Some((addr, piece_idx, alt.to_string(), url.to_string()));
+                }
+            }
+        }
+        None
+    }
+
+    pub(in crate::workspace) fn copy_cached_image_to_clipboard(
+        &self,
+        cached: Arc<image_cache::CachedImage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = Self::locale(cx);
+        #[cfg(windows)]
+        let res = cached
+            .to_rgba()
+            .and_then(|rgba| {
+                let png = image_cache::encode_rgba_to_png(&rgba, cached.width, cached.height)?;
+                Ok((png, rgba))
+            })
+            .map_err(anyhow::Error::msg)
+            .and_then(|(png, rgba)| {
+                platform::write_image_to_clipboard(&png, &rgba, cached.width, cached.height)
+            });
+        #[cfg(not(windows))]
+        let res: anyhow::Result<()> = Err(anyhow::anyhow!("image clipboard unsupported"));
+
+        match res {
+            Ok(()) => {
+                window.push_notification(
+                    Notification::success(locale.text("image_copied_notice")),
+                    cx,
+                );
+            }
+            Err(err) => {
+                window.push_notification(
+                    Notification::error(locale.format("error_notice", "error", &err)),
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub(in crate::workspace) fn copy_image_to_clipboard(
+        &self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let base_dir = self.asset_base_dir();
+        if let Some(cached) = image_cache::get_cached_image(&url, base_dir.as_deref()) {
+            self.copy_cached_image_to_clipboard(cached, window, cx);
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move {
+                    image_cache::load_image_blocking(&url, base_dir.as_deref())
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match loaded {
+                Ok(cached) => this.copy_cached_image_to_clipboard(cached, window, cx),
+                Err(err) => {
+                    let msg = Self::locale(cx).format("error_notice", "error", &err);
+                    window.push_notification(Notification::error(msg), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::workspace) fn copy_selection(&self, as_markdown: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // 选中了单元格：复制成 Markdown 表格
+        if self.valid_table_sel().is_some() {
+            self.copy_table_selection(window, cx);
+            return;
+        }
+        // 选中单张图片时：Ctrl+C 直接复制真实 PNG + DIB 图片像素；Ctrl+Shift+C 复制 Markdown 图片语法
+        if let Some((_, _, alt, url)) = self.selected_image_info() {
+            if as_markdown {
+                cx.write_to_clipboard(ClipboardItem::new_string(format!("![{alt}]({url})")));
+            } else {
+                self.copy_image_to_clipboard(url, window, cx);
+            }
+            return;
+        }
+
+        // 跨块选区复制成 Markdown，粘贴回来结构不丢
+        if let Some((start, end)) = self.cross_selection() {
+            let markdown = self.doc.selection_markdown(start, end);
+            cx.write_to_clipboard(ClipboardItem::new_string(markdown));
+            return;
+        }
+        let Some(addr) = self.cursor_leaf else {
+            return;
+        };
+        let range = self.selected_byte_range();
+        if range.is_empty() {
+            if as_markdown {
+                if let Some(blk) = self.doc.blocks.get(self.current_block_index()) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(blk.to_markdown()));
+                }
+            }
+            return;
+        }
+        let text = self.doc.leaf_rendered_text(addr);
+        let s = clamp_str_boundary(&text, range.start);
+        let e = clamp_str_boundary(&text, range.end);
+        let raw_slice = &text[s..e];
+        let copied = if as_markdown || raw_slice.contains(IMAGE_ATOM_CHAR) {
+            if let Some(rt) = self.doc.leaf_rich_text(addr) {
+                rt.slice(range).to_markdown()
+            } else {
+                raw_slice.to_string()
+            }
+        } else {
+            raw_slice.replace(HARD_BREAK, "\n")
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(copied));
+    }
+
+    pub(in crate::workspace) fn cut_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.valid_table_sel().is_some() {
+            self.copy_table_selection(window, cx);
+            self.delete_table_selection(cx);
+            return;
+        }
+        self.copy_selection(true, window, cx);
+        if self.delete_cross_selection() {
+            self.schedule_caret_reveal(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(addr) = self.cursor_leaf else {
+            return;
+        };
+        let range = self.selected_byte_range();
+        if !range.is_empty() {
+            self.sync_doc_cursor();
+            let (pos, _) = self.doc.replace_in_leaf(addr, range, "");
+            self.selected_image = None;
+            self.place_caret(addr, Caret::new(pos), false);
+            cx.notify();
+        }
+    }
+
+
+    /// 统一剪贴板粘贴入口：优先粘贴图片与视频（支持截图位图与资源管理器复制的图片/视频文件，
+    /// 图片存到 `~/Pictures/Plume/YYYY/MM/DD/`、视频存到 `~/Videos/Plume/YYYY/MM/DD/`，文档里写绝对路径），否则粘贴文本/Markdown。
+    pub(in crate::workspace) fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+
+        // 1. 剪贴板含图片位图（如截图工具、微信、浏览器复制图片、或本编辑器复制的图片）
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(clip_img) = entry {
+                let raw_clip = clip_img.bytes();
+                if let Ok(cached) = image_cache::decode_image_bytes(raw_clip, None) {
+                    let stem = format!("paste-{}", platform::timestamp_slug());
+                    let png_owned;
+                    let png_slice = if raw_clip.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        raw_clip
+                    } else {
+                        match cached.to_png() {
+                            Ok(bytes) => {
+                                png_owned = bytes;
+                                png_owned.as_slice()
+                            }
+                            Err(_) => continue,
+                        }
+                    };
+                    // 存到 ~/Pictures/Plume/YYYY/MM/DD/，写绝对路径（已保存和未命名的文档一样）
+                    let saved = self.store_media_bytes(
+                        storage::MediaKind::Image,
+                        png_slice,
+                        &stem,
+                        "png",
+                    );
+                    if let Err(error) = &saved {
+                        let msg = Self::locale(cx).format("error_notice", "error", error);
+                        window.push_notification(Notification::error(msg), cx);
+                        return;
+                    }
+                    if let Ok((_, display_path)) = saved {
+                        let base_dir = self.asset_base_dir();
+                        image_cache::seed_cached_image(&display_path, base_dir.as_deref(), cached);
+                        self.insert_image_raw("image".to_string(), display_path, window, cx);
+                        let locale = Self::locale(cx);
+                        window.push_notification(
+                            Notification::success(locale.text("image_pasted_notice")),
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 2. 剪贴板含本地图片或视频文件（资源管理器 Ctrl+C 复制图片/视频文件）
+        for entry in item.entries() {
+            if let ClipboardEntry::ExternalPaths(ext_paths) = entry {
+                let mut image_paths = Vec::new();
+                let mut video_paths = Vec::new();
+                for p in ext_paths.paths() {
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+                        continue;
+                    };
+                    if crate::markdown::richtext::is_image_extension(ext) {
+                        image_paths.push(p.clone());
+                    } else if crate::markdown::richtext::is_video_extension(ext) {
+                        video_paths.push(p.clone());
+                    }
+                }
+                if !image_paths.is_empty() || !video_paths.is_empty() {
+                    let has_vid = !video_paths.is_empty();
+                    let has_img = !image_paths.is_empty();
+                    for path in image_paths {
+                        self.insert_image_path(path, window, cx);
+                    }
+                    for path in video_paths {
+                        self.insert_video_path(path, window, cx);
+                    }
+                    let locale = Self::locale(cx);
+                    let notice = if has_vid && !has_img {
+                        locale.text("video_inserted_notice")
+                    } else {
+                        locale.text("image_pasted_notice")
+                    };
+                    window.push_notification(Notification::success(notice), cx);
+                    return;
+                }
+            }
+        }
+
+        // 3. 回退为纯文本 / Markdown 粘贴
+        if let Some(text) = item.text() {
+            self.paste_text(&text, window, cx);
+        }
+    }
+
+    pub(in crate::workspace) fn paste_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_cross_selection();
+        let Some(addr) = self.cursor_leaf else {
+            return;
+        };
+        self.slash_menu = None;
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let range = self.selected_byte_range();
+
+        // 在普通富文本块中粘贴多行 Markdown 时，自动解析结构化块并优雅拼接
+        if normalized.contains('\n') {
+            if let LeafAddr::Block(idx) = addr {
+                if !matches!(
+                    self.doc.blocks.get(idx),
+                    Some(b) if b.raw_text().is_some()
+                ) {
+                    let (new_addr, new_caret) =
+                        self.doc.paste_markdown_blocks(idx, range, &normalized);
+                    self.place_caret(new_addr, Caret::new(new_caret), false);
+                    self.schedule_caret_reveal(window, cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        // 单行含 Markdown / <img> 的文本直接转为富文本插入
+        if !normalized.contains('\n') && self.doc.leaf_rich_text(addr).is_some() {
+            let parsed = RichText::from_markdown(&normalized);
+            let added_len = parsed.rendered_len();
+            self.doc.push_undo();
+            if let Some(rt) = self.doc.leaf_rich_text_mut(addr) {
+                let start = rt.delete_range(range);
+                let (mut left, right) = rt.split_at(start);
+                left.append(parsed);
+                left.append(right);
+                *rt = left;
+                self.doc.dirty = true;
+                self.place_caret(addr, Caret::new(start + added_len), false);
+                self.schedule_caret_reveal(window, cx);
+                cx.notify();
+                return;
+            }
+        }
+
+        let (pos, _) = self.doc.replace_in_leaf(addr, range, &normalized);
+        self.place_caret(addr, Caret::new(pos), false);
+        self.schedule_caret_reveal(window, cx);
+        cx.notify();
+    }
+
+}

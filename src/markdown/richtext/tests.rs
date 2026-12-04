@@ -1,0 +1,434 @@
+use super::*;
+
+#[test]
+fn parses_html_img_and_markdown_img_in_tables() {
+    let src = r#"| 单日文件数 | 采集资源消耗 |
+| --- | --- |
+| <img src="https://img.example.com/img/a.png" alt="运行图" width="320" /> | ![现场运行截图](https://img.example.com/img/b.png) |"#;
+    let doc = RichDoc::from_markdown(src, None);
+    let RichBlock::Table { rows, .. } = &doc.blocks[0] else {
+        panic!("expected table");
+    };
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(
+        &rows[0][0].atoms()[0],
+        Atom::Image { url, alt, width: Some(320), .. }
+        if url == "https://img.example.com/img/a.png" && alt == "运行图"
+    ));
+    assert!(matches!(
+        &rows[0][1].atoms()[0],
+        Atom::Image { url, alt, .. }
+        if url == "https://img.example.com/img/b.png" && alt == "现场运行截图"
+    ));
+    // 图片在 rendered_text 中占 3 字节 U+FFFC
+    assert_eq!(rows[0][0].rendered_len(), IMAGE_ATOM_LEN);
+}
+
+#[test]
+fn underscores_in_identifiers_and_urls_are_not_italicized() {
+    let rt = RichText::from_markdown("file_name_2026 and https://example.com/a_b_c.png");
+    assert!(rt.texts_where(|s| s.italic).is_empty());
+    assert_eq!(
+        rt.plain_text(),
+        "file_name_2026 and https://example.com/a_b_c.png"
+    );
+    assert_eq!(
+        rt.to_markdown(),
+        "file_name_2026 and https://example.com/a_b_c.png"
+    );
+}
+
+#[test]
+fn undo_redo_replace_and_table_mutations_work() {
+    let mut doc = RichDoc::from_markdown("# Title\n\nHello world", None);
+    doc.set_cursor_snapshot(Some(LeafAddr::Block(1)), 6, 11);
+    doc.replace_in_leaf(LeafAddr::Block(1), 6..11, "Plume");
+    doc.set_cursor_snapshot(Some(LeafAddr::Block(1)), 12, 12);
+    assert!(doc.can_undo());
+    assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(1)), "Hello Plume");
+    let undone_cursor = doc.undo().expect("undo returns saved cursor");
+    assert_eq!(undone_cursor.leaf, Some(LeafAddr::Block(1)));
+    assert_eq!(undone_cursor.anchor, 6);
+    assert_eq!(undone_cursor.head, 11);
+    assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(1)), "Hello world");
+    let redone_cursor = doc.redo().expect("redo returns saved cursor");
+    assert_eq!(redone_cursor.leaf, Some(LeafAddr::Block(1)));
+    assert_eq!(redone_cursor.head, 12);
+    assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(1)), "Hello Plume");
+
+    let count = doc.replace_all("Plume", "GPUI");
+    assert_eq!(count, 1);
+    assert!(doc.to_markdown().contains("Hello GPUI"));
+
+    let tbl_idx = doc.insert_default_table(1);
+    doc.table_add_row(tbl_idx);
+    doc.table_insert_col(tbl_idx, usize::MAX);
+    if let RichBlock::Table { headers, rows, .. } = &doc.blocks[tbl_idx] {
+        assert_eq!(headers.len(), 4);
+        assert_eq!(rows.len(), 3);
+    } else {
+        panic!("expected table");
+    }
+}
+
+#[test]
+fn image_markdown_handles_balanced_parens_angles_and_titles() {
+    let rt = RichText::from_markdown(
+        r#"![wiki](https://upload.wikimedia.org/File_(1).png "Title") and ![local](<./my folder/截图 1.png>)"#,
+    );
+    let imgs: Vec<String> = rt
+        .atoms()
+        .into_iter()
+        .filter_map(|a| match a {
+            Atom::Image { url, .. } => Some(url),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        imgs,
+        vec![
+            "https://upload.wikimedia.org/File_(1).png",
+            "./my folder/截图 1.png"
+        ]
+    );
+}
+
+#[test]
+fn code_block_language_changes_by_id_and_undoes_cleanly() {
+    let mut doc = RichDoc::from_markdown("```rust\nfn main() {}\n```", None);
+    let blk_id = doc.blocks[0].id();
+    doc.set_cursor_snapshot(Some(LeafAddr::Block(0)), 3, 3);
+    assert!(doc.set_code_block_lang_by_id(blk_id, "python".to_string()));
+    assert!(doc.to_markdown().starts_with("```python\n"));
+    assert!(doc.set_code_block_lang_by_id(blk_id, "mermaid".to_string()));
+    assert!(doc.blocks[0].is_mermaid());
+    let cur = doc.undo().expect("undo lang change");
+    assert_eq!(cur.leaf, Some(LeafAddr::Block(0)));
+    assert!(doc.to_markdown().starts_with("```python\n"));
+}
+
+#[test]
+fn inline_and_block_shortcuts_work_in_rich_text() {
+    let mut doc = RichDoc::from_markdown("", None);
+    let (caret, transformed) = doc.replace_in_leaf(LeafAddr::Block(0), 0..0, "## ");
+    assert!(transformed);
+    assert_eq!(caret, 0);
+    assert!(matches!(doc.blocks[0], RichBlock::Heading { level: 2, .. }));
+
+    let (caret, _) = doc.replace_in_leaf(LeafAddr::Block(0), 0..0, "Hello **Plume**");
+    let rt = doc.leaf_rich_text(LeafAddr::Block(0)).unwrap();
+    assert_eq!(rt.plain_text(), "Hello Plume");
+    assert_eq!(caret, "Hello Plume".len());
+    assert!(rt.to_markdown().contains("**Plume**"));
+}
+
+#[test]
+fn rich_text_split_toggle_and_utf16_work() {
+    let mut rt = RichText::from_markdown("你好 **世界** `code`");
+    assert_eq!(rt.plain_text(), "你好 世界 code");
+    // Toggle bold on "你好"
+    rt.toggle_format(0.."你好".len(), InlineFormat::Bold);
+    assert!(rt.to_markdown().starts_with("**你好**"));
+    // UTF-16 roundtrip for Chinese IME
+    let b = "你好 ".len();
+    let shown = rt.rendered_text();
+    let u16_off = utf8_to_utf16_in(&shown, b);
+    assert_eq!(u16_off, 3);
+    assert_eq!(utf16_to_utf8_in(&shown, u16_off), b);
+}
+
+#[test]
+fn alert_blocks_parse_to_rich_alert_variant() {
+    let doc = RichDoc::from_markdown("> [!TIP]\n> Hello **world**", None);
+    assert!(matches!(
+        &doc.blocks[0],
+        RichBlock::Alert { kind: AlertKind::Tip, content, .. }
+        if content.plain_text() == "Hello world"
+    ));
+    let md = doc.to_markdown();
+    assert!(md.starts_with("> [!TIP]\n> Hello **world**"));
+}
+
+#[test]
+fn word_boundaries_links_block_ops_and_multiline_paste_work() {
+    let rt = RichText::from_markdown("Hello [Plume](https://example.com) 世界");
+    let link = rt.link_at(8).expect("link found");
+    assert_eq!(link.1, "Plume");
+    assert_eq!(link.2, "https://example.com");
+    assert_eq!(prev_word_in_str("hello world", 11), 6);
+    assert_eq!(prev_word_in_str("hello world", 6), 0);
+    assert_eq!(next_word_in_str("hello world", 0), 6);
+
+    let mut doc = RichDoc::from_markdown("# One\n\nTwo\n\n## Three", None);
+    assert_eq!(doc.block_start_line(0), 0);
+    assert_eq!(doc.block_start_line(1), 2);
+    assert_eq!(doc.block_start_line(2), 4);
+
+    doc.toggle_ordered_list(1);
+    assert!(matches!(doc.blocks[1], RichBlock::OrderedListItem { number: 1, .. }));
+
+    let moved = doc.move_block_down(1);
+    assert_eq!(moved, Some(2));
+    let dup = doc.duplicate_block(2).unwrap();
+    assert_eq!(dup, 3);
+    let after_del = doc.delete_block(3);
+    assert_eq!(after_del, 2);
+
+    let (addr, _) = doc.paste_markdown_blocks(0, 0..0, "## Sub\n\n- A\n- B");
+    assert!(matches!(addr, LeafAddr::Block(_)));
+    assert!(doc.to_markdown().contains("- A"));
+}
+
+#[test]
+fn table_sized_insert_resize_and_alignment_work() {
+    let mut doc = RichDoc::from_markdown("Intro", None);
+    let tbl = doc.insert_table_sized(0, 3, 4);
+    if let RichBlock::Table { headers, rows, .. } = &doc.blocks[tbl] {
+        assert_eq!(headers.len(), 3);
+        assert_eq!(rows.len(), 3);
+    } else {
+        panic!("expected table");
+    }
+    doc.replace_in_leaf(
+        LeafAddr::TableCell { block: tbl, row: None, col: 0 },
+        0..0,
+        "Name",
+    );
+    doc.replace_in_leaf(
+        LeafAddr::TableCell { block: tbl, row: Some(0), col: 1 },
+        0..0,
+        "Val",
+    );
+    assert!(doc.table_resize(tbl, 5, 6));
+    if let RichBlock::Table { headers, rows, .. } = &doc.blocks[tbl] {
+        assert_eq!(headers.len(), 5);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(headers[0].plain_text(), "Name");
+        assert_eq!(rows[0][1].plain_text(), "Val");
+    } else {
+        panic!("expected resized table");
+    }
+    assert!(doc.table_resize(tbl, 2, 2));
+    if let RichBlock::Table { headers, rows, .. } = &doc.blocks[tbl] {
+        assert_eq!(headers.len(), 2);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(headers[0].plain_text(), "Name");
+        assert_eq!(rows[0][1].plain_text(), "Val");
+    } else {
+        panic!("expected shrunk table");
+    }
+    assert!(doc.table_set_cols_align(tbl, &[1], TableAlign::Center));
+    assert!(doc.to_markdown().contains(":---:"));
+    assert!(doc.table_set_cols_align(tbl, &[1], TableAlign::Center));
+    assert!(!doc.to_markdown().contains(":---:"));
+}
+
+#[test]
+fn bracket_checkbox_shortcuts_convert_paragraphs_and_bullets() {
+    // 1. Direct `[]` on empty paragraph
+    let mut doc = RichDoc::from_markdown("", None);
+    let (c1, t1) = doc.replace_in_leaf(LeafAddr::Block(0), 0..0, "[");
+    assert!(!t1);
+    let (c2, t2) = doc.replace_in_leaf(LeafAddr::Block(0), c1..c1, "]");
+    assert!(t2);
+    assert_eq!(c2, 0);
+    assert!(matches!(
+        doc.blocks[0],
+        RichBlock::TaskListItem { checked: false, .. }
+    ));
+
+    // 2. Fullwidth Chinese `【】`
+    let mut doc_zh = RichDoc::from_markdown("", None);
+    let (_, t_zh) = doc_zh.replace_in_leaf(LeafAddr::Block(0), 0..0, "【】");
+    assert!(t_zh);
+    assert!(matches!(
+        doc_zh.blocks[0],
+        RichBlock::TaskListItem { checked: false, .. }
+    ));
+
+    // 3. `[x] ` checked shortcut
+    let mut doc_x = RichDoc::from_markdown("", None);
+    let (_, t_x) = doc_x.replace_in_leaf(LeafAddr::Block(0), 0..0, "[x] ");
+    assert!(t_x);
+    assert!(matches!(
+        doc_x.blocks[0],
+        RichBlock::TaskListItem { checked: true, .. }
+    ));
+
+    // 4. `- ` followed by `[]` inside BulletListItem preserves indent
+    let mut doc_b = RichDoc::from_markdown("", None);
+    let (_, tb) = doc_b.replace_in_leaf(LeafAddr::Block(0), 0..0, "- ");
+    assert!(tb);
+    assert!(matches!(doc_b.blocks[0], RichBlock::BulletListItem { .. }));
+    // 第一项上面没有列表项，Tab 不让缩进；这里直接把层级设成 1，只测转换时保留层级
+    if let RichBlock::BulletListItem { indent, .. } = &mut doc_b.blocks[0] {
+        *indent = 1;
+    }
+    let (_, tt) = doc_b.replace_in_leaf(LeafAddr::Block(0), 0..0, "[]");
+    assert!(tt);
+    assert!(matches!(
+        doc_b.blocks[0],
+        RichBlock::TaskListItem {
+            indent: 1,
+            checked: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn alert_custom_emoji_roundtrips_cleanly() {
+    let mut doc = RichDoc::from_markdown("> [!TIP] 🔥\n> Hot tip", None);
+    assert!(matches!(
+        &doc.blocks[0],
+        RichBlock::Alert {
+            kind: AlertKind::Tip,
+            emoji: Some(em),
+            content,
+            ..
+        } if em == "🔥" && content.plain_text() == "Hot tip"
+    ));
+    assert_eq!(doc.to_markdown(), "> [!TIP] 🔥\n> Hot tip");
+
+    doc.set_alert_emoji(0, None);
+    assert_eq!(doc.to_markdown(), "> [!TIP]\n> Hot tip");
+}
+
+#[test]
+fn checked_task_item_adds_strikethrough_without_mutating_markdown() {
+    let mut doc = RichDoc::from_markdown("- [x] Finish **report** today", None);
+    assert_eq!(doc.to_markdown(), "- [x] Finish **report** today");
+    let Some(BlockNode::Paragraph(p)) = doc.blocks[0].to_gpui_block() else {
+        panic!("expected paragraph block for TaskListItem");
+    };
+    assert!(!p.children().is_empty());
+    // 取消勾选后保留原始 Markdown 且不带额外删除线标记
+    doc.set_task_checked(0, false);
+    assert_eq!(doc.to_markdown(), "- [ ] Finish **report** today");
+}
+
+#[test]
+fn video_html_block_extracts_src_and_roundtrips() {
+    assert_eq!(
+        extract_video_src(r#"<video src="C:/videos/demo.mp4" controls></video>"#).as_deref(),
+        Some("C:/videos/demo.mp4")
+    );
+    assert_eq!(
+        extract_video_src(
+            r#"<video controls><source src="assets/clip.webm" type="video/webm"></video>"#
+        )
+        .as_deref(),
+        Some("assets/clip.webm")
+    );
+    assert_eq!(extract_video_src("<div>hello</div>"), None);
+
+    let mut doc = RichDoc::from_markdown("", None);
+    let idx = doc.insert_video_block(0, "C:/Users/demo/videos/2026-12-01/clip.mp4");
+    assert_eq!(
+        doc.blocks[idx].video_src().as_deref(),
+        Some("C:/Users/demo/videos/2026-12-01/clip.mp4")
+    );
+    let md = doc.to_markdown();
+    assert_eq!(
+        md,
+        r#"<video src="C:/Users/demo/videos/2026-12-01/clip.mp4" controls></video>"#
+    );
+    let reparsed = RichDoc::from_markdown(&md, None);
+    assert_eq!(
+        reparsed.blocks[0].video_src().as_deref(),
+        Some("C:/Users/demo/videos/2026-12-01/clip.mp4")
+    );
+}
+
+#[test]
+fn revealed_image_boundaries_skip_synthetic_preview_lines() {
+    // 单独图片露出源码后，末尾按右方向键/Delete 返回 None（可顺滑跨到下一块），退格/左键从 ')' 退回
+    let mut rt = RichText::from_markdown("![截图](a.png)");
+    let src_len = "![截图](a.png)".len();
+    rt.set_reveal(Some(src_len), true);
+    assert!(rt.rendered_text().contains("\n\u{FFFC}"));
+    assert_eq!(rt.next_boundary(src_len), None);
+    assert_eq!(rt.prev_boundary(src_len), src_len - 1);
+    assert_eq!(rt.prev_boundary(rt.rendered_text().len()), src_len - 1);
+    assert!(!rt.is_synthetic_offset(src_len));
+    assert!(rt.is_synthetic_offset(src_len + 1));
+
+    // 图片后还有同行文字时，next_boundary 直接越过合成换行和预览图跳到后续正文
+    let mut rt2 = RichText::from_markdown("![图](a.png) hi");
+    let img_len = "![图](a.png)".len();
+    rt2.set_reveal(Some(img_len), true);
+    let next = rt2
+        .next_boundary(img_len)
+        .expect("should advance into trailing text");
+    assert_eq!(rt2.to_src(next, false), img_len + 1);
+}
+
+#[test]
+fn inserting_blocks_on_empty_paragraph_replaces_in_place_without_blank_line() {
+    // 1) Alert 替换空行而不是另起一行
+    let mut doc = RichDoc::from_markdown("Intro", None);
+    let empty = doc.new_empty_paragraph();
+    let blank = doc.insert_block_after(0, empty);
+    assert_eq!(doc.blocks.len(), 2);
+    let idx = doc.insert_alert_block(blank, AlertKind::Tip, "note");
+    assert_eq!(idx, 1);
+    assert_eq!(doc.blocks.len(), 2);
+    assert!(matches!(doc.blocks[1], RichBlock::Alert { kind: AlertKind::Tip, .. }));
+    assert!(doc.undo().is_some());
+    assert!(matches!(&doc.blocks[1], RichBlock::Paragraph { content, .. } if content.is_empty()));
+
+    // 2) CodeBlock / MathBlock / Table / Mermaid / Toc / Footnote / HtmlBlock 全部原地替换空段落
+    let check_in_place = |insert: fn(&mut RichDoc, usize) -> usize| {
+        let mut d = RichDoc::from_markdown("", None);
+        let at = insert(&mut d, 0);
+        assert_eq!(at, 0);
+        assert_eq!(d.blocks.len(), 1);
+    };
+    check_in_place(|d, i| d.insert_code_block(i, "rust"));
+    check_in_place(|d, i| d.insert_math_block(i));
+    check_in_place(|d, i| d.insert_table_sized(i, 2, 2));
+    check_in_place(|d, i| d.insert_mermaid_block(i));
+    check_in_place(|d, i| d.insert_toc_block(i));
+    check_in_place(|d, i| d.insert_footnote_block(i, "fn"));
+    check_in_place(|d, i| d.insert_html_block(i));
+
+    // 3) 分割线替换当前空行并在下方补一行可继续输入的空段落（上方不留空行）
+    let mut hr_doc = RichDoc::from_markdown("", None);
+    let para_after = hr_doc.insert_thematic_break(0);
+    assert_eq!(para_after, 1);
+    assert_eq!(hr_doc.blocks.len(), 2);
+    assert!(matches!(hr_doc.blocks[0], RichBlock::ThematicBreak { .. }));
+    assert!(matches!(&hr_doc.blocks[1], RichBlock::Paragraph { content, .. } if content.is_empty()));
+
+    // 4) 非空段落保持原内容，把新块插在后面
+    let mut non_empty = RichDoc::from_markdown("Keep me", None);
+    let after = non_empty.insert_alert_block(0, AlertKind::Note, "tip");
+    assert_eq!(after, 1);
+    assert_eq!(non_empty.blocks.len(), 2);
+    assert_eq!(non_empty.blocks[0].rich_text().unwrap().plain_text(), "Keep me");
+}
+
+#[test]
+fn undo_and_adopt_preserve_container_nesting() {
+    let md = "> first line\n>\n> second line";
+    let mut doc = RichDoc::from_markdown(md, None);
+    assert_eq!(doc.blocks.len(), 2);
+    let second_id = doc.blocks[1].id();
+    assert_eq!(doc.nest_of(1), &[Ctn::Quote]);
+
+    // 模拟退出引用层后撤销，应完整恢复 nest
+    doc.push_undo();
+    doc.nest.remove(&second_id);
+    assert!(doc.nest_of(1).is_empty());
+    assert!(doc.undo().is_some());
+    assert_eq!(doc.nest_of(1), &[Ctn::Quote]);
+    assert!(doc.redo().is_some());
+    assert!(doc.nest_of(1).is_empty());
+
+    // adopt_content 应完整迁移新文档的 nest 与 revision
+    let rebuilt = RichDoc::from_markdown(md, None);
+    let prev_rev = doc.revision;
+    doc.adopt_content(rebuilt);
+    assert_eq!(doc.nest_of(1), &[Ctn::Quote]);
+    assert_ne!(doc.revision, prev_rev);
+}

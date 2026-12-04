@@ -1,0 +1,386 @@
+//! 块级外框装饰：列表悬挂标记、任务复选框、引用竖线容器，以及左侧悬停块级操作手柄。
+
+use super::super::*;
+
+impl MarkdownWorkspace {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn wrap_block_list_and_quote(
+        &self,
+        idx: usize,
+        block: &RichBlock,
+        mut rendered: AnyElement,
+        nest: &[Ctn],
+        numbering: &HashMap<usize, u32>,
+        font_size: f32,
+        line_height: f32,
+        marker_col: f32,
+        pal: Palette,
+    ) -> AnyElement {
+            // 列表标记：圆点/编号/复选框靠右贴着正文，所有列表的正文左边对齐；
+            // 编号位数多时往左伸出去（悬挂编号）
+            let text_mark = |s: String| {
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(px(font_size))
+                    .line_height(px(line_height))
+                    .text_color(pal.text_muted)
+                    .child(s)
+                    .into_any_element()
+            };
+            let list_mark = match block {
+                RichBlock::BulletListItem { indent, .. } => {
+                    let bullet = ["•", "◦", "▪"][usize::from(*indent) % 3];
+                    Some(text_mark(bullet.to_string()))
+                }
+                RichBlock::OrderedListItem { number, indent, .. } => {
+                    // 多级编号三层循环：1. / a. / i.
+                    let n = numbering.get(&idx).copied().unwrap_or(*number);
+                    Some(text_mark(crate::markdown::richtext::ordered_marker(n, *indent)))
+                }
+                RichBlock::TaskListItem { checked, .. } => {
+                    let color = if *checked { pal.accent } else { pal.text_muted };
+                    let box_size = (font_size * 0.94).round();
+                    let check = div()
+                        .flex()
+                        .flex_none()
+                        .size(px(box_size))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .border(px(1.5))
+                        .border_color(color)
+                        .when(*checked, |d| {
+                            d.bg(pal.accent).child(
+                                lucide_icon("icons/check.svg")
+                                    .size(px(box_size * 0.75))
+                                    .text_color(gpui_kit::white()),
+                            )
+                        })
+                        .into_any_element();
+                    Some(check)
+                }
+                _ => None,
+            };
+            if let Some(mark) = list_mark {
+                let done = matches!(block, RichBlock::TaskListItem { checked: true, .. });
+                rendered = h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .w(px(marker_col))
+                            .h(px(line_height))
+                            .items_center()
+                            .justify_end()
+                            .pr(px((font_size * 0.45).round()))
+                            .when(matches!(block, RichBlock::TaskListItem { .. }), |d| d.cursor_pointer())
+                            .child(mark),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .when(done, |d| d.text_color(pal.text_muted))
+                            .child(rendered),
+                    )
+                    .into_any_element();
+            }
+
+            if let RichBlock::FootnoteDef { label, .. } = block {
+                rendered = h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .min_w(px(font_size * 1.2))
+                            .text_size(px(font_size * 0.8))
+                            .line_height(px(line_height))
+                            .text_color(pal.accent)
+                            .child(match self.doc.footnote_number(label) {
+                                Some(n) => format!("{n}."),
+                                None => format!("{label}."),
+                            }),
+                    )
+                    .child(div().flex_1().min_w_0().child(rendered))
+                    .into_any_element();
+            }
+
+            for c in nest.iter().rev() {
+                if *c == Ctn::Quote {
+                    rendered = div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(px(14.))
+                        .border_l(px(3.))
+                        .border_color(pal.quote_bar)
+                        .text_color(pal.text_muted)
+                        .child(rendered)
+                        .into_any_element();
+                }
+            }
+
+        rendered
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_block_gutter_handle(
+        &self,
+        idx: usize,
+        block: &RichBlock,
+        block_id: u64,
+        is_empty_para: bool,
+        is_cursor_in_this: bool,
+        numbering: &HashMap<usize, u32>,
+        font_size: f32,
+        marker_col: f32,
+        indent_px: f32,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> (gpui_kit::SharedString, Option<AnyElement>) {
+            // 左侧悬停块级微手柄：空行显示 `+` 胶囊，内容块显示「块类型彩色图标 + 六点拖拽手柄」胶囊
+            let marker_overhang = match block {
+                RichBlock::OrderedListItem { number, .. } => {
+                    let n = numbering.get(&idx).copied().unwrap_or(*number);
+                    let chars = n.to_string().len() as f32;
+                    (font_size * (0.56 * chars + 0.73) - marker_col - indent_px).max(0.0)
+                }
+                _ => 0.0,
+            };
+            let is_block_menu_open = self
+                .block_menu
+                .as_ref()
+                .is_some_and(|m| m.block_id == block_id);
+            let always_show_handle = is_cursor_in_this || is_block_menu_open;
+            let row_group: gpui_kit::SharedString = format!("blk-row-{block_id}").into();
+            let gutter_handle = {
+                if is_empty_para {
+                    Some(
+                        div()
+                            .absolute()
+                            .left(px(12.))
+                            .top(px(1.))
+                            .when(!always_show_handle, |d| {
+                                d.invisible().group_hover(row_group.clone(), |s| s.visible())
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .id(("blk-plus", block_id))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(26.))
+                                    .h(px(24.))
+                                    .rounded(px(6.))
+                                    .bg(pal.paper_bg)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.hover_bg).border_color(pal.accent))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let addr = LeafAddr::Block(idx);
+                                        this.place_caret(addr, Caret::new(0), false);
+                                        this.block_menu = None;
+                                        this.emoji_picker = None;
+                                        this.slash_anim_epoch =
+                                            this.slash_anim_epoch.wrapping_add(1);
+                                        this.slash_menu = Some(SlashMenuState {
+                                            addr,
+                                            trigger_offset: None,
+                                            query: String::new(),
+                                            selected: 0,
+                                            sub: None,
+                                            table_hover: None,
+                                        });
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::default()
+                                            .path("icons/plus.svg")
+                                            .size(px(13.5))
+                                            .text_color(pal.text_muted),
+                                    ),
+                            )
+                            .into_any_element(),
+                    )
+                } else {
+                    let (type_el, _color_hex): (AnyElement, u32) = match block {
+                        RichBlock::Paragraph { .. } => (
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Hsla::from(rgb(0x3b82f6)))
+                                .child("T")
+                                .into_any_element(),
+                            0x3b82f6,
+                        ),
+                        RichBlock::Heading { level, .. } => (
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(Hsla::from(rgb(0x3b82f6)))
+                                .child(format!("H{level}"))
+                                .into_any_element(),
+                            0x3b82f6,
+                        ),
+                        RichBlock::BulletListItem { .. } => (
+                            Icon::default()
+                                .path("icons/list.svg")
+                                .size(px(12.5))
+                                .text_color(Hsla::from(rgb(0x6366f1)))
+                                .into_any_element(),
+                            0x6366f1,
+                        ),
+                        RichBlock::OrderedListItem { .. } => (
+                            Icon::default()
+                                .path("icons/list-ordered.svg")
+                                .size(px(12.5))
+                                .text_color(Hsla::from(rgb(0x6366f1)))
+                                .into_any_element(),
+                            0x6366f1,
+                        ),
+                        RichBlock::TaskListItem { .. } => (
+                            Icon::default()
+                                .path("icons/square-check.svg")
+                                .size(px(12.5))
+                                .text_color(Hsla::from(rgb(0x6366f1)))
+                                .into_any_element(),
+                            0x6366f1,
+                        ),
+                        RichBlock::CodeBlock { .. } => (
+                            Icon::default()
+                                .path("icons/braces.svg")
+                                .size(px(12.5))
+                                .text_color(Hsla::from(rgb(0x22c55e)))
+                                .into_any_element(),
+                            0x22c55e,
+                        ),
+                        RichBlock::Blockquote { .. } => (
+                            Icon::default()
+                                .path("icons/quote.svg")
+                                .size(px(12.5))
+                                .text_color(Hsla::from(rgb(0x3b82f6)))
+                                .into_any_element(),
+                            0x3b82f6,
+                        ),
+                        RichBlock::Alert { .. } => (
+                            Icon::default()
+                                .path("icons/sparkles.svg")
+                                .size(px(12.5))
+                                .text_color(Hsla::from(rgb(0xf97316)))
+                                .into_any_element(),
+                            0xf97316,
+                        ),
+                        RichBlock::Table { .. } => (
+                            Icon::default()
+                                .path("icons/table.svg")
+                                .size(px(12.5))
+                                .text_color(Hsla::from(rgb(0x10b981)))
+                                .into_any_element(),
+                            0x10b981,
+                        ),
+                        RichBlock::MathBlock { .. } => (
+                            Icon::default()
+                                .path("icons/sigma.svg")
+                                .size(px(12.5))
+                                .text_color(Hsla::from(rgb(0xec4899)))
+                                .into_any_element(),
+                            0xec4899,
+                        ),
+                        RichBlock::ThematicBreak { .. } => (
+                            Icon::default()
+                                .path("icons/separator-horizontal.svg")
+                                .size(px(12.5))
+                                .text_color(pal.text_muted)
+                                .into_any_element(),
+                            0x64748b,
+                        ),
+                        RichBlock::Toc { .. } => (
+                            Icon::default()
+                                .path("icons/table-of-contents.svg")
+                                .size(px(12.5))
+                                .text_color(pal.accent)
+                                .into_any_element(),
+                            0x006cca,
+                        ),
+                        _ => (
+                            Icon::default()
+                                .path("icons/file-text.svg")
+                                .size(px(12.5))
+                                .text_color(pal.text_muted)
+                                .into_any_element(),
+                            0x64748b,
+                        ),
+                    };
+
+                    // 表格显示行把手时，块手柄往左让一让，不和行把手、插入点挤在一起
+                    let table_shift = if matches!(block, RichBlock::Table { .. })
+                        && self.active_table().is_some_and(|(i, _)| i == idx)
+                    {
+                        16.0
+                    } else {
+                        0.0
+                    };
+                    Some(
+                        div()
+                            .absolute()
+                            .left(px((2.0 - marker_overhang).max(-10.0) - table_shift))
+                            .top(px(1.))
+                            .when(!always_show_handle, |d| {
+                                d.invisible().group_hover(row_group.clone(), |s| s.visible())
+                            })
+                            .child(
+                                h_flex()
+                                    .id(("blk-handle", block_id))
+                                    .h(px(24.))
+                                    .px(px(5.))
+                                    .gap(px(3.))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.))
+                                    .bg(if is_block_menu_open {
+                                        pal.active_bg
+                                    } else {
+                                        pal.paper_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if is_block_menu_open {
+                                        pal.accent
+                                    } else {
+                                        pal.border
+                                    })
+                                    // 抓手光标：点一下出块菜单，按住拖动调整位置
+                                    .cursor(gpui_kit::CursorStyle::OpenHand)
+                                    .hover(move |s| s.bg(pal.hover_bg).border_color(pal.accent))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        // 按下先记着：松开时没挪动就是点击（出块菜单），挪动了就是拖动换位置。
+                                        // 菜单不在按下时弹，否则它正好弹在指针下方，往下拖会被菜单挡住
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.begin_block_drag(block_id, ev.position);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(type_el)
+                                    .child(
+                                        Icon::default()
+                                            .path("icons/grip-vertical.svg")
+                                            .size(px(12.))
+                                            .text_color(pal.text_dimmed),
+                                    ),
+                            )
+                            .into_any_element(),
+                    )
+                }
+            };
+
+        (row_group, gutter_handle)
+    }
+}

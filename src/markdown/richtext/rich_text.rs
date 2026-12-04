@@ -1,0 +1,606 @@
+//! 行内富文本 `RichText` 包装：基于 `crate::markdown::inline` 的解析缓存、光标露出与 `editor_host` 节点转换。
+
+use super::*;
+
+/// 行内内容：以 Markdown 源码为准，显示时用 markdown-rs 解析。
+/// 光标所在的元素露出语法符号；外部用的偏移都是“显示偏移”，和 `LeafGeometry` 的字节索引一一对应。
+#[derive(Clone, Default)]
+pub struct RichText {
+    src: String,
+    /// 光标的源码偏移：包含它的行内元素露出符号
+    reveal: Option<usize>,
+    /// 光标在这一段里：软换行显示成换行
+    focused: bool,
+    /// 文档里的链接定义、脚注定义原文，引用式链接和脚注编号靠它解析
+    defs: Arc<str>,
+    view: OnceLock<Arc<InlineView>>,
+    /// 缓存纯文本（用于大纲、统计、搜索），仅在 `src` 或 `defs` 变动时失效，不受光标露出影响
+    plain: OnceLock<Arc<str>>,
+}
+
+impl std::fmt::Debug for RichText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RichText({:?})", self.src)
+    }
+}
+
+impl PartialEq for RichText {
+    fn eq(&self, other: &Self) -> bool {
+        self.src == other.src
+    }
+}
+
+impl Eq for RichText {}
+
+
+impl RichText {
+    /// 纯文字（不含 Markdown 语法）
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self::from_markdown(&text.into())
+    }
+
+    pub fn from_markdown(input: &str) -> Self {
+        Self {
+            src: input.to_string(),
+            ..Default::default()
+        }
+    }
+
+    pub fn src(&self) -> &str {
+        &self.src
+    }
+
+    fn view(&self) -> &InlineView {
+        self.view
+            .get_or_init(|| Arc::new(build_inline(&self.src, &self.defs, self.reveal, self.focused)))
+    }
+
+    fn touch(&mut self) {
+        self.view = OnceLock::new();
+        self.plain = OnceLock::new();
+    }
+
+    /// 换源码；光标原来在这一段时，露出跟着新的光标位置
+    fn set_src(&mut self, src: String, caret: usize) {
+        self.src = src;
+        if self.reveal.is_some() {
+            self.reveal = Some(caret.min(self.src.len()));
+        }
+        self.touch();
+    }
+
+    pub fn set_reveal(&mut self, reveal: Option<usize>, focused: bool) {
+        if self.reveal != reveal || self.focused != focused {
+            self.reveal = reveal;
+            self.focused = focused;
+            // 光标露出与聚焦状态不影响纯文本结果，只失效 view 保留 plain 缓存
+            self.view = OnceLock::new();
+        }
+    }
+
+    pub fn set_defs(&mut self, defs: &Arc<str>) {
+        if *self.defs != **defs {
+            self.defs = defs.clone();
+            self.touch();
+        }
+    }
+
+    /// 显示偏移 → 源码偏移（`right` 见 `InlineView::to_src`）
+    pub fn to_src(&self, offset: usize, right: bool) -> usize {
+        self.view().to_src(offset, right)
+    }
+
+    pub fn to_disp(&self, src_offset: usize) -> usize {
+        self.view().to_disp(src_offset)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.src.is_empty()
+    }
+
+    /// 显示文本（图片等原子占一个 U+FFFC），与 `LeafGeometry` 的字节索引严格一一对应。
+    pub fn rendered_text(&self) -> String {
+        self.view().display.clone()
+    }
+
+    pub fn rendered_len(&self) -> usize {
+        self.view().display.len()
+    }
+
+    /// 纯文本内容（用于大纲、字数统计、搜索）：符号全部隐藏，原子换成文字。
+    /// 经 `OnceLock<Arc<str>>` 缓存，避免每帧大纲/目录/统计重复触发 `markdown::to_mdast`。
+    pub fn plain_text(&self) -> String {
+        self.plain
+            .get_or_init(|| {
+                if self.reveal.is_none() && (self.focused || !self.src.contains('\n')) {
+                    Arc::from(self.view().plain())
+                } else {
+                    Arc::from(build_inline(&self.src, &self.defs, None, true).plain())
+                }
+            })
+            .to_string()
+    }
+
+    /// 上一个字符边界，自动跳过零源码宽度的合成预览片段（如露出图片源码后附加的换行与图片预览原子）。
+    pub fn prev_boundary(&self, offset: usize) -> usize {
+        let v = self.view();
+        let text = &v.display;
+        let mut pos = clamp_str_boundary(text, offset);
+        let start_src = v.to_src(pos, false);
+        while pos > 0 {
+            let prev = text[..pos].char_indices().next_back().map_or(0, |(idx, _)| idx);
+            pos = prev;
+            if v.to_src(pos, false) < start_src || pos == 0 {
+                break;
+            }
+        }
+        pos
+    }
+
+    /// 下一个字符边界，自动跳过零源码宽度的合成预览片段；若已到源码末尾则返回 `None`。
+    pub fn next_boundary(&self, offset: usize) -> Option<usize> {
+        let v = self.view();
+        let text = &v.display;
+        let mut pos = clamp_str_boundary(text, offset);
+        let start_src = v.to_src(pos, true);
+        if start_src >= self.src.len() {
+            return None;
+        }
+        while pos < text.len() {
+            let next = pos + text[pos..].chars().next().map_or(0, char::len_utf8);
+            pos = next;
+            if v.to_src(pos, false) > start_src || v.to_src(pos, true) > start_src {
+                return Some(pos);
+            }
+        }
+        None
+    }
+
+    /// 判断显示偏移是否落在零源码宽度的合成预览片段内（如露出图片源码后的换行/预览图行）。
+    pub fn is_synthetic_offset(&self, offset: usize) -> bool {
+        self.view().is_synthetic_offset(offset)
+    }
+
+    pub fn word_range_at(&self, offset: usize) -> Range<usize> {
+        word_range_in(&self.view().display, offset)
+    }
+
+    pub fn prev_word_boundary(&self, offset: usize) -> usize {
+        prev_word_in_str(&self.view().display, offset)
+    }
+
+    pub fn next_word_boundary(&self, offset: usize) -> usize {
+        next_word_in_str(&self.view().display, offset)
+    }
+
+    /// 偏移在链接文字内部或边界时，返回 `(显示范围, 显示文字, 地址)`。
+    pub fn link_at(&self, offset: usize) -> Option<(Range<usize>, String, String)> {
+        let v = self.view();
+        let pos = clamp_str_boundary(&v.display, offset);
+        v.elems.iter().rev().filter(|e| e.kind == Kind::Link).find_map(|e| {
+            let r = v.to_disp(e.inner.start)..v.to_disp(e.inner.end);
+            (r.start <= pos && pos <= r.end && !r.is_empty())
+                .then(|| (r.clone(), v.display[r].to_string(), e.url.clone().unwrap_or_default()))
+        })
+    }
+
+    fn images(&self) -> Vec<&Elem> {
+        self.view().elems.iter().filter(|e| e.kind == Kind::Image).collect()
+    }
+
+    /// 指定偏移处的图片：`(第几张, 替代文字, 地址)`（点击图片时显示浮动编辑栏）。
+    pub fn image_at(&self, offset: usize) -> Option<(usize, &str, &str)> {
+        let v = self.view();
+        let mut ordinal = 0;
+        for (at, atom) in &v.atoms {
+            if let Atom::Image { alt, url, .. } = atom {
+                if offset >= *at && offset < at + ATOM_LEN {
+                    return Some((ordinal, alt.as_str(), url.as_str()));
+                }
+                ordinal += 1;
+            }
+        }
+        None
+    }
+
+    pub fn image_by_piece(&self, ordinal: usize) -> Option<(&str, &str)> {
+        let e = self.images().into_iter().nth(ordinal)?;
+        Some((e.alt.as_deref().unwrap_or(""), e.url.as_deref().unwrap_or("")))
+    }
+
+    /// 改图片的替代文字和地址：`<img>` 只改这两个属性，引用式图片地址没变时只改替代文字
+    pub fn update_image(&mut self, ordinal: usize, alt: String, url: String) {
+        let Some(e) = self.images().into_iter().nth(ordinal).cloned() else {
+            return;
+        };
+        let old = &self.src[e.src.clone()];
+        let replacement = if old.starts_with('<') {
+            set_html_attr(&set_html_attr(old, "src", &url), "alt", &alt)
+        } else if e.label.is_some() && e.url.as_deref() == Some(url.as_str()) && e.inner != e.src {
+            let mut s = old.to_string();
+            s.replace_range(e.inner.start - e.src.start..e.inner.end - e.src.start, &alt);
+            s
+        } else {
+            format!("![{alt}]({})", link_dest(&url, e.title.as_deref()))
+        };
+        let mut src = self.src.clone();
+        src.replace_range(e.src.clone(), &replacement);
+        let caret = e.src.start + replacement.len();
+        self.set_src(src, caret);
+    }
+
+    /// 在显示偏移处插入源码，返回插入后的显示偏移。
+    pub fn insert_str(&mut self, offset: usize, inserted: &str) -> usize {
+        let at = self.to_src(offset, false);
+        if inserted.is_empty() {
+            return self.to_disp(at);
+        }
+        let mut src = self.src.clone();
+        src.insert_str(at, inserted);
+        let caret = at + inserted.len();
+        self.set_src(src, caret);
+        self.to_disp(caret)
+    }
+
+    /// 把显示范围内的文字换掉，保留所在位置的格式（全部替换用）
+    pub fn replace_keep_style(&mut self, range: Range<usize>, replacement: &str) {
+        // 只换内容：起点在隐藏的开头符号之后，终点在结尾符号之前
+        let a = self.to_src(range.start, true);
+        let b = self.to_src(range.end, false).max(a);
+        let mut src = self.src.clone();
+        src.replace_range(a..b, replacement);
+        let caret = a + replacement.len();
+        self.set_src(src, caret);
+    }
+
+    pub fn insert_image(&mut self, offset: usize, alt: String, url: String) -> usize {
+        let md = format!("![{alt}]({})", link_dest(&url, None));
+        let at = self.to_src(offset, false);
+        let mut src = self.src.clone();
+        src.insert_str(at, &md);
+        let caret = at + md.len();
+        self.set_src(src, caret);
+        self.to_disp(caret)
+    }
+
+    /// 删除显示范围，返回删除点的显示偏移。光标所在段落按看到的源码删；
+    /// 其余情况两侧补齐被切断的格式符号。
+    pub fn delete_range(&mut self, range: Range<usize>) -> usize {
+        let (s, e) = (range.start.min(range.end), range.start.max(range.end));
+        let a = self.to_src(s, false);
+        if s == e {
+            return self.to_disp(a);
+        }
+        let b = self.to_src(e, true).max(a);
+        let (src, at) = if self.reveal.is_some() {
+            let mut src = self.src.clone();
+            src.replace_range(a..b, "");
+            (src, a)
+        } else {
+            inline::delete(&self.src, self.view(), a, b)
+        };
+        self.set_src(src, at);
+        self.to_disp(at)
+    }
+
+    pub fn slice(&self, range: Range<usize>) -> RichText {
+        let a = self.to_src(range.start, false);
+        let b = self.to_src(range.end, true).max(a);
+        RichText::from_markdown(&inline::slice(&self.src, self.view(), a, b))
+    }
+
+    /// 在显示偏移处拆成两段，被切开的格式两边各自补齐。
+    pub fn split_at(&self, offset: usize) -> (RichText, RichText) {
+        let at = self.to_src(offset, false);
+        let (l, r) = inline::split(&self.src, self.view(), at);
+        let mut left = RichText::from_markdown(&l);
+        let mut right = RichText::from_markdown(&r);
+        left.defs = self.defs.clone();
+        right.defs = self.defs.clone();
+        (left, right)
+    }
+
+    /// 接上另一段；接缝两边是同一种格式时合并成一个（`**a**` + `**b**` → `**ab**`）。
+    pub fn append(&mut self, other: RichText) {
+        let caret = self.src.len();
+        let merged = inline::merge(&self.src, &other.src);
+        self.set_src(merged, caret);
+    }
+
+    pub fn toggle_format(&mut self, range: Range<usize>, format: InlineFormat) {
+        let target = !self.has_format(range.clone(), format);
+        self.set_format(range, format, target);
+    }
+
+    pub fn has_format(&self, range: Range<usize>, format: InlineFormat) -> bool {
+        self.view().all_have(range, |s| format.test(s))
+    }
+
+    pub fn set_format(&mut self, range: Range<usize>, format: InlineFormat, target_val: bool) {
+        if range.is_empty() {
+            return;
+        }
+        let a = self.to_src(range.start, false);
+        let b = self.to_src(range.end, true).max(a);
+        let kind = format.kind();
+        // 先去掉范围里已有的同种格式，加的时候再整体包一次，避免嵌套
+        let any = self.view().any_have(range.clone(), |s| format.test(s));
+        let mut src = self.src.clone();
+        if any {
+            src = inline::unwrap_kind(&self.src, self.view(), a, b, kind);
+        }
+        let caret = self.reveal.unwrap_or(0);
+        self.set_src(src, caret);
+        if target_val {
+            // 去掉格式后显示文字不变，按同一显示范围重新算源码范围
+            let a = self.to_src(range.start, true);
+            let b = self.to_src(range.end, false).max(a);
+            let content = self.src[a..b].to_string();
+            let (open, close) = format.markers(&content);
+            let (src, _) = inline::wrap_range(&self.src, a, b, &open, &close);
+            self.set_src(src, caret);
+        }
+    }
+
+    /// 给显示范围加链接（已在链接里就改地址），`None` 去掉链接保留文字。
+    pub fn set_link(&mut self, range: Range<usize>, url: Option<String>) {
+        let a = self.to_src(range.start, false);
+        let b = self.to_src(range.end, true).max(a);
+        let v = self.view();
+        let hits: Vec<Elem> = v
+            .elems
+            .iter()
+            .filter(|e| e.kind == Kind::Link && e.src.start < b.max(a + 1) && a < e.src.end)
+            .cloned()
+            .collect();
+        let mut src = self.src.clone();
+        match url {
+            None => {
+                for e in hits.iter().rev() {
+                    let inner = self.src[e.inner.clone()].to_string();
+                    src.replace_range(e.src.clone(), &inner);
+                }
+            }
+            Some(url) => {
+                if let Some(e) = hits.iter().find(|e| e.inner.start <= a && b <= e.inner.end) {
+                    let text = &self.src[e.inner.clone()];
+                    let rep = format!("[{text}]({})", link_dest(&url, e.title.as_deref()));
+                    src.replace_range(e.src.clone(), &rep);
+                } else {
+                    let text = self.src[a..b].to_string();
+                    src.replace_range(a..b, &format!("[{text}]({})", link_dest(&url, None)));
+                }
+            }
+        }
+        let caret = self.reveal.unwrap_or(0);
+        self.set_src(src, caret);
+    }
+
+    /// 用链接替换显示范围（链接对话框）：文字是纯文字，返回链接后的显示偏移
+    pub fn replace_with_link(&mut self, range: Range<usize>, text: &str, url: &str) -> usize {
+        let a = self.to_src(range.start, false);
+        let b = self.to_src(range.end, true).max(a);
+        let md = format!("[{}]({})", escape_link_text(text), link_dest(url, None));
+        let mut src = self.src.clone();
+        src.replace_range(a..b, &md);
+        let caret = a + md.len();
+        self.set_src(src, caret);
+        self.to_disp(caret)
+    }
+
+    pub fn to_markdown(&self) -> String {
+        self.to_markdown_in(InlineContext::Block)
+    }
+
+    /// 露出的语法符号的显示范围（画成灰色）
+    pub fn marker_ranges(&self) -> Vec<Range<usize>> {
+        self.view()
+            .runs
+            .iter()
+            .filter(|(_, s)| s.marker)
+            .map(|(r, _)| r.clone())
+            .collect()
+    }
+
+    /// 按所在位置写出源码：标题只能一行；表格单元格里 `|` 要转义、换行写成 `<br>`。
+    pub fn to_markdown_in(&self, ctx: InlineContext) -> String {
+        match ctx {
+            // 段落最后的反斜杠换行不算硬换行，会原样显示成反斜杠，写成 `<br>`
+            InlineContext::Block => match self.src.strip_suffix("\\\n") {
+                Some(body) => format!("{body}<br>"),
+                None => self.src.clone(),
+            },
+            InlineContext::SingleLine => self.src.replace('\n', " "),
+            InlineContext::TableCell => {
+                let mut out = String::with_capacity(self.src.len());
+                let mut prev = '\0';
+                for c in self.src.chars() {
+                    match c {
+                        '|' if prev != '\\' => out.push_str("\\|"),
+                        '\n' => out.push_str("<br>"),
+                        _ => out.push(c),
+                    }
+                    prev = c;
+                }
+                out
+            }
+        }
+    }
+
+    pub fn to_gpui_paragraph(&self, leaf_key: u64, in_table: bool) -> Paragraph {
+        self.to_gpui_paragraph_styled(leaf_key, in_table, false)
+    }
+
+    pub fn to_gpui_paragraph_styled(
+        &self,
+        leaf_key: u64,
+        in_table: bool,
+        strike_all: bool,
+    ) -> Paragraph {
+        let v = self.view();
+        let mut para = Paragraph::default();
+        if v.display.is_empty() {
+            para.push(InlineNode::new(""));
+            return para.with_leaf_key(leaf_key);
+        }
+        let mut last = 0;
+        for (at, atom) in &v.atoms {
+            if *at > last {
+                para.push(text_node(v, last..*at, strike_all));
+            }
+            para.push(atom_node(atom, in_table));
+            last = at + ATOM_LEN;
+        }
+        if last < v.display.len() {
+            para.push(text_node(v, last..v.display.len(), strike_all));
+        }
+        para.with_leaf_key(leaf_key)
+    }
+}
+
+#[cfg(test)]
+impl RichText {
+    /// 不露出符号时，满足条件的样式片段的显示文字（相邻片段合并）
+    pub fn texts_where(&self, f: impl Fn(&Style) -> bool) -> Vec<String> {
+        let v = build_inline(&self.src, &self.defs, None, false);
+        let mut out: Vec<String> = Vec::new();
+        let mut last_end = usize::MAX;
+        for (r, s) in &v.runs {
+            if f(s) {
+                if r.start == last_end {
+                    out.last_mut().unwrap().push_str(&v.display[r.clone()]);
+                } else {
+                    out.push(v.display[r.clone()].to_string());
+                }
+                last_end = r.end;
+            }
+        }
+        out
+    }
+
+    pub fn atoms(&self) -> Vec<Atom> {
+        build_inline(&self.src, &self.defs, None, false)
+            .atoms
+            .into_iter()
+            .map(|(_, a)| a)
+            .collect()
+    }
+}
+
+
+fn text_mark(style: &Style) -> TextMark {
+    let mut mark = TextMark::default();
+    if style.bold {
+        mark = mark.bold();
+    }
+    if style.italic {
+        mark = mark.italic();
+    }
+    if style.strike {
+        mark = mark.strikethrough();
+    }
+    if style.code {
+        mark = mark.code();
+    }
+    if style.underline {
+        mark = mark.underline();
+    }
+    // 露出的语法符号由工作区用前景色画成灰色（RenderContext::with_foreground_ranges）
+    if style.highlight && !style.marker {
+        mark = mark.highlight(gpui_kit::hsla(48. / 360., 0.96, 0.53, 0.38));
+    }
+    if let Some(url) = &style.link {
+        mark = mark.link(LinkMark {
+            url: SharedString::from(url.clone()),
+            identifier: None,
+            title: None,
+        });
+    }
+    mark
+}
+
+fn text_node(v: &InlineView, range: Range<usize>, strike_all: bool) -> InlineNode {
+    let text = &v.display[range.clone()];
+    let mut marks: Vec<(Range<usize>, TextMark)> = Vec::new();
+    if !strike_all {
+        for (r, s) in &v.runs {
+            if r.start < range.end && range.start < r.end {
+                let a = r.start.max(range.start) - range.start;
+                let b = r.end.min(range.end) - range.start;
+                marks.push((a..b, text_mark(s)));
+            }
+        }
+    } else {
+        let len = text.len();
+        let mut cursor = 0usize;
+        for (r, s) in &v.runs {
+            if r.end <= range.start {
+                continue;
+            }
+            if r.start >= range.end {
+                break;
+            }
+            let a = r.start.max(range.start) - range.start;
+            let b = r.end.min(range.end) - range.start;
+            if a > cursor {
+                marks.push((cursor..a, TextMark::default().strikethrough()));
+            }
+            let mut st = s.clone();
+            if !st.marker {
+                st.strike = true;
+            }
+            marks.push((a..b, text_mark(&st)));
+            cursor = b;
+        }
+        if cursor < len {
+            marks.push((cursor..len, TextMark::default().strikethrough()));
+        }
+    }
+    InlineNode::new(SharedString::from(text.to_string())).marks(marks)
+}
+
+
+fn atom_node(atom: &Atom, in_table: bool) -> InlineNode {
+    match atom {
+        Atom::Image {
+            alt,
+            url,
+            width,
+            height,
+        } => {
+            // 表格单元格内的图片限定合适宽度，防止超宽截图撑爆或遮挡相邻列
+            let img_width = match (width, in_table) {
+                (Some(w), true) => Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
+                    (*w as f32).min(340.0),
+                )))),
+                (Some(w), false) => Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
+                    (*w as f32).min(760.0),
+                )))),
+                (None, true) => Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(280.0)))),
+                (None, false) => None,
+            };
+            let img_height = height
+                .map(|h| DefiniteLength::Absolute(AbsoluteLength::Pixels(px((h as f32).min(520.0)))));
+            let mut node = ImageNode::default();
+            node.url = SharedUri::from(url.clone());
+            node.alt = (!alt.is_empty()).then(|| SharedString::from(alt.clone()));
+            node.width = img_width;
+            node.height = img_height;
+            InlineNode::image(node)
+        }
+        Atom::Math { tex } => InlineNode::custom(
+            MarkdownNode::new(crate::markdown::style::INLINE_MATH_NODE, tex.clone()).text(tex.clone()),
+        ),
+        Atom::Sup { text } => InlineNode::custom(
+            MarkdownNode::new(crate::markdown::style::SUP_NODE, text.clone()).text(text.clone()),
+        ),
+        Atom::Sub { text } => InlineNode::custom(
+            MarkdownNode::new(crate::markdown::style::SUB_NODE, text.clone()).text(text.clone()),
+        ),
+        Atom::FootnoteRef { number, .. } => {
+            let shown = if *number > 0 { number.to_string() } else { "?".into() };
+            InlineNode::custom(MarkdownNode::new(crate::markdown::style::FOOTNOTE_REF_NODE, shown.clone()).text(shown))
+        }
+    }
+}
+

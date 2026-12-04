@@ -1,0 +1,470 @@
+//! 将 Markdown 导出为原生 Microsoft Word `.docx`（ECMA-376 OOXML）文档：
+//! - 零外部依赖（不依赖 Pandoc / LibreOffice / 本机 Office），复用本插件现有 AST、代码高亮、
+//!   Mermaid v11 / `mermaid-svg`、MathJax 3.2.2 与 `resvg` / `miniz_oxide` 引擎；
+//! - 公式采用双轨合体：优先使用离屏 WebView2 内嵌 MathJax `tex2mml` → 原生 Word OMML，
+//!   无 WebView2 环境自动回退纯 Rust LaTeX → MathML → OMML，产出原生可双击编辑公式；
+//! - Mermaid 与 SVG 图片按 `[MS-ODRAWXML]` 双轨嵌入（2× 高清 PNG 兜底 + `asvg:svgBlip` 矢量图）。
+
+mod builder;
+mod math_omml;
+mod media;
+mod ooxml_parts;
+mod xml;
+mod zip_writer;
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use markdown::mdast::Node;
+
+use self::builder::DocxBuilder;
+use self::ooxml_parts::{
+    app_props_xml, content_types_xml, core_props_xml, document_rels_xml, document_xml,
+    extra_rels_xml, footer_xml, footnotes_xml, numbering_xml, root_rels_xml, settings_xml,
+    styles_xml, theme_xml,
+};
+use self::zip_writer::ZipWriter;
+
+/// 导出 `.docx` 前从 Markdown AST 预采集的异步渲染需求（去重公式与 Mermaid 图表）。
+#[derive(Default)]
+pub struct DocxPreloadSpec {
+    pub formulas: Vec<(String, bool)>,
+    pub diagrams: Vec<String>,
+}
+
+/// 离屏 WebView2 预渲染回传的 MathML（供原生 OMML）与官方 Mermaid v11 SVG 缓存。
+#[derive(Default, Clone)]
+pub struct DocxPreloaded {
+    pub mathml: HashMap<(String, bool), String>,
+    pub mermaid_svg: HashMap<String, String>,
+}
+
+fn parse_options() -> markdown::ParseOptions {
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.math_text = true;
+    options.constructs.math_flow = true;
+    options.constructs.frontmatter = true;
+    options
+}
+
+/// 扫描 Markdown 文档中的全部公式与 Mermaid 代码块，供离屏 WebView2 一次性批量预渲染。
+pub fn collect_export_assets(md: &str) -> DocxPreloadSpec {
+    let mut spec = DocxPreloadSpec::default();
+    let Ok(tree) = markdown::to_mdast(md, &parse_options()) else {
+        return spec;
+    };
+    let mut seen_math: HashSet<(String, bool)> = HashSet::new();
+    let mut seen_mmd: HashSet<String> = HashSet::new();
+    fn walk(
+        node: &Node,
+        spec: &mut DocxPreloadSpec,
+        seen_math: &mut HashSet<(String, bool)>,
+        seen_mmd: &mut HashSet<String>,
+    ) {
+        match node {
+            Node::InlineMath(m) => {
+                let tex = m.value.trim().to_string();
+                if !tex.is_empty() && seen_math.insert((tex.clone(), false)) {
+                    spec.formulas.push((tex, false));
+                }
+            }
+            Node::Math(m) => {
+                let tex = m.value.trim().to_string();
+                if !tex.is_empty() && seen_math.insert((tex.clone(), true)) {
+                    spec.formulas.push((tex, true));
+                }
+            }
+            Node::Code(c) => {
+                let lang = c.lang.as_deref().unwrap_or("").trim();
+                let src = c.value.trim().to_string();
+                if src.is_empty() {
+                    return;
+                }
+                if lang.eq_ignore_ascii_case("mermaid") && seen_mmd.insert(src.clone()) {
+                    spec.diagrams.push(src);
+                } else if lang.eq_ignore_ascii_case("math") && seen_math.insert((src.clone(), true)) {
+                    spec.formulas.push((src, true));
+                }
+            }
+            _ => {}
+        }
+        if let Some(kids) = node.children() {
+            for k in kids {
+                walk(k, spec, seen_math, seen_mmd);
+            }
+        }
+    }
+    walk(&tree, &mut spec, &mut seen_math, &mut seen_mmd);
+    spec
+}
+
+/// 将 Markdown 编译并打包为标准 `.docx` 字节流（可在后台线程纯 CPU 执行）。
+pub fn render_docx(
+    title: &str,
+    md: &str,
+    base_dir: Option<&Path>,
+    preloaded: &DocxPreloaded,
+) -> Result<Vec<u8>, String> {
+    let tree = markdown::to_mdast(md, &parse_options())
+        .map_err(|e| format!("Markdown parse error: {e}"))?;
+    let mut builder = DocxBuilder::new(base_dir, preloaded);
+    builder.build(&tree);
+
+    let doc_xml = document_xml(&builder.body_xml);
+    let doc_rels = document_rels_xml(&builder.rels);
+    let content_types = content_types_xml(&builder.media.extensions);
+    let core = core_props_xml(title);
+    let numbering = numbering_xml(&builder.ordered_lists);
+    let footnotes = footnotes_xml(&builder.footnotes);
+
+    let mut zip = ZipWriter::new();
+    zip.add_deflated("[Content_Types].xml", content_types.as_bytes());
+    zip.add_deflated("_rels/.rels", root_rels_xml().as_bytes());
+    zip.add_deflated("docProps/core.xml", core.as_bytes());
+    zip.add_deflated("docProps/app.xml", app_props_xml().as_bytes());
+    zip.add_deflated("word/document.xml", doc_xml.as_bytes());
+    zip.add_deflated("word/_rels/document.xml.rels", doc_rels.as_bytes());
+    zip.add_deflated("word/styles.xml", styles_xml().as_bytes());
+    zip.add_deflated("word/numbering.xml", numbering.as_bytes());
+    zip.add_deflated("word/settings.xml", settings_xml().as_bytes());
+    zip.add_deflated("word/theme/theme1.xml", theme_xml().as_bytes());
+    zip.add_deflated("word/footer1.xml", footer_xml().as_bytes());
+    zip.add_deflated("word/footnotes.xml", footnotes.as_bytes());
+    if !builder.footnote_rels.is_empty() {
+        let fn_rels = extra_rels_xml(&builder.footnote_rels);
+        zip.add_deflated("word/_rels/footnotes.xml.rels", fn_rels.as_bytes());
+    }
+
+    for asset in builder.media.assets {
+        if asset.deflate {
+            zip.add_deflated(&asset.zip_path, &asset.bytes);
+        } else {
+            zip.add_stored(&asset.zip_path, &asset.bytes);
+        }
+    }
+    Ok(zip.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// 解压测试生成的 `.docx` ZIP 归档并校验全部 Local Header、Central Directory 与 CRC-32。
+    fn unzip_and_verify(zip_bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+        assert!(zip_bytes.len() > 22, "zip too small");
+        let eocd_at = zip_bytes
+            .windows(4)
+            .rposition(|w| w == 0x0605_4b50u32.to_le_bytes())
+            .expect("missing EOCD signature");
+        let count = u16::from_le_bytes([zip_bytes[eocd_at + 10], zip_bytes[eocd_at + 11]]) as usize;
+        let cd_offset = u32::from_le_bytes([
+            zip_bytes[eocd_at + 16],
+            zip_bytes[eocd_at + 17],
+            zip_bytes[eocd_at + 18],
+            zip_bytes[eocd_at + 19],
+        ]) as usize;
+
+        let mut entries = BTreeMap::new();
+        let mut cursor = cd_offset;
+        for _ in 0..count {
+            assert_eq!(&zip_bytes[cursor..cursor + 4], &0x0201_4b50u32.to_le_bytes());
+            let method = u16::from_le_bytes([zip_bytes[cursor + 10], zip_bytes[cursor + 11]]);
+            let crc = u32::from_le_bytes([
+                zip_bytes[cursor + 16],
+                zip_bytes[cursor + 17],
+                zip_bytes[cursor + 18],
+                zip_bytes[cursor + 19],
+            ]);
+            let comp_len = u32::from_le_bytes([
+                zip_bytes[cursor + 20],
+                zip_bytes[cursor + 21],
+                zip_bytes[cursor + 22],
+                zip_bytes[cursor + 23],
+            ]) as usize;
+            let uncomp_len = u32::from_le_bytes([
+                zip_bytes[cursor + 24],
+                zip_bytes[cursor + 25],
+                zip_bytes[cursor + 26],
+                zip_bytes[cursor + 27],
+            ]) as usize;
+            let name_len = u16::from_le_bytes([zip_bytes[cursor + 28], zip_bytes[cursor + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([zip_bytes[cursor + 30], zip_bytes[cursor + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([zip_bytes[cursor + 32], zip_bytes[cursor + 33]]) as usize;
+            let local_off = u32::from_le_bytes([
+                zip_bytes[cursor + 42],
+                zip_bytes[cursor + 43],
+                zip_bytes[cursor + 44],
+                zip_bytes[cursor + 45],
+            ]) as usize;
+            let name = String::from_utf8(zip_bytes[cursor + 46..cursor + 46 + name_len].to_vec()).unwrap();
+            cursor += 46 + name_len + extra_len + comment_len;
+
+            assert_eq!(&zip_bytes[local_off..local_off + 4], &0x0403_4b50u32.to_le_bytes());
+            let l_name_len = u16::from_le_bytes([zip_bytes[local_off + 26], zip_bytes[local_off + 27]]) as usize;
+            let l_extra_len = u16::from_le_bytes([zip_bytes[local_off + 28], zip_bytes[local_off + 29]]) as usize;
+            let data_start = local_off + 30 + l_name_len + l_extra_len;
+            let payload = &zip_bytes[data_start..data_start + comp_len];
+            let raw = match method {
+                0 => payload.to_vec(),
+                8 => miniz_oxide::inflate::decompress_to_vec(payload).expect("valid raw deflate"),
+                other => panic!("unexpected zip method {other}"),
+            };
+            assert_eq!(raw.len(), uncomp_len, "uncompressed size mismatch for {name}");
+            assert_eq!(zip_writer::crc32(&raw), crc, "crc32 mismatch for {name}");
+            entries.insert(name, raw);
+        }
+        entries
+    }
+
+    #[test]
+    fn mathml_and_pure_rust_tex_compile_to_valid_word_omml() {
+        // 1. 纯 Rust 离线回退：分式、上下标、求和、积分、根号、矩阵、希腊字母
+        let omml = math_omml::compile_formula_to_omml(
+            r"\sum_{i=1}^{n} \frac{i^2}{\sqrt[3]{x}} + \int_{-\infty}^{+\infty} e^{-x^2}\,dx = \sqrt{\pi}",
+            None,
+            true,
+        )
+        .expect("pure-Rust fallback produces OMML");
+        assert!(omml.contains("<m:oMathPara>"));
+        assert!(omml.contains("<m:nary>"));
+        assert!(omml.contains("<m:f><m:num>"));
+        assert!(omml.contains("<m:rad>"));
+        assert!(omml.contains("π"));
+        assert!(omml.contains("∞"));
+
+        // 2. MathJax 3.2.2 风格 MathML（含十六进制实体与不可见乘号）→ 原生 Word OMML
+        let mj_mml = r#"<math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mrow><mi>E</mi><mo>=</mo><mi>m</mi><mo>&#x2062;</mo><msup><mi>c</mi><mn>2</mn></msup><mo>+</mo><mfrac linethickness="0"><mi>n</mi><mi>k</mi></mfrac></mrow></math>"#;
+        let from_mj = math_omml::compile_formula_to_omml("E=mc^2", Some(mj_mml), false)
+            .expect("MathJax MathML compiles to OMML");
+        assert!(from_mj.contains("<m:oMath>"));
+        assert!(from_mj.contains("<m:sSup>"));
+        assert!(from_mj.contains("<m:type m:val=\"noBar\"/>"));
+        assert!(!from_mj.contains('\u{2062}'), "invisible times must be stripped");
+
+        // 3. 矩阵与 cases 分段函数
+        let cases_omml = math_omml::compile_formula_to_omml(
+            r"f(x) = \begin{cases} 1 & x \ge 0 \\ 0 & x < 0 \end{cases}",
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(cases_omml.contains("<m:d>"));
+        assert!(cases_omml.contains("<m:m>"));
+        assert!(cases_omml.contains("<m:mr>"));
+    }
+
+    #[test]
+    fn full_markdown_sample_exports_to_valid_ooxml_docx() {
+        let zh_sample = crate::ui::i18n::Locale::Chinese.text("home_sample_md");
+        let spec = collect_export_assets(zh_sample);
+        assert!(spec.formulas.len() >= 3, "should detect inline & display math");
+        assert_eq!(spec.diagrams.len(), 1, "should detect mermaid diagram");
+
+        let bytes = render_docx("示例文档", zh_sample, None, &DocxPreloaded::default())
+            .expect("render_docx succeeds");
+        if let Ok(dump) = std::env::var("PLUME_DUMP_TEST_DOCX") {
+            let _ = std::fs::write(dump, &bytes);
+        }
+        let files = unzip_and_verify(&bytes);
+
+        for required in [
+            "[Content_Types].xml",
+            "_rels/.rels",
+            "docProps/core.xml",
+            "docProps/app.xml",
+            "word/document.xml",
+            "word/_rels/document.xml.rels",
+            "word/styles.xml",
+            "word/numbering.xml",
+            "word/settings.xml",
+            "word/theme/theme1.xml",
+            "word/footer1.xml",
+            "word/footnotes.xml",
+        ] {
+            assert!(files.contains_key(required), "missing required part {required}");
+        }
+
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        let styles = String::from_utf8(files["word/styles.xml"].clone()).unwrap();
+        let settings = String::from_utf8(files["word/settings.xml"].clone()).unwrap();
+        let footnotes = String::from_utf8(files["word/footnotes.xml"].clone()).unwrap();
+        let rels = String::from_utf8(files["word/_rels/document.xml.rels"].clone()).unwrap();
+
+        // 原生标题 + 原生 TOC 内容控件 + 零弹窗打开（不写 updateFields） + CJK 字体声明
+        assert!(doc.contains("<w:pStyle w:val=\"Heading1\"/>"));
+        assert!(doc.contains("<w:pStyle w:val=\"Heading2\"/>"));
+        assert!(doc.contains("Table of Contents"));
+        assert!(doc.contains("TOC \\o \"1-3\" \\h \\z \\u"));
+        assert!(!settings.contains("updateFields"), "must not trigger Word field-update warning popup");
+        assert!(styles.contains("w:eastAsia=\"Microsoft YaHei\""));
+        // 语法高亮代码块着色 + 提示块 + 表格（tblGrid / tblHeader / cantSplit）
+        assert!(doc.contains("<w:color w:val=\""));
+        assert!(doc.contains("EFF6FF"), "NOTE alert soft fill");
+        assert!(doc.contains("F0FDF4"), "TIP alert soft fill");
+        assert!(doc.contains("🚀 TIP"), "custom emoji callout title");
+        assert!(doc.contains("<w:tblGrid>"));
+        assert!(doc.contains("<w:tblHeader/>"));
+        assert!(doc.contains("<w:cantSplit/>"));
+        // 原生可编辑 OMML 公式
+        assert!(doc.contains("<m:oMath>"));
+        assert!(doc.contains("<m:oMathPara>"));
+        // 双轨 Mermaid 矢量图（PNG 兜底 + asvg:svgBlip）
+        assert!(doc.contains("asvg:svgBlip"));
+        assert!(rels.contains("media/image1.png"));
+        assert!(rels.contains("media/image2.svg"));
+        // 原生脚注 + 超链接 + 任务列表复选框 + 高亮 + kbd
+        assert!(doc.contains("<w:footnoteReference w:id=\"1\"/>"));
+        assert!(footnotes.contains("<w:footnote w:id=\"1\">"));
+        assert!(rels.contains("https://commonmark.org"));
+        assert!(doc.contains("☑ "));
+        assert!(doc.contains("☐ "));
+        assert!(doc.contains("FEF08A"));
+
+        // 英文示例文档同样能无错导出
+        let en_sample = crate::ui::i18n::Locale::English.text("home_sample_md");
+        let en_bytes = render_docx("Guide", en_sample, None, &DocxPreloaded::default())
+            .expect("english sample render_docx succeeds");
+        let en_files = unzip_and_verify(&en_bytes);
+        assert!(en_files.contains_key("word/document.xml"));
+    }
+
+    #[test]
+    fn footnotes_with_links_local_images_and_control_chars_stay_valid() {
+        let dir = std::env::temp_dir().join(format!(
+            "md-docx-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = crate::media::image_cache::encode_rgba_to_png(&[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255], 2, 2).unwrap();
+        std::fs::write(dir.join("pixel.png"), &png).unwrap();
+        std::fs::write(
+            dir.join("icon.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" fill="#2563eb"/></svg>"##,
+        )
+        .unwrap();
+
+        let md = "正文含非法控制字符\x07和脚注[^ref]。\n\n![PNG](pixel.png)\n\n![SVG](icon.svg)\n\n[^ref]: 参考 [官网](https://example.com/spec)\n";
+        let bytes = render_docx("测试", md, Some(&dir), &DocxPreloaded::default()).unwrap();
+        let files = unzip_and_verify(&bytes);
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        assert!(!doc.contains('\x07'), "illegal XML 1.0 control char must be stripped");
+        assert!(files.contains_key("word/_rels/footnotes.xml.rels"), "footnote hyperlinks need their own rels");
+        let fn_rels = String::from_utf8(files["word/_rels/footnotes.xml.rels"].clone()).unwrap();
+        assert!(fn_rels.contains("https://example.com/spec"));
+        assert!(doc.contains("asvg:svgBlip"), "local SVG uses dual-track svgBlip + PNG");
+        assert!(files.keys().any(|k| k.ends_with(".png")));
+        assert!(files.keys().any(|k| k.ends_with(".svg")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn in_document_anchor_links_jump_to_heading_bookmarks() {
+        let md = "# 安装 指南\n\n## Quick Start\n\n## Quick Start\n\n[去安装](#安装-指南) [编码的](#%E5%AE%89%E8%A3%85-%E6%8C%87%E5%8D%97) [第二个](#quick-start-1) [不存在](#nowhere)\n";
+        let bytes = render_docx("测试", md, None, &DocxPreloaded::default()).unwrap();
+        let files = unzip_and_verify(&bytes);
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        assert_eq!(doc.matches("w:anchor=\"_Toc_1\"").count(), 2, "slug and percent-encoded slug both hit heading 1");
+        assert!(doc.contains("w:anchor=\"_Toc_3\""), "duplicate heading slug -1 maps to the second one");
+        assert!(!doc.contains("w:anchor=\"nowhere\""), "unknown anchor falls back to plain text");
+        assert!(doc.contains("不存在"));
+    }
+
+    #[test]
+    fn images_in_table_cells_shrink_to_column_width() {
+        let dir = std::env::temp_dir().join(format!("md-docx-tblimg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1600×400 的宽图，原尺寸远超任何一列
+        let wide = crate::media::image_cache::encode_rgba_to_png(&vec![200u8; 1600 * 400 * 4], 1600, 400).unwrap();
+        std::fs::write(dir.join("wide.png"), &wide).unwrap();
+        let md = "| 名称 | 截图 | 说明 |\n| --- | --- | --- |\n| 一 | ![a](wide.png) | 很长很长的一段说明文字用来抢列宽 |\n| 二 | <img src=\"wide.png\" width=\"320\" /> | x |\n\n<img src=\"wide.png\" width=\"320\" />\n";
+        let bytes = render_docx("测试", md, Some(&dir), &DocxPreloaded::default()).unwrap();
+        let files = unzip_and_verify(&bytes);
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        let nums = |key: &str| -> Vec<i64> {
+            doc.match_indices(key)
+                .map(|(i, _)| {
+                    let rest = &doc[i + key.len()..];
+                    rest[..rest.find('"').unwrap()].parse().unwrap()
+                })
+                .collect()
+        };
+        let cols = nums("<w:gridCol w:w=\"");
+        let extents = nums("<wp:extent cx=\"");
+        assert_eq!(cols.len(), 3);
+        assert_eq!(extents.len(), 3, "two cell images + one body image");
+        // 截图列的内容宽度（减去左右各 130 dxa 内边距），1 dxa = 635 EMU
+        let cell_max = (cols[1] - 260) * 635;
+        assert!(extents[0] <= cell_max, "cell image {} overflows column {}", extents[0], cell_max);
+        assert!(extents[1] <= cell_max, "width=320 in a narrow cell still fits the cell");
+        assert!(cols[1] > 1500, "image-only column must not get the minimum width: {cols:?}");
+        // 正文里 width=320 的图片按 320px 导出
+        assert_eq!(extents[2], 320 * 9525);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn images_in_lists_quotes_and_alerts_fit_their_indent() {
+        let dir = std::env::temp_dir().join(format!("md-docx-indentimg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wide = crate::media::image_cache::encode_rgba_to_png(&vec![90u8; 1600 * 300 * 4], 1600, 300).unwrap();
+        std::fs::write(dir.join("wide.png"), &wide).unwrap();
+        let md = "![body](wide.png)\n\n- 第一层 ![l0](wide.png)\n  - 第二层 ![l1](wide.png)\n- [ ] 任务 ![task](wide.png)\n\n> 引用 ![q](wide.png)\n\n> [!NOTE]\n> 提示 ![n](wide.png)\n";
+        let bytes = render_docx("测试", md, Some(&dir), &DocxPreloaded::default()).unwrap();
+        let files = unzip_and_verify(&bytes);
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        let extents: Vec<i64> = doc
+            .match_indices("<wp:extent cx=\"")
+            .map(|(i, _)| {
+                let rest = &doc[i + 15..];
+                rest[..rest.find('"').unwrap()].parse().unwrap()
+            })
+            .collect();
+        assert_eq!(extents.len(), 6, "{extents:?}");
+        let content = i64::from(xml::CONTENT_W_DXA);
+        let room = |inset_dxa: i64| (content - inset_dxa) * 635;
+        let [body, l0, l1, task, quote, note] = extents[..] else { unreachable!() };
+        assert_eq!(body, xml::MAX_IMAGE_W_EMU.min(600 * 9525), "body image keeps the full width");
+        assert!(l0 <= room(420), "level-0 list image {l0} > {}", room(420));
+        assert!(l1 <= room(780), "level-1 list image {l1} > {}", room(780));
+        assert!(l1 < l0, "deeper list level leaves less room");
+        assert!(task <= room(420), "task item image {task}");
+        assert!(quote <= room(360), "quote image {quote}");
+        assert!(note <= room(400), "alert image {note}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn list_item_continuation_blocks_follow_the_list_indent() {
+        let dir = std::env::temp_dir().join(format!("md-docx-listcont-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wide = crate::media::image_cache::encode_rgba_to_png(&vec![90u8; 1600 * 300 * 4], 1600, 300).unwrap();
+        std::fs::write(dir.join("wide.png"), &wide).unwrap();
+        let md = "- 第一项\n\n  第二段文字\n\n  ![shot](wide.png)\n\n  ```rust\n  fn main() {}\n  ```\n\n  - 子项\n\n    子项第二段\n\n顶层段落\n";
+        let bytes = render_docx("测试", md, Some(&dir), &DocxPreloaded::default()).unwrap();
+        let files = unzip_and_verify(&bytes);
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        let content = xml::CONTENT_W_DXA;
+        let para_with = |text: &str| -> &str {
+            let at = doc.find(text).unwrap_or_else(|| panic!("missing {text}"));
+            let start = doc[..at].rfind("<w:p>").unwrap();
+            &doc[start..at]
+        };
+        assert!(para_with("第二段文字").contains("<w:ind w:left=\"420\"/>"), "level-0 continuation paragraph is indented");
+        assert!(para_with("子项第二段").contains("<w:ind w:left=\"780\"/>"), "level-1 continuation paragraph is indented deeper");
+        assert!(!para_with("顶层段落").contains("<w:ind"), "top-level paragraph keeps no indent");
+        // 图片段落跟着缩进，宽度不超过缩进后的版心
+        let img_at = doc.find("<wp:extent cx=\"").unwrap();
+        let img_p = &doc[doc[..img_at].rfind("<w:p>").unwrap()..img_at];
+        assert!(img_p.contains("<w:ind w:left=\"420\"/>"), "image paragraph is indented");
+        let cx: i64 = doc[img_at + 15..][..doc[img_at + 15..].find('"').unwrap()].parse().unwrap();
+        assert!(cx <= i64::from(content - 420) * 635, "image {cx} fits the indented width");
+        // 代码块（表格实现）整体右移并缩窄
+        assert!(doc.contains(&format!("<w:tblW w:w=\"{}\" w:type=\"dxa\"/><w:tblInd w:w=\"420\" w:type=\"dxa\"/>", content - 420)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

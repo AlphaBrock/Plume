@@ -1,0 +1,734 @@
+//! Windows 平台适配。仅使用 Windows Server 2016 / 1607 均存在的 API。
+//! 包含原生 WinHTTP 客户端（自动跟随系统代理、兼容 TLS 1.2/1.3 与自动解压）以及原生双格式（PNG + CF_DIB）剪贴板图片写入。
+
+use std::ffi::c_void;
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+
+use anyhow::{Context as _, bail};
+use bytes::Bytes;
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use gpui_kit::{Window, WindowBackgroundAppearance};
+use gpui_kit::http_client::{
+    AsyncBody, HttpClient, Response, Url,
+    http::{HeaderValue, Request, StatusCode},
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::UI::ViewManagement::{UIColorType, UISettings};
+use windows::Wdk::System::SystemServices::RtlGetVersion;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Globalization::GetUserDefaultLocaleName;
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject,
+};
+use windows::Win32::Networking::WinHttp::{
+    URL_COMPONENTS, WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
+    WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1,
+    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
+    WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
+    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_DIB;
+use windows::Win32::System::SystemInformation::{GetLocalTime, OSVERSIONINFOW};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, PROCESS_PER_MONITOR_DPI_AWARE, SetProcessDpiAwareness,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, CreateIconIndirect, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
+    IsIconic, PostMessageW, SM_CXICON, SM_CXSMICON, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    USER_DEFAULT_SCREEN_DPI, WM_SETICON, WM_USER,
+};
+use windows::core::{BOOL, HSTRING, Owned, PCWSTR, PWSTR, w};
+
+use crate::ui::icon;
+
+pub const UI_FONT: &str = "Microsoft YaHei UI";
+pub const MONO_FONT: &str = "Consolas";
+
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// GPUI 不设置 DPI 感知；使用 SetProcessDpiAwareness 以兼容 Windows Server 2016 (1607)。
+pub fn enable_dpi_awareness() {
+    let _ = unsafe { SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) };
+}
+
+const WM_GPUI_UI_SCALE_CHANGED: u32 = WM_USER + 12;
+
+/// 启动窗口前写入初始缩放编码，使首帧即按用户设置的缩放度创建。
+pub fn set_initial_ui_scale_spec(code: u32) {
+    // 仅在 main() 单线程启动早期调用
+    unsafe {
+        std::env::set_var("PLUME_UI_SCALE_SPEC", code.to_string());
+    }
+}
+
+/// 异步通知运行中的窗口实时切换 UI 缩放度（使用 PostMessageW 避免与 GPUI 上下文重入）。
+pub fn apply_window_ui_scale(window: &Window, code: u32) {
+    let Some(hwnd) = hwnd(window) else { return };
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_GPUI_UI_SCALE_CHANGED, WPARAM(code as usize), LPARAM(0)) };
+}
+
+/// 读取当前窗口所在显示器的原生操作系统缩放倍率（例如 1.0 / 1.25 / 1.5 / 2.0）。
+pub fn window_os_scale_factor(window: &Window) -> f32 {
+    let Some(hwnd) = hwnd(window) else {
+        return window.scale_factor();
+    };
+    let dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
+    if dpi > 0.0 {
+        dpi / USER_DEFAULT_SCREEN_DPI as f32
+    } else {
+        window.scale_factor()
+    }
+}
+
+pub fn window_hwnd(window: &Window) -> Option<HWND> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut c_void)),
+        _ => None,
+    }
+}
+
+fn hwnd(window: &Window) -> Option<HWND> {
+    window_hwnd(window)
+}
+
+/// 系统内部版本号；RtlGetVersion 不受程序清单影响，读到的是真实版本。
+fn build_number() -> u32 {
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(|| {
+        let mut version = OSVERSIONINFOW {
+            dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        if unsafe { RtlGetVersion(&mut version) }.is_ok() {
+            version.dwBuildNumber
+        } else {
+            0
+        }
+    })
+}
+
+/// Windows 11 22H2（build ≥ 22621）启用 MicaAlt 毛玻璃；旧系统（Win10 / Server 2016/2019）返回 None 使用纯色。
+pub fn backdrop() -> Option<WindowBackgroundAppearance> {
+    (build_number() >= 22621).then_some(WindowBackgroundAppearance::MicaAltBackdrop)
+}
+
+/// Mica 深浅跟随窗口的深色标记。当插件主题与系统主题不一致时，需主动重设 `DWMWA_USE_IMMERSIVE_DARK_MODE`。
+pub fn set_dark_frame(window: &Window, dark: bool) {
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    let value = BOOL::from(dark);
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &value as *const BOOL as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        )
+    };
+}
+
+/// 暂不使用：当前强调色固定 #006CCA，保留以便后续需要。
+#[allow(dead_code)]
+pub fn accent_color(dark: bool) -> Option<u32> {
+    let kind = if dark {
+        UIColorType::AccentLight2
+    } else {
+        UIColorType::AccentDark1
+    };
+    let color = UISettings::new().ok()?.GetColorValue(kind).ok()?;
+    Some(u32::from_be_bytes([0, color.R, color.G, color.B]))
+}
+
+fn create_icon(size: i32) -> Option<HICON> {
+    let mut pixmap = icon::render(size as u32)?;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size,
+            biHeight: -size,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let mut bits = std::ptr::null_mut();
+        let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let target = std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixmap.data().len());
+        for (target, pixel) in target.chunks_exact_mut(4).zip(pixmap.pixels_mut()) {
+            let c = pixel.demultiply();
+            target.copy_from_slice(&[c.blue(), c.green(), c.red(), c.alpha()]);
+        }
+        let mask = CreateBitmap(size, size, 1, 1, None);
+        let icon = CreateIconIndirect(&ICONINFO {
+            fIcon: BOOL::from(true),
+            hbmMask: mask,
+            hbmColor: color,
+            ..Default::default()
+        });
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+        icon.ok()
+    }
+}
+
+fn window_icons() -> (isize, isize) {
+    static ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+    *ICONS.get_or_init(|| {
+        let load = |metric| {
+            create_icon(unsafe { GetSystemMetrics(metric) }).map_or(0, |icon| icon.0 as isize)
+        };
+        (load(SM_CXSMICON), load(SM_CXICON))
+    })
+}
+
+pub fn set_window_icon(window: &Window) {
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    let (small, big) = window_icons();
+    for (kind, icon) in [(ICON_SMALL, small), (ICON_BIG, big)] {
+        if icon != 0 {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_SETICON, WPARAM(kind as usize), LPARAM(icon)) };
+        }
+    }
+}
+
+pub fn local_ymd() -> (u16, u16, u16) {
+    let time = unsafe { GetLocalTime() };
+    (time.wYear, time.wMonth, time.wDay)
+}
+
+pub fn system_locale() -> crate::ui::i18n::Locale {
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
+    if len > 0 {
+        let name = String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]);
+        return crate::ui::i18n::Locale::from_host(&name);
+    }
+    crate::ui::i18n::Locale::Chinese
+}
+
+pub fn bring_window_to_front(window: &Window) {
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn now_string() -> String {
+    let time = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
+    )
+}
+
+pub fn timestamp_slug() -> String {
+    let time = unsafe { GetLocalTime() };
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
+        time.wYear,
+        time.wMonth,
+        time.wDay,
+        time.wHour,
+        time.wMinute,
+        time.wSecond,
+        time.wMilliseconds
+    )
+}
+
+// ============================================================================
+// 原生 Windows 双格式图片剪贴板写入（同时写入 PNG 与 CF_DIB，兼容微信/QQ/Word/画图/浏览器）
+// ============================================================================
+
+struct ClipboardGuard;
+
+impl ClipboardGuard {
+    fn open() -> anyhow::Result<Self> {
+        unsafe { OpenClipboard(None) }.context("OpenClipboard failed")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+fn set_clipboard_bytes(data: &[u8], format: u32) -> anyhow::Result<()> {
+    unsafe {
+        let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE, data.len())?);
+        let ptr = GlobalLock(*global);
+        if ptr.is_null() {
+            bail!("GlobalLock returned null");
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
+        let _ = GlobalUnlock(*global);
+        SetClipboardData(format, Some(HANDLE(global.0)))?;
+        // SetClipboardData 成功后由系统接管内存所有权
+        std::mem::forget(global);
+    }
+    Ok(())
+}
+
+fn png_clipboard_format() -> u32 {
+    static FMT: OnceLock<u32> = OnceLock::new();
+    *FMT.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("PNG")) })
+}
+
+/// 将图片同时以 `PNG` 与标准 `CF_DIB`（32 位自底向上，透明区域合成白底）写入 Windows 剪贴板。
+pub fn write_image_to_clipboard(
+    png_bytes: &[u8],
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> anyhow::Result<()> {
+    if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+        bail!("invalid image dimensions for clipboard");
+    }
+
+    let header = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: width as i32,
+        biHeight: height as i32, // 正值 = 自底向上，CF_DIB 通用兼容性最佳
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: width.saturating_mul(height).saturating_mul(4),
+        ..Default::default()
+    };
+    let header_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&header as *const BITMAPINFOHEADER).cast::<u8>(),
+            size_of::<BITMAPINFOHEADER>(),
+        )
+    };
+
+    let row_bytes = (width as usize) * 4;
+    let mut dib = Vec::with_capacity(header_bytes.len() + row_bytes * (height as usize));
+    dib.extend_from_slice(header_bytes);
+    for y in (0..height as usize).rev() {
+        let row_start = y * row_bytes;
+        let row = &rgba[row_start..row_start + row_bytes];
+        for px in row.chunks_exact(4) {
+            let a = u16::from(px[3]);
+            let inv = 255 - a;
+            // 透明像素与白底混合，避免画图/微信/Word 等忽略 Alpha 时出现黑底
+            let r = ((u16::from(px[0]) * a + 255 * inv) / 255) as u8;
+            let g = ((u16::from(px[1]) * a + 255 * inv) / 255) as u8;
+            let b = ((u16::from(px[2]) * a + 255 * inv) / 255) as u8;
+            dib.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+
+    let _guard = ClipboardGuard::open()?;
+    unsafe { EmptyClipboard() }.context("EmptyClipboard failed")?;
+    let png_fmt = png_clipboard_format();
+    if png_fmt != 0 && !png_bytes.is_empty() {
+        let _ = set_clipboard_bytes(png_bytes, png_fmt);
+    }
+    set_clipboard_bytes(&dib, CF_DIB.0 as u32)?;
+    Ok(())
+}
+
+// ============================================================================
+// 原生 WinHTTP 客户端（用于加载远程 HTTP/HTTPS 图片资源，兼容代理与 TLS 1.2/1.3）
+// ============================================================================
+
+struct WinHttpHandle(*mut c_void);
+
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+}
+
+/// 将 URL 路径与查询中的空格及非 ASCII UTF-8 字符安全编码，保留已编码的 `%XX` 与标准保留字符。
+pub fn sanitize_url_for_winhttp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len() + 16);
+    for b in trimmed.bytes() {
+        if b > 0x20 && b < 0x7F && !matches!(b, b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn crack_url(url: &str) -> anyhow::Result<(bool, String, u16, String)> {
+    let sanitized = sanitize_url_for_winhttp(url);
+    let url_wide: Vec<u16> = sanitized.encode_utf16().collect();
+    let mut host_buf = vec![0u16; 512];
+    let mut path_buf = vec![0u16; 4096];
+    let mut extra_buf = vec![0u16; 4096];
+    let mut comps = URL_COMPONENTS {
+        dwStructSize: size_of::<URL_COMPONENTS>() as u32,
+        lpszHostName: PWSTR(host_buf.as_mut_ptr()),
+        dwHostNameLength: host_buf.len() as u32,
+        lpszUrlPath: PWSTR(path_buf.as_mut_ptr()),
+        dwUrlPathLength: path_buf.len() as u32,
+        lpszExtraInfo: PWSTR(extra_buf.as_mut_ptr()),
+        dwExtraInfoLength: extra_buf.len() as u32,
+        ..Default::default()
+    };
+
+    unsafe { WinHttpCrackUrl(&url_wide, 0, &mut comps) }
+        .with_context(|| format!("WinHttpCrackUrl failed for {url}"))?;
+
+    let host = String::from_utf16_lossy(&host_buf[..comps.dwHostNameLength as usize]);
+    let mut path_and_query = String::from_utf16_lossy(&path_buf[..comps.dwUrlPathLength as usize]);
+    if comps.dwExtraInfoLength > 0 {
+        path_and_query.push_str(&String::from_utf16_lossy(
+            &extra_buf[..comps.dwExtraInfoLength as usize],
+        ));
+    }
+    if path_and_query.is_empty() {
+        path_and_query.push('/');
+    }
+    let is_https = comps.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS;
+    let port = comps.nPort;
+    Ok((is_https, host, port, path_and_query))
+}
+
+fn fetch_with_winhttp_once(
+    url: &str,
+    method: &str,
+    access_type: WINHTTP_ACCESS_TYPE,
+    force_legacy_tls12: bool,
+) -> anyhow::Result<(u16, Option<String>, Vec<u8>)> {
+    let (is_https, host, port, path_and_query) = crack_url(url)?;
+
+    let agent = HSTRING::from(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    );
+    let mut session_raw = unsafe {
+        WinHttpOpen(&agent, access_type, PCWSTR::null(), PCWSTR::null(), 0)
+    };
+    if session_raw.is_null() && access_type == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY {
+        session_raw = unsafe {
+            WinHttpOpen(
+                &agent,
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        };
+    }
+    if session_raw.is_null() {
+        bail!("WinHttpOpen failed");
+    }
+    let session = WinHttpHandle(session_raw);
+    let _ = unsafe { WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 25_000) };
+
+    // 优先使用系统默认安全协议（Win10/11 自动协商 TLS 1.3 + TLS 1.2）；
+    // 仅在旧版 Windows Server 2016 握手失败重试时才显式指定 TLS 1.0~1.2。
+    if force_legacy_tls12 {
+        let tls_protocols: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1
+            | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1
+            | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        let _ = unsafe {
+            WinHttpSetOption(
+                Some(session.0),
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                Some(&tls_protocols.to_le_bytes()),
+            )
+        };
+    }
+
+    // 启用 gzip/deflate 自动解压
+    let decomp: u32 = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+    let _ = unsafe {
+        WinHttpSetOption(
+            Some(session.0),
+            WINHTTP_OPTION_DECOMPRESSION,
+            Some(&decomp.to_le_bytes()),
+        )
+    };
+
+    let host_h = HSTRING::from(host);
+    let conn_raw = unsafe { WinHttpConnect(session.0, &host_h, port, 0) };
+    if conn_raw.is_null() {
+        bail!("WinHttpConnect failed for {url}");
+    }
+    let conn = WinHttpHandle(conn_raw);
+
+    let verb_h = HSTRING::from(method);
+    let path_h = HSTRING::from(path_and_query);
+    let flags = if is_https {
+        WINHTTP_FLAG_SECURE
+    } else {
+        WINHTTP_OPEN_REQUEST_FLAGS(0)
+    };
+    let req_raw = unsafe {
+        WinHttpOpenRequest(
+            conn.0,
+            &verb_h,
+            &path_h,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        )
+    };
+    if req_raw.is_null() {
+        bail!("WinHttpOpenRequest failed for {url}");
+    }
+    let req = WinHttpHandle(req_raw);
+
+    let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    let _ = unsafe {
+        WinHttpSetOption(
+            Some(req.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&redirect_policy.to_le_bytes()),
+        )
+    };
+
+    let accept_header: Vec<u16> =
+        "Accept: image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.9,*/*;q=0.8\r\n"
+            .encode_utf16()
+            .collect();
+    let _ = unsafe {
+        WinHttpAddRequestHeaders(
+            req.0,
+            &accept_header,
+            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+        )
+    };
+
+    unsafe { WinHttpSendRequest(req.0, None, None, 0, 0, 0) }
+        .with_context(|| format!("WinHttpSendRequest failed for {url}"))?;
+
+    unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }
+        .with_context(|| format!("WinHttpReceiveResponse failed for {url}"))?;
+
+    let mut status_code: u32 = 200;
+    let mut status_len = size_of::<u32>() as u32;
+    let _ = unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+    };
+
+    let mut ct_buf = [0u16; 256];
+    let mut ct_len = (ct_buf.len() * size_of::<u16>()) as u32;
+    let content_type = unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_TYPE,
+            PCWSTR::null(),
+            Some(ct_buf.as_mut_ptr().cast()),
+            &mut ct_len,
+            std::ptr::null_mut(),
+        )
+    }
+    .ok()
+    .map(|_| {
+        let units = (ct_len as usize) / 2;
+        String::from_utf16_lossy(&ct_buf[..units.min(ct_buf.len())])
+            .trim_end_matches('\0')
+            .to_string()
+    });
+
+    let mut body = Vec::new();
+    loop {
+        let mut available: u32 = 0;
+        unsafe { WinHttpQueryDataAvailable(req.0, &mut available) }
+            .with_context(|| format!("WinHttpQueryDataAvailable failed for {url}"))?;
+        if available == 0 {
+            break;
+        }
+        let chunk_len = (available as usize).min(64 * 1024);
+        if body.len() + chunk_len > MAX_RESPONSE_BYTES {
+            bail!("response exceeds 32 MB limit for {url}");
+        }
+        let start = body.len();
+        body.resize(start + chunk_len, 0);
+        let mut read: u32 = 0;
+        unsafe {
+            WinHttpReadData(
+                req.0,
+                body[start..].as_mut_ptr().cast(),
+                chunk_len as u32,
+                &mut read,
+            )
+        }
+        .with_context(|| format!("WinHttpReadData failed for {url}"))?;
+        body.truncate(start + read as usize);
+        if read == 0 {
+            break;
+        }
+    }
+
+    Ok((status_code as u16, content_type, body))
+}
+
+/// 发起 HTTP/HTTPS 请求，自动处理系统代理回退与 TLS 1.3 / 1.2 兼容回退。
+pub fn fetch_url_bytes(url: &str, method: &str) -> anyhow::Result<(u16, Option<String>, Vec<u8>)> {
+    let first = fetch_with_winhttp_once(url, method, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, false);
+    if first.is_ok() {
+        return first;
+    }
+    // 若系统自动代理/PAC 失败，回退直连重试
+    if let Ok(ok) = fetch_with_winhttp_once(url, method, WINHTTP_ACCESS_TYPE_NO_PROXY, false) {
+        return Ok(ok);
+    }
+    // 若是 HTTPS 且在老旧 Windows Server 2016 上默认未开 TLS 1.2，显式启用 TLS 1.2 重试
+    if url.trim().starts_with("https://") {
+        if let Ok(ok) =
+            fetch_with_winhttp_once(url, method, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, true)
+        {
+            return Ok(ok);
+        }
+        if let Ok(ok) = fetch_with_winhttp_once(url, method, WINHTTP_ACCESS_TYPE_NO_PROXY, true) {
+            return Ok(ok);
+        }
+    }
+    first
+}
+
+pub struct WinHttpClient {
+    user_agent: HeaderValue,
+}
+
+impl WinHttpClient {
+    pub fn new() -> Self {
+        Self {
+            user_agent: HeaderValue::from_static("Plume/0.3"),
+        }
+    }
+}
+
+impl HttpClient for WinHttpClient {
+    fn user_agent(&self) -> Option<&HeaderValue> {
+        Some(&self.user_agent)
+    }
+
+    fn proxy(&self) -> Option<&Url> {
+        None
+    }
+
+    fn send(
+        &self,
+        req: Request<AsyncBody>,
+    ) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
+        let url = req.uri().to_string();
+        let method = req.method().as_str().to_string();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = fetch_url_bytes(&url, &method).and_then(|(status, ct, bytes)| {
+                let mut builder = Response::builder()
+                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK));
+                if let Some(ct) = ct {
+                    if let Ok(hv) = HeaderValue::from_str(&ct) {
+                        builder = builder.header("content-type", hv);
+                    }
+                }
+                builder
+                    .body(AsyncBody::from_bytes(Bytes::from(bytes)))
+                    .map_err(anyhow::Error::from)
+            });
+            let _ = tx.send(result);
+        });
+        async move { rx.await.map_err(|_| anyhow::anyhow!("HTTP worker dropped"))? }.boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winhttp_crack_url_parses_https_and_query() {
+        let (https, host, port, path) =
+            crack_url("https://img.example.com/img/windows/2026/09/shot.png?v=1").unwrap();
+        assert!(https);
+        assert_eq!(host, "img.example.com");
+        assert_eq!(port, 443);
+        assert_eq!(path, "/img/windows/2026/09/shot.png?v=1");
+    }
+
+    #[test]
+    fn sanitize_url_encodes_spaces_and_cjk_preserving_existing_escapes() {
+        let out = sanitize_url_for_winhttp("https://example.com/my shot/截图%201.png?a=1&b=2");
+        assert_eq!(
+            out,
+            "https://example.com/my%20shot/%E6%88%AA%E5%9B%BE%201.png?a=1&b=2"
+        );
+    }
+}
+
+/// 把文件或文件夹移到回收站（可以从回收站恢复），不弹系统确认框和进度框。
+pub fn move_to_recycle_bin(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+        SHFILEOPSTRUCTW, SHFileOperationW,
+    };
+    // pFrom 是以两个 NUL 结尾的路径列表
+    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+    from.extend([0, 0]);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        // 放不进回收站（网络盘、部分移动盘）时系统会先问是否永久删除，不会悄悄删掉
+        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0 | FOF_WANTNUKEWARNING.0)
+            as u16,
+        ..Default::default()
+    };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 || op.fAnyOperationsAborted.as_bool() {
+        return Err(std::io::Error::other(format!("SHFileOperation failed: {code:#x}")));
+    }
+    Ok(())
+}
+
+/// 在资源管理器里打开所在文件夹并选中它。
+pub fn reveal_in_explorer(path: &std::path::Path) {
+    use std::os::windows::process::CommandExt as _;
+    let _ = std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn();
+}
+
+/// 在资源管理器中直接打开指定目录（目录尚不存在时自动创建）。
+pub fn open_folder_in_explorer(path: &std::path::Path) {
+    let _ = std::fs::create_dir_all(path);
+    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+}

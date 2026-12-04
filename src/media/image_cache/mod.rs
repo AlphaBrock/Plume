@@ -1,0 +1,493 @@
+//! 统一异步图片加载与缓存管线（支持远程 HTTP/HTTPS、相对/绝对本地路径、`file://`、`data:`、SVG 2× 光栅化）：
+//! - 远程图片与大图全部在后台线程加载、解码与落盘缓存（`%APPDATA%/Plume/image-cache/`）
+//! - 内存中同步保留 `Arc<RenderImage>` 与原始 PNG / RGBA 像素，既可供 GPUI 零延迟渲染，也可供 `Ctrl+C` 一键复制真图片到系统剪贴板
+//! - 加载中与加载失败均渲染清晰的矢量提示卡片，彻底告别“图片静默消失”
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use futures::channel::mpsc::UnboundedSender;
+use gpui_kit::RenderImage;
+use resvg::usvg;
+
+use crate::{platform, storage};
+
+const MAX_MEMORY_IMAGES: usize = 160;
+/// 图片解码内存上限（按 BGRA 帧像素体积计）：防止高分辨率图集无限增长。
+const MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_DISK_CACHE_FILES: usize = 200;
+const SYNC_LOCAL_MAX_BYTES: u64 = 256 * 1024;
+/// 光栅图解码尺寸上限：阅读列最宽 984px（普通 704px），1600px 宽即可在 HiDPI 下保持清晰，
+/// 同时将 2400×1425 截图的内存占用从 13MB 压到 5.8MB，且布局显示尺寸完全不变。
+pub(super) const MAX_DECODE_WIDTH: u32 = 1600;
+pub(super) const MAX_DECODE_HEIGHT: u32 = 4096;
+pub(super) const MAX_DECODE_PIXELS: u64 = 1600 * 2048;
+/// 后台并发加载/解码图片线程上限，防止含大量外链图的文档瞬间起几十个 OS 线程。
+const MAX_BG_IMAGE_WORKERS: usize = 6;
+
+/// 解码就绪的图片：仅保留 GPUI 绘制用的 `Arc<RenderImage>`，复制剪贴板时按需转换 RGBA/PNG，
+/// 较旧版同时存 3 份像素拷贝直接节省约 65% CPU 内存并消除解码期 PNG 压缩开销。
+#[derive(Clone)]
+pub struct CachedImage {
+    pub render_image: Arc<RenderImage>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CachedImage {
+    #[inline]
+    pub fn byte_size(&self) -> usize {
+        (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4)
+    }
+
+    /// 按需从 `RenderImage` 的 BGRA 帧提取标准 RGBA 字节（仅在复制图片到剪贴板等低频操作时调用）。
+    pub fn to_rgba(&self) -> Result<Vec<u8>, String> {
+        let bgra = self
+            .render_image
+            .as_bytes(0)
+            .ok_or_else(|| "missing render image frame".to_string())?;
+        let mut rgba = bgra.to_vec();
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        Ok(rgba)
+    }
+
+    /// 按需将当前图像编码为标准 PNG（仅在复制/粘贴转存时调用）。
+    pub fn to_png(&self) -> Result<Vec<u8>, String> {
+        let rgba = self.to_rgba()?;
+        encode_rgba_to_png(&rgba, self.width, self.height)
+    }
+}
+
+/// 待释放的 GPUI GPU `SpriteAtlas` 纹理队列：缓存淘汰 `RenderImage` 时登记，在主线程渲染入口统一调用 `window.drop_image`。
+fn dropped_image_queue() -> &'static Mutex<Vec<Arc<RenderImage>>> {
+    static Q: OnceLock<Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn queue_drop_image(img: Arc<RenderImage>) {
+    if let Ok(mut q) = dropped_image_queue().lock() {
+        q.push(img);
+    }
+}
+
+pub fn drain_dropped_images(window: &mut gpui_kit::Window) {
+    let pending: Vec<Arc<RenderImage>> = match dropped_image_queue().lock() {
+        Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
+        _ => return,
+    };
+    for img in pending {
+        let _ = window.drop_image(img);
+    }
+}
+
+/// 轻量并发限流器：避免同时派生数十个后台图片解码/下载线程。
+fn run_bounded_image_job(job: impl FnOnce() + Send + 'static) {
+    use std::sync::Condvar;
+    static SEM: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+    let sem = SEM.get_or_init(|| (Mutex::new(0), Condvar::new()));
+    std::thread::spawn(move || {
+        {
+            let mut active = sem.0.lock().unwrap_or_else(|e| e.into_inner());
+            while *active >= MAX_BG_IMAGE_WORKERS {
+                active = sem.1.wait(active).unwrap_or_else(|e| e.into_inner());
+            }
+            *active += 1;
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        {
+            let mut active = sem.0.lock().unwrap_or_else(|e| e.into_inner());
+            *active = active.saturating_sub(1);
+            sem.1.notify_one();
+        }
+    });
+}
+
+#[derive(Clone)]
+enum CacheEntry {
+    Loading,
+    /// 重新加载中仍保留上一帧已解码图像，避免图片高度瞬间塌陷为 37px 占位卡而导致文档滚动条莫名上跳。
+    Reloading(Arc<CachedImage>),
+    Ready(Arc<CachedImage>),
+    Failed,
+}
+
+impl CacheEntry {
+    fn image(&self) -> Option<&Arc<CachedImage>> {
+        match self {
+            Self::Ready(img) | Self::Reloading(img) => Some(img),
+            Self::Loading | Self::Failed => None,
+        }
+    }
+
+    fn byte_size(&self) -> usize {
+        self.image().map_or(0, |img| img.byte_size())
+    }
+}
+
+#[derive(Clone)]
+struct StoredEntry {
+    entry: CacheEntry,
+    /// 最近一次被渲染帧引用时的帧代际（用于钉住当前视口工作集，杜绝缓存淘汰-重载死循环）。
+    last_used_gen: u64,
+}
+
+#[derive(Default)]
+struct ImageStore {
+    entries: HashMap<String, StoredEntry>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+    render_gen: u64,
+    disk_pruned: bool,
+}
+
+impl ImageStore {
+    fn begin_render_frame(&mut self) {
+        self.render_gen = self.render_gen.saturating_add(1);
+    }
+
+    fn touch_lru(&mut self, key: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            if pos + 1 < self.order.len() {
+                if let Some(k) = self.order.remove(pos) {
+                    self.order.push_back(k);
+                }
+            }
+        }
+    }
+
+    /// 渲染命中时更新真 LRU 顺序与当前帧代际，保证当前可视区图片永远最新且不会被淘汰。
+    fn touch_entry(&mut self, key: &str) {
+        if let Some(stored) = self.entries.get_mut(key) {
+            stored.last_used_gen = self.render_gen;
+        }
+        self.touch_lru(key);
+    }
+
+    fn insert(&mut self, key: String, entry: CacheEntry) {
+        self.insert_with_budget(key, entry, false, MAX_MEMORY_IMAGES, MAX_MEMORY_BYTES);
+    }
+
+    /// 后台解码完成回填：保留 `Loading`/`Reloading` 登记的最近使用帧代际，
+    /// 若解码期间用户已滚离该区域，该图不会误判为当前帧活跃图而阻挡内存回收。
+    fn insert_completed(&mut self, key: String, entry: CacheEntry) {
+        self.insert_with_budget(key, entry, true, MAX_MEMORY_IMAGES, MAX_MEMORY_BYTES);
+    }
+
+    fn insert_with_budget(
+        &mut self,
+        key: String,
+        entry: CacheEntry,
+        preserve_gen: bool,
+        max_images: usize,
+        max_bytes: usize,
+    ) {
+        let new_bytes = entry.byte_size();
+        let last_used_gen = if preserve_gen {
+            self.entries
+                .get(&key)
+                .map_or(self.render_gen, |prev| prev.last_used_gen)
+        } else {
+            self.render_gen
+        };
+        let stored = StoredEntry {
+            entry,
+            last_used_gen,
+        };
+        if let Some(prev) = self.entries.insert(key.clone(), stored) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.entry.byte_size());
+            if let Some(old_img) = prev.entry.image() {
+                let same_ptr = self
+                    .entries
+                    .get(&key)
+                    .and_then(|s| s.entry.image())
+                    .is_some_and(|cur| Arc::ptr_eq(&cur.render_image, &old_img.render_image));
+                if !same_ptr {
+                    queue_drop_image(old_img.render_image.clone());
+                }
+            }
+            self.touch_lru(&key);
+        } else {
+            self.order.push_back(key);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
+        self.evict_to_budget(max_images, max_bytes);
+    }
+
+    fn is_pinned(&self, last_used_gen: u64) -> bool {
+        // 保留 1 帧宽限窗口（当前帧与上一帧），避免渲染主循环遍历到一半时后台线程误删尚未触摸的同屏图。
+        self.render_gen > 0 && last_used_gen >= self.render_gen.saturating_sub(1)
+    }
+
+    fn evict_to_budget(&mut self, max_images: usize, max_bytes: usize) {
+        // 1. 字节超限时只淘汰非当前帧且确实占用像素内存的条目，绝不淘汰 0 字节的 Loading/Failed
+        //    （避免触发重复下载线程或损坏链接无限重试）或当前视口内图片（杜绝淘汰-重测死循环）。
+        while self.total_bytes > max_bytes && self.order.len() > 1 {
+            let Some(pos) = self.order.iter().position(|k| {
+                self.entries.get(k).is_some_and(|s| {
+                    !self.is_pinned(s.last_used_gen) && s.entry.byte_size() > 0
+                })
+            }) else {
+                break;
+            };
+            self.evict_at(pos);
+        }
+
+        // 2. 条目数超限时只淘汰非当前帧且非加载中的最久未用条目。
+        while self.order.len() > max_images {
+            let Some(pos) = self.order.iter().position(|k| {
+                self.entries.get(k).is_some_and(|s| {
+                    !self.is_pinned(s.last_used_gen)
+                        && !matches!(s.entry, CacheEntry::Loading | CacheEntry::Reloading(_))
+                })
+            }) else {
+                break;
+            };
+            self.evict_at(pos);
+        }
+    }
+
+    fn evict_at(&mut self, pos: usize) {
+        let Some(old) = self.order.remove(pos) else {
+            return;
+        };
+        if let Some(removed) = self.entries.remove(&old) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.entry.byte_size());
+            if let Some(img) = removed.entry.image() {
+                queue_drop_image(img.render_image.clone());
+            }
+        }
+    }
+}
+
+/// 标记编辑器开始新一帧渲染，推进图片缓存活跃帧代际。
+pub fn begin_render_frame() {
+    if let Ok(mut s) = store().lock() {
+        s.begin_render_frame();
+    }
+}
+
+fn store() -> &'static Mutex<ImageStore> {
+    static STORE: OnceLock<Mutex<ImageStore>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(ImageStore::default()))
+}
+
+fn refresh_channel() -> &'static Mutex<Option<UnboundedSender<()>>> {
+    static TX: OnceLock<Mutex<Option<UnboundedSender<()>>>> = OnceLock::new();
+    TX.get_or_init(|| Mutex::new(None))
+}
+
+/// 注册工作区 UI 刷新通知通道：后台图片或图表完成解码后立即唤醒主线程重绘。
+pub fn register_refresh_sender(tx: UnboundedSender<()>) {
+    if let Ok(mut slot) = refresh_channel().lock() {
+        *slot = Some(tx);
+    }
+}
+
+/// 每次异步内容（图片、Mermaid、公式）出图后加一。含这类内容的块量过的高度跟着失效。
+static REFRESH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn refresh_epoch() -> u64 {
+    REFRESH_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn notify_ui_refresh() {
+    REFRESH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(slot) = refresh_channel().lock() {
+        if let Some(tx) = slot.as_ref() {
+            let _ = tx.unbounded_send(());
+        }
+    }
+}
+
+pub fn system_fontdb() -> &'static Arc<usvg::fontdb::Database> {
+    static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        db.set_sans_serif_family(platform::UI_FONT);
+        Arc::new(db)
+    })
+}
+
+/// 稳定的 64 位 FNV-1a 哈希（跨进程/跨版本一致，适合磁盘缓存文件名）。
+pub fn fnv1a_64(parts: &[&[u8]]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in parts {
+        for &b in *part {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// 完整 UTF-8 百分号解码（兼容中文文件名 `%E6%88%AA%E5%9B%BE.png` 与 `%20` 空格）。
+pub fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn normalize_uri(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        format!("https://{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn is_remote_uri(uri: &str) -> bool {
+    uri.starts_with("http://") || uri.starts_with("https://")
+}
+
+/// 解析本地图片路径：支持 `file:///C:/...`、`file://C:/...`、UTF-8 `%XX` 编码、绝对路径以及相对当前文档目录的路径。
+pub fn resolve_local_image_path(raw_uri: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
+    let norm = normalize_uri(raw_uri);
+    if norm.is_empty() || is_remote_uri(&norm) || norm.starts_with("data:") {
+        return None;
+    }
+
+    let decoded = percent_decode_utf8(&norm);
+    // 去掉本地路径末尾可能误带的 ?query 或 #hash
+    let clean = decoded
+        .split_once('#')
+        .map_or(decoded.as_str(), |(p, _)| p);
+    let clean = clean.split_once('?').map_or(clean, |(p, _)| p);
+
+    let stripped_file = clean
+        .strip_prefix("file:///")
+        .or_else(|| clean.strip_prefix("file://localhost/"))
+        .or_else(|| clean.strip_prefix("file://"));
+
+    if let Some(file_part) = stripped_file {
+        let candidate = PathBuf::from(file_part);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        // 处理 Windows 上 `file:///C:/...` 被额外保留前导 `/` 的情况
+        if let Some(win_path) = file_part.strip_prefix('/') {
+            let c2 = PathBuf::from(win_path);
+            if c2.is_file() {
+                return Some(c2);
+            }
+        }
+    }
+
+    let candidate = PathBuf::from(clean);
+    if candidate.is_absolute() && candidate.is_file() {
+        return Some(candidate);
+    }
+
+    if let Some(dir) = base_dir {
+        let joined = dir.join(clean);
+        if joined.is_file() {
+            return Some(joined);
+        }
+        let native = clean.replace('/', std::path::MAIN_SEPARATOR_STR);
+        let joined_native = dir.join(native);
+        if joined_native.is_file() {
+            return Some(joined_native);
+        }
+    }
+    None
+}
+
+/// 纯字符串缓存键：渲染热路径命中时不触发 `Path::is_file()` 系统调用。
+fn cache_key_for(norm_uri: &str, base_dir: Option<&Path>) -> String {
+    if is_remote_uri(norm_uri) || norm_uri.starts_with("data:") {
+        norm_uri.to_string()
+    } else if let Some(dir) = base_dir {
+        format!("rel:{}|{}", dir.to_string_lossy().to_lowercase(), norm_uri)
+    } else {
+        format!("raw:{}", norm_uri.to_lowercase())
+    }
+}
+
+fn disk_cache_dir() -> Option<PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = storage::data_dir()?.join("image-cache");
+        let _ = std::fs::create_dir_all(&dir);
+        Some(dir)
+    })
+    .clone()
+}
+
+fn disk_cache_path(url: &str) -> Option<PathBuf> {
+    let hash = fnv1a_64(&[b"img-v1", url.as_bytes()]);
+    Some(disk_cache_dir()?.join(format!("{hash:016x}.bin")))
+}
+
+fn write_disk_cache(url: &str, bytes: &[u8]) {
+    let Some(path) = disk_cache_path(url) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("{}.part", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    let should_prune = store()
+        .lock()
+        .map(|mut s| !std::mem::replace(&mut s.disk_pruned, true))
+        .unwrap_or(false);
+    if should_prune {
+        if let Some(dir) = disk_cache_dir() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut files: Vec<_> = entries
+                    .flatten()
+                    .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+                    .collect();
+                if files.len() > MAX_DISK_CACHE_FILES {
+                    files.sort();
+                    let drop_n = files.len() - MAX_DISK_CACHE_FILES * 3 / 4;
+                    for (_, p) in &files[..drop_n] {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+mod decode;
+mod fetch;
+
+pub use decode::{decode_image_bytes, encode_rgba_to_png, rasterize_svg_bytes};
+pub use fetch::{
+    get_cached_image, invalidate_image, load_image_blocking, resolve_image_source,
+    seed_cached_image,
+};

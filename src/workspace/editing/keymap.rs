@@ -1,0 +1,575 @@
+//! 全局与 WYSIWYG 模式快捷键分发（`on_key_down`）。
+
+use super::super::*;
+
+gpui_kit::actions!(plume, [EditorTab, EditorShiftTab]);
+
+/// 工作区的按键上下文。gpui-base 的 Root 把 Tab 绑成了“焦点切到下一个控件”，按键绑定又先于
+/// `on_key_down` 执行，编辑区就收不到 Tab；在更深一层的上下文里把 Tab 绑回编辑区自己处理。
+pub(crate) const KEY_CONTEXT: &str = "MarkdownWorkspace";
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        gpui_kit::KeyBinding::new("tab", EditorTab, Some(KEY_CONTEXT)),
+        gpui_kit::KeyBinding::new("shift-tab", EditorShiftTab, Some(KEY_CONTEXT)),
+    ]);
+}
+
+impl MarkdownWorkspace {
+    /// Tab / Shift+Tab：焦点在编辑区时交给编辑区（列表缩进、表格换格、代码块缩进、菜单选中），
+    /// 在侧栏输入框等别处时照常切换焦点
+    pub(in crate::workspace) fn on_editor_tab(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        let Ok(keystroke) = Keystroke::parse(if shift { "shift-tab" } else { "tab" }) else {
+            cx.propagate();
+            return;
+        };
+        let event = KeyDownEvent { keystroke, is_held: false, prefer_character_input: false };
+        self.on_key_down(&event, window, cx);
+    }
+
+    pub(in crate::workspace) fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let shift = event.keystroke.modifiers.shift;
+        let alt = event.keystroke.modifiers.alt;
+
+        if self.command_palette.is_some() {
+            if key == "escape" || (ctrl && key == "p") {
+                self.close_command_palette(true, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if key == "escape" && (self.emoji_picker.is_some() || self.block_menu.is_some()) {
+            self.emoji_picker = None;
+            self.block_menu = None;
+            window.focus(&self.focus_handle, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if key == "escape" && self.playing_video_id.is_some() {
+            self.stop_inline_video();
+            window.focus(&self.focus_handle, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        // ``` 围栏语言自动补全菜单打开时优先接管上下方向键、回车、Tab 与 Esc
+        if let Some(fence) = &self.fence_menu {
+            let matches = lang::filter_languages(&fence.query);
+            match key {
+                "escape" => {
+                    self.fence_menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "up" if !matches.is_empty() => {
+                    if let Some(f) = &mut self.fence_menu {
+                        f.selected = if f.selected == 0 {
+                            matches.len() - 1
+                        } else {
+                            f.selected - 1
+                        };
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" if !matches.is_empty() => {
+                    if let Some(f) = &mut self.fence_menu {
+                        f.selected = (f.selected + 1) % matches.len();
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" | "tab" => {
+                    let chosen = if !matches.is_empty() {
+                        let sel = self
+                            .fence_menu
+                            .as_ref()
+                            .map_or(0, |f| f.selected.min(matches.len() - 1));
+                        matches[sel].token.to_string()
+                    } else {
+                        self.fence_menu
+                            .as_ref()
+                            .map(|f| f.query.clone())
+                            .unwrap_or_default()
+                    };
+                    self.apply_fence_language(chosen, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // `/` 斜杠菜单打开时优先接管方向键（支持顶部 6 列基础网格 2D 导航）、回车与 Esc
+        if self.slash_menu.is_some() {
+            let locale = Self::locale(cx);
+            let matches = self.filtered_slash_indices(locale);
+            let is_grid_mode = self
+                .slash_menu
+                .as_ref()
+                .is_some_and(|s| s.query.trim().is_empty());
+            let grid_len = if is_grid_mode {
+                SLASH_GRID_INDICES.len()
+            } else {
+                0
+            };
+            match key {
+                "escape" => {
+                    self.slash_menu = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "left" if is_grid_mode && !matches.is_empty() => {
+                    if let Some(s) = &mut self.slash_menu {
+                        if s.selected < grid_len {
+                            s.selected = if s.selected == 0 {
+                                grid_len - 1
+                            } else {
+                                s.selected - 1
+                            };
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+                "right" if is_grid_mode && !matches.is_empty() => {
+                    if let Some(s) = &mut self.slash_menu {
+                        if s.selected < grid_len {
+                            s.selected = (s.selected + 1) % grid_len;
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+                "up" if !matches.is_empty() => {
+                    if let Some(s) = &mut self.slash_menu {
+                        if is_grid_mode && s.selected < grid_len {
+                            if s.selected >= SLASH_GRID_COLS {
+                                s.selected -= SLASH_GRID_COLS;
+                            } else {
+                                s.selected = matches.len() - 1;
+                            }
+                        } else if is_grid_mode && s.selected == grid_len {
+                            s.selected = grid_len.saturating_sub(1);
+                        } else {
+                            s.selected = if s.selected == 0 {
+                                matches.len() - 1
+                            } else {
+                                s.selected - 1
+                            };
+                        }
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" if !matches.is_empty() => {
+                    if let Some(s) = &mut self.slash_menu {
+                        if is_grid_mode && s.selected < grid_len {
+                            if s.selected + SLASH_GRID_COLS < grid_len {
+                                s.selected += SLASH_GRID_COLS;
+                            } else if grid_len < matches.len() {
+                                s.selected = grid_len;
+                            } else {
+                                s.selected = s.selected % SLASH_GRID_COLS;
+                            }
+                        } else {
+                            s.selected = (s.selected + 1) % matches.len();
+                        }
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" | "tab" if !matches.is_empty() => {
+                    let sel = self.slash_menu.as_ref().map_or(0, |s| s.selected);
+                    if let Some(&spec_idx) = matches.get(sel) {
+                        self.execute_slash_kind(SLASH_SPECS[spec_idx].kind, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match key {
+            "f8" if !self.show_home => {
+                self.prefs.focus_mode = !self.prefs.focus_mode;
+                storage::save_prefs(&self.prefs);
+                cx.notify();
+                return;
+            }
+            "f9" if !self.show_home => {
+                self.prefs.typewriter_mode = !self.prefs.typewriter_mode;
+                storage::save_prefs(&self.prefs);
+                self.ensure_caret_visible();
+                cx.notify();
+                return;
+            }
+            "escape" => {
+                if self.show_home
+                    && (self.home_search_open || !self.home_search_input.read(cx).value().is_empty())
+                {
+                    self.close_home_search(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.find_open {
+                    self.find_open = false;
+                    self.search_hits.clear();
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                    return;
+                }
+                if let Some(head) = self.head_pos().filter(|_| self.cross_selection().is_some()) {
+                    self.place_caret(head.leaf, Caret::new(head.offset), false);
+                    cx.notify();
+                    return;
+                }
+                if self.selected_image.is_some()
+                    || self.editing_mermaid_id.is_some()
+                    || self.editing_code_lang_id.is_some()
+                    || self.table_resize_block_id.is_some()
+                {
+                    self.selected_image = None;
+                    self.editing_mermaid_id = None;
+                    self.editing_code_lang_id = None;
+                    self.table_resize_block_id = None;
+                    self.table_resize_hover = None;
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                    return;
+                }
+                if self.shortcuts_open {
+                    self.set_shortcuts_open(false, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.show_home && self.home_settings_open {
+                    self.close_settings_page(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        if ctrl {
+            match key {
+                "p" => {
+                    self.open_command_palette(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "," => {
+                    self.open_settings_page(None, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "s" if !self.show_home => {
+                    self.save_file(shift, false, window, cx);
+                    return;
+                }
+                "o" if shift => {
+                    self.open_folder_dialog(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "o" => {
+                    self.open_file_dialog(window, cx);
+                    return;
+                }
+                "n" => {
+                    self.new_file_immediate(window, cx);
+                    return;
+                }
+                // 恢复刚关闭的文件标签（Ctrl+Shift+T）
+                "t" if shift => {
+                    self.reopen_closed_tab(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                // 标签：Ctrl+W 关闭，Ctrl+Tab / Ctrl+PageDown 下一个，Ctrl+Shift+Tab / Ctrl+PageUp 上一个
+                "w" if !self.show_home => {
+                    let ix = self.active_tab;
+                    self.close_tab(ix, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "tab" => {
+                    self.cycle_tab(!shift, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "pagedown" | "pageup" => {
+                    self.cycle_tab(key == "pagedown", window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                // 聚焦侧边栏文件树（Ctrl+Shift+E）
+                "e" if shift && !alt && !self.show_home => {
+                    self.focus_file_tree(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "\\" if !self.show_home => {
+                    let next = !self.prefs.sidebar_open;
+                    self.set_sidebar_open(next, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                // 切换右侧快捷键速查面板（兼容 Ctrl+Shift+/ 与 Ctrl+?）
+                "/" | "?" if shift && !alt => {
+                    let next = !self.shortcuts_open;
+                    self.set_shortcuts_open(next, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "/" if !self.show_home => {
+                    let next = if self.mode == EditorViewMode::SourceCode {
+                        EditorViewMode::Wysiwyg
+                    } else {
+                        EditorViewMode::SourceCode
+                    };
+                    self.set_mode(next, window, cx);
+                    return;
+                }
+                "t" if !self.show_home => {
+                    self.open_table_dialog(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "f" if self.show_home && !self.home_settings_open => {
+                    self.open_home_search(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "f" if !self.show_home => {
+                    self.open_find_panel(false, window, cx);
+                    return;
+                }
+                "h" if !self.show_home => {
+                    self.open_find_panel(true, window, cx);
+                    return;
+                }
+                "b" if !self.show_home => {
+                    self.apply_inline_format(InlineFormat::Bold, window, cx);
+                    return;
+                }
+                "i" if !self.show_home => {
+                    self.apply_inline_format(InlineFormat::Italic, window, cx);
+                    return;
+                }
+                "`" if !self.show_home => {
+                    self.apply_inline_format(InlineFormat::Code, window, cx);
+                    return;
+                }
+                "k" if !self.show_home => {
+                    self.open_link_dialog(window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if self.show_home {
+            return;
+        }
+
+        // Alt+1..8 直达对应标签，Alt+9 直达最后一个标签（Ctrl+0..6 留给设置标题级别）
+        if alt && !ctrl && !shift {
+            if let Some(n @ 1..=9) = key.parse::<usize>().ok() {
+                let target = if n == 9 { self.tabs.len().saturating_sub(1) } else { n - 1 };
+                if target < self.tabs.len() {
+                    self.switch_tab(target, window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if alt && shift && key == "5" {
+            self.apply_inline_format(InlineFormat::Strikethrough, window, cx);
+            return;
+        }
+
+        // 源码模式下 Ctrl+V 若剪贴板为截图或本地图片/视频文件，自动缓存并插入对应 Markdown / <video> 语法
+        if self.mode == EditorViewMode::SourceCode && ctrl && !shift && !alt && key == "v" {
+            let has_media = cx.read_from_clipboard().is_some_and(|item| {
+                item.entries().iter().any(|entry| match entry {
+                    ClipboardEntry::Image(_) => true,
+                    ClipboardEntry::ExternalPaths(ext_paths) => ext_paths.paths().iter().any(|p| {
+                        p.is_file()
+                            && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                                crate::markdown::richtext::is_image_extension(ext)
+                                    || crate::markdown::richtext::is_video_extension(ext)
+                            })
+                    }),
+                    _ => false,
+                })
+            });
+            if has_media {
+                self.paste_from_clipboard(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if self.mode != EditorViewMode::Wysiwyg || !self.focus_handle.is_focused(window) {
+            return;
+        }
+
+        // 有单元格选区时 Esc / Delete / Ctrl+C / Ctrl+X 作用在选中的格子上
+        if self.table_ui.sel.is_some() && self.table_ui_key(key, ctrl, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+
+        // Alt+Up / Alt+Down 上下移动当前块
+        if alt && !ctrl {
+            match key {
+                "up" => {
+                    self.apply_block_move(true, window, cx);
+                    return;
+                }
+                "down" => {
+                    self.apply_block_move(false, window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if ctrl {
+            match key {
+                "z" if shift => {
+                    self.do_redo(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "y" => {
+                    self.do_redo(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "z" => {
+                    self.do_undo(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "a" => {
+                    // 全选整篇文档
+                    let leaves = self.doc.ordered_leaves();
+                    if let (Some(&(_, first)), Some(&(_, last))) = (leaves.first(), leaves.last()) {
+                        let len = self.doc.leaf_rendered_text(last).len();
+                        self.place_caret(first, Caret::new(0), false);
+                        self.place_caret(last, Caret::new(len), true);
+                        cx.notify();
+                    }
+                    return;
+                }
+                "home" | "end" => {
+                    // 文档开头/结尾，按住 Shift 时选到那里
+                    let leaves = self.doc.ordered_leaves();
+                    let target = if key == "home" { leaves.first() } else { leaves.last() };
+                    if let Some(&(_, addr)) = target {
+                        let offset = if key == "home" {
+                            0
+                        } else {
+                            self.doc.leaf_rendered_text(addr).len()
+                        };
+                        self.place_caret(addr, Caret::new(offset), shift);
+                        self.ensure_caret_visible();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "c" => {
+                    self.copy_selection(shift, window, cx);
+                    return;
+                }
+                "x" => {
+                    self.cut_selection(window, cx);
+                    return;
+                }
+                "v" => {
+                    self.paste_from_clipboard(window, cx);
+                    return;
+                }
+                "left" => {
+                    self.move_horizontal(false, true, shift, cx);
+                    return;
+                }
+                "right" => {
+                    self.move_horizontal(true, true, shift, cx);
+                    return;
+                }
+                "backspace" => {
+                    self.handle_wysiwyg_backspace(true, window, cx);
+                    return;
+                }
+                "enter" => {
+                    self.handle_wysiwyg_enter(true, shift, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" => {
+                    let level = key.parse::<u8>().unwrap_or(0);
+                    let idx = self.current_block_index();
+                    self.doc.set_heading_level(idx, level);
+                    cx.notify();
+                    return;
+                }
+                _ => return,
+            }
+        }
+
+        match key {
+            "enter" => {
+                self.handle_wysiwyg_enter(false, shift, window, cx);
+                cx.stop_propagation();
+            }
+            "backspace" => self.handle_wysiwyg_backspace(false, window, cx),
+            "delete" => self.handle_wysiwyg_delete(window, cx),
+            "left" => self.move_horizontal(false, false, shift, cx),
+            "right" => self.move_horizontal(true, false, shift, cx),
+            "up" => self.move_vertical(false, shift, cx),
+            "down" => self.move_vertical(true, shift, cx),
+            "pageup" => self.scroll_page(false, cx),
+            "pagedown" => self.scroll_page(true, cx),
+            "home" | "end" => {
+                if let Some(addr) = self.cursor_leaf {
+                    let end = key == "end";
+                    let caret = self.visual_line_edge(addr, end).unwrap_or_else(|| {
+                        Caret::new(if end { self.doc.leaf_rendered_text(addr).len() } else { 0 })
+                    });
+                    self.place_caret(addr, caret, shift);
+                    self.ensure_caret_visible();
+                    cx.notify();
+                }
+            }
+            "tab" => self.handle_wysiwyg_tab(shift, cx),
+            _ => {}
+        }
+    }
+
+}
