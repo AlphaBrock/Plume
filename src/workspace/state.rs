@@ -268,6 +268,8 @@ impl MarkdownWorkspace {
         storage::save_prefs(&self.prefs);
         self.refresh_home_data(cx);
 
+        self.tree_scan_gen = self.tree_scan_gen.wrapping_add(1);
+        let scan_gen = self.tree_scan_gen;
         let scan_dir = folder.clone();
         cx.spawn(async move |this, cx| {
             let (entries, nodes) = cx
@@ -278,7 +280,7 @@ impl MarkdownWorkspace {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.folder_root.as_ref() == Some(&folder) {
+                if this.tree_scan_gen == scan_gen && this.folder_root.as_ref() == Some(&folder) {
                     this.file_entries = entries;
                     let items = tree_nodes_to_items(&nodes);
                     this.file_tree_state

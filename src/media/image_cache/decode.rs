@@ -188,30 +188,45 @@ pub(super) fn decode_data_uri(uri: &str) -> Result<CachedImage, String> {
 }
 
 fn render_badge_svg(svg: &str, w: u32, h: u32) -> Arc<RenderImage> {
-    if let Ok((cached, _, _)) = rasterize_svg_bytes(svg.as_bytes(), w as f32, 1.0) {
-        return cached.render_image;
+    // 占位徽章全部使用纯矢量几何路径（不含 <text>），无需加载系统字体库，避免首次滚入图片时阻塞 UI 线程
+    let options = usvg::Options::default();
+    if let Ok(tree) = usvg::Tree::from_data(svg.as_bytes(), &options) {
+        if let Some(mut pixmap) = Pixmap::new(w, h) {
+            let sx = w as f32 / tree.size().width().max(1.0);
+            let sy = h as f32 / tree.size().height().max(1.0);
+            resvg::render(&tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
+            let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for pixel in pixmap.pixels() {
+                let c = pixel.demultiply();
+                rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+            }
+            if let Some(img) = rgba_to_render_image(&rgba, w, h) {
+                return img;
+            }
+        }
     }
     let rgba = vec![235u8; (w as usize) * (h as usize) * 4];
     rgba_to_render_image(&rgba, w, h).expect("fallback badge")
 }
 
-/// 清晰的“图片加载中”占位卡片（质数尺寸 163×37，确保真实图片就绪后必触发布局更新）。
+/// 清晰的“图片加载中”占位卡片（质数尺寸 163×37，纯矢量零字体依赖，确保真实图片就绪后必触发布局更新）。
 pub(super) fn loading_placeholder_image() -> Arc<RenderImage> {
     static IMG: OnceLock<Arc<RenderImage>> = OnceLock::new();
     IMG.get_or_init(|| {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="163" height="37" viewBox="0 0 163 37">
   <rect x="0.5" y="0.5" width="162" height="36" rx="7" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
-  <rect x="12" y="10" width="16" height="16" rx="3" fill="none" stroke="#64748b" stroke-width="1.4"/>
-  <circle cx="17" cy="15" r="1.6" fill="#64748b"/>
-  <path d="M13 24 L18 19 L21 22 L24 18 L27 24" fill="none" stroke="#64748b" stroke-width="1.3" stroke-linejoin="round"/>
-  <text x="36" y="23" font-size="12" fill="#475569">Loading image...</text>
+  <rect x="12" y="10.5" width="16" height="16" rx="3" fill="none" stroke="#64748b" stroke-width="1.4"/>
+  <circle cx="17" cy="15.5" r="1.6" fill="#64748b"/>
+  <path d="M13 24.5 L18 19.5 L21 22.5 L24 18.5 L27 24.5" fill="none" stroke="#64748b" stroke-width="1.3" stroke-linejoin="round"/>
+  <rect x="36" y="13" width="74" height="4.5" rx="2.25" fill="#94a3b8" opacity="0.65"/>
+  <rect x="36" y="21" width="48" height="4" rx="2" fill="#cbd5e1" opacity="0.9"/>
 </svg>"##;
         render_badge_svg(svg, 163, 37)
     })
     .clone()
 }
 
-/// 清晰的“图片加载失败”占位卡片（尺寸 181×39，点击图片后可点“重新加载”重试）。
+/// 清晰的“图片加载失败”占位卡片（尺寸 181×39，纯矢量零字体依赖，点击图片后可点“重新加载”重试）。
 pub(super) fn error_placeholder_image() -> Arc<RenderImage> {
     static IMG: OnceLock<Arc<RenderImage>> = OnceLock::new();
     IMG.get_or_init(|| {
@@ -219,7 +234,8 @@ pub(super) fn error_placeholder_image() -> Arc<RenderImage> {
   <rect x="0.5" y="0.5" width="180" height="38" rx="7" fill="#fef2f2" stroke="#fca5a5" stroke-width="1"/>
   <circle cx="20" cy="19.5" r="8" fill="none" stroke="#dc2626" stroke-width="1.5"/>
   <path d="M17 16.5 L23 22.5 M23 16.5 L17 22.5" stroke="#dc2626" stroke-width="1.5" stroke-linecap="round"/>
-  <text x="36" y="24" font-size="12" fill="#b91c1c">Image load failed</text>
+  <rect x="36" y="14" width="88" height="4.5" rx="2.25" fill="#dc2626" opacity="0.55"/>
+  <rect x="36" y="22" width="56" height="4" rx="2" fill="#f87171" opacity="0.55"/>
 </svg>"##;
         render_badge_svg(svg, 181, 39)
     })

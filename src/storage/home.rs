@@ -73,14 +73,23 @@ fn count_markdown_in_dir(dir: &Path, depth: usize) -> usize {
     };
     let mut total = 0usize;
     for entry in rd.flatten().take(120) {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_ignored_entry_name(&name) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
             continue;
         }
-        if path.is_dir() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if is_ignored_entry_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
             total += count_markdown_in_dir(&path, depth + 1);
-        } else if is_markdown_file(&path) {
+        } else if ft.is_file() && is_markdown_file(&path) {
             total += 1;
         }
     }
@@ -258,15 +267,21 @@ pub fn scan_home(dir: Option<&Path>, recent_paths: &[String]) -> HomeSnapshot {
     if let Some(folder) = dir {
         if let Ok(rd) = fs::read_dir(folder) {
             for entry in rd.flatten().take(MAX_HOME_ITEMS * 2) {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string)
-                else {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str().map(str::to_string) else {
                     continue;
                 };
                 if is_ignored_entry_name(&name) {
                     continue;
                 }
-                if path.is_dir() {
+                let path = entry.path();
+                if ft.is_dir() {
                     let doc_count = count_markdown_in_dir(&path, 0);
                     if doc_count > 0 {
                         folders.push(HomeFolderItem {
@@ -275,7 +290,7 @@ pub fn scan_home(dir: Option<&Path>, recent_paths: &[String]) -> HomeSnapshot {
                             doc_count,
                         });
                     }
-                } else if is_markdown_file(&path) && docs.len() < MAX_HOME_ITEMS {
+                } else if ft.is_file() && is_markdown_file(&path) && docs.len() < MAX_HOME_ITEMS {
                     if let Some(doc) = inspect_doc(&path) {
                         docs.push(doc);
                     }

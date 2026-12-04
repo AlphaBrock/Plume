@@ -31,6 +31,7 @@ impl MarkdownWorkspace {
         let locale = Self::locale(cx);
         let corner_r = px(theme::PANEL_RADIUS - 1.);
         let scrolled_left = f32::from(self.tab_scroll.offset().x) < -0.5;
+        self.tab_scrolled_left.set(scrolled_left);
         let mut strip = h_flex()
             .id("doc-tab-strip")
             .flex_1()
@@ -40,7 +41,13 @@ impl MarkdownWorkspace {
             .gap(px(1.))
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
-            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()));
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                // 仅在左端回退按钮显隐状态翻转时重绘，避免横向滚动多标签时逐像素触发整窗重建
+                let now_scrolled = f32::from(this.tab_scroll.offset().x) < -0.5;
+                if this.tab_scrolled_left.replace(now_scrolled) != now_scrolled {
+                    cx.notify();
+                }
+            }));
         for ix in 0..self.tabs.len() {
             let doc = self.tab_doc(ix);
             let tab = &self.tabs[ix];
@@ -51,9 +58,8 @@ impl MarkdownWorkspace {
             let preview = tab.preview;
             let title = self.tab_title(ix, locale);
             let deleted = self.tab_file_deleted(ix);
-            let full_path: Option<gpui_kit::SharedString> =
-                doc.file_path.as_ref().map(|p| p.to_string_lossy().into_owned().into());
-            let group: gpui_kit::SharedString = format!("doc-tab-{id}").into();
+            let full_path = doc.file_path.clone();
+            let group = tab.group_id.clone();
 
             // 右侧小格子：未保存时是圆点、悬停变成 ×；已保存的当前标签一直显示 ×
             let close_btn = div()
@@ -153,7 +159,8 @@ impl MarkdownWorkspace {
                 })
                 .when_some(full_path, |d, path| {
                     d.tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(path.clone()).build(window, cx)
+                        let text: gpui_kit::SharedString = path.to_string_lossy().into_owned().into();
+                        gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
                     })
                 })
                 .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {

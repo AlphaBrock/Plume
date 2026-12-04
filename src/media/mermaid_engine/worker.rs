@@ -7,7 +7,7 @@ use gpui_kit::AsyncApp;
 
 use crate::media::image_cache;
 use super::*;
-use super::math::{parse_math_batch, write_disk_math};
+use super::math::{parse_math_batch, take_math_disk_prune_flag, write_disk_math_with_prune};
 use super::mermaid::rasterize_official_svg;
 
 /// 解压内嵌的官方 Mermaid v11.17.2 和 MathJax 3.2.2 脚本并组装离线渲染 HTML 页面。
@@ -349,11 +349,23 @@ pub(super) async fn run_webview2_worker(cx: &mut AsyncApp) {
                         .map(|_| Err("MathJax render timed out".to_string()))
                         .collect(),
                 };
+                let mut to_persist: Vec<(u64, Arc<MathSvg>)> = Vec::new();
                 for (job, res) in batch.iter().zip(results) {
+                    let res = res.map(Arc::new);
                     if let Ok(svg) = &res {
-                        write_disk_math(job.key, svg);
+                        to_persist.push((job.key, svg.clone()));
                     }
-                    ENGINE.with(|s| s.borrow_mut().insert_math(job.key, res.map(Arc::new)));
+                    ENGINE.with(|s| s.borrow_mut().insert_math(job.key, res));
+                }
+                if !to_persist.is_empty() {
+                    let need_prune = take_math_disk_prune_flag();
+                    cx.background_executor()
+                        .spawn(async move {
+                            for (idx, (key, svg)) in to_persist.into_iter().enumerate() {
+                                write_disk_math_with_prune(key, &svg, need_prune && idx == 0);
+                            }
+                        })
+                        .detach();
                 }
                 ENGINE.with(|s| s.borrow_mut().drawing.clear());
                 image_cache::notify_ui_refresh();
@@ -396,7 +408,11 @@ pub(super) async fn run_webview2_worker(cx: &mut AsyncApp) {
                             .await
                     {
                         let key = super::mermaid::diagram_cache_key(&src, false);
-                        write_disk_svg(key, svg.as_bytes());
+                        let prune = take_disk_prune_flag();
+                        let svg_bytes = svg.as_bytes().to_vec();
+                        cx.background_executor()
+                            .spawn(async move { write_disk_svg_with_prune(key, &svg_bytes, prune) })
+                            .detach();
                         result.mermaid_svg.insert(src, svg);
                     }
                 }
@@ -420,19 +436,21 @@ pub(super) async fn run_webview2_worker(cx: &mut AsyncApp) {
             let entry = match answer {
                 Ok(svg) => {
                     let svg_bytes = svg.into_bytes();
+                    let prune = take_disk_prune_flag();
+                    let job_key = job.key;
                     let rasterized = cx
                         .background_executor()
                         .spawn(async move {
                             let res = rasterize_official_svg(&svg_bytes);
-                            (svg_bytes, res)
+                            if res.is_ok() {
+                                write_disk_svg_with_prune(job_key, &svg_bytes, prune);
+                            }
+                            res
                         })
                         .await;
                     match rasterized {
-                        (svg_bytes, Ok(diagram)) => {
-                            write_disk_svg(job.key, &svg_bytes);
-                            OfficialEntry::Ready(diagram)
-                        }
-                        (_, Err(err)) => OfficialEntry::Failed(err),
+                        Ok(diagram) => OfficialEntry::Ready(diagram),
+                        Err(err) => OfficialEntry::Failed(err),
                     }
                 }
                 Err(err) => OfficialEntry::Failed(err),
@@ -466,16 +484,17 @@ mod wv2 {
 
     impl OffscreenView {
         pub async fn open(cx: &mut AsyncApp) -> Result<Self, String> {
-            let html = cx
-                .background_executor()
-                .spawn(async { super::build_mermaid_driver_html() })
-                .await?;
-            super::INBOX.with(|i| i.borrow_mut().clear());
-
-            // NavigateToString 有 2MB 限制，mermaid.min.js 解压后约 3MB，必须写盘后以 file:// 加载
             let page_path =
                 webview2_root_dir().join(format!("mermaid-driver-{}.html", std::process::id()));
-            std::fs::write(&page_path, html).map_err(|e| e.to_string())?;
+            let page_for_write = page_path.clone();
+            // 解压与 3.5MB HTML 落盘一并放在后台线程，彻底避免首次遇到公式/图表时阻塞滚动帧
+            cx.background_executor()
+                .spawn(async move {
+                    let html = super::build_mermaid_driver_html()?;
+                    std::fs::write(&page_for_write, html).map_err(|e| e.to_string())
+                })
+                .await?;
+            super::INBOX.with(|i| i.borrow_mut().clear());
 
             let host = OffscreenWebView2::create(page_path, 1280, 1024, cx)
                 .await

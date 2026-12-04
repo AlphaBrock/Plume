@@ -170,55 +170,58 @@ pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSo
         }
     }
 
-    // 1. 内联 data: URI（已在内存中，直接同步解码）
+    // 1. 内联 data: URI（极小图直接解码，大图移至后台线程避免阻塞滚动帧）
     if norm.starts_with("data:") {
-        return match decode_data_uri(&norm) {
-            Ok(img) => {
-                let arc = Arc::new(img);
-                let render = arc.render_image.clone();
-                if let Ok(mut s) = store().lock() {
-                    s.insert(key, CacheEntry::Ready(arc));
-                }
-                ImageSource::Render(render)
-            }
-            Err(_) => {
-                if let Ok(mut s) = store().lock() {
-                    s.insert(key, CacheEntry::Failed);
-                }
-                ImageSource::Render(error_placeholder_image())
-            }
-        };
-    }
-
-    // 2. 本地文件
-    if !is_remote_uri(&norm) {
-        let Some(path) = resolve_local_image_path(&norm, base_dir) else {
-            if let Ok(mut s) = store().lock() {
-                s.insert(key, CacheEntry::Failed);
-            }
-            return ImageSource::Render(error_placeholder_image());
-        };
-        let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
-        if file_len <= SYNC_LOCAL_MAX_BYTES {
-            if let Ok(bytes) = std::fs::read(&path) {
-                if let Ok(img) = decode_image_bytes(&bytes, path.to_str()) {
+        if norm.len() <= SYNC_DATA_URI_MAX_BYTES {
+            return match decode_data_uri(&norm) {
+                Ok(img) => {
                     let arc = Arc::new(img);
                     let render = arc.render_image.clone();
                     if let Ok(mut s) = store().lock() {
                         s.insert(key, CacheEntry::Ready(arc));
                     }
-                    return ImageSource::Render(render);
+                    ImageSource::Render(render)
                 }
-            }
+                Err(_) => {
+                    if let Ok(mut s) = store().lock() {
+                        s.insert(key, CacheEntry::Failed);
+                    }
+                    ImageSource::Render(error_placeholder_image())
+                }
+            };
         }
-        // 大图在后台线程读取与解码，避免卡顿 UI 线程
         if let Ok(mut s) = store().lock() {
             s.insert(key.clone(), CacheEntry::Loading);
         }
+        let uri_owned = norm;
         run_bounded_image_job(move || {
-            let res = std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| decode_image_bytes(&bytes, path.to_str()));
+            let res = decode_data_uri(&uri_owned);
+            if let Ok(mut s) = store().lock() {
+                match res {
+                    Ok(img) => s.insert_completed(key, CacheEntry::Ready(Arc::new(img))),
+                    Err(_) => s.insert_completed(key, CacheEntry::Failed),
+                }
+            }
+            notify_ui_refresh();
+        });
+        return ImageSource::Render(loading_placeholder_image());
+    }
+
+    // 2. 本地文件：路径探测、磁盘读取与图片/SVG 解码全部移至后台线程，确保滚动热路径零 I/O 阻塞
+    if !is_remote_uri(&norm) {
+        if let Ok(mut s) = store().lock() {
+            s.insert(key.clone(), CacheEntry::Loading);
+        }
+        let norm_owned = norm;
+        let base_owned = base_dir.map(Path::to_path_buf);
+        run_bounded_image_job(move || {
+            let res = resolve_local_image_path(&norm_owned, base_owned.as_deref())
+                .ok_or_else(|| "image not found".to_string())
+                .and_then(|path| {
+                    std::fs::read(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|bytes| decode_image_bytes(&bytes, path.to_str()))
+                });
             if let Ok(mut s) = store().lock() {
                 match res {
                     Ok(img) => s.insert_completed(key, CacheEntry::Ready(Arc::new(img))),

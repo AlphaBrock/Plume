@@ -765,3 +765,12 @@ fn toc_outline_and_revision_refresh_when_headings_are_added_or_edited() {
     assert_ne!(doc.revision, rev1);
     assert_eq!(doc.outline()[0].title, "新章节 补充");
 }
+
+#[test]
+fn typing_triple_backticks_keeps_literal_fence_prefix() {
+    let mut doc = RichDoc::from_markdown("", None);
+    type_chars(&mut doc, 0, "```");
+    assert_eq!(text_of(&doc, 0), "```");
+    type_chars(&mut doc, 0, "py");
+    assert_eq!(text_of(&doc, 0), "```py");
+}

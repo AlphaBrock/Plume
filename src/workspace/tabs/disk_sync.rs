@@ -15,7 +15,7 @@ enum ExternalTabChange {
         path: PathBuf,
         stamp: Option<DiskStamp>,
         text: String,
-        format: FileFormat,
+        doc: RichDoc,
     },
     Conflict {
         tab_id: u64,
@@ -24,17 +24,21 @@ enum ExternalTabChange {
     },
 }
 
-/// `(标签 id, 路径, 已知的磁盘快照, 是否有未保存改动)`
-type TabProbe = (u64, PathBuf, Option<DiskStamp>, bool);
+/// `(标签 id, 路径, 已知的磁盘快照, 是否有未保存改动, 是否延迟未加载)`
+type TabProbe = (u64, PathBuf, Option<DiskStamp>, bool, bool);
 
 /// 文件看起来被删时，隔多久再查一次
 const DELETE_RECHECK_DELAY: Duration = Duration::from_millis(400);
 
 /// 后台核对单个标签的磁盘状态：没变化返回 `None`，否则连同原始探测参数一起返回（判定删除时要重查）。
 fn probe_tab(probe: TabProbe) -> Option<(ExternalTabChange, TabProbe)> {
-    let (tab_id, path, known_stamp, dirty) = probe.clone();
+    let (tab_id, path, known_stamp, dirty, is_lazy) = probe.clone();
     if !path.is_file() {
         return Some((ExternalTabChange::Deleted { tab_id, path }, probe));
+    }
+    // 尚未切过去加载的延迟标签无需提前读盘解析，切过去时会直接读磁盘最新版本
+    if is_lazy {
+        return None;
     }
     let cur_stamp = file_disk_stamp(&path);
     if known_stamp.is_some() && cur_stamp == known_stamp {
@@ -48,12 +52,15 @@ fn probe_tab(probe: TabProbe) -> Option<(ExternalTabChange, TabProbe)> {
         }
     } else {
         let (text, format) = fileio::read(&path).ok()?;
+        let mut doc = RichDoc::from_markdown(&text, Some(path.clone()));
+        doc.file_format = format;
+        doc.dirty = false;
         ExternalTabChange::Reloaded {
             tab_id,
             path,
             stamp: cur_stamp,
             text,
-            format,
+            doc,
         }
     };
     Some((change, probe))
@@ -70,7 +77,8 @@ impl MarkdownWorkspace {
             .filter_map(|ix| {
                 let doc = self.tab_doc(ix);
                 let path = doc.file_path.clone()?;
-                Some((self.tabs[ix].id, path, self.tab_disk_stamp(ix), doc.dirty))
+                let is_lazy = ix != self.active_tab && self.tabs[ix].is_lazy();
+                Some((self.tabs[ix].id, path, self.tab_disk_stamp(ix), doc.dirty, is_lazy))
             })
             .collect();
         if probes.is_empty() {
@@ -166,7 +174,7 @@ impl MarkdownWorkspace {
                     path,
                     stamp,
                     text,
-                    format,
+                    doc: reloaded,
                 } => {
                     let Some(ix) = self.tabs.iter().position(|t| t.id == tab_id) else {
                         continue;
@@ -191,9 +199,6 @@ impl MarkdownWorkspace {
                     if current_md == text {
                         continue;
                     }
-                    let mut reloaded = RichDoc::from_markdown(&text, Some(path.clone()));
-                    reloaded.file_format = format;
-                    reloaded.dirty = false;
                     if ix == self.active_tab {
                         let prev_scroll = self.scroll_handle.offset();
                         self.doc = reloaded;

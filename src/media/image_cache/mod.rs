@@ -17,7 +17,8 @@ const MAX_MEMORY_IMAGES: usize = 160;
 /// 图片解码内存上限（按 BGRA 帧像素体积计）：防止高分辨率图集无限增长。
 const MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DISK_CACHE_FILES: usize = 200;
-const SYNC_LOCAL_MAX_BYTES: u64 = 256 * 1024;
+/// 仅对极小内联 data: URI（≤ 16KB）在渲染线程同步解码，本地与远程图片全部走后台线程，彻底避免滚动期磁盘/解码阻塞。
+pub(super) const SYNC_DATA_URI_MAX_BYTES: usize = 16 * 1024;
 /// 光栅图解码尺寸上限：阅读列最宽 984px（普通 704px），1600px 宽即可在 HiDPI 下保持清晰，
 /// 同时将 2400×1425 截图的内存占用从 13MB 压到 5.8MB，且布局显示尺寸完全不变。
 pub(super) const MAX_DECODE_WIDTH: u32 = 1600;
@@ -312,6 +313,18 @@ pub fn system_fontdb() -> &'static Arc<usvg::fontdb::Database> {
         db.set_sans_serif_family(platform::UI_FONT);
         Arc::new(db)
     })
+}
+
+/// 在低优先级后台线程预热系统字体库，避免首次滚动遇到 SVG / Mermaid / 公式时在主线程同步扫描 C:\Windows\Fonts 造成卡顿。
+pub fn warm_system_fontdb() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("plume-fontdb-warm".into())
+            .spawn(|| {
+                let _ = system_fontdb();
+            });
+    });
 }
 
 /// 稳定的 64 位 FNV-1a 哈希（跨进程/跨版本一致，适合磁盘缓存文件名）。

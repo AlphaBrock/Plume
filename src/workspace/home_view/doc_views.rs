@@ -400,7 +400,7 @@ impl MarkdownWorkspace {
                                             .truncate()
                                             .text_size(px(11.5))
                                             .text_color(pal.text_dimmed)
-                                            .child(item.parent_label),
+                                            .child(item.file_name),
                                     ),
                             )
                             .child(

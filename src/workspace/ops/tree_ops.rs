@@ -27,7 +27,7 @@ impl MarkdownWorkspace {
                 if this.folder_root.as_ref() != Some(&root) {
                     return;
                 }
-                this.sync_folder_views(root, entries, nodes, cx);
+                this.sync_folder_views(root, entries, nodes, false, cx);
                 if let Some(path) = reveal {
                     this.reveal_in_tree(&path, cx);
                 }

@@ -7,7 +7,7 @@
 //!   公式按批渲染，SVG 和尺寸缓存在 `math-cache/`，光栅图按字号、颜色、缩放另缓存。
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -111,12 +111,15 @@ struct EngineState {
     queue: VecDeque<RenderJob>,
     queue_tx: Option<futures::channel::mpsc::UnboundedSender<()>>,
     drawing: Vec<u64>,
+    mermaid_bg_loading: HashSet<u64>,
     worker_running: bool,
     webview2_unavailable: bool,
     disk_pruned: bool,
     math_done: HashMap<u64, Result<Arc<MathSvg>, String>>,
     math_order: VecDeque<u64>,
     math_rasters: HashMap<(u64, u32, u32, u32), Arc<MathImage>>,
+    math_disk_loading: HashSet<u64>,
+    math_rasterizing: HashSet<(u64, u32, u32, u32)>,
     math_disk_pruned: bool,
 }
 
@@ -191,12 +194,15 @@ fn read_disk_svg(key: u64) -> Option<Vec<u8>> {
     std::fs::read(cache_dir()?.join(format!("{key:016x}.svg"))).ok()
 }
 
-fn write_disk_svg(key: u64, svg: &[u8]) {
+fn take_disk_prune_flag() -> bool {
+    ENGINE.with(|e| !std::mem::replace(&mut e.borrow_mut().disk_pruned, true))
+}
+
+fn write_disk_svg_with_prune(key: u64, svg: &[u8], prune: bool) {
     let Some(dir) = cache_dir() else {
         return;
     };
-    let need_prune = ENGINE.with(|e| !std::mem::replace(&mut e.borrow_mut().disk_pruned, true));
-    write_disk_file(&dir, key, svg, need_prune.then_some(MAX_DISK_DIAGRAMS));
+    write_disk_file(&dir, key, svg, prune.then_some(MAX_DISK_DIAGRAMS));
 }
 
 /// 原子写入缓存文件；`prune` 给了上限时顺便把最旧的文件删到上限的 3/4。

@@ -39,12 +39,15 @@ fn read_disk_math(key: u64) -> Option<MathSvg> {
     math_svg_from(String::from_utf8(bytes).ok()?)
 }
 
-pub(super) fn write_disk_math(key: u64, svg: &MathSvg) {
+pub(super) fn take_math_disk_prune_flag() -> bool {
+    ENGINE.with(|e| !std::mem::replace(&mut e.borrow_mut().math_disk_pruned, true))
+}
+
+pub(super) fn write_disk_math_with_prune(key: u64, svg: &MathSvg, prune: bool) {
     let Some(dir) = cache_dir_named("math-cache") else {
         return;
     };
-    let need_prune = ENGINE.with(|e| !std::mem::replace(&mut e.borrow_mut().math_disk_pruned, true));
-    write_disk_file(&dir, key, svg.svg.as_bytes(), need_prune.then_some(MAX_DISK_FORMULAS));
+    write_disk_file(&dir, key, svg.svg.as_bytes(), prune.then_some(MAX_DISK_FORMULAS));
 }
 
 fn hex_color(color: Hsla) -> String {
@@ -68,8 +71,8 @@ pub(super) fn rasterize_math(svg: &MathSvg, font_px: f32, color: Hsla, scale: f3
     })
 }
 
-/// 取一条公式的图：缓存里有就直接给，没有就排进 MathJax 队列（第一次会拉起离屏 WebView2）。
-/// 每帧都会调（光标闪烁也重绘），命中缓存时只做哈希查找。
+/// 取一条公式的图：缓存里有就直接给，没有就放到后台线程查磁盘缓存/光栅化或排进 MathJax 队列。
+/// 渲染热路径只做纯内存哈希查找，绝不在 UI 线程同步读盘或调用 `resvg` 光栅化。
 pub fn render_math(tex: &str, display: bool, font_px: f32, color: Hsla, scale: f32, cx: &mut App) -> MathStatus {
     let tex = tex.trim();
     if tex.is_empty() {
@@ -80,63 +83,126 @@ pub fn render_math(tex: &str, display: bool, font_px: f32, color: Hsla, scale: f
 
     enum Decision {
         Done(MathStatus),
-        Spawn,
+        RasterizeInBg(Arc<MathSvg>),
+        LoadDiskOrEnqueue,
     }
     let decision = ENGINE.with(|state| {
         let mut s = state.borrow_mut();
         if let Some(img) = s.math_rasters.get(&raster_key) {
             return Decision::Done(MathStatus::Ready(img.clone()));
         }
-        let svg = match s.math_done.get(&key) {
-            Some(Ok(svg)) => Some(svg.clone()),
-            Some(Err(err)) => return Decision::Done(MathStatus::Failed(err.clone())),
-            None => read_disk_math(key).map(|svg| {
-                let svg = Arc::new(svg);
-                s.insert_math(key, Ok(svg.clone()));
-                svg
-            }),
-        };
-        if let Some(svg) = svg {
-            return Decision::Done(match rasterize_math(&svg, font_px, color, scale) {
-                Ok(img) => {
-                    let img = Arc::new(img);
-                    if s.math_rasters.len() >= MAX_MATH_RASTERS {
-                        for (_, prev) in s.math_rasters.drain() {
-                            image_cache::queue_drop_image(prev.cached.render_image.clone());
-                        }
-                    }
-                    s.math_rasters.insert(raster_key, img.clone());
-                    MathStatus::Ready(img)
+        match s.math_done.get(&key).cloned() {
+            Some(Ok(svg)) => {
+                if s.math_rasterizing.insert(raster_key) {
+                    return Decision::RasterizeInBg(svg);
                 }
-                Err(err) => {
-                    s.insert_math(key, Err(err.clone()));
-                    MathStatus::Failed(err)
-                }
-            });
+                return Decision::Done(MathStatus::Pending);
+            }
+            Some(Err(err)) => return Decision::Done(MathStatus::Failed(err)),
+            None => {}
+        }
+        if s.math_disk_loading.contains(&key)
+            || s.drawing.contains(&key)
+            || s.queue.iter().any(|j| j.key == key)
+        {
+            return Decision::Done(MathStatus::Pending);
         }
         if s.webview2_unavailable || webview2_disabled() {
             return Decision::Done(MathStatus::Unavailable);
         }
-        if s.drawing.contains(&key) || s.queue.iter().any(|j| j.key == key) {
-            return Decision::Done(MathStatus::Pending);
-        }
-        let spawn = s.enqueue(RenderJob {
-            key,
-            kind: JobKind::Math {
-                tex: tex.to_string(),
-                display,
-            },
-        });
-        if spawn {
-            Decision::Spawn
-        } else {
-            Decision::Done(MathStatus::Pending)
-        }
+        s.math_disk_loading.insert(key);
+        Decision::LoadDiskOrEnqueue
     });
+
     match decision {
         Decision::Done(status) => status,
-        Decision::Spawn => {
-            cx.spawn(async move |cx| run_webview2_worker(cx).await).detach();
+        Decision::RasterizeInBg(svg) => {
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { rasterize_math(&svg, font_px, color, scale) })
+                    .await;
+                ENGINE.with(|state| {
+                    let mut s = state.borrow_mut();
+                    s.math_rasterizing.remove(&raster_key);
+                    match res {
+                        Ok(img) => {
+                            if s.math_rasters.len() >= MAX_MATH_RASTERS {
+                                for (_, prev) in s.math_rasters.drain() {
+                                    image_cache::queue_drop_image(prev.cached.render_image.clone());
+                                }
+                            }
+                            s.math_rasters.insert(raster_key, Arc::new(img));
+                        }
+                        Err(err) => {
+                            s.insert_math(key, Err(err));
+                        }
+                    }
+                });
+                image_cache::notify_ui_refresh();
+            })
+            .detach();
+            MathStatus::Pending
+        }
+        Decision::LoadDiskOrEnqueue => {
+            let tex_owned = tex.to_string();
+            cx.spawn(async move |cx| {
+                // 后台线程一次性完成磁盘缓存查询与 `resvg` 光栅化，彻底不阻塞 UI 线程
+                let disk_hit = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let svg = Arc::new(read_disk_math(key)?);
+                        let raster = rasterize_math(&svg, font_px, color, scale);
+                        Some((svg, raster))
+                    })
+                    .await;
+
+                if let Some((svg, raster)) = disk_hit {
+                    ENGINE.with(|state| {
+                        let mut s = state.borrow_mut();
+                        s.math_disk_loading.remove(&key);
+                        s.insert_math(key, Ok(svg));
+                        match raster {
+                            Ok(img) => {
+                                if s.math_rasters.len() >= MAX_MATH_RASTERS {
+                                    for (_, prev) in s.math_rasters.drain() {
+                                        image_cache::queue_drop_image(prev.cached.render_image.clone());
+                                    }
+                                }
+                                s.math_rasters.insert(raster_key, Arc::new(img));
+                            }
+                            Err(err) => s.insert_math(key, Err(err)),
+                        }
+                    });
+                    image_cache::notify_ui_refresh();
+                    return;
+                }
+
+                let should_spawn = ENGINE.with(|state| {
+                    let mut s = state.borrow_mut();
+                    s.math_disk_loading.remove(&key);
+                    if s.webview2_unavailable || webview2_disabled() {
+                        return false;
+                    }
+                    if s.math_done.contains_key(&key)
+                        || s.drawing.contains(&key)
+                        || s.queue.iter().any(|j| j.key == key)
+                    {
+                        return false;
+                    }
+                    s.enqueue(RenderJob {
+                        key,
+                        kind: JobKind::Math {
+                            tex: tex_owned,
+                            display,
+                        },
+                    })
+                });
+                if should_spawn {
+                    run_webview2_worker(cx).await;
+                }
+            })
+            .detach();
             MathStatus::Pending
         }
     }

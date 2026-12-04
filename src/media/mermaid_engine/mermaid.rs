@@ -99,7 +99,8 @@ pub(super) fn rasterize_official_svg(svg_bytes: &[u8]) -> Result<MermaidDiagram,
     })
 }
 
-/// 获取指定 Mermaid 源码的最佳可用渲染结果，并在后台按需启动官方 Mermaid v11 渲染。
+/// 获取指定 Mermaid 源码的最佳可用渲染结果，并在后台按需读取磁盘缓存、渲染预览及启动官方 Mermaid v11 渲染。
+/// 渲染热路径只做纯内存哈希查找，绝不在 UI 线程同步读盘、解析 Mermaid 或调用 `resvg` 光栅化。
 pub fn render_mermaid(source: &str, dark: bool, cx: &mut App) -> MermaidStatus {
     let trimmed = source.trim();
     if trimmed.is_empty() {
@@ -112,8 +113,7 @@ pub fn render_mermaid(source: &str, dark: bool, cx: &mut App) -> MermaidStatus {
         Ready(MermaidDiagram),
         OfficialFailed(String),
         Pending,
-        Unavailable,
-        SpawnAndPending,
+        StartBgLoad,
     }
 
     let decision = ENGINE.with(|state| {
@@ -126,56 +126,95 @@ pub fn render_mermaid(source: &str, dark: bool, cx: &mut App) -> MermaidStatus {
             };
         }
 
-        // 先查本地磁盘缓存（已由官方 v11 渲染过的 SVG，秒开！）
-        if let Some(svg_bytes) = read_disk_svg(key) {
-            if let Ok(diagram) = rasterize_official_svg(&svg_bytes) {
-                s.insert(key, OfficialEntry::Ready(diagram.clone()));
-                return Decision::Ready(diagram);
-            }
-        }
-
-        if s.webview2_unavailable || webview2_disabled() {
-            return Decision::Unavailable;
-        }
-
-        if s.drawing.contains(&key) || s.queue.iter().any(|j| j.key == key) {
+        if s.mermaid_bg_loading.contains(&key)
+            || s.drawing.contains(&key)
+            || s.queue.iter().any(|j| j.key == key)
+        {
             return Decision::Pending;
         }
 
-        if s.enqueue(RenderJob {
-            key,
-            kind: JobKind::Mermaid {
-                source: trimmed.to_string(),
-                dark,
-            },
-        }) {
-            Decision::SpawnAndPending
-        } else {
-            Decision::Pending
-        }
+        s.mermaid_bg_loading.insert(key);
+        Decision::StartBgLoad
     });
+
+    let cached_fallback = || -> Option<MermaidDiagram> {
+        fallback_cache()
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&key).and_then(|r| r.as_ref().ok().cloned()))
+    };
 
     match decision {
         Decision::Ready(diagram) => MermaidStatus::Ready(diagram),
-        Decision::SpawnAndPending => {
-            cx.spawn(async move |cx| run_webview2_worker(cx).await)
-                .detach();
-            let preview = render_mermaid_fallback_sync(trimmed, dark).ok();
-            MermaidStatus::Rendering { preview }
-        }
-        Decision::Pending => {
-            let preview = render_mermaid_fallback_sync(trimmed, dark).ok();
-            MermaidStatus::Rendering { preview }
-        }
-        Decision::Unavailable => match render_mermaid_fallback_sync(trimmed, dark) {
-            Ok(d) => MermaidStatus::Ready(d),
-            Err(e) => MermaidStatus::Error(e),
+        Decision::Pending => MermaidStatus::Rendering {
+            preview: cached_fallback(),
         },
+        Decision::StartBgLoad => {
+            let src_owned = trimmed.to_string();
+            let preview = cached_fallback();
+            cx.spawn(async move |cx| {
+                // 1. 后台线程优先查磁盘缓存并光栅化（秒开且零阻塞主线程）
+                let disk_hit = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let svg_bytes = read_disk_svg(key)?;
+                        rasterize_official_svg(&svg_bytes).ok()
+                    })
+                    .await;
+                if let Some(diagram) = disk_hit {
+                    ENGINE.with(|state| {
+                        let mut s = state.borrow_mut();
+                        s.mermaid_bg_loading.remove(&key);
+                        s.insert(key, OfficialEntry::Ready(diagram));
+                    });
+                    image_cache::notify_ui_refresh();
+                    return;
+                }
+
+                // 2. 磁盘未命中：在后台线程生成纯 Rust 即时预览图
+                let src_fb = src_owned.clone();
+                let fb_res = cx
+                    .background_executor()
+                    .spawn(async move { render_mermaid_fallback_sync(&src_fb, dark) })
+                    .await;
+
+                let (unavailable, should_spawn_worker) = ENGINE.with(|state| {
+                    let mut s = state.borrow_mut();
+                    s.mermaid_bg_loading.remove(&key);
+                    if s.done.contains_key(&key) {
+                        return (false, false);
+                    }
+                    if s.webview2_unavailable || webview2_disabled() {
+                        match fb_res {
+                            Ok(d) => s.insert(key, OfficialEntry::Ready(d)),
+                            Err(e) => s.insert(key, OfficialEntry::Failed(e)),
+                        }
+                        return (true, false);
+                    }
+                    if s.drawing.contains(&key) || s.queue.iter().any(|j| j.key == key) {
+                        return (false, false);
+                    }
+                    let spawn = s.enqueue(RenderJob {
+                        key,
+                        kind: JobKind::Mermaid {
+                            source: src_owned,
+                            dark,
+                        },
+                    });
+                    (false, spawn)
+                });
+                let _ = unavailable;
+                image_cache::notify_ui_refresh();
+                if should_spawn_worker {
+                    run_webview2_worker(cx).await;
+                }
+            })
+            .detach();
+            MermaidStatus::Rendering { preview }
+        }
         Decision::OfficialFailed(official_err) => {
-            // 某些图表类型在官方 v11 中强制使用 foreignObject（resvg 不支持 HTML 嵌套）时，
-            // 自动回退到纯 SVG 的 mermaid-svg 0.7 引擎。
             if official_err.contains("foreignObject") {
-                if let Ok(fallback) = render_mermaid_fallback_sync(trimmed, dark) {
+                if let Some(fallback) = cached_fallback() {
                     return MermaidStatus::Ready(fallback);
                 }
             }

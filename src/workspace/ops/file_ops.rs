@@ -65,26 +65,75 @@ impl MarkdownWorkspace {
         root: PathBuf,
         entries: Vec<FileEntry>,
         mut tree_nodes: Vec<TreeNode>,
+        register_workspace: bool,
         cx: &mut Context<Self>,
     ) {
         // 同一个工作区重新扫描（保存、新建、改名后）：沿用用户原来展开/折叠的文件夹
         let same_root = self
             .folder_root
             .as_deref()
-            .is_some_and(|old| sidebar::path_within(old, &root) && sidebar::path_within(&root, old));
+            .is_some_and(|old| sidebar::same_path(old, &root));
         if same_root {
             let expanded = self.tree_expansion(cx);
             sidebar::apply_tree_expansion(&mut tree_nodes, &expanded);
         }
-        let root_str = root.to_string_lossy().into_owned();
-        self.prefs.add_workspace(&root_str);
-        self.prefs.last_folder = Some(root_str);
+        if register_workspace {
+            let root_str = root.to_string_lossy().into_owned();
+            self.prefs.add_workspace(&root_str);
+            self.prefs.last_folder = Some(root_str);
+        }
         self.folder_root = Some(root);
         self.sync_workspace_watcher();
         self.file_entries = entries;
         let tree_items = tree_nodes_to_items(&tree_nodes);
         self.file_tree_state
             .update(cx, |state, cx| state.set_items(tree_items, cx));
+    }
+
+    /// 确保侧边栏文件树与当前活动文档所在目录（或所属工作区）保持一致，并展开高亮当前文件。
+    pub(in crate::workspace) fn ensure_sidebar_tree_for_active_doc(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.doc.file_path.clone() else {
+            return;
+        };
+        let desired = sidebar::root_for_opened_file(
+            &path,
+            self.folder_root.as_deref(),
+            &self.prefs.workspaces,
+        );
+        let needs_scan =
+            desired.is_some() || (self.folder_root.is_some() && self.file_entries.is_empty());
+        let Some(root) = desired.or_else(|| needs_scan.then(|| self.folder_root.clone()).flatten())
+        else {
+            self.reveal_in_tree(&path, cx);
+            return;
+        };
+        if !root.is_dir() {
+            return;
+        }
+        self.tree_scan_gen = self.tree_scan_gen.wrapping_add(1);
+        let scan_gen = self.tree_scan_gen;
+        let reveal_path = path;
+        cx.spawn(async move |this, cx| {
+            let (entries, nodes) = cx
+                .background_spawn({
+                    let root = root.clone();
+                    async move {
+                        let nodes = scan_tree_nodes(&root);
+                        let entries = sidebar::tree_nodes_to_file_entries(&nodes);
+                        (entries, nodes)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.tree_scan_gen != scan_gen {
+                    return;
+                }
+                this.sync_folder_views(root, entries, nodes, false, cx);
+                this.reveal_in_tree(&reveal_path, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 目录树里当前展开的文件夹 id
@@ -114,31 +163,26 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn apply_opened_document(
         &mut self,
         path: PathBuf,
-        content: String,
-        format: FileFormat,
+        doc: RichDoc,
+        recovered_at: Option<String>,
         folder_scan: Option<(PathBuf, Vec<FileEntry>, Vec<TreeNode>)>,
         preview: bool,
+        from_tree: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let locale = Self::locale(cx);
         // 读文件期间别处已经打开了它
         if self.focus_open_tab(&path, preview, window, cx) {
+            if !from_tree {
+                self.ensure_sidebar_tree_for_active_doc(cx);
+            }
             return;
         }
-        let recovery = storage::load_recovery_for(Some(&path.to_string_lossy()));
-        let recovered_at = recovery.as_ref().map(|r| r.saved_at.clone());
-        let doc = match recovery {
-            Some(recovery) => recovered_doc(recovery),
-            None => {
-                let mut doc = RichDoc::from_markdown(&content, Some(path.clone()));
-                doc.file_format = format;
-                doc
-            }
-        };
         self.prefs.record_recent(&path.to_string_lossy());
         if let Some((parent, entries, nodes)) = folder_scan {
-            self.sync_folder_views(parent, entries, nodes, cx);
+            self.tree_scan_gen = self.tree_scan_gen.wrapping_add(1);
+            self.sync_folder_views(parent, entries, nodes, false, cx);
         }
         self.open_doc_in_tab(doc, preview, window, cx);
         self.status_notice =
@@ -148,39 +192,81 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
-    /// 打开文件（正式标签）
+    /// 打开文件（正式标签，来源为首页卡片 / 最近打开 / 打开文件对话框 / 外部双击）
     pub(in crate::workspace) fn open_file_from_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_file_with(path, false, window, cx);
+        self.open_file_with(path, false, false, window, cx);
     }
 
-    /// 在目录树里单击：用预览标签打开
-    pub(in crate::workspace) fn open_file_preview(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_file_with(path, true, window, cx);
+    /// 从侧边栏文件树内打开文件（单击预览、双击/回车固定；保持当前文件树根目录不动）
+    pub(in crate::workspace) fn open_file_from_tree(
+        &mut self,
+        path: PathBuf,
+        pin: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_with(path, !pin, true, window, cx);
     }
 
-    fn open_file_with(&mut self, path: PathBuf, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_file_with(
+        &mut self,
+        path: PathBuf,
+        preview: bool,
+        from_tree: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.focus_open_tab(&path, preview, window, cx) {
+            if !from_tree {
+                self.ensure_sidebar_tree_for_active_doc(cx);
+            }
             return;
         }
-        // 工作区里的文件直接打开，目录树不动；工作区外的才换根目录
         let current_root = self.folder_root.clone();
         let workspaces = self.prefs.workspaces.clone();
+        let need_initial_scan = current_root.is_some() && self.file_entries.is_empty();
         cx.spawn_in(window, async move |this, cx| {
             let read_res = cx
                 .background_spawn(async move {
                     let (content, format) = fileio::read(&path)?;
-                    let new_root = sidebar::root_for_opened_file(&path, current_root.as_deref(), &workspaces);
+                    let recovery = storage::load_recovery_for(Some(&path.to_string_lossy()));
+                    let recovered_at = recovery.as_ref().map(|r| r.saved_at.clone());
+                    // 在后台线程完成 Markdown AST 解析，避免大文档打开瞬间阻塞 UI 线程
+                    let doc = match recovery {
+                        Some(recovery) => recovered_doc(recovery),
+                        None => {
+                            let mut doc = RichDoc::from_markdown(&content, Some(path.clone()));
+                            doc.file_format = format;
+                            doc
+                        }
+                    };
+                    let new_root = sidebar::root_for_opened_file_opts(
+                        &path,
+                        current_root.as_deref(),
+                        &workspaces,
+                        from_tree,
+                    )
+                    .or_else(|| need_initial_scan.then(|| current_root).flatten());
                     let scanned = new_root.map(|root| {
                         let nodes = scan_tree_nodes(&root);
                         let entries = sidebar::tree_nodes_to_file_entries(&nodes);
                         (root, entries, nodes)
                     });
-                    Ok::<_, std::io::Error>((path, content, format, scanned))
+                    Ok::<_, std::io::Error>((path, doc, recovered_at, scanned))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match read_res {
-                Ok((path, content, format, scanned)) => {
-                    this.apply_opened_document(path, content, format, scanned, preview, window, cx);
+                Ok((path, doc, recovered_at, scanned)) => {
+                    this.apply_opened_document(
+                        path,
+                        doc,
+                        recovered_at,
+                        scanned,
+                        preview,
+                        from_tree,
+                        window,
+                        cx,
+                    );
                 }
                 Err(error) => {
                     let msg = Self::locale(cx).format("error_notice", "error", &error);
@@ -242,7 +328,8 @@ impl MarkdownWorkspace {
             let _ = this.update(cx, |this, cx| {
                 this.home_browse_dir = Some(folder.clone());
                 this.home_tab = HomeTab::AllDocs;
-                this.sync_folder_views(folder, entries, nodes, cx);
+                this.tree_scan_gen = this.tree_scan_gen.wrapping_add(1);
+                this.sync_folder_views(folder, entries, nodes, true, cx);
                 if !this.show_home {
                     this.set_sidebar_open(true, cx);
                     this.sidebar_tab = SidebarTab::Files;
@@ -396,7 +483,8 @@ impl MarkdownWorkspace {
                 storage::clear_recovery_for(Some(&path.to_string_lossy()));
                 self.prefs.record_recent(&path.to_string_lossy());
                 if let Some((root, entries, nodes)) = scanned {
-                    self.sync_folder_views(root, entries, nodes, cx);
+                    self.tree_scan_gen = self.tree_scan_gen.wrapping_add(1);
+                    self.sync_folder_views(root, entries, nodes, false, cx);
                 }
                 self.save_session();
                 cx.notify();
@@ -416,7 +504,8 @@ impl MarkdownWorkspace {
                 self.status_notice = None;
                 self.prefs.record_recent(&path.to_string_lossy());
                 if let Some((root, entries, nodes)) = scanned {
-                    self.sync_folder_views(root, entries, nodes, cx);
+                    self.tree_scan_gen = self.tree_scan_gen.wrapping_add(1);
+                    self.sync_folder_views(root, entries, nodes, false, cx);
                 }
                 storage::save_prefs(&self.prefs);
                 self.mark_home_dirty_or_refresh(cx);

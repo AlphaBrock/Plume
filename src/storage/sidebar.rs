@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::tree::TreeItem;
 
-const MAX_DEPTH: usize = 5;
-const MAX_ENTRIES: usize = 300;
+const MAX_DEPTH: usize = 8;
+const MAX_ENTRIES: usize = 5000;
 
 #[derive(Clone, Debug)]
 pub struct FileEntry {
@@ -99,28 +99,41 @@ fn scan_dir_nodes(dir: &Path, depth: usize, budget: &mut usize) -> Vec<TreeNode>
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     for item in read_dir.flatten() {
-        let path = item.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        let Ok(ft) = item.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let is_dir = ft.is_dir();
+        if !is_dir && !ft.is_file() {
+            continue;
+        }
+        let file_name = item.file_name();
+        let Some(name) = file_name.to_str() else {
             continue;
         };
         if is_ignored_entry_name(name) {
             continue;
         }
-        if path.is_dir() {
+        let path = item.path();
+        if is_dir {
             dirs.push((name.to_string(), path));
         } else if is_markdown_file(&path) {
             files.push((name.to_string(), path));
         }
     }
-    dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-    files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    dirs.sort_by_cached_key(|(name, _)| name.to_lowercase());
+    files.sort_by_cached_key(|(name, _)| name.to_lowercase());
 
-    let mut out = Vec::new();
-    for (name, path) in dirs {
-        if *budget == 0 {
-            break;
-        }
-        *budget -= 1;
+    // 先为当前层的直属文件和直属子目录预留配额，防止深层子目录耗尽配额导致当前目录文件被截断消失。
+    let file_take = files.len().min(*budget);
+    *budget -= file_take;
+    let dir_take = dirs.len().min(*budget);
+    *budget -= dir_take;
+
+    let mut out = Vec::with_capacity(dir_take + file_take);
+    for (name, path) in dirs.into_iter().take(dir_take) {
         let children = scan_dir_nodes(&path, depth + 1, budget);
         out.push(TreeNode {
             id: format!("dir:{}", path.to_string_lossy()),
@@ -129,11 +142,7 @@ fn scan_dir_nodes(dir: &Path, depth: usize, budget: &mut usize) -> Vec<TreeNode>
             children,
         });
     }
-    for (name, path) in files {
-        if *budget == 0 {
-            break;
-        }
-        *budget -= 1;
+    for (name, path) in files.into_iter().take(file_take) {
         out.push(TreeNode {
             id: format!("file:{}", path.to_string_lossy()),
             name,
@@ -158,29 +167,51 @@ pub fn path_within(path: &Path, root: &Path) -> bool {
     true
 }
 
-/// 打开 `file` 时侧栏工作区要不要换根目录。已经在当前工作区里返回 `None`（目录树不动）；
-/// 否则优先用已登记的、包含它的工作区（取最外层的：旧版本打开文件时会把子文件夹也登记成工作区），
-/// 都不包含才用它所在的文件夹。
-pub fn root_for_opened_file(file: &Path, current: Option<&Path>, workspaces: &[String]) -> Option<PathBuf> {
-    if current.is_some_and(|root| path_within(file, root)) {
-        return None;
-    }
-    workspaces
+/// 两个路径是否指同一个目录/文件（Windows 不区分大小写）。
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    path_within(a, b) && path_within(b, a)
+}
+
+/// 打开 `file` 时侧栏文件树要不要换根目录：
+/// - 若 `file` 位于某个已显式登记的工作区中，优先选择最贴近它（最深）的工作区；
+/// - 否则，若 `keep_current_if_within` 为真（例如直接从当前文件树中点开子目录文件）且 `file` 已在 `current` 内，则保持 `current` 不变；
+/// - 其余情况使用 `file` 自身所在的直接父目录（避免无关或宽泛的历史目录误占侧栏）。
+pub fn root_for_opened_file(
+    file: &Path,
+    current: Option<&Path>,
+    workspaces: &[String],
+) -> Option<PathBuf> {
+    root_for_opened_file_opts(file, current, workspaces, false)
+}
+
+pub fn root_for_opened_file_opts(
+    file: &Path,
+    current: Option<&Path>,
+    workspaces: &[String],
+    keep_current_if_within: bool,
+) -> Option<PathBuf> {
+    if let Some(best_ws) = workspaces
         .iter()
         .map(PathBuf::from)
         .filter(|ws| path_within(file, ws) && ws.is_dir())
-        .min_by_key(|ws| ws.components().count())
-        .or_else(|| file.parent().map(Path::to_path_buf))
+        .max_by_key(|ws| ws.components().count())
+    {
+        return (!current.is_some_and(|cur| same_path(cur, &best_ws))).then_some(best_ws);
+    }
+    if keep_current_if_within && current.is_some_and(|cur| path_within(file, cur)) {
+        return None;
+    }
+    let parent = file.parent()?.to_path_buf();
+    (!current.is_some_and(|cur| same_path(cur, &parent))).then_some(parent)
 }
 
-/// 启动时的工作区：上次用的文件夹如果在另一个已登记的工作区里面，就用最外层的那个
-/// （旧版本把打开过的文件所在的子文件夹记成了“上次的工作区”）。
+/// 启动时的工作区：若 `folder` 在已登记工作区之内，取最贴近它的工作区。
 pub fn outermost_workspace(folder: &Path, workspaces: &[String]) -> PathBuf {
     workspaces
         .iter()
         .map(PathBuf::from)
         .filter(|ws| path_within(folder, ws) && ws.is_dir())
-        .min_by_key(|ws| ws.components().count())
+        .max_by_key(|ws| ws.components().count())
         .unwrap_or_else(|| folder.to_path_buf())
 }
 
@@ -407,21 +438,25 @@ mod tests {
         let sub = dir.join("日志易");
         fs::create_dir_all(&sub).unwrap();
         let file = sub.join("splog.txt");
-        // 工作区里的文件：根目录不动（大小写不同也算同一个目录）
         let upper = PathBuf::from(dir.to_string_lossy().to_uppercase());
-        assert_eq!(root_for_opened_file(&file, Some(&dir), &[]), None);
-        assert_eq!(root_for_opened_file(&file, Some(&upper), &[]), None);
-        // 工作区外的文件：先找包含它的已登记工作区，取最外层的（子文件夹可能是旧版本误登记的）
+        // 在已登记工作区内：保持该工作区根目录不动（大小写不同也算同一个目录）
+        let ws_outer = vec![dir.to_string_lossy().into_owned()];
+        assert_eq!(root_for_opened_file(&file, Some(&dir), &ws_outer), None);
+        assert_eq!(root_for_opened_file(&file, Some(&upper), &ws_outer), None);
+        // 同时登记了外层和子目录工作区时，优先取最贴近该文件的子工作区
         let other = temp_dir("other");
-        let ws = vec![sub.to_string_lossy().into_owned(), dir.to_string_lossy().into_owned()];
-        assert_eq!(root_for_opened_file(&file, Some(&other), &ws), Some(dir.clone()));
-        assert_eq!(outermost_workspace(&sub, &ws), dir);
-        assert_eq!(outermost_workspace(&other, &ws), other);
-        let ws = vec![dir.to_string_lossy().into_owned()];
-        assert_eq!(root_for_opened_file(&file, Some(&other), &ws), Some(dir.clone()));
+        let ws_both = vec![sub.to_string_lossy().into_owned(), dir.to_string_lossy().into_owned()];
+        assert_eq!(root_for_opened_file(&file, Some(&other), &ws_both), Some(sub.clone()));
+        assert_eq!(outermost_workspace(&sub, &ws_both), sub);
+        assert_eq!(outermost_workspace(&other, &ws_both), other);
+        assert_eq!(root_for_opened_file(&file, Some(&other), &ws_outer), Some(dir.clone()));
+        // 未登记工作区时：从侧栏内部打开保持当前目录，从外部/首页卡片打开切换到文件直接父目录
+        assert_eq!(root_for_opened_file_opts(&file, Some(&dir), &[], true), None);
+        assert_eq!(root_for_opened_file(&file, Some(&dir), &[]), Some(sub.clone()));
+        assert_eq!(root_for_opened_file(&file, Some(&sub), &[]), None);
         // 都不包含：用文件所在文件夹
         let loose = other.join("a.md");
-        assert_eq!(root_for_opened_file(&loose, Some(&dir), &ws), Some(other.clone()));
+        assert_eq!(root_for_opened_file(&loose, Some(&dir), &ws_outer), Some(other.clone()));
         // 前缀相同但不是子目录不算
         assert!(!path_within(Path::new(r"C:\docs-old\a.md"), Path::new(r"C:\docs")));
         fs::remove_dir_all(&dir).unwrap();
@@ -539,6 +574,27 @@ mod tests {
         assert!(!collapsed[0].is_expanded());
         assert!(!collapsed[0].children[0].is_expanded());
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scan_tree_nodes_preserves_root_files_under_heavy_subdirs() {
+        let dir = temp_dir("heavy");
+        let sub = dir.join("aaa-many");
+        fs::create_dir_all(&sub).unwrap();
+        for i in 0..400 {
+            fs::write(sub.join(format!("f-{i:04}.md")), "# a").unwrap();
+        }
+        let root_file = dir.join("zzz-root.md");
+        fs::write(&root_file, "# root").unwrap();
+
+        let mut budget = 100usize;
+        let nodes = scan_dir_nodes(&dir, 0, &mut budget);
+        let entries = tree_nodes_to_file_entries(&nodes);
+        assert!(
+            entries.iter().any(|e| e.name == "zzz-root.md"),
+            "root-level file must never be starved by deep subdirectories"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

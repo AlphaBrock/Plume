@@ -56,6 +56,9 @@ impl MarkdownWorkspace {
                 if this.sidebar_tab != tab {
                     this.sidebar_tab = tab;
                     this.sidebar_tab_anim_epoch = this.sidebar_tab_anim_epoch.wrapping_add(1);
+                    if tab == SidebarTab::Files {
+                        this.ensure_sidebar_tree_for_active_doc(cx);
+                    }
                     cx.notify();
                 }
             }))
@@ -605,11 +608,7 @@ impl MarkdownWorkspace {
                                 let p = p.clone();
                                 let pin = ev.click_count() >= 2;
                                 let _ = weak.update(cx, |this, cx| {
-                                    if pin {
-                                        this.open_file_from_path(p.clone(), window, cx);
-                                    } else {
-                                        this.open_file_preview(p.clone(), window, cx);
-                                    }
+                                    this.open_file_from_tree(p.clone(), pin, window, cx);
                                 });
                             })
                         })
@@ -666,7 +665,7 @@ impl MarkdownWorkspace {
                                         cx,
                                     );
                                 } else {
-                                    this.open_file_from_path(path, window, cx);
+                                    this.open_file_from_tree(path, true, window, cx);
                                 }
                                 cx.stop_propagation();
                             }
