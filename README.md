@@ -1,38 +1,120 @@
-# Plume
+<p align="center">
+  <img src="icon.svg" width="72" alt="Plume">
+</p>
 
-**English** · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md)
+<h1 align="center">Plume</h1>
 
-A local-first, GPU-accelerated WYSIWYG Markdown desktop editor for Windows, written in Rust with [GPUI](https://github.com/zed-industries/zed) (`gpui-kit`).
+<p align="center">
+  <b>Fast, quiet Markdown writing on your own computer.</b><br>
+  A local-first desktop Markdown editor for Windows built with Rust + GPUI: real folders, live WYSIWYG and source mode, offline math/Mermaid, and outlined HTML/PDF/Word export.
+</p>
 
-- **Version**: `v0.4.0`
-- **Target**: Windows 10 / 11 & Windows Server 2016+ (`x86_64-pc-windows-msvc`; Win11 22H2+ MicaAlt backdrop)
-- **Storage**: Plain `.md` files on disk with byte-preserving round-trip serialization
+<p align="center">
+  English · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
----
+<p align="center">
+  <a href="https://github.com/AlphaBrock/Plume/releases/latest"><img src="https://img.shields.io/github/v/release/AlphaBrock/Plume?label=release&color=2f6feb" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="Built with Rust and GPUI">
+  <img src="https://img.shields.io/badge/installer-~14%20MB-2ea043" alt="Installer size about 14 MB">
+  <img src="https://img.shields.io/badge/version-v0.4.0-6e7781" alt="Version 0.4.0">
+</p>
 
-## Technical Highlights
+<p align="center">
+  <a href="#download"><b>Download</b></a> ·
+  <a href="#features">Features</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-- **Dual-Mode Editor (`WYSIWYG` / `Source`)**: Live inline Markdown rendering with syntax-highlighted source toggle (`Ctrl+/`), native Windows IME composition, lossless round-trip serialization, and 100-step undo/redo.
-- **GFM, HTML & Rich Blocks**: H1–H6 headings with Scroll-Spy outline and live `[TOC]`, nested lists/tasks, 5 GFM Alerts + custom emoji callouts, visual tables (`Ctrl+T`, drag-reorder, cell-range copy), superscript footnote pills with hover preview and bidirectional sync, and WYSIWYG HTML blocks (`<details>`, centered headers, badges, `<picture>`, multi-image strips).
-- **Code, Math, Diagrams & Media**: 58-language syntax highlighting with authentic full-color SVG fence icons (```` ``` ````) and bundled JetBrains Mono NL; offline MathJax 3 (`$...$` / `$$...$$`); offline Mermaid v11 (with pure-Rust `mermaid-svg` fallback); offscreen WebView2 2x rasterization for complex SVGs (`@font-face`, filters, `<foreignObject>`); date-organized deduplicated media library (`~/Pictures/Plume`, `~/Videos/Plume`) and inline `<video>` playback.
-- **Multi-Format Export with Native Outlines**:
-  - **HTML**: Single-file output with inlined Base64 assets, syntax highlighting, SVG diagrams, and a collapsible Scroll-Spy H1–H6 sidebar.
-  - **PDF**: Headless WebView2 A4 print pipeline + pure-Rust ISO 32000-1 `/Outlines` injector (nested H1–H6 bookmarks, UTF-16BE titles, `/PageMode /UseOutlines`).
-  - **Word (`.docx`)**: Pure-Rust OOXML generator supporting HTML blocks, tables, lists, code highlighting, embedded images, and LaTeX-to-OMML native Word equations.
-- **Workspace, Performance & Windows Integration**: Multi-workspace Home view, lazy-restored tabs, `#191A1C` dark canvas with live MicaAlt sync, restart-free DPI scaling, per-file crash recovery (`%APPDATA%/Plume/`), Inno Setup installer, Explorer context menu / `.md` associations, single-instance IPC, and Scheme A atomic hot-updates via GitHub Releases ([design doc](docs/HOT_UPDATE_DESIGN.md)).
+> [!NOTE]
+> Plume is actively evolving. If you hit a bug or have an idea, please [open an issue](https://github.com/AlphaBrock/Plume/issues).
 
----
+## Why Plume
 
-## Performance Benchmarks
+**📁 Your notes are just `.md` files.** No account, no cloud lock-in, and no proprietary database. Every workspace is a real folder on disk, and unedited blocks round-trip byte-for-byte so Git diffs stay clean. Sync with Git, OneDrive, or anything you like.
 
-Reproducible Release benchmark suite in [`src/tests/perf_tests.rs`](src/tests/perf_tests.rs):
+**⚡ Native Rust + GPUI, zero Electron.** The interface is rendered directly on the GPU with [GPUI](https://github.com/zed-industries/zed) (`gpui-kit`), while tree scans, Markdown parsing, font warmup, and image/SVG rasterization run off the UI thread. Typing in a 1 MB (9,551-block) document takes `0.67 ms` P50 (`1.33 ms` P99) — well inside a 120 Hz display's `8.33 ms` frame budget.
 
-- **Machine**: Intel Core i5-12600KF (10C/16T) · 31.8 GB RAM · Windows 11 (Build 26100)
-- **Build**: `cargo test --release` (Thin LTO; baseline RSS `9.01 MB` / Private `3.59 MB`)
+**✍️ Write, render, and export in one place.** Type `#`, `-`, `[]`, `>`, `[TOC]`, or ```` ``` ```` for instant WYSIWYG formatting, or press `Ctrl+/` to switch to syntax-highlighted source mode. Ship directly to self-contained HTML, bookmarked A4 PDF, or Word `.docx` with native OMML equations.
 
-```powershell
-cargo test --release perf_benchmark_suite -- --ignored --nocapture
-```
+## Features
+
+### Write
+
+Headings (H1–H6) with Scroll-Spy outline and live `[TOC]`, nested bullet/ordered/task lists, blockquotes, 5 GFM Alerts plus custom emoji callouts, visual tables (`Ctrl+T`, drag-reorder rows/columns, cell-range copy, multi-column alignment), superscript footnote pills with hover preview and bidirectional sync, and inline formatting (`==highlight==`, `<kbd>`, `<sub>`/`<sup>`, Emoji picker). Every block menu supports inserting above or below. Native Windows IME composition, 100-step undo/redo, Focus Mode (`F8`), and Typewriter Mode (`F9`) are built in.
+
+### Code, Math, Diagrams & HTML
+
+- **58-language code blocks**: Type ```` ``` ```` to search languages with authentic full-color SVG icons and fuzzy aliases; bundled with **JetBrains Mono NL**.
+- **Offline LaTeX & Mermaid**: Bundled **MathJax 3** (`$...$` and `$$...$$`) and **Mermaid v11** (with drag-reorder, templates, PNG copy, and a pure-Rust `mermaid-svg` fallback) work completely offline.
+- **WYSIWYG HTML blocks & complex SVGs**: Renders centered headings, badges, button links, `<picture>` light/dark sources, multi-image strips, and collapsible `<details>` inline; complex browser-dependent SVGs (`@font-face`, filters, `<foreignObject>`) rasterize at 2x via an offscreen WebView2 cache.
+- **Media library & inline video**: Dragged or pasted images and videos are deduplicated by content hash and archived by date (`~/Pictures/Plume/YYYY/MM/DD/`, `~/Videos/Plume/YYYY/MM/DD/`); `<video>` plays inline.
+
+### Organize in real folders
+
+Switch between multiple local workspaces from the Home dashboard (grid/list views, recent files, instant filter) or open standalone `.md` files directly from Explorer. Multi-tab editing supports drag-reordering, middle-click close, `Ctrl+Shift+T` reopen, lazy startup restoration, live external disk-change sync, and per-file crash recovery snapshots in `%APPDATA%/Plume/`.
+
+### Export with native outlines
+
+- **Standalone HTML**: Single portable file with Base64-inlined images, syntax highlighting, SVG diagrams, and a collapsible Scroll-Spy H1–H6 outline sidebar.
+- **A4 PDF**: Headless WebView2 print pipeline plus a pure-Rust ISO 32000-1 `/Outlines` injector that embeds nested H1–H6 bookmarks (UTF-16BE titles, `/PageMode /UseOutlines`, zoom-preserving destinations) readable in Edge, Chrome, Adobe Acrobat, and SumatraPDF.
+- **Microsoft Word (`.docx`)**: Pure-Rust OOXML export supporting HTML blocks, tables, multi-level lists, highlighted code blocks, embedded images, and LaTeX-to-OMML native Word equations.
+
+### And more
+
+- **Look & feel**: Light theme and JetBrains-inspired `#191A1C` dark canvas with live Windows 11 MicaAlt backdrop sync (`--no-glass` supported for solid chrome).
+- **Live DPI scaling**: Change UI scaling in Settings and apply immediately without restarting, with first-frame viewport anchoring on window resize/maximize.
+- **Shortcuts**: Press `Ctrl+Shift+/` or open **Settings -> Shortcuts** for the complete keybinding reference; `Ctrl+P` opens the command palette.
+- **Bilingual UI & changelogs**: English and Simplified Chinese interfaces with an in-app multi-version Release Notes viewer.
+- **In-app hot updates**: Scheme A atomic binary swap over GitHub Releases with WinHTTP streaming progress, SHA-256 verification, full in-memory multi-tab session handoff, and automatic rollback ([design doc](docs/HOT_UPDATE_DESIGN.md)).
+
+## Roadmap
+
+- [x] Dual-mode WYSIWYG + syntax-highlighted source editor with lossless round-trip save
+- [x] GFM tables, alerts, footnotes, `[TOC]`, 58-language code blocks with SVG icons
+- [x] Offline MathJax 3, Mermaid v11, WYSIWYG HTML blocks, and complex SVG 2x rasterization
+- [x] Multi-format export with native outlines: HTML sidebar, PDF `/Outlines`, Word `.docx` (OMML)
+- [x] High-load optimizations: lazy tab restore, zero-extra-`stat` tree scan, off-UI-thread I/O
+- [x] Windows installer/uninstaller, Explorer integration, single-instance IPC, and Scheme A hot updates
+- [ ] Custom CSS themes and typography presets
+- [ ] Incremental/delta hot-update evolution (Scheme C)
+- [ ] Cross-platform support (macOS / Linux)
+
+## Download
+
+| Platform | Package | Requirements |
+| :--- | :--- | :--- |
+| **Windows** (x64 Installer) | [Plume-Setup-0.4.0-x64.exe](https://github.com/AlphaBrock/Plume/releases/latest) | Windows 10 / 11 or Windows Server 2016+ |
+| **Windows** (Hot-update Binary) | [Plume.exe + SHA-256](https://github.com/AlphaBrock/Plume/releases/latest) | Used automatically by in-app hot updates |
+
+- Run the installer to set up Plume with optional Explorer context menu (**Open with Plume**) and `.md` file associations; uninstalling never touches your Markdown files.
+- If Windows SmartScreen appears on first launch, click **More info -> Run anyway**.
+- All releases and SHA-256 checksums are published on [GitHub Releases](https://github.com/AlphaBrock/Plume/releases).
+
+## Performance
+
+Measured with the built-in Release benchmark suite ([`src/tests/perf_tests.rs`](src/tests/perf_tests.rs)):
+
+| Operation | P50 | P95 | P99 |
+| :--- | ---: | ---: | ---: |
+| ⌨️ Typing in 1 MB doc (9,551 blocks + 36-block virtual viewport) | **0.67 ms** | 1.16 ms | 1.33 ms |
+| 📑 Cold restore of 200 tabs (lazy: 1 active + 199 placeholders) | **7.64 ms** | 12.25 ms | 14.94 ms |
+| 🌲 Directory scan (3,000 `.md` / 150 dirs + 1,000 noise files) | **14.91 ms** | 17.44 ms | 20.16 ms |
+| 🔍 200-tab external change probe (`stat`) | **5.85 ms** | 7.71 ms | 8.65 ms |
+
+| | |
+| :--- | :--- |
+| Windows installer | ~14.3 MB |
+| Baseline RSS | ~9.0 MB (Private ~3.6 MB) |
+| Runtime | Native Rust + GPUI, no Electron |
+
+<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM, Windows 11 Build 26100, Release build (`Thin LTO`). Reproduce with `cargo test --release perf_benchmark_suite -- --ignored --nocapture`.</sub>
+
+<details>
+<summary>Full benchmark results (13 scenarios)</summary>
 
 | Scenario | Avg | P50 | P95 | P99 | Memory (RSS / Delta) |
 | :--- | ---: | ---: | ---: | ---: | :--- |
@@ -50,58 +132,41 @@ cargo test --release perf_benchmark_suite -- --ignored --nocapture
 | 1 MB single-key edit + virtual viewport (36 blocks) | 0.71 ms | 0.67 ms | 1.16 ms | 1.33 ms | +1.93 MB |
 | ```` ``` ```` 58-language fuzzy filter & SVG rasterization | < 0.01 ms | < 0.01 ms | < 0.01 ms | 0.01 ms | +1.41 MB (texture cache) |
 
-**Why it stays responsive under load**:
+</details>
 
-- **Lazy tab restore**: Only the active tab is parsed at startup (`~238x` faster, `~67x` less memory than eager restore of 200 tabs); inactive tabs parse on demand.
-- **Off-UI-thread I/O & rasterization**: Directory scans, AST parsing, disk sync, system font warmup, image decoding, and `resvg`/WebView2 rasterization all run on background workers.
-- **Zero-extra-`stat` tree scan**: Reuses Windows `FindNextFileW` metadata via `DirEntry::file_type()` with root-priority entry quotas (up to 5,000 entries).
-- **Viewport virtualization & revision caching**: Only ~36 visible/buffered blocks mount per frame; outline, numbering, and word counts cache by `(tab_id, revision)` (`1.33 ms` P99 keystroke on a 1 MB file).
+## Build from source
 
----
-
-## Build & Packaging
-
-### Prerequisites
-
-- **Rust**: Pinned automatically via [`rust-toolchain.toml`](rust-toolchain.toml) (`x86_64-pc-windows-msvc`)
-- **Inno Setup 6 / 7**: Required only for building the Windows installer
-
-### Commands
+Requires the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (`x86_64-pc-windows-msvc`), plus Inno Setup 6/7 if packaging the Windows installer.
 
 ```powershell
-# Run unit & round-trip test suite
+# Run unit & lossless Markdown round-trip tests
 cargo test
 
-# Build optimized Release binary -> target\release\Plume.exe
+# Build Release executable -> target\release\Plume.exe
 cargo build --release
 
-# Build Release binary + Inno Setup installer + SHA-256 -> dist\Plume-Setup-<version>-x64.exe
+# Build Release + Inno Setup installer + SHA-256 -> dist\Plume-Setup-<version>-x64.exe
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 ```
 
-### CLI Flags
+<details>
+<summary>CLI flags & project structure</summary>
 
 | Flag | Description |
 | :--- | :--- |
 | `Plume.exe <file.md> [...]` | Open one or more Markdown files (passing a folder switches workspace) |
-| `--new-window` | Launch a separate window bypassing single-instance IPC |
-| `--dark` / `--light` | Override theme for the session |
-| `--chinese` / `--english` | Override UI locale for the session |
-| `--no-glass` | Disable Win11 MicaAlt backdrop |
-| `--register-integration` / `--unregister-integration` | Register or remove Explorer context menu and `.md` file associations |
-| `--register-context-menu` / `--unregister-context-menu` | Toggle Explorer context menu only |
-| `--register-file-assoc` / `--unregister-file-assoc` | Toggle `.md` file associations only |
-
----
-
-## Project Structure
+| `--new-window` | Launch an independent window bypassing single-instance IPC |
+| `--dark` / `--light` | Override theme for this session |
+| `--chinese` / `--english` | Override UI language for this session |
+| `--no-glass` | Disable Windows 11 MicaAlt backdrop |
+| `--register-integration` / `--unregister-integration` | Register or remove Explorer context menu and `.md` associations |
 
 ```text
 Plume/
 ├── src/
 │   ├── main.rs            # Entrypoint, shell globals, window creation, single-instance IPC
 │   ├── markdown/          # Block/inline parser, HTML AST, RichDoc model, syntax highlighting, Emoji
-│   ├── export/            # Standalone HTML, headless WebView2 PDF + ISO 32000-1 outlines, OOXML .docx
+│   ├── export/            # Standalone HTML, WebView2 PDF + ISO 32000-1 outlines, OOXML .docx
 │   ├── media/             # Async image/SVG cache, Mermaid/MathJax/SVG WebView2 worker, inline video
 │   ├── storage/           # Prefs, date-archived media library, crash recovery, file I/O, fs watcher
 │   ├── ui/                # Theme/MicaAlt, typography, animations, i18n, SVG icons, WYSIWYG canvas
@@ -109,40 +174,37 @@ Plume/
 │   ├── workspace/         # App shell (chrome / editing / editor_view / home_view / ops / overlays / tabs)
 │   └── tests/             # Editing, lossless Markdown round-trip, and Release perf benchmarks
 ├── locales/               # Embedded UI strings (en_US.json / zh_CN.json)
-├── assets/                # Bundled JetBrains Mono NL, 58 language SVG icons, offline Mermaid & MathJax
+├── assets/                # JetBrains Mono NL, 58 language SVG icons, offline Mermaid & MathJax
 ├── docs/                  # Architecture notes (HOT_UPDATE_DESIGN.md)
-├── installer/             # Inno Setup script and localization
+├── installer/             # Inno Setup script & localization
 ├── scripts/               # Release & installer packaging script
 └── vendor/                # Patched gpui-pre-windows (WinServer 2016 compatibility + live UI scaling)
 ```
 
----
+</details>
 
-## Essential Keybindings
+## Recent updates
 
-Press `Ctrl+Shift+/` or open **Settings -> Shortcuts** for the full binding table.
+- **0.4.0** (Dec 4): WYSIWYG HTML block rendering, WebView2 2x complex SVG rasterizer, native H1–H6 outlines for HTML & PDF exports, full HTML block Word `.docx` export, Scheme A in-app hot updates, 58-language authentic SVG fence icons, `#191A1C` dark canvas + MicaAlt fix, live DPI scaling, viewport resize anchoring, off-UI-thread scroll/load optimizations, upgraded footnotes, insert above/below block menus, and bilingual multi-version changelog viewer.
+- **0.3.1** (Dec 4): Initial standalone Plume desktop release with dual-mode WYSIWYG/Source editing, tables, offline MathJax & Mermaid, multi-workspace Home view, date-archived media library, HTML/PDF/Word export, and Windows shell integration.
 
-| Action | Shortcut |
-| :--- | :--- |
-| Slash insert menu / Code fence picker | `/` / ```` ``` ```` at line start |
-| Command palette / Settings / Shortcuts | `Ctrl+P` / `Ctrl+,` / `Ctrl+Shift+/` |
-| Toggle WYSIWYG & Source mode | `Ctrl+/` |
-| New / Open / Save | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` |
-| Close / Cycle / Reopen tab | `Ctrl+W` / `Ctrl+Tab` / `Ctrl+Shift+T` |
-| Sidebar / Focus file tree | `Ctrl+\` / `Ctrl+Shift+E` |
-| Find / Replace / Insert table | `Ctrl+F` / `Ctrl+H` / `Ctrl+T` |
-| Bold / Italic / Code / Link | `Ctrl+B` / `Ctrl+I` / ``Ctrl+` `` / `Ctrl+K` |
-| Focus / Typewriter mode | `F8` / `F9` |
-| Move block up / down | `Alt+Up` / `Alt+Down` |
+Full notes for every version are in [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/AlphaBrock/Plume/releases).
 
----
+## Acknowledgments & Third-Party Notices
 
-## Acknowledgments
+Plume builds on and takes inspiration from:
 
-Plume draws inspiration and core building blocks from:
-
-- **[quiet-md](https://github.com/s1dashu/quiet-md)** — minimalist UI philosophy, Home card layout, settings structure, block drag feel, and export aesthetics.
-- **[GPUI](https://github.com/zed-industries/zed)** & **[gpui-kit](https://github.com/longbridge/gpui-kit)** — GPU-accelerated native desktop UI framework and component kit.
+- **[quiet-md](https://github.com/s1dashu/quiet-md)** — calm minimalist design philosophy, Home card layout, settings structure, block drag feel, and export aesthetics.
+- **[GPUI](https://github.com/zed-industries/zed)** & **[gpui-kit](https://github.com/longbridge/gpui-kit)** — GPU-accelerated native desktop UI framework and component library.
 - **[Mermaid](https://github.com/mermaid-js/mermaid)**, **[MathJax](https://github.com/mathjax/MathJax)**, **[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)**, **[Devicon](https://github.com/devicons/devicon)**, **[Material Icon Theme](https://github.com/PKief/vscode-material-icon-theme)**, **[markdown-rs](https://github.com/wooorm/markdown-rs)**, **[resvg](https://github.com/linebender/resvg)**, and **[syntect](https://github.com/trishume/syntect)**.
 
-See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for full third-party license notices.
+Complete third-party license notices are listed in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+
+## Star History
+
+<a href="https://www.star-history.com/#AlphaBrock/Plume&type=date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=AlphaBrock/Plume&type=date&theme=dark" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=AlphaBrock/Plume&type=date" />
+  </picture>
+</a>
