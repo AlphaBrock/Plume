@@ -459,7 +459,7 @@ pub fn render_standalone_html(
     let escaped_title = escape_html(title);
     let (bg, fg, muted, border, code_bg, code_fg, link, mark_bg) = if dark {
         (
-            "#1e1f22", "#e4e6eb", "#9ca3af", "#33363d", "#18191d", "#d4d7de", "#60a5fa", "#5b4a12",
+            "#191a1c", "#e4e6eb", "#9ca3af", "#33363d", "#222428", "#d4d7de", "#60a5fa", "#5b4a12",
         )
     } else {
         (

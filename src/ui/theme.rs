@@ -23,15 +23,15 @@ const SIDEBAR_ACTIVE_ALPHA: f32 = 0.10;
 
 /// 纯色底色与实心编辑纸面色（编辑框不使用 MicaAlt，保持高对比度与清晰排版）
 const LIGHT_CANVAS: u32 = 0xf4f5f7;
-const DARK_CANVAS: u32 = 0x16171a;
+const DARK_CANVAS: u32 = 0x121315;
 const LIGHT_BACKGROUND: u32 = 0xffffff;
-const DARK_BACKGROUND: u32 = 0x1e1f22;
+const DARK_BACKGROUND: u32 = 0x191a1c;
 const LIGHT_HOME_CANVAS: u32 = 0xf6f7f9;
-const DARK_HOME_CANVAS: u32 = 0x17181b;
+const DARK_HOME_CANVAS: u32 = 0x191a1c;
 const LIGHT_SIDEBAR: u32 = 0xf2f3f5;
-const DARK_SIDEBAR: u32 = 0x1c1d20;
+const DARK_SIDEBAR: u32 = 0x1e1f22;
 const LIGHT_BORDER: u32 = 0xe4e4e7;
-const DARK_POPOVER: u32 = 0x26272b;
+const DARK_POPOVER: u32 = 0x25272b;
 
 /// 毛玻璃上的侧栏叠白色（只提亮底子、不盖壁纸色相），数值为 (浅色, 深色) 不透明度
 const GLASS_BAR_ALPHA: (f32, f32) = (0.40, 0.03);
@@ -361,12 +361,12 @@ pub fn palette(cx: &App) -> Palette {
             canvas_bg: window(cx),
             sidebar_bg: panel(cx),
             paper_bg: rgb(DARK_BACKGROUND).into(),
-            tab_strip_bg: rgb(DARK_HOME_CANVAS).into(),
-            tab_active_bg: rgb(0x212b38).into(),
+            tab_strip_bg: rgb(DARK_SIDEBAR).into(),
+            tab_active_bg: rgb(0x1f2836).into(),
             tab_active_border: rgba(0x4c9aff36).into(),
             tab_hover_bg: white_alpha(0.06),
             home_canvas_bg: rgb(DARK_HOME_CANVAS).into(),
-            card_surface: rgb(0x23252a).into(),
+            card_surface: rgb(0x222428).into(),
             muted_surface: white_alpha(0.06),
             panel_border: if glass {
                 white_alpha(0.08)
@@ -382,10 +382,10 @@ pub fn palette(cx: &App) -> Palette {
             accent,
             active_bg: nav_selected(cx),
             hover_bg: white_alpha(0.06),
-            // 代码块底色比纸面亮一档，便于在深色下区分代码块边界
-            code_bg: rgb(0x26272b).into(),
-            code_header_bg: rgb(0x26272b).into(),
-            code_border: white_alpha(0.06),
+            // 代码块底色比 #191A1C 纸面略亮一档，便于在深色下区分代码块边界
+            code_bg: rgb(0x222428).into(),
+            code_header_bg: rgb(0x222428).into(),
+            code_border: white_alpha(0.07),
             match_bg: rgba(0xfacc1544).into(),
             active_match_bg: rgba(0xf9731688).into(),
         }

@@ -1,4 +1,15 @@
-//! 代码块语言目录与模糊匹配（供输入 ```` ``` ```` 实时下拉补全与代码块语言选择器共用）。
+//! 代码块语言目录、58 种原版彩色语言 SVG 图标光栅缓存与模糊匹配
+//! （供输入 ```` ``` ```` 实时下拉补全与代码块语言选择器共用）。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use gpui_kit::RenderImage;
+use image::{Frame, RgbaImage};
+use resvg::usvg;
+use tiny_skia::{Pixmap, Transform};
+
+const ICON_RASTER_PX: u32 = 48;
 
 #[derive(Clone, Copy, Debug)]
 pub struct LangSpec {
@@ -6,74 +17,127 @@ pub struct LangSpec {
     pub token: &'static str,
     /// 列表中展示的名称
     pub label: &'static str,
-    /// 1~3 字符彩色徽章文字，模拟专业编辑器语言图标
+    /// 1~3 字符回退徽章文字
     pub badge: &'static str,
     /// 语言品牌色（RRGGBB）
     pub color: u32,
     /// 常用别名与扩展名，用于前缀/包含匹配
     pub aliases: &'static [&'static str],
+    /// 内嵌原版彩色 SVG 字节流
+    pub icon_svg: &'static [u8],
+}
+
+macro_rules! lang_entry {
+    ($token:literal, $label:literal, $badge:literal, $color:literal, $aliases:expr) => {
+        LangSpec {
+            token: $token,
+            label: $label,
+            badge: $badge,
+            color: $color,
+            aliases: $aliases,
+            icon_svg: include_bytes!(concat!("../../assets/icons/langs/", $token, ".svg")),
+        }
+    };
 }
 
 pub const LANGS: &[LangSpec] = &[
-    LangSpec { token: "python", label: "python", badge: "PY", color: 0x3776ab, aliases: &["py", "python3"] },
-    LangSpec { token: "rust", label: "rust", badge: "RS", color: 0xde5833, aliases: &["rs"] },
-    LangSpec { token: "typescript", label: "typescript", badge: "TS", color: 0x3178c6, aliases: &["ts", "tsx"] },
-    LangSpec { token: "javascript", label: "javascript", badge: "JS", color: 0xd97706, aliases: &["js", "jsx", "mjs"] },
-    LangSpec { token: "go", label: "go", badge: "Go", color: 0x00add8, aliases: &["golang"] },
-    LangSpec { token: "java", label: "java", badge: "JV", color: 0xea580c, aliases: &["jsp"] },
-    LangSpec { token: "c", label: "c", badge: "C", color: 0x5c6bc0, aliases: &["h"] },
-    LangSpec { token: "cpp", label: "c++", badge: "C+", color: 0x00599c, aliases: &["cc", "cxx", "hpp", "cpp"] },
-    LangSpec { token: "csharp", label: "c#", badge: "C#", color: 0x7c3aed, aliases: &["cs", "dotnet"] },
-    LangSpec { token: "bash", label: "bash", badge: "$_", color: 0x16a34a, aliases: &["sh", "shell", "zsh", "ash"] },
-    LangSpec { token: "powershell", label: "powershell", badge: "PS", color: 0x2563eb, aliases: &["ps1", "pwsh"] },
-    LangSpec { token: "sql", label: "sql", badge: "DB", color: 0x7c3aed, aliases: &["mysql", "postgres", "sqlite"] },
-    LangSpec { token: "json", label: "json", badge: "{}", color: 0xca8a04, aliases: &["jsonc", "jsonl"] },
-    LangSpec { token: "yaml", label: "yaml", badge: "YM", color: 0xcb171e, aliases: &["yml"] },
-    LangSpec { token: "toml", label: "toml", badge: "[T]", color: 0x64748b, aliases: &["ini", "cfg"] },
-    LangSpec { token: "xml", label: "xml", badge: "<>", color: 0xea580c, aliases: &["svg", "plist"] },
-    LangSpec { token: "html", label: "html", badge: "H5", color: 0xe34f26, aliases: &["htm"] },
-    LangSpec { token: "css", label: "css", badge: "CS", color: 0x264de4, aliases: &[] },
-    LangSpec { token: "scss", label: "scss", badge: "SC", color: 0xcf649a, aliases: &["sass", "less"] },
-    LangSpec { token: "markdown", label: "markdown", badge: "MD", color: 0x475569, aliases: &["md"] },
-    LangSpec { token: "mermaid", label: "mermaid", badge: "MM", color: 0xec4899, aliases: &["mmd", "diagram", "flowchart"] },
-    LangSpec { token: "dockerfile", label: "dockerfile", badge: "DK", color: 0x0db7ed, aliases: &["docker"] },
-    LangSpec { token: "makefile", label: "makefile", badge: "MK", color: 0x64748b, aliases: &["make", "mk"] },
-    LangSpec { token: "cmake", label: "cmake", badge: "CM", color: 0x064f8c, aliases: &[] },
-    LangSpec { token: "nginx", label: "nginx", badge: "NG", color: 0x009639, aliases: &["conf"] },
-    LangSpec { token: "graphql", label: "graphql", badge: "GQ", color: 0xe10098, aliases: &["gql"] },
-    LangSpec { token: "protobuf", label: "protobuf", badge: "PB", color: 0x4f46e5, aliases: &["proto"] },
-    LangSpec { token: "kotlin", label: "kotlin", badge: "KT", color: 0x7f52ff, aliases: &["kt", "kts"] },
-    LangSpec { token: "swift", label: "swift", badge: "SW", color: 0xf05138, aliases: &[] },
-    LangSpec { token: "dart", label: "dart", badge: "DT", color: 0x0175c2, aliases: &["flutter"] },
-    LangSpec { token: "ruby", label: "ruby", badge: "RB", color: 0xcc342d, aliases: &["rb"] },
-    LangSpec { token: "php", label: "php", badge: "PH", color: 0x777bb4, aliases: &[] },
-    LangSpec { token: "perl", label: "perl", badge: "PL", color: 0x39457e, aliases: &["pl", "pm"] },
-    LangSpec { token: "lua", label: "lua", badge: "LU", color: 0x2c2d72, aliases: &[] },
-    LangSpec { token: "r", label: "r", badge: "R", color: 0x276dc3, aliases: &[] },
-    LangSpec { token: "scala", label: "scala", badge: "SL", color: 0xdc322f, aliases: &[] },
-    LangSpec { token: "haskell", label: "haskell", badge: "HS", color: 0x5d4f85, aliases: &["hs"] },
-    LangSpec { token: "elixir", label: "elixir", badge: "EX", color: 0x6e4a7e, aliases: &["ex", "exs"] },
-    LangSpec { token: "erlang", label: "erlang", badge: "ER", color: 0xa90533, aliases: &["erl"] },
-    LangSpec { token: "zig", label: "zig", badge: "ZG", color: 0xf7a41d, aliases: &[] },
-    LangSpec { token: "nix", label: "nix", badge: "NX", color: 0x5277c3, aliases: &[] },
-    LangSpec { token: "groovy", label: "groovy", badge: "GV", color: 0x4298b8, aliases: &["gradle"] },
-    LangSpec { token: "objectivec", label: "objective-c", badge: "OC", color: 0x438eff, aliases: &["objc", "mm"] },
-    LangSpec { token: "matlab", label: "matlab", badge: "ML", color: 0xe16737, aliases: &[] },
-    LangSpec { token: "fortran", label: "fortran", badge: "FT", color: 0x734f96, aliases: &["f90", "f95"] },
-    LangSpec { token: "assembly", label: "assembly", badge: "AS", color: 0x64748b, aliases: &["asm", "nasm"] },
-    LangSpec { token: "solidity", label: "solidity", badge: "SO", color: 0x363636, aliases: &["sol"] },
-    LangSpec { token: "tcl", label: "tcl", badge: "TC", color: 0xe11d48, aliases: &[] },
-    LangSpec { token: "tex", label: "tex", badge: "TeX", color: 0x0284c7, aliases: &["latex", "math"] },
-    LangSpec { token: "thrift", label: "thrift", badge: "TH", color: 0x059669, aliases: &[] },
-    LangSpec { token: "diff", label: "diff", badge: "+-", color: 0x16a34a, aliases: &["patch"] },
-    LangSpec { token: "http", label: "http", badge: "HT", color: 0x0284c7, aliases: &["https"] },
-    LangSpec { token: "ini", label: "ini", badge: "IN", color: 0x64748b, aliases: &["properties", "dotenv", "env"] },
-    LangSpec { token: "glsl", label: "glsl", badge: "GL", color: 0x5586a4, aliases: &["wgsl", "hlsl"] },
-    LangSpec { token: "verilog", label: "verilog", badge: "VL", color: 0xb2b7f8, aliases: &["sv", "vhdl"] },
-    LangSpec { token: "lisp", label: "lisp", badge: "()", color: 0x3fb68b, aliases: &["scheme", "clojure", "elisp"] },
-    LangSpec { token: "bat", label: "batch", badge: "BT", color: 0x64748b, aliases: &["cmd", "dos"] },
-    LangSpec { token: "text", label: "plain text", badge: "TX", color: 0x64748b, aliases: &["plain", "plaintext", "txt"] },
+    lang_entry!("python", "python", "PY", 0x3776ab, &["py", "python3"]),
+    lang_entry!("rust", "rust", "RS", 0xde5833, &["rs"]),
+    lang_entry!("typescript", "typescript", "TS", 0x3178c6, &["ts", "tsx"]),
+    lang_entry!("javascript", "javascript", "JS", 0xd97706, &["js", "jsx", "mjs"]),
+    lang_entry!("go", "go", "Go", 0x00add8, &["golang"]),
+    lang_entry!("java", "java", "JV", 0xea580c, &["jsp"]),
+    lang_entry!("c", "c", "C", 0x5c6bc0, &["h"]),
+    lang_entry!("cpp", "c++", "C+", 0x00599c, &["cc", "cxx", "hpp", "cpp"]),
+    lang_entry!("csharp", "c#", "C#", 0x7c3aed, &["cs", "dotnet"]),
+    lang_entry!("bash", "bash", "$_", 0x16a34a, &["sh", "shell", "zsh", "ash"]),
+    lang_entry!("powershell", "powershell", "PS", 0x2563eb, &["ps1", "pwsh"]),
+    lang_entry!("sql", "sql", "DB", 0x7c3aed, &["mysql", "postgres", "sqlite"]),
+    lang_entry!("json", "json", "{}", 0xca8a04, &["jsonc", "jsonl"]),
+    lang_entry!("yaml", "yaml", "YM", 0xcb171e, &["yml"]),
+    lang_entry!("toml", "toml", "[T]", 0x64748b, &["ini", "cfg"]),
+    lang_entry!("xml", "xml", "<>", 0xea580c, &["svg", "plist"]),
+    lang_entry!("html", "html", "H5", 0xe34f26, &["htm"]),
+    lang_entry!("css", "css", "CS", 0x264de4, &[]),
+    lang_entry!("scss", "scss", "SC", 0xcf649a, &["sass", "less"]),
+    lang_entry!("markdown", "markdown", "MD", 0x475569, &["md"]),
+    lang_entry!("mermaid", "mermaid", "MM", 0xec4899, &["mmd", "diagram", "flowchart"]),
+    lang_entry!("dockerfile", "dockerfile", "DK", 0x0db7ed, &["docker"]),
+    lang_entry!("makefile", "makefile", "MK", 0x64748b, &["make", "mk"]),
+    lang_entry!("cmake", "cmake", "CM", 0x064f8c, &[]),
+    lang_entry!("nginx", "nginx", "NG", 0x009639, &["conf"]),
+    lang_entry!("graphql", "graphql", "GQ", 0xe10098, &["gql"]),
+    lang_entry!("protobuf", "protobuf", "PB", 0x4f46e5, &["proto"]),
+    lang_entry!("kotlin", "kotlin", "KT", 0x7f52ff, &["kt", "kts"]),
+    lang_entry!("swift", "swift", "SW", 0xf05138, &[]),
+    lang_entry!("dart", "dart", "DT", 0x0175c2, &["flutter"]),
+    lang_entry!("ruby", "ruby", "RB", 0xcc342d, &["rb"]),
+    lang_entry!("php", "php", "PH", 0x777bb4, &[]),
+    lang_entry!("perl", "perl", "PL", 0x39457e, &["pl", "pm"]),
+    lang_entry!("lua", "lua", "LU", 0x2c2d72, &[]),
+    lang_entry!("r", "r", "R", 0x276dc3, &[]),
+    lang_entry!("scala", "scala", "SL", 0xdc322f, &[]),
+    lang_entry!("haskell", "haskell", "HS", 0x5d4f85, &["hs"]),
+    lang_entry!("elixir", "elixir", "EX", 0x6e4a7e, &["ex", "exs"]),
+    lang_entry!("erlang", "erlang", "ER", 0xa90533, &["erl"]),
+    lang_entry!("zig", "zig", "ZG", 0xf7a41d, &[]),
+    lang_entry!("nix", "nix", "NX", 0x5277c3, &[]),
+    lang_entry!("groovy", "groovy", "GV", 0x4298b8, &["gradle"]),
+    lang_entry!("objectivec", "objective-c", "OC", 0x438eff, &["objc", "mm"]),
+    lang_entry!("matlab", "matlab", "ML", 0xe16737, &[]),
+    lang_entry!("fortran", "fortran", "FT", 0x734f96, &["f90", "f95"]),
+    lang_entry!("assembly", "assembly", "AS", 0x64748b, &["asm", "nasm"]),
+    lang_entry!("solidity", "solidity", "SO", 0x363636, &["sol"]),
+    lang_entry!("tcl", "tcl", "TC", 0xe11d48, &[]),
+    lang_entry!("tex", "tex", "TeX", 0x0284c7, &["latex", "math"]),
+    lang_entry!("thrift", "thrift", "TH", 0x059669, &[]),
+    lang_entry!("diff", "diff", "+-", 0x16a34a, &["patch"]),
+    lang_entry!("http", "http", "HT", 0x0284c7, &["https"]),
+    lang_entry!("ini", "ini", "IN", 0x64748b, &["properties", "dotenv", "env"]),
+    lang_entry!("glsl", "glsl", "GL", 0x5586a4, &["wgsl", "hlsl"]),
+    lang_entry!("verilog", "verilog", "VL", 0xb2b7f8, &["sv", "vhdl"]),
+    lang_entry!("lisp", "lisp", "()", 0x3fb68b, &["scheme", "clojure", "elisp"]),
+    lang_entry!("bat", "batch", "BT", 0x64748b, &["cmd", "dos"]),
+    lang_entry!("text", "plain text", "TX", 0x64748b, &["plain", "plaintext", "txt"]),
 ];
+
+fn rasterize_square_svg(svg_bytes: &[u8], px_size: u32) -> Option<Pixmap> {
+    let tree = usvg::Tree::from_data(svg_bytes, &usvg::Options::default()).ok()?;
+    let raw_w = tree.size().width().max(1.0);
+    let raw_h = tree.size().height().max(1.0);
+    let mut pixmap = Pixmap::new(px_size, px_size)?;
+    let scale = (px_size as f32) / raw_w.max(raw_h);
+    let dx = (px_size as f32 - raw_w * scale) * 0.5;
+    let dy = (px_size as f32 - raw_h * scale) * 0.5;
+    let tf = Transform::from_scale(scale, scale).post_translate(dx, dy);
+    resvg::render(&tree, tf, &mut pixmap.as_mut());
+    Some(pixmap)
+}
+
+/// 获取指定语言的原版彩色光栅图标（按需首次光栅化为 48×48 高清正方形纹理并全局复用）。
+pub fn icon_render_image(spec: &'static LangSpec) -> Option<Arc<RenderImage>> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, Option<Arc<RenderImage>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(LANGS.len())));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(spec.token) {
+            return hit.clone();
+        }
+    }
+    let rendered = rasterize_square_svg(spec.icon_svg, ICON_RASTER_PX).and_then(|pixmap| {
+        // tiny-skia 输出预乘 RGBA；反预乘并交换 R/B 通道得到 GPUI 所需的 BGRA
+        let mut bgra = Vec::with_capacity((ICON_RASTER_PX as usize) * (ICON_RASTER_PX as usize) * 4);
+        for pixel in pixmap.pixels() {
+            let c = pixel.demultiply();
+            bgra.extend_from_slice(&[c.blue(), c.green(), c.red(), c.alpha()]);
+        }
+        let img = RgbaImage::from_raw(ICON_RASTER_PX, ICON_RASTER_PX, bgra)?;
+        Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
+    });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(spec.token, rendered.clone());
+    }
+    rendered
+}
 
 /// 按语言标识或别名查找规格；找不到时返回 None。
 pub fn lookup(lang: &str) -> Option<&'static LangSpec> {
@@ -136,5 +200,20 @@ mod tests {
         assert_eq!(rs[0].token, "rust");
 
         assert_eq!(lookup("yml").unwrap().token, "yaml");
+    }
+
+    #[test]
+    fn all_language_svgs_rasterize_to_visible_icons() {
+        assert!(LANGS.len() >= 50);
+        for spec in LANGS {
+            let pixmap = rasterize_square_svg(spec.icon_svg, 32)
+                .unwrap_or_else(|| panic!("failed to rasterize SVG for {}", spec.token));
+            let visible_pixels = pixmap.pixels().iter().filter(|p| p.alpha() > 20).count();
+            assert!(
+                visible_pixels >= 16,
+                "language icon {} rendered too few visible pixels ({visible_pixels})",
+                spec.token
+            );
+        }
     }
 }

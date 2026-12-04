@@ -47,3 +47,11 @@ This application includes components from the following open-source projects:
 13. JetBrains Mono NL (fonts v2.304, embedded from assets/fonts/)
     License: SIL Open Font License 1.1 (full text: assets/fonts/JetBrainsMono-OFL.txt)
     Source: https://github.com/JetBrains/JetBrainsMono
+
+14. Devicon (programming language SVG logos, embedded in assets/icons/langs/)
+    License: MIT
+    Source: https://github.com/devicons/devicon
+
+15. Material Icon Theme (programming language SVG icons, embedded in assets/icons/langs/)
+    License: MIT
+    Source: https://github.com/PKief/vscode-material-icon-theme

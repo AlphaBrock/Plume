@@ -530,7 +530,7 @@ impl MarkdownWorkspace {
     }
 
 
-    /// 渲染 ```` ``` ```` 围栏语言下拉自动补全浮层。
+    /// 渲染 ```` ``` ```` 围栏语言下拉自动补全浮层（展示全部匹配语言及其原版彩色语言图标，支持键盘上下滚动选择）。
     pub(in crate::workspace) fn render_fence_overlay(&self, pal: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let fence = self.fence_menu.as_ref()?;
         let key = self.doc.leaf_key_for(fence.addr)?;
@@ -547,21 +547,22 @@ impl MarkdownWorkspace {
 
         let mut list = v_flex()
             .id("fence-lang-list")
-            .w(px(224.))
-            .max_h(px(264.))
+            .track_scroll(&self.fence_scroll)
+            .w(px(244.))
+            .max_h(px(300.))
             .p(px(6.))
             .gap(px(2.));
 
-        for (row_ix, spec) in matches.into_iter().take(18).enumerate() {
+        for (row_ix, spec) in matches.into_iter().enumerate() {
             let is_sel = row_ix == fence.selected;
             let token = spec.token.to_string();
-            let badge_color: Hsla = rgb(spec.color).into();
+            let icon_el = render_lang_icon(spec, 17.0);
             list = list.child(
                 h_flex()
                     .id(("fence-lang", row_ix))
                     .h(px(32.))
                     .items_center()
-                    .gap(px(9.))
+                    .gap(px(10.))
                     .px(px(9.))
                     .rounded(px(6.))
                     .cursor_pointer()
@@ -573,26 +574,28 @@ impl MarkdownWorkspace {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.apply_fence_language(token.clone(), window, cx);
                     }))
-                    .child(
-                        Tag::custom(badge_color.opacity(0.14), badge_color, transparent_black())
-                            .xsmall()
-                            .rounded(px(5.))
-                            .justify_center()
-                            .min_w(px(24.))
-                            .h(px(20.))
-                            .px(px(4.))
-                            .py_0()
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::BOLD)
-                            .child(spec.badge),
-                    )
+                    .child(icon_el)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .font_weight(if is_sel {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
                             .child(spec.label),
-                    ),
+                    )
+                    .when(!spec.aliases.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(pal.text_dimmed)
+                                .child(spec.aliases[0]),
+                        )
+                    }),
             );
         }
 
@@ -620,4 +623,30 @@ impl MarkdownWorkspace {
         )
     }
 
+}
+
+/// 渲染指定语言的原版彩色 SVG 光栅图标；若光栅化失败则回退到品牌色文字徽章。
+pub(in crate::workspace) fn render_lang_icon(spec: &'static lang::LangSpec, size_px: f32) -> AnyElement {
+    if let Some(render_img) = lang::icon_render_image(spec) {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(size_px))
+            .child(img(ImageSource::Render(render_img)).size(px(size_px)))
+            .into_any_element()
+    } else {
+        let badge_color: Hsla = rgb(spec.color).into();
+        Tag::custom(badge_color.opacity(0.14), badge_color, transparent_black())
+            .xsmall()
+            .rounded(px(4.))
+            .justify_center()
+            .size(px(size_px))
+            .p_0()
+            .text_size(px((size_px * 0.55).max(9.0)))
+            .font_weight(FontWeight::BOLD)
+            .child(spec.badge)
+            .into_any_element()
+    }
 }
