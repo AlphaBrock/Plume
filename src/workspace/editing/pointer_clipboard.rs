@@ -83,6 +83,18 @@ impl MarkdownWorkspace {
 
         if let Some(range) = atom_range {
             if let Some(rt) = self.doc.leaf_rich_text(addr) {
+                if (event.modifiers.control || event.modifiers.platform)
+                    && let Some((_, fn_label)) = rt.footnote_syntax_at(range.start)
+                {
+                    if let Some((def_idx, ..)) = self.doc.find_footnote_def(&fn_label) {
+                        let target = LeafAddr::Block(def_idx);
+                        self.selected_image = None;
+                        self.place_caret(target, Caret::new(0), false);
+                        self.smooth_scroll_to_leaf(target, window, cx);
+                        cx.notify();
+                        return;
+                    }
+                }
                 if let Some((piece_idx, alt, url)) = rt.image_at(range.start) {
                     let alt_s = alt.to_string();
                     let url_s = url.to_string();

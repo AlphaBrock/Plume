@@ -75,21 +75,27 @@ impl MarkdownWorkspace {
                     return;
                 }
                 "up" if !matches.is_empty() => {
+                    let mut next_sel = 0;
                     if let Some(f) = &mut self.fence_menu {
                         f.selected = if f.selected == 0 {
                             matches.len() - 1
                         } else {
                             f.selected - 1
                         };
+                        next_sel = f.selected;
                     }
+                    self.fence_scroll.scroll_to_item(next_sel);
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "down" if !matches.is_empty() => {
+                    let mut next_sel = 0;
                     if let Some(f) = &mut self.fence_menu {
                         f.selected = (f.selected + 1) % matches.len();
+                        next_sel = f.selected;
                     }
+                    self.fence_scroll.scroll_to_item(next_sel);
                     cx.stop_propagation();
                     cx.notify();
                     return;

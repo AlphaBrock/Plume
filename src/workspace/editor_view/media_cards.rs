@@ -8,182 +8,302 @@ impl MarkdownWorkspace {
         &self,
         block_id: u64,
         code: &String,
-        dimmed: bool,
-        mt_px: f32,
-        mb_px: f32,
         pal: Palette,
         dark: bool,
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-                    let is_editing = self.editing_mermaid_id == Some(block_id);
-                    let code_clone = code.clone();
-                    let code_for_img_copy = code.clone();
-                    let mermaid_status = mermaid_engine::render_mermaid(code, dark, cx);
-                    let diagram_for_copy = match &mermaid_status {
-                        MermaidStatus::Ready(d)
-                        | MermaidStatus::Rendering { preview: Some(d) } => Some(d.cached.clone()),
-                        _ => None,
-                    };
-                    let diagram_el: AnyElement = match mermaid_status {
-                        MermaidStatus::Ready(diagram)
-                        | MermaidStatus::Rendering {
-                            preview: Some(diagram),
-                        } => div()
-                            .w_full()
-                            .flex()
-                            .justify_center()
-                            .py(px(10.))
+        let is_editing = self.editing_mermaid_id == Some(block_id);
+        let code_for_copy = code.clone();
+        let code_for_edit = code.clone();
+        let code_for_dbl = code.clone();
+        let code_for_img_copy = code.clone();
+        let mermaid_status = mermaid_engine::render_mermaid(code, dark, cx);
+        let is_rendering = matches!(mermaid_status, MermaidStatus::Rendering { .. });
+        let diagram_for_copy = match &mermaid_status {
+            MermaidStatus::Ready(d) | MermaidStatus::Rendering { preview: Some(d) } => {
+                Some(d.cached.clone())
+            }
+            _ => None,
+        };
+        let diagram_el: AnyElement = match mermaid_status {
+            MermaidStatus::Ready(diagram)
+            | MermaidStatus::Rendering {
+                preview: Some(diagram),
+            } => div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .py(px(12.))
+                .child(
+                    img(ImageSource::Render(diagram.cached.render_image.clone()))
+                        .w(px(diagram.width))
+                        .h(px(diagram.height))
+                        .max_w_full(),
+                )
+                .into_any_element(),
+            MermaidStatus::Rendering { preview: None } => div()
+                .w_full()
+                .py(px(18.))
+                .flex()
+                .justify_center()
+                .text_size(px(12.5))
+                .text_color(pal.text_muted)
+                .child(locale.text("mermaid_rendering"))
+                .into_any_element(),
+            MermaidStatus::Error(err) => div()
+                .w_full()
+                .py(px(12.))
+                .text_size(px(12.5))
+                .text_color(cx.theme().danger)
+                .child(format!("Mermaid: {err}"))
+                .into_any_element(),
+        };
+
+        let tpl_key = menu_key("mmd-tpl", block_id);
+        let tpl_open = self.app_menu_key() == Some(tpl_key);
+        let tpl_tip = locale.text("mermaid_template");
+        let template_btn = h_flex()
+            .id(("mmd-tpl", block_id))
+            .h(px(26.))
+            .px(px(6.))
+            .gap(px(2.))
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_color(if tpl_open { pal.accent } else { pal.text_muted })
+            .when(tpl_open, |d| d.bg(pal.active_bg))
+            .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tpl_tip).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let entries = this.mermaid_template_menu(block_id, cx);
+                this.toggle_trigger_menu(tpl_key, Anchor::TopRight, entries, cx);
+            }))
+            .child(Icon::default().path("icons/sparkles.svg").size(px(13.5)))
+            .child(Icon::default().path("icons/chevron-down.svg").size(px(11.)));
+        let template_btn = self.menu_trigger(tpl_key, template_btn);
+
+        let copy_img_enabled = diagram_for_copy.is_some();
+        let copy_img_tip = locale.text("copy_image");
+        let copy_img_btn = div()
+            .id(("mmd-copy-img", block_id))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(26.))
+            .rounded(px(6.))
+            .text_color(if copy_img_enabled {
+                pal.text_muted
+            } else {
+                pal.text_dimmed.opacity(0.45)
+            })
+            .when(copy_img_enabled, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(copy_img_tip).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(cached) = diagram_for_copy.clone().or_else(|| {
+                            mermaid_engine::get_cached_mermaid_image(&code_for_img_copy, dark)
+                        }) {
+                            this.copy_cached_image_to_clipboard(cached, window, cx);
+                        }
+                    }))
+            })
+            .child(Icon::default().path("icons/image.svg").size(px(14.)));
+
+        let copy_src_tip = locale.text("copy");
+        let copied_msg = locale.text("copied_notice").to_string();
+        let copy_src_btn = div()
+            .id(("mmd-copy-src", block_id))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(26.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_color(pal.text_muted)
+            .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(copy_src_tip).build(window, cx)
+            })
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.clone()));
+                window.push_notification(Notification::success(copied_msg.clone()), cx);
+            }))
+            .child(Icon::default().path("icons/copy.svg").size(px(14.)));
+
+        let edit_tip = if is_editing {
+            locale.text("done_edit")
+        } else {
+            locale.text("edit_mermaid")
+        };
+        let edit_btn = h_flex()
+            .id(("mmd-toggle", block_id))
+            .h(px(26.))
+            .px(px(8.))
+            .gap(px(5.))
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .when(is_editing, |d| {
+                d.bg(pal.accent.opacity(0.13))
+                    .text_color(pal.accent)
+                    .border_1()
+                    .border_color(pal.accent.opacity(0.35))
+            })
+            .when(!is_editing, |d| {
+                d.text_color(pal.text_muted)
+                    .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
+            })
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(edit_tip).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.editing_mermaid_id == Some(block_id) {
+                    this.editing_mermaid_id = None;
+                    window.focus(&this.focus_handle, cx);
+                } else {
+                    this.editing_mermaid_id = Some(block_id);
+                    this.with_sync_suppressed(|this| {
+                        this.mermaid_input.update(cx, |s, cx| {
+                            s.set_value(code_for_edit.clone(), window, cx);
+                            s.focus(window, cx);
+                        });
+                    });
+                }
+                cx.notify();
+            }))
+            .child(
+                Icon::default()
+                    .path(if is_editing { "icons/check.svg" } else { "icons/code.svg" })
+                    .size(px(13.5)),
+            )
+            .child(edit_tip);
+
+        let brand_icon: AnyElement = match lang::lookup("mermaid") {
+            Some(spec) => crate::workspace::overlays::slash_menu::render_lang_icon(spec, 15.0),
+            None => Icon::default()
+                .path("icons/git-branch.svg")
+                .size(px(14.))
+                .text_color(Hsla::from(rgb(0xa855f7)))
+                .into_any_element(),
+        };
+
+        let mut card = v_flex()
+            .id(("mmd-card", block_id))
+            .w_full()
+            .min_w_0()
+            .rounded(px(crate::workspace::editor_view::block_controls::CODE_RADIUS))
+            .bg(pal.code_bg)
+            .border_1()
+            .border_color(if is_editing {
+                pal.accent.opacity(0.70)
+            } else {
+                pal.code_border
+            })
+            .when(!is_editing, |d| {
+                d.hover(move |s| s.border_color(pal.text_dimmed.opacity(0.35)))
+            })
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(36.))
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.))
+                    .bg(pal.code_header_bg)
+                    .border_b_1()
+                    .border_color(pal.subtle_border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(brand_icon)
                             .child(
-                                img(ImageSource::Render(diagram.cached.render_image.clone()))
-                                    .w(px(diagram.width))
-                                    .h(px(diagram.height))
-                                    .max_w_full(),
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_muted)
+                                    .child("Mermaid"),
                             )
-                            .into_any_element(),
-                        MermaidStatus::Rendering { preview: None } => div()
-                            .w_full()
-                            .py(px(14.))
-                            .flex()
-                            .justify_center()
-                            .text_size(px(12.5))
-                            .text_color(pal.text_muted)
-                            .child(locale.text("mermaid_rendering"))
-                            .into_any_element(),
-                        MermaidStatus::Error(err) => div()
-                            .w_full()
-                            .py(px(10.))
-                            .text_size(px(12.5))
-                            .text_color(pal.text_muted)
-                            .child(format!("Mermaid: {err}"))
-                            .into_any_element(),
-                    };
-
-                    let template_btn = Button::new(("mmd-tpl", block_id))
-                        .ghost()
-                        .xsmall()
-                        .label(locale.text("mermaid_template"))
-                        .dropdown_caret(true)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let entries = this.mermaid_template_menu(block_id, cx);
-                            this.toggle_trigger_menu(menu_key("mmd-tpl", block_id), Anchor::TopRight, entries, cx);
-                        }));
-                    let template_btn = self.menu_trigger(menu_key("mmd-tpl", block_id), template_btn);
-
-                    let inner_r = (cx.theme().radius_lg - px(1.)).max(px(0.));
-                    let mut card = v_flex()
-                        .id(("mmd-card", block_id))
-                        .w_full()
-                        .rounded(cx.theme().radius_lg)
-                        .bg(pal.code_bg)
-                        .border_1()
-                        .border_color(if is_editing { pal.accent } else { pal.border })
-                        .overflow_hidden()
-                        .when(dimmed, |d| d.opacity(0.32))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .px(px(12.))
-                                .py(px(6.))
-                                .rounded_t(inner_r)
-                                .bg(pal.code_header_bg)
-                                .border_b_1()
-                                .border_color(pal.subtle_border)
-                                .child(Tag::info().xsmall().child("Mermaid"))
+                            .when(is_rendering, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(pal.text_dimmed)
+                                        .child("·"),
+                                )
                                 .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .child(template_btn)
-                                        .child(
-                                            Button::new(("mmd-copy-img", block_id))
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(lucide_icon("icons/image.svg"))
-                                                .label(locale.text("copy_image"))
-                                                .disabled(diagram_for_copy.is_none())
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    if let Some(cached) = diagram_for_copy
-                                                        .clone()
-                                                        .or_else(|| {
-                                                            mermaid_engine::get_cached_mermaid_image(
-                                                                &code_for_img_copy,
-                                                                dark,
-                                                            )
-                                                        })
-                                                    {
-                                                        this.copy_cached_image_to_clipboard(
-                                                            cached, window, cx,
-                                                        );
-                                                    }
-                                                })),
-                                        )
-                                        .child(
-                                            Clipboard::new(("mmd-copy", block_id))
-                                                .value(code_clone.clone())
-                                                .tooltip(locale.text("copy")),
-                                        )
-                                        .child(
-                                            Button::new(("mmd-toggle", block_id))
-                                                .outline()
-                                                .xsmall()
-                                                .label(if is_editing {
-                                                    locale.text("done_edit")
-                                                } else {
-                                                    locale.text("edit_mermaid")
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        if this.editing_mermaid_id == Some(block_id)
-                                                        {
-                                                            this.editing_mermaid_id = None;
-                                                            window.focus(&this.focus_handle, cx);
-                                                        } else {
-                                                            this.editing_mermaid_id =
-                                                                Some(block_id);
-                                                            this.with_sync_suppressed(|this| {
-                                                                this.mermaid_input.update(
-                                                                    cx,
-                                                                    |s, cx| {
-                                                                        s.set_value(
-                                                                            code_clone.clone(),
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                        s.focus(window, cx);
-                                                                    },
-                                                                );
-                                                            });
-                                                        }
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .child(div().px(px(14.)).child(diagram_el));
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(pal.text_dimmed)
+                                        .child(locale.text("mermaid_rendering")),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(template_btn)
+                            .child(copy_img_btn)
+                            .child(copy_src_btn)
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h(px(13.))
+                                    .mx(px(4.))
+                                    .bg(pal.subtle_border),
+                            )
+                            .child(edit_btn),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("mmd-body", block_id))
+                    .w_full()
+                    .px(px(14.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 && this.editing_mermaid_id != Some(block_id) {
+                                this.editing_mermaid_id = Some(block_id);
+                                this.with_sync_suppressed(|this| {
+                                    this.mermaid_input.update(cx, |s, cx| {
+                                        s.set_value(code_for_dbl.clone(), window, cx);
+                                        s.focus(window, cx);
+                                    });
+                                });
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(diagram_el),
+            );
 
-                    if is_editing {
-                        card = card.child(
-                            div()
-                                .w_full()
-                                .p(px(10.))
-                                .border_t_1()
-                                .border_color(pal.subtle_border)
-                                .child(Textarea::new(&self.mermaid_input)),
-                        );
-                    }
-                    // 左边留出和其它块一样的手柄位，卡片才和正文对齐
-                        div()
-                            .w_full()
-                            .pl(px(46.))
-                            .mt(px(mt_px))
-                            .mb(px(mb_px))
-                            .child(card)
-                            .into_any_element()
+        if is_editing {
+            card = card.child(
+                div()
+                    .w_full()
+                    .p(px(10.))
+                    .border_t_1()
+                    .border_color(pal.subtle_border)
+                    .child(Textarea::new(&self.mermaid_input)),
+            );
+        }
+
+        card.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -668,16 +788,21 @@ impl MarkdownWorkspace {
                                 .h(px(math.height)),
                         )
                 };
+                let tex_len = tex.len();
                 match status {
                     MathStatus::Ready(math) if !is_cursor_in_this => {
                         rendered = formula(&math)
                             .id(("math-preview", block_id))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(transparent_black())
                             .cursor_pointer()
+                            .hover(move |s| s.bg(pal.code_bg.opacity(0.60)).border_color(pal.code_border))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
+                                    this.place_caret(LeafAddr::Block(idx), Caret::new(tex_len), false);
                                     window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 }),
@@ -688,9 +813,18 @@ impl MarkdownWorkspace {
                         rendered = v_flex()
                             .w_full()
                             .min_w_0()
-                            .gap(px(4.))
+                            .gap(px(6.))
                             .child(rendered)
-                            .child(formula(&math))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .rounded(px(8.))
+                                    .bg(pal.muted_surface)
+                                    .border_1()
+                                    .border_color(pal.subtle_border)
+                                    .py(px(4.))
+                                    .child(formula(&math)),
+                            )
                             .into_any_element();
                     }
                     MathStatus::Failed(err) => {

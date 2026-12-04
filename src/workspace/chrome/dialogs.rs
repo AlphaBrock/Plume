@@ -406,6 +406,93 @@ impl MarkdownWorkspace {
         });
     }
 
+    /// 打开脚注编辑对话框：同时支持修改脚注标识与说明内容，并自动同步全文所有 `[^label]` 引用与目标定义。
+    pub(in crate::workspace) fn open_footnote_dialog(
+        &mut self,
+        def_block_id: Option<u64>,
+        initial_label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = Self::locale(cx);
+        let (init_label, init_content) = match def_block_id.and_then(|id| self.doc.footnote_def_by_id(id)) {
+            Some((_, lbl, body)) => (lbl, body),
+            None => (
+                initial_label,
+                locale.text("footnote_sample").to_string(),
+            ),
+        };
+        let label_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(locale.text("footnote_label_placeholder"))
+                .default_value(init_label)
+        });
+        let content_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(locale.text("footnote_content_placeholder"))
+                .default_value(init_content)
+        });
+        let focus_guard = Rc::new(Cell::new(true));
+        let weak = cx.entity().downgrade();
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus_guard.replace(false) {
+                let fh = label_input.focus_handle(cx);
+                window.defer(cx, move |window, cx| fh.focus(window, cx));
+            }
+            let lbl_in = label_input.clone();
+            let body_in = content_input.clone();
+            let weak_ok = weak.clone();
+            let submit: Rc<dyn Fn(&mut Window, &mut App) -> bool> = Rc::new(move |window, cx| {
+                let raw_label = lbl_in.read(cx).value().to_string();
+                let Some(clean_label) = RichDoc::sanitize_footnote_label(&raw_label) else {
+                    return false;
+                };
+                let body = body_in.read(cx).value().to_string();
+                let _ = weak_ok.update(cx, |this, cx| {
+                    if let Some(def_id) = def_block_id {
+                        this.doc.update_footnote_by_id(def_id, &clean_label, Some(&body));
+                    } else if let Some(new_idx) = this.doc.ensure_footnote_def(&clean_label, &body) {
+                        let target = LeafAddr::Block(new_idx);
+                        this.smooth_scroll_to_leaf(target, window, cx);
+                    }
+                    this.editing_footnote_def = None;
+                    this.clamp_cursor_after_doc_change();
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                });
+                true
+            });
+            let submit_enter = submit.clone();
+            dialog
+                .centered()
+                .w(px(460.))
+                .title(locale.text("footnote_dialog_title"))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            Input::new(&label_input)
+                                .prefix(lucide_icon("icons/hash.svg"))
+                                .cleanable(true),
+                        )
+                        .child(
+                            Input::new(&content_input)
+                                .prefix(lucide_icon("icons/bookmark-plus.svg"))
+                                .cleanable(true),
+                        ),
+                )
+                .footer(Self::dialog_action_footer(
+                    "footnote-dlg",
+                    locale.text("cancel"),
+                    locale.text("footnote_apply"),
+                    false,
+                    submit,
+                ))
+                .on_ok(move |_, window, cx| submit_enter(window, cx))
+        });
+    }
+
     pub(in crate::workspace) fn open_image_url_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
         let url_input = cx.new(|cx| {

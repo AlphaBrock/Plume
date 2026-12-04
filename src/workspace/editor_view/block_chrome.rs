@@ -8,6 +8,7 @@ impl MarkdownWorkspace {
         &self,
         idx: usize,
         block: &RichBlock,
+        block_id: u64,
         mut rendered: AnyElement,
         nest: &[Ctn],
         numbering: &HashMap<usize, u32>,
@@ -15,6 +16,8 @@ impl MarkdownWorkspace {
         line_height: f32,
         marker_col: f32,
         pal: Palette,
+        locale: Locale,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
             // 列表标记：圆点/编号/复选框靠右贴着正文，所有列表的正文左边对齐；
             // 编号位数多时往左伸出去（悬挂编号）
@@ -90,23 +93,106 @@ impl MarkdownWorkspace {
             }
 
             if let RichBlock::FootnoteDef { label, .. } = block {
+                let badge_label = label.clone();
+                let edit_label = label.clone();
+                let edit_tip = locale.text("footnote_edit_tip");
+                let refs = self.doc.footnote_ref_locations(label);
+                let ref_count = refs.len();
+                let first_ref = refs.first().copied();
+                let back_tip = locale.text("footnote_jump_ref");
+
+                let badge_btn = h_flex()
+                    .id(("fn-def-badge", block_id))
+                    .flex_shrink_0()
+                    .h(px(22.))
+                    .px(px(7.))
+                    .mt(px(((line_height - 22.0) * 0.5).max(1.0)))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .bg(pal.accent.opacity(0.13))
+                    .border_1()
+                    .border_color(pal.accent.opacity(0.35))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.accent)
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(pal.accent.opacity(0.22))
+                            .border_color(pal.accent.opacity(0.65))
+                    })
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(edit_tip).build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_footnote_dialog(Some(block_id), edit_label.clone(), window, cx);
+                    }))
+                    .child(format!("[^{badge_label}]"));
+
+                let back_btn = first_ref.map(|ref_addr| {
+                    h_flex()
+                        .id(("fn-def-back", block_id))
+                        .flex_shrink_0()
+                        .h(px(24.))
+                        .px(px(6.))
+                        .gap(px(3.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(pal.text_muted)
+                        .hover(move |s| s.bg(pal.hover_bg).text_color(pal.accent))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(back_tip).build(window, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.place_caret(ref_addr, Caret::new(0), false);
+                            window.focus(&this.focus_handle, cx);
+                            this.smooth_scroll_to_leaf(ref_addr, window, cx);
+                            cx.notify();
+                        }))
+                        .child(Icon::default().path("icons/undo-2.svg").size(px(12.5)))
+                        .when(ref_count > 1, |d| d.child(ref_count.to_string()))
+                });
+
                 rendered = h_flex()
                     .w_full()
-                    .items_start()
-                    .gap(px(8.))
+                    .min_w_0()
+                    .items_stretch()
+                    .gap(px(10.))
+                    .pl(px(8.))
+                    .pr(px(12.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(pal.muted_surface)
+                    .border_1()
+                    .border_color(pal.subtle_border)
                     .child(
                         div()
                             .flex_shrink_0()
-                            .min_w(px(font_size * 1.2))
-                            .text_size(px(font_size * 0.8))
-                            .line_height(px(line_height))
-                            .text_color(pal.accent)
-                            .child(match self.doc.footnote_number(label) {
-                                Some(n) => format!("{n}."),
-                                None => format!("{label}."),
-                            }),
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(pal.accent.opacity(0.72)),
                     )
-                    .child(div().flex_1().min_w_0().child(rendered))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_start()
+                            .gap(px(10.))
+                            .child(badge_btn)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px((font_size - 0.8).max(12.5)))
+                                    .child(rendered),
+                            )
+                            .when_some(back_btn, |d, btn| d.child(btn)),
+                    )
                     .into_any_element();
             }
 
@@ -253,6 +339,14 @@ impl MarkdownWorkspace {
                                 .into_any_element(),
                             0x6366f1,
                         ),
+                        RichBlock::CodeBlock { .. } if block.is_mermaid() => (
+                            Icon::default()
+                                .path("icons/git-branch.svg")
+                                .size(px(12.5))
+                                .text_color(Hsla::from(rgb(0xa855f7)))
+                                .into_any_element(),
+                            0xa855f7,
+                        ),
                         RichBlock::CodeBlock { .. } => (
                             Icon::default()
                                 .path("icons/braces.svg")
@@ -304,6 +398,14 @@ impl MarkdownWorkspace {
                         RichBlock::Toc { .. } => (
                             Icon::default()
                                 .path("icons/table-of-contents.svg")
+                                .size(px(12.5))
+                                .text_color(pal.accent)
+                                .into_any_element(),
+                            0x006cca,
+                        ),
+                        RichBlock::FootnoteDef { .. } => (
+                            Icon::default()
+                                .path("icons/bookmark-plus.svg")
                                 .size(px(12.5))
                                 .text_color(pal.accent)
                                 .into_any_element(),

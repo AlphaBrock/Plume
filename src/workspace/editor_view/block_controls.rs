@@ -120,7 +120,9 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
             // 代码块卡片：浅灰单底无横线 + 左上折叠「代码块」+ 右上语言选择与复制 + 聚焦/悬停蓝边
-            if let RichBlock::CodeBlock { lang, code, .. } = block {
+            if let RichBlock::CodeBlock { lang, code, .. } = block
+                && !block.is_mermaid()
+            {
                 let code_copy = code.clone();
                 let current_lang = crate::markdown::richtext::code_lang(lang).to_string();
                 let lang_spec = lang::lookup(&current_lang);
@@ -166,6 +168,7 @@ impl MarkdownWorkspace {
                     })
                     .trigger(CodeLangTrigger {
                         block_id,
+                        spec: lang_spec,
                         label: lang_label.to_lowercase().into(),
                         tip: locale.text("tip_edit_code_lang"),
                         open: is_editing_lang,
@@ -193,17 +196,18 @@ impl MarkdownWorkspace {
                                 || (active_lang_cmp.is_empty() && spec.token == "text");
                             let token = spec.token.to_string();
                             let w_pick = weak_lang_content.clone();
+                            let icon_el = crate::workspace::overlays::slash_menu::render_lang_icon(spec, 16.0);
                             items = items.child(
                                 h_flex()
                                     .id(("code-lang-opt", block_id * 100 + ix as u64))
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(8.))
+                                    .gap(px(9.))
                                     .px(px(10.))
                                     .py(px(7.))
                                     .rounded(px(6.))
                                     .cursor_pointer()
-                                    .text_size(px(14.))
+                                    .text_size(px(13.5))
                                     .line_height(px(20.))
                                     .font_weight(if is_active {
                                         FontWeight::MEDIUM
@@ -222,6 +226,7 @@ impl MarkdownWorkspace {
                                             this.apply_code_lang_by_id(block_id, tok, window, cx);
                                         });
                                     })
+                                    .child(icon_el)
                                     .child(div().flex_1().min_w_0().truncate().child(spec.label))
                                     .when(is_active, |d| {
                                         d.child(
@@ -435,50 +440,80 @@ impl MarkdownWorkspace {
                 rendered = card.into_any_element();
             }
 
-            let raw_label = match block {
-                RichBlock::MathBlock { .. } => Some(locale.text("block_math")),
-                RichBlock::HtmlBlock { .. } => Some(locale.text("block_html")),
-                RichBlock::Definition { .. } => Some(locale.text("block_definition")),
+            let raw_meta = match block {
+                RichBlock::MathBlock { .. } => Some(("icons/sigma.svg", Hsla::from(rgb(0xec4899)), locale.text("block_math"))),
+                RichBlock::HtmlBlock { .. } => Some(("icons/code-xml.svg", Hsla::from(rgb(0xf97316)), locale.text("block_html"))),
+                RichBlock::Definition { .. } => Some(("icons/link.svg", pal.accent, locale.text("block_definition"))),
                 _ => None,
             };
-            if let (Some(label), Some(raw)) = (raw_label, block.raw_text()) {
-                let inner_r = px(CODE_RADIUS - 1.);
+            if let (Some((icon_path, icon_color, label)), Some(raw)) = (raw_meta, block.raw_text()) {
+                let raw_copy = raw.clone();
+                let copy_tip = locale.text("copy");
+                let copied_msg = locale.text("copied_notice").to_string();
+                let copy_btn = div()
+                    .id(("raw-copy-btn", block_id))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(26.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_color(pal.text_muted)
+                    .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(copy_tip).build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(raw_copy.clone()));
+                        window.push_notification(Notification::success(copied_msg.clone()), cx);
+                    }))
+                    .child(Icon::default().path("icons/copy.svg").size(px(14.)));
+
                 let header_bar = h_flex()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(32.))
+                    .w_full()
+                    .h(px(34.))
                     .items_center()
                     .justify_between()
-                    .px(px(10.))
-                    .rounded_t(inner_r)
+                    .px(px(12.))
                     .bg(pal.code_header_bg)
                     .border_b_1()
-                    .border_color(if cx.global::<Shell>().dark { gpui_kit::white().opacity(0.07) } else { gpui_kit::black().opacity(0.06) })
+                    .border_color(pal.subtle_border)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(div().text_xs().text_color(pal.text_muted).child(label))
                     .child(
-                        Clipboard::new(("raw-copy", block_id))
-                            .value(raw.clone())
-                            .tooltip(locale.text("copy")),
-                    );
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Icon::default()
+                                    .path(icon_path)
+                                    .size(px(13.5))
+                                    .text_color(icon_color),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_muted)
+                                    .child(label),
+                            ),
+                    )
+                    .child(copy_btn);
+
                 rendered = v_flex()
                     .w_full()
                     .min_w_0()
                     .rounded(px(CODE_RADIUS))
                     .bg(pal.code_bg)
                     .border_1()
-                    .border_color(pal.code_border)
+                    .border_color(if is_cursor_in_this {
+                        pal.accent.opacity(0.65)
+                    } else {
+                        pal.code_border
+                    })
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .min_w_0()
-                            .child(rendered)
-                            .child(header_bar),
-                    )
+                    .child(header_bar)
+                    .child(div().w_full().min_w_0().child(rendered))
                     .into_any_element();
             }
 
@@ -492,10 +527,149 @@ impl MarkdownWorkspace {
         idx: usize,
         block_id: u64,
         active_link_info: &Option<(usize, LeafAddr, Range<usize>, String)>,
+        active_footnote_info: &Option<(usize, String)>,
         pal: Palette,
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
+            // 光标位于脚注引用 `[^label]` 内时，展示浮动脚注预览与跳转/编辑操作条
+            if let Some((fn_blk, fn_label)) = active_footnote_info.as_ref() {
+                if *fn_blk == idx
+                    && !fn_label.is_empty()
+                    && self.selected_byte_range().is_empty()
+                    && self.selected_image.is_none()
+                {
+                    let found = self.doc.find_footnote_def(fn_label);
+                    let badge_text = format!("[^{fn_label}]");
+                    let bar = match found {
+                        Some((def_idx, def_id, exact_label, body_src)) => {
+                            let preview_text = if body_src.trim().is_empty() {
+                                locale.text("footnote_sample").to_string()
+                            } else {
+                                body_src.replace('\n', " ")
+                            };
+                            let edit_label = exact_label.clone();
+                            floating_toolbar(cx, true)
+                                .max_w(px(620.))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(30.))
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .pl(px(8.))
+                                        .pr(px(4.))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(pal.accent.opacity(0.13))
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.accent)
+                                                .child(badge_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .text_color(pal.text_muted)
+                                                .child(preview_text),
+                                        ),
+                                )
+                                .child(tool_divider(pal))
+                                .child(
+                                    tool_cell(("fn-jump", block_id), pal, false)
+                                        .child(tool_icon("icons/arrow-down.svg"))
+                                        .child(locale.text("footnote_jump_def"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let target = LeafAddr::Block(def_idx);
+                                            this.place_caret(target, Caret::new(0), false);
+                                            window.focus(&this.focus_handle, cx);
+                                            this.smooth_scroll_to_leaf(target, window, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    tool_cell(("fn-edit", block_id), pal, false)
+                                        .child(tool_icon("icons/pencil.svg"))
+                                        .child(locale.text("footnote_edit"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_footnote_dialog(
+                                                Some(def_id),
+                                                edit_label.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                        }
+                        None => {
+                            let create_label = fn_label.clone();
+                            let sample_text = locale.text("footnote_sample").to_string();
+                            floating_toolbar(cx, true)
+                                .max_w(px(540.))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(30.))
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .pl(px(8.))
+                                        .pr(px(4.))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(Hsla::from(rgb(0xf59e0b)).opacity(0.16))
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Hsla::from(rgb(0xd97706)))
+                                                .child(badge_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .text_color(pal.text_muted)
+                                                .child(locale.text("footnote_undefined")),
+                                        ),
+                                )
+                                .child(tool_divider(pal))
+                                .child(
+                                    tool_cell(("fn-create", block_id), pal, false)
+                                        .child(tool_icon("icons/plus.svg"))
+                                        .child(locale.text("footnote_create_def"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(new_idx) = this
+                                                .doc
+                                                .ensure_footnote_def(&create_label, &sample_text)
+                                            {
+                                                let target = LeafAddr::Block(new_idx);
+                                                let end = this.doc.leaf_rendered_text(target).len();
+                                                this.place_caret(target, Caret::new(end), false);
+                                                window.focus(&this.focus_handle, cx);
+                                                this.smooth_scroll_to_leaf(target, window, cx);
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                        }
+                    };
+                    item_box = item_box.child(h_flex().mt(px(6.)).child(bar));
+                }
+            }
+
             // 光标位于超链接内时，展示与格式栏同一套风格的链接操作条（打开 / 编辑 / 移除链接）
             if let Some((link_blk, link_addr, link_range, link_url)) = active_link_info.as_ref() {
                 let (link_blk, link_addr) = (*link_blk, *link_addr);
@@ -680,9 +854,10 @@ impl MarkdownWorkspace {
     }
 }
 
-/// 代码块右上角的语言名：淡淡的等宽小字（不带下拉箭头），悬停或打开选单时才有底色，点开换语言
+/// 代码块右上角的语言名：原版小图标 + 淡淡的等宽小字（不带下拉箭头），悬停或打开选单时才有底色，点开换语言
 struct CodeLangTrigger {
     block_id: u64,
+    spec: Option<&'static lang::LangSpec>,
     label: SharedString,
     tip: &'static str,
     open: bool,
@@ -704,13 +879,15 @@ impl IntoElement for CodeLangTrigger {
     type Element = AnyElement;
 
     fn into_element(self) -> AnyElement {
-        let Self { block_id, label, tip, open, pal } = self;
+        let Self { block_id, spec, label, tip, open, pal } = self;
+        let icon_el = spec.map(|s| crate::workspace::overlays::slash_menu::render_lang_icon(s, 13.5));
         div()
             .id(("code-lang-btn", block_id))
             .h(px(CODE_CTRL_H - 2.0))
             .px(px(7.))
             .flex()
             .items_center()
+            .gap(px(5.))
             .rounded(px(6.))
             .cursor_pointer()
             .font(crate::ui::theme::mono_font())
@@ -719,6 +896,7 @@ impl IntoElement for CodeLangTrigger {
             .when(open, |d| d.bg(pal.hover_bg))
             .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text_muted))
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+            .when_some(icon_el, |d, ic| d.child(ic))
             .child(label)
             .into_any_element()
     }

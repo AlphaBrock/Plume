@@ -87,9 +87,65 @@ impl MarkdownWorkspace {
         }
     }
 
+    /// 当光标位于正文中的脚注引用 `[^label]` 内时，跟踪其绑定的目标 `FootnoteDef`：
+    /// 若用户直接修改了 `[^old]` → `[^new]`（无论第 1 次、第 2 次还是多次更新），且文档中没有其他引用仍指向 `old`、
+    /// 也没有其他定义占用 `new`，则自动把目标 `FootnoteDef` 的标签同步更新为 `new` 并刷新全局 `defs`。
+    pub(in crate::workspace) fn sync_inline_footnote_target(&mut self) {
+        let Some(addr) = self.cursor_leaf else {
+            self.editing_footnote_def = None;
+            return;
+        };
+        if let LeafAddr::Block(bi) = addr {
+            if matches!(self.doc.blocks.get(bi), Some(RichBlock::FootnoteDef { .. })) {
+                self.editing_footnote_def = None;
+                return;
+            }
+        }
+        let syntax = self
+            .doc
+            .leaf_rich_text(addr)
+            .and_then(|rt| rt.footnote_syntax_at(self.cursor_head.index));
+        let Some((_, label)) = syntax else {
+            self.editing_footnote_def = None;
+            return;
+        };
+        if let Some((tracked_addr, def_id, prev_label)) = self.editing_footnote_def.clone() {
+            if tracked_addr == addr {
+                if label.is_empty() {
+                    // 退格清空标签的中间态 `[^]`：保留绑定，等待用户输入新值
+                    return;
+                }
+                if label.eq_ignore_ascii_case(&prev_label) {
+                    return;
+                }
+                if let Some((_, existing_id, existing_exact, _)) = self.doc.find_footnote_def(&label)
+                {
+                    self.editing_footnote_def = Some((addr, existing_id, existing_exact));
+                    return;
+                }
+                if self.doc.footnote_ref_count(&prev_label) == 0
+                    && self.doc.rename_footnote_label_only(def_id, &label)
+                {
+                    self.editing_footnote_def = Some((addr, def_id, label));
+                    return;
+                }
+                self.editing_footnote_def = None;
+                return;
+            }
+        }
+        if !label.is_empty() {
+            if let Some((_, def_id, exact, _)) = self.doc.find_footnote_def(&label) {
+                self.editing_footnote_def = Some((addr, def_id, exact));
+                return;
+            }
+        }
+        self.editing_footnote_def = None;
+    }
+
     pub(in crate::workspace) fn sync_doc_cursor(&mut self) {
-        // 露出符号：光标落点决定哪些元素露出原文，显示文本跟着变，偏移要换算
+        // 先同步行内正在编辑的脚注引用与目标定义，再刷新光标露出范围
         if self.ime_marked_range.is_none() {
+            self.sync_inline_footnote_target();
             let (anchor, head) = self.doc.sync_reveal(
                 self.cursor_leaf,
                 self.cursor_head.index,
@@ -128,6 +184,7 @@ impl MarkdownWorkspace {
         }
         self.cursor_head = clamped;
         self.ime_marked_range = None;
+        self.outline_prefer_cursor.set(true);
         self.sync_doc_cursor();
         self.reset_caret_blink();
     }
@@ -355,12 +412,19 @@ impl MarkdownWorkspace {
             return;
         }
         let query = after_ticks.trim().to_string();
+        let query_changed = self
+            .fence_menu
+            .as_ref()
+            .is_none_or(|f| f.addr != addr || f.query != query);
         let count = lang::filter_languages(&query).len();
         let selected = self
             .fence_menu
             .as_ref()
-            .filter(|f| f.addr == addr)
+            .filter(|f| f.addr == addr && f.query == query)
             .map_or(0, |f| if count == 0 { 0 } else { f.selected.min(count - 1) });
+        if query_changed {
+            self.fence_scroll.scroll_to_item(0);
+        }
         self.fence_menu = Some(FenceMenuState {
             addr,
             query,

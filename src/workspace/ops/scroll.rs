@@ -397,38 +397,43 @@ impl MarkdownWorkspace {
         }
     }
 
-    /// Scroll-Spy：优先追踪视口顶部 96px 以内的最后一个标题；若未滚动则跟随光标所在章节。
+    /// Scroll-Spy：优先追踪视口顶部 96px 以内的最后一个标题（包括滚回最顶部 `scroll_y == 0` 时，
+    /// 绝不误回退到停留在文末的离屏光标）；仅当用户刚点击/编辑且光标仍在当前视口内时跟随光标所在章节。
     /// 直接遍历标题块索引，不触发 `doc.outline()` 的标题解析与堆分配。
     pub(in crate::workspace) fn active_outline_block(&self) -> Option<usize> {
-        let mut heading_indices = self
+        let heading_indices: Vec<usize> = self
             .doc
             .blocks
             .iter()
             .enumerate()
-            .filter_map(|(idx, b)| matches!(b, RichBlock::Heading { .. }).then_some(idx));
-        let first_heading = heading_indices.next()?;
-        if self.mode == EditorViewMode::Wysiwyg {
-            let viewport = self.scroll_handle.bounds();
-            let scroll_y = self.scroll_handle.offset().y;
-            if viewport.size.height > px(1.0) && scroll_y < px(-4.0) {
-                // 视口顶部往下 96px 以内的最后一个标题（按记下的块位置，视口外的标题也算得到）
-                let threshold = -f32::from(scroll_y) + 96.0;
-                let tops = self.block_tops.borrow();
-                let spied = std::iter::once(first_heading)
-                    .chain(heading_indices.clone())
-                    .filter(|&idx| tops.get(idx).is_some_and(|t| *t <= threshold))
-                    .last();
-                if spied.is_some() {
-                    return spied;
-                }
-            }
+            .filter_map(|(idx, b)| matches!(b, RichBlock::Heading { .. }).then_some(idx))
+            .collect();
+        if heading_indices.is_empty() {
+            return None;
         }
         let cur_block = self.current_block_index();
-        std::iter::once(first_heading)
-            .chain(heading_indices)
+        if self.mode == EditorViewMode::Wysiwyg {
+            let viewport = self.scroll_handle.bounds();
+            let view_h = f32::from(viewport.size.height);
+            let tops = self.block_tops.borrow();
+            if view_h > 1.0 && tops.len() > 1 {
+                let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
+                return resolve_active_outline_heading(
+                    &heading_indices,
+                    &tops,
+                    scroll_top,
+                    view_h,
+                    cur_block,
+                    self.outline_prefer_cursor.get(),
+                );
+            }
+        }
+        heading_indices
+            .iter()
+            .copied()
             .filter(|&idx| idx <= cur_block)
             .last()
-            .or(Some(first_heading))
+            .or_else(|| heading_indices.first().copied())
     }
 
 }
@@ -494,9 +499,45 @@ fn caret_scroll_delta(
     }
 }
 
+/// 纯函数计算大纲应高亮的标题块索引：
+/// - 若 `prefer_cursor` 为真且光标块位于当前视口内（例如用户刚点选文末标题或在一屏文档内点击编辑），高亮光标所属章节；
+/// - 否则一律按当前视口顶部 `scroll_top + 96px` 执行 Scroll-Spy（包含 `scroll_top == 0` 滚回顶部的场景），
+///   彻底避免滚回页面顶部时错误回退到停留在文末的离屏光标。
+fn resolve_active_outline_heading(
+    heading_indices: &[usize],
+    tops: &[f32],
+    scroll_top: f32,
+    view_h: f32,
+    cur_block: usize,
+    prefer_cursor: bool,
+) -> Option<usize> {
+    let first_heading = *heading_indices.first()?;
+    if prefer_cursor {
+        let cur_visible = tops
+            .get(cur_block)
+            .zip(tops.get(cur_block + 1))
+            .is_some_and(|(&top, &bottom)| bottom >= scroll_top && top <= scroll_top + view_h);
+        if cur_visible {
+            return heading_indices
+                .iter()
+                .copied()
+                .filter(|&idx| idx <= cur_block)
+                .last()
+                .or(Some(first_heading));
+        }
+    }
+    let threshold = scroll_top.max(0.0) + 96.0;
+    heading_indices
+        .iter()
+        .copied()
+        .filter(|&idx| tops.get(idx).is_some_and(|&t| t <= threshold))
+        .last()
+        .or(Some(first_heading))
+}
+
 #[cfg(test)]
 mod scroll_tests {
-    use super::{block_scroll_target_y, caret_scroll_delta};
+    use super::{block_scroll_target_y, caret_scroll_delta, resolve_active_outline_heading};
 
     #[test]
     fn visible_block_does_not_scroll_when_only_if_hidden() {
@@ -553,6 +594,33 @@ mod scroll_tests {
         assert_eq!(
             caret_scroll_delta(402.0, 24.0, 0.0, 800.0, true, false),
             Some(66.0)
+        );
+    }
+
+    #[test]
+    fn scrolling_back_to_top_highlights_first_heading_even_if_cursor_is_at_bottom() {
+        // 标题块位于 0, 2, 4, 6；光标曾停在底部块 7（y=2600..2700），用户滚轮滚回顶部 scroll_top = 0.0
+        let headings = [0, 2, 4, 6];
+        let tops = [32.0, 120.0, 480.0, 900.0, 1400.0, 1900.0, 2400.0, 2600.0, 2750.0];
+        // 滚回顶部后 prefer_cursor=false：必须高亮顶部标题 0，而非底部标题 6
+        assert_eq!(
+            resolve_active_outline_heading(&headings, &tops, 0.0, 700.0, 7, false),
+            Some(0)
+        );
+        // 即使 prefer_cursor=true，离屏的底部光标也绝不能覆盖滚回顶部的视口定位
+        assert_eq!(
+            resolve_active_outline_heading(&headings, &tops, 0.0, 700.0, 7, true),
+            Some(0)
+        );
+        // 若用户真的滚到底部并点击了最后一个标题（块 6 在视口内），高亮块 6
+        assert_eq!(
+            resolve_active_outline_heading(&headings, &tops, 2050.0, 700.0, 6, true),
+            Some(6)
+        );
+        // 用户从底部向上滚动（prefer_cursor=false）到 y=420：高亮块 2（top=480 <= 420+96=516）
+        assert_eq!(
+            resolve_active_outline_heading(&headings, &tops, 420.0, 700.0, 6, false),
+            Some(2)
         );
     }
 }

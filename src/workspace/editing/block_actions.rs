@@ -328,13 +328,32 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn insert_footnote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode != EditorViewMode::Wysiwyg {
             let sample = Self::locale(cx).text("footnote_sample");
-            self.insert_source_snippet(&format!("\n[^1]: {sample}\n"), window, cx);
+            let next_num = self.doc.next_footnote_number();
+            self.insert_source_snippet(&format!("[^{next_num}]\n\n[^{next_num}]: {sample}\n"), window, cx);
             return;
         }
         let idx = self.current_block_index();
         let sample = Self::locale(cx).text("footnote_sample").to_string();
-        let next = self.doc.insert_footnote_block(idx, &sample);
-        self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
+        let is_empty_para = matches!(
+            self.doc.blocks.get(idx),
+            Some(RichBlock::Paragraph { content, .. }) if content.is_empty()
+        );
+        if is_empty_para {
+            let next = self.doc.insert_footnote_block(idx, &sample);
+            self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
+            cx.notify();
+            return;
+        }
+        // 正文非空块中插入脚注：在光标处插入 `[^N]` 引用并在文档底部成对创建对应脚注定义
+        let addr = self.cursor_leaf.unwrap_or(LeafAddr::Block(idx));
+        let next_num = self.doc.next_footnote_number();
+        let label = next_num.to_string();
+        let range = self.selected_byte_range();
+        let (pos, _) = self.doc.replace_in_leaf(addr, range, &format!("[^{label}]"));
+        let _ = self.doc.ensure_footnote_def(&label, &sample);
+        self.place_caret(addr, Caret::new(pos), false);
+        window.focus(&self.focus_handle, cx);
+        self.schedule_caret_reveal(window, cx);
         cx.notify();
     }
 

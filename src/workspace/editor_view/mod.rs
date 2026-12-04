@@ -65,6 +65,18 @@ impl MarkdownWorkspace {
             Some((addr.block_index(), addr, range, url))
         });
 
+        // 检测当前光标是否位于正文中的脚注引用 `[^label]` 内（渲染浮动脚注预览与跳转条）
+        let active_footnote_info = self.cursor_leaf.and_then(|addr| {
+            if let LeafAddr::Block(bi) = addr
+                && matches!(self.doc.blocks.get(bi), Some(RichBlock::FootnoteDef { .. }))
+            {
+                return None;
+            }
+            let rt = self.doc.leaf_rich_text(addr)?;
+            let (_, label) = rt.footnote_syntax_at(self.cursor_head.index)?;
+            (!label.is_empty()).then(|| (addr.block_index(), label))
+        });
+
         // ---- 虚拟化：只画视口上下各一屏以内的块，其余换成量好高度的占位 ----
         // 文本块首次或状态变化时会实测一次；含图片/Mermaid/公式的异步块仅在进入虚拟窗口后才渲染与加载，
         // 避免单张图就绪触发全局 epoch 递增时把整篇文档离屏图片全部唤醒重排。
@@ -81,9 +93,10 @@ impl MarkdownWorkspace {
         let virtual_on = effective_view_h > 1.0 && !virtualization_disabled();
         let epoch = image_cache::refresh_epoch();
         let active_link_block = active_link_info.as_ref().map(|(bi, ..)| *bi);
+        let active_footnote_block = active_footnote_info.as_ref().map(|(bi, _)| *bi);
         let anchor_block = self.anchor_leaf.map(LeafAddr::block_index);
         let selected_image_block = self.selected_image.map(|(addr, _)| addr.block_index());
-        let block_state = |idx: usize, id: u64| -> [bool; 7] {
+        let block_state = |idx: usize, id: u64| -> [bool; 8] {
             [
                 cur_block == idx,
                 self.editing_mermaid_id == Some(id),
@@ -92,27 +105,95 @@ impl MarkdownWorkspace {
                 selected_image_block == Some(idx),
                 self.collapsed_code_blocks.contains(&id),
                 active_link_block == Some(idx),
+                active_footnote_block == Some(idx),
             ]
         };
+        let col_max_w_f32 = if self.prefs.wide_paper { 1100.0 } else { 820.0 };
+        let view_w = f32::from(viewport.size.width);
+        let effective_col_w = if view_w > 1.0 {
+            view_w.min(col_max_w_f32).round() as u32
+        } else {
+            0
+        };
+        let scale_bits = window.scale_factor().to_bits();
         let env = (
-            f32::from(viewport.size.width).round() as u32,
+            effective_col_w,
             font_size.to_bits(),
             self.prefs.wide_paper,
+            scale_bits,
         );
+        let layout_key = (
+            view_w.round() as u32,
+            view_h.round() as u32,
+            font_size.to_bits(),
+            self.prefs.wide_paper,
+            scale_bits,
+        );
+
+        // 检测窗口放大/最大化/还原/拖拽缩窄/界面缩放/宽版切换：锁住变更前的编辑或阅读锚点，
+        // 避免缩放后排版换行变化或缓存失效把正在编辑的位置推到底部或视野之外。
+        if view_w > 10.0
+            && view_h > 10.0
+            && self.scroll_anim_target.is_none()
+            && self.pending_scroll_leaf.is_none()
+        {
+            let mut saved_anchor = self.viewport_anchor.borrow_mut();
+            if let Some(prev) = saved_anchor.as_mut() {
+                if prev.layout_key != layout_key && prev.doc_rev == self.doc.revision {
+                    let mut pending = self.pending_resize_anchor.borrow_mut();
+                    match pending.as_mut() {
+                        Some(existing) => {
+                            // 连续拖拽改窗宽期间沿用最初起点锚点，避免逐帧累积漂移
+                            existing.remaining_frames = 4;
+                        }
+                        None => {
+                            *pending = Some(ResizeAnchor {
+                                anchor: *prev,
+                                remaining_frames: 4,
+                            });
+                        }
+                    }
+                    prev.layout_key = layout_key;
+                }
+            }
+        }
+        let resize_anchor_block = self
+            .pending_resize_anchor
+            .borrow()
+            .map(|ra| ra.anchor.block_idx.min(total.saturating_sub(1)));
         let pinned_blocks = [
             Some(cur_block),
             cur_block.checked_sub(1),
             Some(cur_block + 1),
             anchor_block,
             selected_image_block,
+            resize_anchor_block,
+            resize_anchor_block.and_then(|i| i.checked_sub(1)),
+            resize_anchor_block.map(|i| i + 1),
         ];
         let (mut render_flags, tops) = {
             let mut cache = self.measured.borrow_mut();
+            let mut virtual_scroll_top = scroll_top;
+            if let Some(ra) = *self.pending_resize_anchor.borrow() {
+                let target_idx = ra.anchor.block_idx.min(total.saturating_sub(1));
+                let prev_tops = self.block_tops.borrow();
+                if let Some(&est_top) = prev_tops.get(target_idx) {
+                    let desired = desired_resize_offset(
+                        ra.anchor.offset_from_top,
+                        ra.anchor.rel_y,
+                        effective_view_h,
+                    );
+                    let target_scroll = (est_top - desired).max(0.0);
+                    if (target_scroll - scroll_top).abs() > effective_view_h * 0.45 {
+                        virtual_scroll_top = target_scroll;
+                    }
+                }
+            }
             plan_virtual_blocks(
                 &self.doc,
                 &mut cache,
                 env,
-                scroll_top,
+                virtual_scroll_top,
                 effective_view_h,
                 virtual_on,
                 epoch,
@@ -121,6 +202,7 @@ impl MarkdownWorkspace {
                 &block_state,
             )
         };
+        let current_env_gen = self.measured.borrow().env_gen;
         *self.block_tops.borrow_mut() = tops.clone();
         // 拖着的块会滑到落点那里当空位，哪怕原位置已经滚出视口也要画
         let drag_span = self.block_drag_span();
@@ -148,19 +230,27 @@ impl MarkdownWorkspace {
         let is_blank_doc = self.doc.blocks.len() == 1
             && matches!(&self.doc.blocks[0], RichBlock::Paragraph { content, .. } if content.is_empty());
         let mut rendered_items: Vec<AnyElement> = Vec::with_capacity(host_blocks.len() * 2 + 2);
-        // 和 rendered_items 一一对应：画出来的块记下（块 ID、量高度用的状态、上外边距、下外边距、拖动让位的偏移），占位记 None
-        let mut measure_metas: Vec<Option<(u64, MeasureKey, f32, f32, f32)>> = Vec::with_capacity(host_blocks.len() * 2 + 2);
+        // 和 rendered_items 一一对应：画出来的块记下（块下标、块 ID、量高度用的状态、上外边距、下外边距、拖动让位的偏移），占位记 None
+        let mut measure_metas: Vec<Option<(usize, u64, MeasureKey, f32, f32, f32)>> =
+            Vec::with_capacity(host_blocks.len() * 2 + 2);
         // 和 rendered_items 一一对应：本帧按 tops 预计的外框顶部（相对内容列），排版后用来做滚动锚定
         let mut planned_tops: Vec<f32> = Vec::with_capacity(host_blocks.len() * 2 + 2);
         let mut next_unplaced = 0usize;
         // 上一块什么都没画（没有节点）时：去掉它的记录，按 0 高度记下
         let settle_empty = |items: &Vec<AnyElement>,
-                            metas: &mut Vec<Option<(u64, MeasureKey, f32, f32, f32)>>,
+                            metas: &mut Vec<Option<(usize, u64, MeasureKey, f32, f32, f32)>>,
                             planned: &mut Vec<f32>| {
             if metas.len() > items.len() {
                 planned.pop();
-                if let Some(Some((id, key, ..))) = metas.pop() {
-                    self.measured.borrow_mut().blocks.insert(id, Measured { key, height: 0.0 });
+                if let Some(Some((_, id, key, ..))) = metas.pop() {
+                    self.measured.borrow_mut().blocks.insert(
+                        id,
+                        Measured {
+                            key,
+                            env_gen: current_env_gen,
+                            height: 0.0,
+                        },
+                    );
                 }
             }
         };
@@ -193,6 +283,7 @@ impl MarkdownWorkspace {
             };
             planned_tops.push(tops[idx]);
             measure_metas.push(Some((
+                idx,
                 block_id,
                 MeasureKey {
                     block: block.clone(),
@@ -206,6 +297,7 @@ impl MarkdownWorkspace {
                     } else {
                         0
                     },
+                    defs_rev: block_defs_rev(block, self.doc.defs_revision),
                 },
                 mt_px,
                 mb_px,
@@ -216,21 +308,17 @@ impl MarkdownWorkspace {
             let is_empty_para =
                 matches!(block, RichBlock::Paragraph { content, .. } if content.is_empty());
 
-            if let RichBlock::CodeBlock { code, .. } = block {
-                if block.is_mermaid() {
-                    zero_card_margins(&mut measure_metas);
-                    rendered_items.push(card_shift(self.render_mermaid_card(block_id, code, dimmed, mt_px, mb_px, pal, dark, locale, cx)));
-                    continue;
-                }
-            }
-
             if let Some(video_src) = block.video_src() {
                 zero_card_margins(&mut measure_metas);
                 rendered_items.push(card_shift(self.render_video_card(block, block_id, video_src, &base_dir_for_video, dimmed, mt_px, mb_px, pal, locale, cx)));
                 continue;
             }
 
-            let mut rendered = if let RichBlock::Toc { .. } = block {
+            let mut rendered = if let RichBlock::CodeBlock { code, .. } = block
+                && block.is_mermaid()
+            {
+                self.render_mermaid_card(block_id, code, pal, dark, locale, cx)
+            } else if let RichBlock::Toc { .. } = block {
                 self.render_toc_card(block_id, pal, locale, cx)
             } else {
                 let Some(node) = maybe_node else {
@@ -331,7 +419,7 @@ impl MarkdownWorkspace {
 
             rendered = self.wrap_code_and_raw_card(block, block_id, rendered, is_cursor_in_this, pal, locale, cx);
             rendered = self.render_math_block_card(idx, block, block_id, rendered, is_cursor_in_this, font_size, pal, window, cx);
-            rendered = self.wrap_block_list_and_quote(idx, block, rendered, &nest, &numbering, font_size, line_height, marker_col, pal);
+            rendered = self.wrap_block_list_and_quote(idx, block, block_id, rendered, &nest, &numbering, font_size, line_height, marker_col, pal, locale, cx);
             let (row_group, gutter_handle) = self.render_block_gutter_handle(
                 idx, block, block_id, is_empty_para, is_cursor_in_this, &numbering, font_size, marker_col, indent_px, pal, cx,
             );
@@ -362,7 +450,7 @@ impl MarkdownWorkspace {
                     rendered
                 });
 
-            item_box = self.attach_block_inline_bars(item_box, idx, block_id, &active_link_info, pal, locale, cx);
+            item_box = self.attach_block_inline_bars(item_box, idx, block_id, &active_link_info, &active_footnote_info, pal, locale, cx);
             if let Some(glow) = self.block_glow_overlay(block, dark) {
                 item_box = item_box.child(glow);
             }
@@ -438,11 +526,37 @@ impl MarkdownWorkspace {
         // 平滑滚动和跳转自己会对齐目标，期间不插手；在顶部时上方没有块，也不需要。
         // 只在锚点上方有块这一帧高度变了时才修正：占位按设备像素取整，和预计位置会差不到一个设备像素，
         // 这个差和滚动位置无关，滚多少都消不掉，每帧都修就会跟着光标闪烁一点点往上滚
+        let has_resize_anchor = self.pending_resize_anchor.borrow().is_some();
         let anchor_scroll = (virtual_on
+            && !has_resize_anchor
             && scroll_top > 0.5
             && self.scroll_anim_target.is_none()
             && self.pending_scroll_leaf.is_none())
         .then(|| self.scroll_handle.clone());
+        let resize_scroll = self.scroll_handle.clone();
+        let viewport_anchor_sink = self.viewport_anchor.clone();
+        let resize_anchor_sink = self.pending_resize_anchor.clone();
+        let geoms_for_anchor = self.geometries.clone();
+        let active_cursor_info = self.cursor_leaf.and_then(|addr| {
+            let key = self.doc.leaf_key_for(addr)?;
+            Some((addr, key, self.cursor_head.index))
+        });
+        let resize_cursor_key = self
+            .pending_resize_anchor
+            .borrow()
+            .and_then(|ra| ra.anchor.leaf_addr)
+            .and_then(|addr| self.doc.leaf_key_for(addr));
+        let saved_cursor_key = self
+            .viewport_anchor
+            .borrow()
+            .and_then(|a| a.leaf_addr)
+            .and_then(|addr| self.doc.leaf_key_for(addr));
+        let resize_anchor_allowed =
+            self.scroll_anim_target.is_none() && self.pending_scroll_leaf.is_none();
+        let doc_rev_for_anchor = self.doc.revision;
+        let font_bits_for_anchor = font_size.to_bits();
+        let wide_for_anchor = self.prefs.wide_paper;
+        let scale_bits_for_anchor = scale_bits;
         let measured_sink = self.measured.clone();
 
         let pad_bottom = if self.prefs.typewriter_mode {
@@ -450,11 +564,7 @@ impl MarkdownWorkspace {
         } else {
             px(96.)
         };
-        let col_max_w = if self.prefs.wide_paper {
-            px(1100.)
-        } else {
-            px(820.)
-        };
+        let col_max_w = px(col_max_w_f32);
 
         // 满幅阅读平面：居中排版列，左侧 14px + 每块 46px 手柄区 = 60px 视觉边距
         let content_left = self.content_left.clone();
@@ -487,7 +597,7 @@ impl MarkdownWorkspace {
                     let b = bounds.get(i)?;
                     // 让位偏移只挪了画的位置，量的时候扣掉
                     let (mt, dy) = match measure_metas.get(i)? {
-                        Some((_, _, mt, _, dy)) => (*mt, *dy),
+                        Some((_, _, _, mt, _, dy)) => (*mt, *dy),
                         None => (0.0, 0.0),
                     };
                     Some(f32::from(b.top()) - mt - dy)
@@ -496,7 +606,7 @@ impl MarkdownWorkspace {
                 // 记下这一帧哪些块的实测高度变了（新进虚拟窗口、估算换成实测、内容变高变矮）
                 let mut resized = vec![false; measure_metas.len()];
                 for (i, meta) in measure_metas.iter().enumerate() {
-                    let (Some((id, key, mt, mb, dy)), Some(b)) = (meta, bounds.get(i)) else {
+                    let (Some((_, id, key, mt, mb, dy)), Some(b)) = (meta, bounds.get(i)) else {
                         continue;
                     };
                     let this_top = f32::from(b.top()) - mt - dy;
@@ -505,24 +615,180 @@ impl MarkdownWorkspace {
                         None => f32::from(b.size.height) + mt + mb,
                     }
                     .max(0.0);
-                    let old = cache.blocks.insert(*id, Measured { key: key.clone(), height });
+                    let old = cache.blocks.insert(
+                        *id,
+                        Measured {
+                            key: key.clone(),
+                            env_gen: current_env_gen,
+                            height,
+                        },
+                    );
                     resized[i] = old.is_none_or(|m| (m.height - height).abs() > 0.01);
                 }
                 drop(cache);
-                if let Some(scroll) = anchor_scroll.as_ref() {
-                    let view_top = scroll.bounds().top();
-                    // 第一个子元素就在内容列顶部，实际位置和预计位置一定一致，用它换算出内容列原点
-                    let origin = outer_top(0).zip(planned_tops.first()).map(|(top, plan)| top - plan);
-                    let anchor = bounds.iter().position(|b| b.bottom() > view_top);
-                    if let (Some(origin), Some(k)) = (origin, anchor) {
-                        if let (Some(actual), Some(plan)) = (outer_top(k), planned_tops.get(k)) {
-                            let delta = actual - (origin + plan);
-                            let above_resized = resized.iter().take(k).any(|r| *r);
-                            if let Some(dy) = anchor_correction(delta, above_resized, window.scale_factor()) {
-                                let offset = scroll.offset();
-                                scroll.set_offset(point(offset.x, offset.y - px(dy)));
+
+                // 1. 在 prepaint 阶段立即用本帧真实绘制出的视口尺寸检测窗口放大/最大化/还原/缩放：
+                //    GPUI 的 `scroll_handle.bounds()` 在 `render()` 时仍是上一帧旧值，到 `prepaint` 才更新为新值；
+                //    这里抢在覆盖 `viewport_anchor` 之前第一时间捕获尺寸变化并立刻对齐，彻底杜绝首帧漂移！
+                let sb = resize_scroll.bounds();
+                let new_view_top = f32::from(sb.top());
+                let new_view_w = f32::from(sb.size.width);
+                let new_view_h = f32::from(sb.size.height);
+                let painted_layout_key = (
+                    new_view_w.round() as u32,
+                    new_view_h.round() as u32,
+                    font_bits_for_anchor,
+                    wide_for_anchor,
+                    scale_bits_for_anchor,
+                );
+                if resize_anchor_allowed && new_view_w > 10.0 && new_view_h > 10.0 {
+                    let mut saved = viewport_anchor_sink.borrow_mut();
+                    if let Some(prev) = saved.as_mut() {
+                        if prev.layout_key != painted_layout_key
+                            && prev.doc_rev == doc_rev_for_anchor
+                        {
+                            let mut pending = resize_anchor_sink.borrow_mut();
+                            match pending.as_mut() {
+                                Some(existing) => existing.remaining_frames = 4,
+                                None => {
+                                    *pending = Some(ResizeAnchor {
+                                        anchor: *prev,
+                                        remaining_frames: 4,
+                                    });
+                                }
+                            }
+                            prev.layout_key = painted_layout_key;
+                        }
+                    }
+                }
+
+                let mut handled_resize = false;
+                let pending_ra = *resize_anchor_sink.borrow();
+                if let Some(mut ra) = pending_ra {
+                    handled_resize = true;
+                    if new_view_h > 10.0 {
+                        let slot = measure_metas
+                            .iter()
+                            .position(|m| m.as_ref().is_some_and(|(bi, ..)| *bi == ra.anchor.block_idx));
+                        let target_key = resize_cursor_key.or(saved_cursor_key);
+                        let actual_y = target_key
+                            .zip(ra.anchor.caret_offset)
+                            .and_then(|(k, off)| {
+                                geoms_for_anchor
+                                    .borrow()
+                                    .get(&k)
+                                    .map(|g| f32::from(g.position_for_caret(Caret::new(off)).y))
+                            })
+                            .or_else(|| slot.and_then(|s| bounds.get(s).map(|b| f32::from(b.top()))));
+
+                        if let Some(actual_y) = actual_y {
+                            let desired = desired_resize_offset(
+                                ra.anchor.offset_from_top,
+                                ra.anchor.rel_y,
+                                new_view_h,
+                            );
+                            let delta = actual_y - (new_view_top + desired);
+                            let cur_off = resize_scroll.offset();
+                            let max_y = resize_scroll.max_offset().y.abs();
+                            let next_y = (cur_off.y - px(delta)).clamp(-max_y, px(0.0));
+                            let moved = (next_y - cur_off.y).abs() > px(0.5);
+                            if moved {
+                                resize_scroll.set_offset(point(cur_off.x, next_y));
+                            }
+                            let above_resized =
+                                slot.is_some_and(|s| resized.iter().take(s).any(|r| *r));
+                            ra.remaining_frames = ra.remaining_frames.saturating_sub(1);
+                            if ra.remaining_frames == 0 || (!moved && !above_resized) {
+                                *resize_anchor_sink.borrow_mut() = None;
+                            } else {
+                                *resize_anchor_sink.borrow_mut() = Some(ra);
                                 window.refresh();
                             }
+                        } else {
+                            ra.remaining_frames = ra.remaining_frames.saturating_sub(1);
+                            if ra.remaining_frames == 0 {
+                                *resize_anchor_sink.borrow_mut() = None;
+                            } else {
+                                *resize_anchor_sink.borrow_mut() = Some(ra);
+                                window.refresh();
+                            }
+                        }
+                    }
+                }
+
+                // 2. 常规滚动期间：离屏块进入视口造成上方高度微调时保持阅读不跳动
+                if !handled_resize {
+                    if let Some(scroll) = anchor_scroll.as_ref() {
+                        let view_top = scroll.bounds().top();
+                        // 第一个子元素就在内容列顶部，实际位置和预计位置一定一致，用它换算出内容列原点
+                        let origin =
+                            outer_top(0).zip(planned_tops.first()).map(|(top, plan)| top - plan);
+                        let anchor = bounds.iter().position(|b| b.bottom() > view_top);
+                        if let (Some(origin), Some(k)) = (origin, anchor) {
+                            if let (Some(actual), Some(plan)) = (outer_top(k), planned_tops.get(k))
+                            {
+                                let delta = actual - (origin + plan);
+                                let above_resized = resized.iter().take(k).any(|r| *r);
+                                if let Some(dy) =
+                                    anchor_correction(delta, above_resized, window.scale_factor())
+                                {
+                                    let offset = scroll.offset();
+                                    scroll.set_offset(point(offset.x, offset.y - px(dy)));
+                                    window.refresh();
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. 稳态帧刷新视口锚点：优先锁当前视口内可见的光标行，否则锁视口顶部第一个可见块
+                    let cur_view_top = new_view_top;
+                    let cur_view_h = new_view_h;
+                    let cur_view_bottom = cur_view_top + cur_view_h;
+                    if cur_view_h > 10.0 && painted_layout_key.0 > 10 && painted_layout_key.1 > 10 {
+                        let caret_anchor = active_cursor_info.and_then(|(addr, key, off)| {
+                            let geoms = geoms_for_anchor.borrow();
+                            let geom = geoms.get(&key)?;
+                            let y = f32::from(geom.position_for_caret(Caret::new(off)).y);
+                            let lh = f32::from(geom.line_height()).max(18.0);
+                            (y + lh >= cur_view_top - 4.0 && y <= cur_view_bottom + 4.0).then(
+                                || {
+                                    let offset_from_top = (y - cur_view_top).clamp(0.0, cur_view_h);
+                                    ViewportAnchor {
+                                        layout_key: painted_layout_key,
+                                        doc_rev: doc_rev_for_anchor,
+                                        block_idx: addr.block_index(),
+                                        leaf_addr: Some(addr),
+                                        caret_offset: Some(off),
+                                        offset_from_top,
+                                        rel_y: (offset_from_top / cur_view_h).clamp(0.0, 0.95),
+                                    }
+                                },
+                            )
+                        });
+                        let next_anchor = caret_anchor.or_else(|| {
+                            measure_metas
+                                .iter()
+                                .enumerate()
+                                .find_map(|(i, meta)| {
+                                    let (bi, ..) = meta.as_ref()?;
+                                    let b = bounds.get(i)?;
+                                    (f32::from(b.bottom()) > cur_view_top + 4.0).then(|| {
+                                        let offset_from_top =
+                                            (f32::from(b.top()) - cur_view_top).clamp(0.0, cur_view_h);
+                                        ViewportAnchor {
+                                            layout_key: painted_layout_key,
+                                            doc_rev: doc_rev_for_anchor,
+                                            block_idx: *bi,
+                                            leaf_addr: None,
+                                            caret_offset: None,
+                                            offset_from_top,
+                                            rel_y: (offset_from_top / cur_view_h).clamp(0.0, 0.95),
+                                        }
+                                    })
+                                })
+                        });
+                        if let Some(a) = next_anchor {
+                            *viewport_anchor_sink.borrow_mut() = Some(a);
                         }
                     }
                 }
@@ -600,8 +866,12 @@ impl MarkdownWorkspace {
             })
             .on_scroll(cx.listener(|this, _, _, cx| {
                 this.cancel_smooth_scroll();
-                // 所有锚定在文档块上的浮层在滚动后位置都会失配，一并收起
-                if this.close_anchored_overlays() {
+                let was_cursor_pref = this.outline_prefer_cursor.replace(false);
+                this.pending_resize_anchor.borrow_mut().take();
+                // 所有锚定在文档块上的浮层在滚动后位置都会失配，一并收起；
+                // 若大纲高亮状态从光标模式切回 Scroll-Spy（例如滚回顶部时），立即通知刷新侧栏大纲。
+                let closed = this.close_anchored_overlays();
+                if closed || was_cursor_pref || this.outline_followed.get() != this.active_outline_block() {
                     cx.notify();
                 }
             }))
@@ -670,22 +940,24 @@ impl MarkdownWorkspace {
 fn plan_virtual_blocks(
     doc: &RichDoc,
     cache: &mut MeasureCache,
-    env: (u32, u32, bool),
+    env: (u32, u32, bool, u32),
     scroll_top: f32,
     view_h: f32,
     virtual_on: bool,
     epoch: u64,
     line_height: f32,
     pinned_blocks: &[Option<usize>],
-    block_state: &impl Fn(usize, u64) -> [bool; 7],
+    block_state: &impl Fn(usize, u64) -> [bool; 8],
 ) -> (Vec<bool>, Vec<f32>) {
     let total = doc.blocks.len();
     let mut render_flags = vec![!virtual_on; total];
     let mut tops = Vec::with_capacity(total + 1);
 
     if cache.env != env {
-        cache.blocks.clear();
+        // 不清空已有实测高度，仅递增 env_gen：离屏块继续沿用旧实测高度作稳定回退，
+        // 避免最大化/缩放瞬间全篇退回粗估高度导致滚动条剧烈跳动，也避免离屏 500 块同时全量重排。
         cache.env = env;
+        cache.env_gen = cache.env_gen.wrapping_add(1);
     }
 
     // 内容列顶部留白 32px，块的位置从这里算起
@@ -701,22 +973,25 @@ fn plan_virtual_blocks(
         } else {
             0
         };
+        let want_defs_rev = block_defs_rev(b, doc.defs_revision);
         let nest = doc.nest_of(i);
         let cached_entry = cache.blocks.get(&id);
         let height = cached_entry.and_then(|m| {
-            (m.key.state == state
+            (m.env_gen == cache.env_gen
+                && m.key.state == state
                 && m.key.epoch == want_epoch
+                && m.key.defs_rev == want_defs_rev
                 && m.key.nest.as_slice() == nest
                 && m.key.edges == quote_edges(doc, i)
                 && m.key.block == *b)
                 .then_some(m.height)
         });
-        // 离屏异步块不得因未测量或全局 epoch 递增被强制拉起渲染，仅由下方虚拟窗口决定是否绘制。
-        if height.is_none() && (!virtual_on || !is_async) {
+        // 仅从未测过的新文本块才强制首测；因环境缩放过期但已有旧实测高度的离屏块与异步块只随虚拟窗口按需重测。
+        if height.is_none() && cached_entry.is_none() && (!virtual_on || !is_async) {
             render_flags[i] = true;
         }
         tops.push(acc);
-        // 异步块重测期间或离屏期间始终沿用上一次实测高度而不是退回估算值，避免文档总高骤变跳动。
+        // 异步块或缩放后尚未进入视口的块始终沿用上一次实测高度而不是退回粗估高度，避免文档总高骤变跳动。
         acc += height
             .or_else(|| cached_entry.map(|m| m.height))
             .unwrap_or_else(|| estimate_block_height(b, line_height));
@@ -746,6 +1021,22 @@ fn plan_virtual_blocks(
     (render_flags, tops)
 }
 
+/// 含脚注/引用式链接或本身是定义块时绑定 `doc.defs_revision`，确保定义增删改后布局缓存即时失效。
+fn block_defs_rev(block: &RichBlock, defs_rev: u64) -> u64 {
+    let has_ref = |rt: &RichText| {
+        let s = rt.src();
+        s.contains("[^") || s.contains("][")
+    };
+    let depends = match block {
+        RichBlock::FootnoteDef { .. } | RichBlock::Definition { .. } => true,
+        RichBlock::Table { headers, rows, .. } => {
+            headers.iter().chain(rows.iter().flatten()).any(has_ref)
+        }
+        other => other.rich_text().is_some_and(has_ref),
+    };
+    if depends { defs_rev } else { 0 }
+}
+
 /// 滚动锚定这一帧要挪多少：锚点上方有块高度变了、且偏差超过一个设备像素才挪。
 /// 取整留下的零头不随滚动变化，挪了下一帧还在，不能拿它修正，否则会一直往一个方向漂。
 fn anchor_correction(delta: f32, above_resized: bool, scale_factor: f32) -> Option<f32> {
@@ -753,9 +1044,27 @@ fn anchor_correction(delta: f32, above_resized: bool, scale_factor: f32) -> Opti
     (above_resized && delta.is_finite() && delta.abs() > device_px.max(0.5) + 0.01).then_some(delta)
 }
 
+/// 计算窗口最大化/还原/缩放后锚点在新视口中应保持的纵向距离（距视口顶部，px）：
+/// - 原来就在顶部附近（≤ 80px，例如光标在第一行）：保持原顶部距离，放大/最大化后依然稳居第一行；
+/// - 原来在视口中部且仍能放进新视口安全区：保持原绝对像素距离，零跳动；
+/// - 窗口被拉矮导致原绝对位置落到新视口底边之外：按原相对比例 `rel_y * new_view_h` 温和映射进可视安全区，绝不丢失光标。
+fn desired_resize_offset(prev_offset_from_top: f32, prev_rel_y: f32, new_view_h: f32) -> f32 {
+    if new_view_h <= 40.0 {
+        return 0.0;
+    }
+    let safe_bottom = (new_view_h - 64.0).max(16.0);
+    if prev_offset_from_top <= 80.0 {
+        prev_offset_from_top.clamp(12.0, (new_view_h * 0.45).max(12.0))
+    } else if prev_offset_from_top <= safe_bottom {
+        prev_offset_from_top
+    } else {
+        (prev_rel_y.clamp(0.0, 1.0) * new_view_h).clamp(24.0, safe_bottom)
+    }
+}
+
 /// 卡片类块外面包了一层挪位置的 div，外边距在这层里面：量高度时按 0 外边距算
-fn zero_card_margins(metas: &mut [Option<(u64, MeasureKey, f32, f32, f32)>]) {
-    if let Some(Some((_, _, mt, mb, _))) = metas.last_mut() {
+fn zero_card_margins(metas: &mut [Option<(usize, u64, MeasureKey, f32, f32, f32)>]) {
+    if let Some(Some((_, _, _, mt, mb, _))) = metas.last_mut() {
         *mt = 0.0;
         *mb = 0.0;
     }
@@ -790,8 +1099,8 @@ mod virtual_tests {
         }
         let doc = RichDoc::from_markdown(&md, None);
         let mut cache = MeasureCache::default();
-        let env = (1000, 15.5f32.to_bits(), false);
-        let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false];
+        let env = (1000, 15.5f32.to_bits(), false, 1.0f32.to_bits());
+        let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false];
         let pinned = [Some(0), None, Some(1), None, None];
 
         // Frame 0 (scroll_top = 0, view_h = 800): 离屏图片块不得被强制渲染
@@ -823,7 +1132,9 @@ mod virtual_tests {
                     edges: quote_edges(&doc, last_idx),
                     state: state_fn(last_idx, last_block.id()),
                     epoch: 1,
+                    defs_rev: 0,
                 },
+                env_gen: cache.env_gen,
                 height: 450.0,
             },
         );
@@ -842,6 +1153,56 @@ mod virtual_tests {
             "off-screen image block must preserve measured height across epoch bumps (got {}, prev {})",
             tops1[last_idx + 1] - tops1[last_idx],
             tops0[last_idx + 1] - tops0[last_idx]
+        );
+    }
+
+    #[test]
+    fn resize_preserves_top_line_and_offscreen_measured_heights() {
+        // 1) 光标原在视口第一行（距顶 24px），最大化后视口增高到 1020px：仍牢牢锚定在距顶 24px
+        assert_eq!(desired_resize_offset(24.0, 24.0 / 650.0, 1020.0), 24.0);
+        // 2) 窗口高度缩小到 420px，原来在距顶 560px（rel_y = 0.7）的编辑行不会掉出底边，而是温和映射至安全区
+        let shrunk = desired_resize_offset(560.0, 0.7, 420.0);
+        assert!((24.0..=356.0).contains(&shrunk), "shrunk offset {shrunk} must remain visible");
+        // 3) 排版列宽变化时仅递增 env_gen，离屏块保留旧实测高度且不会全篇同时强制重渲染
+        let mut md = String::new();
+        for i in 0..40 {
+            md.push_str(&format!("## Heading {i}\n\nParagraph content line {i} for resize test.\n\n"));
+        }
+        let doc = RichDoc::from_markdown(&md, None);
+        let mut cache = MeasureCache::default();
+        let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false];
+        let pinned = [Some(0), None, Some(1), None, None];
+        let env_narrow = (760, 15.5f32.to_bits(), false, 1.0f32.to_bits());
+        let env_wide = (820, 15.5f32.to_bits(), false, 1.0f32.to_bits());
+        let _ = plan_virtual_blocks(&doc, &mut cache, env_narrow, 0.0, 700.0, true, 0, 25.0, &pinned, &state_fn);
+        let far_idx = doc.blocks.len() - 1;
+        let far_block = &doc.blocks[far_idx];
+        cache.blocks.insert(
+            far_block.id(),
+            Measured {
+                key: MeasureKey {
+                    block: far_block.clone(),
+                    nest: doc.nest_of(far_idx).to_vec(),
+                    edges: quote_edges(&doc, far_idx),
+                    state: state_fn(far_idx, far_block.id()),
+                    epoch: 0,
+                    defs_rev: 0,
+                },
+                env_gen: cache.env_gen,
+                height: 220.0,
+            },
+        );
+        let prev_gen = cache.env_gen;
+        let (flags_wide, tops_wide) =
+            plan_virtual_blocks(&doc, &mut cache, env_wide, 0.0, 700.0, true, 0, 25.0, &pinned, &state_fn);
+        assert_eq!(cache.env_gen, prev_gen + 1);
+        assert!(
+            !flags_wide[far_idx],
+            "far off-screen previously-measured block must not force-rerender during resize"
+        );
+        assert!(
+            ((tops_wide[far_idx + 1] - tops_wide[far_idx]) - 220.0).abs() < 0.01,
+            "off-screen block must keep prior measured height as stable fallback across resize"
         );
     }
 }
