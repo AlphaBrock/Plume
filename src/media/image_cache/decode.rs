@@ -29,7 +29,7 @@ pub fn rgba_to_render_image(rgba: &[u8], width: u32, height: u32) -> Option<Arc<
     Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
 }
 
-fn looks_like_svg(bytes: &[u8], hint: Option<&str>) -> bool {
+pub(super) fn looks_like_svg(bytes: &[u8], hint: Option<&str>) -> bool {
     if hint.is_some_and(|h| {
         h.to_ascii_lowercase().contains("svg") || h.to_ascii_lowercase().ends_with(".svg")
     }) {
@@ -38,10 +38,48 @@ fn looks_like_svg(bytes: &[u8], hint: Option<&str>) -> bool {
     let prefix = bytes
         .iter()
         .copied()
-        .take(512)
+        .take(2048)
         .collect::<Vec<_>>();
     let s = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
     s.contains("<svg")
+}
+
+/// 判断 SVG 是否包含 `resvg` 无法还原浏览器效果的特性（`@font-face` 内嵌字体、`<foreignObject>`、
+/// `<feDisplacementMap>` / `<feTurbulence>` 手绘滤镜等，如 Star History 曲线图）。
+pub fn needs_browser_svg_raster(bytes: &[u8], hint: Option<&str>) -> bool {
+    if !looks_like_svg(bytes, hint) {
+        return false;
+    }
+    let contains_ci = |needle: &[u8]| {
+        bytes
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    contains_ci(b"@font-face")
+        || contains_ci(b"<foreignobject")
+        || contains_ci(b"<fedisplacementmap")
+        || contains_ci(b"<feturbulence")
+}
+
+/// 解码由 WebView2 光栅化得到的 PNG 字节并绑定逻辑显示尺寸。
+pub fn decode_png_with_logical_size(
+    png_bytes: &[u8],
+    logical_width: f32,
+    logical_height: f32,
+) -> Result<CachedImage, String> {
+    let dyn_img = image::load_from_memory(png_bytes).map_err(|e| e.to_string())?;
+    let rgba_img = dyn_img.to_rgba8();
+    let (w, h) = (rgba_img.width(), rgba_img.height());
+    let rgba_bytes = rgba_img.into_raw();
+    let render_image =
+        rgba_to_render_image(&rgba_bytes, w, h).ok_or_else(|| "RenderImage failed".to_string())?;
+    Ok(CachedImage {
+        render_image,
+        width: w,
+        height: h,
+        logical_width: logical_width.max(1.0),
+        logical_height: logical_height.max(1.0),
+    })
 }
 
 /// 使用 `resvg` 将 SVG 字节流光栅化为高清 `CachedImage`（含 `RenderImage` 与 PNG/RGBA 像素），返回 `(CachedImage, logical_w, logical_h)`。
@@ -85,6 +123,8 @@ pub fn rasterize_svg_bytes(
             render_image,
             width: px_w,
             height: px_h,
+            logical_width: logical_w,
+            logical_height: logical_h,
         },
         logical_w,
         logical_h,
@@ -139,7 +179,37 @@ pub fn decode_image_bytes(bytes: &[u8], hint: Option<&str>) -> Result<CachedImag
         render_image,
         width: w,
         height: h,
+        logical_width: w as f32,
+        logical_height: h as f32,
     })
+}
+
+pub fn decode_base64_str(input: &str) -> Option<Vec<u8>> {
+    decode_base64(input)
+}
+
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {

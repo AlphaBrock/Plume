@@ -77,11 +77,11 @@ pub fn invalidate_image(raw_uri: &str, base_dir: Option<&Path>) {
         let res = if norm_owned.starts_with("data:") {
             decode_data_uri(&norm_owned)
         } else if is_remote_uri(&norm_owned) {
-            fetch_and_decode_remote(&norm_owned)
+            fetch_and_decode_remote(&norm_owned, Some(&key_owned))
         } else if let Some(path) = resolve_local_image_path(&norm_owned, base_owned.as_deref()) {
             std::fs::read(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|bytes| decode_image_bytes(&bytes, path.to_str()))
+                .and_then(|bytes| decode_bytes_with_svg_upgrade(&bytes, path.to_str(), Some(&key_owned)))
         } else {
             Err("image not found".to_string())
         };
@@ -105,10 +105,10 @@ pub fn load_image_blocking(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc
     let decoded = if norm.starts_with("data:") {
         decode_data_uri(&norm)?
     } else if is_remote_uri(&norm) {
-        fetch_and_decode_remote(&norm)?
+        fetch_and_decode_remote(&norm, Some(&key))?
     } else if let Some(path) = resolve_local_image_path(&norm, base_dir) {
         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-        decode_image_bytes(&bytes, path.to_str())?
+        decode_bytes_with_svg_upgrade(&bytes, path.to_str(), Some(&key))?
     } else {
         return Err(format!("image not found: {raw_uri}"));
     };
@@ -120,11 +120,32 @@ pub fn load_image_blocking(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc
     Ok(arc)
 }
 
-fn fetch_and_decode_remote(url: &str) -> Result<CachedImage, String> {
+/// 解码图片字节流；若为含 `@font-face` / `<feDisplacementMap>` / `<foreignObject>` 等复杂 SVG：
+/// 1. 优先秒读已落盘的 WebView2 高保真光栅缓存；
+/// 2. 未命中时先用 `resvg` 立即产出初版预览，并登记后台 WebView2 升级队列无缝替换为浏览器级效果。
+fn decode_bytes_with_svg_upgrade(
+    bytes: &[u8],
+    hint: Option<&str>,
+    cache_key: Option<&str>,
+) -> Result<CachedImage, String> {
+    if needs_browser_svg_raster(bytes, hint) {
+        if let Some(hit) = read_svg_browser_cache(bytes) {
+            return Ok(hit);
+        }
+        let fallback = decode_image_bytes(bytes, hint)?;
+        if let Some(key) = cache_key {
+            queue_browser_svg_upgrade(key.to_string(), bytes.to_vec());
+        }
+        return Ok(fallback);
+    }
+    decode_image_bytes(bytes, hint)
+}
+
+fn fetch_and_decode_remote(url: &str, cache_key: Option<&str>) -> Result<CachedImage, String> {
     // 1. 先检查磁盘缓存
     if let Some(disk_path) = disk_cache_path(url) {
         if let Ok(cached_bytes) = std::fs::read(&disk_path) {
-            if let Ok(decoded) = decode_image_bytes(&cached_bytes, Some(url)) {
+            if let Ok(decoded) = decode_bytes_with_svg_upgrade(&cached_bytes, Some(url), cache_key) {
                 return Ok(decoded);
             }
             let _ = std::fs::remove_file(&disk_path);
@@ -142,31 +163,36 @@ fn fetch_and_decode_remote(url: &str) -> Result<CachedImage, String> {
         return Err(format!("HTTP {status} for {url}"));
     }
     let hint = content_type.as_deref().or(Some(url));
-    let decoded = decode_image_bytes(&bytes, hint)?;
+    let decoded = decode_bytes_with_svg_upgrade(&bytes, hint, cache_key)?;
     write_disk_cache(url, &bytes);
     Ok(decoded)
 }
 
-/// 供 `editor_host::RenderContext` 与 `TextView::image_source` 统一调用的图片解析入口：
-/// 始终返回立即可测量的 `ImageSource::Render(...)`，加载完成后自动唤醒界面刷新。
-pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSource {
-    let norm = normalize_uri(uri.as_ref());
+/// 图片缓存查询结果（供 HTML 块等自定义渲染路径精准获取逻辑宽高并区分加载态/失败态）。
+#[derive(Clone)]
+pub enum ImageLookup {
+    Ready(Arc<CachedImage>),
+    Loading,
+    Failed,
+}
+
+/// 查询或触发后台加载图片，并返回精确缓存状态（命中时同步刷新当前帧 LRU 钉住标记）。
+pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLookup {
+    let norm = normalize_uri(raw_uri);
     if norm.is_empty() {
-        return ImageSource::Render(error_placeholder_image());
+        return ImageLookup::Failed;
     }
 
     let key = cache_key_for(&norm, base_dir);
     if let Ok(mut s) = store().lock() {
         let hit = s.entries.get(&key).map(|st| match &st.entry {
-            CacheEntry::Ready(img) | CacheEntry::Reloading(img) => {
-                ImageSource::Render(img.render_image.clone())
-            }
-            CacheEntry::Loading => ImageSource::Render(loading_placeholder_image()),
-            CacheEntry::Failed => ImageSource::Render(error_placeholder_image()),
+            CacheEntry::Ready(img) | CacheEntry::Reloading(img) => ImageLookup::Ready(img.clone()),
+            CacheEntry::Loading => ImageLookup::Loading,
+            CacheEntry::Failed => ImageLookup::Failed,
         });
-        if let Some(src) = hit {
+        if let Some(status) = hit {
             s.touch_entry(&key);
-            return src;
+            return status;
         }
     }
 
@@ -176,17 +202,16 @@ pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSo
             return match decode_data_uri(&norm) {
                 Ok(img) => {
                     let arc = Arc::new(img);
-                    let render = arc.render_image.clone();
                     if let Ok(mut s) = store().lock() {
-                        s.insert(key, CacheEntry::Ready(arc));
+                        s.insert(key, CacheEntry::Ready(arc.clone()));
                     }
-                    ImageSource::Render(render)
+                    ImageLookup::Ready(arc)
                 }
                 Err(_) => {
                     if let Ok(mut s) = store().lock() {
                         s.insert(key, CacheEntry::Failed);
                     }
-                    ImageSource::Render(error_placeholder_image())
+                    ImageLookup::Failed
                 }
             };
         }
@@ -204,7 +229,7 @@ pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSo
             }
             notify_ui_refresh();
         });
-        return ImageSource::Render(loading_placeholder_image());
+        return ImageLookup::Loading;
     }
 
     // 2. 本地文件：路径探测、磁盘读取与图片/SVG 解码全部移至后台线程，确保滚动热路径零 I/O 阻塞
@@ -214,13 +239,16 @@ pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSo
         }
         let norm_owned = norm;
         let base_owned = base_dir.map(Path::to_path_buf);
+        let key_for_bg = key.clone();
         run_bounded_image_job(move || {
             let res = resolve_local_image_path(&norm_owned, base_owned.as_deref())
                 .ok_or_else(|| "image not found".to_string())
                 .and_then(|path| {
                     std::fs::read(&path)
                         .map_err(|e| e.to_string())
-                        .and_then(|bytes| decode_image_bytes(&bytes, path.to_str()))
+                        .and_then(|bytes| {
+                            decode_bytes_with_svg_upgrade(&bytes, path.to_str(), Some(&key_for_bg))
+                        })
                 });
             if let Ok(mut s) = store().lock() {
                 match res {
@@ -230,7 +258,7 @@ pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSo
             }
             notify_ui_refresh();
         });
-        return ImageSource::Render(loading_placeholder_image());
+        return ImageLookup::Loading;
     }
 
     // 3. 远程 HTTP/HTTPS 图片：标记 Loading 并在后台线程拉取 + 落盘缓存 + 解码
@@ -238,8 +266,9 @@ pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSo
         s.insert(key.clone(), CacheEntry::Loading);
     }
     let url_owned = norm;
+    let key_for_bg = key.clone();
     run_bounded_image_job(move || {
-        let res = fetch_and_decode_remote(&url_owned);
+        let res = fetch_and_decode_remote(&url_owned, Some(&key_for_bg));
         if let Ok(mut s) = store().lock() {
             match res {
                 Ok(img) => s.insert_completed(key, CacheEntry::Ready(Arc::new(img))),
@@ -248,7 +277,17 @@ pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSo
         }
         notify_ui_refresh();
     });
-    ImageSource::Render(loading_placeholder_image())
+    ImageLookup::Loading
+}
+
+/// 供 `editor_host::RenderContext` 与 `TextView::image_source` 统一调用的图片解析入口：
+/// 始终返回立即可测量的 `ImageSource::Render(...)`，加载完成后自动唤醒界面刷新。
+pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSource {
+    match lookup_image_or_load(uri.as_ref(), base_dir) {
+        ImageLookup::Ready(img) => ImageSource::Render(img.render_image.clone()),
+        ImageLookup::Loading => ImageSource::Render(loading_placeholder_image()),
+        ImageLookup::Failed => ImageSource::Render(error_placeholder_image()),
+    }
 }
 
 #[cfg(test)]
@@ -278,8 +317,21 @@ mod tests {
         let (cached, w, h) = rasterize_svg_bytes(svg, 760.0, 2.0).unwrap();
         assert_eq!((w as u32, h as u32), (40, 20));
         assert_eq!((cached.width, cached.height), (80, 40));
+        assert_eq!((cached.logical_width as u32, cached.logical_height as u32), (40, 20));
         assert!(cached.to_png().unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(cached.to_rgba().unwrap().len(), 80 * 40 * 4);
+    }
+
+    #[test]
+    fn browser_svg_raster_detection_targets_only_complex_browser_svgs() {
+        let simple_badge = br##"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="20"><rect width="90" height="20" fill="#2f6feb"/></svg>"##;
+        assert!(!needs_browser_svg_raster(simple_badge, Some("image/svg+xml")));
+
+        let star_history = br#"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="533"><defs><style>@font-face{font-family:"xkcd";}</style></defs><filter id="xkcdify"><feTurbulence/><feDisplacementMap/></filter></svg>"#;
+        assert!(needs_browser_svg_raster(star_history, None));
+
+        let foreign = br#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject width="100" height="50"></foreignObject></svg>"#;
+        assert!(needs_browser_svg_raster(foreign, None));
     }
 
     #[test]
@@ -321,6 +373,8 @@ mod tests {
             render_image,
             width: w,
             height: h,
+            logical_width: w as f32,
+            logical_height: h as f32,
         })
     }
 

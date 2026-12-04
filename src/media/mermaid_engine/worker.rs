@@ -121,6 +121,76 @@ function plumeRenderMathMl(id, items) {
   });
   send('ok:' + id + ':' + JSON.stringify(out));
 }
+// 复杂 SVG（含 @font-face / foreignObject / feDisplacementMap 等）高保真 2× 浏览器光栅化。
+async function plumeRasterSvg(id, svgBase64, maxW, scale) {
+  try {
+    const bin = atob(svgBase64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const svgText = new TextDecoder('utf-8').decode(bytes);
+    const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+    const root = doc.documentElement;
+    if (!root || root.tagName.toLowerCase() !== 'svg') {
+      throw new Error('Invalid SVG root');
+    }
+    const vbAttr = (root.getAttribute('viewBox') || '').trim();
+    const vb = vbAttr ? vbAttr.split(/[\s,]+/).map(Number) : [];
+    let rawW = parseFloat(root.getAttribute('width') || '0');
+    let rawH = parseFloat(root.getAttribute('height') || '0');
+    if (!(rawW > 0) && vb.length >= 4 && vb[2] > 0) rawW = vb[2];
+    if (!(rawH > 0) && vb.length >= 4 && vb[3] > 0) rawH = vb[3];
+    if (!(rawW > 0 && rawH > 0)) {
+      rawW = 800;
+      rawH = 500;
+    }
+    if (!vbAttr) {
+      root.setAttribute('viewBox', '0 0 ' + rawW + ' ' + rawH);
+    }
+    const fit = rawW > maxW ? (maxW / rawW) : 1.0;
+    const logicalW = Math.max(1, rawW * fit);
+    const logicalH = Math.max(1, rawH * fit);
+    const pxW = Math.max(1, Math.min(3200, Math.round(logicalW * scale)));
+    const pxH = Math.max(1, Math.min(3200, Math.round(logicalH * scale)));
+    root.setAttribute('width', String(pxW));
+    root.setAttribute('height', String(pxH));
+    const serialized = new XMLSerializer().serializeToString(root);
+    const outBytes = new TextEncoder().encode(serialized);
+    let outBin = '';
+    for (let i = 0; i < outBytes.length; i += 8192) {
+      outBin += String.fromCharCode.apply(null, outBytes.subarray(i, i + 8192));
+    }
+    const img = new Image();
+    img.width = pxW;
+    img.height = pxH;
+    const loaded = new Promise((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('SVG image load failed'));
+    });
+    img.src = 'data:image/svg+xml;base64,' + btoa(outBin);
+    await loaded;
+    if (typeof img.decode === 'function') {
+      try { await img.decode(); } catch (_) {}
+    }
+    // 使用短定时器替代 requestAnimationFrame，避免离屏隐藏 WebView2 被 DWM 节流挂起
+    await new Promise(r => setTimeout(r, 40));
+    const canvas = document.createElement('canvas');
+    canvas.width = pxW;
+    canvas.height = pxH;
+    const ctx = canvas.getContext('2d');
+    const bg = root.style && (root.style.backgroundColor || root.style.background);
+    if (bg && bg !== 'transparent' && bg !== 'none') {
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, pxW, pxH);
+    }
+    ctx.drawImage(img, 0, 0, pxW, pxH);
+    const dataUrl = canvas.toDataURL('image/png');
+    const png = dataUrl.split(',')[1] || '';
+    if (!png) throw new Error('Empty PNG output');
+    send('ok:' + id + ':' + JSON.stringify({ png, w: logicalW, h: logicalH }));
+  } catch (e) {
+    send('err:' + id + ':' + String((e && e.message) || e));
+  }
+}
 const mathReady = (window.MathJax && MathJax.startup && MathJax.startup.promise) || Promise.resolve();
 mathReady.then(() => send('ready'), () => send('ready'));
 "#;
@@ -184,6 +254,37 @@ async fn receive_inbox<T>(
             }
             Either::Left((None, _)) | Either::Right(_) => return None,
         }
+    }
+}
+
+/// 将 `image_cache` 发现的复杂 SVG（含 `@font-face` / `<feDisplacementMap>` / `<foreignObject>` 等）
+/// 投递到共享离屏 WebView2 工作线程升级为浏览器级 2× 光栅图；无待办时零开销直接返回。
+pub fn drain_svg_raster_queue(cx: &mut gpui_kit::App) {
+    let pending = image_cache::take_browser_svg_upgrades();
+    if pending.is_empty() || webview2_disabled() {
+        return;
+    }
+    let unavailable = ENGINE.with(|s| s.borrow().webview2_unavailable);
+    if unavailable {
+        return;
+    }
+    let mut should_spawn = false;
+    ENGINE.with(|s| {
+        let mut s = s.borrow_mut();
+        for (cache_key, svg_bytes) in pending {
+            if s.enqueue(RenderJob {
+                key: 0,
+                kind: JobKind::SvgRaster {
+                    cache_key,
+                    svg_bytes,
+                },
+            }) {
+                should_spawn = true;
+            }
+        }
+    });
+    if should_spawn {
+        cx.spawn(async move |cx| run_webview2_worker(cx).await).detach();
     }
 }
 
@@ -374,6 +475,42 @@ pub(super) async fn run_webview2_worker(cx: &mut AsyncApp) {
             let Some(job) = batch.into_iter().next() else {
                 continue;
             };
+            if let JobKind::SvgRaster {
+                cache_key,
+                svg_bytes,
+            } = job.kind
+            {
+                let b64 = image_cache::encode_base64(&svg_bytes);
+                let js_b64 = serde_json::to_string(&b64).unwrap_or_else(|_| "\"\"".to_string());
+                v.execute_script(&format!("plumeRasterSvg({req_id}, {js_b64}, 760, 2)"));
+                if let Some(Ok(json)) =
+                    receive_inbox(Duration::from_secs(15), cx, |m| parse_answer(m, req_id)).await
+                {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) {
+                        let png_b64 = val.get("png").and_then(|v| v.as_str()).unwrap_or("");
+                        let lw = val.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        let lh = val.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        if let Some(png_bytes) = image_cache::decode_base64_str(png_b64)
+                            && lw > 0.0
+                            && lh > 0.0
+                        {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = image_cache::upgrade_browser_svg(
+                                        &cache_key,
+                                        &svg_bytes,
+                                        &png_bytes,
+                                        lw,
+                                        lh,
+                                    );
+                                })
+                                .detach();
+                        }
+                    }
+                }
+                ENGINE.with(|s| s.borrow_mut().drawing.clear());
+                continue;
+            }
             if let JobKind::DocxPreload {
                 formulas,
                 diagrams,

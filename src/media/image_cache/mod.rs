@@ -34,6 +34,10 @@ pub struct CachedImage {
     pub render_image: Arc<RenderImage>,
     pub width: u32,
     pub height: u32,
+    /// 逻辑显示宽高（CSS 像素）：普通光栅图等于解码像素尺寸，2× 光栅化的 SVG 为原始矢量逻辑尺寸，
+    /// 避免 shields.io 徽章、SVG 按钮等在未显式指定宽高时被放大两倍显示。
+    pub logical_width: f32,
+    pub logical_height: f32,
 }
 
 impl CachedImage {
@@ -496,11 +500,91 @@ fn write_disk_cache(url: &str, bytes: &[u8]) {
 }
 
 
+fn svg_browser_cache_path(svg_bytes: &[u8]) -> Option<PathBuf> {
+    let hash = fnv1a_64(&[b"svgr-v1", svg_bytes]);
+    Some(disk_cache_dir()?.join(format!("svgr-v1-{hash:016x}.bin")))
+}
+
+pub(super) fn read_svg_browser_cache(svg_bytes: &[u8]) -> Option<CachedImage> {
+    let path = svg_browser_cache_path(svg_bytes)?;
+    let raw = std::fs::read(&path).ok()?;
+    if raw.len() <= 8 {
+        return None;
+    }
+    let lw = f32::from_le_bytes(raw[0..4].try_into().ok()?);
+    let lh = f32::from_le_bytes(raw[4..8].try_into().ok()?);
+    if !(lw.is_finite() && lh.is_finite() && lw > 0.0 && lh > 0.0) {
+        return None;
+    }
+    match decode_png_with_logical_size(&raw[8..], lw, lh) {
+        Ok(img) => Some(img),
+        Err(_) => {
+            let _ = std::fs::remove_file(&path);
+            None
+        }
+    }
+}
+
+pub(super) fn write_svg_browser_cache(svg_bytes: &[u8], png_bytes: &[u8], logical_w: f32, logical_h: f32) {
+    let Some(path) = svg_browser_cache_path(svg_bytes) else {
+        return;
+    };
+    let mut buf = Vec::with_capacity(8 + png_bytes.len());
+    buf.extend_from_slice(&logical_w.to_le_bytes());
+    buf.extend_from_slice(&logical_h.to_le_bytes());
+    buf.extend_from_slice(png_bytes);
+    let tmp = path.with_extension(format!("{}.part", std::process::id()));
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// 待由离屏 WebView2 升级光栅化的复杂 SVG 队列（含缓存键与原始 SVG 字节）。
+fn pending_browser_svgs() -> &'static Mutex<Vec<(String, Vec<u8>)>> {
+    static Q: OnceLock<Mutex<Vec<(String, Vec<u8>)>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(super) fn queue_browser_svg_upgrade(cache_key: String, svg_bytes: Vec<u8>) {
+    if let Ok(mut q) = pending_browser_svgs().lock() {
+        if !q.iter().any(|(k, _)| k == &cache_key) {
+            q.push((cache_key, svg_bytes));
+        }
+    }
+}
+
+pub fn take_browser_svg_upgrades() -> Vec<(String, Vec<u8>)> {
+    match pending_browser_svgs().lock() {
+        Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
+        _ => Vec::new(),
+    }
+}
+
+/// 离屏 WebView2 完成复杂 SVG 高保真渲染后调用：写盘缓存并无缝替换内存中的 `resvg` 初版预览。
+pub fn upgrade_browser_svg(
+    cache_key: &str,
+    svg_bytes: &[u8],
+    png_bytes: &[u8],
+    logical_w: f32,
+    logical_h: f32,
+) -> Result<(), String> {
+    let img = decode_png_with_logical_size(png_bytes, logical_w, logical_h)?;
+    write_svg_browser_cache(svg_bytes, png_bytes, logical_w, logical_h);
+    if let Ok(mut s) = store().lock() {
+        s.insert_completed(cache_key.to_string(), CacheEntry::Ready(Arc::new(img)));
+    }
+    notify_ui_refresh();
+    Ok(())
+}
+
 mod decode;
 mod fetch;
 
-pub use decode::{decode_image_bytes, encode_rgba_to_png, rasterize_svg_bytes};
+pub use decode::{
+    decode_base64_str, decode_image_bytes, decode_png_with_logical_size, encode_base64,
+    encode_rgba_to_png, needs_browser_svg_raster, rasterize_svg_bytes,
+};
 pub use fetch::{
-    get_cached_image, invalidate_image, load_image_blocking, resolve_image_source,
-    seed_cached_image,
+    ImageLookup, get_cached_image, invalidate_image, load_image_blocking, lookup_image_or_load,
+    resolve_image_source, seed_cached_image,
 };

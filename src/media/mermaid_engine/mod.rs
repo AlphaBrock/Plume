@@ -50,7 +50,7 @@ mod worker;
 
 pub use math::{math_svg_for_export, render_math};
 pub use mermaid::{get_cached_mermaid_image, mermaid_svg_for_export, render_mermaid};
-pub use worker::preload_for_docx;
+pub use worker::{drain_svg_raster_queue, preload_for_docx};
 #[cfg(test)]
 pub use mermaid::render_mermaid_fallback_sync;
 #[cfg(test)]
@@ -66,6 +66,7 @@ enum OfficialEntry {
 enum JobKind {
     Mermaid { source: String, dark: bool },
     Math { tex: String, display: bool },
+    SvgRaster { cache_key: String, svg_bytes: Vec<u8> },
     DocxPreload {
         formulas: Vec<(String, bool)>,
         diagrams: Vec<String>,
