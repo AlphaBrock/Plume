@@ -4,6 +4,7 @@
 pub mod shell_integration;
 #[cfg(windows)]
 pub mod single_instance;
+pub mod updater;
 #[cfg(windows)]
 mod windows;
 

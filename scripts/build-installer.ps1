@@ -86,4 +86,11 @@ for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
 }
 
 $InstallerPath = Join-Path $OutDir "Plume-Setup-$AppVersion-x64.exe"
+$DistExePath = Join-Path $OutDir "Plume.exe"
+$DistShaPath = Join-Path $OutDir "Plume.exe.sha256"
+Copy-Item -Force -Path $ExePath -Destination $DistExePath
+$ExeHash = (Get-FileHash -Path $DistExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+Set-Content -Path $DistShaPath -Value "$ExeHash  Plume.exe" -NoNewline -Encoding ascii
+
 Write-Host "Installer built successfully: $InstallerPath" -ForegroundColor Green
+Write-Host "Hot-update binary & checksum: $DistExePath ($ExeHash)" -ForegroundColor Green

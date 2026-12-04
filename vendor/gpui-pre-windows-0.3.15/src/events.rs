@@ -958,6 +958,7 @@ impl WindowsWindowInner {
         };
         let new_scale_factor = effective_ui_scale(os_scale);
         self.state.scale_factor.set(new_scale_factor);
+        self.state.border_offset.update(handle).log_err();
         self.state
             .direct_manipulation
             .set_scale_factor(new_scale_factor);
@@ -967,6 +968,9 @@ impl WindowsWindowInner {
             let height = (rect.bottom - rect.top).max(1);
             let device_size = size(DevicePixels(width), DevicePixels(height));
             self.handle_size_change(device_size, new_scale_factor, false);
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(handle), None, false);
         }
         Some(0)
     }

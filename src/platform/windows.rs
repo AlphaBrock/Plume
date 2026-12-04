@@ -19,10 +19,12 @@ use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultLocaleName;
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject,
+    DeleteObject, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
 };
 use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -32,8 +34,8 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
     WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
-    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_TYPE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
     WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetOption, WinHttpSetTimeouts,
@@ -49,7 +51,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateIconIndirect, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
-    IsIconic, PostMessageW, SM_CXICON, SM_CXSMICON, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    IsIconic, PostMessageW, SM_CXICON, SM_CXSMICON, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
     USER_DEFAULT_SCREEN_DPI, WM_SETICON, WM_USER,
 };
 use windows::core::{BOOL, HSTRING, Owned, PCWSTR, PWSTR, w};
@@ -127,20 +130,34 @@ pub fn backdrop() -> Option<WindowBackgroundAppearance> {
     (build_number() >= 22621).then_some(WindowBackgroundAppearance::MicaAltBackdrop)
 }
 
-/// Mica 深浅跟随窗口的深色标记。当插件主题与系统主题不一致时，需主动重设 `DWMWA_USE_IMMERSIVE_DARK_MODE`。
+/// Mica 深浅跟随窗口的深色标记。当应用主题与系统主题不一致时，主动重设 `DWMWA_USE_IMMERSIVE_DARK_MODE`
+/// 并通知 DWM 刷新非客户区框架与 MicaAlt 表面，确保手动切深色/浅色时标题栏与侧栏实时生效。
 pub fn set_dark_frame(window: &Window, dark: bool) {
     let Some(hwnd) = hwnd(window) else {
         return;
     };
     let value = BOOL::from(dark);
-    let _ = unsafe {
-        DwmSetWindowAttribute(
+    unsafe {
+        let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &value as *const BOOL as *const c_void,
             std::mem::size_of::<BOOL>() as u32,
-        )
-    };
+        );
+        if build_number() >= 22621 {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_FRAME);
+            let _ = DwmFlush();
+        }
+    }
 }
 
 /// 暂不使用：当前强调色固定 #006CCA，保留以便后续需要。
@@ -617,6 +634,223 @@ pub fn fetch_url_bytes(url: &str, method: &str) -> anyhow::Result<(u16, Option<S
             return Ok(ok);
         }
         if let Ok(ok) = fetch_with_winhttp_once(url, method, WINHTTP_ACCESS_TYPE_NO_PROXY, true) {
+            return Ok(ok);
+        }
+    }
+    first
+}
+
+fn download_with_winhttp_once(
+    url: &str,
+    access_type: WINHTTP_ACCESS_TYPE,
+    force_legacy_tls12: bool,
+    max_bytes: usize,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> anyhow::Result<(u16, Vec<u8>)> {
+    let (is_https, host, port, path_and_query) = crack_url(url)?;
+    let ua = HSTRING::from("Plume/0.3 (Windows NT; Win64; x64)");
+    let session_raw = unsafe {
+        WinHttpOpen(
+            &ua,
+            access_type,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    let session_raw = if session_raw.is_null() && access_type == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+    {
+        unsafe {
+            WinHttpOpen(
+                &ua,
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        }
+    } else {
+        session_raw
+    };
+    if session_raw.is_null() {
+        bail!("WinHttpOpen failed for {url}");
+    }
+    let session = WinHttpHandle(session_raw);
+    let _ = unsafe { WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 60_000) };
+
+    if force_legacy_tls12 {
+        let tls_protocols: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1
+            | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1
+            | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        let _ = unsafe {
+            WinHttpSetOption(
+                Some(session.0),
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                Some(&tls_protocols.to_le_bytes()),
+            )
+        };
+    }
+
+    let host_h = HSTRING::from(host);
+    let conn_raw = unsafe { WinHttpConnect(session.0, &host_h, port, 0) };
+    if conn_raw.is_null() {
+        bail!("WinHttpConnect failed for {url}");
+    }
+    let conn = WinHttpHandle(conn_raw);
+
+    let verb_h = HSTRING::from("GET");
+    let path_h = HSTRING::from(path_and_query);
+    let flags = if is_https {
+        WINHTTP_FLAG_SECURE
+    } else {
+        WINHTTP_OPEN_REQUEST_FLAGS(0)
+    };
+    let req_raw = unsafe {
+        WinHttpOpenRequest(
+            conn.0,
+            &verb_h,
+            &path_h,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        )
+    };
+    if req_raw.is_null() {
+        bail!("WinHttpOpenRequest failed for {url}");
+    }
+    let req = WinHttpHandle(req_raw);
+
+    let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    let _ = unsafe {
+        WinHttpSetOption(
+            Some(req.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&redirect_policy.to_le_bytes()),
+        )
+    };
+
+    unsafe { WinHttpSendRequest(req.0, None, None, 0, 0, 0) }
+        .with_context(|| format!("WinHttpSendRequest failed for {url}"))?;
+    unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }
+        .with_context(|| format!("WinHttpReceiveResponse failed for {url}"))?;
+
+    let mut status_code: u32 = 200;
+    let mut status_len = size_of::<u32>() as u32;
+    let _ = unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+    };
+
+    let mut cl_buf = [0u16; 64];
+    let mut cl_len = (cl_buf.len() * size_of::<u16>()) as u32;
+    let total_len: Option<u64> = unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            PCWSTR::null(),
+            Some(cl_buf.as_mut_ptr().cast()),
+            &mut cl_len,
+            std::ptr::null_mut(),
+        )
+    }
+    .ok()
+    .and_then(|_| {
+        let units = (cl_len as usize) / 2;
+        String::from_utf16_lossy(&cl_buf[..units.min(cl_buf.len())])
+            .trim_end_matches('\0')
+            .trim()
+            .parse::<u64>()
+            .ok()
+    });
+
+    let mut body = Vec::with_capacity(
+        total_len
+            .map(|n| (n as usize).min(max_bytes))
+            .unwrap_or(256 * 1024),
+    );
+    on_progress(0, total_len);
+    loop {
+        let mut available: u32 = 0;
+        unsafe { WinHttpQueryDataAvailable(req.0, &mut available) }
+            .with_context(|| format!("WinHttpQueryDataAvailable failed for {url}"))?;
+        if available == 0 {
+            break;
+        }
+        let chunk_len = (available as usize).min(128 * 1024);
+        if body.len() + chunk_len > max_bytes {
+            bail!("download exceeds {} MB limit for {url}", max_bytes / (1024 * 1024));
+        }
+        let start = body.len();
+        body.resize(start + chunk_len, 0);
+        let mut read: u32 = 0;
+        unsafe {
+            WinHttpReadData(
+                req.0,
+                body[start..].as_mut_ptr().cast(),
+                chunk_len as u32,
+                &mut read,
+            )
+        }
+        .with_context(|| format!("WinHttpReadData failed for {url}"))?;
+        body.truncate(start + read as usize);
+        on_progress(body.len() as u64, total_len);
+        if read == 0 {
+            break;
+        }
+    }
+
+    Ok((status_code as u16, body))
+}
+
+/// 流式下载远程二进制资产（支持大文件上限与实时进度回调，用于方案 A 热更新）。
+pub fn download_url_bytes_with_progress(
+    url: &str,
+    max_bytes: usize,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> anyhow::Result<(u16, Vec<u8>)> {
+    let first = download_with_winhttp_once(
+        url,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        false,
+        max_bytes,
+        &mut on_progress,
+    );
+    if first.is_ok() {
+        return first;
+    }
+    if let Ok(ok) = download_with_winhttp_once(
+        url,
+        WINHTTP_ACCESS_TYPE_NO_PROXY,
+        false,
+        max_bytes,
+        &mut on_progress,
+    ) {
+        return Ok(ok);
+    }
+    if url.trim().starts_with("https://") {
+        if let Ok(ok) = download_with_winhttp_once(
+            url,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            true,
+            max_bytes,
+            &mut on_progress,
+        ) {
+            return Ok(ok);
+        }
+        if let Ok(ok) = download_with_winhttp_once(
+            url,
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            true,
+            max_bytes,
+            &mut on_progress,
+        ) {
             return Ok(ok);
         }
     }
