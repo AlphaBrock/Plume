@@ -4,6 +4,26 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.4.1] - 2026-12-04
+
+### Added
+
+- **Comprehensive HTML & Inline CSS Color Support**: Expanded the HTML AST parser (`html_ast`), inline renderer, GPUI cards (`html_card`), and Word (`.docx`) exporter to handle `<font color/size>`, `<span style="...">` (148 CSS3 named colors plus hex/rgb/rgba/hsl/hsla), `<dl>` definition lists, `<table>` `<caption>`/`colspan`/`bgcolor`, `<progress>`, `<meter>`, `<audio>`, `<iframe>`/`<embed>`/`<object>`, `<abbr>`, `<q>`, `<ruby>/<rt>/<rp>`, `<input type="checkbox">`, and inline `<svg>`.
+- **HTML Closing-Tag Autocomplete**: Typing `</` in either WYSIWYG or Source mode automatically completes the nearest unclosed HTML tag from the active tag stack (e.g., `<font color="red"></` -> `font>`), while skipping void elements, comments, and non-HTML code blocks.
+- **Multi-Block `<details>` Collapsible Sections**: Recognized `<details><summary>...</summary> ... </details>` blocks spanning Markdown tables, lists, or paragraphs as interactive collapsible sections with lossless round-trip serialization.
+
+### Improved
+
+- **External Hot-Reload & Conflict Recovery**: Removed the 3-second debounce on window-focus disk sync, added parent-directory file watching for standalone opened files, and added a clickable `34px` **Reload** button on unsaved external-conflict notifications.
+- **Relative Local File & Anchor Links**: Unified `Ctrl+Click` navigation across WYSIWYG paragraphs, HTML cards, and link popovers so relative workspace/local `.md` links open in-app (other files via the OS default handler) and `#heading` anchors scroll smoothly to the target section.
+- **Release Notes Modal & Shortcuts Search Polish**: Refactored the Settings -> About Release Notes modal with tinted category pills, grouped item cards, aligned circular bullets, bold lead highlighting, clean dividers, and a streamlined footer; increased the Settings -> Shortcuts search bar height (`40px`) and shortcuts drawer filter input (`34px`).
+
+### Fixed
+
+- Fixed long or rich `<sub>...</sub>` captions (such as benchmark notes with inline code or links) overflowing past the right edge of the editor by rendering them as line-wrapping compact captions while keeping short subscripts/superscripts (`H<sub>2</sub>O`, `x<sup>2</sup>`) as baseline-shifted atoms.
+- Reduced editor content flicker when toggling the left sidebar or right shortcuts drawer by maintaining a persistent editor child slot, keying resize anchors on effective paper column width, and deferring scroll-anchor refreshes while panel animations are in motion.
+- Fixed UTF-8 multi-byte and Emoji char-boundary slicing panics in `<sub>` caption detection and HTML closing-tag completion, and eliminated two duplicate `.hover()` debug assertions in the Home workspace rail and tab bar.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added

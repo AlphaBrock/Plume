@@ -5,8 +5,8 @@
 <h1 align="center">Plume</h1>
 
 <p align="center">
-  <b>Fast, quiet Markdown writing on your own computer.</b><br>
-  A local-first desktop Markdown editor for Windows built with Rust + GPUI: real folders, live WYSIWYG and source mode, offline math/Mermaid, and outlined HTML/PDF/Word export.
+  <b>A native, GPU-accelerated Markdown desktop editor for Windows.</b><br>
+  Built with Rust and GPUI for high-throughput technical writing and document delivery — lossless <code>.md</code> round-trips, dual WYSIWYG/source editing, offline LaTeX &amp; Mermaid, HTML block rendering, and outlined HTML/PDF/Word export.
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="Built with Rust and GPUI">
   <img src="https://img.shields.io/badge/installer-~14%20MB-2ea043" alt="Installer size about 14 MB">
-  <img src="https://img.shields.io/badge/version-v0.4.0-6e7781" alt="Version 0.4.0">
+  <img src="https://img.shields.io/badge/version-v0.4.1-6e7781" alt="Version 0.4.1">
 </p>
 
 <p align="center">
@@ -34,11 +34,11 @@
 
 ## Why Plume
 
-**📁 Your notes are just `.md` files.** No account, no cloud lock-in, and no proprietary database. Every workspace is a real folder on disk, and unedited blocks round-trip byte-for-byte so Git diffs stay clean. Sync with Git, OneDrive, or anything you like.
+**📁 Local-first `.md` with byte-preserving saves.** Zero accounts, zero cloud lock-in, and no proprietary storage layer. Workspaces map directly to folders on disk, and unedited Markdown blocks serialize back byte-for-byte so Git diffs stay clean and reviewable.
 
-**⚡ Native Rust + GPUI, zero Electron.** The interface is rendered directly on the GPU with [GPUI](https://github.com/zed-industries/zed) (`gpui-kit`), while tree scans, Markdown parsing, font warmup, and image/SVG rasterization run off the UI thread. Typing in a 1 MB (9,551-block) document takes `0.67 ms` P50 (`1.33 ms` P99) — well inside a 120 Hz display's `8.33 ms` frame budget.
+**⚡ Native Rust + GPUI rendering pipeline.** Built directly on [GPUI](https://github.com/zed-industries/zed) (`gpui-kit`) with no Electron runtime. Directory scans, Markdown AST parsing, system font warmup, and image/SVG rasterization execute off the UI thread — typing in a 1 MB (9,551-block) document measures `0.67 ms` P50 (`1.33 ms` P99), leaving ample headroom inside a 120 Hz `8.33 ms` frame budget.
 
-**✍️ Write, render, and export in one place.** Type `#`, `-`, `[]`, `>`, `[TOC]`, or ```` ``` ```` for instant WYSIWYG formatting, or press `Ctrl+/` to switch to syntax-highlighted source mode. Ship directly to self-contained HTML, bookmarked A4 PDF, or Word `.docx` with native OMML equations.
+**✍️ End-to-end authoring and publishing.** Switch seamlessly between live WYSIWYG and syntax-highlighted source mode (`Ctrl+/`), render offline MathJax 3, Mermaid v11, and WYSIWYG HTML blocks inline, and export directly to self-contained HTML, ISO 32000-1 bookmarked PDF, or OOXML Word (`.docx`) with native OMML equations.
 
 ## Features
 
@@ -50,12 +50,12 @@ Headings (H1–H6) with Scroll-Spy outline and live `[TOC]`, nested bullet/order
 
 - **58-language code blocks**: Type ```` ``` ```` to search languages with authentic full-color SVG icons and fuzzy aliases; bundled with **JetBrains Mono NL**.
 - **Offline LaTeX & Mermaid**: Bundled **MathJax 3** (`$...$` and `$$...$$`) and **Mermaid v11** (with drag-reorder, templates, PNG copy, and a pure-Rust `mermaid-svg` fallback) work completely offline.
-- **WYSIWYG HTML blocks & complex SVGs**: Renders centered headings, badges, button links, `<picture>` light/dark sources, multi-image strips, and collapsible `<details>` inline; complex browser-dependent SVGs (`@font-face`, filters, `<foreignObject>`) rasterize at 2x via an offscreen WebView2 cache.
+- **WYSIWYG HTML blocks, CSS colors & autocomplete**: Renders centered headings, badges, button links, `<picture>` light/dark sources, multi-image strips, multi-block collapsible `<details>`, `<font>`/`<span style>` CSS colors, `<dl>`, `<progress>`, `<meter>`, `<ruby>`, and inline `<svg>` — with automatic `</` closing-tag completion in both WYSIWYG and source modes; complex browser-dependent SVGs (`@font-face`, filters, `<foreignObject>`) rasterize at 2x via an offscreen WebView2 cache.
 - **Media library & inline video**: Dragged or pasted images and videos are deduplicated by content hash and archived by date (`~/Pictures/Plume/YYYY/MM/DD/`, `~/Videos/Plume/YYYY/MM/DD/`); `<video>` plays inline.
 
 ### Organize in real folders
 
-Switch between multiple local workspaces from the Home dashboard (grid/list views, recent files, instant filter) or open standalone `.md` files directly from Explorer. Multi-tab editing supports drag-reordering, middle-click close, `Ctrl+Shift+T` reopen, lazy startup restoration, live external disk-change sync, and per-file crash recovery snapshots in `%APPDATA%/Plume/`.
+Switch between multiple local workspaces from the Home dashboard (grid/list views, recent files, instant filter) or open standalone `.md` files directly from Explorer. Multi-tab editing supports drag-reordering, middle-click close, `Ctrl+Shift+T` reopen, lazy startup restoration, `Ctrl+Click` relative local file & `#heading` navigation, instant external disk hot-reload (with one-click conflict reload), and per-file crash recovery snapshots in `%APPDATA%/Plume/`.
 
 ### Export with native outlines
 
@@ -79,6 +79,7 @@ Switch between multiple local workspaces from the Home dashboard (grid/list view
 - [x] Multi-format export with native outlines: HTML sidebar, PDF `/Outlines`, Word `.docx` (OMML)
 - [x] High-load optimizations: lazy tab restore, zero-extra-`stat` tree scan, off-UI-thread I/O
 - [x] Windows installer/uninstaller, Explorer integration, single-instance IPC, and Scheme A hot updates
+- [ ] Uploading image assets to an image hosting service
 - [ ] Custom CSS themes and typography presets
 - [ ] Incremental/delta hot-update evolution (Scheme C)
 - [ ] Cross-platform support (macOS / Linux)
@@ -87,7 +88,7 @@ Switch between multiple local workspaces from the Home dashboard (grid/list view
 
 | Platform | Package | Requirements |
 | :--- | :--- | :--- |
-| **Windows** (x64 Installer) | [Plume-Setup-0.4.0-x64.exe](https://github.com/AlphaBrock/Plume/releases/latest) | Windows 10 / 11 or Windows Server 2016+ |
+| **Windows** (x64 Installer) | [Plume-Setup-0.4.1-x64.exe](https://github.com/AlphaBrock/Plume/releases/latest) | Windows 10 / 11 or Windows Server 2016+ |
 | **Windows** (Hot-update Binary) | [Plume.exe + SHA-256](https://github.com/AlphaBrock/Plume/releases/latest) | Used automatically by in-app hot updates |
 
 - Run the installer to set up Plume with optional Explorer context menu (**Open with Plume**) and `.md` file associations; uninstalling never touches your Markdown files.
@@ -185,6 +186,7 @@ Plume/
 
 ## Recent updates
 
+- **0.4.1** (Dec 4): Full HTML block & inline CSS color coverage (`<font>`, `<span style>`, `<dl>`, `<progress>`, `<meter>`, `<ruby>`, inline `<svg>`), `</` HTML closing-tag autocomplete in WYSIWYG and source modes, multi-block `<details>` collapsing, instant external hot-reload with conflict Reload button, unified relative file & `#heading` links, wrapping `<sub>` captions, reduced sidebar/drawer toggle flicker, refactored Release Notes modal, and UTF-8 slicing safety fixes.
 - **0.4.0** (Dec 4): WYSIWYG HTML block rendering, WebView2 2x complex SVG rasterizer, native H1–H6 outlines for HTML & PDF exports, full HTML block Word `.docx` export, Scheme A in-app hot updates, 58-language authentic SVG fence icons, `#191A1C` dark canvas + MicaAlt fix, live DPI scaling, viewport resize anchoring, off-UI-thread scroll/load optimizations, upgraded footnotes, insert above/below block menus, and bilingual multi-version changelog viewer.
 - **0.3.1** (Dec 4): Initial standalone Plume desktop release with dual-mode WYSIWYG/Source editing, tables, offline MathJax & Mermaid, multi-workspace Home view, date-archived media library, HTML/PDF/Word export, and Windows shell integration.
 
