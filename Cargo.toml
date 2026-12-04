@@ -1,6 +1,6 @@
 [package]
 name = "plume"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 publish = false
 
@@ -20,7 +20,7 @@ mermaid-svg = "0.7"
 miniz_oxide = "0.9"
 notify = "8"
 raw-window-handle = "0.6"
-resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tiny-skia = "0.11"

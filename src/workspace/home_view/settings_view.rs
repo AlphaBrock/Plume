@@ -11,6 +11,121 @@ use crate::platform::updater::{
 
 const PROJECT_HOMEPAGE_URL: &str = "https://github.com/AlphaBrock/Plume";
 const PROJECT_HOMEPAGE_LABEL: &str = "github.com/AlphaBrock/Plume";
+const EMBEDDED_CHANGELOG_EN: &str = include_str!("../../../CHANGELOG.md");
+const EMBEDDED_CHANGELOG_ZH: &str = include_str!("../../../CHANGELOG.zh-CN.md");
+
+fn embedded_changelog(locale: crate::ui::i18n::Locale) -> &'static str {
+    match locale {
+        crate::ui::i18n::Locale::Chinese => EMBEDDED_CHANGELOG_ZH,
+        crate::ui::i18n::Locale::English => EMBEDDED_CHANGELOG_EN,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChangelogSection {
+    title: String,
+    items: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChangelogRelease {
+    version: String,
+    date: Option<String>,
+    sections: Vec<ChangelogSection>,
+}
+
+/// 解析仓库根目录 `CHANGELOG.md`（Keep a Changelog 格式：`## [0.3.1] - 2026-12-04` + `### 分组` + `- 条目`），
+/// 供关于页版本说明弹窗直接按多版本时间线展示，后续迭代只需追加 `CHANGELOG.md` 即可自动呈现。
+fn parse_changelog_releases(md: &str) -> Vec<ChangelogRelease> {
+    let mut releases: Vec<ChangelogRelease> = Vec::new();
+    for raw_line in md.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("## ") {
+            let rest = rest.trim();
+            let (ver_part, date_part) = match rest.split_once(" - ") {
+                Some((v, d)) => (v.trim(), Some(d.trim().to_string()).filter(|s| !s.is_empty())),
+                None => (rest, None),
+            };
+            let version = ver_part
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_start_matches(['v', 'V'])
+                .trim()
+                .to_string();
+            if !version.is_empty() {
+                releases.push(ChangelogRelease {
+                    version,
+                    date: date_part,
+                    sections: Vec::new(),
+                });
+            }
+            continue;
+        }
+        let Some(current) = releases.last_mut() else {
+            continue;
+        };
+        if let Some(sec_title) = line.strip_prefix("### ") {
+            let title = sec_title.trim().to_string();
+            if !title.is_empty() {
+                current.sections.push(ChangelogSection {
+                    title,
+                    items: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if let Some(item) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("• "))
+        {
+            let text = item.trim().to_string();
+            if !text.is_empty() {
+                if current.sections.is_empty() {
+                    current.sections.push(ChangelogSection {
+                        title: String::new(),
+                        items: Vec::new(),
+                    });
+                }
+                if let Some(sec) = current.sections.last_mut() {
+                    sec.items.push(text);
+                }
+            }
+        }
+    }
+    releases
+}
+
+/// 将条目中的 `**重点前缀**：正文` 拆分为 `(加粗前缀, 其余正文)`，便于弹窗内精致排版。
+fn split_changelog_bullet(text: &str) -> (Option<String>, String) {
+    let clean_inline = |s: &str| s.replace('`', "");
+    if let Some(rest) = text.strip_prefix("**") {
+        if let Some(end) = rest.find("**") {
+            let lead = clean_inline(&rest[..end]);
+            let tail = clean_inline(rest[end + 2..].trim_start_matches(['：', ':', ' ']));
+            if !lead.is_empty() {
+                return (Some(lead), tail);
+            }
+        }
+    }
+    (None, clean_inline(text))
+}
+
+fn section_accent_color(title: &str, fallback: Hsla) -> Hsla {
+    let lower = title.to_ascii_lowercase();
+    if title.contains("新增") || lower.contains("added") || lower.contains("feature") {
+        Hsla::from(rgb(0x16a34a))
+    } else if title.contains("修复") || lower.contains("fix") || lower.contains("bug") {
+        Hsla::from(rgb(0xd97706))
+    } else if title.contains("优化") || title.contains("性能") || lower.contains("perf") || lower.contains("improv") {
+        Hsla::from(rgb(0x2563eb))
+    } else {
+        fallback
+    }
+}
 
 fn app_logo_image() -> Option<Arc<RenderImage>> {
     static LOGO: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
@@ -1085,57 +1200,284 @@ impl MarkdownWorkspace {
 
     fn open_release_notes_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
-        let version = env!("CARGO_PKG_VERSION");
-        let title = locale.format("settings_release_notes_dialog_title", "version", &version);
-        let body = locale.text("settings_release_notes_body").to_string();
+        let current_ver = env!("CARGO_PKG_VERSION");
+        let title = locale.text("settings_release_notes_dialog_title").to_string();
+        let all_label = locale.text("settings_release_notes_all");
+        let current_badge = locale.text("settings_release_notes_current");
+        let github_label = locale.text("settings_release_notes_github");
         let close_label = locale.text("settings_release_notes_close");
+        let releases = Arc::new(parse_changelog_releases(embedded_changelog(locale)));
+        // 选中状态：`Some(idx)` 表示查看单个版本，`None` 表示查看全部版本时间线
+        let selected_idx: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(if releases.is_empty() {
+            None
+        } else {
+            Some(0)
+        }));
 
         window.open_dialog(cx, move |dialog, _, cx| {
             let pal = theme::palette(cx);
-            let lines: Vec<String> = body.lines().map(str::to_string).collect();
-            let mut list = v_flex().w_full().gap(px(8.)).py(px(4.));
-            for line in lines {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Some(heading) = trimmed.strip_prefix("### ") {
-                    list = list.child(
+            let sel = selected_idx.get();
+
+            // 左侧版本目录栏（支持后续轻松扩展到数十个历史版本独立滚动切换）
+            let mut nav_list = v_flex().w_full().gap(px(4.));
+            let sel_all = selected_idx.clone();
+            let is_all = sel.is_none();
+            nav_list = nav_list.child(
+                h_flex()
+                    .id("rn-nav-all")
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(7.))
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .when(is_all, |d| d.bg(pal.accent.opacity(0.14)))
+                    .when(!is_all, |d| d.hover(move |s| s.bg(pal.hover_bg)))
+                    .on_click(move |_, window, _| {
+                        sel_all.set(None);
+                        window.refresh();
+                    })
+                    .child(
                         div()
-                            .pt(px(6.))
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text)
-                            .child(heading.to_string()),
-                    );
-                } else {
-                    list = list.child(
+                            .text_size(px(12.5))
+                            .font_weight(if is_all { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                            .text_color(if is_all { pal.accent } else { pal.text })
+                            .child(all_label),
+                    )
+                    .child(
                         div()
-                            .text_size(px(13.))
-                            .line_height(px(20.))
-                            .text_color(pal.text_muted)
-                            .child(trimmed.to_string()),
-                    );
-                }
+                            .text_size(px(11.))
+                            .text_color(pal.text_dimmed)
+                            .child(releases.len().to_string()),
+                    ),
+            );
+
+            for (ix, rel) in releases.iter().enumerate() {
+                let active = sel == Some(ix);
+                let is_current = rel.version == current_ver;
+                let sel_item = selected_idx.clone();
+                nav_list = nav_list.child(
+                    v_flex()
+                        .id(("rn-nav-ver", ix))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .gap(px(2.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .when(active, |d| d.bg(pal.accent.opacity(0.14)))
+                        .when(!active, |d| d.hover(move |s| s.bg(pal.hover_bg)))
+                        .on_click(move |_, window, _| {
+                            sel_item.set(Some(ix));
+                            window.refresh();
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if active { pal.accent } else { pal.text })
+                                        .child(format!("v{}", rel.version)),
+                                )
+                                .when(is_current, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(pal.accent.opacity(0.16))
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.accent)
+                                            .child(current_badge),
+                                    )
+                                }),
+                        )
+                        .when_some(rel.date.clone(), |d, date| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(pal.text_dimmed)
+                                    .child(date),
+                            )
+                        }),
+                );
             }
 
-            dialog
-                .centered()
-                .w(px(520.))
-                .title(title.clone())
+            // 右侧版本详情内容区
+            let visible_releases: Vec<&ChangelogRelease> = match sel {
+                Some(ix) => releases.get(ix).into_iter().collect(),
+                None => releases.iter().collect(),
+            };
+            let mut detail_list = v_flex().w_full().gap(px(18.)).py(px(2.));
+            for (r_ix, rel) in visible_releases.into_iter().enumerate() {
+                if r_ix > 0 {
+                    detail_list = detail_list.child(Separator::horizontal());
+                }
+                let is_current = rel.version == current_ver;
+                let mut rel_block = v_flex().w_full().gap(px(12.)).child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(pal.text)
+                                        .child(format!("Plume v{}", rel.version)),
+                                )
+                                .when(is_current, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(2.))
+                                            .rounded(px(999.))
+                                            .bg(pal.accent.opacity(0.14))
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.accent)
+                                            .child(current_badge),
+                                    )
+                                }),
+                        )
+                        .when_some(rel.date.clone(), |d, date| {
+                            d.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(pal.text_dimmed)
+                                    .child(date),
+                            )
+                        }),
+                );
+
+                for sec in &rel.sections {
+                    let mut sec_box = v_flex().w_full().gap(px(7.));
+                    if !sec.title.is_empty() {
+                        let badge_color = section_accent_color(&sec.title, pal.accent);
+                        sec_box = sec_box.child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .pt(px(2.))
+                                .child(
+                                    div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .bg(badge_color),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text)
+                                        .child(sec.title.clone()),
+                                ),
+                        );
+                    }
+                    for item in &sec.items {
+                        let (lead, body_text) = split_changelog_bullet(item);
+                        sec_box = sec_box.child(
+                            h_flex()
+                                .w_full()
+                                .items_start()
+                                .gap(px(8.))
+                                .pl(px(4.))
+                                .child(
+                                    div()
+                                        .pt(px(7.))
+                                        .flex_shrink_0()
+                                        .w(px(4.))
+                                        .h(px(4.))
+                                        .rounded_full()
+                                        .bg(pal.text_dimmed.opacity(0.65)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(13.))
+                                        .line_height(px(20.5))
+                                        .text_color(pal.text_muted)
+                                        .child(match lead {
+                                            Some(prefix) if !body_text.is_empty() => {
+                                                format!("{prefix}：{body_text}")
+                                            }
+                                            Some(prefix) => prefix,
+                                            None => body_text,
+                                        }),
+                                ),
+                        );
+                    }
+                    rel_block = rel_block.child(sec_box);
+                }
+                detail_list = detail_list.child(rel_block);
+            }
+
+            let body = h_flex()
+                .w_full()
+                .h(px(420.))
+                .gap(px(14.))
+                .items_stretch()
+                .child(
+                    div()
+                        .id("rn-nav-scroll")
+                        .w(px(152.))
+                        .flex_shrink_0()
+                        .h_full()
+                        .overflow_y_scroll()
+                        .pr(px(10.))
+                        .border_r_1()
+                        .border_color(pal.subtle_border)
+                        .child(nav_list),
+                )
                 .child(
                     div()
                         .id("release-notes-scroll")
-                        .max_h(px(380.))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
                         .overflow_y_scroll()
-                        .pr(px(6.))
-                        .child(list),
-                )
+                        .pr(px(8.))
+                        .child(detail_list),
+                );
+
+            dialog
+                .centered()
+                .w(px(700.))
+                .title(title.clone())
+                .child(body)
                 .footer(
                     DialogFooter::new()
                         .font(theme::ui_font())
                         .w_full()
-                        .justify_end()
+                        .justify_between()
+                        .child(
+                            action_button("dlg-release-notes-github")
+                                .outline()
+                                .label(github_label)
+                                .on_click(|_, _, cx| {
+                                    cx.open_url(
+                                        crate::platform::updater::GITHUB_RELEASES_PAGE_URL,
+                                    );
+                                }),
+                        )
                         .child(
                             action_button("dlg-release-notes-close")
                                 .primary()
@@ -1368,7 +1710,7 @@ impl MarkdownWorkspace {
 
         let update_card = standalone_card(update_inner, pal, card_shadow);
 
-        // 卡片 2：当前版本说明（v0.3.1，单行简洁展示）
+        // 卡片 2：当前版本说明（单行简洁展示）
         let release_notes_card = standalone_card(
             settings_row(
                 locale.text("settings_release_notes_title").to_string(),
@@ -1453,5 +1795,28 @@ mod tests {
             parse_github_release_update(200, same, "0.3.1"),
             UpdateCheckState::UpToDate
         );
+    }
+
+    #[test]
+    fn changelog_parser_reads_embedded_and_multi_version_history() {
+        let embedded_en = parse_changelog_releases(EMBEDDED_CHANGELOG_EN);
+        let embedded_zh = parse_changelog_releases(EMBEDDED_CHANGELOG_ZH);
+        assert!(!embedded_en.is_empty(), "CHANGELOG.md must contain at least one release");
+        assert_eq!(embedded_en[0].version, env!("CARGO_PKG_VERSION"));
+        assert!(!embedded_en[0].sections.is_empty());
+        let en_versions: Vec<&str> = embedded_en.iter().map(|r| r.version.as_str()).collect();
+        let zh_versions: Vec<&str> = embedded_zh.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(
+            en_versions, zh_versions,
+            "CHANGELOG.md and CHANGELOG.zh-CN.md must list identical release versions"
+        );
+
+        let sample = "# Changelog\n\n## [0.4.0] - 2026-12-20\n### 新增功能\n- **新特性**：支持插件\n\n## [0.3.1] - 2026-12-04\n### 问题修复\n- 修复问题 A\n";
+        let parsed = parse_changelog_releases(sample);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].version, "0.4.0");
+        assert_eq!(parsed[0].date.as_deref(), Some("2026-12-20"));
+        assert_eq!(parsed[1].version, "0.3.1");
+        assert_eq!(parsed[1].sections[0].items, vec!["修复问题 A".to_string()]);
     }
 }

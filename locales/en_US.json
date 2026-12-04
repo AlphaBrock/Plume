@@ -249,7 +249,6 @@
   "slash_emoji": "Emoji",
   "slash_inline_math": "Inline Math",
   "slash_toc": "Table of Contents",
-  "toc_edit": "Edit [TOC]",
   "slash_footnote": "Footnote",
   "slash_html_block": "HTML Block",
   "footnote_sample": "Write footnote note here.",
@@ -269,6 +268,7 @@
   "emoji_cat_symbols": "Symbols",
   "ctx_indent_more": "Increase Indent",
   "ctx_indent_less": "Decrease Indent",
+  "ctx_add_above": "Add Above",
   "ctx_add_below": "Add Below",
   "workspace_removed_notice": "Removed workspace {name}",
   "unsaved_title": "“{name}” has unsaved changes",
@@ -392,9 +392,11 @@
   "settings_hot_updated_notice": "Hot-updated seamlessly to v{version} with all tabs preserved",
   "settings_release_notes_title": "Release Notes",
   "settings_view_release_notes": "Release Notes",
-  "settings_release_notes_dialog_title": "Plume v{version} Release Notes",
+  "settings_release_notes_dialog_title": "Release Notes",
+  "settings_release_notes_all": "All versions",
+  "settings_release_notes_current": "Current",
+  "settings_release_notes_github": "GitHub Releases",
   "settings_release_notes_close": "Close",
-  "settings_release_notes_body": "### Core Editing & Live Rendering\n• Instant WYSIWYG editing with one-key syntax-highlighted Source Mode toggle (Ctrl+/), full IME support, and 100-step undo/redo\n• Full support for H1–H6 headings, multi-level bullet/ordered/task lists, blockquotes, 5 GFM alert callouts, and custom-emoji callouts\n• Slash command menu (/), left-gutter block drag-and-drop reordering & type menu, floating selection bar, and inline formatting shortcuts\n• Live auto-refreshing [TOC] table of contents card, footnotes, horizontal dividers, and HTML blocks\n\n### Tables, Code, Math & Diagrams\n• Visual table creator (Ctrl+T), row/column drag & insert, multi-column batch alignment, and cell range copy\n• 50+ language syntax highlighting, collapsible code blocks, one-click copy, and searchable code fence autocomplete\n• Offline bundled MathJax (inline & display LaTeX) and Mermaid v11 vector diagram rendering\n• Local & remote image preview with attribute bar, plus inline video playback\n\n### Workspace, Export & System Integration\n• Home dashboard (Grid/List views, multi-workspace switching), multi-tab editing, scroll-spy outline, and file tree management\n• Export to self-contained HTML, A4 PDF, and Microsoft Word (.docx)\n• Auto-organized media library by YYYY/MM/DD in ~/Pictures/Plume and ~/Videos/Plume\n• Windows installer/uninstaller, .md file association, Explorer right-click menu, single-instance opening, and high-DPI display scaling",
   "settings_homepage_title": "Project Homepage",
   "settings_open_homepage": "Open",
   "footnote_jump_def": "Jump to note",
@@ -406,5 +408,6 @@
   "footnote_dialog_title": "Edit Footnote",
   "footnote_label_placeholder": "Footnote label (e.g. 1, note)",
   "footnote_content_placeholder": "Footnote note content",
-  "footnote_apply": "Save"
+  "footnote_apply": "Save",
+  "html_image_loading": "Loading image…"
 }

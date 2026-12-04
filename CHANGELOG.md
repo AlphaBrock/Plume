@@ -1,0 +1,43 @@
+# Changelog
+
+**English** · [简体中文](CHANGELOG.zh-CN.md)
+
+All notable changes to Plume are documented in this file.
+
+## [0.4.0] - 2026-12-04
+
+### Added
+
+- **WYSIWYG HTML Block Rendering**: Added a pure-Rust HTML AST parser (`html_ast`) and GPUI card renderer (`html_card`) for centered headings, badges, button links, multi-image strips, `<picture>` light/dark sources, inline styles, and collapsible `<details>` blocks without auto-expanding block 0 on document open.
+- **Complex SVG Rasterization**: Added an offscreen WebView2 2x PNG rasterizer with disk caching (plus `resvg` `raster-images` support) for browser-dependent SVGs using `@font-face`, `<feDisplacementMap>`, `<feTurbulence>`, or `<foreignObject>`.
+- **Native PDF & HTML Document Outlines**: Added a pure-Rust ISO 32000-1 PDF `/Outlines` bookmark injector (`pdf_outline`) with nested H1–H6 hierarchy, UTF-16BE titles, `/PageMode /UseOutlines`, and zoom-preserving `/XYZ null <top> null` destinations; added a collapsible scroll-spying H1–H6 outline sidebar to standalone HTML exports.
+- **HTML Block Export for Word (`.docx`)**: Upgraded the OOXML `.docx` exporter to preserve HTML blocks—including headings, links, badges, multi-image rows, and `<details>`—with accurate sizing.
+- **Scheme A Hot-Update Engine**: Implemented in-app hot updates via GitHub Releases, WinHTTP streaming download with progress bar, pure-Rust SHA-256 verification, NTFS atomic binary swap, and full in-memory multi-tab session handoff with automatic rollback (see `docs/HOT_UPDATE_DESIGN.md`).
+- **58-Language Fence Picker with Authentic SVG Icons**: Typing ```` ``` ```` opens a searchable dropdown displaying authentic full-color SVG language icons with fuzzy alias matching.
+- **Block Menu Insert Above & Below**: Added both Insert Above and Insert Below actions across all block context menus.
+- **Settings & Multi-Version Changelog Dialog**: Switched General settings controls to dropdown selects, added a dedicated Shortcuts reference page listing all keybindings, streamlined About cards, and upgraded Release Notes to a bilingual master-detail multi-version timeline backed by `CHANGELOG.md` and `CHANGELOG.zh-CN.md`.
+
+### Improved & Performance
+
+- **Dark Mode & MicaAlt Theme Sync**: Adopted JetBrains IDE `#191A1C` dark editor canvas; fixed Windows 11 MicaAlt backdrop and titlebar refresh when switching themes independently of OS settings, and removed the stray background behind the Home top-bar icon.
+- **Live UI Scaling & Viewport Anchoring**: Fixed manual UI scaling in Settings so changes apply immediately without restarting; added first-frame viewport anchoring for window maximize/restore/resize and Typora-style scroll compensation when collapsing expanded HTML or Math blocks above the viewport.
+- **High-Load Performance & Zero-Stall Scrolling**: Moved system font warmup, image/SVG/Mermaid/MathJax disk I/O, and `resvg` rasterization off the UI thread; added lazy tab restore, zero-extra-`stat` directory tree scanning (`DirEntry::file_type()`), and a reproducible Release benchmark suite (`perf_tests.rs`).
+- **Footnotes, Mermaid & Export Notification Polish**: Upgraded inline footnote references to superscript pills with hover preview and accent-bordered definition cards with bidirectional navigation and live re-update sync; enabled Mermaid block dragging and unified header icon styling; matched the export toast "Show in Folder" button height (`34px`) to the standard action button.
+
+### Fixed
+
+- Fixed display math (`$$...$$`) source input being clipped behind the block header when clicked.
+- Fixed double-clicking inline HTML tags such as `<sub>` and `<sup>` collapsing back instead of selecting for editing.
+- Fixed sidebar outline Scroll-Spy jumping to the bottom heading when scrolled back to the top.
+- Fixed Home document cards showing directory paths instead of filenames and failing to align the sidebar file tree to the opened document's directory.
+- Fixed `[TOC]` insertion adding an extra blank line whose removal reverted the rendered TOC back to raw text, and removed the redundant raw `[TOC]` edit menu entry.
+
+## [0.3.1] - 2026-12-04
+
+### Added
+
+- **Core WYSIWYG & Source Dual-Mode Editor**: Built on Rust 2024 and GPUI (`gpui-kit`) with live Markdown rendering, syntax-highlighted source mode (`Ctrl+/`), native Windows IME composition, lossless round-trip serialization, and 100-step undo/redo.
+- **Rich Block & Inline Editing**: Supported H1–H6 headings, live `[TOC]` cards, nested ordered/unordered/task lists, 5 GFM Alerts plus custom emoji callouts, visual table editing (`Ctrl+T`) with drag-reorder and cell-range copy, inline formatting, links, and footnotes.
+- **Code, Math, Mermaid & Media**: Bundled 58-language code highlighting with JetBrains Mono NL, offline MathJax 3 LaTeX rendering, offline Mermaid v11 diagrams with pure-Rust fallback, drag/paste images, and inline `<video>` playback.
+- **Workspace, Media Library & Recovery**: Included multi-workspace Home dashboard (grid/list views, search), multi-tab editor with external disk sync, deduplicated date-organized media archive (`~/Pictures/Plume`, `~/Videos/Plume`), and per-file crash recovery snapshots.
+- **Multi-Format Export & Windows Integration**: Shipped single-file HTML export, headless WebView2 A4 PDF export, pure-Rust `.docx` export with native OMML math, Inno Setup installer/uninstaller, Explorer context menu, `.md` file associations, and single-instance IPC.

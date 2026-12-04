@@ -249,7 +249,6 @@
   "slash_emoji": "表情符号",
   "slash_inline_math": "行内公式",
   "slash_toc": "目录 [TOC]",
-  "toc_edit": "编辑 [TOC]",
   "slash_footnote": "脚注",
   "slash_html_block": "HTML 代码块",
   "footnote_sample": "在这里填写脚注说明。",
@@ -269,6 +268,7 @@
   "emoji_cat_symbols": "符号",
   "ctx_indent_more": "增加缩进",
   "ctx_indent_less": "减少缩进",
+  "ctx_add_above": "在上方添加",
   "ctx_add_below": "在下方添加",
   "workspace_removed_notice": "已移除工作区 {name}",
   "unsaved_title": "「{name}」还没保存",
@@ -392,9 +392,11 @@
   "settings_hot_updated_notice": "已无缝热更新至 v{version}，所有文档状态已保留",
   "settings_release_notes_title": "版本说明",
   "settings_view_release_notes": "查看版本说明",
-  "settings_release_notes_dialog_title": "Plume v{version} 版本说明",
+  "settings_release_notes_dialog_title": "版本更新说明",
+  "settings_release_notes_all": "全部版本",
+  "settings_release_notes_current": "当前",
+  "settings_release_notes_github": "查看 GitHub Releases",
   "settings_release_notes_close": "知道了",
-  "settings_release_notes_body": "### 核心编辑与即时渲染\n• 所见即所得（WYSIWYG）与语法高亮源码模式一键切换（Ctrl+/），支持完整中文输入法（IME）与 100 步撤销重做\n• 完整支持标题（H1–H6）、多级有序/无序/待办列表、引用块、GFM 五类提示块与自定义 Emoji 高亮块\n• 支持 `/` 斜杠快速插入菜单、左侧块级拖拽重排与类型转换菜单、浮动格式工具条与行内格式快捷键\n• 支持实时自动刷新的 [TOC] 文档目录卡片、脚注、分割线与 HTML 块\n\n### 表格、代码、公式与图表\n• 可视化表格创建（Ctrl+T）、行列增删拖拽、多列批量对齐与单元格框选复制\n• 50+ 语言代码块语法高亮、折叠展开、一键复制与围栏语言搜索补全\n• 内置离线 MathJax 数学公式（行内与块级）与 Mermaid v11 矢量图表渲染\n• 支持本地与网络图片预览、属性编辑，以及内嵌视频播放\n\n### 工作区、导出与系统集成\n• 主页文档总览（宫格/列表/多工作区切换）、多标签页编辑、大纲跟随与文件树管理\n• 支持导出单文件独立 HTML、A4 版式 PDF 与 Microsoft Word（.docx）文档\n• 粘贴/拖入的图片与视频自动按年/月/日归档至 ~/Pictures/Plume 与 ~/Videos/Plume\n• 支持 Windows 安装/卸载、.md 文件关联、右键菜单「使用 Plume 打开」、单实例打开与高分屏缩放适配",
   "settings_homepage_title": "项目主页",
   "settings_open_homepage": "打开",
   "footnote_jump_def": "跳转定义",
@@ -406,5 +408,6 @@
   "footnote_dialog_title": "编辑脚注",
   "footnote_label_placeholder": "脚注标识（如 1、note）",
   "footnote_content_placeholder": "脚注说明内容",
-  "footnote_apply": "保存"
+  "footnote_apply": "保存",
+  "html_image_loading": "图片加载中…"
 }
