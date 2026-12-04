@@ -340,6 +340,7 @@
   "tab_deleted_externally_notice": "File deleted externally: {name} (content kept in editor; save to choose a new location)",
   "tab_reloaded_externally_notice": "Reloaded external changes: {name}",
   "tab_external_conflict_notice": "File changed on disk; kept your unsaved edits: {name}",
+  "tab_external_reload_action": "Reload",
   "tab_workspace_tip": "Switch workspace",
   "tip_fold_code": "Collapse code",
   "tip_unfold_code": "Expand code",
@@ -395,7 +396,6 @@
   "settings_release_notes_dialog_title": "Release Notes",
   "settings_release_notes_all": "All versions",
   "settings_release_notes_current": "Current",
-  "settings_release_notes_github": "GitHub Releases",
   "settings_release_notes_close": "Close",
   "settings_homepage_title": "Project Homepage",
   "settings_open_homepage": "Open",
@@ -409,5 +409,8 @@
   "footnote_label_placeholder": "Footnote label (e.g. 1, note)",
   "footnote_content_placeholder": "Footnote note content",
   "footnote_apply": "Save",
-  "html_image_loading": "Loading image…"
+  "html_image_loading": "Loading image…",
+  "details_collapse": "Collapse",
+  "details_edit_html": "Edit HTML source",
+  "link_target_not_found": "Target file not found: {path}"
 }

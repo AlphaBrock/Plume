@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use gpui_kit::{BoxShadow, Div, RenderImage};
+use gpui_kit::{BoxShadow, Div, HighlightStyle, RenderImage, StyledText};
 
 use super::super::*;
 use crate::platform::updater::{
@@ -676,27 +676,31 @@ impl MarkdownWorkspace {
             .trim()
             .to_lowercase();
 
-        let search_box = div()
+        let search_box = h_flex()
             .w_full()
+            .h(px(40.))
+            .items_center()
+            .gap(px(8.))
             .rounded(px(10.))
             .bg(pal.card_surface)
             .border_1()
             .border_color(pal.border)
-            .px(px(6.))
-            .py(px(2.))
+            .px(px(12.))
             .shadow(card_shadow.to_vec())
             .child(
-                Input::new(&self.shortcuts_filter_input)
-                    .small()
-                    .appearance(false)
-                    .bordered(false)
-                    .cleanable(true)
-                    .prefix(
-                        Icon::default()
-                            .path("icons/search.svg")
-                            .size(px(14.))
-                            .text_color(pal.text_dimmed),
-                    ),
+                Icon::default()
+                    .path("icons/search.svg")
+                    .size(px(15.))
+                    .flex_shrink_0()
+                    .text_color(pal.text_dimmed),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.shortcuts_filter_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .cleanable(true),
+                ),
             );
 
         let mut list = v_flex().w_full().gap(px(20.)).child(search_box);
@@ -1204,7 +1208,6 @@ impl MarkdownWorkspace {
         let title = locale.text("settings_release_notes_dialog_title").to_string();
         let all_label = locale.text("settings_release_notes_all");
         let current_badge = locale.text("settings_release_notes_current");
-        let github_label = locale.text("settings_release_notes_github");
         let close_label = locale.text("settings_release_notes_close");
         let releases = Arc::new(parse_changelog_releases(embedded_changelog(locale)));
         // 选中状态：`Some(idx)` 表示查看单个版本，`None` 表示查看全部版本时间线
@@ -1213,6 +1216,8 @@ impl MarkdownWorkspace {
         } else {
             Some(0)
         }));
+
+        let lead_sep = if locale == Locale::Chinese { "：" } else { ": " };
 
         window.open_dialog(cx, move |dialog, _, cx| {
             let pal = theme::palette(cx);
@@ -1228,11 +1233,17 @@ impl MarkdownWorkspace {
                     .w_full()
                     .px(px(10.))
                     .py(px(7.))
-                    .rounded(px(7.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if is_all {
+                        pal.accent.opacity(0.24)
+                    } else {
+                        transparent_black()
+                    })
                     .items_center()
                     .justify_between()
                     .cursor_pointer()
-                    .when(is_all, |d| d.bg(pal.accent.opacity(0.14)))
+                    .when(is_all, |d| d.bg(pal.accent.opacity(0.12)))
                     .when(!is_all, |d| d.hover(move |s| s.bg(pal.hover_bg)))
                     .on_click(move |_, window, _| {
                         sel_all.set(None);
@@ -1247,8 +1258,17 @@ impl MarkdownWorkspace {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(pal.text_dimmed)
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(999.))
+                            .bg(if is_all {
+                                pal.accent.opacity(0.16)
+                            } else {
+                                pal.muted_surface
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_all { pal.accent } else { pal.text_dimmed })
                             .child(releases.len().to_string()),
                     ),
             );
@@ -1262,11 +1282,17 @@ impl MarkdownWorkspace {
                         .id(("rn-nav-ver", ix))
                         .w_full()
                         .px(px(10.))
-                        .py(px(7.))
-                        .gap(px(2.))
-                        .rounded(px(7.))
+                        .py(px(8.))
+                        .gap(px(3.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if active {
+                            pal.accent.opacity(0.24)
+                        } else {
+                            transparent_black()
+                        })
                         .cursor_pointer()
-                        .when(active, |d| d.bg(pal.accent.opacity(0.14)))
+                        .when(active, |d| d.bg(pal.accent.opacity(0.12)))
                         .when(!active, |d| d.hover(move |s| s.bg(pal.hover_bg)))
                         .on_click(move |_, window, _| {
                             sel_item.set(Some(ix));
@@ -1292,10 +1318,10 @@ impl MarkdownWorkspace {
                                 .when(is_current, |d| {
                                     d.child(
                                         div()
-                                            .px(px(5.))
+                                            .px(px(6.))
                                             .py(px(1.))
-                                            .rounded(px(4.))
-                                            .bg(pal.accent.opacity(0.16))
+                                            .rounded(px(999.))
+                                            .bg(pal.accent.opacity(0.15))
                                             .text_size(px(10.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.accent)
@@ -1314,20 +1340,23 @@ impl MarkdownWorkspace {
                 );
             }
 
-            // 右侧版本详情内容区
+            // 右侧版本详情内容区（分组彩色胶囊标题 + 柔和圆角分组卡 + 首行精准对齐圆点 + 重点前缀高亮）
             let visible_releases: Vec<&ChangelogRelease> = match sel {
                 Some(ix) => releases.get(ix).into_iter().collect(),
                 None => releases.iter().collect(),
             };
-            let mut detail_list = v_flex().w_full().gap(px(18.)).py(px(2.));
+            let mut detail_list = v_flex().w_full().gap(px(22.)).pb(px(16.));
             for (r_ix, rel) in visible_releases.into_iter().enumerate() {
                 if r_ix > 0 {
                     detail_list = detail_list.child(Separator::horizontal());
                 }
                 let is_current = rel.version == current_ver;
-                let mut rel_block = v_flex().w_full().gap(px(12.)).child(
+                let mut rel_block = v_flex().w_full().gap(px(14.)).child(
                     h_flex()
                         .w_full()
+                        .pb(px(12.))
+                        .border_b_1()
+                        .border_color(pal.subtle_border)
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
@@ -1337,7 +1366,7 @@ impl MarkdownWorkspace {
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .text_size(px(16.))
+                                        .text_size(px(17.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(pal.text)
                                         .child(format!("Plume v{}", rel.version)),
@@ -1345,7 +1374,7 @@ impl MarkdownWorkspace {
                                 .when(is_current, |d| {
                                     d.child(
                                         div()
-                                            .px(px(7.))
+                                            .px(px(8.))
                                             .py(px(2.))
                                             .rounded(px(999.))
                                             .bg(pal.accent.opacity(0.14))
@@ -1359,72 +1388,120 @@ impl MarkdownWorkspace {
                         .when_some(rel.date.clone(), |d, date| {
                             d.child(
                                 div()
-                                    .text_size(px(12.))
-                                    .text_color(pal.text_dimmed)
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(pal.muted_surface)
+                                    .text_size(px(11.5))
+                                    .text_color(pal.text_muted)
                                     .child(date),
                             )
                         }),
                 );
 
                 for sec in &rel.sections {
-                    let mut sec_box = v_flex().w_full().gap(px(7.));
+                    let badge_color = section_accent_color(&sec.title, pal.accent);
+                    let mut sec_box = v_flex().w_full().gap(px(8.));
                     if !sec.title.is_empty() {
-                        let badge_color = section_accent_color(&sec.title, pal.accent);
                         sec_box = sec_box.child(
                             h_flex()
                                 .items_center()
-                                .gap(px(7.))
-                                .pt(px(2.))
+                                .gap(px(8.))
                                 .child(
-                                    div()
-                                        .w(px(6.))
-                                        .h(px(6.))
-                                        .rounded_full()
-                                        .bg(badge_color),
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .px(px(10.))
+                                        .py(px(3.))
+                                        .rounded(px(999.))
+                                        .bg(badge_color.opacity(0.12))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(badge_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(badge_color)
+                                                .child(sec.title.clone()),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.text)
-                                        .child(sec.title.clone()),
+                                        .text_size(px(11.))
+                                        .text_color(pal.text_dimmed)
+                                        .child(sec.items.len().to_string()),
                                 ),
                         );
                     }
+
+                    let mut items_card = v_flex()
+                        .w_full()
+                        .gap(px(10.))
+                        .rounded(px(10.))
+                        .bg(pal.muted_surface.opacity(0.55))
+                        .border_1()
+                        .border_color(pal.subtle_border)
+                        .px(px(14.))
+                        .py(px(12.));
+
                     for item in &sec.items {
                         let (lead, body_text) = split_changelog_bullet(item);
-                        sec_box = sec_box.child(
+                        let text_el: AnyElement = match lead {
+                            Some(prefix) if !body_text.is_empty() => {
+                                let full = format!("{prefix}{lead_sep}{body_text}");
+                                let lead_len = prefix.len();
+                                StyledText::new(full)
+                                    .with_highlights([(
+                                        0..lead_len,
+                                        HighlightStyle {
+                                            font_weight: Some(FontWeight::SEMIBOLD),
+                                            color: Some(pal.text),
+                                            ..Default::default()
+                                        },
+                                    )])
+                                    .into_any_element()
+                            }
+                            Some(prefix) => div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .child(prefix)
+                                .into_any_element(),
+                            None => div().child(body_text).into_any_element(),
+                        };
+
+                        items_card = items_card.child(
                             h_flex()
                                 .w_full()
                                 .items_start()
-                                .gap(px(8.))
-                                .pl(px(4.))
+                                .gap(px(10.))
                                 .child(
+                                    // 使用 margin-top（而非 padding-top）定位圆点，确保 5×5 正圆与 21px 首行中线像素级对齐
                                     div()
-                                        .pt(px(7.))
                                         .flex_shrink_0()
-                                        .w(px(4.))
-                                        .h(px(4.))
+                                        .mt(px(8.))
+                                        .w(px(5.))
+                                        .h(px(5.))
                                         .rounded_full()
-                                        .bg(pal.text_dimmed.opacity(0.65)),
+                                        .bg(badge_color.opacity(0.75)),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(px(13.))
-                                        .line_height(px(20.5))
+                                        .line_height(px(21.))
                                         .text_color(pal.text_muted)
-                                        .child(match lead {
-                                            Some(prefix) if !body_text.is_empty() => {
-                                                format!("{prefix}：{body_text}")
-                                            }
-                                            Some(prefix) => prefix,
-                                            None => body_text,
-                                        }),
+                                        .child(text_el),
                                 ),
                         );
                     }
+                    sec_box = sec_box.child(items_card);
                     rel_block = rel_block.child(sec_box);
                 }
                 detail_list = detail_list.child(rel_block);
@@ -1432,17 +1509,20 @@ impl MarkdownWorkspace {
 
             let body = h_flex()
                 .w_full()
-                .h(px(420.))
-                .gap(px(14.))
+                .h(px(436.))
                 .items_stretch()
+                .border_t_1()
+                .border_b_1()
+                .border_color(pal.subtle_border)
                 .child(
                     div()
                         .id("rn-nav-scroll")
-                        .w(px(152.))
+                        .w(px(156.))
                         .flex_shrink_0()
                         .h_full()
                         .overflow_y_scroll()
-                        .pr(px(10.))
+                        .py(px(12.))
+                        .pr(px(12.))
                         .border_r_1()
                         .border_color(pal.subtle_border)
                         .child(nav_list),
@@ -1454,33 +1534,27 @@ impl MarkdownWorkspace {
                         .min_w_0()
                         .h_full()
                         .overflow_y_scroll()
-                        .pr(px(8.))
+                        .pl(px(18.))
+                        .pr(px(10.))
+                        .pt(px(14.))
                         .child(detail_list),
                 );
 
             dialog
                 .centered()
-                .w(px(700.))
+                .w(px(740.))
                 .title(title.clone())
                 .child(body)
                 .footer(
                     DialogFooter::new()
                         .font(theme::ui_font())
                         .w_full()
-                        .justify_between()
-                        .child(
-                            action_button("dlg-release-notes-github")
-                                .outline()
-                                .label(github_label)
-                                .on_click(|_, _, cx| {
-                                    cx.open_url(
-                                        crate::platform::updater::GITHUB_RELEASES_PAGE_URL,
-                                    );
-                                }),
-                        )
+                        .justify_end()
+                        .items_center()
                         .child(
                             action_button("dlg-release-notes-close")
                                 .primary()
+                                .min_w(px(104.))
                                 .label(close_label)
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         ),

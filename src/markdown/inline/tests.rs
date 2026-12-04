@@ -147,3 +147,50 @@ fn revealed_image_separates_source_and_preview_with_newlines() {
     assert!(v2.is_synthetic_offset(img_end + 1));
     assert!(!v2.is_synthetic_offset(img_end + 1 + ATOM_LEN + 1));
 }
+
+#[test]
+fn inline_font_and_span_render_colors_backgrounds_and_nested_tags() {
+    let src = r#"正文 <font color="red">红色</font> 与 <span style="color:#2563eb; background-color:#eff6ff; font-weight:bold">蓝字</span>"#;
+    let v = build(src, "", None, false);
+    assert_eq!(v.display, "正文 红色 与 蓝字");
+    assert!(v.runs.iter().any(|(r, s)| {
+        &v.display[r.clone()] == "红色" && s.fg_color == Some([255, 0, 0, 255])
+    }));
+    assert!(v.runs.iter().any(|(r, s)| {
+        &v.display[r.clone()] == "蓝字"
+            && s.fg_color == Some([37, 99, 235, 255])
+            && s.bg_color == Some([239, 246, 255, 255])
+            && s.bold
+    }));
+
+    // 同名嵌套 `<span>` 正确配对
+    let nested = r#"<span style="color:green">外 <span style="color:red">内</span> 外</span>"#;
+    let v2 = build(nested, "", None, false);
+    assert_eq!(v2.display, "外 内 外");
+    assert!(v2.runs.iter().any(|(r, s)| {
+        &v2.display[r.clone()] == "内" && s.fg_color == Some([255, 0, 0, 255])
+    }));
+    assert!(v2.runs.iter().any(|(r, s)| {
+        &v2.display[r.clone()] == "外 " && s.fg_color == Some([0, 128, 0, 255])
+    }));
+}
+
+#[test]
+fn short_sub_stays_atom_while_long_or_rich_sub_wraps_inline() {
+    // 短纯文本上下标保持原子基线偏移（如 H₂O、x²）
+    let short = build("H<sub>2</sub>O 与 x<sup>2n+1</sup>", "", None, false);
+    assert_eq!(short.atoms.len(), 2);
+    assert!(matches!(&short.atoms[0].1, Atom::Sub { text } if text == "2"));
+    assert!(matches!(&short.atoms[1].1, Atom::Sup { text } if text == "2n+1"));
+
+    // 长 <sub> 说明段或内含行内代码/链接时转为可自动换行的普通行内文本，绝不溢出编辑器右边界
+    let long_src = "<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM，复现命令：`cargo test` 详见 [性能报告](docs/PERF.md)</sub>";
+    let long = build(long_src, "", None, false);
+    assert!(long.atoms.is_empty(), "long <sub> must not become an unbreakable inline atom");
+    assert!(long.display.starts_with("Intel Core i5-12600KF"));
+    assert!(long.display.contains("cargo test"));
+    assert!(long.runs.iter().any(|(r, s)| &long.display[r.clone()] == "cargo test" && s.code && s.dimmed));
+    assert!(long.runs.iter().any(|(r, s)| {
+        &long.display[r.clone()] == "性能报告" && s.link.as_deref() == Some("docs/PERF.md")
+    }));
+}

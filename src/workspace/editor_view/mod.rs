@@ -19,6 +19,8 @@ impl MarkdownWorkspace {
         let base_dir = self.asset_base_dir();
         let base_dir_for_video = base_dir.clone();
         let base_dir_for_html = base_dir.clone();
+        let base_dir_for_links = base_dir.clone();
+        let ws_for_links = cx.entity().downgrade();
         self.video_viewport_bounds.borrow_mut().clear();
         let cur_block = self.current_block_index();
         let font_size = self.font_size();
@@ -44,21 +46,16 @@ impl MarkdownWorkspace {
             .with_markdown_extensions(plugins_md::markdown_extensions())
             .with_image_source(move |uri| plugins_md::resolve_image_source(uri, base_dir.as_deref()))
             .with_body_font_size(px(font_size))
-            // Ctrl+点击在浏览器打开链接；普通点击直接原地落标编辑（并自动弹出链接操作卡片）
-            .on_link_click(|url, event, _window, cx| {
+            // Ctrl+点击打开链接（外部网址、工作区相对路径文件、文内 `#标题` 锚点）；普通点击原地落标编辑
+            .on_link_click(move |url, event, window, cx| {
                 if event.modifiers().control || event.modifiers().platform {
-                    cx.open_url(url);
+                    let href = url.to_string();
+                    let base = base_dir_for_links.clone();
+                    let _ = ws_for_links.update(cx, |this, cx| {
+                        this.open_document_link(&href, base.as_deref(), window, cx);
+                    });
                 }
             });
-
-        // 光标处露出的语法符号画成灰色
-        let rcx = match self.doc.revealed_markers() {
-            Some((key, ranges)) => rcx.with_foreground_ranges(
-                key,
-                ranges.into_iter().map(|r| (r, pal.text_dimmed)).collect(),
-            ),
-            None => rcx,
-        };
 
         // 检测当前光标是否位于超链接内（渲染无侵入浮动链接操作条）
         let active_link_info = self.cursor_leaf.and_then(|addr| {
@@ -85,6 +82,17 @@ impl MarkdownWorkspace {
         image_cache::begin_render_frame();
         mermaid_engine::drain_svg_raster_queue(cx);
         let total = self.doc.blocks.len();
+        // 识别跨块 `<details><summary>...</summary> ... </details>` 折叠组（不改底层 RichDoc，100% 无损往返）
+        let details_roles = compute_multiblock_details_roles(
+            &self.doc,
+            &self.html_details_open,
+            cur_block,
+            self.editing_html_id,
+        );
+        let hidden_blocks: Vec<bool> = details_roles
+            .iter()
+            .map(|r| matches!(r, DetailsBlockRole::Hidden))
+            .collect();
         let viewport = self.scroll_handle.bounds();
         let view_h = f32::from(viewport.size.height);
         let effective_view_h = if view_h > 1.0 {
@@ -131,16 +139,21 @@ impl MarkdownWorkspace {
             scale_bits,
         );
         let layout_key = (
-            view_w.round() as u32,
+            effective_col_w,
             view_h.round() as u32,
             font_size.to_bits(),
             self.prefs.wide_paper,
             scale_bits,
         );
+        let chrome_animating = self.sidebar_tween.is_moving()
+            || self.shortcuts_tween.is_moving()
+            || self.format_bar_tween.is_moving();
 
         // 检测窗口放大/最大化/还原/拖拽缩窄/界面缩放/宽版切换：锁住变更前的编辑或阅读锚点，
         // 避免缩放后排版换行变化或缓存失效把正在编辑的位置推到底部或视野之外。
-        if view_w > 10.0
+        // 仅在有效正文列宽/高度/字号/缩放真正变化且非面板缓动期间触发，避免侧栏开合引起无效重绘闪烁。
+        if !chrome_animating
+            && view_w > 10.0
             && view_h > 10.0
             && self.scroll_anim_target.is_none()
             && self.pending_scroll_leaf.is_none()
@@ -207,15 +220,18 @@ impl MarkdownWorkspace {
                 epoch,
                 line_height,
                 &pinned_blocks,
+                &hidden_blocks,
                 &block_state,
             )
         };
         let current_env_gen = self.measured.borrow().env_gen;
         *self.block_tops.borrow_mut() = tops.clone();
-        // 拖着的块会滑到落点那里当空位，哪怕原位置已经滚出视口也要画
+        // 拖着的块会滑到落点那里当空位，哪怕原位置已经滚出视口也要画（被 `<details>` 折叠隐藏的块除外）
         let drag_span = self.block_drag_span();
         for i in drag_span.clone().into_iter().flatten() {
-            if let Some(flag) = render_flags.get_mut(i) {
+            if !hidden_blocks.get(i).copied().unwrap_or(false)
+                && let Some(flag) = render_flags.get_mut(i)
+            {
                 *flag = true;
             }
         }
@@ -229,6 +245,15 @@ impl MarkdownWorkspace {
                     }
                 });
             });
+        }
+
+        // 一次性注入可见块的行内 HTML 前景色（`<font color="...">` / `<span style="color:...">` / 长 `<sub>` 说明）与光标处露出的语法符号灰显
+        let mut rcx = rcx;
+        for (key, ranges) in self
+            .doc
+            .visible_foreground_ranges(&render_flags, pal.text_dimmed, pal.text_muted)
+        {
+            rcx = rcx.with_foreground_ranges(key, ranges);
         }
 
         let host_blocks = self.doc.build_editor_host_blocks(&render_flags);
@@ -277,9 +302,25 @@ impl MarkdownWorkspace {
                 planned_tops.push(tops[next_unplaced]);
             }
             next_unplaced = idx + 1;
+            let details_role = details_roles
+                .get(idx)
+                .copied()
+                .unwrap_or(DetailsBlockRole::None);
+            if matches!(details_role, DetailsBlockRole::Hidden) {
+                continue;
+            }
             let block = &self.doc.blocks[idx];
             let block_id = block.id();
-            let (mt_px, mb_px) = flow_margins(&self.doc, idx);
+            let (mut mt_px, mut mb_px) = flow_margins(&self.doc, idx);
+            match details_role {
+                DetailsBlockRole::Open { is_open: true, .. } => {
+                    mb_px = 0.0;
+                }
+                DetailsBlockRole::Close { .. } => {
+                    mt_px = 0.0;
+                }
+                _ => {}
+            }
             let drag_source = drag_span.as_ref().is_some_and(|r| r.contains(&idx));
             let (shift_dx, shift_dy) = self.block_draw_offset(block_id, drag_source);
             // 浮成卡片的块画在最上层（排版位置不变）
@@ -342,7 +383,21 @@ impl MarkdownWorkspace {
                     // 分割线按最后一块画（不加下方留白），上下间距统一交给 block_margins
                     let is_rule = matches!(block, RichBlock::ThematicBreak { .. });
                     let flow = FlowPosition::at(&[&node], 0, is_rule || idx + 1 == total);
-                    node.render_with_id(("rich-blk", block_id), flow, &rcx, window, cx)
+                    let el = node.render_with_id(("rich-blk", block_id), flow, &rcx, window, cx);
+                    if matches!(block, RichBlock::Paragraph { content, .. } if is_sub_caption_paragraph(content.src()))
+                    {
+                        let caption_size = (font_size * 0.86).max(12.0).round();
+                        let caption_lh = (line_height * 0.88).max(18.0).round();
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(caption_size))
+                            .line_height(px(caption_lh))
+                            .child(el)
+                            .into_any_element()
+                    } else {
+                        el
+                    }
                 }
             };
 
@@ -437,21 +492,70 @@ impl MarkdownWorkspace {
 
             rendered = self.wrap_code_and_raw_card(block, block_id, rendered, is_cursor_in_this, pal, locale, cx);
             rendered = self.render_math_block_card(idx, block, block_id, rendered, is_cursor_in_this, font_size, pal, window, cx);
-            rendered = self.render_html_block_card(
-                idx,
-                block,
-                block_id,
-                rendered,
-                is_cursor_in_this,
-                font_size,
-                line_height,
-                block_content_w,
-                base_dir_for_html.as_deref(),
-                pal,
-                dark,
-                locale,
-                cx,
-            );
+            rendered = match details_role {
+                DetailsBlockRole::Open {
+                    close_idx, is_open, ..
+                } => self.render_multiblock_details_open(
+                    idx,
+                    close_idx,
+                    is_open,
+                    block,
+                    block_id,
+                    rendered,
+                    is_cursor_in_this,
+                    font_size,
+                    line_height,
+                    block_content_w,
+                    base_dir_for_html.as_deref(),
+                    pal,
+                    dark,
+                    locale,
+                    cx,
+                ),
+                DetailsBlockRole::Close { open_id, open_idx } => self
+                    .render_multiblock_details_close(
+                        idx,
+                        open_idx,
+                        open_id,
+                        block,
+                        block_id,
+                        rendered,
+                        is_cursor_in_this,
+                        pal,
+                        locale,
+                        cx,
+                    ),
+                _ => self.render_html_block_card(
+                    idx,
+                    block,
+                    block_id,
+                    rendered,
+                    is_cursor_in_this,
+                    font_size,
+                    line_height,
+                    block_content_w,
+                    base_dir_for_html.as_deref(),
+                    pal,
+                    dark,
+                    locale,
+                    cx,
+                ),
+            };
+            if let DetailsBlockRole::Inner { depth } = details_role {
+                let inset = (depth.min(3) as f32) * 12.0;
+                rendered = div()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(inset))
+                    .pr(px(10.))
+                    .py(px(4.))
+                    .border_l(px(2.))
+                    .border_r(px(1.))
+                    .border_color(pal.subtle_border)
+                    .bg(pal.muted_surface.opacity(0.18))
+                    .child(rendered)
+                    .into_any_element();
+            }
             rendered = self.wrap_block_list_and_quote(idx, block, block_id, rendered, &nest, &numbering, font_size, line_height, marker_col, pal, locale, cx);
             let handle_active = if matches!(block, RichBlock::HtmlBlock { .. }) {
                 is_cursor_in_this && self.editing_html_id == Some(block_id)
@@ -566,6 +670,7 @@ impl MarkdownWorkspace {
         // 这个差和滚动位置无关，滚多少都消不掉，每帧都修就会跟着光标闪烁一点点往上滚
         let has_resize_anchor = self.pending_resize_anchor.borrow().is_some();
         let anchor_scroll = (virtual_on
+            && !chrome_animating
             && !has_resize_anchor
             && scroll_top > 0.5
             && self.scroll_anim_target.is_none()
@@ -589,11 +694,13 @@ impl MarkdownWorkspace {
             .borrow()
             .and_then(|a| a.leaf_addr)
             .and_then(|addr| self.doc.leaf_key_for(addr));
-        let resize_anchor_allowed =
-            self.scroll_anim_target.is_none() && self.pending_scroll_leaf.is_none();
+        let resize_anchor_allowed = !chrome_animating
+            && self.scroll_anim_target.is_none()
+            && self.pending_scroll_leaf.is_none();
         let doc_rev_for_anchor = self.doc.revision;
         let font_bits_for_anchor = font_size.to_bits();
         let wide_for_anchor = self.prefs.wide_paper;
+        let col_max_w_for_anchor = col_max_w_f32;
         let scale_bits_for_anchor = scale_bits;
         let measured_sink = self.measured.clone();
         let collapsed_heights_sink = self.collapsed_block_heights.clone();
@@ -678,8 +785,13 @@ impl MarkdownWorkspace {
                 let new_view_top = f32::from(sb.top());
                 let new_view_w = f32::from(sb.size.width);
                 let new_view_h = f32::from(sb.size.height);
+                let painted_col_w = if new_view_w > 1.0 {
+                    new_view_w.min(col_max_w_for_anchor).round() as u32
+                } else {
+                    0
+                };
                 let painted_layout_key = (
-                    new_view_w.round() as u32,
+                    painted_col_w,
                     new_view_h.round() as u32,
                     font_bits_for_anchor,
                     wide_for_anchor,
@@ -818,7 +930,7 @@ impl MarkdownWorkspace {
                                     let b = bounds.get(i)?;
                                     (f32::from(b.bottom()) > cur_view_top + 4.0).then(|| {
                                         let offset_from_top =
-                                            (f32::from(b.top()) - cur_view_top).clamp(0.0, cur_view_h);
+                                            (f32::from(b.top()) - cur_view_top).clamp(-cur_view_h, cur_view_h);
                                         ViewportAnchor {
                                             layout_key: painted_layout_key,
                                             doc_rev: doc_rev_for_anchor,
@@ -826,7 +938,7 @@ impl MarkdownWorkspace {
                                             leaf_addr: None,
                                             caret_offset: None,
                                             offset_from_top,
-                                            rel_y: (offset_from_top / cur_view_h).clamp(0.0, 0.95),
+                                            rel_y: (offset_from_top.max(0.0) / cur_view_h).clamp(0.0, 0.95),
                                         }
                                     })
                                 })
@@ -976,6 +1088,93 @@ impl MarkdownWorkspace {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailsBlockRole {
+    None,
+    Open {
+        close_idx: usize,
+        is_open: bool,
+    },
+    Inner {
+        depth: usize,
+    },
+    Close {
+        open_id: u64,
+        open_idx: usize,
+    },
+    Hidden,
+}
+
+/// 扫描文档块配对跨块 `<details> ... </details>`，返回每块在本帧的折叠显示角色（不改动底层 `RichDoc`）。
+fn compute_multiblock_details_roles(
+    doc: &RichDoc,
+    open_states: &HashMap<(u64, usize), bool>,
+    cur_block: usize,
+    editing_html_id: Option<u64>,
+) -> Vec<DetailsBlockRole> {
+    let total = doc.blocks.len();
+    let mut roles = vec![DetailsBlockRole::None; total];
+    let mut stack: Vec<(usize, u64, bool)> = Vec::new();
+    let mut spans: Vec<(usize, usize, u64, bool, bool)> = Vec::new();
+
+    for (idx, block) in doc.blocks.iter().enumerate() {
+        let RichBlock::HtmlBlock { html, .. } = block else {
+            continue;
+        };
+        if block.video_src().is_some() {
+            continue;
+        }
+        if crate::markdown::html_ast::is_multiblock_details_open(html) {
+            let default_open = crate::markdown::html_ast::parse_multiblock_details_open(html)
+                .map(|(o, ..)| o)
+                .unwrap_or(false);
+            stack.push((idx, block.id(), default_open));
+        } else if crate::markdown::html_ast::is_multiblock_details_close(html) {
+            if let Some((open_idx, open_id, default_open)) = stack.pop() {
+                let pure_close = crate::markdown::html_ast::is_pure_details_close(html);
+                spans.push((open_idx, idx, open_id, default_open, pure_close));
+            }
+        }
+    }
+
+    // 外层优先处理，避免内层覆盖外层的隐藏状态
+    spans.sort_by_key(|(open_idx, ..)| *open_idx);
+    for (open_idx, close_idx, open_id, default_open, pure_close) in spans {
+        if matches!(roles[open_idx], DetailsBlockRole::Hidden) {
+            continue;
+        }
+        let close_id = doc.blocks[close_idx].id();
+        let mut is_open = open_states
+            .get(&(open_id, 0))
+            .copied()
+            .unwrap_or(default_open);
+        // 搜索命中或光标直接落入折叠块内部（或正在编辑闭合 HTML 标签）时自动视为展开，防止光标落入不可见区域
+        if (cur_block > open_idx && cur_block < close_idx)
+            || editing_html_id == Some(close_id)
+        {
+            is_open = true;
+        }
+        roles[open_idx] = DetailsBlockRole::Open { close_idx, is_open };
+        if !is_open {
+            for role in &mut roles[open_idx + 1..=close_idx] {
+                *role = DetailsBlockRole::Hidden;
+            }
+        } else {
+            for role in &mut roles[open_idx + 1..close_idx] {
+                match role {
+                    DetailsBlockRole::None => *role = DetailsBlockRole::Inner { depth: 1 },
+                    DetailsBlockRole::Inner { depth } => *depth += 1,
+                    _ => {}
+                }
+            }
+            if pure_close {
+                roles[close_idx] = DetailsBlockRole::Close { open_id, open_idx };
+            }
+        }
+    }
+    roles
+}
+
 /// 计算本帧虚拟化渲染掩码与各块纵向累计位置 `tops`：
 /// - 普通文本块：未测量或状态变更时强制测量一次，后续完全复用缓存高度；
 /// - 含图片/Mermaid/公式/视频的异步块：开启虚拟化后仅在进入视口上下 1 屏窗口（或被光标/选区钉住）时渲染，
@@ -991,6 +1190,7 @@ fn plan_virtual_blocks(
     epoch: u64,
     line_height: f32,
     pinned_blocks: &[Option<usize>],
+    hidden_blocks: &[bool],
     block_state: &impl Fn(usize, u64) -> [bool; 8],
 ) -> (Vec<bool>, Vec<f32>) {
     let total = doc.blocks.len();
@@ -1007,6 +1207,11 @@ fn plan_virtual_blocks(
     // 内容列顶部留白 32px，块的位置从这里算起
     let mut acc = 32.0f32;
     for (i, b) in doc.blocks.iter().enumerate() {
+        if hidden_blocks.get(i).copied().unwrap_or(false) {
+            render_flags[i] = false;
+            tops.push(acc);
+            continue;
+        }
         let id = b.id();
         let state = block_state(i, id);
         let is_async = block_has_async_content(b);
@@ -1050,13 +1255,18 @@ fn plan_virtual_blocks(
     if virtual_on {
         let (lo, hi) = (scroll_top - view_h, scroll_top + view_h * 2.0);
         for i in 0..total {
-            if tops[i + 1] >= lo && tops[i] <= hi {
+            if !hidden_blocks.get(i).copied().unwrap_or(false)
+                && tops[i + 1] >= lo
+                && tops[i] <= hi
+            {
                 render_flags[i] = true;
             }
         }
         // 光标块和它前后一块（上下键要用到它们的排版）、选区锚点块总是画
         for i in pinned_blocks.iter().copied().flatten() {
-            if let Some(flag) = render_flags.get_mut(i) {
+            if !hidden_blocks.get(i).copied().unwrap_or(false)
+                && let Some(flag) = render_flags.get_mut(i)
+            {
                 *flag = true;
             }
         }
@@ -1107,8 +1317,40 @@ pub(in crate::workspace) fn compensated_scroll_top_on_collapse(
     ((next - scroll_top).abs() > 0.5).then_some(next)
 }
 
+/// 整段由 `<sub>...</sub>` 包裹的说明/脚注段落（如 GitHub README 常见的基准环境小字说明），
+/// 渲染时应用紧凑小号字号与行高，并随正文列宽自动折行，避免单行原子溢出右边界。
+fn is_sub_caption_paragraph(src: &str) -> bool {
+    let t = src.trim();
+    let bytes = t.as_bytes();
+    if bytes.len() < 11 {
+        return false;
+    }
+    if !bytes[..4].eq_ignore_ascii_case(b"<sub") {
+        return false;
+    }
+    let Some(after_tag) = bytes.get(4).copied() else {
+        return false;
+    };
+    if !matches!(after_tag, b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+        return false;
+    }
+    let close_start = bytes.len() - 6;
+    if !bytes[close_start..].eq_ignore_ascii_case(b"</sub>") {
+        return false;
+    }
+    let Some(open_end) = t.find('>') else {
+        return false;
+    };
+    if open_end >= close_start {
+        return false;
+    }
+    !t[open_end + 1..close_start]
+        .to_ascii_lowercase()
+        .contains("</sub>")
+}
+
 /// 计算窗口最大化/还原/缩放后锚点在新视口中应保持的纵向距离（距视口顶部，px）：
-/// - 原来就在顶部附近（≤ 80px，例如光标在第一行）：保持原顶部距离，放大/最大化后依然稳居第一行；
+/// - 原来就在顶部附近（≤ 80px，包括跨顶边的大块）：保持原顶部距离，放大/最大化后依然稳居原位不跳动；
 /// - 原来在视口中部且仍能放进新视口安全区：保持原绝对像素距离，零跳动；
 /// - 窗口被拉矮导致原绝对位置落到新视口底边之外：按原相对比例 `rel_y * new_view_h` 温和映射进可视安全区，绝不丢失光标。
 fn desired_resize_offset(prev_offset_from_top: f32, prev_rel_y: f32, new_view_h: f32) -> f32 {
@@ -1117,7 +1359,7 @@ fn desired_resize_offset(prev_offset_from_top: f32, prev_rel_y: f32, new_view_h:
     }
     let safe_bottom = (new_view_h - 64.0).max(16.0);
     if prev_offset_from_top <= 80.0 {
-        prev_offset_from_top.clamp(12.0, (new_view_h * 0.45).max(12.0))
+        prev_offset_from_top.min((new_view_h * 0.45).max(12.0))
     } else if prev_offset_from_top <= safe_bottom {
         prev_offset_from_top
     } else {
@@ -1193,7 +1435,7 @@ mod virtual_tests {
 
         // Frame 0 (scroll_top = 0, view_h = 800): 离屏图片块不得被强制渲染
         let (flags0, tops0) = plan_virtual_blocks(
-            &doc, &mut cache, env, 0.0, 800.0, true, 1, 25.0, &pinned, &state_fn,
+            &doc, &mut cache, env, 0.0, 800.0, true, 1, 25.0, &pinned, &[], &state_fn,
         );
         let image_indices: Vec<usize> = doc
             .blocks
@@ -1229,7 +1471,7 @@ mod virtual_tests {
 
         // 顶部某张图解码完成 -> 全局 REFRESH_EPOCH 从 1 增至 2
         let (flags1, tops1) = plan_virtual_blocks(
-            &doc, &mut cache, env, 0.0, 800.0, true, 2, 25.0, &pinned, &state_fn,
+            &doc, &mut cache, env, 0.0, 800.0, true, 2, 25.0, &pinned, &[], &state_fn,
         );
         assert!(
             !flags1[last_idx],
@@ -1262,7 +1504,7 @@ mod virtual_tests {
         let pinned = [Some(0), None, Some(1), None, None];
         let env_narrow = (760, 15.5f32.to_bits(), false, 1.0f32.to_bits());
         let env_wide = (820, 15.5f32.to_bits(), false, 1.0f32.to_bits());
-        let _ = plan_virtual_blocks(&doc, &mut cache, env_narrow, 0.0, 700.0, true, 0, 25.0, &pinned, &state_fn);
+        let _ = plan_virtual_blocks(&doc, &mut cache, env_narrow, 0.0, 700.0, true, 0, 25.0, &pinned, &[], &state_fn);
         let far_idx = doc.blocks.len() - 1;
         let far_block = &doc.blocks[far_idx];
         cache.blocks.insert(
@@ -1282,7 +1524,7 @@ mod virtual_tests {
         );
         let prev_gen = cache.env_gen;
         let (flags_wide, tops_wide) =
-            plan_virtual_blocks(&doc, &mut cache, env_wide, 0.0, 700.0, true, 0, 25.0, &pinned, &state_fn);
+            plan_virtual_blocks(&doc, &mut cache, env_wide, 0.0, 700.0, true, 0, 25.0, &pinned, &[], &state_fn);
         assert_eq!(cache.env_gen, prev_gen + 1);
         assert!(
             !flags_wide[far_idx],
@@ -1292,5 +1534,78 @@ mod virtual_tests {
             ((tops_wide[far_idx + 1] - tops_wide[far_idx]) - 220.0).abs() < 0.01,
             "off-screen block must keep prior measured height as stable fallback across resize"
         );
+    }
+
+    #[test]
+    fn multiblock_details_hides_inner_table_and_closer_when_collapsed_and_reveals_when_open() {
+        let md = "# Demo\n\n<details>\n<summary>完整基准测试数据</summary>\n\n| A | B |\n| :--- | ---: |\n| x | 1 |\n\n</details>\n\nAfter.\n";
+        let doc = RichDoc::from_markdown(md, None);
+        // blocks: 0=Heading, 1=Html(<details>), 2=Table, 3=Html(</details>), 4=Paragraph(After.)
+        assert_eq!(doc.blocks.len(), 5);
+        let open_id = doc.blocks[1].id();
+        let mut states = HashMap::new();
+
+        // 默认折叠态：块 2（表格）与块 3（</details>）均隐藏且占 0 高度
+        let collapsed_roles = compute_multiblock_details_roles(&doc, &states, 0, None);
+        assert_eq!(
+            collapsed_roles[1],
+            DetailsBlockRole::Open {
+                close_idx: 3,
+                is_open: false
+            }
+        );
+        assert_eq!(collapsed_roles[2], DetailsBlockRole::Hidden);
+        assert_eq!(collapsed_roles[3], DetailsBlockRole::Hidden);
+        let hidden: Vec<bool> = collapsed_roles
+            .iter()
+            .map(|r| matches!(r, DetailsBlockRole::Hidden))
+            .collect();
+        let mut cache = MeasureCache::default();
+        let env = (820, 15.5f32.to_bits(), false, 1.0f32.to_bits());
+        let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false];
+        let (flags, tops) =
+            plan_virtual_blocks(&doc, &mut cache, env, 0.0, 800.0, true, 0, 25.0, &[Some(0)], &hidden, &state_fn);
+        assert!(flags[1], "details header must render");
+        assert!(!flags[2], "collapsed inner table must not render");
+        assert!(!flags[3], "collapsed </details> closer must not render");
+        assert_eq!(tops[3] - tops[2], 0.0, "collapsed table must occupy 0 height");
+        assert_eq!(tops[4] - tops[3], 0.0, "collapsed closer must occupy 0 height");
+
+        // 点击展开态：块 2 为 Inner，块 3 为 Close，两者都渲染并拥有正高度
+        states.insert((open_id, 0), true);
+        let open_roles = compute_multiblock_details_roles(&doc, &states, 0, None);
+        assert_eq!(
+            open_roles[1],
+            DetailsBlockRole::Open {
+                close_idx: 3,
+                is_open: true
+            }
+        );
+        assert_eq!(open_roles[2], DetailsBlockRole::Inner { depth: 1 });
+        assert_eq!(
+            open_roles[3],
+            DetailsBlockRole::Close {
+                open_id,
+                open_idx: 1
+            }
+        );
+    }
+
+    #[test]
+    fn sub_caption_detection_and_top_overlap_resize_offset() {
+        assert!(is_sub_caption_paragraph(
+            "<sub>Intel Core i5-12600KF / 31.8 GB RAM，复现命令：`cargo test`</sub>"
+        ));
+        assert!(is_sub_caption_paragraph("  <SUB>Caption text</SUB>  "));
+        assert!(!is_sub_caption_paragraph("H<sub>2</sub>O is water"));
+        assert!(!is_sub_caption_paragraph("<sub>a</sub> middle <sub>b</sub>"));
+        // 多字节中文与 4 字节 Emoji 落在第 4 字节或末尾 6 字节边界上时绝不可 panic
+        assert!(!is_sub_caption_paragraph("**📁 工作区目录与相对路径**"));
+        assert!(!is_sub_caption_paragraph("你好世界，这是一个普通中文段落。"));
+        assert!(!is_sub_caption_paragraph("<sub🎉多字节末尾测试📁"));
+        assert!(!is_sub_caption_paragraph("<sub>未闭合的中文测试说明段落"));
+        // 跨视口顶边的大块（负偏移）与贴顶 0px 锚点不再被错误抬升到 +12px 引起跳动
+        assert_eq!(desired_resize_offset(0.0, 0.0, 720.0), 0.0);
+        assert_eq!(desired_resize_offset(-36.0, 0.0, 720.0), -36.0);
     }
 }

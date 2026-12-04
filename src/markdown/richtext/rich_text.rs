@@ -556,6 +556,32 @@ impl RichText {
         }
     }
 
+    /// 返回带行内 HTML 前景色（`<font color="...">` / `<span style="color:...">`）的显示范围与 RGBA 颜色。
+    pub fn color_ranges(&self) -> Vec<(Range<usize>, [u8; 4])> {
+        // 快路径：源码里没有 `<` 时不可能含行内 HTML 颜色标签，零开销跳过
+        if !self.src.contains('<') {
+            return Vec::new();
+        }
+        self.view()
+            .runs
+            .iter()
+            .filter_map(|(r, s)| (!s.marker).then_some(s.fg_color)?.map(|c| (r.clone(), c)))
+            .collect()
+    }
+
+    /// 返回需要以柔和弱化前景色渲染的显示范围（例如可自动换行的长 `<sub>...</sub>` 说明块）。
+    pub fn dimmed_ranges(&self) -> Vec<Range<usize>> {
+        if !self.src.contains('<') {
+            return Vec::new();
+        }
+        self.view()
+            .runs
+            .iter()
+            .filter(|(_, s)| !s.marker && s.dimmed && s.fg_color.is_none() && s.link.is_none())
+            .map(|(r, _)| r.clone())
+            .collect()
+    }
+
     pub fn to_gpui_paragraph(&self, leaf_key: u64, in_table: bool) -> Paragraph {
         self.to_gpui_paragraph_styled(leaf_key, in_table, false)
     }
@@ -635,8 +661,15 @@ fn text_mark(style: &Style) -> TextMark {
         mark = mark.underline();
     }
     // 露出的语法符号由工作区用前景色画成灰色（RenderContext::with_foreground_ranges）
-    if style.highlight && !style.marker {
-        mark = mark.highlight(gpui_kit::hsla(48. / 360., 0.96, 0.53, 0.38));
+    if !style.marker {
+        if let Some([r, g, b, a]) = style.bg_color {
+            if a > 0 {
+                let hex = ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | (a as u32);
+                mark = mark.highlight(gpui_kit::rgba(hex).into());
+            }
+        } else if style.highlight {
+            mark = mark.highlight(gpui_kit::hsla(48. / 360., 0.96, 0.53, 0.38));
+        }
     }
     if let Some(url) = &style.link {
         mark = mark.link(LinkMark {

@@ -341,6 +341,8 @@ pub struct MarkdownWorkspace {
     last_activation_rescan: Cell<Option<Instant>>,
     /// 源码模式输入防抖序列号（避免逐键全量重解析与推送整文档撤销快照）
     source_sync_seq: u64,
+    /// 源码模式上次文档字节长度（用于精确识别单键输入 `</` 触发 HTML 闭合标签自动补全）
+    source_prev_len: Cell<usize>,
     /// `/` 斜杠命令面板状态。
     slash_menu: Option<SlashMenuState>,
     /// ```` ``` ```` 围栏代码块语言下拉自动补全状态与滚动句柄。
@@ -510,6 +512,8 @@ impl Render for MarkdownWorkspace {
 
         let pal = theme::palette(cx);
         let gap = px(theme::GAP);
+        let target_sidebar_w = self.prefs.sidebar_width.clamp(210.0, 420.0);
+        let full_sidebar_outer_w = target_sidebar_w + theme::GAP;
         let anim_outer_w = self.sidebar_tween.value().max(0.0);
         let shortcuts_outer_w = self.shortcuts_tween.value().max(0.0);
         let command_palette_overlay = self.render_command_palette_overlay(pal, anim_outer_w, cx);
@@ -583,67 +587,67 @@ impl Render for MarkdownWorkspace {
                 .child(self.render_status_bar(pal, cx))
                 .when_some(find_overlay, |d, ov| d.child(ov));
 
-            // 侧边栏平滑开合动画（宽度裁剪 + 透明度缓动，内部保持目标宽度绝不抖动换行，展开时支持顺滑拖拽调宽）
-            let target_sidebar_w = self.prefs.sidebar_width.clamp(210.0, 420.0);
-            let full_outer_w = target_sidebar_w + theme::GAP;
+            // 侧边栏固定占 0 号槽位（收起时宽 0px），确保右侧 `editor_column` 永远保持稳定子节点索引，
+            // 避免展开/隐藏瞬间切换 sibling index 导致 GPUI 重建编辑区子元素状态而闪烁。
             let sidebar_visible = anim_outer_w > 0.5;
-            let sidebar_opacity = (anim_outer_w / full_outer_w).clamp(0.0, 1.0);
+            let sidebar_opacity = (anim_outer_w / full_sidebar_outer_w).clamp(0.0, 1.0);
             let can_resize = self.prefs.sidebar_open && !self.sidebar_tween.is_moving();
+
+            let sidebar_slot = h_flex()
+                .id("sidebar-slot")
+                .flex_none()
+                .w(px(anim_outer_w))
+                .h_full()
+                .overflow_hidden()
+                .opacity(sidebar_opacity)
+                .when(sidebar_visible, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .w(px(target_sidebar_w))
+                            .h_full()
+                            .child(self.render_sidebar(pal, window, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-resize-handle")
+                            .flex_none()
+                            .w(gap)
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(can_resize, |h| {
+                                h.cursor_col_resize()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.sidebar_resizing = true;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(3.))
+                                            .h(px(36.))
+                                            .rounded(px(999.))
+                                            .bg(if self.sidebar_resizing {
+                                                pal.accent.opacity(0.75)
+                                            } else {
+                                                transparent_black()
+                                            })
+                                            .hover(move |s| s.bg(pal.accent.opacity(0.55))),
+                                    )
+                            }),
+                    )
+                });
 
             h_flex()
                 .size_full()
                 .min_w_0()
                 .min_h_0()
-                .when(sidebar_visible, |d| {
-                    d.child(
-                        h_flex()
-                            .flex_none()
-                            .w(px(anim_outer_w))
-                            .h_full()
-                            .overflow_hidden()
-                            .opacity(sidebar_opacity)
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(target_sidebar_w))
-                                    .h_full()
-                                    .child(self.render_sidebar(pal, window, cx)),
-                            )
-                            .child(
-                                div()
-                                    .id("sidebar-resize-handle")
-                                    .flex_none()
-                                    .w(gap)
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(can_resize, |h| {
-                                        h.cursor_col_resize()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.sidebar_resizing = true;
-                                                    cx.stop_propagation();
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(3.))
-                                                    .h(px(36.))
-                                                    .rounded(px(999.))
-                                                    .bg(if self.sidebar_resizing {
-                                                        pal.accent.opacity(0.75)
-                                                    } else {
-                                                        transparent_black()
-                                                    })
-                                                    .hover(move |s| s.bg(pal.accent.opacity(0.55))),
-                                            )
-                                    }),
-                            ),
-                    )
-                })
+                .child(sidebar_slot)
                 .child(editor_column)
                 .into_any_element()
         };

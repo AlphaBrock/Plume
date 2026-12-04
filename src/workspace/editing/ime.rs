@@ -94,7 +94,19 @@ impl EntityInputHandler for MarkdownWorkspace {
         };
         self.ime_marked_range = None;
         let insert_pos = replace_range.start.min(replace_range.end);
-        let (caret, transformed) = self.doc.type_in_leaf(addr, replace_range, text, true, composing);
+        let (mut caret, transformed) = self.doc.type_in_leaf(addr, replace_range, text, true, composing);
+
+        // HTML 闭合标签自动补全：输入 `</`（如 `<font color="red"></` 或 `<div align="center">内容</`）
+        // 自动查找当前或前序 HTML 块栈顶未闭合的标签并立即补全 `tag>`（跳过空元素、注释、行内代码与非 HTML 代码块）。
+        if !transformed && text == "/" {
+            if let Some(tag) = self.pending_html_close_tag_at(addr, caret) {
+                let suffix = format!("{tag}>");
+                let (next_caret, _) =
+                    self.doc.type_in_leaf(addr, caret..caret, &suffix, false, true);
+                caret = next_caret;
+            }
+        }
+
         // 刚敲的字正好占满一行时，光标留在这一行末尾（不跳到下一行行首）
         self.place_caret(addr, Caret::upstream(caret), false);
 
@@ -224,5 +236,75 @@ impl EntityInputHandler for MarkdownWorkspace {
         let byte_idx = geom.index_for_position(point);
         let rendered = self.doc.leaf_rendered_text(addr);
         Some(TextUnits::new(rendered).utf8_to_utf16(byte_idx))
+    }
+}
+
+impl MarkdownWorkspace {
+    /// 检测刚刚键入 `/` 后光标前是否紧贴 `</`，若是则返回应自动补全的未闭合 HTML 标签名。
+    pub(in crate::workspace) fn pending_html_close_tag_at(
+        &self,
+        addr: LeafAddr,
+        caret: usize,
+    ) -> Option<String> {
+        let block_idx = addr.block_index();
+        // 非 HTML/XML 类代码块中不自动补全，避免干扰 Rust/JS/C++ 等语言输入 `</`
+        if let Some(RichBlock::CodeBlock { lang, .. }) = self.doc.blocks.get(block_idx) {
+            let l = lang.trim().to_ascii_lowercase();
+            let html_like = matches!(
+                l.as_str(),
+                "html" | "htm" | "xml" | "svg" | "vue" | "svelte" | "jsx" | "tsx"
+            );
+            if !html_like {
+                return None;
+            }
+        }
+        if matches!(
+            self.doc.blocks.get(block_idx),
+            Some(RichBlock::MathBlock { .. })
+        ) {
+            return None;
+        }
+
+        let (src, src_pos) = if let Some(rt) = self.doc.leaf_rich_text(addr) {
+            let s = rt.src().to_string();
+            let pos = clamp_str_boundary(&s, rt.to_src(caret, false));
+            (s, pos)
+        } else {
+            let s = self.doc.leaf_rendered_text(addr);
+            let pos = clamp_str_boundary(&s, caret);
+            (s, pos)
+        };
+
+        let before = &src[..src_pos];
+        let after = &src[src_pos..];
+        let prefix = before.strip_suffix("</")?;
+
+        // 1. 优先在本块内按 HTML 标签栈查找未闭合标签
+        let mut tag = crate::markdown::html_ast::unclosed_html_tag_for_closing_slash(prefix);
+
+        // 2. 若本块内无未闭合标签（例如 `<details><summary>...</summary>` 后跨块写了表格，再在新块输入 `</`），
+        //    向前扫描本块之前的 `HtmlBlock` 栈
+        if tag.is_none() {
+            let mut stack = Vec::new();
+            for prev in &self.doc.blocks[..block_idx] {
+                if let RichBlock::HtmlBlock { html, .. } = prev {
+                    crate::markdown::html_ast::push_net_unclosed_html_tags(html, &mut stack);
+                }
+            }
+            crate::markdown::html_ast::push_net_unclosed_html_tags(prefix, &mut stack);
+            tag = stack.pop();
+        }
+
+        let tag = tag?;
+        // 光标后若已经存在同名闭合尾部（例如手动移回 `<` 后补敲 `/`），不重复插入
+        let expected = format!("{tag}>");
+        if after
+            .as_bytes()
+            .get(..expected.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(expected.as_bytes()))
+        {
+            return None;
+        }
+        Some(tag)
     }
 }

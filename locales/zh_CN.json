@@ -340,6 +340,7 @@
   "tab_deleted_externally_notice": "文件已在外部被删除：{name}（内容保留在编辑器中，保存时可另存）",
   "tab_reloaded_externally_notice": "检测到外部修改，已自动重载：{name}",
   "tab_external_conflict_notice": "文件在外部被修改，因当前有未保存改动已保留本地编辑：{name}",
+  "tab_external_reload_action": "重新加载",
   "tab_workspace_tip": "切换工作区",
   "tip_fold_code": "折叠代码",
   "tip_unfold_code": "展开代码",
@@ -395,7 +396,6 @@
   "settings_release_notes_dialog_title": "版本更新说明",
   "settings_release_notes_all": "全部版本",
   "settings_release_notes_current": "当前",
-  "settings_release_notes_github": "查看 GitHub Releases",
   "settings_release_notes_close": "知道了",
   "settings_homepage_title": "项目主页",
   "settings_open_homepage": "打开",
@@ -409,5 +409,8 @@
   "footnote_label_placeholder": "脚注标识（如 1、note）",
   "footnote_content_placeholder": "脚注说明内容",
   "footnote_apply": "保存",
-  "html_image_loading": "图片加载中…"
+  "html_image_loading": "图片加载中…",
+  "details_collapse": "收起",
+  "details_edit_html": "编辑 HTML 源码",
+  "link_target_not_found": "找不到目标文件：{path}"
 }

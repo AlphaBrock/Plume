@@ -47,6 +47,8 @@ struct RunStyle {
     inline_code: bool,
     kbd: bool,
     color: Option<&'static str>,
+    custom_color: Option<[u8; 4]>,
+    custom_bg: Option<[u8; 4]>,
 }
 
 impl RunStyle {
@@ -66,7 +68,10 @@ impl RunStyle {
         if self.strike {
             s.push_str("<w:strike/>");
         }
-        if let Some(color) = self.color {
+        if let Some(rgba) = self.custom_color.filter(|c| c[3] > 0) {
+            let hex = html_ast::rgba_to_hex6(rgba);
+            let _ = write!(s, "<w:color w:val=\"{hex}\"/>");
+        } else if let Some(color) = self.color {
             let _ = write!(s, "<w:color w:val=\"{color}\"/>");
         }
         if self.kbd {
@@ -78,6 +83,9 @@ impl RunStyle {
         if self.kbd {
             s.push_str("<w:bdr w:val=\"single\" w:sz=\"4\" w:space=\"1\" w:color=\"D0D7DE\"/>");
             s.push_str("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F4F6\"/>");
+        } else if let Some(rgba) = self.custom_bg.filter(|c| c[3] > 0) {
+            let hex = html_ast::rgba_to_hex6(rgba);
+            let _ = write!(s, "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{hex}\"/>");
         } else if let Some(fill) = self.highlight_bg {
             let _ = write!(s, "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{fill}\"/>");
         }
@@ -974,7 +982,49 @@ impl<'a> DocxBuilder<'a> {
                         self.block_indent_dxa = prev_ind;
                     }
                 }
-                HtmlBlock::Table { rows } => {
+                HtmlBlock::DefinitionList { items } => {
+                    for (term, desc) in items {
+                        if !term.is_empty() {
+                            let ind = self.ind_xml();
+                            let _ = write!(
+                                out,
+                                "<w:p><w:pPr><w:spacing w:before=\"80\" w:after=\"40\"/>{ind}</w:pPr>"
+                            );
+                            self.emit_html_inlines(
+                                term,
+                                RunStyle {
+                                    bold: true,
+                                    ..RunStyle::default()
+                                },
+                                out,
+                            );
+                            out.push_str("</w:p>\n");
+                        }
+                        if !desc.is_empty() {
+                            let prev_ind = self.block_indent_dxa;
+                            self.block_indent_dxa += 360;
+                            self.emit_html_blocks(desc, in_quote, out);
+                            self.block_indent_dxa = prev_ind;
+                        }
+                    }
+                }
+                HtmlBlock::Table { caption, rows } => {
+                    if let Some(cap) = caption {
+                        let ind = self.ind_xml();
+                        let _ = write!(
+                            out,
+                            "<w:p><w:pPr><w:spacing w:before=\"80\" w:after=\"40\"/>{ind}<w:jc w:val=\"center\"/></w:pPr>"
+                        );
+                        self.emit_html_inlines(
+                            cap,
+                            RunStyle {
+                                bold: true,
+                                ..RunStyle::default()
+                            },
+                            out,
+                        );
+                        out.push_str("</w:p>\n");
+                    }
                     self.emit_html_table(rows, out);
                 }
                 HtmlBlock::Pre { code } => {
@@ -992,6 +1042,40 @@ impl<'a> DocxBuilder<'a> {
                         }
                         write_text_run(out, &rpr, line);
                     }
+                    out.push_str("</w:p>\n");
+                }
+                HtmlBlock::Progress { value, max, label } => {
+                    let pct = ((value / max.max(0.001)).clamp(0.0, 1.0) * 100.0).round() as u32;
+                    let text = if label.is_empty() {
+                        format!("[{pct}%]")
+                    } else {
+                        format!("{label} ({pct}%)")
+                    };
+                    let ind = self.ind_xml();
+                    let _ = write!(
+                        out,
+                        "<w:p><w:pPr><w:spacing w:before=\"40\" w:after=\"60\"/>{ind}</w:pPr>"
+                    );
+                    write_text_run(out, "<w:color w:val=\"4B5563\"/>", &text);
+                    out.push_str("</w:p>\n");
+                }
+                HtmlBlock::MediaLink { src, title, .. } => {
+                    let label = if title.is_empty() { src } else { title };
+                    let ind = self.ind_xml();
+                    let _ = write!(
+                        out,
+                        "<w:p><w:pPr><w:spacing w:before=\"40\" w:after=\"60\"/>{ind}</w:pPr>"
+                    );
+                    self.emit_html_linked_run(
+                        src,
+                        RunStyle {
+                            underline: true,
+                            color: Some("2563EB"),
+                            ..RunStyle::default()
+                        },
+                        out,
+                        |out, st| write_text_run(out, &st.to_rpr_inner(), label),
+                    );
                     out.push_str("</w:p>\n");
                 }
                 HtmlBlock::HorizontalRule => {
@@ -1365,6 +1449,18 @@ impl<'a> DocxBuilder<'a> {
             style.kbd = true;
         } else if lower.starts_with("</kbd") {
             style.kbd = false;
+        } else if (lower.starts_with("<font") || lower.starts_with("<span")) && !lower.starts_with("</") {
+            let tag_name = if lower.starts_with("<font") { "font" } else { "span" };
+            let parsed = html_ast::parse_inline_open_tag_style(tag_name, trimmed);
+            if parsed.bold { style.bold = true; }
+            if parsed.italic { style.italic = true; }
+            if parsed.underline { style.underline = true; }
+            if parsed.strike { style.strike = true; }
+            if let Some(c) = parsed.color { style.custom_color = Some(c); }
+            if let Some(bg) = parsed.bg_color { style.custom_bg = Some(bg); }
+        } else if lower.starts_with("</font") || lower.starts_with("</span") {
+            style.custom_color = None;
+            style.custom_bg = None;
         }
     }
 
@@ -1544,6 +1640,8 @@ fn merge_html_run_style(base: RunStyle, st: &HtmlTextStyle) -> RunStyle {
         inline_code: base.inline_code || st.code,
         kbd: base.kbd || st.kbd,
         color: base.color,
+        custom_color: st.color.or(base.custom_color),
+        custom_bg: st.bg_color.or(base.custom_bg),
     }
 }
 

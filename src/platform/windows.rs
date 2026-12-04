@@ -966,3 +966,25 @@ pub fn open_folder_in_explorer(path: &std::path::Path) {
     let _ = std::fs::create_dir_all(path);
     let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
 }
+
+/// 使用 Windows 默认关联程序打开本地文件或目录（无黑框闪烁，支持空格与中文路径）。
+pub fn open_local_path(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{PCWSTR, w};
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (res.0 as usize) > 32
+}

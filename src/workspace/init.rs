@@ -149,6 +149,9 @@ impl MarkdownWorkspace {
         // 主页停留在「最近」标签时也刷新跨工作区最近文件；其余情况由 OS 文件监听实时驱动，避免 Alt-Tab 无谓扫盘。
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                // 切回窗口时立即后台核对所有已打开标签的 `(mtime, len)`（零 UI 阻塞，无 3 秒漏检），
+                // 支持外部编辑器/终端修改文件后即时自动重载（干净标签）或弹出可点击重载提示（未保存冲突）。
+                this.sync_open_tabs_from_disk(window, cx);
                 let now = Instant::now();
                 let should_scan = this
                     .last_activation_rescan
@@ -161,9 +164,6 @@ impl MarkdownWorkspace {
                     } else if this.show_home && this.home_tab == HomeTab::Recent {
                         this.refresh_home_data(cx);
                     }
-                    // 已打开的标签总要核对一次：OS 监听只覆盖工作区根目录，工作区外打开的文件全靠这里发现外部修改/删除
-                    // （只比较 mtime 与大小，没变化不读盘）
-                    this.sync_open_tabs_from_disk(window, cx);
                 }
             } else {
                 // 切走窗口时关掉菜单，回来时位置可能已经不对
@@ -357,11 +357,48 @@ impl MarkdownWorkspace {
         subscriptions.push(cx.subscribe_in(
             &source_editor,
             window,
-            |this, _state, event: &InputEvent, _window, cx| {
+            |this, _state, event: &InputEvent, window, cx| {
                 if this.suppress_sync || this.mode == EditorViewMode::Wysiwyg {
                     return;
                 }
                 if matches!(event, InputEvent::Change) {
+                    let prev_len = this.source_prev_len.get();
+                    let (cur_val, cur_pos) = {
+                        let ed = this.source_editor.read(cx);
+                        (ed.value().to_string(), ed.cursor())
+                    };
+                    let cur_len = cur_val.len();
+                    this.source_prev_len.set(cur_len);
+
+                    // 源码模式下单键输入 `/` 构成 `</` 时自动补全栈顶未闭合 HTML 标签（如 `font>`）
+                    if cur_len == prev_len.saturating_add(1)
+                        && cur_pos <= cur_val.len()
+                        && cur_val.is_char_boundary(cur_pos)
+                    {
+                        if let Some(prefix) = cur_val[..cur_pos].strip_suffix("</") {
+                            if let Some(tag) =
+                                crate::markdown::html_ast::unclosed_html_tag_for_closing_slash(
+                                    prefix,
+                                )
+                            {
+                                let expected = format!("{tag}>");
+                                let after = &cur_val[cur_pos..];
+                                let already_present = after
+                                    .as_bytes()
+                                    .get(..expected.len())
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(expected.as_bytes()));
+                                if !already_present {
+                                    this.suppress_sync = true;
+                                    this.source_editor.update(cx, |ed, cx| {
+                                        ed.insert(expected.clone(), window, cx);
+                                    });
+                                    this.suppress_sync = false;
+                                    this.source_prev_len.set(cur_len + expected.len());
+                                }
+                            }
+                        }
+                    }
+
                     this.doc.dirty = true;
                     this.doc.bump_revision();
                     this.source_sync_seq = this.source_sync_seq.wrapping_add(1);
@@ -573,6 +610,7 @@ impl MarkdownWorkspace {
             home_snapshot_dirty: false,
             last_activation_rescan: Cell::new(None),
             source_sync_seq: 0,
+            source_prev_len: Cell::new(0),
             slash_menu: None,
             fence_menu: None,
             fence_scroll: ScrollHandle::new(),

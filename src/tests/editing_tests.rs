@@ -188,19 +188,21 @@ fn caret_inside_bold_reveals_markers_and_typing_stays_inside() {
 
 #[test]
 fn double_clicking_word_inside_revealed_sub_keeps_source_expanded_for_editing() {
+    // 1) 长说明段 `<sub>...</sub>` 未聚焦时以可自动换行的普通行内文本展示（避免单行原子溢出右边界），
+    //    单击与双击选中单词仍正常展开 `<sub>` 源码并保持精确选区
     let md = "<sub>Apple M5 Pro / 48 GiB，macOS 26.5，Release 构建。测试见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。</sub>\n";
     let mut doc = RichDoc::from_markdown(md, None);
     let leaf = LeafAddr::Block(0);
-    // 初始未聚焦时 `<sub>` 折叠为行内原子
-    assert_eq!(doc.leaf_rendered_text(leaf), "\u{FFFC}");
+    assert_eq!(
+        doc.leaf_rendered_text(leaf),
+        "Apple M5 Pro / 48 GiB，macOS 26.5，Release 构建。测试见 docs/PERFORMANCE.md。"
+    );
 
-    // 1. 单击进入 `<sub>`：展开为可编辑文本
     let (_, head) = doc.sync_reveal(Some(leaf), 0, None, 0);
     let expanded = doc.leaf_rendered_text(leaf);
     assert!(expanded.starts_with("<sub>Apple M5 Pro"), "got: {expanded}");
     assert!(head <= expanded.len());
 
-    // 2. 双击选中里面的单词 "Release"（非折叠选区）：必须保持展开态并精准选中 "Release"，不得塌回原子视图
     let word_start = expanded.find("Release").unwrap();
     let word_range = doc.leaf_rich_text(leaf).unwrap().word_range_at(word_start + 2);
     assert_eq!(&expanded[word_range.clone()], "Release");
@@ -209,6 +211,20 @@ fn double_clicking_word_inside_revealed_sub_keeps_source_expanded_for_editing() 
     let after_dbl = doc.leaf_rendered_text(leaf);
     assert!(after_dbl.starts_with("<sub>Apple M5 Pro"), "collapsed on double click: {after_dbl}");
     assert_eq!(&after_dbl[new_anchor..new_head], "Release");
+
+    // 2) 短纯文本下标（如 `<sub>alpha</sub>`）未聚焦时保持原子视图 `\u{FFFC}`，
+    //    单击展开后双击选中其中单词必须保持展开态，不得塌回原子视图
+    let mut short_doc = RichDoc::from_markdown("<sub>alpha</sub>\n", None);
+    assert_eq!(short_doc.leaf_rendered_text(leaf), "\u{FFFC}");
+    short_doc.sync_reveal(Some(leaf), 0, None, 0);
+    let short_exp = short_doc.leaf_rendered_text(leaf);
+    assert_eq!(short_exp, "<sub>alpha</sub>");
+    let a_start = short_exp.find("alpha").unwrap();
+    let a_range = short_doc.leaf_rich_text(leaf).unwrap().word_range_at(a_start + 2);
+    let (sa, sh) = short_doc.sync_reveal(Some(leaf), a_range.end, Some(leaf), a_range.start);
+    let after_short_dbl = short_doc.leaf_rendered_text(leaf);
+    assert_eq!(after_short_dbl, "<sub>alpha</sub>");
+    assert_eq!(&after_short_dbl[sa..sh], "alpha");
 }
 
 #[test]

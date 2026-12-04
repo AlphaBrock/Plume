@@ -164,6 +164,7 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         let md = self.doc.to_markdown();
+        self.source_prev_len.set(md.len());
         self.with_sync_suppressed(|this| {
             this.source_editor.update(cx, |s, cx| {
                 s.set_value(md, window, cx);
@@ -187,7 +188,8 @@ impl MarkdownWorkspace {
         let target = self
             .folder_root
             .as_deref()
-            .or(self.home_browse_dir.as_deref());
+            .or(self.home_browse_dir.as_deref())
+            .or_else(|| self.doc.file_path.as_deref().and_then(Path::parent));
         self.fs_watcher.sync_root(target);
     }
 

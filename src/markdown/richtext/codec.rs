@@ -428,6 +428,86 @@ impl RichDoc {
         (!ranges.is_empty()).then(|| (self.leaf_key_for(leaf), ranges)).and_then(|(k, r)| Some((k?, r)))
     }
 
+    /// 收集当前帧待渲染块中所有行内前景色区间（`<font color="...">` / `<span style="color:...">` / 长 `<sub>` 说明）
+    /// 并与当前活动叶子的露出语法符号灰显区间合并，供 `RenderContext::with_foreground_ranges` 一次性注入。
+    pub fn visible_foreground_ranges(
+        &self,
+        render_flags: &[bool],
+        marker_color: gpui_kit::Hsla,
+        dimmed_color: gpui_kit::Hsla,
+    ) -> Vec<(u64, Vec<(Range<usize>, gpui_kit::Hsla)>)> {
+        let mut by_key: std::collections::HashMap<u64, Vec<(Range<usize>, gpui_kit::Hsla)>> =
+            std::collections::HashMap::new();
+
+        let mut push_rt = |key: u64, rt: &RichText| {
+            let dimmed = rt.dimmed_ranges();
+            let colors = rt.color_ranges();
+            if dimmed.is_empty() && colors.is_empty() {
+                return;
+            }
+            let entry = by_key.entry(key).or_default();
+            for r in dimmed {
+                entry.push((r, dimmed_color));
+            }
+            for (r, [red, green, blue, alpha]) in colors {
+                if alpha == 0 {
+                    continue;
+                }
+                let hex = ((red as u32) << 24)
+                    | ((green as u32) << 16)
+                    | ((blue as u32) << 8)
+                    | (alpha as u32);
+                entry.push((r, gpui_kit::rgba(hex).into()));
+            }
+        };
+
+        for (idx, block) in self.blocks.iter().enumerate() {
+            if !render_flags.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            match block {
+                RichBlock::Table { headers, rows, .. } => {
+                    for (col, rt) in headers.iter().enumerate() {
+                        if let Some(key) = self.leaf_key_for(LeafAddr::TableCell {
+                            block: idx,
+                            row: None,
+                            col,
+                        }) {
+                            push_rt(key, rt);
+                        }
+                    }
+                    for (row_i, row) in rows.iter().enumerate() {
+                        for (col, rt) in row.iter().enumerate() {
+                            if let Some(key) = self.leaf_key_for(LeafAddr::TableCell {
+                                block: idx,
+                                row: Some(row_i),
+                                col,
+                            }) {
+                                push_rt(key, rt);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(rt) = block.rich_text()
+                        && let Some(key) = self.leaf_key_for(LeafAddr::Block(idx))
+                    {
+                        push_rt(key, rt);
+                    }
+                }
+            }
+        }
+
+        if let Some((key, ranges)) = self.revealed_markers() {
+            let entry = by_key.entry(key).or_default();
+            for r in ranges {
+                entry.push((r, marker_color));
+            }
+        }
+
+        by_key.into_iter().collect()
+    }
+
     /// 光标或选区变了：锚点和光标从显示偏移换成源码偏移，按新光标决定露出哪些符号，再换回显示偏移。
     /// 只有折叠的光标露出符号；返回新的 (锚点, 光标) 显示偏移。
     pub fn sync_reveal(

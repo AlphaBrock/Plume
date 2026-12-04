@@ -122,7 +122,22 @@ impl<'a> Builder<'a> {
         while i < kids.len() {
             if let Node::Html(h) = &kids[i] {
                 if let Some(tag) = open_tag(&h.value) {
-                    let close = kids[i + 1..].iter().position(|n| matches!(n, Node::Html(c) if is_close_tag(&c.value, &tag)));
+                    // 支持同名嵌套标签（如 `<span>外 <span style="color:red">内</span></span>`）
+                    let mut depth = 1usize;
+                    let mut close = None;
+                    for (rel, n) in kids[i + 1..].iter().enumerate() {
+                        if let Node::Html(c) = n {
+                            if open_tag(&c.value).as_deref() == Some(tag.as_str()) {
+                                depth += 1;
+                            } else if is_close_tag(&c.value, &tag) {
+                                depth -= 1;
+                                if depth == 0 {
+                                    close = Some(rel);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if let (Some(rel), Some(open_r)) = (close, pos(&kids[i])) {
                         let j = i + 1 + rel;
                         if let Some(close_r) = pos(&kids[j]) {
@@ -144,31 +159,60 @@ impl<'a> Builder<'a> {
         let kind = match tag {
             "sup" => Kind::Sup,
             "sub" => Kind::Sub,
+            "a" => Kind::Link,
             _ => Kind::HtmlPair,
         };
+        let raw_open = &self.src[open_r.clone()];
+        let parsed = crate::markdown::html_ast::parse_inline_open_tag_style(tag, raw_open);
         let idx = self.elem(kind, whole.clone(), inner_r.clone());
         self.view.elems[idx].label = Some(tag.to_string());
+        if let Some(href) = parsed.link.clone() {
+            self.view.elems[idx].url = Some(href);
+        }
         let revealed = self.revealed(&whole);
         self.gap_to(whole.start, style);
         if matches!(kind, Kind::Sup | Kind::Sub) && !revealed {
             let text = plain_of(inner);
-            let atom = if kind == Kind::Sup {
-                Atom::Sup { text }
-            } else {
-                Atom::Sub { text }
-            };
-            self.atom(whole, atom);
-            return;
+            if is_short_inline_script(inner, &text) {
+                let atom = if kind == Kind::Sup {
+                    Atom::Sup { text }
+                } else {
+                    Atom::Sub { text }
+                };
+                self.atom(whole, atom);
+                return;
+            }
         }
         let mut inner_style = style.clone();
-        match tag {
-            "b" | "strong" => inner_style.bold = true,
-            "i" | "em" => inner_style.italic = true,
-            "s" | "del" | "strike" => inner_style.strike = true,
-            "u" | "ins" => inner_style.underline = true,
-            "mark" => inner_style.highlight = true,
-            "kbd" | "code" => inner_style.code = true,
-            _ => {}
+        if kind == Kind::Sub && inner_style.fg_color.is_none() {
+            inner_style.dimmed = true;
+        }
+        if parsed.bold {
+            inner_style.bold = true;
+        }
+        if parsed.italic {
+            inner_style.italic = true;
+        }
+        if parsed.strike {
+            inner_style.strike = true;
+        }
+        if parsed.underline {
+            inner_style.underline = true;
+        }
+        if parsed.mark {
+            inner_style.highlight = true;
+        }
+        if parsed.code || parsed.kbd {
+            inner_style.code = true;
+        }
+        if let Some(c) = parsed.color {
+            inner_style.fg_color = Some(c);
+        }
+        if let Some(bg) = parsed.bg_color {
+            inner_style.bg_color = Some(bg);
+        }
+        if let Some(href) = parsed.link {
+            inner_style.link = Some(href);
         }
         if revealed {
             self.exact_src(open_r.clone(), &Self::marker_style(style));
@@ -258,15 +302,22 @@ impl<'a> Builder<'a> {
                             if pt.kind == Kind::Emoji {
                                 let e = pt.emoji.unwrap_or("");
                                 self.push(el_src.clone(), e, false, style);
-                            } else {
+                                while pi < pieces.len() && starts[pi] < pt.close.end {
+                                    pi += 1;
+                                }
+                                pat_ix += 1;
+                                continue;
+                            } else if !atom_text.is_empty()
+                                && !atom_text.contains('\n')
+                                && atom_text.chars().count() <= 16
+                            {
                                 self.atom(el_src.clone(), Atom::Sup { text: atom_text });
+                                while pi < pieces.len() && starts[pi] < pt.close.end {
+                                    pi += 1;
+                                }
+                                pat_ix += 1;
+                                continue;
                             }
-                            // 跳过整个元素
-                            while pi < pieces.len() && starts[pi] < pt.close.end {
-                                pi += 1;
-                            }
-                            pat_ix += 1;
-                            continue;
                         }
                     }
                     let in_marker = (pt.open.start <= d && d < pt.open.end) || (pt.close.start <= d && d < pt.close.end);
@@ -501,6 +552,15 @@ impl<'a> Builder<'a> {
             self.atom(r, atom);
         }
     }
+}
+
+/// 仅短纯文本上下标（如 `H<sub>2</sub>O`、`x<sup>2n+1</sup>`）渲染为带基线偏移的行内原子；
+/// 长说明段或包含行内代码/链接/加粗的 `<sub>...</sub>` 走常规行内排版，自动随编辑器宽度换行，避免超宽溢出。
+fn is_short_inline_script(inner: &[Node], text: &str) -> bool {
+    !text.is_empty()
+        && !text.contains('\n')
+        && text.chars().count() <= 16
+        && inner.iter().all(|n| matches!(n, Node::Text(_)))
 }
 
 pub(super) fn plain_of(nodes: &[Node]) -> String {

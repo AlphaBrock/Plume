@@ -628,25 +628,31 @@ impl MarkdownWorkspace {
                         }
                     }))
                     .child(
-                        div()
+                        h_flex()
                             .w_full()
+                            .h(px(34.))
+                            .items_center()
+                            .gap(px(6.))
                             .rounded(px(8.))
                             .bg(pal.card_surface)
                             .border_1()
                             .border_color(pal.border)
-                            .px(px(2.))
+                            .px(px(10.))
                             .child(
-                                Input::new(&self.shortcuts_filter_input)
-                                    .small()
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .cleanable(true)
-                                    .prefix(
-                                        Icon::default()
-                                            .path("icons/search.svg")
-                                            .size(px(13.5))
-                                            .text_color(pal.text_dimmed),
-                                    ),
+                                Icon::default()
+                                    .path("icons/search.svg")
+                                    .size(px(14.))
+                                    .flex_shrink_0()
+                                    .text_color(pal.text_dimmed),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.shortcuts_filter_input)
+                                        .small()
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .cleanable(true),
+                                ),
                             ),
                     ),
             )

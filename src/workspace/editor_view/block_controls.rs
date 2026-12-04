@@ -713,9 +713,9 @@ impl MarkdownWorkspace {
                                         tool_cell(("lnk-open", block_id), pal, false)
                                             .child(tool_icon("icons/external-link.svg"))
                                             .child(locale.text("link_open"))
-                                            .on_click(move |_, _, cx| {
-                                                cx.open_url(&open_url);
-                                            }),
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_document_link(&open_url, None, window, cx);
+                                            })),
                                     )
                                     .child(
                                         tool_cell(("lnk-edit", block_id), pal, false)

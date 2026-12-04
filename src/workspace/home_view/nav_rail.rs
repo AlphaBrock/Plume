@@ -201,24 +201,28 @@ impl MarkdownWorkspace {
                                 .child(div().flex_1().min_w_0().truncate().child(ws_name)),
                         )
                         .child(
-                            Button::new(("home-ws-rm", ws_ix))
-                                .ghost()
-                                .xsmall()
-                                .w(px(22.))
-                                .h(px(22.))
-                                .p_0()
-                                .rounded(px(5.))
-                                .flex_shrink_0()
-                                .text_color(pal.text_dimmed)
-                                .hover(move |s| {
-                                    s.bg(danger_color.opacity(0.12)).text_color(danger_color)
-                                })
-                                .tooltip(remove_tip)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.remove_workspace(&remove_key, window, cx);
-                                }))
-                                .child(lucide_icon("icons/x.svg").size(px(12.5))),
+                            tool_tip(
+                                div()
+                                    .id(("home-ws-rm", ws_ix))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(22.))
+                                    .h(px(22.))
+                                    .rounded(px(5.))
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .text_color(pal.text_dimmed)
+                                    .hover(move |s| {
+                                        s.bg(danger_color.opacity(0.12)).text_color(danger_color)
+                                    })
+                                    .child(lucide_icon("icons/x.svg").size(px(12.5))),
+                                remove_tip,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.remove_workspace(&remove_key, window, cx);
+                            })),
                         ),
                 );
 

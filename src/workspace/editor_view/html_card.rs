@@ -15,7 +15,8 @@ use gpui_kit::{
 
 use super::super::*;
 use crate::markdown::html_ast::{
-    self, HtmlAlign, HtmlBlock, HtmlDim, HtmlImg, HtmlInline, HtmlTableCell, HtmlTextStyle,
+    self, HtmlAlign, HtmlBlock, HtmlDim, HtmlImg, HtmlInline, HtmlMediaKind, HtmlTableCell,
+    HtmlTextStyle,
 };
 use crate::media::image_cache::{self, ImageLookup};
 
@@ -156,7 +157,316 @@ impl MarkdownWorkspace {
                 .into_any_element();
         }
 
+        // 若外层已按跨块 `<details>` 开始/结束标签接管渲染，直接走对应的交互式折叠卡片
         rendered
+    }
+
+    /// 跨块 `<details>` 开始块（例如 `<details>\n<summary>标题</summary>`，后续跟真实 Markdown 表格/代码块与 `</details>`）：
+    /// 默认渲染为可点击展开/收起的交互式标题栏，悬停提供 `</>` 源码编辑入口。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_multiblock_details_open(
+        &self,
+        idx: usize,
+        close_idx: usize,
+        is_open: bool,
+        block: &RichBlock,
+        block_id: u64,
+        rendered: AnyElement,
+        is_cursor_in_this: bool,
+        font_size: f32,
+        line_height: f32,
+        col_content_w: f32,
+        base_dir: Option<&Path>,
+        pal: Palette,
+        dark: bool,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let RichBlock::HtmlBlock { html, .. } = block else {
+            return rendered;
+        };
+        if is_cursor_in_this && self.editing_html_id == Some(block_id) {
+            return self.render_html_block_card(
+                idx,
+                block,
+                block_id,
+                rendered,
+                is_cursor_in_this,
+                font_size,
+                line_height,
+                col_content_w,
+                base_dir,
+                pal,
+                dark,
+                locale,
+                cx,
+            );
+        }
+
+        let (_, summary, trailing) =
+            html_ast::parse_multiblock_details_open(html).unwrap_or_default();
+        let mut hctx = HtmlRenderCtx {
+            block_id,
+            font_size,
+            line_height,
+            max_w: (col_content_w - 48.0).max(200.0),
+            base_dir,
+            pal,
+            dark,
+            locale,
+            node_seq: 0,
+            details_seq: 0,
+        };
+        let summary_el = if summary.is_empty() {
+            div()
+                .text_size(px(font_size))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text)
+                .child("Details")
+                .into_any_element()
+        } else {
+            self.render_html_inlines(
+                &summary,
+                HtmlAlign::Left,
+                font_size,
+                line_height,
+                &mut hctx,
+                cx,
+            )
+        };
+        let trailing_el = if is_open && !trailing.is_empty() {
+            Some(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(14.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(pal.subtle_border)
+                    .child(self.render_html_blocks(&trailing, &mut hctx, cx)),
+            )
+        } else {
+            None
+        };
+        let html_len = html.len();
+        let edit_tip: SharedString = locale.text("details_edit_html").into();
+
+        let header = h_flex()
+            .id(("mb-details-open", block_id))
+            .group("mb-details-hdr")
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(8.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(pal.hover_bg.opacity(0.75)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if ev.modifiers.control || ev.modifiers.platform {
+                        return;
+                    }
+                    let next = !is_open;
+                    this.html_details_open.insert((block_id, 0), next);
+                    if !next {
+                        let cur = this.current_block_index();
+                        if cur > idx && cur <= close_idx {
+                            this.editing_html_id = None;
+                            this.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
+                            window.focus(&this.focus_handle, cx);
+                        }
+                    }
+                    let mut cache = this.measured.borrow_mut();
+                    for k in idx..=close_idx {
+                        if let Some(b) = this.doc.blocks.get(k) {
+                            cache.blocks.remove(&b.id());
+                        }
+                    }
+                    drop(cache);
+                    cx.notify();
+                }),
+            )
+            .child(
+                Icon::default()
+                    .path(if is_open {
+                        "icons/chevron-down.svg"
+                    } else {
+                        "icons/chevron-right.svg"
+                    })
+                    .size(px(14.))
+                    .flex_shrink_0()
+                    .text_color(pal.text_muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(summary_el),
+            )
+            .child(
+                div()
+                    .id(("mb-details-edit", block_id))
+                    .flex_none()
+                    .opacity(0.0)
+                    .group_hover("mb-details-hdr", |s| s.opacity(1.0))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.hover_bg))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(edit_tip.clone())
+                            .build(window, cx)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.collapse_expanded_block_keeping_viewport(Some(idx));
+                            this.editing_html_id = Some(block_id);
+                            this.place_caret(LeafAddr::Block(idx), Caret::new(html_len), false);
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        Icon::default()
+                            .path("icons/code-xml.svg")
+                            .size(px(13.))
+                            .text_color(pal.text_muted),
+                    ),
+            );
+
+        let mut card = v_flex()
+            .w_full()
+            .min_w_0()
+            .border_1()
+            .border_color(pal.subtle_border)
+            .bg(pal.muted_surface.opacity(if is_open { 0.58 } else { 0.45 }))
+            .overflow_hidden();
+        card = if is_open {
+            card.rounded_t(px(8.))
+        } else {
+            card.rounded(px(8.))
+        };
+        card.child(header)
+            .when_some(trailing_el, |d, body| d.child(body))
+            .into_any_element()
+    }
+
+    /// 跨块 `<details>` 展开态下的纯 `</details>` 闭合栏：替代原先丑陋的原始 `</> HTML </details>` 源码框。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_multiblock_details_close(
+        &self,
+        idx: usize,
+        open_idx: usize,
+        open_id: u64,
+        block: &RichBlock,
+        block_id: u64,
+        rendered: AnyElement,
+        is_cursor_in_this: bool,
+        pal: Palette,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let RichBlock::HtmlBlock { html, .. } = block else {
+            return rendered;
+        };
+        if is_cursor_in_this && self.editing_html_id == Some(block_id) {
+            return rendered;
+        }
+        let html_len = html.len();
+        let edit_tip: SharedString = locale.text("details_edit_html").into();
+        let collapse_label = locale.text("details_collapse");
+
+        h_flex()
+            .id(("mb-details-close", block_id))
+            .group("mb-details-ftr")
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .px(px(12.))
+            .py(px(5.))
+            .rounded_b(px(8.))
+            .border_1()
+            .border_color(pal.subtle_border)
+            .bg(pal.muted_surface.opacity(0.32))
+            .cursor_pointer()
+            .hover(move |s| s.bg(pal.hover_bg.opacity(0.65)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.html_details_open.insert((open_id, 0), false);
+                    let cur = this.current_block_index();
+                    if cur > open_idx && cur <= idx {
+                        this.editing_html_id = None;
+                        this.place_caret(LeafAddr::Block(open_idx), Caret::new(0), false);
+                        window.focus(&this.focus_handle, cx);
+                    }
+                    let mut cache = this.measured.borrow_mut();
+                    for k in open_idx..=idx {
+                        if let Some(b) = this.doc.blocks.get(k) {
+                            cache.blocks.remove(&b.id());
+                        }
+                    }
+                    drop(cache);
+                    cx.notify();
+                }),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .text_color(pal.text_muted)
+                    .child(
+                        Icon::default()
+                            .path("icons/chevron-up.svg")
+                            .size(px(13.))
+                            .text_color(pal.text_muted),
+                    )
+                    .child(collapse_label),
+            )
+            .child(
+                div()
+                    .id(("mb-details-close-edit", block_id))
+                    .flex_none()
+                    .opacity(0.0)
+                    .group_hover("mb-details-ftr", |s| s.opacity(1.0))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.hover_bg))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(edit_tip.clone())
+                            .build(window, cx)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.collapse_expanded_block_keeping_viewport(Some(idx));
+                            this.editing_html_id = Some(block_id);
+                            this.place_caret(LeafAddr::Block(idx), Caret::new(html_len), false);
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        Icon::default()
+                            .path("icons/code-xml.svg")
+                            .size(px(12.5))
+                            .text_color(pal.text_muted),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_html_blocks(
@@ -227,13 +537,27 @@ impl MarkdownWorkspace {
                         HtmlInline::Break => true,
                         HtmlInline::Image { .. } => false,
                     });
-                let fs = if all_small {
+                let explicit_fs = inlines.iter().find_map(|it| match it {
+                    HtmlInline::Text { style, .. } => style.font_size_x10.map(|v| v as f32 / 10.0),
+                    _ => None,
+                });
+                let all_big = !inlines.is_empty()
+                    && inlines.iter().all(|it| match it {
+                        HtmlInline::Text { style, .. } => style.big,
+                        HtmlInline::Break => true,
+                        HtmlInline::Image { .. } => false,
+                    });
+                let fs = if let Some(sz) = explicit_fs {
+                    sz.clamp(10.0, 56.0)
+                } else if all_small {
                     (hctx.font_size * 0.86).max(12.0)
+                } else if all_big {
+                    (hctx.font_size * 1.18).min(28.0)
                 } else {
                     hctx.font_size
                 };
-                let lh = if all_small {
-                    (fs * 1.55).round()
+                let lh = if explicit_fs.is_some() || all_small || all_big {
+                    (fs * 1.5).round()
                 } else {
                     hctx.line_height
                 };
@@ -249,11 +573,40 @@ impl MarkdownWorkspace {
                         .into_any_element(),
                 )
             }
-            HtmlBlock::Container { children, .. } => {
+            HtmlBlock::Container {
+                bg_color,
+                border_color,
+                children,
+                ..
+            } => {
                 if children.is_empty() {
                     return None;
                 }
-                Some(self.render_html_blocks(children, hctx, cx))
+                let has_box = bg_color.is_some() || border_color.is_some();
+                let prev_max = hctx.max_w;
+                if has_box {
+                    hctx.max_w = (prev_max - 28.0).max(160.0);
+                }
+                let inner = self.render_html_blocks(children, hctx, cx);
+                hctx.max_w = prev_max;
+                if has_box {
+                    let mut box_el = div()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(8.))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .child(inner);
+                    if let Some(bg) = bg_color.and_then(rgba_to_hsla) {
+                        box_el = box_el.bg(bg);
+                    }
+                    if let Some(bc) = border_color.and_then(rgba_to_hsla) {
+                        box_el = box_el.border_1().border_color(bc);
+                    }
+                    Some(box_el.into_any_element())
+                } else {
+                    Some(inner)
+                }
             }
             HtmlBlock::Blockquote { children } => {
                 if children.is_empty() {
@@ -407,11 +760,53 @@ impl MarkdownWorkspace {
                 hctx.max_w = prev_max;
                 Some(list.into_any_element())
             }
-            HtmlBlock::Table { rows } => {
-                if rows.is_empty() {
+            HtmlBlock::DefinitionList { items } => {
+                if items.is_empty() {
                     return None;
                 }
-                Some(self.render_html_table(rows, hctx, cx))
+                let prev_max = hctx.max_w;
+                let mut dl = v_flex().w_full().min_w_0().gap(px(6.));
+                for (term, desc) in items {
+                    if !term.is_empty() {
+                        dl = dl.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .child(self.render_html_inlines(
+                                    term,
+                                    HtmlAlign::Left,
+                                    hctx.font_size,
+                                    hctx.line_height,
+                                    hctx,
+                                    cx,
+                                )),
+                        );
+                    }
+                    if !desc.is_empty() {
+                        hctx.max_w = (prev_max - 22.0).max(160.0);
+                        let body = self.render_html_blocks(desc, hctx, cx);
+                        hctx.max_w = prev_max;
+                        dl = dl.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pl(px(16.))
+                                .border_l(px(2.))
+                                .border_color(pal.subtle_border)
+                                .text_color(pal.text_muted)
+                                .child(body),
+                        );
+                    }
+                }
+                Some(dl.into_any_element())
+            }
+            HtmlBlock::Table { caption, rows } => {
+                if rows.is_empty() && caption.is_none() {
+                    return None;
+                }
+                Some(self.render_html_table(caption.as_deref(), rows, hctx, cx))
             }
             HtmlBlock::Pre { code } => Some(
                 div()
@@ -430,6 +825,104 @@ impl MarkdownWorkspace {
                     .child(code.clone())
                     .into_any_element(),
             ),
+            HtmlBlock::Progress { value, max, label } => {
+                let ratio = (value / max.max(0.001)).clamp(0.0, 1.0);
+                let pct = (ratio * 100.0).round() as u32;
+                let text = if label.is_empty() {
+                    format!("{pct}%")
+                } else {
+                    format!("{label} ({pct}%)")
+                };
+                Some(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .max_w(px(280.))
+                                .h(px(8.))
+                                .rounded_full()
+                                .bg(pal.muted_surface)
+                                .border_1()
+                                .border_color(pal.subtle_border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui_kit::relative(ratio))
+                                        .rounded_full()
+                                        .bg(pal.accent),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(pal.text_muted)
+                                .child(text),
+                        )
+                        .into_any_element(),
+                )
+            }
+            HtmlBlock::MediaLink { kind, src, title } => {
+                let icon_path = match kind {
+                    HtmlMediaKind::Audio => "icons/volume-2.svg",
+                    HtmlMediaKind::Iframe | HtmlMediaKind::Embed => "icons/globe.svg",
+                };
+                let label = if title.is_empty() { src.clone() } else { title.clone() };
+                let href_owned = src.clone();
+                let base_dir_owned = hctx.base_dir.map(Path::to_path_buf);
+                let card_id = hctx.next_id();
+                Some(
+                    h_flex()
+                        .id(("html-media-link", card_id))
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(pal.subtle_border)
+                        .bg(pal.muted_surface.opacity(0.45))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.hover_bg.opacity(0.75)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                if ev.modifiers.control || ev.modifiers.platform {
+                                    cx.stop_propagation();
+                                    this.open_document_link(
+                                        &href_owned,
+                                        base_dir_owned.as_deref(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .child(
+                            Icon::default()
+                                .path(icon_path)
+                                .size(px(15.))
+                                .flex_shrink_0()
+                                .text_color(pal.accent),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .text_color(pal.text)
+                                .child(label),
+                        )
+                        .into_any_element(),
+                )
+            }
             HtmlBlock::HorizontalRule => Some(
                 div()
                     .w_full()
@@ -443,12 +936,18 @@ impl MarkdownWorkspace {
 
     fn render_html_table(
         &self,
+        caption: Option<&[HtmlInline]>,
         rows: &[Vec<HtmlTableCell>],
         hctx: &mut HtmlRenderCtx<'_>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = hctx.pal;
-        let col_count = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let col_count = rows
+            .iter()
+            .map(|r| r.iter().map(|c| c.colspan.max(1)).sum::<usize>())
+            .max()
+            .unwrap_or(1)
+            .max(1);
         let cell_max_w = (hctx.max_w / col_count as f32 - 20.0).max(80.0);
         let prev_max = hctx.max_w;
         hctx.max_w = cell_max_w;
@@ -461,8 +960,30 @@ impl MarkdownWorkspace {
             .border_color(pal.subtle_border)
             .overflow_hidden();
 
+        if let Some(cap) = caption {
+            table = table.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .bg(pal.muted_surface.opacity(0.5))
+                    .border_b_1()
+                    .border_color(pal.subtle_border)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(self.render_html_inlines(
+                        cap,
+                        HtmlAlign::Center,
+                        (hctx.font_size * 0.92).max(12.5),
+                        hctx.line_height,
+                        hctx,
+                        cx,
+                    )),
+            );
+        }
+
         for (r_idx, row) in rows.iter().enumerate() {
-            let is_header_row = row.iter().all(|c| c.header);
+            let is_header_row = !row.is_empty() && row.iter().all(|c| c.header);
             let mut row_el = h_flex()
                 .w_full()
                 .min_w_0()
@@ -470,29 +991,31 @@ impl MarkdownWorkspace {
                 .when(r_idx > 0, |d| d.border_t_1().border_color(pal.subtle_border))
                 .when(is_header_row, |d| d.bg(pal.code_header_bg));
 
-            for c_idx in 0..col_count {
-                let cell = row.get(c_idx);
-                let cell_content = match cell {
-                    Some(c) if !c.inlines.is_empty() => self.render_html_inlines(
-                        &c.inlines,
-                        c.align,
+            for (c_idx, cell) in row.iter().enumerate() {
+                let cell_content = if !cell.inlines.is_empty() {
+                    self.render_html_inlines(
+                        &cell.inlines,
+                        cell.align,
                         hctx.font_size,
                         hctx.line_height,
                         hctx,
                         cx,
-                    ),
-                    _ => div().into_any_element(),
+                    )
+                } else {
+                    div().into_any_element()
                 };
-                row_el = row_el.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .when(c_idx > 0, |d| d.border_l_1().border_color(pal.subtle_border))
-                        .when(cell.is_some_and(|c| c.header), |d| d.font_weight(FontWeight::SEMIBOLD))
-                        .child(cell_content),
-                );
+                let mut cell_box = div()
+                    .flex_grow(cell.colspan.max(1) as f32)
+                    .flex_basis(gpui_kit::relative(cell.colspan.max(1) as f32 / col_count as f32))
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .when(c_idx > 0, |d| d.border_l_1().border_color(pal.subtle_border))
+                    .when(cell.header, |d| d.font_weight(FontWeight::SEMIBOLD));
+                if let Some(bg) = cell.bg_color.and_then(rgba_to_hsla) {
+                    cell_box = cell_box.bg(bg);
+                }
+                row_el = row_el.child(cell_box.child(cell_content));
             }
             table = table.child(row_el);
         }
@@ -807,8 +1330,12 @@ impl MarkdownWorkspace {
             .into_any_element()
     }
 
-    /// 响应 HTML 块内 `Ctrl+点击` 链接：支持文内 `#标题` 锚点、外部 URL 以及工作区相对路径文件。
-    pub(super) fn open_html_href(
+    /// 统一响应文档内链接点击（Markdown `Ctrl+点击`、浮动链接条「打开」按钮、HTML 块 `<a href>`）：
+    /// - `#标题` 锚点：在当前文档 Markdown 标题与 HTML `<h1..h6>` 间平滑跳转；
+    /// - `http://` / `https://` / `mailto:`：使用系统浏览器/邮件客户端打开；
+    /// - 相对路径 / `file://` 本地文件：优先相对当前文档目录解析（回退工作区根目录），
+    ///   Markdown 文档直接在 Plume 新标签页打开，目录在资源管理器打开，其余本地文件交由 Windows 默认关联程序打开。
+    pub(in crate::workspace) fn open_document_link(
         &mut self,
         href: &str,
         base_dir: Option<&Path>,
@@ -819,9 +1346,13 @@ impl MarkdownWorkspace {
         if trimmed.is_empty() {
             return;
         }
-        // 1. 文内标题锚点 `#功能`
+        // 1. 文内标题锚点 `#功能` / `#performance`
         if let Some(anchor) = trimmed.strip_prefix('#') {
-            if let Some(target_idx) = self.find_heading_index_by_anchor(anchor) {
+            let decoded = percent_decode_utf8(anchor);
+            if let Some(target_idx) = self
+                .find_heading_index_by_anchor(&decoded)
+                .or_else(|| self.find_heading_index_by_anchor(anchor))
+            {
                 let target = LeafAddr::Block(target_idx);
                 self.place_caret(target, Caret::new(0), false);
                 window.focus(&self.focus_handle, cx);
@@ -831,7 +1362,7 @@ impl MarkdownWorkspace {
             return;
         }
 
-        // 2. 外部网页或协议链接
+        // 2. 外部网页或邮件协议链接
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("http://")
             || lower.starts_with("https://")
@@ -841,29 +1372,65 @@ impl MarkdownWorkspace {
             return;
         }
 
-        // 3. 相对本地文档路径（例如 `README.md`、`docs/readme/README.zh-TW.md`、`LICENSE`）
-        let path_part = trimmed.split_once('#').map_or(trimmed, |(p, _)| p);
-        let path_part = path_part.split_once('?').map_or(path_part, |(p, _)| p);
-        let candidate = if let Some(dir) = base_dir {
-            dir.join(path_part)
-        } else {
-            PathBuf::from(path_part)
+        // 3. 本地相对路径或 `file://` 路径
+        let doc_dir = self
+            .doc
+            .file_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let effective_base = base_dir.or(doc_dir.as_deref());
+        let resolved = resolve_local_link_path(
+            trimmed,
+            effective_base,
+            self.folder_root.as_deref(),
+        );
+        let Some((candidate, fragment)) = resolved else {
+            let path_label = trimmed.split_once('#').map_or(trimmed, |(p, _)| p);
+            let msg = Self::locale(cx).format("link_target_not_found", "path", &path_label);
+            window.push_notification(Notification::warning(msg), cx);
+            return;
         };
-        if candidate.is_file() {
-            let ext = candidate
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
-            let is_doc = matches!(
-                ext.as_deref(),
-                Some("md" | "markdown" | "mdown" | "mkd" | "txt") | None
-            );
-            if is_doc {
-                self.open_file_from_path(candidate, window, cx);
-            } else {
-                platform::reveal_in_explorer(&candidate);
-            }
+
+        if candidate.is_dir() {
+            platform::open_folder_in_explorer(&candidate);
+            return;
         }
+
+        let ext = candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        let is_markdown = matches!(
+            ext.as_deref(),
+            Some("md" | "markdown" | "mdown" | "mkd")
+        );
+        if is_markdown {
+            // 若指向的就是当前文件且带 `#anchor`，直接文内跳转
+            if let Some(frag) = fragment.as_deref()
+                && self
+                    .doc
+                    .file_path
+                    .as_deref()
+                    .is_some_and(|cur| sidebar::same_path(cur, &candidate))
+            {
+                self.open_document_link(&format!("#{frag}"), effective_base, window, cx);
+                return;
+            }
+            self.open_file_from_path(candidate, window, cx);
+        } else if !platform::open_local_path(&candidate) {
+            platform::reveal_in_explorer(&candidate);
+        }
+    }
+
+    pub(super) fn open_html_href(
+        &mut self,
+        href: &str,
+        base_dir: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_document_link(href, base_dir, window, cx);
     }
 
     fn find_heading_index_by_anchor(&self, raw_anchor: &str) -> Option<usize> {
@@ -872,17 +1439,155 @@ impl MarkdownWorkspace {
             return None;
         }
         for (idx, block) in self.doc.blocks.iter().enumerate() {
-            let RichBlock::Heading { content, .. } = block else {
-                continue;
-            };
-            let plain = content.plain_text();
-            if plain.trim().eq_ignore_ascii_case(raw_anchor.trim())
-                || slugify_heading_anchor(&plain) == target
-            {
-                return Some(idx);
+            match block {
+                RichBlock::Heading { content, .. } => {
+                    let plain = content.plain_text();
+                    if plain.trim().eq_ignore_ascii_case(raw_anchor.trim())
+                        || slugify_heading_anchor(&plain) == target
+                    {
+                        return Some(idx);
+                    }
+                }
+                RichBlock::HtmlBlock { html, .. } => {
+                    let parsed = html_ast::parse_html_block(html);
+                    if html_blocks_contain_heading_anchor(&parsed, raw_anchor, &target) {
+                        return Some(idx);
+                    }
+                }
+                _ => {}
             }
         }
         None
+    }
+}
+
+fn html_blocks_contain_heading_anchor(
+    blocks: &[HtmlBlock],
+    raw_anchor: &str,
+    target_slug: &str,
+) -> bool {
+    for b in blocks {
+        match b {
+            HtmlBlock::Heading { inlines, .. } => {
+                let mut plain = String::new();
+                for it in inlines {
+                    if let HtmlInline::Text { text, .. } = it {
+                        plain.push_str(text);
+                    }
+                }
+                if plain.trim().eq_ignore_ascii_case(raw_anchor.trim())
+                    || slugify_heading_anchor(&plain) == target_slug
+                {
+                    return true;
+                }
+            }
+            HtmlBlock::Container { children, .. }
+            | HtmlBlock::Blockquote { children }
+            | HtmlBlock::Details { children, .. } => {
+                if html_blocks_contain_heading_anchor(children, raw_anchor, target_slug) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 将相对路径或 `file://` URL 解析为磁盘上实际存在的规范路径与可选 `#fragment`。
+fn resolve_local_link_path(
+    raw_href: &str,
+    base_dir: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Option<(PathBuf, Option<String>)> {
+    let (before_hash, fragment) = match raw_href.split_once('#') {
+        Some((p, f)) => (p, (!f.is_empty()).then(|| percent_decode_utf8(f))),
+        None => (raw_href, None),
+    };
+    let before_query = before_hash.split_once('?').map_or(before_hash, |(p, _)| p);
+    let stripped = if let Some(rest) = before_query
+        .strip_prefix("file:///")
+        .or_else(|| before_query.strip_prefix("FILE:///"))
+    {
+        rest
+    } else if let Some(rest) = before_query
+        .strip_prefix("file://")
+        .or_else(|| before_query.strip_prefix("FILE://"))
+    {
+        rest
+    } else {
+        before_query
+    };
+    if stripped.is_empty() {
+        return None;
+    }
+
+    let decoded = percent_decode_utf8(stripped);
+    let mut raw_variants: Vec<&str> = vec![decoded.as_str()];
+    if stripped != decoded.as_str() {
+        raw_variants.push(stripped);
+    }
+
+    for variant in raw_variants {
+        let normalized = variant.replace('/', "\\");
+        let p = Path::new(&normalized);
+        if p.is_absolute() && p.exists() {
+            return Some((clean_resolved_path(p), fragment));
+        }
+        if let Some(dir) = base_dir {
+            let cand = dir.join(p);
+            if cand.exists() {
+                return Some((clean_resolved_path(&cand), fragment));
+            }
+        }
+        if let Some(root) = workspace_root {
+            let cand = root.join(p);
+            if cand.exists() {
+                return Some((clean_resolved_path(&cand), fragment));
+            }
+        }
+    }
+    None
+}
+
+fn clean_resolved_path(path: &Path) -> PathBuf {
+    match std::fs::canonicalize(path) {
+        Ok(canon) => {
+            let s = canon.to_string_lossy();
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                PathBuf::from(stripped)
+            } else {
+                canon
+            }
+        }
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -900,6 +1605,14 @@ fn slugify_heading_anchor(s: &str) -> String {
     out
 }
 
+fn rgba_to_hsla(c: [u8; 4]) -> Option<Hsla> {
+    if c[3] == 0 {
+        return None;
+    }
+    let hex = ((c[0] as u32) << 24) | ((c[1] as u32) << 16) | ((c[2] as u32) << 8) | (c[3] as u32);
+    Some(rgba(hex).into())
+}
+
 fn highlight_for_html_style(
     style: &HtmlTextStyle,
     pal: Palette,
@@ -912,6 +1625,9 @@ fn highlight_for_html_style(
         || style.code
         || style.kbd
         || style.mark
+        || style.color.is_some()
+        || style.bg_color.is_some()
+        || style.abbr_title.is_some()
         || style.link.is_some();
     if !has_any {
         return None;
@@ -925,23 +1641,28 @@ fn highlight_for_html_style(
         hl.font_style = Some(FontStyle::Italic);
     }
     if style.link.is_some() {
-        hl.color = Some(pal.accent);
+        hl.color = style.color.and_then(rgba_to_hsla).or(Some(pal.accent));
         hl.underline = Some(UnderlineStyle {
             thickness: px(1.),
-            color: Some(pal.accent.opacity(0.65)),
+            color: Some(hl.color.unwrap_or(pal.accent).opacity(0.65)),
             wavy: false,
         });
-    } else if style.underline {
-        hl.underline = Some(UnderlineStyle {
-            thickness: px(1.),
-            color: Some(pal.text.opacity(0.75)),
-            wavy: false,
-        });
+    } else {
+        if let Some(fg) = style.color.and_then(rgba_to_hsla) {
+            hl.color = Some(fg);
+        }
+        if style.underline || style.abbr_title.is_some() {
+            hl.underline = Some(UnderlineStyle {
+                thickness: px(1.),
+                color: Some(hl.color.unwrap_or(pal.text).opacity(0.75)),
+                wavy: style.abbr_title.is_some(),
+            });
+        }
     }
     if style.strike {
         hl.strikethrough = Some(StrikethroughStyle {
             thickness: px(1.),
-            color: Some(pal.text_muted),
+            color: Some(hl.color.unwrap_or(pal.text_muted)),
         });
     }
     if style.code || style.kbd {
@@ -957,6 +1678,9 @@ fn highlight_for_html_style(
         } else {
             rgba(0xfef08acc).into()
         });
+    }
+    if let Some(bg) = style.bg_color.and_then(rgba_to_hsla) {
+        hl.background_color = Some(bg);
     }
     Some(hl)
 }
@@ -1068,5 +1792,34 @@ mod tests {
             light_src: None,
         };
         assert_eq!(compute_html_image_size(&hero, 1600.0, 800.0, 704.0), (704.0, 352.0));
+    }
+
+    #[test]
+    fn resolve_local_link_path_handles_relative_workspace_encoded_and_fragments() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let docs_dir = root.join("docs");
+
+        // 1. 同目录相对链接 + 锚点
+        let (p1, f1) = resolve_local_link_path("README.zh-CN.md#性能", Some(root), Some(root))
+            .expect("resolve README.zh-CN.md");
+        assert!(p1.ends_with("README.zh-CN.md"));
+        assert_eq!(f1.as_deref(), Some("性能"));
+
+        // 2. 子目录相对链接（带 `./` 前缀）与上级目录回退到工作区根目录
+        let (p2, f2) = resolve_local_link_path("./docs/HOT_UPDATE_DESIGN.md", Some(root), None)
+            .expect("resolve ./docs/HOT_UPDATE_DESIGN.md");
+        assert!(p2.ends_with("HOT_UPDATE_DESIGN.md"));
+        assert!(f2.is_none());
+
+        let (p3, _) = resolve_local_link_path("THIRD_PARTY_NOTICES.txt", Some(&docs_dir), Some(root))
+            .expect("fallback to workspace root");
+        assert!(p3.ends_with("THIRD_PARTY_NOTICES.txt"));
+
+        // 3. UTF-8 百分号解码（含空格与中文）
+        assert_eq!(percent_decode_utf8("docs/my%20note.md"), "docs/my note.md");
+        assert_eq!(percent_decode_utf8("%E6%80%A7%E8%83%BD"), "性能");
+
+        // 4. 不存在的路径返回 None
+        assert!(resolve_local_link_path("does-not-exist-xyz.md", Some(root), Some(root)).is_none());
     }
 }

@@ -5,6 +5,8 @@
 
 use super::*;
 
+struct ExternalConflictNotice;
+
 enum ExternalTabChange {
     Deleted {
         tab_id: u64,
@@ -246,8 +248,32 @@ impl MarkdownWorkspace {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
+                    let msg = locale.format("tab_external_conflict_notice", "name", &name);
+                    let reload_label = locale.text("tab_external_reload_action");
+                    let ws_weak = cx.entity().downgrade();
+                    let reload_path = path.clone();
                     window.push_notification(
-                        Notification::warning(locale.format("tab_external_conflict_notice", "name", &name)),
+                        Notification::warning(msg)
+                            .id1::<ExternalConflictNotice>(tab_id)
+                            .items_center()
+                            .action(move |_, _, cx| {
+                                let ws = ws_weak.clone();
+                                let p = reload_path.clone();
+                                action_button(("ext-reload", tab_id))
+                                    .outline()
+                                    .icon(lucide_icon("icons/refresh-cw.svg"))
+                                    .label(reload_label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        let p_inner = p.clone();
+                                        let _ = ws.update(cx, |workspace, cx| {
+                                            workspace.reload_tab_from_disk(
+                                                tab_id, p_inner, window, cx,
+                                            );
+                                        });
+                                        this.dismiss(window, cx);
+                                    }))
+                            }),
                         cx,
                     );
                 }
@@ -260,5 +286,69 @@ impl MarkdownWorkspace {
         if ui_changed {
             cx.notify();
         }
+    }
+
+    /// 用户在外部修改冲突提示中点击「重新加载」后，从磁盘强制重载指定标签（保留滚动位置并清除冲突脏标记）。
+    pub(in crate::workspace) fn reload_tab_from_disk(
+        &mut self,
+        tab_id: u64,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move {
+                    let stamp = file_disk_stamp(&path);
+                    let (text, format) = fileio::read(&path).ok()?;
+                    let mut doc = RichDoc::from_markdown(&text, Some(path.clone()));
+                    doc.file_format = format;
+                    doc.dirty = false;
+                    Some((path, stamp, doc))
+                })
+                .await;
+            let Some((path, stamp, reloaded)) = loaded else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(ix) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                    return;
+                };
+                if !this
+                    .tab_doc(ix)
+                    .file_path
+                    .as_deref()
+                    .is_some_and(|p| same_path(p, &path))
+                {
+                    return;
+                }
+                this.set_tab_disk_stamp(tab_id, stamp);
+                if ix == this.active_tab {
+                    let prev_scroll = this.scroll_handle.offset();
+                    this.discard_recovery();
+                    this.doc = reloaded;
+                    this.measured.borrow_mut().blocks.clear();
+                    this.collapsed_code_blocks.clear();
+                    this.reset_doc_view_state();
+                    this.clamp_cursor_after_doc_change();
+                    this.scroll_handle.set_offset(prev_scroll);
+                    if this.mode != EditorViewMode::Wysiwyg {
+                        this.sync_source_editor_from_doc(false, window, cx);
+                    }
+                } else {
+                    this.tabs[ix].doc = reloaded;
+                    this.tabs[ix].measured.blocks.clear();
+                    this.tabs[ix].collapsed_code_blocks.clear();
+                }
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let notice = Self::locale(cx).format("tab_reloaded_externally_notice", "name", &name);
+                window.push_notification(Notification::info(notice), cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

@@ -257,7 +257,6 @@ impl MarkdownWorkspace {
                     .min_w(px(PANEL_HEADER_BTN_SIZE))
                     .rounded(px(6.))
                     .px_0()
-                    .hover(move |s| s.bg(pal.tab_hover_bg).text_color(pal.text))
                     .child(Icon::default().path("icons/chevron-down.svg").size(px(14.))),
                 locale.text("tab_list_tip"),
             )

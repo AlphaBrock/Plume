@@ -22,7 +22,13 @@ pub struct Style {
     pub code: bool,
     pub underline: bool,
     pub highlight: bool,
+    /// 行内 HTML 前景色（如 `<font color="red">` / `<span style="color:#2563eb">`）
+    pub fg_color: Option<[u8; 4]>,
+    /// 行内 HTML 背景色（如 `<span style="background-color:#fef2f2">` / `<mark style="background:...">`）
+    pub bg_color: Option<[u8; 4]>,
     pub link: Option<String>,
+    /// 柔和弱化前景色（用于多行换行展示的长 `<sub>...</sub>` 注释块）
+    pub dimmed: bool,
     /// 露出的语法符号
     pub marker: bool,
 }
@@ -182,10 +188,12 @@ fn footnote_numbers(defs: &str) -> HashMap<String, usize> {
 }
 
 const FORMAT_TAGS: &[&str] = &[
-    "b", "strong", "i", "em", "s", "del", "strike", "u", "ins", "mark", "kbd", "sup", "sub", "code",
+    "b", "strong", "i", "em", "cite", "var", "dfn", "s", "del", "strike", "u", "ins", "mark",
+    "kbd", "sup", "sub", "code", "tt", "samp", "font", "span", "small", "big", "abbr", "q",
+    "time", "a",
 ];
 
-/// `<tag ...>` → 小写标签名（只认格式标签）
+/// `<tag ...>` → 小写标签名（支持全部常见行内格式/语义 HTML 标签）
 fn open_tag(html: &str) -> Option<String> {
     let rest = html.strip_prefix('<')?;
     if rest.starts_with('/') || rest.starts_with('!') {
@@ -196,6 +204,10 @@ fn open_tag(html: &str) -> Option<String> {
         .take_while(|c| c.is_ascii_alphanumeric())
         .collect::<String>()
         .to_ascii_lowercase();
+    let after_name = rest.as_bytes().get(name.len()).copied();
+    if after_name.is_some_and(|b| !b.is_ascii_whitespace() && b != b'>' && b != b'/') {
+        return None;
+    }
     if !html.ends_with('>') || html.ends_with("/>") {
         return None;
     }
