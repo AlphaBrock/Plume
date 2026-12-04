@@ -17,11 +17,21 @@ use std::path::Path;
 use markdown::mdast::Node;
 
 use crate::markdown::highlight;
+use crate::markdown::html_ast::{self, HtmlBlock, HtmlInline};
 use crate::media::image_cache;
 use crate::markdown::inline::{self, Kind};
 use crate::markdown::lang;
 use crate::media::mermaid_engine;
 use crate::markdown::style::AlertKind;
+
+/// 导出用统一标题大纲项（同时覆盖 Markdown 标题与 HTML 块 `<h1..h6>`，供 HTML 侧边栏目录与 PDF 书签树共用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportHeading {
+    pub depth: u8,
+    pub title: String,
+    pub slug: String,
+    pub pdf_anchor: String,
+}
 
 const MAX_INLINE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -333,16 +343,72 @@ fn transform_alerts(html: &str) -> String {
     out
 }
 
-#[cfg(test)]
-pub fn markdown_to_html_body(markdown: &str, dark: bool) -> String {
-    markdown_to_html_body_with_base(markdown, dark, None)
+fn collect_html_headings_into(
+    blocks: &[HtmlBlock],
+    used: &mut Vec<String>,
+    out: &mut Vec<ExportHeading>,
+) {
+    for block in blocks {
+        match block {
+            HtmlBlock::Heading { level, inlines, .. } => {
+                let mut title = String::new();
+                for it in inlines {
+                    match it {
+                        HtmlInline::Text { text, .. } => title.push_str(text),
+                        HtmlInline::Image { img, .. } => title.push_str(&img.alt),
+                        HtmlInline::Break => title.push(' '),
+                    }
+                }
+                let title = title.trim().to_string();
+                let slug = slugify(&title, used);
+                let pdf_anchor = format!("plume-pdf-h{}", out.len());
+                out.push(ExportHeading {
+                    depth: (*level).clamp(1, 6),
+                    title,
+                    slug,
+                    pdf_anchor,
+                });
+            }
+            HtmlBlock::Container { children, .. }
+            | HtmlBlock::Blockquote { children }
+            | HtmlBlock::Details { children, .. } => collect_html_headings_into(children, used, out),
+            HtmlBlock::List { items, .. } => {
+                for item in items {
+                    collect_html_headings_into(item, used, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
-pub fn markdown_to_html_body_with_base(
+/// 在 HTML 片段中自 `from` 起查找下一个 `<h{depth}>` 或 `<h{depth} ...>` 开启标签的字节区间 `(start, gt_pos)`。
+fn find_next_heading_open(html: &str, from: usize, depth: u8) -> Option<(usize, usize)> {
+    let bytes = html.as_bytes();
+    let d_byte = b'0' + depth;
+    let mut i = from;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'<'
+            && (bytes[i + 1] == b'h' || bytes[i + 1] == b'H')
+            && bytes[i + 2] == d_byte
+            && (bytes[i + 3] == b'>' || bytes[i + 3].is_ascii_whitespace())
+        {
+            if let Some(rel_gt) = html[i + 3..].find('>') {
+                return Some((i, i + 3 + rel_gt));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn render_body_and_headings(
     markdown: &str,
     dark: bool,
     base_dir: Option<&Path>,
-) -> String {
+    for_pdf: bool,
+) -> (String, Vec<ExportHeading>) {
     let parse = parse_options();
     let tree = markdown::to_mdast(markdown, &parse).ok();
     let source = match &tree {
@@ -360,32 +426,57 @@ pub fn markdown_to_html_body_with_base(
     let mut body = markdown::to_html_with_options(&source, &options)
         .unwrap_or_else(|_| format!("<pre>{}</pre>", escape_html(markdown)));
 
-    // 标题锚点 + [TOC] 目录（按文档里标题的顺序给 <hN> 依次加 id）
-    let mut headings: Vec<(u8, String)> = Vec::new();
+    // 标题锚点 + [TOC] 目录（按文档顺序同时收集 Markdown 标题与 HTML 块 <h1..h6>）
+    let mut headings: Vec<ExportHeading> = Vec::new();
+    let mut used = Vec::new();
     if let Some(tree) = &tree {
-        walk(tree, &mut |node| {
-            if let Node::Heading(h) = node {
-                headings.push((h.depth, node.to_string()));
+        walk(tree, &mut |node| match node {
+            Node::Heading(h) => {
+                let title = node.to_string();
+                let slug = slugify(&title, &mut used);
+                let pdf_anchor = format!("plume-pdf-h{}", headings.len());
+                headings.push(ExportHeading {
+                    depth: h.depth.clamp(1, 6),
+                    title,
+                    slug,
+                    pdf_anchor,
+                });
             }
+            Node::Html(h) => {
+                let parsed = html_ast::parse_html_block(&h.value);
+                collect_html_headings_into(&parsed, &mut used, &mut headings);
+            }
+            _ => {}
         });
     }
-    let mut used = Vec::new();
+
     let mut toc = String::from("<nav class=\"toc\"><ul>");
-    let mut cursor = 0;
-    for (depth, title) in &headings {
-        let id = slugify(title, &mut used);
-        let tag = format!("<h{depth}>");
-        if let Some(rel) = body[cursor..].find(&tag) {
-            let at = cursor + rel;
-            let with_id = format!("<h{depth} id=\"{}\">", escape_html(&id));
-            body.replace_range(at..at + tag.len(), &with_id);
-            cursor = at + with_id.len();
+    let mut cursor = 0usize;
+    for h in &headings {
+        if let Some((open_start, gt_pos)) = find_next_heading_open(&body, cursor, h.depth) {
+            let open_tag = &body[open_start..gt_pos];
+            let has_id = open_tag
+                .to_ascii_lowercase()
+                .contains(" id=");
+            let mut replacement = String::with_capacity(open_tag.len() + 64);
+            replacement.push_str(open_tag);
+            if !has_id {
+                let _ = write!(replacement, " id=\"{}\"", escape_html(&h.slug));
+            }
+            replacement.push('>');
+            if for_pdf {
+                let _ = write!(replacement, "<span id=\"{}\"></span>", h.pdf_anchor);
+            }
+            body.replace_range(open_start..=gt_pos, &replacement);
+            cursor = open_start + replacement.len();
         }
-        toc.push_str(&format!(
-            "<li class=\"toc-h{depth}\"><a href=\"#{}\">{}</a></li>",
-            escape_html(&id),
-            escape_html(title)
-        ));
+        let _ = write!(
+            toc,
+            "<li class=\"toc-h{}\"><a href=\"#{}\">{}</a></li>",
+            h.depth,
+            escape_html(&h.slug),
+            escape_html(&h.title)
+        );
     }
     toc.push_str("</ul></nav>");
     body = body.replace("<p>[TOC]</p>", &toc);
@@ -428,7 +519,21 @@ pub fn markdown_to_html_body_with_base(
     body = inline_local_images(&body, base_dir);
     // 将 GitHub 提示块（含可选自定义 Emoji）转换成带语义 class 的 callout 样式
     body = transform_alerts(&body);
-    body
+    (body, headings)
+}
+
+#[cfg(test)]
+pub fn markdown_to_html_body(markdown: &str, dark: bool) -> String {
+    markdown_to_html_body_with_base(markdown, dark, None)
+}
+
+#[cfg(test)]
+pub fn markdown_to_html_body_with_base(
+    markdown: &str,
+    dark: bool,
+    base_dir: Option<&Path>,
+) -> String {
+    render_body_and_headings(markdown, dark, base_dir, false).0
 }
 
 /// 官方 Mermaid 的 SVG 根 id 形如 `mmd_12`，样式和箭头 id 都带着它；换成文档里唯一的。
@@ -449,22 +554,148 @@ fn unique_svg_ids(svg: &str, n: usize) -> String {
     svg.replace(old, &format!("mmd-export-{n}"))
 }
 
-pub fn render_standalone_html(
+fn build_html_sidebar(headings: &[ExportHeading]) -> (String, String) {
+    if headings.is_empty() {
+        return (String::new(), String::new());
+    }
+    let min_depth = headings.iter().map(|h| h.depth).min().unwrap_or(1);
+    let mut items = String::with_capacity(headings.len() * 96);
+    for h in headings {
+        let rel = h.depth.saturating_sub(min_depth).min(5);
+        let slug = escape_html(&h.slug);
+        let title = escape_html(&h.title);
+        let _ = writeln!(
+            items,
+            "      <li class=\"outline-lv-{rel}\"><a href=\"#{slug}\" data-target=\"{slug}\" title=\"{title}\">{title}</a></li>"
+        );
+    }
+    let sidebar_html = format!(
+        r#"<button class="plume-sidebar-open" id="plume-sidebar-open" type="button" aria-label="展开目录" title="展开目录">☰ 目录</button>
+<div class="plume-sidebar-backdrop" id="plume-sidebar-backdrop"></div>
+<aside class="plume-sidebar" id="plume-sidebar" aria-label="文档目录">
+  <div class="plume-sidebar-head">
+    <span class="plume-sidebar-title">目录</span>
+    <button class="plume-sidebar-close" id="plume-sidebar-close" type="button" aria-label="收起目录" title="收起目录">«</button>
+  </div>
+  <nav class="plume-outline">
+    <ul>
+{items}    </ul>
+  </nav>
+</aside>
+"#
+    );
+    let sidebar_js = r#"<script>
+(function () {
+  const body = document.body;
+  const openBtn = document.getElementById('plume-sidebar-open');
+  const closeBtn = document.getElementById('plume-sidebar-close');
+  const backdrop = document.getElementById('plume-sidebar-backdrop');
+  const links = Array.from(document.querySelectorAll('.plume-outline a[data-target]'));
+  const isNarrow = () => window.innerWidth < 1080;
+
+  if (openBtn) {
+    openBtn.addEventListener('click', () => {
+      if (isNarrow()) body.classList.add('sidebar-mobile-open');
+      else body.classList.remove('sidebar-collapsed');
+    });
+  }
+  const closeSidebar = () => {
+    if (isNarrow()) body.classList.remove('sidebar-mobile-open');
+    else body.classList.add('sidebar-collapsed');
+  };
+  if (closeBtn) closeBtn.addEventListener('click', closeSidebar);
+  if (backdrop) backdrop.addEventListener('click', () => body.classList.remove('sidebar-mobile-open'));
+
+  const targets = links
+    .map((a) => ({ a, el: document.getElementById(a.getAttribute('data-target') || '') }))
+    .filter((x) => x.el);
+
+  links.forEach((a) => {
+    a.addEventListener('click', () => {
+      if (isNarrow()) body.classList.remove('sidebar-mobile-open');
+    });
+  });
+
+  let raf = 0;
+  const syncActive = () => {
+    raf = 0;
+    if (!targets.length) return;
+    let active = targets[0];
+    const threshold = 96;
+    for (const item of targets) {
+      if (item.el.getBoundingClientRect().top <= threshold) active = item;
+      else break;
+    }
+    for (const item of targets) {
+      const on = item === active;
+      item.a.classList.toggle('active', on);
+      if (on && item.a.scrollIntoView) {
+        const nav = item.a.closest('.plume-outline');
+        if (nav) {
+          const r = item.a.getBoundingClientRect();
+          const nr = nav.getBoundingClientRect();
+          if (r.top < nr.top + 12 || r.bottom > nr.bottom - 12) {
+            item.a.scrollIntoView({ block: 'nearest' });
+          }
+        }
+      }
+    }
+  };
+  window.addEventListener('scroll', () => { if (!raf) raf = requestAnimationFrame(syncActive); }, { passive: true });
+  syncActive();
+})();
+</script>"#
+        .to_string();
+    (sidebar_html, sidebar_js)
+}
+
+fn build_pdf_anchor_strip(headings: &[ExportHeading]) -> String {
+    if headings.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "<div class=\"plume-pdf-anchors\" aria-hidden=\"true\" style=\"position:absolute;top:0;left:0;font-size:1px;line-height:1px;color:transparent;opacity:0\">",
+    );
+    for h in headings {
+        let _ = write!(out, "<a href=\"#{}\">.</a>", h.pdf_anchor);
+    }
+    out.push_str("</div>\n");
+    out
+}
+
+fn render_html_document(
     title: &str,
-    markdown: &str,
+    body: &str,
+    headings: &[ExportHeading],
     dark: bool,
-    base_dir: Option<&Path>,
+    for_pdf: bool,
 ) -> String {
-    let body = markdown_to_html_body_with_base(markdown, dark, base_dir);
     let escaped_title = escape_html(title);
-    let (bg, fg, muted, border, code_bg, code_fg, link, mark_bg) = if dark {
+    let (bg, fg, muted, border, code_bg, code_fg, link, mark_bg, side_bg, active_bg) = if dark {
         (
-            "#191a1c", "#e4e6eb", "#9ca3af", "#33363d", "#222428", "#d4d7de", "#60a5fa", "#5b4a12",
+            "#191a1c", "#e4e6eb", "#9ca3af", "#33363d", "#222428", "#d4d7de", "#60a5fa",
+            "#5b4a12", "#141518", "rgba(96, 165, 250, 0.14)",
         )
     } else {
         (
-            "#ffffff", "#1f2328", "#64748b", "#e4e4e7", "#f8f9fa", "#374151", "#006cca", "#fff1a8",
+            "#ffffff", "#1f2328", "#64748b", "#e4e4e7", "#f8f9fa", "#374151", "#006cca",
+            "#fff1a8", "#f7f8fa", "rgba(0, 108, 202, 0.09)",
         )
+    };
+    let (sidebar_html, sidebar_js) = if for_pdf {
+        (String::new(), String::new())
+    } else {
+        build_html_sidebar(headings)
+    };
+    let pdf_anchors = if for_pdf {
+        build_pdf_anchor_strip(headings)
+    } else {
+        String::new()
+    };
+    let body_class = if !for_pdf && !headings.is_empty() {
+        " class=\"has-sidebar\""
+    } else {
+        ""
     };
     format!(
         r#"<!DOCTYPE html>
@@ -475,26 +706,145 @@ pub fn render_standalone_html(
 <title>{escaped_title}</title>
 <style>
   * {{ box-sizing: border-box; }}
-  html {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+  html {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; scroll-behavior: smooth; }}
   body {{
     margin: 0;
-    padding: 40px 24px 80px;
+    padding: 0;
     background: {bg};
     color: {fg};
     font-family: "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
     font-size: 15.5px;
     line-height: 1.7;
   }}
+  .plume-page {{
+    padding: 40px 28px 80px;
+    transition: margin-left 0.2s ease;
+  }}
+  body.has-sidebar:not(.sidebar-collapsed) .plume-page {{
+    margin-left: 268px;
+  }}
   main {{
     max-width: 820px;
     margin: 0 auto;
     word-wrap: break-word;
+  }}
+  .plume-sidebar {{
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 268px;
+    background: {side_bg};
+    border-right: 1px solid {border};
+    display: flex;
+    flex-direction: column;
+    z-index: 40;
+    transition: transform 0.2s ease;
+  }}
+  body.sidebar-collapsed .plume-sidebar {{
+    transform: translateX(-100%);
+  }}
+  .plume-sidebar-head {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 14px 10px 16px;
+    border-bottom: 1px solid {border};
+    flex-shrink: 0;
+  }}
+  .plume-sidebar-title {{
+    font-size: 13px;
+    font-weight: 600;
+    color: {muted};
+    letter-spacing: 0.02em;
+  }}
+  .plume-sidebar-close {{
+    border: none;
+    background: transparent;
+    color: {muted};
+    cursor: pointer;
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    font-size: 15px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }}
+  .plume-sidebar-close:hover {{ background: {active_bg}; color: {fg}; }}
+  .plume-sidebar-open {{
+    position: fixed;
+    top: 14px;
+    left: 14px;
+    z-index: 35;
+    display: none;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 11px;
+    border-radius: 8px;
+    border: 1px solid {border};
+    background: {side_bg};
+    color: {fg};
+    font-size: 12.5px;
+    font-family: inherit;
+    cursor: pointer;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+  }}
+  .plume-sidebar-open:hover {{ border-color: {link}; color: {link}; }}
+  body.sidebar-collapsed .plume-sidebar-open {{ display: inline-flex; }}
+  .plume-sidebar-backdrop {{
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.35);
+    z-index: 38;
+  }}
+  .plume-outline {{
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 10px 24px;
+  }}
+  .plume-outline ul {{ list-style: none; margin: 0; padding: 0; }}
+  .plume-outline li {{ margin: 1px 0; }}
+  .plume-outline a {{
+    display: block;
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    line-height: 1.45;
+    color: {muted};
+    text-decoration: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    border-left: 2px solid transparent;
+  }}
+  .plume-outline a:hover {{ background: {active_bg}; color: {fg}; text-decoration: none; }}
+  .plume-outline a.active {{
+    background: {active_bg};
+    color: {link};
+    font-weight: 600;
+    border-left-color: {link};
+  }}
+  .plume-outline .outline-lv-0 a {{ font-weight: 500; color: {fg}; }}
+  .plume-outline .outline-lv-1 a {{ padding-left: 20px; }}
+  .plume-outline .outline-lv-2 a {{ padding-left: 32px; font-size: 12.5px; }}
+  .plume-outline .outline-lv-3 a {{ padding-left: 44px; font-size: 12.5px; }}
+  .plume-outline .outline-lv-4 a, .plume-outline .outline-lv-5 a {{ padding-left: 54px; font-size: 12px; }}
+  @media (max-width: 1079px) {{
+    body.has-sidebar:not(.sidebar-collapsed) .plume-page {{ margin-left: 0; padding-top: 56px; }}
+    .plume-sidebar {{ transform: translateX(-100%); box-shadow: 4px 0 20px rgba(0, 0, 0, 0.16); }}
+    .plume-sidebar-open {{ display: inline-flex; }}
+    body.sidebar-mobile-open .plume-sidebar {{ transform: translateX(0); }}
+    body.sidebar-mobile-open .plume-sidebar-backdrop {{ display: block; }}
   }}
   h1, h2, h3, h4, h5, h6 {{
     margin-top: 1.55em;
     margin-bottom: 0.55em;
     font-weight: 600;
     line-height: 1.3;
+    scroll-margin-top: 20px;
   }}
   h1 {{ font-size: 1.85em; padding-bottom: 0.3em; border-bottom: 1px solid {border}; }}
   h2 {{ font-size: 1.45em; padding-bottom: 0.25em; border-bottom: 1px solid {border}; }}
@@ -569,7 +919,8 @@ pub fn render_standalone_html(
     background: {code_bg};
   }}
   hr {{ border: none; border-top: 1px solid {border}; margin: 2em 0; }}
-  img {{ max-width: 100%; height: auto; border-radius: 6px; }}
+  img {{ max-width: 100%; border-radius: 6px; }}
+  img:not([height]) {{ height: auto; }}
   video {{ max-width: 100%; border-radius: 10px; background: #000; display: block; margin: 12px 0; }}
   li:has(> input[type="checkbox"]:checked) {{ text-decoration: line-through; color: {muted}; }}
   figure.mermaid {{ margin: 1.2em 0; text-align: center; overflow-x: auto; }}
@@ -590,6 +941,8 @@ pub fn render_standalone_html(
   .sr-only {{ position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }}
   @media print {{
     body {{ padding: 0; background: #ffffff; }}
+    .plume-sidebar, .plume-sidebar-open, .plume-sidebar-backdrop {{ display: none !important; }}
+    .plume-page {{ margin-left: 0 !important; padding: 0 !important; }}
     main {{ max-width: none; }}
     pre {{ white-space: pre-wrap; word-break: break-word; overflow-x: visible; }}
     pre, blockquote, table, figure.mermaid, .math-display, img {{ break-inside: avoid; }}
@@ -597,14 +950,38 @@ pub fn render_standalone_html(
   }}
 </style>
 </head>
-<body>
+<body{body_class}>
+{sidebar_html}<div class="plume-page">
 <main>
-{body}
+{pdf_anchors}{body}
 </main>
+</div>
+{sidebar_js}
 </body>
 </html>
 "#
     )
+}
+
+pub fn render_standalone_html(
+    title: &str,
+    markdown: &str,
+    dark: bool,
+    base_dir: Option<&Path>,
+) -> String {
+    let (body, headings) = render_body_and_headings(markdown, dark, base_dir, false);
+    render_html_document(title, &body, &headings, dark, false)
+}
+
+/// 生成供离屏 WebView2 打印 A4 PDF 使用的浅色 HTML，同时返回完整 H1–H6 标题列表以注入原生 PDF `/Outlines` 书签。
+pub fn render_pdf_html(
+    title: &str,
+    markdown: &str,
+    base_dir: Option<&Path>,
+) -> (String, Vec<ExportHeading>) {
+    let (body, headings) = render_body_and_headings(markdown, false, base_dir, true);
+    let html = render_html_document(title, &body, &headings, false, true);
+    (html, headings)
 }
 
 #[cfg(test)]
@@ -620,9 +997,31 @@ mod tests {
             None,
         );
         assert!(html.contains("<h1 id=\"hi\">Hi</h1>"));
+        assert!(html.contains("class=\"plume-sidebar\""));
+        assert!(html.contains("data-target=\"hi\""));
         assert!(html.contains("alert-tip"));
         assert!(html.contains("<table>"));
         assert!(html.contains("<title>Demo</title>"));
+    }
+
+    #[test]
+    fn html_and_pdf_exports_include_outline_for_both_markdown_and_html_headings() {
+        let md = "<h1 align=\"center\">Quiet</h1>\n\n## 功能\n\n### 性能\n";
+        let html = render_standalone_html("Quiet", md, false, None);
+        assert!(html.contains("<h1 align=\"center\" id=\"quiet\">Quiet</h1>"));
+        assert!(html.contains("class=\"plume-sidebar\""));
+        assert!(html.contains("href=\"#quiet\""));
+        assert!(html.contains("href=\"#功能\""));
+        assert!(html.contains("href=\"#性能\""));
+
+        let (pdf_html, headings) = render_pdf_html("Quiet", md, None);
+        assert_eq!(headings.len(), 3);
+        assert_eq!(headings[0].title, "Quiet");
+        assert_eq!(headings[1].title, "功能");
+        assert_eq!(headings[2].title, "性能");
+        assert!(pdf_html.contains("<span id=\"plume-pdf-h0\"></span>"));
+        assert!(pdf_html.contains("<a href=\"#plume-pdf-h2\">.</a>"));
+        assert!(!pdf_html.contains("class=\"plume-sidebar\""));
     }
 
     #[test]

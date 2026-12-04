@@ -71,7 +71,21 @@ impl MediaRegistry {
         scale: f32,
         alloc_rid: &mut impl FnMut(DocRelationship) -> String,
     ) -> Option<String> {
-        let (cached, width_px, height_px) =
+        self.embed_svg_sized(svg, alt, max_px_w, None, None, scale, alloc_rid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_svg_sized(
+        &mut self,
+        svg: &str,
+        alt: &str,
+        max_px_w: f32,
+        want_px_w: Option<f32>,
+        want_px_h: Option<f32>,
+        scale: f32,
+        alloc_rid: &mut impl FnMut(DocRelationship) -> String,
+    ) -> Option<String> {
+        let (cached, natural_w, natural_h) =
             image_cache::rasterize_svg_bytes(svg.as_bytes(), max_px_w, scale).ok()?;
         let png_bytes = cached.to_png().ok()?;
         let png_target = self.alloc_media_file("png", png_bytes, false);
@@ -88,30 +102,41 @@ impl MediaRegistry {
             target: svg_target,
             external: false,
         });
-        let (cx_emu, cy_emu) = clamp_image_emu(f64::from(width_px), f64::from(height_px), max_px_w);
+        let (disp_w, disp_h) =
+            resolve_display_dims(f64::from(natural_w), f64::from(natural_h), want_px_w, want_px_h, max_px_w);
+        let (cx_emu, cy_emu) = clamp_image_emu(disp_w, disp_h, max_px_w);
         Some(self.drawing_xml(&png_rid, Some(&svg_rid), cx_emu, cy_emu, alt))
     }
 
-    /// 嵌入普通图片（本地路径、`data:` URI 或编辑器已缓存的远端图片）。
-    /// `max_px_w` 是所在容器（正文或表格单元格）放得下的最大宽度；`want_px_w` 是 `<img width>` 指定的显示宽度。
-    pub fn embed_image_src(
+    /// 嵌入普通图片（本地路径、`data:` URI 或编辑器已缓存的远端图片），同时支持显式 `width` 与 `height`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_image_src_sized(
         &mut self,
         raw_src: &str,
         alt: &str,
         base_dir: Option<&Path>,
         max_px_w: f32,
         want_px_w: Option<f32>,
+        want_px_h: Option<f32>,
         alloc_rid: &mut impl FnMut(DocRelationship) -> String,
     ) -> Option<String> {
-        let max_px_w = want_px_w.map_or(max_px_w, |w| w.min(max_px_w)).max(16.0);
-        let (bytes, hint_ext) = load_image_source(raw_src, base_dir)?;
+        let effective_max_w = max_px_w.max(16.0);
+        let (bytes, hint_ext, logical_hint) = load_image_source(raw_src, base_dir)?;
         let trimmed = bytes.trim_ascii_start();
         let is_svg = hint_ext.as_deref() == Some("svg")
             || trimmed.starts_with(b"<svg")
             || (trimmed.starts_with(b"<?xml") && bytes.windows(4).any(|w| w == b"<svg"));
         if is_svg {
             if let Ok(svg_str) = std::str::from_utf8(&bytes) {
-                return self.embed_svg(svg_str, alt, max_px_w, 2.0, alloc_rid);
+                return self.embed_svg_sized(
+                    svg_str,
+                    alt,
+                    effective_max_w,
+                    want_px_w,
+                    want_px_h,
+                    2.0,
+                    alloc_rid,
+                );
             }
         }
 
@@ -147,15 +172,12 @@ impl MediaRegistry {
             target,
             external: false,
         });
-        // 指定了显示宽度时按它等比缩放（放大也照办，和编辑器里看到的一致），再按容器宽度限宽
-        let (w, h) = match want_px_w {
-            Some(want) if want > 0.0 => {
-                let want = f64::from(want.min(max_px_w));
-                (want, f64::from(h) * want / f64::from(w.max(1)))
-            }
-            _ => (f64::from(w), f64::from(h)),
-        };
-        let (cx_emu, cy_emu) = clamp_image_emu(w, h, max_px_w);
+        // 2× 高清缓存图（如 shields.io SVG 徽章、WebView2 SVG 光栅图）保留其 1× 逻辑显示尺寸
+        let (nat_w, nat_h) = logical_hint
+            .map(|(lw, lh)| (f64::from(lw), f64::from(lh)))
+            .unwrap_or((f64::from(w), f64::from(h)));
+        let (disp_w, disp_h) = resolve_display_dims(nat_w, nat_h, want_px_w, want_px_h, effective_max_w);
+        let (cx_emu, cy_emu) = clamp_image_emu(disp_w, disp_h, effective_max_w);
         Some(self.drawing_xml(&rid, None, cx_emu, cy_emu, alt))
     }
 
@@ -214,6 +236,37 @@ fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+fn resolve_display_dims(
+    natural_w: f64,
+    natural_h: f64,
+    want_w: Option<f32>,
+    want_h: Option<f32>,
+    max_px_w: f32,
+) -> (f64, f64) {
+    let nw = natural_w.max(1.0);
+    let nh = natural_h.max(1.0);
+    let aspect = nw / nh;
+    let max_w = f64::from(max_px_w.max(16.0));
+    let (mut w, mut h) = match (want_w.filter(|v| *v > 0.0), want_h.filter(|v| *v > 0.0)) {
+        (Some(ww), Some(hh)) => (f64::from(ww), f64::from(hh)),
+        (Some(ww), None) => {
+            let w = f64::from(ww);
+            (w, (w / aspect).max(1.0))
+        }
+        (None, Some(hh)) => {
+            let h = f64::from(hh);
+            ((h * aspect).max(1.0), h)
+        }
+        (None, None) => (nw, nh),
+    };
+    if w > max_w {
+        let ratio = max_w / w;
+        w = max_w;
+        h = (h * ratio).max(1.0);
+    }
+    (w, h)
+}
+
 fn clamp_image_emu(w_px: f64, h_px: f64, max_px_w: f32) -> (i64, i64) {
     let w_px = w_px.max(1.0);
     let h_px = h_px.max(1.0);
@@ -233,7 +286,10 @@ fn clamp_image_emu(w_px: f64, h_px: f64, max_px_w: f32) -> (i64, i64) {
     (cx.max(9525), cy.max(9525))
 }
 
-fn load_image_source(raw_src: &str, base_dir: Option<&Path>) -> Option<(Vec<u8>, Option<String>)> {
+fn load_image_source(
+    raw_src: &str,
+    base_dir: Option<&Path>,
+) -> Option<(Vec<u8>, Option<String>, Option<(f32, f32)>)> {
     let trimmed = raw_src.trim();
     if let Some(rest) = trimmed.strip_prefix("data:") {
         let (meta, payload) = rest.split_once(',')?;
@@ -250,7 +306,7 @@ fn load_image_source(raw_src: &str, base_dir: Option<&Path>) -> Option<(Vec<u8>,
             Some("png".to_string())
         };
         let bytes = base64_decode(payload)?;
-        return Some((bytes, ext));
+        return Some((bytes, ext, None));
     }
 
     if let Some(path) = image_cache::resolve_local_image_path(trimmed, base_dir) {
@@ -261,14 +317,32 @@ fn load_image_source(raw_src: &str, base_dir: Option<&Path>) -> Option<(Vec<u8>,
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(str::to_ascii_lowercase);
-            return Some((bytes, ext));
+            return Some((bytes, ext, None));
         }
     }
 
-    // 远端图片如果编辑器已缓存过，直接转为 PNG 内嵌（离线导出也不丢图）
+    // 远端图片如果编辑器已缓存过，直接转为 PNG 并保留逻辑尺寸（避免 2× SVG 徽章在 Word 里放大两倍）
     if let Some(cached) = image_cache::get_cached_image(trimmed, base_dir) {
         if let Ok(png) = cached.to_png() {
-            return Some((png, Some("png".to_string())));
+            return Some((
+                png,
+                Some("png".to_string()),
+                Some((cached.logical_width, cached.logical_height)),
+            ));
+        }
+    }
+
+    // 离屏远端图（如未滚动到的 Star History 或 shields.io 徽章）：导出在后台线程执行，按需读取磁盘缓存/拉取
+    #[cfg(not(test))]
+    if image_cache::is_remote_uri(&image_cache::normalize_uri(trimmed)) {
+        if let Ok(cached) = image_cache::load_image_blocking(trimmed, base_dir) {
+            if let Ok(png) = cached.to_png() {
+                return Some((
+                    png,
+                    Some("png".to_string()),
+                    Some((cached.logical_width, cached.logical_height)),
+                ));
+            }
         }
     }
     None

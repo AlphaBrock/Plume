@@ -23,6 +23,7 @@ fn push_exported_notification(path: PathBuf, window: &mut Window, cx: &mut App) 
     window.push_notification(
         Notification::new()
             .with_type(NotificationType::Success)
+            .items_center()
             .title(title)
             .content(move |_, _, cx| {
                 div()
@@ -35,9 +36,9 @@ fn push_exported_notification(path: PathBuf, window: &mut Window, cx: &mut App) 
             .cursor_pointer()
             .action(move |_, _, cx| {
                 let p = btn_path.clone();
-                Button::new(btn_id.clone())
+                action_button(btn_id.clone())
                     .outline()
-                    .icon(Icon::default().path("icons/folder-open.svg"))
+                    .icon(lucide_icon("icons/folder-open.svg"))
                     .label(action_label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
@@ -603,17 +604,13 @@ impl MarkdownWorkspace {
                     cx,
                 );
             });
-            let html = cx
+            let (html, headings) = cx
                 .background_spawn(async move {
-                    export::render_standalone_html(
-                        &title,
-                        &md,
-                        false,
-                        base_dir.as_deref(),
-                    )
+                    export::render_pdf_html(&title, &md, base_dir.as_deref())
                 })
                 .await;
-            let pdf_res = crate::export::printing::export_pdf(html, path.clone(), cx).await;
+            let pdf_res =
+                crate::export::printing::export_pdf(html, headings, path.clone(), cx).await;
             let _ = this.update_in(cx, |_this, window, cx| {
                 window.remove_notification::<PdfExportProgressNotice>(cx);
                 let locale = Self::locale(cx);

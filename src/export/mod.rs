@@ -2,4 +2,5 @@
 
 pub mod docx;
 pub mod html;
+pub mod pdf_outline;
 pub mod printing;

@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 use gpui_kit::AsyncApp;
 
+use super::html::ExportHeading;
+
 #[derive(Clone, Debug)]
 pub enum PdfError {
     MissingRuntime,
@@ -14,19 +16,21 @@ pub enum PdfError {
     Failed(String),
 }
 
-/// 将独立 HTML 页面按 A4 版式静默导出到 `output_path`（Windows 使用离屏 WebView2 `PrintToPdf`）。
+/// 将独立 HTML 页面按 A4 版式静默导出到 `output_path`（Windows 使用离屏 WebView2 `PrintToPdf`），
+/// 并在生成后注入原生 PDF `/Outlines` 嵌套书签目录树（H1–H6）。
 pub async fn export_pdf(
     html: String,
+    headings: Vec<ExportHeading>,
     output_path: PathBuf,
     cx: &mut AsyncApp,
 ) -> Result<(), PdfError> {
     #[cfg(target_os = "windows")]
     {
-        wv2::export_pdf(html, output_path, cx).await
+        wv2::export_pdf(html, headings, output_path, cx).await
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (html, output_path, cx);
+        let _ = (html, headings, output_path, cx);
         Err(PdfError::Failed("PDF export requires Windows WebView2".into()))
     }
 }
@@ -288,6 +292,7 @@ pub(crate) mod wv2 {
 
     pub(super) async fn export_pdf(
         html: String,
+        headings: Vec<super::ExportHeading>,
         output_path: PathBuf,
         cx: &mut AsyncApp,
     ) -> Result<(), PdfError> {
@@ -370,7 +375,24 @@ pub(crate) mod wv2 {
         }
 
         match wait_oneshot(done_rx, Some(PRINT_TIMEOUT), cx).await {
-            Some(true) if output_path.is_file() => Ok(()),
+            Some(true) if output_path.is_file() => {
+                if !headings.is_empty() {
+                    let pdf_path = output_path.clone();
+                    let _ = cx
+                        .background_executor()
+                        .spawn(async move {
+                            if let Ok(raw) = std::fs::read(&pdf_path) {
+                                if let Ok(Some(with_outlines)) =
+                                    crate::export::pdf_outline::inject_pdf_outlines(&raw, &headings)
+                                {
+                                    let _ = std::fs::write(&pdf_path, with_outlines);
+                                }
+                            }
+                        })
+                        .await;
+                }
+                Ok(())
+            }
             Some(_) => Err(PdfError::Failed("PrintToPdf failed".into())),
             None => Err(PdfError::Timeout),
         }

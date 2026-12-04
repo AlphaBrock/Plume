@@ -467,4 +467,46 @@ mod tests {
         assert!(doc.contains(&format!("<w:tblW w:w=\"{}\" w:type=\"dxa\"/><w:tblInd w:w=\"420\" w:type=\"dxa\"/>", content - 420)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn html_blocks_export_headings_links_and_multi_images_to_docx() {
+        let dir = std::env::temp_dir().join(format!("md-docx-htmlblk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg_a = r##"<svg xmlns="http://www.w3.org/2000/svg" width="232" height="64"><rect width="232" height="64" fill="#111"/></svg>"##;
+        let svg_b = r##"<svg xmlns="http://www.w3.org/2000/svg" width="232" height="64"><rect width="232" height="64" fill="#06c"/></svg>"##;
+        std::fs::write(dir.join("btn-a.svg"), svg_a).unwrap();
+        std::fs::write(dir.join("btn-b.svg"), svg_b).unwrap();
+        let md = r##"<h1 align="center">Quiet</h1>
+
+<p align="center">
+  <b>Fast, quiet notes.</b><br>
+  Built with Rust + GPUI.
+</p>
+
+<p align="center">
+  <a href="https://example.com">Website</a> · <a href="#features">Features</a>
+</p>
+
+<p align="center">
+  <a href="https://example.com/mac"><img src="btn-a.svg" height="56" alt="macOS"></a>
+  &nbsp;
+  <a href="https://example.com/win"><img src="btn-b.svg" height="56" alt="Windows"></a>
+</p>
+
+## Features
+"##;
+        let bytes = render_docx("Quiet", md, Some(&dir), &DocxPreloaded::default()).unwrap();
+        let files = unzip_and_verify(&bytes);
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        let rels = String::from_utf8(files["word/_rels/document.xml.rels"].clone()).unwrap();
+        assert!(doc.contains("Heading1") && doc.contains("Quiet"), "HTML h1 heading exported");
+        assert!(doc.contains("Fast, quiet notes."), "HTML bold tagline exported");
+        assert!(doc.contains("Built with Rust + GPUI."), "HTML second line after <br> exported");
+        assert!(doc.contains("<w:br/>"), "HTML <br> exported");
+        assert!(doc.contains("Website") && rels.contains("https://example.com"), "HTML external link exported");
+        assert!(doc.contains("<w:hyperlink w:anchor=\"_Toc_2\""), "HTML #anchor link jumps to heading bookmark");
+        let drawing_count = doc.matches("<w:drawing>").count();
+        assert_eq!(drawing_count, 2, "both side-by-side HTML images exported, got {drawing_count}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

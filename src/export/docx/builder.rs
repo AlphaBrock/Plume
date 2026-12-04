@@ -18,6 +18,9 @@ use std::path::Path;
 use markdown::mdast::{AlignKind, Blockquote, Code, Heading, List, ListItem, Node, Table};
 
 use crate::markdown::highlight;
+use crate::markdown::html_ast::{
+    self, HtmlAlign, HtmlBlock, HtmlDim, HtmlImg, HtmlInline, HtmlTableCell, HtmlTextStyle,
+};
 use crate::markdown::inline::{self, Kind as InlineKind};
 use crate::markdown::lang;
 use crate::media::mermaid_engine;
@@ -203,6 +206,10 @@ impl<'a> DocxBuilder<'a> {
                     bookmark: format!("_Toc_{idx}"),
                 });
             }
+            Node::Html(h) => {
+                let parsed = html_ast::parse_html_block(&h.value);
+                self.prescan_html_headings(&parsed);
+            }
             Node::Definition(def) => {
                 self.link_defs
                     .insert(def.identifier.to_ascii_lowercase(), def.url.clone());
@@ -216,6 +223,33 @@ impl<'a> DocxBuilder<'a> {
         if let Some(children) = node.children() {
             for ch in children {
                 self.prescan(ch);
+            }
+        }
+    }
+
+    fn prescan_html_headings(&mut self, blocks: &[HtmlBlock]) {
+        for block in blocks {
+            match block {
+                HtmlBlock::Heading { level, inlines, .. } => {
+                    let title = html_inlines_plain_text(inlines).trim().to_string();
+                    let idx = self.headings.len() + 1;
+                    let slug = crate::export::html::slugify(&title, &mut self.used_slugs);
+                    self.headings.push(HeadingEntry {
+                        depth: (*level).clamp(1, 6),
+                        title,
+                        slug,
+                        bookmark: format!("_Toc_{idx}"),
+                    });
+                }
+                HtmlBlock::Container { children, .. }
+                | HtmlBlock::Blockquote { children }
+                | HtmlBlock::Details { children, .. } => self.prescan_html_headings(children),
+                HtmlBlock::List { items, .. } => {
+                    for item in items {
+                        self.prescan_html_headings(item);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -823,47 +857,351 @@ impl<'a> DocxBuilder<'a> {
 
     fn emit_html_block(&mut self, html: &str, out: &mut String) {
         let lower = html.to_ascii_lowercase();
-        if let Some(src) = extract_html_attr(html, "src") {
-            if lower.contains("<img") {
-                let alt = extract_html_attr(html, "alt").unwrap_or_default();
-                let max_px = self.image_max_px;
-                let want_px = html_img_width(html, max_px);
-                let mut new_rels = Vec::new();
-                let mut alloc = |mut r: DocRelationship| {
-                    let id = format!("rId{}", self.next_rid);
-                    self.next_rid += 1;
-                    r.id = id.clone();
-                    new_rels.push(r);
-                    id
-                };
-                if let Some(drawing) =
-                    self.media
-                        .embed_image_src(&src, &alt, self.base_dir, max_px, want_px, &mut alloc)
-                {
-                    self.rels.extend(new_rels);
-                    let ind = self.ind_xml();
-                    let _ = writeln!(
-                        out,
-                        "<w:p><w:pPr><w:spacing w:before=\"80\" w:after=\"80\"/>{ind}<w:jc w:val=\"center\"/></w:pPr><w:r>{drawing}</w:r></w:p>"
-                    );
-                    return;
-                }
-            } else if lower.contains("<video") {
+        if lower.contains("<video") {
+            if let Some(src) = extract_html_attr(html, "src") {
                 let label = format!("🎬 [Video: {src}]");
                 let ind = self.ind_xml();
-                let _ = write!(out, "<w:p><w:pPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F4F6\"/>{ind}</w:pPr>");
+                let _ = write!(
+                    out,
+                    "<w:p><w:pPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F4F6\"/>{ind}</w:pPr>"
+                );
                 write_text_run(out, "<w:color w:val=\"57606A\"/>", &label);
                 out.push_str("</w:p>\n");
                 return;
             }
         }
-        if lower.contains("<hr") {
-            let ind = self.ind_xml();
-            let _ = writeln!(
-                out,
-                "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"D0D7DE\"/></w:pBdr>{ind}</w:pPr></w:p>"
-            );
+        let parsed = html_ast::parse_html_block(html);
+        if !html_ast::has_visible_content(&parsed) {
+            return;
         }
+        self.emit_html_blocks(&parsed, false, out);
+    }
+
+    fn emit_html_blocks(&mut self, blocks: &[HtmlBlock], in_quote: bool, out: &mut String) {
+        for block in blocks {
+            match block {
+                HtmlBlock::Heading {
+                    level,
+                    align,
+                    inlines,
+                } => {
+                    let lv = (*level).clamp(1, 6);
+                    let bookmark = self
+                        .headings
+                        .get(self.heading_cursor)
+                        .map(|e| e.bookmark.clone())
+                        .unwrap_or_else(|| format!("_Toc_{}", self.heading_cursor + 1));
+                    self.heading_cursor += 1;
+                    let bm_id = self.alloc_bookmark_id();
+                    let jc = html_align_jc(*align);
+                    let _ = write!(
+                        out,
+                        "<w:p><w:pPr><w:pStyle w:val=\"Heading{lv}\"/>{jc}</w:pPr><w:bookmarkStart w:id=\"{bm_id}\" w:name=\"{bookmark}\"/>"
+                    );
+                    self.emit_html_inlines(inlines, RunStyle::default(), out);
+                    let _ = writeln!(out, "<w:bookmarkEnd w:id=\"{bm_id}\"/></w:p>");
+                }
+                HtmlBlock::Paragraph { align, inlines } => {
+                    let ind = self.ind_xml();
+                    let jc = html_align_jc(*align);
+                    let ppr = if in_quote {
+                        format!("<w:pStyle w:val=\"Quote\"/>{jc}")
+                    } else {
+                        format!("<w:spacing w:before=\"60\" w:after=\"100\"/>{ind}{jc}")
+                    };
+                    let _ = write!(out, "<w:p><w:pPr>{ppr}</w:pPr>");
+                    self.emit_html_inlines(inlines, RunStyle::default(), out);
+                    out.push_str("</w:p>\n");
+                }
+                HtmlBlock::Container { children, .. } => {
+                    self.emit_html_blocks(children, in_quote, out);
+                }
+                HtmlBlock::Blockquote { children } => {
+                    self.emit_html_blocks(children, true, out);
+                }
+                HtmlBlock::Details {
+                    summary, children, ..
+                } => {
+                    if !summary.is_empty() {
+                        let ind = self.ind_xml();
+                        let _ = write!(
+                            out,
+                            "<w:p><w:pPr><w:spacing w:before=\"80\" w:after=\"60\"/>{ind}</w:pPr>"
+                        );
+                        write_text_run(out, "<w:b/><w:bCs/><w:color w:val=\"374151\"/>", "▸ ");
+                        self.emit_html_inlines(
+                            summary,
+                            RunStyle {
+                                bold: true,
+                                ..RunStyle::default()
+                            },
+                            out,
+                        );
+                        out.push_str("</w:p>\n");
+                    }
+                    if !children.is_empty() {
+                        let prev_ind = self.block_indent_dxa;
+                        self.block_indent_dxa += 360;
+                        self.emit_html_blocks(children, in_quote, out);
+                        self.block_indent_dxa = prev_ind;
+                    }
+                }
+                HtmlBlock::List { ordered, items } => {
+                    for (ix, item_blocks) in items.iter().enumerate() {
+                        let prefix = if *ordered {
+                            format!("{}. ", ix + 1)
+                        } else {
+                            "• ".to_string()
+                        };
+                        let prev_ind = self.block_indent_dxa;
+                        self.block_indent_dxa += 360;
+                        let ind = self.ind_xml();
+                        if let Some(HtmlBlock::Paragraph { align, inlines }) = item_blocks.first() {
+                            let jc = html_align_jc(*align);
+                            let _ = write!(
+                                out,
+                                "<w:p><w:pPr><w:spacing w:before=\"20\" w:after=\"40\"/>{ind}{jc}</w:pPr>"
+                            );
+                            write_text_run(out, "<w:color w:val=\"4B5563\"/>", &prefix);
+                            self.emit_html_inlines(inlines, RunStyle::default(), out);
+                            out.push_str("</w:p>\n");
+                            if item_blocks.len() > 1 {
+                                self.emit_html_blocks(&item_blocks[1..], in_quote, out);
+                            }
+                        } else {
+                            self.emit_html_blocks(item_blocks, in_quote, out);
+                        }
+                        self.block_indent_dxa = prev_ind;
+                    }
+                }
+                HtmlBlock::Table { rows } => {
+                    self.emit_html_table(rows, out);
+                }
+                HtmlBlock::Pre { code } => {
+                    let ind = self.ind_xml();
+                    let _ = write!(
+                        out,
+                        "<w:p><w:pPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F6F8FA\"/><w:spacing w:before=\"80\" w:after=\"100\"/>{ind}</w:pPr>"
+                    );
+                    let mut rpr = String::new();
+                    write_rfonts(&mut rpr, "Consolas", "Microsoft YaHei");
+                    rpr.push_str("<w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/>");
+                    for (li, line) in code.lines().enumerate() {
+                        if li > 0 {
+                            out.push_str("<w:r><w:br/></w:r>");
+                        }
+                        write_text_run(out, &rpr, line);
+                    }
+                    out.push_str("</w:p>\n");
+                }
+                HtmlBlock::HorizontalRule => {
+                    let ind = self.ind_xml();
+                    let _ = writeln!(
+                        out,
+                        "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"D0D7DE\"/></w:pBdr><w:spacing w:before=\"120\" w:after=\"160\"/>{ind}</w:pPr></w:p>"
+                    );
+                }
+            }
+        }
+    }
+
+    fn emit_html_inlines(&mut self, inlines: &[HtmlInline], base: RunStyle, out: &mut String) {
+        let img_count = inlines
+            .iter()
+            .filter(|it| matches!(it, HtmlInline::Image { .. }))
+            .count();
+        // A4 版心约 602px（约编辑区 704px 的 0.855×）：多图并排（如 6 枚徽章或 3 枚下载按钮）按 0.85 轻缩，避免末项折到孤立第二行
+        let multi_img_scale = if img_count >= 2 { 0.85f32 } else { 1.0f32 };
+
+        let mut prev_was_img = false;
+        for item in inlines {
+            match item {
+                HtmlInline::Break => {
+                    out.push_str("<w:r><w:br/></w:r>");
+                    prev_was_img = false;
+                }
+                HtmlInline::Text { text, style } => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    // 多图行里的空白分隔保留柔和空格，让并排徽章/按钮在 Word 里间隔美观不贴死
+                    if img_count >= 2 && text.chars().all(|c| c == ' ' || c == '\u{00A0}') {
+                        let spaces = if text.contains('\u{00A0}') { "  " } else { " " };
+                        write_text_run(out, "", spaces);
+                        prev_was_img = false;
+                        continue;
+                    }
+                    let run_style = merge_html_run_style(base, style);
+                    if let Some(href) = style.link.as_deref() {
+                        self.emit_html_linked_run(href, run_style, out, |out, st| {
+                            write_text_run(out, &st.to_rpr_inner(), text);
+                        });
+                    } else {
+                        write_text_run(out, &run_style.to_rpr_inner(), text);
+                    }
+                    prev_was_img = false;
+                }
+                HtmlInline::Image { img, link } => {
+                    if prev_was_img {
+                        write_text_run(out, "", " ");
+                    }
+                    let src = img.effective_src(false).to_string();
+                    let (want_w, want_h) = html_img_target_dims(img, self.image_max_px, multi_img_scale);
+                    if let Some(href) = link.as_deref() {
+                        let alt = img.alt.clone();
+                        self.emit_html_linked_image(href, &src, &alt, want_w, want_h, out);
+                    } else {
+                        self.emit_inline_image_sized(&src, &img.alt, want_w, want_h, out);
+                    }
+                    prev_was_img = true;
+                }
+            }
+        }
+    }
+
+    fn emit_html_linked_run(
+        &mut self,
+        url: &str,
+        style: RunStyle,
+        out: &mut String,
+        emit_inner: impl FnOnce(&mut String, RunStyle),
+    ) {
+        let trimmed = url.trim();
+        let link_style = RunStyle {
+            underline: true,
+            color: Some("2563EB"),
+            ..style
+        };
+        if let Some(anchor) = trimmed.strip_prefix('#') {
+            if let Some(bookmark) = self.heading_bookmark_for(anchor) {
+                let safe_anchor = xml_escape(&bookmark);
+                let _ = write!(out, "<w:hyperlink w:anchor=\"{safe_anchor}\" w:history=\"1\">");
+                emit_inner(out, link_style);
+                out.push_str("</w:hyperlink>");
+            } else {
+                emit_inner(out, link_style);
+            }
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let is_external = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:");
+        if !is_external {
+            // 相对路径（如 README.md / CONTRIBUTING.md）在独立 Word 中无法直接跳文件，保留链接视觉样式且不产生无效损坏关系
+            emit_inner(out, link_style);
+            return;
+        }
+        let rid = self.add_rel(DocRelationship {
+            id: String::new(),
+            rel_type: REL_HYPERLINK,
+            target: trimmed.to_string(),
+            external: true,
+        });
+        let _ = write!(out, "<w:hyperlink r:id=\"{rid}\" w:history=\"1\">");
+        emit_inner(out, link_style);
+        out.push_str("</w:hyperlink>");
+    }
+
+    fn emit_html_linked_image(
+        &mut self,
+        url: &str,
+        src: &str,
+        alt: &str,
+        want_w: Option<f32>,
+        want_h: Option<f32>,
+        out: &mut String,
+    ) {
+        let trimmed = url.trim();
+        if let Some(anchor) = trimmed.strip_prefix('#') {
+            if let Some(bookmark) = self.heading_bookmark_for(anchor) {
+                let safe_anchor = xml_escape(&bookmark);
+                let _ = write!(out, "<w:hyperlink w:anchor=\"{safe_anchor}\" w:history=\"1\">");
+                self.emit_inline_image_sized(src, alt, want_w, want_h, out);
+                out.push_str("</w:hyperlink>");
+                return;
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:")
+        {
+            let rid = self.add_rel(DocRelationship {
+                id: String::new(),
+                rel_type: REL_HYPERLINK,
+                target: trimmed.to_string(),
+                external: true,
+            });
+            let _ = write!(out, "<w:hyperlink r:id=\"{rid}\" w:history=\"1\">");
+            self.emit_inline_image_sized(src, alt, want_w, want_h, out);
+            out.push_str("</w:hyperlink>");
+            return;
+        }
+        self.emit_inline_image_sized(src, alt, want_w, want_h, out);
+    }
+
+    fn emit_html_table(&mut self, rows: &[Vec<HtmlTableCell>], out: &mut String) {
+        let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if col_count == 0 {
+            return;
+        }
+        let tbl_w = self.block_w();
+        let col_w = (tbl_w / col_count as u32).max(600);
+        let tbl_ind = self.tbl_ind_xml();
+        let _ = write!(
+            out,
+            "<w:tbl><w:tblPr><w:tblW w:w=\"{tbl_w}\" w:type=\"dxa\"/>{tbl_ind}\
+             <w:tblBorders>\
+               <w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D0D7DE\"/>\
+               <w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D0D7DE\"/>\
+               <w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D0D7DE\"/>\
+               <w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D0D7DE\"/>\
+               <w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
+               <w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
+             </w:tblBorders>\
+             <w:tblCellMar><w:top w:w=\"80\" w:type=\"dxa\"/><w:bottom w:w=\"80\" w:type=\"dxa\"/><w:left w:w=\"120\" w:type=\"dxa\"/><w:right w:w=\"120\" w:type=\"dxa\"/></w:tblCellMar>\
+             </w:tblPr><w:tblGrid>"
+        );
+        for _ in 0..col_count {
+            let _ = write!(out, "<w:gridCol w:w=\"{col_w}\"/>");
+        }
+        out.push_str("</w:tblGrid>");
+
+        let prev_max_px = self.image_max_px;
+        self.image_max_px = ((col_w.saturating_sub(240)) as f32 / 15.0).max(48.0);
+        for row in rows {
+            let is_header = row.iter().all(|c| c.header);
+            out.push_str("<w:tr><w:trPr><w:cantSplit/>");
+            if is_header {
+                out.push_str("<w:tblHeader/>");
+            }
+            out.push_str("</w:trPr>");
+            for c_idx in 0..col_count {
+                let cell = row.get(c_idx);
+                let shd = if cell.is_some_and(|c| c.header) {
+                    "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F4F6\"/>"
+                } else {
+                    ""
+                };
+                let jc = cell.map_or("", |c| html_align_jc(c.align));
+                let _ = write!(
+                    out,
+                    "<w:tc><w:tcPr><w:tcW w:w=\"{col_w}\" w:type=\"dxa\"/>{shd}</w:tcPr><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/>{jc}</w:pPr>"
+                );
+                if let Some(c) = cell {
+                    let st = RunStyle {
+                        bold: c.header,
+                        ..RunStyle::default()
+                    };
+                    self.emit_html_inlines(&c.inlines, st, out);
+                }
+                out.push_str("</w:p></w:tc>");
+            }
+            out.push_str("</w:tr>");
+        }
+        self.image_max_px = prev_max_px;
+        out.push_str("</w:tbl>\n");
     }
 
     fn emit_paragraph(
@@ -1082,6 +1420,17 @@ impl<'a> DocxBuilder<'a> {
     }
 
     fn emit_inline_image(&mut self, src: &str, alt: &str, want_px: Option<f32>, out: &mut String) {
+        self.emit_inline_image_sized(src, alt, want_px, None, out);
+    }
+
+    fn emit_inline_image_sized(
+        &mut self,
+        src: &str,
+        alt: &str,
+        want_px_w: Option<f32>,
+        want_px_h: Option<f32>,
+        out: &mut String,
+    ) {
         let in_fn = self.in_footnote;
         let max_px = self.image_max_px;
         let next_id_ref = if in_fn {
@@ -1097,7 +1446,15 @@ impl<'a> DocxBuilder<'a> {
             new_rels.push(r);
             id
         };
-        if let Some(drawing) = self.media.embed_image_src(src, alt, self.base_dir, max_px, want_px, &mut alloc) {
+        if let Some(drawing) = self.media.embed_image_src_sized(
+            src,
+            alt,
+            self.base_dir,
+            max_px,
+            want_px_w,
+            want_px_h,
+            &mut alloc,
+        ) {
             if in_fn {
                 self.footnote_rels.extend(new_rels);
             } else {
@@ -1153,6 +1510,57 @@ impl<'a> DocxBuilder<'a> {
             "<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteReference w:id=\"{id}\"/></w:r>"
         );
     }
+}
+
+fn html_align_jc(align: HtmlAlign) -> &'static str {
+    match align {
+        HtmlAlign::Left => "",
+        HtmlAlign::Center => "<w:jc w:val=\"center\"/>",
+        HtmlAlign::Right => "<w:jc w:val=\"right\"/>",
+    }
+}
+
+fn html_inlines_plain_text(inlines: &[HtmlInline]) -> String {
+    let mut out = String::new();
+    for it in inlines {
+        match it {
+            HtmlInline::Text { text, .. } => out.push_str(text),
+            HtmlInline::Image { img, .. } => out.push_str(&img.alt),
+            HtmlInline::Break => out.push(' '),
+        }
+    }
+    out
+}
+
+fn merge_html_run_style(base: RunStyle, st: &HtmlTextStyle) -> RunStyle {
+    RunStyle {
+        bold: base.bold || st.bold,
+        italic: base.italic || st.italic,
+        strike: base.strike || st.strike,
+        underline: base.underline || st.underline,
+        highlight_bg: if st.mark { Some("FEF08A") } else { base.highlight_bg },
+        sup: base.sup || st.sup,
+        sub: base.sub || st.sub,
+        inline_code: base.inline_code || st.code,
+        kbd: base.kbd || st.kbd,
+        color: base.color,
+    }
+}
+
+fn html_img_target_dims(
+    img: &HtmlImg,
+    max_px: f32,
+    multi_img_scale: f32,
+) -> (Option<f32>, Option<f32>) {
+    let w = img.width.map(|d| match d {
+        HtmlDim::Px(v) => v * multi_img_scale,
+        HtmlDim::Percent(p) => max_px * (p / 100.0),
+    });
+    let h = img.height.map(|d| match d {
+        HtmlDim::Px(v) => v * multi_img_scale,
+        HtmlDim::Percent(p) => max_px * (p / 100.0),
+    });
+    (w, h)
 }
 
 fn alert_hex_colors(kind: AlertKind) -> (&'static str, &'static str) {
