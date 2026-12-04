@@ -183,6 +183,8 @@ impl MarkdownWorkspace {
         self.stop_inline_video();
         self.editing_video_id = None;
         self.editing_mermaid_id = None;
+        self.editing_html_id = None;
+        self.collapsed_block_heights.borrow_mut().clear();
         self.editing_footnote_def = None;
         self.selected_image = None;
         self.last_recovery_rev = None;

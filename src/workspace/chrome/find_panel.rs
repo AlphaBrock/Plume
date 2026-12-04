@@ -46,6 +46,10 @@ impl MarkdownWorkspace {
 
     pub(in crate::workspace) fn jump_to_current_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(hit) = self.search_hits.get(self.current_hit).cloned() {
+            self.editing_html_id = match self.doc.blocks.get(hit.addr.block_index()) {
+                Some(RichBlock::HtmlBlock { id, .. }) => Some(*id),
+                _ => None,
+            };
             self.cursor_leaf = Some(hit.addr);
             self.anchor_leaf = None;
             self.cursor_anchor = hit.byte_range.start;

@@ -78,6 +78,21 @@ impl RichText {
         }
     }
 
+    pub fn reveal_offset(&self) -> Option<usize> {
+        self.reveal
+    }
+
+    /// 判断选区源码范围 `[lo, hi]` 是否完全落在此前由 `prev_rev` 展开的某个行内语法元素内
+    /// （如 `<sub>`、`<sup>`、行内公式、脚注、粗体、链接等），用于在双击选词/拖选时保持展开态不回缩。
+    pub fn selection_inside_revealed_elem(&self, prev_rev: usize, lo: usize, hi: usize) -> bool {
+        self.view().elems.iter().any(|e| {
+            e.src.start <= prev_rev
+                && prev_rev <= e.src.end
+                && e.src.start <= lo
+                && hi <= e.src.end
+        })
+    }
+
     pub fn set_defs(&mut self, defs: &Arc<str>) {
         if *self.defs != **defs {
             self.defs = defs.clone();

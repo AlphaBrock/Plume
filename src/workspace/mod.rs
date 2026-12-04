@@ -369,6 +369,10 @@ pub struct MarkdownWorkspace {
 
     /// 展开源码抽屉的 Mermaid 块 ID 及编辑器。
     editing_mermaid_id: Option<u64>,
+    /// 当前显式点击展开源码编辑态的 HTML 块 ID（默认打开文档为 `None`，不自动展开首块 HTML 源码）
+    editing_html_id: Option<u64>,
+    /// 记录 HTML/公式块收起态（WYSIWYG 预览）实测高度，回缩时同步补偿滚动偏移以锁定视口锚点
+    collapsed_block_heights: Rc<RefCell<HashMap<u64, f32>>>,
     mermaid_input: Entity<TextareaState>,
     /// 光标正在正文行内编辑脚注引用 `[^label]` 时绑定的目标脚注定义 `(叶子, 定义块ID, 最近同步的标签)`，
     /// 保证在正文连续一次、二次、多次更新引用值时实时同步目标脚注定义。
@@ -392,6 +396,8 @@ pub struct MarkdownWorkspace {
     code_lang_input: Entity<InputState>,
     /// 已折叠隐藏代码主体的代码块 ID 集合。
     collapsed_code_blocks: HashSet<u64>,
+    /// HTML `<details>` 块展开/收起交互状态（按 `(block_id, details_index)` 存储）
+    html_details_open: HashMap<(u64, usize), bool>,
     /// 选中图片的编辑面板（点击图片原子时展示）。
     selected_image: Option<(LeafAddr, usize)>,
     image_url_input: Entity<InputState>,

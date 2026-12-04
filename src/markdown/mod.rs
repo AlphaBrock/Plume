@@ -3,6 +3,7 @@
 pub mod blocks;
 pub mod emoji;
 pub mod highlight;
+pub mod html_ast;
 pub mod inline;
 pub mod lang;
 pub mod richtext;

@@ -21,6 +21,17 @@ impl RichDoc {
         insert_at
     }
 
+    pub fn insert_block_before(&mut self, index: usize, block: RichBlock) -> usize {
+        self.push_undo();
+        let insert_at = index.min(self.blocks.len());
+        self.blocks.insert(insert_at, block);
+        if insert_at + 1 < self.blocks.len() {
+            self.inherit_nest(insert_at + 1, insert_at);
+        }
+        self.dirty = true;
+        insert_at
+    }
+
     fn place_block_at_or_after(&mut self, index: usize, block: RichBlock) -> usize {
         if let Some(RichBlock::Paragraph { id: old_id, content }) = self.blocks.get(index) {
             if content.is_empty() {
@@ -458,6 +469,7 @@ impl RichDoc {
     }
 
     /// 将目录块转为可编辑的 `[TOC]` 段落（保留块 ID 与嵌套信息，支持撤销）。
+    #[cfg(test)]
     pub fn edit_toc_as_paragraph(&mut self, index: usize) -> Option<(LeafAddr, usize)> {
         let block = self.blocks.get(index)?;
         if !matches!(block, RichBlock::Toc { .. }) {

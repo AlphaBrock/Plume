@@ -321,6 +321,7 @@ impl MarkdownWorkspace {
         let addr = LeafAddr::Block(target_idx);
         self.selected_image = None;
         self.editing_mermaid_id = None;
+        self.editing_html_id = None;
         self.place_caret(addr, Caret::new(0), false);
         window.focus(&self.focus_handle, cx);
         self.smooth_scroll_to_leaf(addr, window, cx);

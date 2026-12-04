@@ -56,7 +56,6 @@ impl MarkdownWorkspace {
                         .w(px(32.))
                         .h(px(30.))
                         .p_0()
-                        .selected(self.show_home)
                         .tooltip(locale.text("tip_home"))
                         .child(top_icon(
                             "icons/house.svg",

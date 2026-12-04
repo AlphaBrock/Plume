@@ -162,7 +162,85 @@ impl MarkdownWorkspace {
         );
     }
 
+    /// 当光标离开当前展开源码的 HTML 块（或块级公式）导致其回缩为 WYSIWYG 预览时：
+    /// 提前按高度差同步补偿 `scroll_handle` 偏移并更新缓存高度，使当前画面锚点纹丝不动、仅更新滚动条（参考 Typora）。
+    pub(in crate::workspace) fn collapse_expanded_block_keeping_viewport(
+        &mut self,
+        next_block_idx: Option<usize>,
+    ) {
+        let leaving_html = self.editing_html_id.and_then(|hid| {
+            let idx = self.doc.blocks.iter().position(|b| b.id() == hid)?;
+            if next_block_idx == Some(idx) {
+                return None;
+            }
+            Some((idx, hid))
+        });
+        let leaving_math = self.cursor_leaf.and_then(|addr| {
+            let idx = addr.block_index();
+            if next_block_idx == Some(idx) {
+                return None;
+            }
+            let blk = self.doc.blocks.get(idx)?;
+            matches!(blk, RichBlock::MathBlock { .. }).then_some((idx, blk.id()))
+        });
+
+        if leaving_html.is_some() {
+            self.editing_html_id = None;
+        }
+
+        let Some((old_idx, old_id)) = leaving_html.or(leaving_math) else {
+            return;
+        };
+
+        let old_h = self
+            .measured
+            .borrow()
+            .blocks
+            .get(&old_id)
+            .map(|m| m.height);
+        let Some(old_h) = old_h else {
+            return;
+        };
+        let line_h = plugins_md::body_line_height(self.font_size());
+        let collapsed_h = self
+            .collapsed_block_heights
+            .borrow()
+            .get(&old_id)
+            .copied()
+            .or_else(|| {
+                self.doc
+                    .blocks
+                    .get(old_idx)
+                    .map(|b| estimate_block_height(b, line_h))
+            })
+            .unwrap_or(old_h);
+
+        // 先将实测缓存回填为收起态高度：
+        // 1. 离屏块立即同步缩短滚动条总高；
+        // 2. 在屏/虚拟窗口内的块下一帧 planned_tops 与实际高度对齐，避免二次抖动。
+        if let Some(entry) = self.measured.borrow_mut().blocks.get_mut(&old_id) {
+            entry.height = collapsed_h;
+            entry.key.state[0] = false;
+        }
+
+        let cur_off = self.scroll_handle.offset();
+        let scroll_top = -f32::from(cur_off.y);
+        let old_top = self.block_tops.borrow().get(old_idx).copied().unwrap_or(0.0);
+        let is_above_target = next_block_idx.is_some_and(|ni| old_idx < ni);
+        let is_above_viewport = old_top + old_h <= scroll_top + 4.0;
+        if let Some(next_scroll_top) = super::editor_view::compensated_scroll_top_on_collapse(
+            scroll_top,
+            old_h,
+            collapsed_h,
+            is_above_target || is_above_viewport,
+        ) {
+            self.scroll_handle
+                .set_offset(point(cur_off.x, px(-next_scroll_top)));
+        }
+    }
+
     pub(in crate::workspace) fn place_caret(&mut self, addr: LeafAddr, caret: Caret, keep_anchor: bool) {
+        self.collapse_expanded_block_keeping_viewport(Some(addr.block_index()));
         let text = self.doc.leaf_rendered_text(addr);
         let clamped_idx = clamp_str_boundary(&text, caret.index);
         let clamped = Caret {

@@ -358,11 +358,25 @@ pub(super) struct EmojiPickerState {
     pub(super) anchor: Point<Pixels>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InsertEdge {
+    Above,
+    Below,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BlockMenuSub {
-    AddBelow,
-    AddBelowTable,
-    AddBelowCallout,
+    Add(InsertEdge),
+    AddTable(InsertEdge),
+    AddCallout(InsertEdge),
+}
+
+impl BlockMenuSub {
+    pub(super) fn edge(self) -> InsertEdge {
+        match self {
+            Self::Add(e) | Self::AddTable(e) | Self::AddCallout(e) => e,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -535,18 +549,32 @@ pub(super) fn virtualization_disabled() -> bool {
     *DISABLED.get_or_init(|| std::env::var_os("PLUME_NO_VIRTUAL").is_some_and(|v| !v.is_empty()))
 }
 
-/// 块里有没有要异步出图的东西（图片、Mermaid、公式、视频封面）：有的话出图后高度会变。
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// 块里有没有要异步出图的东西（图片、Mermaid、公式、视频封面、含图片/picture 的 HTML 块）：有的话出图后高度会变。
 pub(super) fn block_has_async_content(block: &RichBlock) -> bool {
     if block.video_src().is_some() {
         return true;
     }
     let text_async = |rt: &RichText| {
         let s = rt.src();
-        s.contains("![") || s.contains('$') || s.contains("<img") || s.contains("<IMG")
+        s.contains("![") || s.contains('$') || contains_ascii_ci(s, "<img")
     };
     match block {
         RichBlock::MathBlock { .. } => true,
         RichBlock::CodeBlock { .. } => block.is_mermaid(),
+        RichBlock::HtmlBlock { html, .. } => {
+            contains_ascii_ci(html, "<img")
+                || contains_ascii_ci(html, "<picture")
+                || contains_ascii_ci(html, "<source")
+        }
         RichBlock::Table { headers, rows, .. } => {
             headers.iter().chain(rows.iter().flatten()).any(text_async)
         }
@@ -574,6 +602,15 @@ pub(super) fn estimate_block_height(block: &RichBlock, line_height: f32) -> f32 
             h
         }
         RichBlock::MathBlock { .. } => 80.0,
+        RichBlock::HtmlBlock { html, .. } => {
+            if contains_ascii_ci(html, "100%") && contains_ascii_ci(html, "<img") {
+                360.0
+            } else if contains_ascii_ci(html, "<img") || contains_ascii_ci(html, "<picture") {
+                84.0
+            } else {
+                10.0 + html.lines().count().clamp(1, 6) as f32 * line_height
+            }
+        }
         RichBlock::ThematicBreak { .. } => 28.0,
         _ => {
             if block.rich_text().is_some_and(has_img) {

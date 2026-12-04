@@ -312,19 +312,26 @@ impl MarkdownWorkspace {
             }
             RichBlock::Paragraph { content, .. } if idx > 0 => {
                 if matches!(self.doc.blocks[idx - 1], RichBlock::Toc { .. }) {
-                    self.doc.push_undo();
-                    let toc_id = self.doc.blocks[idx - 1].id();
-                    self.doc.blocks[idx - 1] = RichBlock::Paragraph {
-                        id: toc_id,
-                        content: RichText::plain("[TOC]"),
-                    };
+                    // 删除目录块下方的空白行时仅移除该空白行，保持上方目录块渲染样式不被降级为 `[TOC]` 源码
                     if content.is_empty() {
-                        self.doc.blocks.remove(idx);
+                        let fallback_idx = self.doc.delete_block(idx);
+                        let leaves = self.doc.ordered_leaves();
+                        let target = leaves
+                            .iter()
+                            .rev()
+                            .find(|(_, a)| a.block_index() + 1 < idx)
+                            .map(|(_, a)| (*a, self.doc.leaf_rendered_text(*a).len()))
+                            .or_else(|| {
+                                leaves
+                                    .iter()
+                                    .find(|(_, a)| a.block_index() >= idx - 1)
+                                    .map(|(_, a)| (*a, 0))
+                            })
+                            .unwrap_or((LeafAddr::Block(fallback_idx), 0));
+                        self.place_caret(target.0, Caret::new(target.1), false);
+                        self.schedule_caret_reveal(window, cx);
+                        cx.notify();
                     }
-                    self.doc.dirty = true;
-                    self.place_caret(LeafAddr::Block(idx - 1), Caret::new("[TOC]".len()), false);
-                    self.schedule_caret_reveal(window, cx);
-                    cx.notify();
                 } else if self.doc.blocks[idx - 1].rich_text().is_some() {
                     self.doc.push_undo();
                     let join_offset = self.doc.blocks[idx - 1]

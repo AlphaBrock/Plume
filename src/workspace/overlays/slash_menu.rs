@@ -40,7 +40,7 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn render_callout_submenu(
         &self,
         pal: Palette,
-        after_block: Option<usize>,
+        adjacent_block: Option<(usize, InsertEdge)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let locale = Self::locale(cx);
@@ -70,9 +70,10 @@ impl MarkdownWorkspace {
                     .hover(move |s| s.bg(pal.hover_bg))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(after) = after_block {
-                            this.insert_kind_below_block(
-                                after,
+                        if let Some((anchor_idx, edge)) = adjacent_block {
+                            this.insert_kind_adjacent_to_block(
+                                anchor_idx,
+                                edge,
                                 SlashKind::Alert(ak),
                                 None,
                                 window,
@@ -115,8 +116,15 @@ impl MarkdownWorkspace {
                 .hover(move |s| s.bg(pal.hover_bg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(after) = after_block {
-                        this.insert_kind_below_block(after, SlashKind::AlertEmoji, None, window, cx);
+                    if let Some((anchor_idx, edge)) = adjacent_block {
+                        this.insert_kind_adjacent_to_block(
+                            anchor_idx,
+                            edge,
+                            SlashKind::AlertEmoji,
+                            None,
+                            window,
+                            cx,
+                        );
                     } else {
                         this.execute_slash_kind(SlashKind::AlertEmoji, window, cx);
                     }
@@ -144,7 +152,7 @@ impl MarkdownWorkspace {
         &self,
         pal: Palette,
         hover: Option<(usize, usize)>,
-        after_block: Option<usize>,
+        adjacent_block: Option<(usize, InsertEdge)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let locale = Self::locale(cx);
@@ -174,7 +182,7 @@ impl MarkdownWorkspace {
                         })
                         .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                             if *hovering {
-                                if after_block.is_some() {
+                                if adjacent_block.is_some() {
                                     if let Some(bm) = &mut this.block_menu {
                                         if bm.table_hover != Some((c, r)) {
                                             bm.table_hover = Some((c, r));
@@ -192,9 +200,10 @@ impl MarkdownWorkspace {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let rows = r.max(2);
-                            if let Some(after) = after_block {
-                                this.insert_kind_below_block(
-                                    after,
+                            if let Some((anchor_idx, edge)) = adjacent_block {
+                                this.insert_kind_adjacent_to_block(
+                                    anchor_idx,
+                                    edge,
                                     SlashKind::Table,
                                     Some((c, rows)),
                                     window,
@@ -250,8 +259,15 @@ impl MarkdownWorkspace {
                     .h(px(28.))
                     .label(locale.text("table_custom_size"))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(after) = after_block {
-                            this.insert_kind_below_block(after, SlashKind::Table, None, window, cx);
+                        if let Some((anchor_idx, edge)) = adjacent_block {
+                            this.insert_kind_adjacent_to_block(
+                                anchor_idx,
+                                edge,
+                                SlashKind::Table,
+                                None,
+                                window,
+                                cx,
+                            );
                         } else {
                             this.execute_slash_kind(SlashKind::Table, window, cx);
                         }

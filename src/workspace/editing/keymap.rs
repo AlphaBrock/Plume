@@ -253,11 +253,14 @@ impl MarkdownWorkspace {
                 }
                 if self.selected_image.is_some()
                     || self.editing_mermaid_id.is_some()
+                    || self.editing_html_id.is_some()
                     || self.editing_code_lang_id.is_some()
                     || self.table_resize_block_id.is_some()
                 {
                     self.selected_image = None;
                     self.editing_mermaid_id = None;
+                    self.collapse_expanded_block_keeping_viewport(None);
+                    self.editing_html_id = None;
                     self.editing_code_lang_id = None;
                     self.table_resize_block_id = None;
                     self.table_resize_hover = None;

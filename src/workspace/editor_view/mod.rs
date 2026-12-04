@@ -2,6 +2,7 @@
 
 mod block_chrome;
 mod block_controls;
+mod html_card;
 mod media_cards;
 
 use super::*;
@@ -17,6 +18,7 @@ impl MarkdownWorkspace {
         let dark = cx.global::<Shell>().dark;
         let base_dir = self.asset_base_dir();
         let base_dir_for_video = base_dir.clone();
+        let base_dir_for_html = base_dir.clone();
         self.video_viewport_bounds.borrow_mut().clear();
         let cur_block = self.current_block_index();
         let font_size = self.font_size();
@@ -81,6 +83,7 @@ impl MarkdownWorkspace {
         // 文本块首次或状态变化时会实测一次；含图片/Mermaid/公式的异步块仅在进入虚拟窗口后才渲染与加载，
         // 避免单张图就绪触发全局 epoch 递增时把整篇文档离屏图片全部唤醒重排。
         image_cache::begin_render_frame();
+        mermaid_engine::drain_svg_raster_queue(cx);
         let total = self.doc.blocks.len();
         let viewport = self.scroll_handle.bounds();
         let view_h = f32::from(viewport.size.height);
@@ -97,8 +100,13 @@ impl MarkdownWorkspace {
         let anchor_block = self.anchor_leaf.map(LeafAddr::block_index);
         let selected_image_block = self.selected_image.map(|(addr, _)| addr.block_index());
         let block_state = |idx: usize, id: u64| -> [bool; 8] {
+            let is_html = matches!(self.doc.blocks.get(idx), Some(RichBlock::HtmlBlock { .. }));
             [
-                cur_block == idx,
+                if is_html {
+                    cur_block == idx && self.editing_html_id == Some(id)
+                } else {
+                    cur_block == idx
+                },
                 self.editing_mermaid_id == Some(id),
                 self.editing_code_lang_id == Some(id),
                 self.playing_video_id == Some(id) || self.editing_video_id == Some(id),
@@ -417,11 +425,41 @@ impl MarkdownWorkspace {
             let heading_divider = matches!(block, RichBlock::Heading { level, .. } if *level <= 2);
             let card_backdrop = self.block_card_backdrop(idx, block_id, pal, dark);
 
+            let block_content_w = ((if view_w > 1.0 {
+                view_w.min(col_max_w_f32)
+            } else {
+                col_max_w_f32
+            }) - 14.0
+                - 56.0
+                - 46.0
+                - indent_px)
+                .max(240.0);
+
             rendered = self.wrap_code_and_raw_card(block, block_id, rendered, is_cursor_in_this, pal, locale, cx);
             rendered = self.render_math_block_card(idx, block, block_id, rendered, is_cursor_in_this, font_size, pal, window, cx);
+            rendered = self.render_html_block_card(
+                idx,
+                block,
+                block_id,
+                rendered,
+                is_cursor_in_this,
+                font_size,
+                line_height,
+                block_content_w,
+                base_dir_for_html.as_deref(),
+                pal,
+                dark,
+                locale,
+                cx,
+            );
             rendered = self.wrap_block_list_and_quote(idx, block, block_id, rendered, &nest, &numbering, font_size, line_height, marker_col, pal, locale, cx);
+            let handle_active = if matches!(block, RichBlock::HtmlBlock { .. }) {
+                is_cursor_in_this && self.editing_html_id == Some(block_id)
+            } else {
+                is_cursor_in_this
+            };
             let (row_group, gutter_handle) = self.render_block_gutter_handle(
-                idx, block, block_id, is_empty_para, is_cursor_in_this, &numbering, font_size, marker_col, indent_px, pal, cx,
+                idx, block, block_id, is_empty_para, handle_active, &numbering, font_size, marker_col, indent_px, pal, cx,
             );
 
             let mut item_box = div()
@@ -558,6 +596,7 @@ impl MarkdownWorkspace {
         let wide_for_anchor = self.prefs.wide_paper;
         let scale_bits_for_anchor = scale_bits;
         let measured_sink = self.measured.clone();
+        let collapsed_heights_sink = self.collapsed_block_heights.clone();
 
         let pad_bottom = if self.prefs.typewriter_mode {
             px(340.)
@@ -623,6 +662,11 @@ impl MarkdownWorkspace {
                             height,
                         },
                     );
+                    if matches!(key.block, RichBlock::HtmlBlock { .. } | RichBlock::MathBlock { .. })
+                        && !key.state[0]
+                    {
+                        collapsed_heights_sink.borrow_mut().insert(*id, height);
+                    }
                     resized[i] = old.is_none_or(|m| (m.height - height).abs() > 0.01);
                 }
                 drop(cache);
@@ -1044,6 +1088,25 @@ fn anchor_correction(delta: f32, above_resized: bool, scale_factor: f32) -> Opti
     (above_resized && delta.is_finite() && delta.abs() > device_px.max(0.5) + 0.01).then_some(delta)
 }
 
+/// 当上方展开态的 HTML/公式块收起时，提前计算补偿后的目标 `scroll_top`，
+/// 保证当前视口内的锚点位置像素级不动、仅刷新滚动条。
+pub(in crate::workspace) fn compensated_scroll_top_on_collapse(
+    scroll_top: f32,
+    expanded_height: f32,
+    collapsed_height: f32,
+    is_above_anchor: bool,
+) -> Option<f32> {
+    if !is_above_anchor || scroll_top <= 0.5 {
+        return None;
+    }
+    let delta = collapsed_height - expanded_height;
+    if !delta.is_finite() || delta.abs() <= 0.5 {
+        return None;
+    }
+    let next = (scroll_top + delta).max(0.0);
+    ((next - scroll_top).abs() > 0.5).then_some(next)
+}
+
 /// 计算窗口最大化/还原/缩放后锚点在新视口中应保持的纵向距离（距视口顶部，px）：
 /// - 原来就在顶部附近（≤ 80px，例如光标在第一行）：保持原顶部距离，放大/最大化后依然稳居第一行；
 /// - 原来在视口中部且仍能放进新视口安全区：保持原绝对像素距离，零跳动；
@@ -1087,6 +1150,31 @@ mod virtual_tests {
         assert_eq!(anchor_correction(f32::NAN, true, 1.0), None);
         // 同样的偏差如果上方没变化，说明不是排版变化引起的，挪了下一帧还会在
         assert_eq!(anchor_correction(-18.4, false, 1.25), None);
+    }
+
+    #[test]
+    fn collapsing_html_block_above_viewport_compensates_scroll_without_jumping_anchor() {
+        // 上方 HTML 块从 220px 回缩到 55px（-165px），当前滚在 2000px 处单击下方段落：
+        // 滚动位置提前调整到 1835px，使视口锚点纹丝不动，仅滚动条长度变化
+        assert_eq!(
+            compensated_scroll_top_on_collapse(2000.0, 220.0, 55.0, true),
+            Some(1835.0)
+        );
+        // 若滚动条距顶部不足 165px，钳制到 0 不出现负滚动
+        assert_eq!(
+            compensated_scroll_top_on_collapse(80.0, 220.0, 55.0, true),
+            Some(0.0)
+        );
+        // 回缩块在目标下方时无需改动滚动位置
+        assert_eq!(
+            compensated_scroll_top_on_collapse(2000.0, 220.0, 55.0, false),
+            None
+        );
+        // 已在顶部时不补偿
+        assert_eq!(
+            compensated_scroll_top_on_collapse(0.0, 220.0, 55.0, true),
+            None
+        );
     }
 
     #[test]

@@ -196,23 +196,6 @@ impl MarkdownWorkspace {
                 .child(div().truncate().child(label))
         };
 
-        if matches!(block, RichBlock::Toc { .. }) {
-            main_menu = main_menu
-                .child(
-                    action_row(
-                        "bm-edit-toc",
-                        "icons/pencil.svg",
-                        locale.text("toc_edit"),
-                        false,
-                        cx,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.edit_toc_block_by_id(menu_block_id, window, cx);
-                    })),
-                )
-                .child(Separator::horizontal().my(px(3.)));
-        }
-
         main_menu = main_menu
             .child(
                 action_row(
@@ -357,6 +340,58 @@ impl MarkdownWorkspace {
             .child(Separator::horizontal().my(px(3.)))
             .child(
                 h_flex()
+                    .id("bm-add-above")
+                    .w_full()
+                    .h(px(32.))
+                    .px(px(9.))
+                    .rounded(px(6.))
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .text_color(pal.text)
+                    .when(bm.sub.is_some_and(|s| s.edge() == InsertEdge::Above), |d| {
+                        d.bg(pal.muted_surface)
+                    })
+                    .hover(move |s| s.bg(pal.hover_bg))
+                    .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
+                        if *hovering {
+                            if let Some(m) = &mut this.block_menu {
+                                if m.sub.is_none_or(|s| s.edge() != InsertEdge::Above) {
+                                    m.sub = Some(BlockMenuSub::Add(InsertEdge::Above));
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(m) = &mut this.block_menu {
+                            m.sub = Some(BlockMenuSub::Add(InsertEdge::Above));
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(9.))
+                            .child(
+                                Icon::default()
+                                    .path("icons/square-plus.svg")
+                                    .size(px(15.))
+                                    .text_color(pal.text_muted),
+                            )
+                            .child(locale.text("ctx_add_above")),
+                    )
+                    .child(
+                        Icon::default()
+                            .path("icons/chevron-right.svg")
+                            .size(px(13.5))
+                            .text_color(pal.text_dimmed),
+                    ),
+            )
+            .child(
+                h_flex()
                     .id("bm-add-below")
                     .w_full()
                     .h(px(32.))
@@ -367,13 +402,15 @@ impl MarkdownWorkspace {
                     .cursor_pointer()
                     .text_size(px(13.))
                     .text_color(pal.text)
-                    .when(bm.sub.is_some(), |d| d.bg(pal.muted_surface))
+                    .when(bm.sub.is_some_and(|s| s.edge() == InsertEdge::Below), |d| {
+                        d.bg(pal.muted_surface)
+                    })
                     .hover(move |s| s.bg(pal.hover_bg))
                     .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
                         if *hovering {
                             if let Some(m) = &mut this.block_menu {
-                                if m.sub.is_none() {
-                                    m.sub = Some(BlockMenuSub::AddBelow);
+                                if m.sub.is_none_or(|s| s.edge() != InsertEdge::Below) {
+                                    m.sub = Some(BlockMenuSub::Add(InsertEdge::Below));
                                     cx.notify();
                                 }
                             }
@@ -382,7 +419,7 @@ impl MarkdownWorkspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(m) = &mut this.block_menu {
-                            m.sub = Some(BlockMenuSub::AddBelow);
+                            m.sub = Some(BlockMenuSub::Add(InsertEdge::Below));
                             cx.notify();
                         }
                     }))
@@ -406,8 +443,9 @@ impl MarkdownWorkspace {
                     ),
             );
 
-        // 「在下方添加 >」二级插块面板（与 `/` 菜单共享完整的基础网格 + 彩色常用列表）
-        let add_below_panel = bm.sub.map(|sub| {
+        // 「在上方添加 > / 在下方添加 >」二级插块面板（与 `/` 菜单共享完整的基础网格 + 彩色常用列表）
+        let add_panel = bm.sub.map(|sub| {
+            let edge = sub.edge();
             let mut list = v_flex()
                 .id("bm-add-list")
                 .w(px(252.))
@@ -466,7 +504,7 @@ impl MarkdownWorkspace {
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.insert_kind_below_block(idx, kind, None, window, cx);
+                                this.insert_kind_adjacent_to_block(idx, edge, kind, None, window, cx);
                             }))
                             .child(glyph),
                     );
@@ -492,9 +530,9 @@ impl MarkdownWorkspace {
                 let kind = spec.kind;
                 let icon_color: Hsla = rgb(spec.color).into();
                 let next_sub = match kind {
-                    SlashKind::Table => BlockMenuSub::AddBelowTable,
-                    SlashKind::CalloutMenu => BlockMenuSub::AddBelowCallout,
-                    _ => BlockMenuSub::AddBelow,
+                    SlashKind::Table => BlockMenuSub::AddTable(edge),
+                    SlashKind::CalloutMenu => BlockMenuSub::AddCallout(edge),
+                    _ => BlockMenuSub::Add(edge),
                 };
                 let has_third = matches!(kind, SlashKind::Table | SlashKind::CalloutMenu);
                 let is_open = has_third && sub == next_sub;
@@ -526,11 +564,11 @@ impl MarkdownWorkspace {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if kind == SlashKind::CalloutMenu {
                                 if let Some(m) = &mut this.block_menu {
-                                    m.sub = Some(BlockMenuSub::AddBelowCallout);
+                                    m.sub = Some(BlockMenuSub::AddCallout(edge));
                                     cx.notify();
                                 }
                             } else {
-                                this.insert_kind_below_block(idx, kind, None, window, cx);
+                                this.insert_kind_adjacent_to_block(idx, edge, kind, None, window, cx);
                             }
                         }))
                         .child(
@@ -567,11 +605,11 @@ impl MarkdownWorkspace {
         });
 
         let third_panel = match bm.sub {
-            Some(BlockMenuSub::AddBelowTable) => {
-                Some(self.render_table_size_submenu(pal, bm.table_hover, Some(idx), cx))
+            Some(BlockMenuSub::AddTable(edge)) => {
+                Some(self.render_table_size_submenu(pal, bm.table_hover, Some((idx, edge)), cx))
             }
-            Some(BlockMenuSub::AddBelowCallout) => {
-                Some(self.render_callout_submenu(pal, Some(idx), cx))
+            Some(BlockMenuSub::AddCallout(edge)) => {
+                Some(self.render_callout_submenu(pal, Some((idx, edge)), cx))
             }
             _ => None,
         };
@@ -580,7 +618,7 @@ impl MarkdownWorkspace {
             .items_start()
             .gap(px(6.))
             .child(main_menu)
-            .when_some(add_below_panel, |d, p| d.child(p))
+            .when_some(add_panel, |d, p| d.child(p))
             .when_some(third_panel, |d, p| d.child(p));
 
         Some(

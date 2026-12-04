@@ -187,6 +187,31 @@ fn caret_inside_bold_reveals_markers_and_typing_stays_inside() {
 }
 
 #[test]
+fn double_clicking_word_inside_revealed_sub_keeps_source_expanded_for_editing() {
+    let md = "<sub>Apple M5 Pro / 48 GiB，macOS 26.5，Release 构建。测试见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。</sub>\n";
+    let mut doc = RichDoc::from_markdown(md, None);
+    let leaf = LeafAddr::Block(0);
+    // 初始未聚焦时 `<sub>` 折叠为行内原子
+    assert_eq!(doc.leaf_rendered_text(leaf), "\u{FFFC}");
+
+    // 1. 单击进入 `<sub>`：展开为可编辑文本
+    let (_, head) = doc.sync_reveal(Some(leaf), 0, None, 0);
+    let expanded = doc.leaf_rendered_text(leaf);
+    assert!(expanded.starts_with("<sub>Apple M5 Pro"), "got: {expanded}");
+    assert!(head <= expanded.len());
+
+    // 2. 双击选中里面的单词 "Release"（非折叠选区）：必须保持展开态并精准选中 "Release"，不得塌回原子视图
+    let word_start = expanded.find("Release").unwrap();
+    let word_range = doc.leaf_rich_text(leaf).unwrap().word_range_at(word_start + 2);
+    assert_eq!(&expanded[word_range.clone()], "Release");
+    let (new_anchor, new_head) =
+        doc.sync_reveal(Some(leaf), word_range.end, Some(leaf), word_range.start);
+    let after_dbl = doc.leaf_rendered_text(leaf);
+    assert!(after_dbl.starts_with("<sub>Apple M5 Pro"), "collapsed on double click: {after_dbl}");
+    assert_eq!(&after_dbl[new_anchor..new_head], "Release");
+}
+
+#[test]
 fn deleting_a_revealed_marker_turns_formatting_back_into_text() {
     let mut doc = RichDoc::from_markdown("**ab**\n", None);
     let leaf = LeafAddr::Block(0);

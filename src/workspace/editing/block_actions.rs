@@ -277,34 +277,29 @@ impl MarkdownWorkspace {
         }
         let idx = self.current_block_index();
         let next = self.doc.insert_toc_block(idx);
-        let pid = self.doc.alloc_id();
-        let after = self.doc.insert_block_after(
-            next,
-            RichBlock::Paragraph {
-                id: pid,
-                content: RichText::default(),
-            },
-        );
-        self.focus_inserted_leaf(LeafAddr::Block(after), window, cx);
-        cx.notify();
-    }
-
-    pub(in crate::workspace) fn edit_toc_block_by_id(
-        &mut self,
-        block_id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(idx) = self.doc.blocks.iter().position(|b| b.id() == block_id) else {
-            return;
+        // 仅当 TOC 位于文档末尾（下方没有任何块可落标）时才补一个空段落；
+        // 若下方已有内容块则直接落标到下一块，不再多插入空白行。
+        let focus_addr = if next + 1 < self.doc.blocks.len() {
+            let leaves = self.doc.ordered_leaves();
+            leaves
+                .iter()
+                .find(|(_, a)| a.block_index() > next)
+                .or_else(|| leaves.iter().rev().find(|(_, a)| a.block_index() < next))
+                .map(|(_, a)| *a)
+                .unwrap_or(LeafAddr::Block(next + 1))
+        } else {
+            let pid = self.doc.alloc_id();
+            let after = self.doc.insert_block_after(
+                next,
+                RichBlock::Paragraph {
+                    id: pid,
+                    content: RichText::default(),
+                },
+            );
+            LeafAddr::Block(after)
         };
-        self.block_menu = None;
-        if let Some((addr, offset)) = self.doc.edit_toc_as_paragraph(idx) {
-            self.place_caret(addr, Caret::new(offset), false);
-            window.focus(&self.focus_handle, cx);
-            self.schedule_caret_reveal(window, cx);
-            cx.notify();
-        }
+        self.focus_inserted_leaf(focus_addr, window, cx);
+        cx.notify();
     }
 
     pub(in crate::workspace) fn delete_toc_block_by_id(
@@ -363,6 +358,7 @@ impl MarkdownWorkspace {
         }
         let idx = self.current_block_index();
         let next = self.doc.insert_html_block(idx);
+        self.editing_html_id = self.doc.blocks.get(next).map(RichBlock::id);
         self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
         cx.notify();
     }
@@ -581,42 +577,58 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
-    /// 在指定块下方插入任意块（供左侧块菜单「在下方添加 >」使用）。
-    pub(in crate::workspace) fn insert_kind_below_block(
+    /// 在指定块上方或下方插入任意块（供左侧块菜单「在上方添加 >」与「在下方添加 >」共用）。
+    pub(in crate::workspace) fn insert_kind_adjacent_to_block(
         &mut self,
-        after_idx: usize,
+        anchor_idx: usize,
+        edge: InsertEdge,
         kind: SlashKind,
         table_size: Option<(usize, usize)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.block_menu = None;
-        let clamped = after_idx.min(self.doc.blocks.len().saturating_sub(1));
-        match kind {
-            SlashKind::Paragraph
-            | SlashKind::Heading(_)
-            | SlashKind::Bullet
-            | SlashKind::Ordered
-            | SlashKind::Task
-            | SlashKind::Quote
-            | SlashKind::InlineMath
-            | SlashKind::Emoji => {
+        let clamped = anchor_idx.min(self.doc.blocks.len().saturating_sub(1));
+        match edge {
+            InsertEdge::Above => {
+                // 先在目标块上方插入一个空段落作为落点，所有块类型均会原地替换该空段落（避免残余空行，且支持锚点为第 0 块）。
                 let pid = self.doc.alloc_id();
-                let p_idx = self.doc.insert_block_after(
+                let p_idx = self.doc.insert_block_before(
                     clamped,
                     RichBlock::Paragraph {
                         id: pid,
                         content: RichText::default(),
                     },
                 );
-                let addr = LeafAddr::Block(p_idx);
-                self.place_caret(addr, Caret::new(0), false);
+                self.place_caret(LeafAddr::Block(p_idx), Caret::new(0), false);
                 self.execute_slash_kind_sized(kind, table_size, window, cx);
             }
-            _ => {
-                self.place_caret(LeafAddr::Block(clamped), Caret::new(0), false);
-                self.execute_slash_kind_sized(kind, table_size, window, cx);
-            }
+            InsertEdge::Below => match kind {
+                SlashKind::Paragraph
+                | SlashKind::Heading(_)
+                | SlashKind::Bullet
+                | SlashKind::Ordered
+                | SlashKind::Task
+                | SlashKind::Quote
+                | SlashKind::InlineMath
+                | SlashKind::Emoji => {
+                    let pid = self.doc.alloc_id();
+                    let p_idx = self.doc.insert_block_after(
+                        clamped,
+                        RichBlock::Paragraph {
+                            id: pid,
+                            content: RichText::default(),
+                        },
+                    );
+                    let addr = LeafAddr::Block(p_idx);
+                    self.place_caret(addr, Caret::new(0), false);
+                    self.execute_slash_kind_sized(kind, table_size, window, cx);
+                }
+                _ => {
+                    self.place_caret(LeafAddr::Block(clamped), Caret::new(0), false);
+                    self.execute_slash_kind_sized(kind, table_size, window, cx);
+                }
+            },
         }
     }
 

@@ -454,7 +454,24 @@ impl RichDoc {
         }
         if let (Some(leaf), Some(hs)) = (target, head_src) {
             if let Some(rt) = self.leaf_rich_text_mut(leaf) {
-                rt.set_reveal(collapsed.then_some(hs), true);
+                let next_reveal = if collapsed {
+                    Some(hs)
+                } else if anchor_leaf == head_leaf
+                    && let Some(asrc) = anchor_src
+                    && let Some(prev_rev) = rt.reveal_offset()
+                {
+                    // 同一叶子内双击选词/拖选：只要选区仍落在当前已展开的行内语法元素（如 `<sub>`/`<sup>`/公式）内，
+                    // 就保持展开态，避免双击选词瞬间塌回原子渲染视图。
+                    let (lo, hi) = if asrc <= hs { (asrc, hs) } else { (hs, asrc) };
+                    if rt.selection_inside_revealed_elem(prev_rev, lo, hi) {
+                        Some(lo)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                rt.set_reveal(next_reveal, true);
             }
             self.revealed = Some(leaf);
         }

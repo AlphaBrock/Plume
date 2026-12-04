@@ -105,6 +105,7 @@ impl MarkdownWorkspace {
                         this.image_url_input
                             .update(cx, |s, cx| s.set_value(url_s, window, cx));
                     });
+                    self.collapse_expanded_block_keeping_viewport(Some(addr.block_index()));
                     self.cursor_leaf = Some(addr);
                     self.anchor_leaf = None;
                     self.cursor_anchor = range.start;
@@ -121,6 +122,7 @@ impl MarkdownWorkspace {
 
         if event.click_count >= 3 {
             // 三击选中整段
+            self.collapse_expanded_block_keeping_viewport(Some(addr.block_index()));
             let len = self.doc.leaf_rendered_text(addr).len();
             self.cursor_leaf = Some(addr);
             self.anchor_leaf = None;
@@ -131,6 +133,7 @@ impl MarkdownWorkspace {
             self.reset_caret_blink();
         } else if event.click_count == 2 {
             // 双击选中单词
+            self.collapse_expanded_block_keeping_viewport(Some(addr.block_index()));
             let range = if let Some(rt) = self.doc.leaf_rich_text(addr) {
                 rt.word_range_at(caret.index)
             } else {
