@@ -165,6 +165,209 @@ impl RichBlock {
         block
     }
 
+    /// 计算块级内容的 128 位确定性指纹（覆盖 `RichBlock::PartialEq` 比较的全部字段，含 `id` 与 `RichText::src()`）。
+    /// 用于替代 `BlockOrigin`、`MeasureKey`、`stats_cache` 中的整块深拷贝，大幅降低大文档常驻内存。
+    pub fn content_fingerprint(&self) -> u128 {
+        struct Hasher128 {
+            h1: u64,
+            h2: u64,
+        }
+        impl Hasher128 {
+            fn new() -> Self {
+                Self {
+                    h1: 0xcbf2_9ce4_8422_2325,
+                    h2: 0x8422_2325_cbf2_9ce4 ^ 0x9e37_79b9_7f4a_7c15,
+                }
+            }
+            #[inline]
+            fn write_u8(&mut self, v: u8) {
+                self.h1 ^= u64::from(v);
+                self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01b3);
+                self.h2 = self.h2.rotate_left(7) ^ u64::from(v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                self.h2 = self.h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            }
+            #[inline]
+            fn write_u64(&mut self, v: u64) {
+                for b in v.to_le_bytes() {
+                    self.write_u8(b);
+                }
+            }
+            #[inline]
+            fn write_str(&mut self, s: &str) {
+                self.write_u64(s.len() as u64);
+                for &b in s.as_bytes() {
+                    self.h1 ^= u64::from(b);
+                    self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01b3);
+                    self.h2 = self.h2.wrapping_mul(0x94d0_49bb_1331_11eb) ^ u64::from(b);
+                    self.h2 = self.h2.rotate_left(13);
+                }
+                self.write_u8(0xff);
+            }
+            #[inline]
+            fn finish(self) -> u128 {
+                let mix = |mut x: u64| -> u64 {
+                    x ^= x >> 30;
+                    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    x ^= x >> 27;
+                    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+                    x ^ (x >> 31)
+                };
+                ((u128::from(mix(self.h1 ^ self.h2.rotate_left(19)))) << 64)
+                    | u128::from(mix(self.h2 ^ self.h1.rotate_right(23)))
+            }
+        }
+
+        let mut h = Hasher128::new();
+        match self {
+            Self::Frontmatter { id, yaml } => {
+                h.write_u8(0);
+                h.write_u64(*id);
+                h.write_str(yaml);
+            }
+            Self::Heading { id, level, content } => {
+                h.write_u8(1);
+                h.write_u64(*id);
+                h.write_u8(*level);
+                h.write_str(content.src());
+            }
+            Self::Paragraph { id, content } => {
+                h.write_u8(2);
+                h.write_u64(*id);
+                h.write_str(content.src());
+            }
+            Self::Blockquote { id, content } => {
+                h.write_u8(3);
+                h.write_u64(*id);
+                h.write_str(content.src());
+            }
+            Self::Alert {
+                id,
+                kind,
+                emoji,
+                content,
+            } => {
+                h.write_u8(4);
+                h.write_u64(*id);
+                let kind_tag = match kind {
+                    AlertKind::Note => 0,
+                    AlertKind::Tip => 1,
+                    AlertKind::Important => 2,
+                    AlertKind::Warning => 3,
+                    AlertKind::Caution => 4,
+                };
+                h.write_u8(kind_tag);
+                match emoji {
+                    Some(e) => {
+                        h.write_u8(1);
+                        h.write_str(e);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_str(content.src());
+            }
+            Self::BulletListItem {
+                id,
+                indent,
+                content,
+            } => {
+                h.write_u8(5);
+                h.write_u64(*id);
+                h.write_u8(*indent);
+                h.write_str(content.src());
+            }
+            Self::OrderedListItem {
+                id,
+                indent,
+                number,
+                content,
+            } => {
+                h.write_u8(6);
+                h.write_u64(*id);
+                h.write_u8(*indent);
+                h.write_u64(u64::from(*number));
+                h.write_str(content.src());
+            }
+            Self::TaskListItem {
+                id,
+                indent,
+                checked,
+                content,
+            } => {
+                h.write_u8(7);
+                h.write_u64(*id);
+                h.write_u8(*indent);
+                h.write_u8(u8::from(*checked));
+                h.write_str(content.src());
+            }
+            Self::CodeBlock { id, lang, code } => {
+                h.write_u8(8);
+                h.write_u64(*id);
+                h.write_str(lang);
+                h.write_str(code);
+            }
+            Self::Table {
+                id,
+                alignments,
+                headers,
+                rows,
+            } => {
+                h.write_u8(9);
+                h.write_u64(*id);
+                h.write_u64(alignments.len() as u64);
+                for a in alignments {
+                    let a_tag = match a {
+                        TableAlign::None => 0,
+                        TableAlign::Left => 1,
+                        TableAlign::Center => 2,
+                        TableAlign::Right => 3,
+                    };
+                    h.write_u8(a_tag);
+                }
+                h.write_u64(headers.len() as u64);
+                for cell in headers {
+                    h.write_str(cell.src());
+                }
+                h.write_u64(rows.len() as u64);
+                for row in rows {
+                    h.write_u64(row.len() as u64);
+                    for cell in row {
+                        h.write_str(cell.src());
+                    }
+                }
+            }
+            Self::ThematicBreak { id } => {
+                h.write_u8(10);
+                h.write_u64(*id);
+            }
+            Self::MathBlock { id, tex } => {
+                h.write_u8(11);
+                h.write_u64(*id);
+                h.write_str(tex);
+            }
+            Self::HtmlBlock { id, html } => {
+                h.write_u8(12);
+                h.write_u64(*id);
+                h.write_str(html);
+            }
+            Self::Definition { id, text } => {
+                h.write_u8(13);
+                h.write_u64(*id);
+                h.write_str(text);
+            }
+            Self::FootnoteDef { id, label, content } => {
+                h.write_u8(14);
+                h.write_u64(*id);
+                h.write_str(label);
+                h.write_str(content.src());
+            }
+            Self::Toc { id } => {
+                h.write_u8(15);
+                h.write_u64(*id);
+            }
+        }
+        h.finish()
+    }
+
     pub fn is_list_item(&self) -> bool {
         matches!(
             self,

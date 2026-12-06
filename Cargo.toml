@@ -9,8 +9,9 @@ name = "Plume"
 path = "src/main.rs"
 
 [dependencies]
-# 启用 syntect 为代码块与源码模式提供 150+ 语言语法高亮
-gpui-kit = { version = "=0.12.0", features = ["syntect"] }
+# 不启用 gpui-kit 的 syntect（其内置 LazyLock<SyntaxSet> 永不释放且附带冗余 default-syntaxes）；
+# 由 Plume 统一维护单实例可按需加载、空闲/关文档即时释放的 syntect + two-face 高亮引擎
+gpui-kit = { version = "=0.12.0" }
 anyhow = "1"
 bytes = "1"
 futures = "0.3"
@@ -25,7 +26,9 @@ raw-window-handle = "0.6"
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy", "dump-load"] }
 tiny-skia = "0.11"
+two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
 emojis = "0.9"
 
 [target.'cfg(windows)'.dependencies]

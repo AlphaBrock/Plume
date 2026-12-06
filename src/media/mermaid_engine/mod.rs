@@ -2,7 +2,7 @@
 //! - Mermaid：纯 Rust `mermaid-svg 0.7`（支持 23 类图表）出 SVG，`resvg` 按窗口缩放倍率光栅化，只留内存缓存，
 //!   不启动 WebView2（见 `mermaid.rs`）。
 //! - 公式：纯 Rust `mathra`（STIX Two Math）排成 SVG 路径，后台线程光栅化，按字号、颜色、缩放缓存（见 `math.rs`）。
-//! - 只有复杂 SVG 图片（`@font-face`、`foreignObject` 等）的浏览器级光栅化还走离屏 WebView2，空闲 45 秒释放。
+//! - 只有复杂 SVG 图片（`@font-face`、`foreignObject` 等）的浏览器级光栅化还走离屏 WebView2，空闲 8 秒或关文档时立即释放。
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -17,7 +17,9 @@ const MERMAID_ENGINE_VERSION: &str = "mermaid-svg-0.7-v1";
 const MATH_ENGINE_VERSION: &str = "mathra-1.12-v1";
 /// 排好的公式 SVG（换字号、颜色时重画用）；现排只要约 0.1ms，不必多留
 const MAX_MEMORY_FORMULAS: usize = 512;
-const MAX_MATH_RASTERS: usize = 1500;
+/// 公式光栅缓存上限：同时约束条数与像素总字节（按 BGRA 计），LRU 渐进淘汰而非整批清空。
+const MAX_MATH_RASTERS: usize = 512;
+const MAX_MATH_RASTER_BYTES: usize = 16 * 1024 * 1024;
 /// 公式相对正文字号的放大倍数，让公式的 x 高度与正文字体接近（STIX Two Math 的 x 高度约 0.47em）。
 const MATH_SCALE: f32 = 1.10;
 const MAX_DIAGRAM_WIDTH: f32 = 760.0;
@@ -54,8 +56,18 @@ pub fn clear_memory_caches() {
             image_cache::queue_drop_image(img.cached.render_image.clone());
         }
         st.math_rasters.shrink_to_fit();
+        st.math_raster_order.clear();
+        st.math_raster_order.shrink_to_fit();
+        st.math_raster_bytes = 0;
         st.math_done = HashMap::new();
         st.math_order = VecDeque::new();
+        st.queue.clear();
+        if st.worker_running {
+            st.close_requested = true;
+            if let Some(tx) = &st.queue_tx {
+                let _ = tx.unbounded_send(());
+            }
+        }
     });
     if let Ok(mut cache) = mermaid::diagram_cache().lock() {
         cache.clear();
@@ -99,15 +111,65 @@ struct EngineState {
     queue: VecDeque<RenderJob>,
     queue_tx: Option<futures::channel::mpsc::UnboundedSender<()>>,
     worker_running: bool,
+    close_requested: bool,
     webview2_unavailable: bool,
     math_done: HashMap<u64, Result<Arc<MathSvg>, String>>,
     math_order: VecDeque<u64>,
     math_rasters: HashMap<RasterKey, Arc<MathImage>>,
+    math_raster_order: VecDeque<RasterKey>,
+    math_raster_bytes: usize,
     math_rasterizing: HashSet<RasterKey>,
 }
 
 impl EngineState {
+    fn touch_math_raster(&mut self, key: RasterKey) {
+        if let Some(pos) = self.math_raster_order.iter().position(|k| *k == key) {
+            if pos + 1 < self.math_raster_order.len() {
+                if let Some(k) = self.math_raster_order.remove(pos) {
+                    self.math_raster_order.push_back(k);
+                }
+            }
+        }
+    }
+
+    fn insert_math_raster_with_budget(
+        &mut self,
+        raster_key: RasterKey,
+        img: MathImage,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
+        let new_bytes = img.cached.byte_size();
+        if let Some(prev) = self.math_rasters.insert(raster_key, Arc::new(img)) {
+            self.math_raster_bytes = self
+                .math_raster_bytes
+                .saturating_sub(prev.cached.byte_size());
+            image_cache::queue_drop_image(prev.cached.render_image.clone());
+            self.touch_math_raster(raster_key);
+        } else {
+            self.math_raster_order.push_back(raster_key);
+        }
+        self.math_raster_bytes = self.math_raster_bytes.saturating_add(new_bytes);
+        while self.math_rasters.len() > max_entries || self.math_raster_bytes > max_bytes {
+            let Some(pos) = self
+                .math_raster_order
+                .iter()
+                .position(|k| *k != raster_key)
+            else {
+                break;
+            };
+            if let Some(old_key) = self.math_raster_order.remove(pos) {
+                if let Some(old_img) = self.math_rasters.remove(&old_key) {
+                    self.math_raster_bytes = self
+                        .math_raster_bytes
+                        .saturating_sub(old_img.cached.byte_size());
+                    image_cache::queue_drop_image(old_img.cached.render_image.clone());
+                }
+            }
+        }
+    }
     fn enqueue(&mut self, job: RenderJob) -> bool {
+        self.close_requested = false;
         self.queue.push_back(job);
         if let Some(tx) = &self.queue_tx {
             let _ = tx.unbounded_send(());
@@ -278,6 +340,45 @@ mod tests {
         assert_eq!(
             parse_answer("err:3:Parse error", 3),
             Some(Err("Parse error".into()))
+        );
+    }
+
+    #[test]
+    fn math_raster_cache_evicts_lru_by_count_and_byte_budget() {
+        fn dummy_math(w: u32, h: u32) -> MathImage {
+            let png = image_cache::encode_rgba_to_png(&vec![0u8; (w * h * 4) as usize], w, h).unwrap();
+            let cached = image_cache::decode_png_with_logical_size(&png, w as f32, h as f32).unwrap();
+            MathImage {
+                cached: Arc::new(cached),
+                width: w as f32,
+                height: h as f32,
+                baseline: h as f32 * 0.8,
+            }
+        }
+
+        let mut st = EngineState::default();
+        // 每个 100×100 = 40KB，限制上限 2 条 / 100KB
+        let k1 = (1, 16, 0, 1);
+        let k2 = (2, 16, 0, 1);
+        let k3 = (3, 16, 0, 1);
+        st.insert_math_raster_with_budget(k1, dummy_math(100, 100), 2, 100_000);
+        st.insert_math_raster_with_budget(k2, dummy_math(100, 100), 2, 100_000);
+        // 触摸 k1 使其成为最近使用，插入 k3 应淘汰 k2 而保留 k1
+        st.touch_math_raster(k1);
+        st.insert_math_raster_with_budget(k3, dummy_math(100, 100), 2, 100_000);
+        assert!(st.math_rasters.contains_key(&k1), "recently touched k1 must stay");
+        assert!(!st.math_rasters.contains_key(&k2), "least recently used k2 must be evicted");
+        assert!(st.math_rasters.contains_key(&k3));
+        assert_eq!(st.math_raster_bytes, 2 * 40_000);
+
+        // 字节超限：插入一张 80KB 图（100×200），总计会超过 100KB，应逐个淘汰旧图直到落入预算内
+        let k4 = (4, 16, 0, 1);
+        st.insert_math_raster_with_budget(k4, dummy_math(100, 200), 10, 100_000);
+        assert!(st.math_rasters.contains_key(&k4));
+        assert!(
+            st.math_raster_bytes <= 100_000,
+            "byte budget must be enforced (got {})",
+            st.math_raster_bytes
         );
     }
 }

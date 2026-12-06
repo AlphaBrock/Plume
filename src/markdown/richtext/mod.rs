@@ -173,18 +173,22 @@ struct TypingGroup {
     at: std::time::Instant,
 }
 
+/// 结构共享撤销快照：相邻快照之间未改动的 `RichBlock` 与 `nest` 通过 `Arc::clone` 零拷贝复用，
+/// 避免 120 步撤销栈在千块文档上整文档深拷贝导致数十 MB 内存膨胀。
 #[derive(Clone, Debug)]
 struct UndoSnapshot {
-    blocks: Vec<RichBlock>,
-    nest: HashMap<u64, Vec<Ctn>>,
+    blocks: Vec<Arc<RichBlock>>,
+    nest: Arc<HashMap<u64, Vec<Ctn>>>,
     cursor: CursorSnapshot,
 }
 
 /// 打开时某一块的原文。块没被改过就原样写回，保存不会动用户没碰过的内容。
 #[derive(Clone, Debug)]
 struct BlockOrigin {
-    /// 刚解析出来时的样子，和当前块及容器路径都相等就说明没改过（撤销回原样也算）
-    parsed: RichBlock,
+    /// 刚解析出来时的 128 位内容指纹，和当前块指纹及容器路径都相等就说明没改过（撤销回原样也算）
+    parsed_fp: u128,
+    parsed_is_list_item: bool,
+    parsed_list_indent: Option<u8>,
     nest: Vec<Ctn>,
     text: String,
     /// 在原文中是第几块，用来判断两块原来是否相邻

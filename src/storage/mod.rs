@@ -15,7 +15,7 @@ pub use media_library::{
 };
 pub use prefs::{ThemePreference, UiScalePreference, WorkspacePrefs, load_prefs, save_prefs};
 pub use recovery::{
-    RecoveryData, clear_recovery_for, latest_recovery, load_recovery_for, move_recovery,
+    RecoveryData, clear_recovery_for, latest_recovery_matching, load_recovery_for, move_recovery,
     relocate_recovery, reserve_recovery_write, save_recovery, save_recovery_reserved,
     untitled_recoveries,
 };

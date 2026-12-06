@@ -342,17 +342,18 @@ impl RichDoc {
             .collect()
     }
 
-    /// 字数统计。每块的结果按内容缓存在 `cache` 里（块没变就不重算），打字时只重算光标所在块。
-    pub fn stats_with(&self, cache: &mut HashMap<u64, (RichBlock, usize, usize)>) -> DocStats {
+    /// 字数统计。每块的结果按 128 位内容指纹缓存在 `cache` 里（块没变就不重算），打字时只重算光标所在块。
+    pub fn stats_with(&self, cache: &mut HashMap<u64, (u128, usize, usize)>) -> DocStats {
         let mut words = 0usize;
         let mut chars = 0usize;
         for block in &self.blocks {
             let id = block.id();
+            let fp = block.content_fingerprint();
             let (w, c) = match cache.get(&id) {
-                Some((cached, w, c)) if cached == block => (*w, *c),
+                Some((cached_fp, w, c)) if *cached_fp == fp => (*w, *c),
                 _ => {
                     let (w, c) = block_stats(block);
-                    cache.insert(id, (block.clone(), w, c));
+                    cache.insert(id, (fp, w, c));
                     (w, c)
                 }
             };

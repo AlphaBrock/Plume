@@ -3,7 +3,17 @@
 //! 当前标签的文档和光标、滚动位置等就是工作区上那些字段（编辑代码照旧读 `self.doc`）；
 //! 切走时把它们收进 `tabs[active]`，切回来时再放回去。`tabs[active].doc` 平时只是个空占位。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
+
+/// 后台非活动且无未保存改动的已加载文件标签上限：超出时将最久未访问的干净标签退回延迟加载态，释放其 AST 与排版测量缓存。
+const MAX_LOADED_BG_TABS: usize = 8;
+
+fn next_tab_access_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 /// 磁盘文件快照 `(修改时间, 字节大小)`，用于识别外部编辑并跳过自身保存引起的重复重载。
 pub(in crate::workspace) type DiskStamp = (std::time::SystemTime, u64);
@@ -36,6 +46,8 @@ pub(in crate::workspace) struct DocTab {
     collapsed_code_blocks: HashSet<u64>,
     measured: MeasureCache,
     pub(in crate::workspace) recovery_hash: Option<u64>,
+    /// 最近一次作为活动标签被收起/创建时的单调序号，供后台干净标签休眠按 LRU 淘汰。
+    last_active_seq: u64,
 }
 
 impl DocTab {
@@ -58,6 +70,7 @@ impl DocTab {
             collapsed_code_blocks: HashSet::new(),
             measured: MeasureCache::default(),
             recovery_hash: None,
+            last_active_seq: next_tab_access_seq(),
         }
     }
 
@@ -82,6 +95,7 @@ impl DocTab {
             collapsed_code_blocks: HashSet::new(),
             measured: MeasureCache::default(),
             recovery_hash: None,
+            last_active_seq: 0,
         }
     }
 
@@ -115,6 +129,54 @@ fn slot_owner_is_running(pid: u32) -> bool {
 #[cfg(not(windows))]
 fn slot_owner_is_running(_pid: u32) -> bool {
     false
+}
+
+/// 判断某份未命名恢复草稿是否正由另一个存活中的 Plume 进程持有（`--new-window` 场景绝不能跨窗抢占）。
+pub(in crate::workspace) fn is_live_other_window_untitled(recovery: &RecoveryData) -> bool {
+    recovery.file_path.is_none()
+        && recovery
+            .untitled_id
+            .as_deref()
+            .and_then(untitled_slot_pid)
+            .is_some_and(slot_owner_is_running)
+}
+
+/// 将超出上限的最久未访问的干净磁盘文件后台标签休眠回延迟加载态：
+/// 保留滚动位置、光标和折叠代码块状态，释放整个 `RichDoc`（块/原文表/撤销栈）与 `MeasureCache`。
+fn hibernate_tabs(
+    tabs: &mut [DocTab],
+    active_tab: usize,
+    max_loaded_bg: usize,
+    file_exists: impl Fn(&Path) -> bool,
+) -> usize {
+    let mut candidates: Vec<(u64, usize)> = tabs
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, tab)| {
+            if ix == active_tab || tab.is_lazy() || tab.doc.dirty || tab.deleted_name.is_some() {
+                return None;
+            }
+            let path = tab.doc.file_path.as_deref()?;
+            file_exists(path).then_some((tab.last_active_seq, ix))
+        })
+        .collect();
+    if candidates.len() <= max_loaded_bg {
+        return 0;
+    }
+    candidates.sort_by_key(|&(seq, ix)| (seq, ix));
+    let evict_count = candidates.len() - max_loaded_bg;
+    for &(_, ix) in &candidates[..evict_count] {
+        let tab = &mut tabs[ix];
+        let Some(path) = tab.doc.file_path.clone() else {
+            continue;
+        };
+        let mut stub = placeholder_doc();
+        stub.file_path = Some(path.clone());
+        tab.doc = stub;
+        tab.pending_path = Some(path);
+        tab.measured = MeasureCache::default();
+    }
+    evict_count
 }
 
 fn placeholder_doc() -> RichDoc {
@@ -189,6 +251,11 @@ impl MarkdownWorkspace {
         tab.measured = measured;
         tab.recovery_hash = self.last_recovery_hash;
         tab.disk_stamp = self.active_disk_stamp;
+        tab.last_active_seq = next_tab_access_seq();
+    }
+
+    fn hibernate_idle_background_tabs(&mut self) -> usize {
+        hibernate_tabs(&mut self.tabs, self.active_tab, MAX_LOADED_BG_TABS, Path::is_file)
     }
 
     /// 换文档时清掉只属于上一个文档的浮层、选中和缓存
@@ -199,6 +266,11 @@ impl MarkdownWorkspace {
         self.geometries.borrow_mut().clear();
         self.block_tops.borrow_mut().clear();
         self.last_math_preview.borrow_mut().clear();
+        {
+            let mut stats = self.stats_cache.borrow_mut();
+            stats.clear();
+            stats.shrink_to_fit();
+        }
         self.cached_outline.borrow_mut().take();
         self.cached_stats.borrow_mut().take();
         self.cached_display_numbers.borrow_mut().take();
@@ -285,6 +357,9 @@ impl MarkdownWorkspace {
         self.reset_doc_view_state();
         self.clamp_cursor_after_doc_change();
         self.scroll_handle.set_offset(scroll);
+        if self.hibernate_idle_background_tabs() > 0 {
+            self.reclaim_closed_doc_media(false, window);
+        }
         self.after_doc_swapped(focus_editor, window, cx);
         if let Some(name) = load_err_name {
             let locale = Self::locale(cx);
@@ -528,10 +603,13 @@ impl MarkdownWorkspace {
             image_cache::clear_memory_cache();
             mermaid_engine::clear_memory_caches();
             video_player::clear_memory_cache();
+            crate::markdown::highlight::clear_cache();
+            crate::markdown::highlight::release_engine();
         } else {
             let mut keep_keys = HashSet::new();
             let mut any_mermaid_or_math = false;
             let mut any_video = false;
+            let mut any_code_highlight = self.mode != EditorViewMode::Wysiwyg;
             for ix in 0..self.tabs.len() {
                 if ix != self.active_tab && self.tabs[ix].is_lazy() {
                     continue;
@@ -548,6 +626,7 @@ impl MarkdownWorkspace {
                     &mut keep_keys,
                     &mut any_mermaid_or_math,
                     &mut any_video,
+                    &mut any_code_highlight,
                 );
             }
             image_cache::prune_memory_cache_keeping(&keep_keys);
@@ -556,6 +635,10 @@ impl MarkdownWorkspace {
             }
             if !any_video {
                 video_player::clear_memory_cache();
+            }
+            if !any_code_highlight {
+                crate::markdown::highlight::clear_cache();
+                crate::markdown::highlight::release_engine();
             }
         }
         image_cache::drain_dropped_images(window);
@@ -783,7 +866,7 @@ impl MarkdownWorkspace {
     }
 
     /// 改名或移动了文件/文件夹：所有打开的标签、磁盘快照与最近关闭栈路径同步更新
-    pub(in crate::workspace) fn remap_tab_paths(&mut self, from: &Path, to: &Path) {
+    pub(in crate::workspace) fn remap_tab_paths(&mut self, from: &Path, to: &Path, cx: &App) {
         for ix in 0..self.tabs.len() {
             let Some(old) = self.tab_doc(ix).file_path.clone() else {
                 continue;
@@ -804,7 +887,7 @@ impl MarkdownWorkspace {
                 }
             }
             // 恢复数据按路径存：跟着挪到新路径，不在旧路径留一份过期的
-            self.rekey_tab_recovery(ix, &old.to_string_lossy());
+            self.rekey_tab_recovery(ix, &old.to_string_lossy(), cx);
         }
         for p in &mut self.closed_tabs {
             if let Some(next) = sidebar::remap_moved_path(p, from, to) {
@@ -814,7 +897,7 @@ impl MarkdownWorkspace {
     }
 
     /// 将单个已被删除的标签剥离磁盘路径、标为未保存并保留原名划掉（供手动删除与外部删除复用）。
-    pub(super) fn detach_tab_at(&mut self, ix: usize) {
+    pub(super) fn detach_tab_at(&mut self, ix: usize, cx: &App) {
         let is_active = ix == self.active_tab;
         let lazy = !is_active && self.tabs[ix].is_lazy();
         let old_key = self
@@ -856,7 +939,7 @@ impl MarkdownWorkspace {
         }
         // 恢复数据从文件路径换到这个标签的未命名槽位下
         if let Some(old_key) = old_key {
-            self.rekey_tab_recovery(ix, &old_key);
+            self.rekey_tab_recovery(ix, &old_key, cx);
         }
     }
 
@@ -884,10 +967,23 @@ impl MarkdownWorkspace {
     }
 
     /// 标签的恢复存储键从 `old_key` 换成现在的键之后（改名、移动，或文件被删变成未命名），让恢复数据跟过去、旧键那份删掉。
-    /// 已加载的后台未保存标签直接用内存里的正文写新键；当前标签和延迟标签挪用已落盘的那份，
-    /// 并清掉记下的哈希，当前标签下个自动保存周期就会按新键写一份最新的。
-    fn rekey_tab_recovery(&mut self, ix: usize, old_key: &str) {
+    /// 当前未保存标签与已加载的后台未保存标签都直接用内存最新正文原子写入新键并清理旧键（消除 2 秒自动保存窗口内崩溃丢稿风险）；
+    /// 干净标签或延迟标签仅挪用已落盘的那份。
+    fn rekey_tab_recovery(&mut self, ix: usize, old_key: &str, cx: &App) {
         let is_active = ix == self.active_tab;
+        if is_active && self.doc.dirty {
+            let data = self.recovery_data(cx);
+            let hash = content_hash(&data.content);
+            let rev = (self.mode == EditorViewMode::Wysiwyg).then_some(self.doc.revision);
+            if storage::move_recovery(Some(old_key), &data).is_ok() {
+                self.last_recovery_hash = Some(hash);
+                self.last_recovery_rev = rev;
+            } else {
+                self.last_recovery_hash = None;
+                self.last_recovery_rev = None;
+            }
+            return;
+        }
         if !is_active && !self.tabs[ix].is_lazy() && self.tabs[ix].doc.dirty {
             let _ = storage::move_recovery(Some(old_key), &self.stashed_recovery_data(ix));
         } else {
@@ -924,12 +1020,7 @@ impl MarkdownWorkspace {
                 continue;
             }
             // 别的 Plume 窗口（`--new-window`）还开着这篇草稿：不抢过来，两边各写各删会互相弄丢
-            if recovery
-                .untitled_id
-                .as_deref()
-                .and_then(untitled_slot_pid)
-                .is_some_and(slot_owner_is_running)
-            {
+            if is_live_other_window_untitled(&recovery) {
                 continue;
             }
             let id = self.alloc_tab_id();
@@ -947,7 +1038,7 @@ impl MarkdownWorkspace {
     }
 
     /// 删除了文件/文件夹：打开着的相关文档变成未命名、标为未保存，内容不丢
-    pub(in crate::workspace) fn detach_deleted_tabs(&mut self, deleted: &Path) {
+    pub(in crate::workspace) fn detach_deleted_tabs(&mut self, deleted: &Path, cx: &App) {
         for ix in 0..self.tabs.len() {
             if !self
                 .tab_doc(ix)
@@ -957,7 +1048,7 @@ impl MarkdownWorkspace {
             {
                 continue;
             }
-            self.detach_tab_at(ix);
+            self.detach_tab_at(ix, cx);
         }
         self.closed_tabs.retain(|p| !sidebar::path_within(p, deleted));
     }
@@ -1225,7 +1316,7 @@ impl MarkdownWorkspace {
     }
 }
 
-/// 收集单个已加载文档引用的全部图片缓存键以及是否存在 Mermaid/公式/视频块，
+/// 收集单个已加载文档引用的全部图片缓存键以及是否存在 Mermaid/公式/视频/代码高亮块，
 /// 供关闭其他标签后按引用集合精确裁剪内存缓存。
 fn collect_doc_media_refs(
     doc: &RichDoc,
@@ -1233,6 +1324,7 @@ fn collect_doc_media_refs(
     keep_keys: &mut HashSet<String>,
     any_mermaid_or_math: &mut bool,
     any_video: &mut bool,
+    any_code_highlight: &mut bool,
 ) {
     let mut record_url = |url: &str| {
         if !url.is_empty() {
@@ -1247,10 +1339,17 @@ fn collect_doc_media_refs(
             RichBlock::CodeBlock { lang, .. } if lang.trim().eq_ignore_ascii_case("mermaid") => {
                 *any_mermaid_or_math = true;
             }
+            RichBlock::CodeBlock { .. }
+            | RichBlock::Frontmatter { .. }
+            | RichBlock::Definition { .. } => {
+                *any_code_highlight = true;
+            }
             RichBlock::MathBlock { .. } => {
                 *any_mermaid_or_math = true;
+                *any_code_highlight = true;
             }
             RichBlock::HtmlBlock { html, .. } => {
+                *any_code_highlight = true;
                 let parsed = crate::markdown::html_ast::parse_html_block(html);
                 collect_html_block_img_urls(&parsed, &mut record_url);
             }
@@ -1350,6 +1449,53 @@ pub(in crate::workspace) fn doc_title(doc: &RichDoc, locale: Locale) -> String {
         .unwrap_or_else(|| locale.text("untitled").to_string())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hibernate_tabs_demotes_oldest_clean_file_tabs_and_preserves_state() {
+        let make_file_tab = |id: u64, seq: u64, dirty: bool| {
+            let path = PathBuf::from(format!("C:/sample/doc-{id}.md"));
+            let mut doc = RichDoc::from_markdown("# Title\n\nBody paragraph.\n", Some(path));
+            doc.dirty = dirty;
+            let mut tab = DocTab::new(id, doc, false);
+            tab.last_active_seq = seq;
+            tab.scroll = Point::new(px(0.), px(-240.0));
+            tab.cursor_leaf = Some(LeafAddr::Block(1));
+            tab
+        };
+
+        let mut tabs = vec![
+            make_file_tab(1, 10, false), // 最旧干净标签 -> 应休眠
+            make_file_tab(2, 20, true),  // 有未保存改动 -> 绝不休眠
+            make_file_tab(3, 30, false), // 次旧干净标签 -> 应休眠
+            make_file_tab(4, 40, false), // 较新干净标签 -> 保留
+            make_file_tab(5, 50, false), // 当前活动标签 -> 绝不休眠
+            DocTab::new(6, RichDoc::from_markdown("Untitled draft", None), false), // 无文件路径 -> 绝不休眠
+        ];
+
+        // 限制最多保留 1 个干净后台文件标签（共 3 个干净后台文件标签：1、3、4 -> 淘汰 1 与 3）
+        let evicted = hibernate_tabs(&mut tabs, 4, 1, |_| true);
+        assert_eq!(evicted, 2);
+
+        assert!(tabs[0].is_lazy(), "oldest clean file tab must hibernate");
+        assert_eq!(
+            tabs[0].doc.file_path.as_deref(),
+            Some(Path::new("C:/sample/doc-1.md")),
+            "hibernated tab keeps file_path for tab title & lookup"
+        );
+        assert_eq!(tabs[0].scroll, Point::new(px(0.), px(-240.0)), "scroll preserved");
+        assert_eq!(tabs[0].cursor_leaf, Some(LeafAddr::Block(1)), "cursor preserved");
+        assert_eq!(tabs[0].doc.blocks.len(), 1, "full AST released to 1-block placeholder");
+
+        assert!(!tabs[1].is_lazy(), "dirty tab must NEVER hibernate");
+        assert!(tabs[2].is_lazy(), "second oldest clean file tab must hibernate");
+        assert!(!tabs[3].is_lazy(), "newest clean background tab stays loaded within cap");
+        assert!(!tabs[4].is_lazy(), "active tab must NEVER hibernate");
+        assert!(!tabs[5].is_lazy(), "untitled tab must NEVER hibernate");
+    }
+}
 
 mod bar_view;
 mod disk_sync;

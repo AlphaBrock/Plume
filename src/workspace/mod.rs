@@ -325,8 +325,8 @@ pub struct MarkdownWorkspace {
     content_right: Rc<Cell<f32>>,
     /// 光标块还没排版、先按块的位置滚过去了；下一帧排版好再精确对齐一次
     reveal_after_render: Cell<bool>,
-    /// 字数统计按块缓存及按 `(tab_id, revision)` 命中的 O(1) 文档级快照缓存
-    stats_cache: RefCell<HashMap<u64, (RichBlock, usize, usize)>>,
+    /// 字数统计按块 128 位内容指纹缓存及按 `(tab_id, revision)` 命中的 O(1) 文档级快照缓存
+    stats_cache: RefCell<HashMap<u64, (u128, usize, usize)>>,
     cached_stats: RefCell<Option<((u64, u64), crate::markdown::DocStats)>>,
     cached_outline: RefCell<Option<((u64, u64), Arc<Vec<crate::markdown::OutlineItem>>)>>,
     cached_display_numbers: RefCell<Option<((u64, u64), Arc<HashMap<usize, u32>>)>>,
@@ -493,6 +493,9 @@ impl Focusable for MarkdownWorkspace {
 
 impl Render for MarkdownWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.show_home || self.mode != EditorViewMode::Wysiwyg {
+            image_cache::release_all_gpu_textures();
+        }
         image_cache::drain_dropped_images(window);
         self.sync_placeholders(window, cx);
         if self.doc.dirty {

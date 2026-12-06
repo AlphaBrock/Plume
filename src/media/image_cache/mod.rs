@@ -15,8 +15,8 @@ use resvg::usvg;
 use crate::{platform, storage};
 
 const MAX_MEMORY_IMAGES: usize = 96;
-/// 图片解码内存上限（按 CPU BGRA 像素计）：配合 D3D11 纹理约 2× 总占用，64MB 即可稳住 120MB 内且离屏秒从磁盘缓存恢复。
-const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+/// 图片解码内存上限（按 CPU BGRA 像素计）：配合列宽按需解码与离屏 GPU 纹理回收，32MB 即可满足流畅滚动并显著压低常驻工作集。
+const MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DISK_CACHE_FILES: usize = 200;
 /// 仅对极小内联 data: URI（≤ 16KB）在渲染线程同步解码，本地与远程图片全部走后台线程，彻底避免滚动期磁盘/解码阻塞。
 pub(super) const SYNC_DATA_URI_MAX_BYTES: usize = 16 * 1024;
@@ -203,6 +203,8 @@ struct ImageStore {
     disk_pruned: bool,
     /// 离屏待释放 GPU 纹理的缓存键：在主线程 `drain_dropped_images` 时再确认一次仍不在用才真正释放。
     gpu_release_pending: Vec<String>,
+    /// 缓存中是否存在至少一张仍标记为常驻 GPU 的图片（切去主页/源码模式后 O(1) 跳过重复遍历）。
+    any_gpu_resident: bool,
 }
 
 impl ImageStore {
@@ -217,16 +219,36 @@ impl ImageStore {
 
     /// 离开渲染窗口超过 [`GPU_IDLE_FRAMES`] 帧的已解码图片：登记释放 GPU 纹理，CPU 像素保留。
     fn release_idle_gpu_textures(&mut self) {
+        if !self.any_gpu_resident {
+            return;
+        }
         let gen_now = self.render_gen;
+        let mut still_resident = false;
         for (key, stored) in self.entries.iter_mut() {
-            if stored.gpu_resident
-                && stored.entry.image().is_some()
-                && stored.last_used_gen.saturating_add(GPU_IDLE_FRAMES) < gen_now
-            {
+            if stored.gpu_resident && stored.entry.image().is_some() {
+                if stored.last_used_gen.saturating_add(GPU_IDLE_FRAMES) < gen_now {
+                    stored.gpu_resident = false;
+                    self.gpu_release_pending.push(key.clone());
+                } else {
+                    still_resident = true;
+                }
+            }
+        }
+        self.any_gpu_resident = still_resident;
+    }
+
+    /// 离开所见即所得画布（切到主页或源码模式）时立即释放全部常驻 GPU 纹理，保留 CPU 像素缓存。
+    fn release_all_gpu_textures(&mut self) {
+        if !self.any_gpu_resident {
+            return;
+        }
+        for (key, stored) in self.entries.iter_mut() {
+            if stored.gpu_resident && stored.entry.image().is_some() {
                 stored.gpu_resident = false;
                 self.gpu_release_pending.push(key.clone());
             }
         }
+        self.any_gpu_resident = false;
     }
 
     /// 取出仍处于离屏状态的待释放纹理（已被重新引用的自动跳过）。
@@ -258,6 +280,7 @@ impl ImageStore {
         self.entries.shrink_to_fit();
         self.gpu_release_pending.clear();
         self.gpu_release_pending.shrink_to_fit();
+        self.any_gpu_resident = false;
         self.total_bytes = 0;
     }
 
@@ -292,6 +315,9 @@ impl ImageStore {
         if let Some(stored) = self.entries.get_mut(key) {
             stored.last_used_gen = self.render_gen;
             stored.gpu_resident = true;
+            if stored.entry.image().is_some() {
+                self.any_gpu_resident = true;
+            }
         }
         self.touch_lru(key);
     }
@@ -326,11 +352,15 @@ impl ImageStore {
         } else {
             self.render_gen
         };
+        let has_image = entry.image().is_some();
         let stored = StoredEntry {
             entry,
             last_used_gen,
-            gpu_resident: true,
+            gpu_resident: has_image,
         };
+        if has_image {
+            self.any_gpu_resident = true;
+        }
         if let Some(prev) = self.entries.insert(key.clone(), stored) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.entry.byte_size());
             if let Some(old_img) = prev.entry.image() {
@@ -449,6 +479,13 @@ mod mem_diag {
     }
 }
 
+/// 离开所见即所得编辑画布（如切到主页或源码模式）时主动释放已驻留的图片 GPU 纹理（CPU 像素保留，切回即刻重建）。
+pub fn release_all_gpu_textures() {
+    if let Ok(mut s) = store().lock() {
+        s.release_all_gpu_textures();
+    }
+}
+
 /// 清空全部内存图片缓存并登记释放 GPU 纹理（关闭最后文档或切回空白主页时调用）。
 pub fn clear_memory_cache() {
     if let Ok(mut s) = store().lock() {
@@ -513,26 +550,46 @@ pub fn notify_ui_refresh() {
     }
 }
 
+/// 按需加载 SVG `<text>` 渲染用的精简系统字体库：
+/// Windows 下仅装载核心 UI / 中日韩 / 徽章 / 等宽字体文件（约 10 个，耗时 < 5ms），
+/// 避免 `load_system_fonts()` 全盘扫描 400–600 个系统字体并常驻大量字体索引元数据；
+/// 仅当一个都找不到（或非 Windows 平台）时才回退全量扫描。
 pub fn system_fontdb() -> &'static Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
+        #[cfg(windows)]
+        {
+            let dir = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+                .join("Fonts");
+            for name in [
+                "msyh.ttc",
+                "msyhbd.ttc",
+                "segoeui.ttf",
+                "segoeuib.ttf",
+                "verdana.ttf",
+                "verdanab.ttf",
+                "arial.ttf",
+                "arialbd.ttf",
+                "consola.ttf",
+                "consolab.ttf",
+                "simhei.ttf",
+            ] {
+                let path = dir.join(name);
+                if path.is_file() {
+                    let _ = db.load_font_file(&path);
+                }
+            }
+        }
+        if db.is_empty() {
+            db.load_system_fonts();
+        }
         db.set_sans_serif_family(platform::UI_FONT);
+        db.set_monospace_family("Consolas");
         Arc::new(db)
     })
-}
-
-/// 在低优先级后台线程预热系统字体库，避免首次滚动遇到 SVG / Mermaid / 公式时在主线程同步扫描 C:\Windows\Fonts 造成卡顿。
-pub fn warm_system_fontdb() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new()
-            .name("plume-fontdb-warm".into())
-            .spawn(|| {
-                let _ = system_fontdb();
-            });
-    });
 }
 
 /// 稳定的 64 位 FNV-1a 哈希（跨进程/跨版本一致，适合磁盘缓存文件名）。
@@ -803,7 +860,7 @@ mod fetch;
 
 pub use decode::{
     decode_base64_str, decode_image_bytes, decode_png_with_logical_size, encode_base64,
-    encode_rgba_to_png, needs_browser_svg_raster, rasterize_svg_bytes,
+    encode_rgba_to_png, needs_browser_svg_raster, rasterize_path_svg_bytes, rasterize_svg_bytes,
 };
 pub use fetch::{
     ImageLookup, cached_image_is_full, get_cached_image, invalidate_image,

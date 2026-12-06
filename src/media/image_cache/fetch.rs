@@ -667,6 +667,39 @@ mod tests {
         let (cached, _, _) = rasterize_svg_bytes(tall_svg, 760.0, 2.0).unwrap();
         assert_eq!(cached.height, 3200);
         assert_eq!(cached.width, 320);
+
+        // 纯路径 SVG 不需要加载系统字体库；含 <text> 的 SVG 才需要
+        assert!(!super::super::decode::svg_needs_fonts(tall_svg));
+        assert!(super::super::decode::svg_needs_fonts(
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><TEXT x="0" y="10">hi</TEXT></svg>"#
+        ));
+        let path_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><path d="M0 0 L40 20" stroke="#000"/></svg>"##;
+        let (path_img, lw, lh) = rasterize_path_svg_bytes(path_svg, 760.0, 2.0).unwrap();
+        assert_eq!((path_img.width, path_img.height), (80, 40));
+        assert_eq!((lw, lh), (40.0, 20.0));
+    }
+
+    #[test]
+    fn release_all_gpu_textures_drops_resident_entries_once_and_keeps_cpu_cache() {
+        let mut s = ImageStore::default();
+        s.begin_render_frame();
+        s.insert("a".to_string(), CacheEntry::Ready(make_dummy_cached(400, 300)));
+        s.insert("b".to_string(), CacheEntry::Ready(make_dummy_cached(400, 300)));
+        s.insert("loading".to_string(), CacheEntry::Loading);
+
+        s.release_all_gpu_textures();
+        let released = s.take_gpu_releases();
+        assert_eq!(released.len(), 2, "both ready textures released on Home/Source transition");
+        assert_eq!(s.entries.len(), 3, "CPU cache preserved for instant return");
+
+        // 再次调用应为 O(1) 无操作
+        s.release_all_gpu_textures();
+        assert!(s.take_gpu_releases().is_empty());
+
+        // 切回所见即所得后重新触摸：再次标记为常驻 GPU，下次离开还能释放
+        s.touch_entry("a");
+        s.release_all_gpu_textures();
+        assert_eq!(s.take_gpu_releases().len(), 1);
     }
 
     fn base64_encode(input: &[u8]) -> String {

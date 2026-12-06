@@ -531,14 +531,16 @@ pub(super) struct ResizeAnchor {
     pub(super) remaining_frames: u8,
 }
 
-/// 块的高度取决于这些：内容、所在容器、交互状态（光标在不在里面、是否在编辑等）、异步内容的出图进度。
+/// 块的高度取决于这些：内容指纹、所在容器、交互状态（光标在不在里面、是否在编辑等）、异步内容的出图进度。
 #[derive(Clone, PartialEq)]
 pub(super) struct MeasureKey {
-    pub(super) block: RichBlock,
+    pub(super) block_fp: u128,
     pub(super) nest: Vec<Ctn>,
     /// 是不是引用的第一块 / 最后一块（决定进出引用时多留的那段空白）
     pub(super) edges: (bool, bool),
     pub(super) state: [bool; 8],
+    /// 是否为可折叠源码块（HTML / 公式块，收起态缓存高度供展开→收起滚动补偿使用）
+    pub(super) is_collapsible_raw: bool,
     pub(super) epoch: u64,
     pub(super) defs_rev: u64,
 }

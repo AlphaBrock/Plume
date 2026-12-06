@@ -90,18 +90,21 @@ pub fn decode_png_with_logical_size(
     })
 }
 
-/// 使用 `resvg` 将 SVG 字节流光栅化为高清 `CachedImage`（含 `RenderImage` 与 PNG/RGBA 像素），返回 `(CachedImage, logical_w, logical_h)`。
-pub fn rasterize_svg_bytes(
+/// 判断 SVG 是否包含 `<text` 元素：纯路径 SVG（如 mathra 公式与几何图标）完全不需要初始化系统字体库。
+pub(super) fn svg_needs_fonts(svg_bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"<text";
+    svg_bytes
+        .windows(NEEDLE.len())
+        .any(|w| w.eq_ignore_ascii_case(NEEDLE))
+}
+
+fn rasterize_svg_with_options(
     svg_bytes: &[u8],
     max_width: f32,
     scale: f32,
+    options: &usvg::Options<'_>,
 ) -> Result<(CachedImage, f32, f32), String> {
-    let options = usvg::Options {
-        fontdb: system_fontdb().clone(),
-        font_family: platform::UI_FONT.to_string(),
-        ..Default::default()
-    };
-    let tree = usvg::Tree::from_data(svg_bytes, &options).map_err(|e| e.to_string())?;
+    let tree = usvg::Tree::from_data(svg_bytes, options).map_err(|e| e.to_string())?;
     let raw_w = tree.size().width().max(1.0);
     let raw_h = tree.size().height().max(1.0);
     let fit = if raw_w > max_width {
@@ -141,6 +144,34 @@ pub fn rasterize_svg_bytes(
         logical_w,
         logical_h,
     ))
+}
+
+/// 光栅化纯路径 SVG（如 `mathra` 输出的公式 SVG）：绝不触碰 `system_fontdb()`，零字体扫描开销。
+pub fn rasterize_path_svg_bytes(
+    svg_bytes: &[u8],
+    max_width: f32,
+    scale: f32,
+) -> Result<(CachedImage, f32, f32), String> {
+    let options = usvg::Options::default();
+    rasterize_svg_with_options(svg_bytes, max_width, scale, &options)
+}
+
+/// 使用 `resvg` 将 SVG 字节流光栅化为高清 `CachedImage`，返回 `(CachedImage, logical_w, logical_h)`。
+/// 无 `<text` 元素的纯矢量 SVG 自动跳过 `system_fontdb()` 初始化。
+pub fn rasterize_svg_bytes(
+    svg_bytes: &[u8],
+    max_width: f32,
+    scale: f32,
+) -> Result<(CachedImage, f32, f32), String> {
+    if !svg_needs_fonts(svg_bytes) {
+        return rasterize_path_svg_bytes(svg_bytes, max_width, scale);
+    }
+    let options = usvg::Options {
+        fontdb: system_fontdb().clone(),
+        font_family: platform::UI_FONT.to_string(),
+        ..Default::default()
+    };
+    rasterize_svg_with_options(svg_bytes, max_width, scale, &options)
 }
 
 /// 按编辑区清晰度与像素预算计算光栅图的目标解码尺寸：

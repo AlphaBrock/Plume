@@ -3,10 +3,10 @@
 //! - 行内播放通过 `ICoreWebView2_3::SetVirtualHostNameToFolderMapping` 映射本地视频所在目录，
 //!   实现原生硬件加速解码、HTTP Range 拖动进度条、音频输出、倍速与全屏播放（零外部播放依赖）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +14,8 @@ use crate::media::image_cache::{self, CachedImage, fnv1a_64, is_remote_uri, norm
 use crate::storage;
 
 const MAX_MEMORY_METAS: usize = 64;
+/// 视频元数据与封面帧提取固定后台线程池大小，避免多视频文档同时并发启动大量 `ffprobe`/`ffmpeg` 子进程。
+const MAX_VIDEO_META_WORKERS: usize = 2;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct DiskVideoMeta {
@@ -98,7 +100,95 @@ pub fn clear_memory_cache() {
     }
 }
 
-/// 获取指定视频的封面图与元信息；若尚未加载则在后台线程异步提取并唤醒 UI 重绘。
+struct VideoMetaTask {
+    raw_uri: String,
+    base_dir: Option<PathBuf>,
+    key: String,
+}
+
+struct VideoMetaPool {
+    queue: Mutex<VecDeque<VideoMetaTask>>,
+    cv: Condvar,
+}
+
+impl VideoMetaPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<VideoMetaPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let pool = VideoMetaPool {
+                queue: Mutex::new(VecDeque::new()),
+                cv: Condvar::new(),
+            };
+            // 先把结构体初始化进静态槽位后再启动工作线程，下面改为 OnceLock 启动
+            pool
+        })
+    }
+
+    fn spawn(&self, task: VideoMetaTask) {
+        static WORKERS_STARTED: OnceLock<()> = OnceLock::new();
+        WORKERS_STARTED.get_or_init(|| {
+            for idx in 0..MAX_VIDEO_META_WORKERS {
+                let _ = std::thread::Builder::new()
+                    .name(format!("plume-video-meta-{idx}"))
+                    .spawn(|| {
+                        let pool = VideoMetaPool::global();
+                        loop {
+                            let task = {
+                                let mut q = pool
+                                    .queue
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                while q.is_empty() {
+                                    q = pool
+                                        .cv
+                                        .wait(q)
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                }
+                                q.pop_front()
+                            };
+                            let Some(task) = task else { continue };
+                            let local_path =
+                                resolve_local_video_path(&task.raw_uri, task.base_dir.as_deref());
+                            let meta = Arc::new(load_or_extract_meta(
+                                &task.key,
+                                local_path.as_deref(),
+                            ));
+                            let mut accepted = false;
+                            if let Ok(mut map) = meta_store().lock() {
+                                if map.contains_key(&task.key) {
+                                    accepted = true;
+                                    if let Some(MetaEntry::Ready(prev)) =
+                                        map.insert(task.key, MetaEntry::Ready(meta.clone()))
+                                    {
+                                        if let Some(poster) = &prev.poster {
+                                            image_cache::queue_drop_image(
+                                                poster.render_image.clone(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if !accepted {
+                                if let Some(poster) = &meta.poster {
+                                    image_cache::queue_drop_image(poster.render_image.clone());
+                                }
+                            } else {
+                                image_cache::notify_ui_refresh();
+                            }
+                        }
+                    });
+            }
+        });
+        let mut q = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.push_back(task);
+        self.cv.notify_one();
+    }
+}
+
+/// 获取指定视频的封面图与元信息；若尚未加载则在受限后台线程池异步提取并唤醒 UI 重绘。
 pub fn get_video_meta(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<VideoMeta>> {
     let key = cache_key(raw_uri, base_dir);
     if key.is_empty() {
@@ -124,20 +214,10 @@ pub fn get_video_meta(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<Vide
         map.insert(key.clone(), MetaEntry::Loading);
     }
 
-    let raw_owned = raw_uri.to_string();
-    let base_owned = base_dir.map(Path::to_path_buf);
-    let key_owned = key.clone();
-    std::thread::spawn(move || {
-        let local_path = resolve_local_video_path(&raw_owned, base_owned.as_deref());
-        let meta = Arc::new(load_or_extract_meta(&key_owned, local_path.as_deref()));
-        if let Ok(mut map) = meta_store().lock() {
-            if let Some(MetaEntry::Ready(prev)) = map.insert(key_owned, MetaEntry::Ready(meta)) {
-                if let Some(poster) = &prev.poster {
-                    image_cache::queue_drop_image(poster.render_image.clone());
-                }
-            }
-        }
-        image_cache::notify_ui_refresh();
+    VideoMetaPool::global().spawn(VideoMetaTask {
+        raw_uri: raw_uri.to_string(),
+        base_dir: base_dir.map(Path::to_path_buf),
+        key,
     });
     None
 }

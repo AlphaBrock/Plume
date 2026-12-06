@@ -1,4 +1,4 @@
-//! 离屏 WebView2 渲染工作线程：只做复杂 SVG 图片的浏览器级光栅化（事件驱动零轮询，空闲 45 秒释放）。
+//! 离屏 WebView2 渲染工作线程：只做复杂 SVG 图片的浏览器级光栅化（事件驱动零轮询，空闲 8 秒或关文档时立即释放）。
 
 use std::time::{Duration, Instant};
 
@@ -217,30 +217,67 @@ pub(super) async fn run_webview2_worker(cx: &mut AsyncApp) {
                     let mut s = s.borrow_mut();
                     s.queue_tx = None;
                     s.worker_running = false;
+                    s.close_requested = false;
                 });
             }
         }
         let _worker_guard = WorkerGuard;
 
+        const WEBVIEW2_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
         let mut view: Option<wv2::OffscreenView> = None;
         let mut req_id: u64 = 0;
 
         loop {
-            let next_job = ENGINE.with(|s| s.borrow_mut().queue.pop_front());
+            let (next_job, should_close) = ENGINE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.close_requested && st.queue.is_empty() {
+                    st.close_requested = false;
+                    return (None, true);
+                }
+                (st.queue.pop_front(), false)
+            });
+            if should_close {
+                drop(view);
+                return;
+            }
             let Some(job) = next_job else {
                 if view.is_none() {
                     return;
                 }
-                // 空闲 45 秒后释放离屏 WebView2 进程，使用事件通道挂起，零定时轮询唤醒
+                // 空闲 8 秒或收到关文档释放信号时立刻销毁离屏 WebView2 进程，使用事件通道挂起，零定时轮询唤醒
                 while queue_rx.try_recv().is_ok() {}
-                if ENGINE.with(|s| s.borrow().queue.is_empty()) {
+                let (idle_empty, close_now) = ENGINE.with(|s| {
+                    let st = s.borrow();
+                    (st.queue.is_empty(), st.close_requested)
+                });
+                if close_now && idle_empty {
+                    drop(view);
+                    return;
+                }
+                if idle_empty {
                     let recv = queue_rx.next();
-                    let timer = cx.background_executor().timer(Duration::from_secs(45));
+                    let timer = cx.background_executor().timer(WEBVIEW2_IDLE_TIMEOUT);
                     let mut recv = std::pin::pin!(recv);
                     let mut timer = std::pin::pin!(timer);
-                    if let Either::Right(_) = select(recv.as_mut(), timer.as_mut()).await {
-                        if ENGINE.with(|s| s.borrow().queue.is_empty()) {
-                            view = None;
+                    match select(recv.as_mut(), timer.as_mut()).await {
+                        Either::Right(_) => {
+                            if ENGINE.with(|s| s.borrow().queue.is_empty()) {
+                                view = None;
+                            }
+                        }
+                        Either::Left(_) => {
+                            let close_after_wake = ENGINE.with(|s| {
+                                let mut st = s.borrow_mut();
+                                if st.close_requested && st.queue.is_empty() {
+                                    st.close_requested = false;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if close_after_wake {
+                                view = None;
+                            }
                         }
                     }
                 }

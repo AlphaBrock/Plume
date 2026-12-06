@@ -92,31 +92,19 @@ pub fn apply_to_highlight_theme(hl: &mut HighlightTheme, dark: bool) {
     s.variable_special = Some(color(p.keyword));
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Tok {
-    Comment,
-    Keyword,
-    Literal,
-    String,
-    Number,
-    BuiltIn,
-    Type,
-    Title,
-    Tag,
-    Attr,
-}
-
-pub(super) fn color_of(t: Tok, p: SyntaxPalette) -> u32 {
-    match t {
-        Tok::Comment => p.comment,
-        Tok::Keyword => p.keyword,
-        Tok::Tag => p.tag,
-        Tok::Literal => p.literal,
-        Tok::Number => p.number,
-        Tok::String => p.string,
-        Tok::Type => p.ty,
-        Tok::Attr => p.attr,
-        Tok::BuiltIn | Tok::Title => p.function,
+/// 将 `syntect` 映射出的语义名转为 `(RGB hex, 是否斜体)`，与 `apply_to_highlight_theme` 保持 100% 同源配色。
+pub(super) fn style_of_semantic(name: &str, p: SyntaxPalette) -> Option<(u32, bool)> {
+    match name {
+        "comment" | "comment.doc" => Some((p.comment, true)),
+        "keyword" | "preproc" | "variable.special" => Some((p.keyword, false)),
+        "tag" | "tag.doctype" => Some((p.tag, false)),
+        "string" | "string.regex" | "string.special" | "text.literal" => Some((p.string, false)),
+        "string.escape" | "number" => Some((p.number, false)),
+        "boolean" | "constant" | "string.special.symbol" => Some((p.literal, false)),
+        "type" | "constructor" | "enum" | "label" => Some((p.ty, false)),
+        "attribute" | "property" => Some((p.attr, false)),
+        "function" | "title" => Some((p.function, false)),
+        _ => None,
     }
 }
 

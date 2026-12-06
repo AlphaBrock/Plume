@@ -15,7 +15,7 @@ use super::*;
 
 /// 内存里最多留多少张图、多少像素字节（按 BGRA 计，GPU 纹理另占约同等大小）。
 const MAX_MEMORY_DIAGRAMS: usize = 64;
-const MAX_MEMORY_DIAGRAM_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MEMORY_DIAGRAM_BYTES: usize = 16 * 1024 * 1024;
 /// 复制图片到剪贴板时用的光栅倍率，与屏幕缩放无关，保证贴到别处够清楚。
 const COPY_SCALE: f32 = 2.0;
 

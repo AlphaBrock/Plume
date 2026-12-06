@@ -1,7 +1,7 @@
-//! 统一代码块语法高亮：
-//! - 所见即所得代码块、HTML 导出、PDF 导出共用同一套零依赖词法高亮与配色体系
-//! - 源码模式通过 `apply_to_highlight_theme` 同步同一套调色板，保证全软件视觉完全一致
-//! - 语言标识统一通过 `crate::markdown::lang::lookup` 规范化，自动支持别名（如 `rs`/`py`/`sh`/`yml`/`tsx`）
+//! 统一代码块与源码模式语法高亮：
+//! - 所见即所得代码块、源码模式 `Editor`、HTML/PDF 导出、Word 导出全部共享同一套 `syntect` + `two-face`（200+ 语言）
+//!   单实例可释放引擎与 `SyntaxPalette` 配色体系，视觉 100% 一致
+//! - 按需加载，空闲 20 秒或关闭全部文档时整块释放 `SyntaxSet`（保留轻量结果缓存，零闪烁）
 
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -11,40 +11,47 @@ use gpui_kit::{FontStyle, HighlightStyle, Hsla, rgb};
 /// 语法高亮结果片段：字节范围、RGB 颜色（0xRRGGBB）、是否斜体（注释）。
 pub type HighlightSpan = (Range<usize>, u32, bool);
 
-mod languages;
-mod lexers;
+mod engine;
 mod palette;
 
-pub use palette::{SyntaxPalette, apply_to_highlight_theme, palette};
+pub use engine::{input_highlighter_factory, release_engine, release_idle_engine};
 #[cfg(test)]
 pub use palette::LIGHT_PALETTE;
-use languages::{Syntax, canonical_lang, syntax_for};
-use palette::{Tok, color_of};
+pub use palette::{apply_to_highlight_theme, palette};
+use engine::{canonical_lang, is_plain_lang, parse_language};
+use palette::style_of_semantic;
 
 /// 为指定语言的代码文本生成有序、不重叠的语法高亮片段（RGB hex + 是否斜体）。
 pub fn spans(lang: &str, text: &str, dark: bool) -> Vec<HighlightSpan> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let canon = canonical_lang(lang);
-    if canon.is_empty() || canon == "text" {
+    if text.is_empty() || is_plain_lang(lang) {
         return Vec::new();
     }
     let pal = palette(dark);
-    match canon.as_ref() {
-        "html" | "xml" => lexers::markup(text, pal),
-        "css" | "scss" => lexers::css(text, pal),
-        "json" => lexers::json(text, pal),
-        "yaml" | "toml" | "ini" => lexers::kv_config(text, pal),
-        "diff" => lexers::diff(text, pal),
-        "markdown" => lexers::markdown(text, pal),
-        "tex" => lexers::tex(text, pal),
-        "http" => lexers::http(text, pal),
-        other => match syntax_for(other) {
-            Some(s) => lexers::code(&s, text, pal),
-            None => Vec::new(),
-        },
+    let raw = parse_language(lang, text);
+    let mut out: Vec<HighlightSpan> = Vec::with_capacity(raw.len());
+    for (range, semantic) in raw {
+        let Some((hex, italic)) = style_of_semantic(semantic, pal) else {
+            continue;
+        };
+        // 剥离尾部换行符，避免注释等规则把 `\n` 包进 `<span>` / Word 样式 run
+        let mut end = range.end.min(text.len());
+        let start = range.start.min(end);
+        while end > start && matches!(text.as_bytes()[end - 1], b'\n' | b'\r') {
+            end -= 1;
+        }
+        if start >= end {
+            continue;
+        }
+        match out.last_mut() {
+            Some((last_r, last_hex, last_italic))
+                if last_r.end == start && *last_hex == hex && *last_italic == italic =>
+            {
+                last_r.end = end;
+            }
+            _ => out.push((start..end, hex, italic)),
+        }
     }
+    out
 }
 
 fn hash_code_key(canon: &str, text: &str, dark: bool) -> (u64, u64, bool) {
@@ -68,12 +75,32 @@ struct HighlightStyleCache {
 
 const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 256;
 
-/// 生成 gpui-kit `RenderContext::with_code_block_highlighter` 所需的 `HighlightStyle` 区间列表。
-/// 内置有界缓存，避免每帧滚动/光标闪烁重复词法分析同一代码块。
-pub fn highlight_styles(lang: &str, text: &str, dark: bool) -> Vec<(Range<usize>, HighlightStyle)> {
+fn style_cache() -> &'static std::sync::Mutex<HighlightStyleCache> {
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Mutex, OnceLock};
 
+    static CACHE: OnceLock<Mutex<HighlightStyleCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(HighlightStyleCache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    })
+}
+
+/// 清空代码块语法高亮样式缓存（关闭所有文档回主页时调用）。
+pub fn clear_cache() {
+    if let Ok(mut guard) = style_cache().lock() {
+        guard.map.clear();
+        guard.map.shrink_to_fit();
+        guard.order.clear();
+        guard.order.shrink_to_fit();
+    }
+}
+
+/// 生成 gpui-kit `RenderContext::with_code_block_highlighter` 所需的 `HighlightStyle` 区间列表。
+/// 内置有界缓存，避免每帧滚动/光标闪烁重复词法分析同一代码块。
+pub fn highlight_styles(lang: &str, text: &str, dark: bool) -> Vec<(Range<usize>, HighlightStyle)> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -82,13 +109,7 @@ pub fn highlight_styles(lang: &str, text: &str, dark: bool) -> Vec<(Range<usize>
         return Vec::new();
     }
     let key = hash_code_key(canon.as_ref(), text, dark);
-    static CACHE: OnceLock<Mutex<HighlightStyleCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| {
-        Mutex::new(HighlightStyleCache {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        })
-    });
+    let cache = style_cache();
     if let Ok(guard) = cache.lock() {
         if let Some(hit) = guard.map.get(&key) {
             return hit.clone();
@@ -179,23 +200,16 @@ mod tests {
 
     #[test]
     fn rust_matches_highlight_palette() {
-        let k = tokens(
-            "rs",
-            "fn main() {\n    println!(\"hi\"); // x\n    let n: u8 = 3;\n}",
-        );
-        assert_eq!(
-            k,
-            vec![
-                ("fn".into(), LIGHT_PALETTE.keyword),
-                ("main".into(), LIGHT_PALETTE.function),
-                ("println!".into(), LIGHT_PALETTE.function),
-                ("\"hi\"".into(), LIGHT_PALETTE.string),
-                ("// x".into(), LIGHT_PALETTE.comment),
-                ("let".into(), LIGHT_PALETTE.keyword),
-                ("u8".into(), LIGHT_PALETTE.ty),
-                ("3".into(), LIGHT_PALETTE.number),
-            ]
-        );
+        let src = "fn main() {\n    println!(\"hi\"); // x\n    let n: Option<u8> = Some(3);\n}";
+        let k = tokens("rs", src);
+        assert!(k.contains(&("fn".into(), LIGHT_PALETTE.keyword)), "{k:?}");
+        assert!(k.contains(&("main".into(), LIGHT_PALETTE.function)), "{k:?}");
+        assert!(k.contains(&("println!".into(), LIGHT_PALETTE.function)), "{k:?}");
+        assert!(k.contains(&("\"hi\"".into(), LIGHT_PALETTE.string)), "{k:?}");
+        assert!(k.contains(&("// x".into(), LIGHT_PALETTE.comment)), "{k:?}");
+        assert!(k.contains(&("let".into(), LIGHT_PALETTE.keyword)), "{k:?}");
+        assert!(k.contains(&("Option".into(), LIGHT_PALETTE.ty)), "{k:?}");
+        assert!(k.contains(&("3".into(), LIGHT_PALETTE.number)), "{k:?}");
     }
 
     #[test]
@@ -240,5 +254,79 @@ mod tests {
         assert!(html.contains("&gt;"));
         assert!(html.contains("color:#b2565c"));
         assert!(html.contains("font-style:italic"));
+    }
+
+    #[test]
+    fn syntect_engine_loads_on_demand_and_releases_cleanly() {
+        use std::time::Duration;
+
+        // 使用独立 EnginePool 验证按需加载与空闲/主动释放状态机（不受并行测试影响，零偶发抖动）
+        let pool = engine::EnginePool::new();
+        assert!(!pool.is_loaded());
+
+        // 纯文本与空正文绝不触发 SyntaxSet 加载
+        assert!(engine::parse_language_with(&pool, "text", "fn main() {}").is_empty());
+        assert!(engine::parse_language_with(&pool, "rust", "").is_empty());
+        assert!(!pool.is_loaded(), "plain text or empty input must not load SyntaxSet");
+
+        // 构造源码编辑器工厂同样不触发加载
+        let factory = input_highlighter_factory();
+        assert!(factory("markdown").is_some());
+        assert!(factory("text").is_none());
+
+        // 首次真实代码解析按需加载 SyntaxSet
+        let parsed = engine::parse_language_with(&pool, "rust", "fn demo() -> u32 { 42 }");
+        assert!(!parsed.is_empty());
+        assert!(pool.is_loaded());
+
+        // 未到空闲超时时不释放；超过超时立即释放
+        assert!(!pool.release_idle_after(Duration::from_secs(3600)));
+        assert!(pool.is_loaded());
+        assert!(pool.release_idle_after(Duration::ZERO));
+        assert!(!pool.is_loaded());
+
+        // 释放后再次请求新语言（如 nginx）按需重载，再主动 release 立即归零
+        let nginx = engine::parse_language_with(&pool, "nginx", "server {\n    listen 80;\n}\n");
+        assert!(!nginx.is_empty());
+        assert!(pool.is_loaded());
+        assert!(pool.release());
+        assert!(!pool.is_loaded());
+        assert!(!pool.release(), "second release on empty pool is a no-op");
+
+        // 结果缓存校验：highlight_styles 写入后即使主动释放全局引擎仍可稳定返回同等高亮区间
+        let sample = "fn cached_style_hit() -> usize { 7 }";
+        let first = highlight_styles("rust", sample, false);
+        assert!(!first.is_empty());
+        let _ = release_engine();
+        let second = highlight_styles("rust", sample, false);
+        assert_eq!(second.len(), first.len());
+    }
+
+    #[test]
+    fn extended_languages_and_long_minified_line_guard() {
+        for lang in [
+            "rust", "rs", "toml", "typescript", "ts", "tsx", "javascript", "js", "jsx",
+            "python", "py", "bash", "sh", "powershell", "ps1", "yaml", "yml", "json", "jsonc",
+            "markdown", "md", "go", "c", "cpp", "csharp", "cs", "java", "kotlin", "swift",
+            "ruby", "html", "css", "scss", "sql", "diff", "make", "makefile", "cmake",
+            "dockerfile", "nginx", "graphql", "protobuf", "zig", "lua", "php", "haskell",
+            "elixir", "nix", "tex", "latex",
+        ] {
+            assert!(
+                engine::supports_syntax(lang),
+                "expected syntax support for `{lang}`"
+            );
+        }
+        assert!(!engine::supports_syntax("text"));
+        assert!(!engine::supports_syntax("no-such-lang-xyz"));
+
+        // 超长压缩单行安全跳过，紧随其后的正常行仍精准高亮
+        let huge_line = format!("{{\"a\":\"{}\"}}\n", "x".repeat(6000));
+        let input = format!("{huge_line}{{\"ok\": true}}\n");
+        let sp = spans("json", &input, false);
+        assert!(
+            sp.iter().any(|(r, hex, _)| &input[r.clone()] == "true" && *hex == LIGHT_PALETTE.literal),
+            "normal line after skipped minified line must still highlight"
+        );
     }
 }

@@ -564,3 +564,55 @@ fn ordered_list_multiline_items_keep_line_breaks_before_and_after_click() {
         "1. 第一项标题\n   第一项续行说明内容，用于验证软换行与缩进对齐。（已验证）\n2. 第二项标题\n第二项无缩进续行说明内容，用于验证点击聚焦不重排。\n"
     );
 }
+
+#[test]
+fn block_fingerprint_and_cow_undo_share_unchanged_blocks() {
+    // 1. content_fingerprint 必须对任意字段变化与长度边界敏感
+    let a = RichBlock::CodeBlock {
+        id: 7,
+        lang: "ab".into(),
+        code: "c".into(),
+    };
+    let b = RichBlock::CodeBlock {
+        id: 7,
+        lang: "a".into(),
+        code: "bc".into(),
+    };
+    assert_ne!(
+        a.content_fingerprint(),
+        b.content_fingerprint(),
+        "length-prefixed fields must not collide"
+    );
+    let mut c = a.clone();
+    assert_eq!(a.content_fingerprint(), c.content_fingerprint());
+    if let RichBlock::CodeBlock { id, .. } = &mut c {
+        *id = 8;
+    }
+    assert_ne!(a.content_fingerprint(), c.content_fingerprint());
+
+    // 2. 20 块文档仅编辑第 1 块并多次推入撤销快照：相邻快照间 19 个未改动的块必须通过 Arc 指针共享
+    let mut md = String::new();
+    for i in 0..20 {
+        md.push_str(&format!("Paragraph number {i} with sample text.\n\n"));
+    }
+    let mut doc = RichDoc::from_markdown(&md, None);
+    assert_eq!(doc.blocks.len(), 20);
+
+    doc.replace_in_leaf(LeafAddr::Block(0), 0..0, "Edit1 ");
+    doc.replace_in_leaf(LeafAddr::Block(0), 0..0, "Edit2 ");
+    assert_eq!(doc.undo_depth(), 2);
+    assert_eq!(
+        doc.undo_shared_block_count(),
+        19,
+        "19 untouched blocks must share the exact same Arc<RichBlock> across snapshots"
+    );
+
+    // 3. 连续撤销与重做必须精准还原内容与结构，且未改动块在原样写回时保持 pristine
+    assert!(doc.undo().is_some());
+    assert!(doc.leaf_rendered_text(LeafAddr::Block(0)).starts_with("Edit1 "));
+    assert!(doc.undo().is_some());
+    assert_eq!(doc.to_markdown(), md, "undoing back to pristine must round-trip byte-identically");
+    assert!(doc.redo().is_some());
+    assert!(doc.redo().is_some());
+    assert!(doc.leaf_rendered_text(LeafAddr::Block(0)).starts_with("Edit2 Edit1 "));
+}

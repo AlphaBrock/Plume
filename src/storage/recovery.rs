@@ -99,12 +99,23 @@ fn all_recoveries_in(dir: &Path) -> Vec<RecoveryData> {
     found.into_iter().map(|(_, data)| data).collect()
 }
 
-/// 最近写的那份；空的未命名草稿不算（不值得当成“已恢复”的文档打开，启动时会被清掉）。
-fn latest_recovery_in(dir: &Path) -> Option<RecoveryData> {
+/// 最近写的那份满足 `predicate` 的恢复数据；空的未命名草稿不算（不值得当成“已恢复”的文档打开，启动时会被清掉）。
+fn latest_recovery_matching_in(
+    dir: &Path,
+    mut predicate: impl FnMut(&RecoveryData) -> bool,
+) -> Option<RecoveryData> {
     all_recoveries_in(dir)
         .into_iter()
         .rev()
-        .find(|data| data.file_path.is_some() || !data.content.trim().is_empty())
+        .find(|data| {
+            (data.file_path.is_some() || !data.content.trim().is_empty()) && predicate(data)
+        })
+}
+
+/// 最近写的那份；空的未命名草稿不算（不值得当成“已恢复”的文档打开，启动时会被清掉）。
+#[cfg(test)]
+fn latest_recovery_in(dir: &Path) -> Option<RecoveryData> {
+    latest_recovery_matching_in(dir, |_| true)
 }
 
 fn untitled_recoveries_in(dir: &Path) -> Vec<RecoveryData> {
@@ -243,9 +254,9 @@ pub fn load_recovery_for(file_path: Option<&str>) -> Option<RecoveryData> {
     load_recovery_in(&data_dir()?, file_path)
 }
 
-/// 最近写的那份恢复数据，不带文件启动时恢复它。不删除。
-pub fn latest_recovery() -> Option<RecoveryData> {
-    latest_recovery_in(&data_dir()?)
+/// 最近写的那份满足过滤条件的恢复数据，不带文件启动时恢复它（可用于跳过其他存活窗口正在编辑的未命名草稿）。不删除。
+pub fn latest_recovery_matching(predicate: impl FnMut(&RecoveryData) -> bool) -> Option<RecoveryData> {
+    latest_recovery_matching_in(&data_dir()?, predicate)
 }
 
 pub fn clear_recovery_for(file_path: Option<&str>) {
@@ -407,6 +418,28 @@ mod tests {
             untitled_recoveries_in(&dir).into_iter().map(|d| d.content).collect();
         contents.sort();
         assert_eq!(contents, ["一", "二"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn latest_recovery_matching_skips_live_other_window_draft() {
+        let dir = temp_dir("matching-filter");
+        let mut crashed = draft(None, "已崩溃窗口草稿");
+        crashed.untitled_id = Some("untitled-1111-1".into());
+        save_recovery_in(&dir, &crashed).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        let mut live_other = draft(None, "另一存活窗口正在编辑");
+        live_other.untitled_id = Some("untitled-2222-1".into());
+        save_recovery_in(&dir, &live_other).unwrap();
+
+        // 模拟 pid 2222 仍在运行：过滤掉它后应选中较早但属于已退出进程的草稿，绝不抢占存活窗口的草稿
+        let picked = latest_recovery_matching_in(&dir, |d| {
+            d.untitled_id.as_deref() != Some("untitled-2222-1")
+        })
+        .expect("should fall back to crashed draft");
+        assert_eq!(picked.untitled_id.as_deref(), Some("untitled-1111-1"));
+        assert_eq!(picked.content, "已崩溃窗口草稿");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

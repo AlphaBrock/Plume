@@ -130,7 +130,9 @@ impl RichDoc {
                 source_map.origins.insert(
                     block.id(),
                     BlockOrigin {
-                        parsed: block.clone(),
+                        parsed_fp: block.content_fingerprint(),
+                        parsed_is_list_item: block.is_list_item(),
+                        parsed_list_indent: block.list_indent(),
                         nest: origin_nest,
                         text: normalized[start..end].to_string(),
                         order: source_map.count,
@@ -232,7 +234,7 @@ impl RichDoc {
                         {
                             o.gap_before.matches('\n').count() >= 2
                                 || (prev_was_list == prev_block.is_list_item()
-                                    && o.parsed.is_list_item() == block.is_list_item())
+                                    && o.parsed_is_list_item == block.is_list_item())
                         }
                         _ => false,
                     };
@@ -257,7 +259,8 @@ impl RichDoc {
                 }
             }
             starts.push(out.len());
-            let pristine = origin.filter(|o| o.parsed == *block && o.nest.as_slice() == path);
+            let pristine =
+                origin.filter(|o| o.parsed_fp == block.content_fingerprint() && o.nest.as_slice() == path);
             // 测量原文列宽/前导空格前先剥离 `quotes` 层 `> ` 引用前缀，避免引用内嵌套列表缩进被误算成 0 级
             fn strip_quote_prefixes<'a>(mut r: &'a str, quotes: usize) -> &'a str {
                 for _ in 0..quotes {
@@ -297,7 +300,7 @@ impl RichDoc {
                 } else {
                     let leading = match (origin, sibling) {
                         (_, Some((_, lead))) => lead,
-                        (Some(o), _) if o.parsed.list_indent() == Some(level) => {
+                        (Some(o), _) if o.parsed_list_indent == Some(level) => {
                             leading_spaces(strip_quote_prefixes(&o.text, quotes))
                         }
                         // 原文里就有的项，原来的缩进在上级下面仍然合法就照旧（原样写着的子项才还挂在它下面）；
@@ -335,7 +338,7 @@ impl RichDoc {
             }
             prev = Some((
                 block,
-                origin.map(|o| (o.order, o.parsed.is_list_item(), o.nest.as_slice())),
+                origin.map(|o| (o.order, o.parsed_is_list_item, o.nest.as_slice())),
             ));
             prev_path = path;
         }
@@ -357,7 +360,7 @@ impl RichDoc {
         let id = doc.blocks.get(idx)?.id();
         let origin = doc.source.origins.get_mut(&id)?;
         let original = origin.text.clone();
-        origin.parsed = RichBlock::ThematicBreak { id: u64::MAX };
+        origin.parsed_fp = origin.parsed_fp.wrapping_add(1);
         Some((doc.emit().0, original))
     }
 
@@ -605,21 +608,59 @@ impl RichDoc {
         self.cursor_snapshot = CursorSnapshot { leaf, anchor, head };
     }
 
+    /// 构造带结构共享的撤销快照：优先按同下标、其次按块 ID 复用参考快照中未改动的 `Arc<RichBlock>` 与 `Arc<nest>`。
+    fn build_snapshot(&self, reference: Option<&UndoSnapshot>) -> UndoSnapshot {
+        let mut by_id: Option<HashMap<u64, &Arc<RichBlock>>> = None;
+        let blocks = match reference {
+            Some(prev) => self
+                .blocks
+                .iter()
+                .enumerate()
+                .map(|(idx, cur)| {
+                    if let Some(prev_arc) = prev.blocks.get(idx) {
+                        if **prev_arc == *cur {
+                            return Arc::clone(prev_arc);
+                        }
+                    }
+                    let index = by_id.get_or_insert_with(|| {
+                        prev.blocks
+                            .iter()
+                            .map(|arc| (arc.id(), arc))
+                            .collect()
+                    });
+                    if let Some(prev_arc) = index.get(&cur.id()) {
+                        if ***prev_arc == *cur {
+                            return Arc::clone(prev_arc);
+                        }
+                    }
+                    Arc::new(cur.clone())
+                })
+                .collect(),
+            None => self.blocks.iter().cloned().map(Arc::new).collect(),
+        };
+        let nest = match reference {
+            Some(prev) if *prev.nest == self.nest => Arc::clone(&prev.nest),
+            _ => Arc::new(self.nest.clone()),
+        };
+        UndoSnapshot {
+            blocks,
+            nest,
+            cursor: self.cursor_snapshot.clone(),
+        }
+    }
+
     pub fn push_undo(&mut self) {
         self.typing = None;
         self.bump_revision();
-        if self
-            .undo_stack
-            .last()
-            .is_some_and(|top| top.blocks == self.blocks && top.nest == self.nest)
-        {
+        if self.undo_stack.last().is_some_and(|top| {
+            top.blocks.len() == self.blocks.len()
+                && top.blocks.iter().zip(&self.blocks).all(|(a, b)| **a == *b)
+                && *top.nest == self.nest
+        }) {
             return;
         }
-        self.undo_stack.push(UndoSnapshot {
-            blocks: self.blocks.clone(),
-            nest: self.nest.clone(),
-            cursor: self.cursor_snapshot.clone(),
-        });
+        let snap = self.build_snapshot(self.undo_stack.last());
+        self.undo_stack.push(snap);
         self.undo_pushes += 1;
         if self.undo_stack.len() > MAX_UNDO_STEPS {
             self.undo_stack.remove(0);
@@ -637,6 +678,21 @@ impl RichDoc {
         self.undo_stack.len()
     }
 
+    /// 测试用：返回最后两个撤销快照共享同一 `Arc<RichBlock>` 指针的块数。
+    #[cfg(test)]
+    pub(crate) fn undo_shared_block_count(&self) -> usize {
+        if self.undo_stack.len() < 2 {
+            return 0;
+        }
+        let a = &self.undo_stack[self.undo_stack.len() - 2];
+        let b = &self.undo_stack[self.undo_stack.len() - 1];
+        a.blocks
+            .iter()
+            .zip(&b.blocks)
+            .filter(|(x, y)| Arc::ptr_eq(x, y))
+            .count()
+    }
+
     fn restore_history_step(&mut self, is_undo: bool) -> Option<CursorSnapshot> {
         self.typing = None;
         let snap = if is_undo {
@@ -644,11 +700,10 @@ impl RichDoc {
         } else {
             self.redo_stack.pop()?
         };
-        let current = UndoSnapshot {
-            blocks: std::mem::replace(&mut self.blocks, snap.blocks),
-            nest: std::mem::replace(&mut self.nest, snap.nest),
-            cursor: std::mem::replace(&mut self.cursor_snapshot, snap.cursor.clone()),
-        };
+        let current = self.build_snapshot(Some(&snap));
+        self.blocks = snap.blocks.iter().map(|b| (**b).clone()).collect();
+        self.nest = (*snap.nest).clone();
+        self.cursor_snapshot = snap.cursor.clone();
         if is_undo {
             self.redo_stack.push(current);
         } else {

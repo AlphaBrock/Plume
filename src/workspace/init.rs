@@ -39,7 +39,9 @@ impl MarkdownWorkspace {
                     RichDoc::from_markdown("", None)
                 }
             }
-        } else if let Some(mut recovery) = storage::latest_recovery() {
+        } else if let Some(mut recovery) =
+            storage::latest_recovery_matching(|r| !tabs::is_live_other_window_untitled(r))
+        {
             opened_directly = true;
             if recovery.file_path.is_none() {
                 if recovery.untitled_id.is_none() {
@@ -97,12 +99,15 @@ impl MarkdownWorkspace {
         let file_tree_state = cx.new(|cx| TreeState::new(cx));
 
         // 延迟填充源码编辑器（启动在 WYSIWYG / 主页时无需预序列化完整文档，切到源码模式时由 set_mode 填充）
+        // 绑定 Plume 自管的可释放 syntect 高亮工厂（空正文期 0 字节、空闲/关文档可整块释放）
         let source_editor = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut ed = EditorState::new(window, cx)
                 .language("markdown")
                 .line_number(true)
                 .soft_wrap(true)
-                .searchable(true)
+                .searchable(true);
+            ed.set_highlighter_factory(crate::markdown::highlight::input_highlighter_factory(), cx);
+            ed
         });
 
         let mermaid_input = cx.new(|cx| {
@@ -495,9 +500,6 @@ impl MarkdownWorkspace {
         })
         .detach();
 
-        // 在低优先级后台线程预热系统字体库，消除首次滚动遇 SVG/Mermaid/公式时的主线程字体扫描卡顿
-        image_cache::warm_system_fontdb();
-
         // 注册后台图片、Mermaid 与公式渲染完成刷新通道（零轮询 + 12ms 帧合并防抖，避免并发解码风暴反复全量重绘）
         let (refresh_tx, mut refresh_rx) = futures::channel::mpsc::unbounded::<()>();
         image_cache::register_refresh_sender(refresh_tx);
@@ -517,10 +519,15 @@ impl MarkdownWorkspace {
         })
         .detach();
 
-        // 有未保存的修改时每 2 秒写一次恢复数据，崩溃或被强制结束最多丢 2 秒内的输入
+        // 有未保存的修改时每 2 秒写一次恢复数据，崩溃或被强制结束最多丢 2 秒内的输入；
+        // 同时检查语法高亮引擎是否空闲超时（20s），超时后整块释放 SyntaxSet（保留轻量结果缓存）并提示堆回收。
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
+                if crate::markdown::highlight::release_idle_engine() {
+                    #[cfg(windows)]
+                    platform::compact_process_heap();
+                }
                 if this.update(cx, |ws, cx| ws.autosave_recovery(cx)).is_err() {
                     break;
                 }

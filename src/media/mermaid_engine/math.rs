@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{App, Hsla, Rgba};
 
-use crate::media::image_cache::{self, fnv1a_64, rasterize_svg_bytes};
+use crate::media::image_cache::{self, fnv1a_64, rasterize_path_svg_bytes};
 use super::*;
 
 pub fn math_cache_key(tex: &str, display: bool) -> u64 {
@@ -140,7 +140,8 @@ pub(super) fn rasterize_math(svg: &MathSvg, font_px: f32, color: Hsla, scale: f3
     let colored = svg.svg.replace("currentColor", &hex_color(color));
     let em = font_px * MATH_SCALE;
     let zoom = em / 16.0;
-    let (cached, w16, h16) = rasterize_svg_bytes(colored.as_bytes(), f32::MAX, zoom * scale.max(1.0))?;
+    let (cached, w16, h16) =
+        rasterize_path_svg_bytes(colored.as_bytes(), f32::MAX, zoom * scale.max(1.0))?;
     let height = h16 * zoom;
     Ok(MathImage {
         cached: Arc::new(cached),
@@ -151,12 +152,7 @@ pub(super) fn rasterize_math(svg: &MathSvg, font_px: f32, color: Hsla, scale: f3
 }
 
 fn store_raster(s: &mut EngineState, raster_key: RasterKey, img: MathImage) {
-    if s.math_rasters.len() >= MAX_MATH_RASTERS {
-        for (_, prev) in s.math_rasters.drain() {
-            image_cache::queue_drop_image(prev.cached.render_image.clone());
-        }
-    }
-    s.math_rasters.insert(raster_key, Arc::new(img));
+    s.insert_math_raster_with_budget(raster_key, img, MAX_MATH_RASTERS, MAX_MATH_RASTER_BYTES);
 }
 
 /// 取一条公式的图：缓存里有就直接给，没有就放到后台线程排版并光栅化。
@@ -171,8 +167,9 @@ pub fn render_math(tex: &str, display: bool, font_px: f32, color: Hsla, scale: f
 
     let known = ENGINE.with(|state| {
         let mut s = state.borrow_mut();
-        if let Some(img) = s.math_rasters.get(&raster_key) {
-            return Err(MathStatus::Ready(img.clone()));
+        if let Some(img) = s.math_rasters.get(&raster_key).cloned() {
+            s.touch_math_raster(raster_key);
+            return Err(MathStatus::Ready(img));
         }
         let known = match s.math_done.get(&key).cloned() {
             Some(Err(err)) => return Err(MathStatus::Failed(err)),

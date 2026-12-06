@@ -157,7 +157,7 @@ impl MarkdownWorkspace {
                     {
                         continue;
                     }
-                    self.detach_tab_at(ix);
+                    self.detach_tab_at(ix, cx);
                     session_changed = true;
                     ui_changed = true;
                     let name = path

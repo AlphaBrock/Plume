@@ -340,10 +340,14 @@ impl MarkdownWorkspace {
                 idx,
                 block_id,
                 MeasureKey {
-                    block: block.clone(),
+                    block_fp: block.content_fingerprint(),
                     nest: self.doc.nest_of(idx).to_vec(),
                     edges: quote_edges(&self.doc, idx),
                     state: block_state(idx, block_id),
+                    is_collapsible_raw: matches!(
+                        block,
+                        RichBlock::HtmlBlock { .. } | RichBlock::MathBlock { .. }
+                    ),
                     epoch: if matches!(block, RichBlock::Toc { .. }) {
                         self.doc.revision
                     } else if block_has_async_content(block) {
@@ -668,6 +672,9 @@ impl MarkdownWorkspace {
             measure_metas.push(None);
             planned_tops.push(tops[next_unplaced]);
         }
+        // 本帧可见块全部完成 `touch_entry()` 后立即回收仍处于离屏态的待释放 GPU 纹理，
+        // 避免滚停后把 `begin_render_frame()` 标出的纹理拖到下一帧甚至永不释放。
+        image_cache::drain_dropped_images(window);
         // 滚动锚定：离屏块（尤其是图片、公式）只有进入虚拟窗口才实测，视口上方的块从估算高度换成实测高度时，
         // 下面的内容会整体挪动。排版后对比视口里第一个块的实际位置和预计位置，按差值修正滚动位置，正在看的内容不跳。
         // 平滑滚动和跳转自己会对齐目标，期间不插手；在顶部时上方没有块，也不需要。
@@ -774,9 +781,7 @@ impl MarkdownWorkspace {
                             height,
                         },
                     );
-                    if matches!(key.block, RichBlock::HtmlBlock { .. } | RichBlock::MathBlock { .. })
-                        && !key.state[0]
-                    {
+                    if key.is_collapsible_raw && !key.state[0] {
                         collapsed_heights_sink.borrow_mut().insert(*id, height);
                     }
                     resized[i] = old.is_none_or(|m| (m.height - height).abs() > 0.01);
@@ -1237,7 +1242,7 @@ fn plan_virtual_blocks(
                 && m.key.defs_rev == want_defs_rev
                 && m.key.nest.as_slice() == nest
                 && m.key.edges == quote_edges(doc, i)
-                && m.key.block == *b)
+                && m.key.block_fp == b.content_fingerprint())
                 .then_some(m.height)
         });
         // 仅从未测过的新文本块才强制首测；因环境缩放过期但已有旧实测高度的离屏块与异步块只随虚拟窗口按需重测。
@@ -1462,10 +1467,11 @@ mod virtual_tests {
             last_block.id(),
             Measured {
                 key: MeasureKey {
-                    block: last_block.clone(),
+                    block_fp: last_block.content_fingerprint(),
                     nest: doc.nest_of(last_idx).to_vec(),
                     edges: quote_edges(&doc, last_idx),
                     state: state_fn(last_idx, last_block.id()),
+                    is_collapsible_raw: false,
                     epoch: 1,
                     defs_rev: 0,
                 },
@@ -1516,10 +1522,11 @@ mod virtual_tests {
             far_block.id(),
             Measured {
                 key: MeasureKey {
-                    block: far_block.clone(),
+                    block_fp: far_block.content_fingerprint(),
                     nest: doc.nest_of(far_idx).to_vec(),
                     edges: quote_edges(&doc, far_idx),
                     state: state_fn(far_idx, far_block.id()),
+                    is_collapsible_raw: false,
                     epoch: 0,
                     defs_rev: 0,
                 },

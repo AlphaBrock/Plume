@@ -147,10 +147,16 @@ impl DirectXAtlasTextures {
         height: DevicePixels(1024),
     };
 
+    /// 彩色大图（正文截图、Mermaid、大图公式等）使用精确尺寸的独占纹理，
+    /// 避免被 820px 列宽解码图装入 1024×1024（4MB）共享页并与常驻 UI 图标混排，导致离屏/关文档后无法销毁 D3D11 纹理。
+    /// 小图标与细长徽章/短行内公式（例如 280×24）仍留在共享图集，减少纹理切换开销。
     fn is_dedicated_size(size: Size<DevicePixels>, kind: AtlasTextureKind) -> bool {
-        kind == AtlasTextureKind::Polychrome
-            && (size.width > Self::DEFAULT_ATLAS_SIZE.width
-                || size.height > Self::DEFAULT_ATLAS_SIZE.height)
+        if kind != AtlasTextureKind::Polychrome {
+            return false;
+        }
+        let w = size.width.0;
+        let h = size.height.0;
+        w >= 512 || h >= 512 || (w >= 256 && h >= 64) || (h >= 256 && w >= 64)
     }
 
     fn allocate(
@@ -425,23 +431,85 @@ mod tests {
             width: DevicePixels(64),
             height: DevicePixels(64),
         };
-        let big = Size {
-            width: DevicePixels(700),
-            height: DevicePixels(700),
+        // 240×240 位于共享图集阈值以内，1024×1024 页恰好可排下 4×4 = 16 块（960×960），右侧余 64px 容纳 keeper。
+        let tile_size = Size {
+            width: DevicePixels(240),
+            height: DevicePixels(240),
         };
 
-        let keeper_key = make_image_key(1);
-        let big_key_a = make_image_key(2);
-        let big_key_b = make_image_key(3);
+        let keeper_tile = insert_tile(&atlas, make_image_key(1), small);
+        let mut on_first_page = Vec::new();
+        let mut spilled_key = None;
+        for i in 0..32 {
+            let key = make_image_key(100 + i);
+            let t = insert_tile(&atlas, key.clone(), tile_size);
+            if t.texture_id == keeper_tile.texture_id {
+                on_first_page.push(key);
+            } else {
+                spilled_key = Some(key);
+                break;
+            }
+        }
+        assert!(
+            !on_first_page.is_empty() && spilled_key.is_some(),
+            "first shared page should hold multiple 240x240 tiles before spilling to a second page"
+        );
+        atlas.remove(&spilled_key.unwrap());
+        // 释放第 0 页上的全部 240×240 块（仅保留 keeper_tile 钉住第 0 页），确保 etagere 回收整个 shelf 供后续复用
+        for key in &on_first_page {
+            atlas.remove(key);
+        }
 
-        let keeper_tile = insert_tile(&atlas, keeper_key, small);
-        let tile_a = insert_tile(&atlas, big_key_a.clone(), big);
-        assert_eq!(keeper_tile.texture_id, tile_a.texture_id);
+        let reused_tile = insert_tile(&atlas, make_image_key(200), tile_size);
+        assert_eq!(
+            reused_tile.texture_id, keeper_tile.texture_id,
+            "removed shared-page tile space must be reusable without allocating a new page"
+        );
+    }
 
-        atlas.remove(&big_key_a);
+    #[test]
+    fn test_column_width_image_gets_dedicated_polychrome_texture_and_frees_immediately() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
 
-        let tile_b = insert_tile(&atlas, big_key_b, big);
-        assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+        // 1× 屏按正文列宽解码后的 820×487 截图必须走独占纹理，关文档/离屏即刻释放，不被 16×16 图标钉死
+        let column_shot = Size {
+            width: DevicePixels(820),
+            height: DevicePixels(487),
+        };
+        let icon = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        let badge = Size {
+            width: DevicePixels(280),
+            height: DevicePixels(24),
+        };
+
+        let shot_key = make_image_key(20);
+        let icon_key = make_image_key(21);
+        let badge_key = make_image_key(22);
+
+        let shot_tile = insert_tile(&atlas, shot_key.clone(), column_shot);
+        let icon_tile = insert_tile(&atlas, icon_key, icon);
+        let badge_tile = insert_tile(&atlas, badge_key, badge);
+
+        assert_ne!(
+            shot_tile.texture_id, icon_tile.texture_id,
+            "column-width document image must not share a 4MB page with persistent UI icons"
+        );
+        assert_eq!(
+            icon_tile.texture_id, badge_tile.texture_id,
+            "thin badges and small icons should keep sharing the polychrome atlas page"
+        );
+
+        atlas.remove(&shot_key);
+        assert!(
+            atlas.get_texture_view(shot_tile.texture_id).is_none(),
+            "dropping column-width image must immediately destroy its dedicated D3D11 texture"
+        );
+        assert!(atlas.get_texture_view(icon_tile.texture_id).is_some());
     }
 
     #[test]

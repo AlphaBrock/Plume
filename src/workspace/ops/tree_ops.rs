@@ -260,7 +260,7 @@ impl MarkdownWorkspace {
         let locale = Self::locale(cx);
         match sidebar::move_entry(&src, &target_dir) {
             Ok(target) if target != src => {
-                self.after_entry_moved(&src, &target);
+                self.after_entry_moved(&src, &target, cx);
                 self.refresh_workspace_tree(Some(target), cx);
             }
             Ok(_) => {}
@@ -454,7 +454,7 @@ impl MarkdownWorkspace {
                     }
                 }
                 let target = sidebar::rename_entry(&path, &name).map_err(|e| Self::io_error_text(locale, &e))?;
-                this.after_entry_moved(&path, &target);
+                this.after_entry_moved(&path, &target, cx);
                 this.refresh_workspace_tree(Some(target), cx);
                 Ok(())
             },
@@ -464,9 +464,9 @@ impl MarkdownWorkspace {
     }
 
     /// 文件或文件夹改名后，把指向它（或它里面）的路径都换成新位置：当前文档、最近文件、已登记的工作区。
-    fn after_entry_moved(&mut self, old: &Path, new: &Path) {
+    fn after_entry_moved(&mut self, old: &Path, new: &Path, cx: &App) {
         // 所有标签（含当前标签）的路径和按路径存的恢复数据一起挪到新位置
-        self.remap_tab_paths(old, new);
+        self.remap_tab_paths(old, new, cx);
         self.save_session();
         let remap = |s: &mut String| {
             if let Some(p) = sidebar::remap_moved_path(Path::new(s.as_str()), old, new) {
@@ -575,7 +575,7 @@ impl MarkdownWorkspace {
             .as_deref()
             .is_some_and(|cur| sidebar::path_within(cur, path));
         // 打开着的相关文档（包括正在编辑的）变成未保存、标签保留原名划掉，保存时重新选位置
-        self.detach_deleted_tabs(path);
+        self.detach_deleted_tabs(path, cx);
         if open_inside {
             window.push_notification(Notification::warning(locale.text("tree_deleted_open_notice")), cx);
         } else {
