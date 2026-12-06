@@ -750,7 +750,7 @@ impl MarkdownWorkspace {
                 }
             }
 
-            // 选中图片时展示与格式栏同一套风格的属性工具条（支持编辑 alt/url、复制图片像素、复制 Markdown 与重新加载）
+            // 选中图片时展示与格式栏同一套风格的属性工具条（支持编辑 alt/url、放大查看、复制图片像素、复制 Markdown 与带反馈重新加载）
             if let Some((img_addr, img_piece_idx)) = self.selected_image {
                 if img_addr.block_index() == idx {
                     let (img_alt_val, img_url_val) = self
@@ -759,9 +759,55 @@ impl MarkdownWorkspace {
                         .and_then(|rt| rt.image_by_piece(img_piece_idx))
                         .map(|(a, u)| (a.to_string(), u.to_string()))
                         .unwrap_or_default();
+                    let base_dir_img = self.asset_base_dir();
+                    let is_reloading = image_cache::is_image_loading_or_reloading(
+                        &img_url_val,
+                        base_dir_img.as_deref(),
+                    );
+                    let url_for_zoom = img_url_val.clone();
+                    let alt_for_zoom = img_alt_val.clone();
                     let url_for_copy = img_url_val.clone();
                     let url_for_reload = img_url_val.clone();
                     let md_for_copy = format!("![{img_alt_val}]({img_url_val})");
+
+                    let reload_btn: AnyElement = if is_reloading {
+                        tool_tip(
+                            div()
+                                .id(("btn-img-reload", block_id))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .w(px(32.))
+                                .h(px(30.))
+                                .rounded(px(7.))
+                                .bg(pal.muted_surface)
+                                .border_1()
+                                .border_color(pal.subtle_border)
+                                .cursor_default()
+                                .child(
+                                    gpui_kit::component::spinner::Spinner::new()
+                                        .icon(Icon::default().path("icons/refresh-cw.svg"))
+                                        .with_size(gpui_kit::component::Size::Size(px(16.)))
+                                        .color(pal.text)
+                                        .ease(gpui_kit::linear),
+                                ),
+                            locale.text("image_reloading"),
+                        )
+                        .into_any_element()
+                    } else {
+                        tool_icon_btn(
+                            ("btn-img-reload", block_id),
+                            pal,
+                            false,
+                            "icons/refresh-cw.svg",
+                            locale.text("image_reload"),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.reload_image_with_feedback(url_for_reload.clone(), window, cx);
+                        }))
+                        .into_any_element()
+                    };
 
                     item_box = item_box.child(
                         floating_toolbar(cx, true)
@@ -792,16 +838,37 @@ impl MarkdownWorkspace {
                             )
                             .child(tool_divider(pal))
                             .child(
-                                tool_cell(("btn-img-copy", block_id), pal, false)
-                                    .child(tool_icon("icons/copy.svg"))
-                                    .child(locale.text("copy_image"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.copy_image_to_clipboard(
-                                            url_for_copy.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                tool_icon_btn(
+                                    ("btn-img-zoom", block_id),
+                                    pal,
+                                    false,
+                                    "icons/maximize-2.svg",
+                                    locale.text("image_zoom"),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_image_lightbox(
+                                        url_for_zoom.clone(),
+                                        alt_for_zoom.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .child(
+                                tool_icon_btn(
+                                    ("btn-img-copy", block_id),
+                                    pal,
+                                    false,
+                                    "icons/copy.svg",
+                                    locale.text("copy_image"),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.copy_image_to_clipboard(
+                                        url_for_copy.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
                             )
                             .child(
                                 tool_icon_btn(
@@ -815,23 +882,7 @@ impl MarkdownWorkspace {
                                     Self::copy_with_notice(md_for_copy.clone(), window, cx);
                                 })),
                             )
-                            .child(
-                                tool_icon_btn(
-                                    ("btn-img-reload", block_id),
-                                    pal,
-                                    false,
-                                    "icons/refresh-cw.svg",
-                                    locale.text("image_reload"),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let base = this.asset_base_dir();
-                                    image_cache::invalidate_image(
-                                        &url_for_reload,
-                                        base.as_deref(),
-                                    );
-                                    cx.notify();
-                                })),
-                            )
+                            .child(reload_btn)
                             .child(
                                 tool_icon_btn(
                                     "btn-img-close",

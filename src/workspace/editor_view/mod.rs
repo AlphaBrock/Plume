@@ -44,7 +44,14 @@ impl MarkdownWorkspace {
                     .unwrap_or_default()
             })
             .with_markdown_extensions(plugins_md::markdown_extensions())
-            .with_image_source(move |uri| plugins_md::resolve_image_source(uri, base_dir.as_deref()))
+            .with_image_source(move |uri| {
+                plugins_md::resolve_image_source(
+                    uri,
+                    base_dir.as_deref(),
+                    dark,
+                    locale == Locale::Chinese,
+                )
+            })
             .with_body_font_size(px(font_size))
             // Ctrl+点击打开链接（外部网址、工作区相对路径文件、文内 `#标题` 锚点）；普通点击原地落标编辑
             .on_link_click(move |url, event, window, cx| {
@@ -261,7 +268,9 @@ impl MarkdownWorkspace {
             rcx = rcx.with_foreground_ranges(key, ranges);
         }
 
-        let host_blocks = self.doc.build_editor_host_blocks(&render_flags);
+        let host_blocks = self
+            .doc
+            .build_editor_host_blocks_for_render(&render_flags, base_dir_for_html.as_deref());
         let numbering = self.doc_display_numbers();
         // 列表标记列的基础宽度，也是每层缩进的宽度
         let marker_col = (font_size * 1.6).round();

@@ -266,6 +266,7 @@ impl MarkdownWorkspace {
         self.geometries.borrow_mut().clear();
         self.block_tops.borrow_mut().clear();
         self.last_math_preview.borrow_mut().clear();
+        self.last_mermaid_preview.borrow_mut().clear();
         {
             let mut stats = self.stats_cache.borrow_mut();
             stats.clear();

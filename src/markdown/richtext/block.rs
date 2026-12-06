@@ -672,7 +672,17 @@ impl RichBlock {
     }
 
     /// 构造 `editor_host::BlockNode`（带稳定 `leaf_key`），用于零闪烁所见即所得渲染。
+    #[cfg(test)]
     pub fn to_gpui_block(&self) -> Option<BlockNode> {
+        self.to_gpui_block_with_images(None)
+    }
+
+    /// 构造 `editor_host::BlockNode`；传入 `Some(base_dir)` 时，未就绪或失败的图片自动转为
+    /// 原生 GPUI 骨架屏/失败占位原子节点，就绪后自动切回响应式 `InlineNode::image`。
+    pub fn to_gpui_block_with_images(
+        &self,
+        image_base_dir: Option<Option<&std::path::Path>>,
+    ) -> Option<BlockNode> {
         let key = encode_block_leaf_key(self.id());
         match self {
             Self::Frontmatter { yaml, .. } => Some(BlockNode::CodeBlock(
@@ -685,27 +695,29 @@ impl RichBlock {
             )),
             Self::Heading { level, content, .. } => Some(BlockNode::Heading {
                 level: *level,
-                children: content.to_gpui_paragraph(key, false),
+                children: content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
                 span: None,
             }),
-            Self::Paragraph { content, .. } => {
-                Some(BlockNode::Paragraph(content.to_gpui_paragraph(key, false)))
-            }
+            Self::Paragraph { content, .. } => Some(BlockNode::Paragraph(
+                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+            )),
             Self::Blockquote { content, .. } => Some(BlockNode::Blockquote {
-                children: vec![BlockNode::Paragraph(content.to_gpui_paragraph(key, false))],
+                children: vec![BlockNode::Paragraph(
+                    content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+                )],
                 span: None,
             }),
-            Self::Alert { content, .. } => {
-                Some(BlockNode::Paragraph(content.to_gpui_paragraph(key, false)))
-            }
-            Self::BulletListItem { content, .. } => {
-                Some(BlockNode::Paragraph(content.to_gpui_paragraph(key, false)))
-            }
-            Self::OrderedListItem { content, .. } => {
-                Some(BlockNode::Paragraph(content.to_gpui_paragraph(key, false)))
-            }
+            Self::Alert { content, .. } => Some(BlockNode::Paragraph(
+                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+            )),
+            Self::BulletListItem { content, .. } => Some(BlockNode::Paragraph(
+                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+            )),
+            Self::OrderedListItem { content, .. } => Some(BlockNode::Paragraph(
+                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+            )),
             Self::TaskListItem { checked, content, .. } => Some(BlockNode::Paragraph(
-                content.to_gpui_paragraph_styled(key, false, *checked),
+                content.to_gpui_paragraph_with_images(key, false, *checked, image_base_dir),
             )),
             Self::CodeBlock { lang, code, .. } => {
                 if self.is_mermaid() {
@@ -732,7 +744,12 @@ impl RichBlock {
                         .iter()
                         .enumerate()
                         .map(|(col, cell)| {
-                            cell.to_gpui_paragraph(encode_table_cell_key(*id, None, col), true)
+                            cell.to_gpui_paragraph_with_images(
+                                encode_table_cell_key(*id, None, col),
+                                true,
+                                false,
+                                image_base_dir,
+                            )
                         })
                         .collect(),
                 );
@@ -741,9 +758,11 @@ impl RichBlock {
                         row.iter()
                             .enumerate()
                             .map(|(col, cell)| {
-                                cell.to_gpui_paragraph(
+                                cell.to_gpui_paragraph_with_images(
                                     encode_table_cell_key(*id, Some(r_idx), col),
                                     true,
+                                    false,
+                                    image_base_dir,
                                 )
                             })
                             .collect(),
@@ -771,9 +790,9 @@ impl RichBlock {
                         .with_leaf_key(key),
                 ))
             }
-            Self::FootnoteDef { content, .. } => {
-                Some(BlockNode::Paragraph(content.to_gpui_paragraph(key, false)))
-            }
+            Self::FootnoteDef { content, .. } => Some(BlockNode::Paragraph(
+                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+            )),
             // 目录由工作区自己画
             Self::Toc { .. } => None,
         }

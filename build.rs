@@ -105,7 +105,7 @@ fn version_string(key: &str, val: &str) -> Vec<u8> {
 }
 
 fn parse_pkg_version() -> (u16, u16, u16, u16, String) {
-    let raw = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.4.0".into());
+    let raw = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION must be set by Cargo");
     let mut parts = raw.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
     let major = parts.next().unwrap_or(0);
     let minor = parts.next().unwrap_or(0);

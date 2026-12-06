@@ -452,12 +452,28 @@ impl RichDoc {
 
     /// 供 `editor_host` 渲染用的 `Vec<(block_index, BlockNode)>`（不含 Mermaid 特殊块）。
     /// 只给要画的块（`render[i]` 为真）建编辑器节点。
+    #[cfg(test)]
     pub fn build_editor_host_blocks(&self, render: &[bool]) -> Vec<(usize, Option<BlockNode>)> {
         self.blocks
             .iter()
             .enumerate()
             .filter(|(i, _)| render.get(*i).copied().unwrap_or(true))
             .map(|(i, b)| (i, b.to_gpui_block()))
+            .collect()
+    }
+
+    /// 同 [`Self::build_editor_host_blocks`]，但在渲染时查询图片缓存状态，将加载中/失败的图片
+    /// 转为原生 GPUI `Skeleton`/`Spinner` 占位原子节点。
+    pub fn build_editor_host_blocks_for_render(
+        &self,
+        render: &[bool],
+        base_dir: Option<&std::path::Path>,
+    ) -> Vec<(usize, Option<BlockNode>)> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| render.get(*i).copied().unwrap_or(true))
+            .map(|(i, b)| (i, b.to_gpui_block_with_images(Some(base_dir))))
             .collect()
     }
 

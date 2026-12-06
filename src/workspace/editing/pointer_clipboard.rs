@@ -98,6 +98,8 @@ impl MarkdownWorkspace {
                 if let Some((piece_idx, alt, url)) = rt.image_at(range.start) {
                     let alt_s = alt.to_string();
                     let url_s = url.to_string();
+                    let zoom_alt = alt_s.clone();
+                    let zoom_url = url_s.clone();
                     self.selected_image = Some((addr, piece_idx));
                     self.with_sync_suppressed(|this| {
                         this.image_alt_input
@@ -112,6 +114,9 @@ impl MarkdownWorkspace {
                     self.cursor_head = Caret::new(range.end);
                     self.sync_doc_cursor();
                     self.reset_caret_blink();
+                    if event.click_count >= 2 {
+                        self.open_image_lightbox(zoom_url, zoom_alt, window, cx);
+                    }
                     cx.notify();
                     return;
                 }

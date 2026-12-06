@@ -5,20 +5,27 @@
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::shimmer::ShimmerText;
+use gpui_kit::component::skeleton::Skeleton;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::{
     InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
     MarkdownPlugin,
 };
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, Size, h_flex, v_flex};
 use gpui_kit::{
-    App, FontWeight, HighlightStyle, Hsla, ImageSource, ParentElement, Pixels, SharedUri,
-    StyleRefinement, Styled, Window, div, img, px, relative, rems, rgb, rgba,
+    AnyElement, App, FontWeight, HighlightStyle, Hsla, ImageSource, InteractiveElement,
+    IntoElement, ParentElement, Pixels, SharedUri, StyleRefinement, Styled, Window, div, img,
+    linear, px, relative, rems, rgb, rgba,
 };
 use markdown::mdast;
 
 use crate::media::image_cache;
 use crate::media::mermaid_engine::{self, MathStatus};
+use crate::ui::i18n::Locale;
+use crate::ui::theme;
 
 /// 正文默认字号与行高（1.6×，中文段落读起来不挤）。
 pub const BODY_FONT_SIZE: f32 = 15.5;
@@ -26,11 +33,13 @@ pub const BODY_FONT_SIZE: f32 = 15.5;
 pub const TABLE_CELL_PAD_X: f32 = 12.0;
 pub const TABLE_CELL_PAD_Y: f32 = 7.0;
 
-/// 行内原子节点的名字：公式、上标、下标、脚注编号（richtext 生成，这里渲染）
+/// 行内原子节点的名字：公式、上标、下标、脚注编号与图片加载/失败骨架占位（richtext 生成，这里渲染）
 pub const INLINE_MATH_NODE: &str = "md-inline-math";
 pub const SUP_NODE: &str = "md-sup";
 pub const SUB_NODE: &str = "md-sub";
 pub const FOOTNOTE_REF_NODE: &str = "md-footnote-ref";
+pub const IMAGE_LOADING_NODE: &str = "md-img-loading";
+pub const IMAGE_FAILED_NODE: &str = "md-img-failed";
 
 pub fn body_line_height(font_size: f32) -> f32 {
     (font_size * 1.6).round()
@@ -259,8 +268,186 @@ pub fn parse_alert_blockquote_source(raw: &str) -> Option<(AlertKind, String, St
 }
 
 // ============================================================================
-// 2. 行内原子渲染插件（上标、下标、脚注编号、行内公式）
+// 2. 行内原子渲染插件（上标、下标、脚注编号、行内公式、图片加载/失败骨架占位）
 // ============================================================================
+
+/// 图片加载中/失败占位符的强类型参数（供 Markdown 行内原子与 HTML 块图片复用同一套 shadcn/ui 视觉）。
+#[derive(Clone, Debug)]
+pub struct ImagePlaceholderSpec {
+    pub width: f32,
+    pub height: f32,
+    pub compact: bool,
+    pub id_seed: u64,
+    pub alt: String,
+}
+
+/// 统一的 shadcn/ui 风格图片占位组件（复用 `gpui-kit` 原生 `Skeleton`、`Spinner` 与 `ShimmerText`）：
+/// - 加载态：柔和呼吸脉冲骨架面 + 居中匀速旋转加载环 + 可选微光文字（行内小图自动收束为紧凑骨架条）
+/// - 失败态：克制中性静音卡片 + `image-off` 矢量图标 + 柔和说明（不刺眼、高 DPI 下绝对锐利）
+pub fn render_image_placeholder(
+    loading: bool,
+    spec: &ImagePlaceholderSpec,
+    cx: &App,
+) -> AnyElement {
+    let pal = theme::palette(cx);
+    let locale = cx
+        .try_global::<crate::Shell>()
+        .map_or(Locale::English, |s| s.locale);
+    let w = spec.width.max(24.0);
+    let h = spec.height.max(20.0);
+    let compact = spec.compact || h < 56.0 || w < 104.0;
+    let label = if !spec.alt.trim().is_empty() {
+        spec.alt.trim().to_string()
+    } else if loading {
+        locale.text("html_image_loading").to_string()
+    } else {
+        locale.text("image_load_failed").to_string()
+    };
+
+    if loading {
+        let radius = if compact { px(6.) } else { px(10.) };
+        let spinner_px = if compact {
+            12.0
+        } else if h >= 110.0 {
+            18.0
+        } else {
+            15.0
+        };
+        let spinner = Spinner::new()
+            .icon(Icon::default().path("icons/loader-circle.svg"))
+            .with_size(Size::Size(px(spinner_px)))
+            .color(pal.text_dimmed)
+            .ease(linear);
+
+        let overlay: AnyElement = if compact {
+            h_flex()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .px(px(6.))
+                .child(spinner)
+                .into_any_element()
+        } else {
+            let show_label = h >= 100.0 && w >= 148.0;
+            let mut col = v_flex()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .px(px(16.))
+                .child(spinner);
+            if show_label {
+                col = col.child(
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(pal.text_dimmed)
+                        .child(
+                            ShimmerText::new(label)
+                                .id(("img-skel-shimmer", spec.id_seed))
+                                .duration(Duration::from_millis(1800)),
+                        ),
+                );
+            }
+            col.into_any_element()
+        };
+
+        return div()
+            .id(("img-skel-box", spec.id_seed))
+            .relative()
+            .flex_none()
+            .w(px(w))
+            .h(px(h))
+            .rounded(radius)
+            .overflow_hidden()
+            .border_1()
+            .border_color(pal.subtle_border)
+            .child(Skeleton::new().size_full().rounded(radius))
+            .child(overlay)
+            .into_any_element();
+    }
+
+    if compact {
+        return h_flex()
+            .flex_none()
+            .max_w(px(w.max(128.0)))
+            .h(px(h.max(24.0)))
+            .px(px(8.))
+            .gap(px(5.))
+            .items_center()
+            .rounded(px(6.))
+            .bg(pal.muted_surface)
+            .border_1()
+            .border_color(pal.subtle_border)
+            .text_size(px(11.5))
+            .text_color(pal.text_muted)
+            .overflow_hidden()
+            .child(
+                Icon::default()
+                    .path("icons/image-off.svg")
+                    .size(px(12.5))
+                    .flex_shrink_0()
+                    .text_color(pal.text_dimmed),
+            )
+            .child(div().min_w_0().truncate().child(label))
+            .into_any_element();
+    }
+
+    let icon_el: AnyElement = if h >= 96.0 {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(34.))
+            .rounded(px(8.))
+            .bg(pal.card_surface)
+            .border_1()
+            .border_color(pal.subtle_border)
+            .child(
+                Icon::default()
+                    .path("icons/image-off.svg")
+                    .size(px(16.))
+                    .text_color(pal.text_dimmed),
+            )
+            .into_any_element()
+    } else {
+        Icon::default()
+            .path("icons/image-off.svg")
+            .size(px(15.))
+            .flex_shrink_0()
+            .text_color(pal.text_dimmed)
+            .into_any_element()
+    };
+
+    v_flex()
+        .flex_none()
+        .w(px(w))
+        .h(px(h))
+        .px(px(16.))
+        .gap(px(8.))
+        .items_center()
+        .justify_center()
+        .rounded(px(10.))
+        .bg(pal.muted_surface)
+        .border_1()
+        .border_color(pal.subtle_border)
+        .overflow_hidden()
+        .child(icon_el)
+        .child(
+            div()
+                .max_w_full()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(pal.text_muted)
+                .child(label),
+        )
+        .into_any_element()
+}
 
 struct InlineAtomPlugin {
     name: &'static str,
@@ -337,6 +524,23 @@ impl MarkdownPlugin for InlineAtomPlugin {
                     .child(text);
                 Some(InlineElement::new(el).with_baseline(small * 0.55))
             }
+            IMAGE_LOADING_NODE | IMAGE_FAILED_NODE => {
+                let loading = self.name == IMAGE_LOADING_NODE;
+                let fallback_spec = ImagePlaceholderSpec {
+                    width: 280.0,
+                    height: 156.0,
+                    compact: false,
+                    id_seed: 0,
+                    alt: text,
+                };
+                let spec = node.data::<ImagePlaceholderSpec>().unwrap_or(&fallback_spec);
+                let el = render_image_placeholder(loading, spec, cx);
+                if spec.compact {
+                    Some(InlineElement::new(el))
+                } else {
+                    Some(InlineElement::new(el).with_baseline(px(spec.height.max(20.0))))
+                }
+            }
             _ => {
                 // 行内公式：mathra 排好的图，基线和正文对齐；还没出图或写错时显示源码
                 let color = context.text_style().color;
@@ -372,11 +576,16 @@ impl MarkdownPlugin for InlineAtomPlugin {
 // 3. 图片加载解析器 & 单例 MarkdownExtensions
 // ============================================================================
 
-pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSource {
-    image_cache::resolve_image_source(uri, base_dir)
+pub fn resolve_image_source(
+    uri: &SharedUri,
+    base_dir: Option<&Path>,
+    dark: bool,
+    is_zh: bool,
+) -> ImageSource {
+    image_cache::resolve_image_source(uri, base_dir, dark, is_zh)
 }
 
-/// 全局单例 `MarkdownExtensions`（仅注册 4 个无状态行内原子插件，无需按标签/路径反复重建）。
+/// 全局单例 `MarkdownExtensions`（仅注册 6 个无状态行内原子插件，无需按标签/路径反复重建）。
 pub fn markdown_extensions() -> Arc<MarkdownExtensions> {
     static EXT: OnceLock<Arc<MarkdownExtensions>> = OnceLock::new();
     EXT.get_or_init(|| {
@@ -385,7 +594,9 @@ pub fn markdown_extensions() -> Arc<MarkdownExtensions> {
                 .plugin(InlineAtomPlugin { name: SUP_NODE })
                 .plugin(InlineAtomPlugin { name: SUB_NODE })
                 .plugin(InlineAtomPlugin { name: FOOTNOTE_REF_NODE })
-                .plugin(InlineAtomPlugin { name: INLINE_MATH_NODE }),
+                .plugin(InlineAtomPlugin { name: INLINE_MATH_NODE })
+                .plugin(InlineAtomPlugin { name: IMAGE_LOADING_NODE })
+                .plugin(InlineAtomPlugin { name: IMAGE_FAILED_NODE }),
         )
     })
     .clone()

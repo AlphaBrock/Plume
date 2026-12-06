@@ -366,8 +366,15 @@ pub(super) fn decode_data_uri_max(uri: &str, max_width: u32) -> Result<CachedIma
 }
 
 fn render_badge_svg(svg: &str, w: u32, h: u32) -> Arc<RenderImage> {
-    // 占位徽章全部使用纯矢量几何路径（不含 <text>），无需加载系统字体库，避免首次滚入图片时阻塞 UI 线程
-    let options = usvg::Options::default();
+    let options = if svg_needs_fonts(svg.as_bytes()) {
+        usvg::Options {
+            fontdb: system_fontdb().clone(),
+            font_family: platform::UI_FONT.to_string(),
+            ..Default::default()
+        }
+    } else {
+        usvg::Options::default()
+    };
     if let Ok(tree) = usvg::Tree::from_data(svg.as_bytes(), &options) {
         if let Some(mut pixmap) = Pixmap::new(w, h) {
             let sx = w as f32 / tree.size().width().max(1.0);
@@ -387,35 +394,92 @@ fn render_badge_svg(svg: &str, w: u32, h: u32) -> Arc<RenderImage> {
     rgba_to_render_image(&rgba, w, h).expect("fallback badge")
 }
 
-/// 清晰的“图片加载中”占位卡片（质数尺寸 163×37，纯矢量零字体依赖，确保真实图片就绪后必触发布局更新）。
-pub(super) fn loading_placeholder_image() -> Arc<RenderImage> {
-    static IMG: OnceLock<Arc<RenderImage>> = OnceLock::new();
-    IMG.get_or_init(|| {
-        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="163" height="37" viewBox="0 0 163 37">
-  <rect x="0.5" y="0.5" width="162" height="36" rx="7" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
-  <rect x="12" y="10.5" width="16" height="16" rx="3" fill="none" stroke="#64748b" stroke-width="1.4"/>
-  <circle cx="17" cy="15.5" r="1.6" fill="#64748b"/>
-  <path d="M13 24.5 L18 19.5 L21 22.5 L24 18.5 L27 24.5" fill="none" stroke="#64748b" stroke-width="1.3" stroke-linejoin="round"/>
-  <rect x="36" y="13" width="74" height="4.5" rx="2.25" fill="#94a3b8" opacity="0.65"/>
-  <rect x="36" y="21" width="48" height="4" rx="2" fill="#cbd5e1" opacity="0.9"/>
-</svg>"##;
-        render_badge_svg(svg, 163, 37)
+/// 兜底用「图片加载中」极简中性骨架占位图（可见编辑器图片优先走原生 GPUI `Skeleton` + `Spinner` 原子节点；
+/// 质数尺寸确保真实图片就绪后必触发布局更新）。
+pub(super) fn loading_placeholder_image(dark: bool, is_zh: bool) -> Arc<RenderImage> {
+    static LIGHT_ZH: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    static LIGHT_EN: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    static DARK_ZH: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    static DARK_EN: OnceLock<Arc<RenderImage>> = OnceLock::new();
+
+    let slot = match (dark, is_zh) {
+        (false, true) => &LIGHT_ZH,
+        (false, false) => &LIGHT_EN,
+        (true, true) => &DARK_ZH,
+        (true, false) => &DARK_EN,
+    };
+    slot.get_or_init(|| {
+        let (w, h) = (199u32, 113u32);
+        let (bg, border, fg) = if dark {
+            ("#23252a", "#30333b", "#717886")
+        } else {
+            ("#f4f4f5", "#e4e4e7", "#a1a1aa")
+        };
+        let cx = w as f32 * 0.5;
+        let cy = h as f32 * 0.5;
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
+  <rect x="0.5" y="0.5" width="{bw}" height="{bh}" rx="10" fill="{bg}" stroke="{border}" stroke-width="1"/>
+  <rect x="{ix}" y="{iy}" width="20" height="16" rx="3" fill="none" stroke="{fg}" stroke-width="1.5"/>
+  <circle cx="{px}" cy="{py}" r="1.6" fill="{fg}"/>
+  <path d="M{m1x} {m1y} L{m2x} {m2y} L{m3x} {m3y}" fill="none" stroke="{fg}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"##,
+            bw = w - 1,
+            bh = h - 1,
+            ix = cx - 10.0,
+            iy = cy - 8.0,
+            px = cx - 4.5,
+            py = cy - 2.5,
+            m1x = cx - 8.0,
+            m1y = cy + 6.0,
+            m2x = cx + 1.5,
+            m2y = cy - 1.0,
+            m3x = cx + 8.5,
+            m3y = cy + 6.0,
+        );
+        render_badge_svg(&svg, w, h)
     })
     .clone()
 }
 
-/// 清晰的“图片加载失败”占位卡片（尺寸 181×39，纯矢量零字体依赖，点击图片后可点“重新加载”重试）。
-pub(super) fn error_placeholder_image() -> Arc<RenderImage> {
-    static IMG: OnceLock<Arc<RenderImage>> = OnceLock::new();
-    IMG.get_or_init(|| {
-        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="181" height="39" viewBox="0 0 181 39">
-  <rect x="0.5" y="0.5" width="180" height="38" rx="7" fill="#fef2f2" stroke="#fca5a5" stroke-width="1"/>
-  <circle cx="20" cy="19.5" r="8" fill="none" stroke="#dc2626" stroke-width="1.5"/>
-  <path d="M17 16.5 L23 22.5 M23 16.5 L17 22.5" stroke="#dc2626" stroke-width="1.5" stroke-linecap="round"/>
-  <rect x="36" y="14" width="88" height="4.5" rx="2.25" fill="#dc2626" opacity="0.55"/>
-  <rect x="36" y="22" width="56" height="4" rx="2" fill="#f87171" opacity="0.55"/>
-</svg>"##;
-        render_badge_svg(svg, 181, 39)
+/// 兜底用「图片加载失败」中性静音卡片占位图（可见编辑器图片优先走原生 GPUI 矢量卡片）。
+pub(super) fn error_placeholder_image(dark: bool, is_zh: bool) -> Arc<RenderImage> {
+    static LIGHT_ZH: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    static LIGHT_EN: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    static DARK_ZH: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    static DARK_EN: OnceLock<Arc<RenderImage>> = OnceLock::new();
+
+    let slot = match (dark, is_zh) {
+        (false, true) => &LIGHT_ZH,
+        (false, false) => &LIGHT_EN,
+        (true, true) => &DARK_ZH,
+        (true, false) => &DARK_EN,
+    };
+    slot.get_or_init(|| {
+        let (w, h) = (197u32, 109u32);
+        let (bg, border, fg) = if dark {
+            ("#222428", "#32353d", "#717886")
+        } else {
+            ("#f4f4f5", "#e4e4e7", "#71717a")
+        };
+        let cx = w as f32 * 0.5;
+        let cy = h as f32 * 0.5;
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
+  <rect x="0.5" y="0.5" width="{bw}" height="{bh}" rx="10" fill="{bg}" stroke="{border}" stroke-width="1"/>
+  <rect x="{ix}" y="{iy}" width="20" height="16" rx="3" fill="none" stroke="{fg}" stroke-width="1.5"/>
+  <line x1="{lx1}" y1="{ly1}" x2="{lx2}" y2="{ly2}" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>
+</svg>"##,
+            bw = w - 1,
+            bh = h - 1,
+            ix = cx - 10.0,
+            iy = cy - 8.0,
+            lx1 = cx - 11.0,
+            ly1 = cy - 9.0,
+            lx2 = cx + 11.0,
+            ly2 = cy + 9.0,
+        );
+        render_badge_svg(&svg, w, h)
     })
     .clone()
 }

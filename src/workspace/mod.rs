@@ -285,6 +285,9 @@ pub struct MarkdownWorkspace {
     home_tab: HomeTab,
     home_settings_open: bool,
     settings_page: SettingsPage,
+    about_release_notes_open: bool,
+    /// 版本说明详情页当前选中的版本下标（`None` 表示查看全部版本时间线）
+    release_notes_selected: Option<usize>,
     settings_scroll: ScrollHandle,
     settings_anim_epoch: u64,
     update_check: UpdateCheckState,
@@ -330,8 +333,9 @@ pub struct MarkdownWorkspace {
     cached_stats: RefCell<Option<((u64, u64), crate::markdown::DocStats)>>,
     cached_outline: RefCell<Option<((u64, u64), Arc<Vec<crate::markdown::OutlineItem>>)>>,
     cached_display_numbers: RefCell<Option<((u64, u64), Arc<HashMap<usize, u32>>)>>,
-    /// 公式块最近一次画成功的图：改公式时新图出来之前先显示它，块不会一跳一跳
+    /// 公式块与 Mermaid 块最近一次画成功的图：编辑源码时新图出来之前先显示它，块不会一跳一跳
     last_math_preview: RefCell<HashMap<u64, Arc<mermaid_engine::MathImage>>>,
+    last_mermaid_preview: RefCell<HashMap<u64, mermaid_engine::MermaidDiagram>>,
 
     /// 上一次已写盘的文档版本（WYSIWYG 模式下 O(1) 跳过重复序列化）
     last_recovery_rev: Option<u64>,

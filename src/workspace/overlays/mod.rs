@@ -3,4 +3,5 @@
 mod block_menu;
 mod emoji_picker;
 mod floating_bars;
+pub(in crate::workspace) mod image_lightbox;
 pub(in crate::workspace) mod slash_menu;

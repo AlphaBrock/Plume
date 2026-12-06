@@ -35,31 +35,43 @@ pub fn get_cached_image(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<Ca
     None
 }
 
-/// 清除单张图片的磁盘缓存并在后台重新加载：
-/// 若图片当前已解码，则在后台重载完成前保留旧图尺寸与画面（`CacheEntry::Reloading`），
-/// 避免回退为 163×37 加载占位图导致总文档高度骤减、滚动条莫名向上跳动。
-pub fn invalidate_image(raw_uri: &str, base_dir: Option<&Path>) {
+/// 判断图片当前是否正处于首次加载或重新加载中（供工具条按钮显示加载状态并防止重复触发）。
+pub fn is_image_loading_or_reloading(raw_uri: &str, base_dir: Option<&Path>) -> bool {
     let norm = normalize_uri(raw_uri);
     if norm.is_empty() {
-        return;
+        return false;
     }
     let key = cache_key_for(&norm, base_dir);
-    let previous_ready = if let Ok(mut s) = store().lock() {
+    is_entry_pending(&key)
+}
+
+/// 清除单张图片的磁盘缓存并在后台重新加载，返回完成通知通道：
+/// - 若图片已在加载/重载中，直接返回 `None` 避免重复请求浪费网络与解码资源；
+/// - 若图片当前已解码，则在后台重载完成前保留旧图尺寸与画面（`CacheEntry::Reloading`），
+///   避免回退为占位图导致总文档高度骤减、滚动条莫名向上跳动；
+/// - 若此前加载失败或尚未入库，立即置为 `Loading` 并启动后台加载，完成后通过 oneshot 通知结果。
+pub fn reload_image(
+    raw_uri: &str,
+    base_dir: Option<&Path>,
+) -> Option<futures::channel::oneshot::Receiver<Result<(), String>>> {
+    let norm = normalize_uri(raw_uri);
+    if norm.is_empty() {
+        return None;
+    }
+    let key = cache_key_for(&norm, base_dir);
+    if let Ok(mut s) = store().lock() {
         match s.entries.get(&key).map(|st| st.entry.clone()) {
-            Some(CacheEntry::Loading | CacheEntry::Reloading(_)) => return,
+            Some(CacheEntry::Loading | CacheEntry::Reloading(_)) => return None,
             Some(CacheEntry::Ready(img)) => {
-                s.insert(key.clone(), CacheEntry::Reloading(img.clone()));
-                Some(img)
+                s.insert(key.clone(), CacheEntry::Reloading(img));
             }
             _ => {
-                s.entries.remove(&key);
-                s.order.retain(|k| k != &key);
-                None
+                s.insert(key.clone(), CacheEntry::Loading);
             }
         }
     } else {
-        None
-    };
+        return None;
+    }
 
     if is_remote_uri(&norm) {
         if let Some(path) = disk_cache_path(&norm) {
@@ -67,23 +79,43 @@ pub fn invalidate_image(raw_uri: &str, base_dir: Option<&Path>) {
         }
     }
 
-    if previous_ready.is_none() {
-        notify_ui_refresh();
-        return;
-    }
+    notify_ui_refresh();
 
-    // 已有旧图时在后台静默重载，解码完成后再无缝替换并刷新 UI，零塌陷零跳动
-    spawn_reload(key, norm, base_dir.map(Path::to_path_buf));
+    let (tx, rx) = futures::channel::oneshot::channel();
+    spawn_reload_with_notify(key, norm, base_dir.map(Path::to_path_buf), Some(tx));
+    Some(rx)
 }
 
-/// 后台重新加载一张仍保留旧图（`Reloading`）的图片：按当前显示解码宽度重解，完成后无缝替换。
+/// 清除单张图片的磁盘缓存并在后台重新加载（单元测试兼容入口）。
+#[cfg(test)]
+fn invalidate_image(raw_uri: &str, base_dir: Option<&Path>) {
+    let _ = reload_image(raw_uri, base_dir);
+}
+
+/// 后台重新加载一张图片：按当前显示解码宽度重解，完成后无缝替换并通过可选通道汇报结果。
 fn spawn_reload(key_owned: String, norm_owned: String, base_owned: Option<std::path::PathBuf>) {
+    spawn_reload_with_notify(key_owned, norm_owned, base_owned, None);
+}
+
+fn spawn_reload_with_notify(
+    key_owned: String,
+    norm_owned: String,
+    base_owned: Option<std::path::PathBuf>,
+    done_tx: Option<futures::channel::oneshot::Sender<Result<(), String>>>,
+) {
     run_bounded_image_job(move || {
         if !is_entry_pending(&key_owned) {
             return;
         }
         let res = load_for_display(&norm_owned, base_owned.as_deref());
+        let outcome = match &res {
+            Ok(_) => Ok(()),
+            Err(err) => Err(err.clone()),
+        };
         finish_display_load(key_owned, res);
+        if let Some(tx) = done_tx {
+            let _ = tx.send(outcome);
+        }
     });
 }
 
@@ -359,11 +391,16 @@ fn is_entry_pending(key: &str) -> bool {
 
 /// 供 `editor_host::RenderContext` 与 `TextView::image_source` 统一调用的图片解析入口：
 /// 始终返回立即可测量的 `ImageSource::Render(...)`，加载完成后自动唤醒界面刷新。
-pub fn resolve_image_source(uri: &SharedUri, base_dir: Option<&Path>) -> ImageSource {
+pub fn resolve_image_source(
+    uri: &SharedUri,
+    base_dir: Option<&Path>,
+    dark: bool,
+    is_zh: bool,
+) -> ImageSource {
     match lookup_image_or_load(uri.as_ref(), base_dir) {
         ImageLookup::Ready(img) => ImageSource::Render(img.render_image.clone()),
-        ImageLookup::Loading => ImageSource::Render(loading_placeholder_image()),
-        ImageLookup::Failed => ImageSource::Render(error_placeholder_image()),
+        ImageLookup::Loading => ImageSource::Render(loading_placeholder_image(dark, is_zh)),
+        ImageLookup::Failed => ImageSource::Render(error_placeholder_image(dark, is_zh)),
     }
 }
 
@@ -424,9 +461,13 @@ mod tests {
 
         invalidate_image(&data_uri, None);
 
-        // 刚触发重载时必须立即仍能命中旧图尺寸（不得退化为 163×37 加载占位图导致视口上跳）
+        // 刚触发重载时必须立即仍能命中旧图尺寸，且重复触发重载应被去重拦截
         let immediate = get_cached_image(&data_uri, None).expect("cached image preserved during reload");
         assert_eq!((immediate.width, immediate.height), expected_size);
+        assert!(
+            reload_image(&data_uri, None).is_none() || !is_image_loading_or_reloading(&data_uri, None),
+            "in-flight reload must deduplicate duplicate triggers"
+        );
 
         // 等待后台解码完成，仍保持正确尺寸并转为 Ready
         for _ in 0..50 {

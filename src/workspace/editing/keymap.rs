@@ -274,7 +274,14 @@ impl MarkdownWorkspace {
                     return;
                 }
                 if self.show_home && self.home_settings_open {
-                    self.close_settings_page(cx);
+                    if self.settings_page == SettingsPage::About && self.about_release_notes_open {
+                        self.about_release_notes_open = false;
+                        self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
+                        self.settings_scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    } else {
+                        self.close_settings_page(cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }

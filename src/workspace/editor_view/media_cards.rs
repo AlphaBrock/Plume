@@ -19,8 +19,21 @@ impl MarkdownWorkspace {
         let code_for_edit = code.clone();
         let code_for_dbl = code.clone();
         let code_for_img_copy = code.clone();
-        let mermaid_status = mermaid_engine::render_mermaid(code, dark, scale, cx);
+        let mut mermaid_status = mermaid_engine::render_mermaid(code, dark, scale, cx);
         let is_rendering = matches!(mermaid_status, MermaidStatus::Rendering);
+        let last_good = self.last_mermaid_preview.borrow().get(&block_id).cloned();
+        match (&mermaid_status, &last_good) {
+            (MermaidStatus::Ready(diagram), _) => {
+                self.last_mermaid_preview
+                    .borrow_mut()
+                    .insert(block_id, diagram.clone());
+            }
+            // 新图仍在后台光栅化时沿用上一张成图，避免编辑源码时高度塌陷闪烁
+            (MermaidStatus::Rendering, Some(prev)) => {
+                mermaid_status = MermaidStatus::Ready(prev.clone());
+            }
+            _ => {}
+        }
         let has_diagram = matches!(mermaid_status, MermaidStatus::Ready(_));
         let diagram_el: AnyElement = match mermaid_status {
             MermaidStatus::Ready(diagram) => div()
@@ -261,41 +274,44 @@ impl MarkdownWorkspace {
                             )
                             .child(edit_btn),
                     ),
-            )
-            .child(
-                div()
-                    .id(("mmd-body", block_id))
-                    .w_full()
-                    .px(px(14.))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            if ev.click_count >= 2 && this.editing_mermaid_id != Some(block_id) {
-                                this.editing_mermaid_id = Some(block_id);
-                                this.with_sync_suppressed(|this| {
-                                    this.mermaid_input.update(cx, |s, cx| {
-                                        s.set_value(code_for_dbl.clone(), window, cx);
-                                        s.focus(window, cx);
-                                    });
-                                });
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(diagram_el),
             );
 
+        // 编辑源码时：源码编辑区置顶紧贴标题栏，下方同步实时渲染图表（与 HTML / 公式块编辑体验一致）
         if is_editing {
             card = card.child(
                 div()
                     .w_full()
                     .p(px(10.))
-                    .border_t_1()
+                    .border_b_1()
                     .border_color(pal.subtle_border)
+                    .font(theme::mono_font())
                     .child(Textarea::new(&self.mermaid_input)),
             );
         }
+
+        card = card.child(
+            div()
+                .id(("mmd-body", block_id))
+                .w_full()
+                .px(px(14.))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count >= 2 && this.editing_mermaid_id != Some(block_id) {
+                            this.editing_mermaid_id = Some(block_id);
+                            this.with_sync_suppressed(|this| {
+                                this.mermaid_input.update(cx, |s, cx| {
+                                    s.set_value(code_for_dbl.clone(), window, cx);
+                                    s.focus(window, cx);
+                                });
+                            });
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(diagram_el),
+        );
 
         card.into_any_element()
     }

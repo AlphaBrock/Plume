@@ -634,15 +634,12 @@ impl RichText {
             .collect()
     }
 
-    pub fn to_gpui_paragraph(&self, leaf_key: u64, in_table: bool) -> Paragraph {
-        self.to_gpui_paragraph_styled(leaf_key, in_table, false)
-    }
-
-    pub fn to_gpui_paragraph_styled(
+    pub fn to_gpui_paragraph_with_images(
         &self,
         leaf_key: u64,
         in_table: bool,
         strike_all: bool,
+        image_base_dir: Option<Option<&std::path::Path>>,
     ) -> Paragraph {
         let v = self.view();
         let mut para = Paragraph::default();
@@ -650,12 +647,20 @@ impl RichText {
             para.push(InlineNode::new(""));
             return para.with_leaf_key(leaf_key);
         }
+        let is_standalone_image =
+            !in_table && v.atoms.len() == 1 && v.display.trim() == "\u{FFFC}";
         let mut last = 0;
         for (at, atom) in &v.atoms {
             if *at > last {
                 para.push(text_node(v, last..*at, strike_all));
             }
-            para.push(atom_node(atom, in_table));
+            para.push(atom_node(
+                atom,
+                in_table,
+                is_standalone_image,
+                leaf_key.wrapping_mul(31).wrapping_add(*at as u64),
+                image_base_dir,
+            ));
             last = at + ATOM_LEN;
         }
         if last < v.display.len() {
@@ -774,7 +779,13 @@ fn text_node(v: &InlineView, range: Range<usize>, strike_all: bool) -> InlineNod
 }
 
 
-fn atom_node(atom: &Atom, in_table: bool) -> InlineNode {
+fn atom_node(
+    atom: &Atom,
+    in_table: bool,
+    is_standalone_image: bool,
+    id_seed: u64,
+    image_base_dir: Option<Option<&std::path::Path>>,
+) -> InlineNode {
     match atom {
         Atom::Image {
             alt,
@@ -782,6 +793,66 @@ fn atom_node(atom: &Atom, in_table: bool) -> InlineNode {
             width,
             height,
         } => {
+            if let Some(base_dir) = image_base_dir {
+                match crate::media::image_cache::lookup_image_or_load(url, base_dir) {
+                    crate::media::image_cache::ImageLookup::Ready(_) => {}
+                    status => {
+                        let loading =
+                            matches!(status, crate::media::image_cache::ImageLookup::Loading);
+                        let (pw, ph, compact) = if in_table {
+                            let w = width
+                                .map(|w| (w as f32).clamp(80.0, 220.0))
+                                .unwrap_or(160.0);
+                            let h = height
+                                .map(|h| (h as f32).clamp(56.0, 130.0))
+                                .unwrap_or_else(|| (w * 0.6).clamp(72.0, 112.0));
+                            (w, h, false)
+                        } else if is_standalone_image {
+                            let w = width
+                                .map(|w| (w as f32).clamp(140.0, 480.0))
+                                .unwrap_or(320.0);
+                            let h = height
+                                .map(|h| (h as f32).clamp(64.0, 260.0))
+                                .unwrap_or_else(|| (w * 0.56).clamp(120.0, 196.0));
+                            (w, h, false)
+                        } else if width.is_some_and(|w| w >= 120)
+                            || height.is_some_and(|h| h >= 60)
+                        {
+                            let w = width
+                                .map(|w| (w as f32).clamp(110.0, 320.0))
+                                .unwrap_or(180.0);
+                            let h = height
+                                .map(|h| (h as f32).clamp(56.0, 180.0))
+                                .unwrap_or_else(|| (w * 0.58).clamp(72.0, 140.0));
+                            (w, h, false)
+                        } else {
+                            let w = width
+                                .map(|w| (w as f32).clamp(36.0, 140.0))
+                                .unwrap_or(88.0);
+                            let h = height
+                                .map(|h| (h as f32).clamp(20.0, 36.0))
+                                .unwrap_or(24.0);
+                            (w, h, true)
+                        };
+                        let spec = crate::markdown::style::ImagePlaceholderSpec {
+                            width: pw,
+                            height: ph,
+                            compact,
+                            id_seed,
+                            alt: alt.clone(),
+                        };
+                        let node_name = if loading {
+                            crate::markdown::style::IMAGE_LOADING_NODE
+                        } else {
+                            crate::markdown::style::IMAGE_FAILED_NODE
+                        };
+                        return InlineNode::custom(
+                            MarkdownNode::new(node_name, spec).text(alt.clone()),
+                        );
+                    }
+                }
+            }
+
             // 表格单元格内的图片限定合适宽度，防止超宽截图撑爆或遮挡相邻列
             let img_width = match (width, in_table) {
                 (Some(w), true) => Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(

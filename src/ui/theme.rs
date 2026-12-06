@@ -201,6 +201,7 @@ pub fn apply(cx: &mut App) {
             let muted: Hsla = rgba(0xffffff0f).into();
             theme.muted = muted;
             theme.tokens.muted = muted.into();
+            theme.skeleton = rgba(0xffffff14).into();
             theme.secondary_hover = rgba(0xffffff16).into();
             // 开关：深色下默认滑块是黑的，叠在深底上看不清，改成白色滑块，
             // 关闭时的槽提亮一档，让白点在深色浮层上也有边界
@@ -222,6 +223,7 @@ pub fn apply(cx: &mut App) {
             let muted: Hsla = rgba(0x0f172a0a).into();
             theme.muted = muted;
             theme.tokens.muted = muted.into();
+            theme.skeleton = rgb(0xf0f1f4).into();
             theme.secondary_hover = rgba(0x0f172a12).into();
         }
         theme.tab_bar = theme.sidebar;

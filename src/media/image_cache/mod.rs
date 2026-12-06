@@ -582,6 +582,15 @@ pub fn system_fontdb() -> &'static Arc<usvg::fontdb::Database> {
                     let _ = db.load_font_file(&path);
                 }
             }
+            // 将精简系统字体转为持久只读共享内存映射（零私有堆内存开销），
+            // 避免 usvg 每解析一个字形都反复 open/read/mmap 20MB 级 msyh.ttc 导致 Mermaid/SVG 渲染耗时飙升至秒级。
+            let loaded_ids: Vec<_> = db.faces().map(|f| f.id).collect();
+            for id in loaded_ids {
+                // SAFETY: C:\Windows\Fonts 下的核心系统字体由操作系统只读保护，进程生命周期内不会被截断修改。
+                unsafe {
+                    let _ = db.make_shared_face_data(id);
+                }
+            }
         }
         if db.is_empty() {
             db.load_system_fonts();
@@ -863,6 +872,6 @@ pub use decode::{
     encode_rgba_to_png, needs_browser_svg_raster, rasterize_path_svg_bytes, rasterize_svg_bytes,
 };
 pub use fetch::{
-    ImageLookup, cached_image_is_full, get_cached_image, invalidate_image,
-    load_image_full, lookup_image_or_load, resolve_image_source, seed_cached_image,
+    ImageLookup, cached_image_is_full, get_cached_image, is_image_loading_or_reloading,
+    load_image_full, lookup_image_or_load, reload_image, resolve_image_source, seed_cached_image,
 };

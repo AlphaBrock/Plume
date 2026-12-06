@@ -233,6 +233,42 @@ impl MarkdownWorkspace {
             || self.app_menu.is_some()
     }
 
+    /// 重新加载指定图片：自动拦截在途重复请求，并在工具条展示加载中状态与完成后结果轻提示。
+    pub(in crate::workspace) fn reload_image_with_feedback(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let base = self.asset_base_dir();
+        let Some(rx) = image_cache::reload_image(&url, base.as_deref()) else {
+            return;
+        };
+        cx.notify();
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = weak.update_in(cx, |_this, window, cx| {
+                let loc = Self::locale(cx);
+                match outcome {
+                    Ok(()) => {
+                        window.push_notification(
+                            Notification::success(loc.text("image_reloaded_notice")),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let msg = loc.format("image_reload_failed_notice", "error", &err);
+                        window.push_notification(Notification::error(msg), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// 同步行内嵌入式 WebView2 视频播放器的屏幕位置与可见性（在下一帧排版完成后按实际边界精准对齐并裁剪到编辑区视口）。
     pub(in crate::workspace) fn sync_inline_video_overlay(&self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(vid_id), Some(vid_src)) = (self.playing_video_id, self.playing_video_src.clone())

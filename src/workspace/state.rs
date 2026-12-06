@@ -366,6 +366,7 @@ impl MarkdownWorkspace {
         self.show_home = open;
         if !open {
             self.home_settings_open = false;
+            self.about_release_notes_open = false;
         }
         if open {
             if self.home_browse_dir.is_none() {
@@ -400,13 +401,15 @@ impl MarkdownWorkspace {
             }
         }
         if let Some(target) = page {
-            if self.settings_page != target {
+            if self.settings_page != target || self.about_release_notes_open {
                 self.settings_page = target;
+                self.about_release_notes_open = false;
                 self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
             }
         }
         if !self.home_settings_open {
             self.home_settings_open = true;
+            self.about_release_notes_open = false;
             self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
         }
         let _ = window;
@@ -416,6 +419,7 @@ impl MarkdownWorkspace {
     pub(super) fn close_settings_page(&mut self, cx: &mut Context<Self>) {
         if self.home_settings_open {
             self.home_settings_open = false;
+            self.about_release_notes_open = false;
             self.home_tab_anim_epoch = self.home_tab_anim_epoch.wrapping_add(1);
             self.refresh_home_data(cx);
             cx.notify();

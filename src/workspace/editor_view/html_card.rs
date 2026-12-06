@@ -1246,59 +1246,93 @@ impl MarkdownWorkspace {
                 if dw >= 220.0 && dh >= 120.0 {
                     el = el.rounded(px(6.)).overflow_hidden();
                 }
-                el.into_any_element()
+                // 非微缩徽章的 HTML 图片（如 HTML 表格嵌入截图）悬停右上角提供放大查看按钮
+                if dw >= 64.0 && dh >= 48.0 {
+                    let zoom_id = hctx.next_id();
+                    let grp: SharedString = format!("html-img-wrap-{zoom_id}").into();
+                    let zoom_url = url.clone();
+                    let zoom_alt = img_spec.alt.clone();
+                    let zoom_tip = hctx.locale.text("image_zoom");
+                    div()
+                        .relative()
+                        .flex_none()
+                        .group(grp.clone())
+                        .child(el)
+                        .child(
+                            div()
+                                .id(("html-img-zoom", zoom_id))
+                                .absolute()
+                                .top(px(6.))
+                                .right(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(26.))
+                                .rounded(px(6.))
+                                .bg(pal.card_surface.opacity(0.92))
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_color(pal.text_muted)
+                                .shadow(theme::card_shadow(cx))
+                                .cursor_pointer()
+                                .opacity(0.0)
+                                .group_hover(grp, |s| s.opacity(1.0))
+                                .hover(move |s| s.bg(pal.card_surface).text_color(pal.text))
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(zoom_tip)
+                                        .build(window, cx)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_image_lightbox(
+                                            zoom_url.clone(),
+                                            zoom_alt.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    Icon::default()
+                                        .path("icons/maximize-2.svg")
+                                        .size(px(13.)),
+                                ),
+                        )
+                        .into_any_element()
+                } else {
+                    el.into_any_element()
+                }
             }
             ImageLookup::Loading => {
                 let (pw, ph) = placeholder_size_for_img(img_spec, max_w);
-                h_flex()
-                    .flex_none()
-                    .w(px(pw))
-                    .h(px(ph))
-                    .items_center()
-                    .justify_center()
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .bg(pal.muted_surface)
-                    .border_1()
-                    .border_color(pal.subtle_border)
-                    .text_size(px(11.5))
-                    .text_color(pal.text_dimmed)
-                    .overflow_hidden()
-                    .child(if img_spec.alt.is_empty() {
-                        hctx.locale.text("html_image_loading").to_string()
-                    } else {
-                        img_spec.alt.clone()
-                    })
-                    .into_any_element()
+                let id_seed = hctx.next_id();
+                let spec = plugins_md::ImagePlaceholderSpec {
+                    width: pw,
+                    height: ph,
+                    compact: ph < 56.0 || pw < 104.0,
+                    id_seed,
+                    alt: img_spec.alt.clone(),
+                };
+                plugins_md::render_image_placeholder(true, &spec, cx)
             }
             ImageLookup::Failed => {
-                let label = if !img_spec.alt.is_empty() {
+                let (pw, ph) = placeholder_size_for_img(img_spec, max_w);
+                let id_seed = hctx.next_id();
+                let alt = if !img_spec.alt.is_empty() {
                     img_spec.alt.clone()
                 } else {
                     url.rsplit('/').next().unwrap_or(&url).to_string()
                 };
-                h_flex()
-                    .flex_none()
-                    .max_w(px(max_w))
-                    .h(px(28.))
-                    .px(px(10.))
-                    .gap(px(6.))
-                    .items_center()
-                    .rounded(px(6.))
-                    .bg(pal.muted_surface)
-                    .border_1()
-                    .border_color(pal.subtle_border)
-                    .text_size(px(12.))
-                    .text_color(pal.text_muted)
-                    .child(
-                        Icon::default()
-                            .path("icons/image.svg")
-                            .size(px(13.))
-                            .flex_shrink_0()
-                            .text_color(pal.text_dimmed),
-                    )
-                    .child(div().truncate().child(label))
-                    .into_any_element()
+                let spec = plugins_md::ImagePlaceholderSpec {
+                    width: pw.max(128.0).min(max_w),
+                    height: ph.max(26.0),
+                    compact: ph < 56.0 || pw < 104.0,
+                    id_seed,
+                    alt,
+                };
+                plugins_md::render_image_placeholder(false, &spec, cx)
             }
         };
 

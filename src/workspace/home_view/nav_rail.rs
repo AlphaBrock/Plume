@@ -516,9 +516,11 @@ impl MarkdownWorkspace {
                     d.hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.settings_page != page {
+                    if this.settings_page != page || this.about_release_notes_open {
                         this.settings_page = page;
+                        this.about_release_notes_open = false;
                         this.settings_anim_epoch = this.settings_anim_epoch.wrapping_add(1);
+                        this.settings_scroll.set_offset(point(px(0.), px(0.)));
                         cx.notify();
                     }
                 }))

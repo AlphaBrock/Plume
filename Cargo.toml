@@ -23,7 +23,7 @@ mermaid-svg = "0.7"
 miniz_oxide = "0.9"
 notify = "8"
 raw-window-handle = "0.6"
-resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy", "dump-load"] }

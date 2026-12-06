@@ -324,10 +324,18 @@ impl MarkdownWorkspace {
         let locale = Self::locale(cx);
         let dark = theme::is_dark(cx);
         let has_sel = self.has_selection() || self.valid_table_sel().is_some();
-        let selected_img_url = self.selected_image_info().map(|(_, _, _, url)| url);
+        let selected_img = self.selected_image_info().map(|(_, _, alt, url)| (alt, url));
 
         let mut entries = Vec::new();
-        if let Some(img_url) = selected_img_url {
+        if let Some((img_alt, img_url)) = selected_img {
+            let zoom_url = img_url.clone();
+            let zoom_alt = img_alt.clone();
+            entries.push(
+                MenuEntry::item(locale.text("image_zoom"), move |this, window, cx| {
+                    this.open_image_lightbox(zoom_url.clone(), zoom_alt.clone(), window, cx);
+                })
+                .icon("icons/maximize-2.svg", None),
+            );
             entries.push(
                 MenuEntry::item(locale.text("ctx_copy_image"), move |this, window, cx| {
                     this.copy_image_to_clipboard(img_url.clone(), window, cx);

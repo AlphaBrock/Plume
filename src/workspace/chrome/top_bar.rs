@@ -57,10 +57,7 @@ impl MarkdownWorkspace {
                         .h(px(30.))
                         .p_0()
                         .tooltip(locale.text("tip_home"))
-                        .child(top_icon(
-                            "icons/house.svg",
-                            if self.show_home { pal.accent } else { pal.text },
-                        ))
+                        .child(top_icon("icons/house.svg", pal.text))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.show_home && this.home_settings_open {
                                 this.close_settings_page(cx);

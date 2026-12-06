@@ -1,9 +1,10 @@
-#ifndef MyAppVersion
-  #define MyAppVersion "0.4.1"
-#endif
-
 #ifndef AppExePath
   #define AppExePath "..\..\target\release\Plume.exe"
+#endif
+
+; 未由构建脚本通过 /DMyAppVersion=... 传入时，直接读取 Plume.exe 内嵌的 ProductVersion（源自 Cargo.toml），无需手动维护版本号
+#ifndef MyAppVersion
+  #define MyAppVersion GetStringFileInfo(AppExePath, "ProductVersion")
 #endif
 
 #ifndef NoticesPath
