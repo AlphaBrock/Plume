@@ -465,16 +465,7 @@ impl MarkdownWorkspace {
 
     /// 文件或文件夹改名后，把指向它（或它里面）的路径都换成新位置：当前文档、最近文件、已登记的工作区。
     fn after_entry_moved(&mut self, old: &Path, new: &Path) {
-        if let Some(moved) = self
-            .doc
-            .file_path
-            .as_deref()
-            .and_then(|cur| sidebar::remap_moved_path(cur, old, new))
-        {
-            // 恢复数据按文件路径存：丢掉旧路径的那份，有未保存改动时下次自动保存写到新路径
-            self.discard_recovery();
-            self.doc.file_path = Some(moved);
-        }
+        // 所有标签（含当前标签）的路径和按路径存的恢复数据一起挪到新位置
         self.remap_tab_paths(old, new);
         self.save_session();
         let remap = |s: &mut String| {
@@ -583,10 +574,6 @@ impl MarkdownWorkspace {
             .file_path
             .as_deref()
             .is_some_and(|cur| sidebar::path_within(cur, path));
-        if open_inside {
-            // 恢复数据按路径存，要在清掉路径之前丢
-            self.discard_recovery();
-        }
         // 打开着的相关文档（包括正在编辑的）变成未保存、标签保留原名划掉，保存时重新选位置
         self.detach_deleted_tabs(path);
         if open_inside {

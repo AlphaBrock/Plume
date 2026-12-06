@@ -157,10 +157,6 @@ impl MarkdownWorkspace {
                     {
                         continue;
                     }
-                    let is_active = ix == self.active_tab;
-                    if is_active {
-                        self.discard_recovery();
-                    }
                     self.detach_tab_at(ix);
                     session_changed = true;
                     ui_changed = true;

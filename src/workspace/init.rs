@@ -39,9 +39,15 @@ impl MarkdownWorkspace {
                     RichDoc::from_markdown("", None)
                 }
             }
-        } else if let Some(recovery) = storage::latest_recovery() {
+        } else if let Some(mut recovery) = storage::latest_recovery() {
             opened_directly = true;
             if recovery.file_path.is_none() {
+                if recovery.untitled_id.is_none() {
+                    // 旧版本的未命名恢复文件没有槽位 ID：挪到第一个标签（id 1）的槽位下，
+                    // 免得之后恢复其余草稿时把它当成另一篇再开一个标签
+                    recovery.untitled_id = Some(tabs::untitled_slot_id(1));
+                    let _ = storage::move_recovery(None, &recovery);
+                }
                 recovered_untitled_id = recovery.untitled_id.clone();
             }
             status_notice = Some(locale.format("recovered_notice", "time", &recovery.saved_at));
@@ -719,6 +725,7 @@ impl MarkdownWorkspace {
             _subscriptions: subscriptions,
         };
         ws.restore_session(opened_directly);
+        ws.restore_untitled_drafts();
         // 若当前活动文档有路径，按活动文档对齐侧栏目录树；否则按已选工作区在后台异步扫描目录树
         if ws.doc.file_path.is_some() {
             ws.ensure_sidebar_tree_for_active_doc(cx);

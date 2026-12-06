@@ -1013,6 +1013,47 @@ pub fn open_folder_in_explorer(path: &std::path::Path) {
     let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
 }
 
+/// 进程号为 `pid` 的另一个 Plume 进程是否还在运行（不含本进程）。用来认出别的 Plume 窗口正在用的未命名恢复槽位。
+/// 进程号会被系统复用，所以还要核对可执行文件名和本进程一样，别把占了旧号的无关进程当成 Plume。
+pub fn other_plume_is_running(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let Some(own_name) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+    else {
+        return false;
+    };
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let same_exe = alive
+            && QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok()
+            && std::path::Path::new(&String::from_utf16_lossy(&buf[..len as usize]))
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&own_name));
+        let _ = CloseHandle(handle);
+        same_exe
+    }
+}
+
 /// 合并并归还进程默认堆上的空闲内存页（关闭重图文档后调用，加速回落工作集）。
 pub fn compact_process_heap() {
     unsafe {

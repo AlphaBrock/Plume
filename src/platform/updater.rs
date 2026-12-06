@@ -50,6 +50,9 @@ pub struct HandoffTabSnapshot {
     pub cursor_offset: usize,
     pub scroll_y: f32,
     pub source_mode: bool,
+    /// 未命名标签的恢复槽位 ID：新进程沿用它，之后保存或放弃时才能删掉旧进程写下的那份恢复文件
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untitled_id: Option<String>,
 }
 
 /// 窗口外框与最大化状态快照，保证热切换后新窗口原地无缝衔接。
@@ -738,6 +741,7 @@ mod tests {
                     cursor_offset: 5,
                     scroll_y: -120.5,
                     source_mode: false,
+                    untitled_id: None,
                 },
                 HandoffTabSnapshot {
                     file_path: None,
@@ -749,6 +753,7 @@ mod tests {
                     cursor_offset: 4,
                     scroll_y: 0.0,
                     source_mode: true,
+                    untitled_id: None,
                 },
             ],
             active_tab: 0,

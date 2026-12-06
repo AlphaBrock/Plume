@@ -49,7 +49,7 @@ impl DocTab {
             deleted_name: None,
             disk_stamp,
             pending_path: None,
-            untitled_recovery_id: Some(format!("untitled-{}-{id}", std::process::id())),
+            untitled_recovery_id: Some(untitled_slot_id(id)),
             cursor_leaf: Some(LeafAddr::Block(0)),
             anchor_leaf: None,
             cursor_anchor: 0,
@@ -73,7 +73,7 @@ impl DocTab {
             deleted_name: None,
             disk_stamp: None,
             pending_path: Some(path),
-            untitled_recovery_id: Some(format!("untitled-{}-{id}", std::process::id())),
+            untitled_recovery_id: Some(untitled_slot_id(id)),
             cursor_leaf: Some(LeafAddr::Block(0)),
             anchor_leaf: None,
             cursor_anchor: 0,
@@ -95,6 +95,26 @@ impl DocTab {
 pub(in crate::workspace) enum PendingClose {
     Window,
     Tab(u64),
+}
+
+/// 未命名标签的恢复槽位 ID（带进程号，和别的进程、上次运行留下的槽位都不重名）。
+pub(in crate::workspace) fn untitled_slot_id(tab_id: u64) -> String {
+    format!("untitled-{}-{tab_id}", std::process::id())
+}
+
+/// 从未命名槽位 ID（`untitled-<进程号>-<标签号>`）里取出写它的进程号。
+fn untitled_slot_pid(slot: &str) -> Option<u32> {
+    slot.strip_prefix("untitled-")?.split('-').next()?.parse().ok()
+}
+
+#[cfg(windows)]
+fn slot_owner_is_running(pid: u32) -> bool {
+    platform::other_plume_is_running(pid)
+}
+
+#[cfg(not(windows))]
+fn slot_owner_is_running(_pid: u32) -> bool {
+    false
 }
 
 fn placeholder_doc() -> RichDoc {
@@ -765,21 +785,26 @@ impl MarkdownWorkspace {
     /// 改名或移动了文件/文件夹：所有打开的标签、磁盘快照与最近关闭栈路径同步更新
     pub(in crate::workspace) fn remap_tab_paths(&mut self, from: &Path, to: &Path) {
         for ix in 0..self.tabs.len() {
-            let doc = if ix == self.active_tab { &mut self.doc } else { &mut self.tabs[ix].doc };
-            if let Some(p) = doc.file_path.as_deref() {
-                if let Some(next) = sidebar::remap_moved_path(p, from, to) {
-                    let stamp = file_disk_stamp(&next);
-                    doc.file_path = Some(next.clone());
-                    if ix == self.active_tab {
-                        self.active_disk_stamp = stamp;
-                    } else {
-                        self.tabs[ix].disk_stamp = stamp;
-                        if self.tabs[ix].pending_path.is_some() {
-                            self.tabs[ix].pending_path = Some(next);
-                        }
-                    }
+            let Some(old) = self.tab_doc(ix).file_path.clone() else {
+                continue;
+            };
+            let Some(next) = sidebar::remap_moved_path(&old, from, to) else {
+                continue;
+            };
+            let stamp = file_disk_stamp(&next);
+            if ix == self.active_tab {
+                self.doc.file_path = Some(next);
+                self.active_disk_stamp = stamp;
+            } else {
+                let tab = &mut self.tabs[ix];
+                tab.doc.file_path = Some(next.clone());
+                tab.disk_stamp = stamp;
+                if tab.pending_path.is_some() {
+                    tab.pending_path = Some(next);
                 }
             }
+            // 恢复数据按路径存：跟着挪到新路径，不在旧路径留一份过期的
+            self.rekey_tab_recovery(ix, &old.to_string_lossy());
         }
         for p in &mut self.closed_tabs {
             if let Some(next) = sidebar::remap_moved_path(p, from, to) {
@@ -790,20 +815,134 @@ impl MarkdownWorkspace {
 
     /// 将单个已被删除的标签剥离磁盘路径、标为未保存并保留原名划掉（供手动删除与外部删除复用）。
     pub(super) fn detach_tab_at(&mut self, ix: usize) {
-        let doc = if ix == self.active_tab { &mut self.doc } else { &mut self.tabs[ix].doc };
-        let name = doc
+        let is_active = ix == self.active_tab;
+        let lazy = !is_active && self.tabs[ix].is_lazy();
+        let old_key = self
+            .tab_doc(ix)
             .file_path
-            .take()
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let name = self
+            .tab_doc(ix)
+            .file_path
+            .as_ref()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-        doc.dirty = true;
+        let tab = &mut self.tabs[ix];
         // 内容只剩内存里一份了，不能再被单击别的文件替换掉
-        self.tabs[ix].preview = false;
-        self.tabs[ix].deleted_name = name;
-        self.tabs[ix].pending_path = None;
-        if ix == self.active_tab {
-            self.active_disk_stamp = None;
+        tab.preview = false;
+        tab.deleted_name = name;
+        tab.pending_path = None;
+        if lazy {
+            // 从没打开过的标签内存里没有正文：上次异常退出留下的未保存内容就接着用（标为未保存），
+            // 否则只是个划掉原名的空标签，不算未保存，免得关闭时问要不要保存一篇空文档
+            tab.doc = old_key
+                .as_deref()
+                .and_then(|key| storage::load_recovery_for(Some(key)))
+                .map_or_else(placeholder_doc, |recovery| {
+                    let mut doc = recovered_doc(recovery);
+                    doc.file_path = None;
+                    doc
+                });
+            tab.disk_stamp = None;
         } else {
-            self.tabs[ix].disk_stamp = None;
+            let doc = if is_active { &mut self.doc } else { &mut self.tabs[ix].doc };
+            doc.file_path = None;
+            doc.dirty = true;
+            if is_active {
+                self.active_disk_stamp = None;
+            } else {
+                self.tabs[ix].disk_stamp = None;
+            }
+        }
+        // 恢复数据从文件路径换到这个标签的未命名槽位下
+        if let Some(old_key) = old_key {
+            self.rekey_tab_recovery(ix, &old_key);
+        }
+    }
+
+    /// 后台（非当前）且已加载的标签的恢复数据，用内存里的正文。
+    fn stashed_recovery_data(&self, ix: usize) -> RecoveryData {
+        let tab = &self.tabs[ix];
+        let file_path = tab
+            .doc
+            .file_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let untitled_id = if file_path.is_none() {
+            tab.untitled_recovery_id.clone()
+        } else {
+            None
+        };
+        RecoveryData {
+            file_path,
+            untitled_id,
+            content: tab.doc.to_markdown(),
+            saved_at: platform::now_string(),
+            bom: tab.doc.file_format.bom,
+            crlf: tab.doc.file_format.crlf,
+        }
+    }
+
+    /// 标签的恢复存储键从 `old_key` 换成现在的键之后（改名、移动，或文件被删变成未命名），让恢复数据跟过去、旧键那份删掉。
+    /// 已加载的后台未保存标签直接用内存里的正文写新键；当前标签和延迟标签挪用已落盘的那份，
+    /// 并清掉记下的哈希，当前标签下个自动保存周期就会按新键写一份最新的。
+    fn rekey_tab_recovery(&mut self, ix: usize, old_key: &str) {
+        let is_active = ix == self.active_tab;
+        if !is_active && !self.tabs[ix].is_lazy() && self.tabs[ix].doc.dirty {
+            let _ = storage::move_recovery(Some(old_key), &self.stashed_recovery_data(ix));
+        } else {
+            let file_path = self
+                .tab_doc(ix)
+                .file_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            let untitled_id = self.tabs[ix].untitled_recovery_id.clone();
+            let _ = storage::relocate_recovery(old_key, file_path.as_deref(), untitled_id.as_deref());
+        }
+        if is_active {
+            self.last_recovery_hash = None;
+            self.last_recovery_rev = None;
+        } else {
+            self.tabs[ix].recovery_hash = None;
+        }
+    }
+
+    /// 启动时把上次异常退出留下的未命名草稿都恢复成标签，排在已有标签后面（已作为当前文档打开的那份除外）。
+    /// 以前只恢复最新的一份，其余的要等以后每次启动才冒出来一份，带文件启动时更是一直看不到。
+    pub(in crate::workspace) fn restore_untitled_drafts(&mut self) {
+        let current_slot = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.untitled_recovery_id.clone());
+        for mut recovery in storage::untitled_recoveries() {
+            if recovery.untitled_id.is_some() && recovery.untitled_id == current_slot {
+                continue;
+            }
+            // 空草稿没什么可恢复的（旧版本删掉未打开的标签时会留下这种），顺手清掉
+            if recovery.content.trim().is_empty() {
+                storage::clear_recovery_for(recovery.storage_key());
+                continue;
+            }
+            // 别的 Plume 窗口（`--new-window`）还开着这篇草稿：不抢过来，两边各写各删会互相弄丢
+            if recovery
+                .untitled_id
+                .as_deref()
+                .and_then(untitled_slot_pid)
+                .is_some_and(slot_owner_is_running)
+            {
+                continue;
+            }
+            let id = self.alloc_tab_id();
+            let mut tab = DocTab::new(id, recovered_doc(recovery.clone()), false);
+            match recovery.untitled_id.clone() {
+                Some(slot) => tab.untitled_recovery_id = Some(slot),
+                None => {
+                    // 旧版本的未命名恢复文件没有槽位 ID：挪到这个标签自己的槽位下
+                    recovery.untitled_id = tab.untitled_recovery_id.clone();
+                    let _ = storage::move_recovery(None, &recovery);
+                }
+            }
+            self.tabs.push(tab);
         }
     }
 
@@ -852,24 +991,15 @@ impl MarkdownWorkspace {
             if tab.is_lazy() {
                 continue;
             }
-            let doc = &tab.doc;
-            let file_path = doc.file_path.as_ref().map(|p| p.to_string_lossy().into_owned());
-            if doc.dirty {
-                let untitled_id = if file_path.is_none() {
-                    tab.untitled_recovery_id.clone()
-                } else {
-                    None
-                };
-                let _ = storage::save_recovery(&RecoveryData {
-                    file_path,
-                    untitled_id,
-                    content: doc.to_markdown(),
-                    saved_at: platform::now_string(),
-                    bom: doc.file_format.bom,
-                    crlf: doc.file_format.crlf,
-                });
+            if tab.doc.dirty {
+                let _ = storage::save_recovery(&self.stashed_recovery_data(ix));
             } else {
-                let key = file_path.or_else(|| tab.untitled_recovery_id.clone());
+                let key = tab
+                    .doc
+                    .file_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .or_else(|| tab.untitled_recovery_id.clone());
                 storage::clear_recovery_for(key.as_deref());
             }
         }
@@ -906,6 +1036,7 @@ impl MarkdownWorkspace {
                     cursor_offset,
                     scroll_y: f32::from(self.scroll_handle.offset().y),
                     source_mode: self.mode != EditorViewMode::Wysiwyg,
+                    untitled_id: tab.untitled_recovery_id.clone(),
                 });
             } else if let Some(path) = &tab.pending_path {
                 // 延迟加载的非活动标签直接记录路径即可，新进程按需恢复
@@ -919,6 +1050,7 @@ impl MarkdownWorkspace {
                     cursor_offset: 0,
                     scroll_y: 0.0,
                     source_mode: false,
+                    untitled_id: None,
                 });
             } else {
                 tabs.push(HandoffTabSnapshot {
@@ -935,6 +1067,7 @@ impl MarkdownWorkspace {
                     cursor_offset: tab.cursor_head.index,
                     scroll_y: f32::from(tab.scroll.y),
                     source_mode: false,
+                    untitled_id: tab.untitled_recovery_id.clone(),
                 });
             }
         }
@@ -998,8 +1131,20 @@ impl MarkdownWorkspace {
             snap.active_tab.min(snap.tabs.len() - 1)
         };
 
+        // 旧版本发来的快照没有槽位 ID：按正文找回旧进程写下的未命名恢复文件，沿用它的槽位，
+        // 否则那份恢复文件在新进程里没人认领，以后启动会被当成一篇“已恢复”的旧草稿冒出来
+        let mut orphan_drafts = if snap
+            .tabs
+            .iter()
+            .any(|t| t.file_path.is_none() && t.dirty && t.untitled_id.is_none())
+        {
+            storage::untitled_recoveries()
+        } else {
+            Vec::new()
+        };
         for (ix, item) in snap.tabs.into_iter().enumerate() {
             let id = self.alloc_tab_id();
+            let untitled = item.file_path.is_none();
             let path = item.file_path.map(PathBuf::from);
             // 仅对非活动、未修改且文件存在的标签继续走 lazy，其余（含所有未保存改动）直接完整恢复内存态
             if ix != target_active && !item.dirty && item.content.is_empty() {
@@ -1015,6 +1160,18 @@ impl MarkdownWorkspace {
             };
             doc.dirty = item.dirty;
             let mut tab = DocTab::new(id, doc, false);
+            let slot = item.untitled_id.clone().or_else(|| {
+                if !untitled || !item.dirty {
+                    return None;
+                }
+                let found = orphan_drafts
+                    .iter()
+                    .rposition(|r| r.untitled_id.is_some() && r.content == item.content)?;
+                orphan_drafts.remove(found).untitled_id
+            });
+            if slot.is_some() {
+                tab.untitled_recovery_id = slot;
+            }
             let clamped_blk = item
                 .cursor_block
                 .min(tab.doc.blocks.len().saturating_sub(1));
