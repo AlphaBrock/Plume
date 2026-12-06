@@ -1,4 +1,4 @@
-//! 媒体与富块卡片渲染：Mermaid 图表卡片、行内视频卡片、`[TOC]` 目录块与 MathJax 公式块。
+//! 媒体与富块卡片渲染：Mermaid 图表卡片、行内视频卡片、`[TOC]` 目录块与公式块。
 
 use super::super::*;
 
@@ -11,6 +11,7 @@ impl MarkdownWorkspace {
         pal: Palette,
         dark: bool,
         locale: Locale,
+        scale: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_editing = self.editing_mermaid_id == Some(block_id);
@@ -18,19 +19,11 @@ impl MarkdownWorkspace {
         let code_for_edit = code.clone();
         let code_for_dbl = code.clone();
         let code_for_img_copy = code.clone();
-        let mermaid_status = mermaid_engine::render_mermaid(code, dark, cx);
-        let is_rendering = matches!(mermaid_status, MermaidStatus::Rendering { .. });
-        let diagram_for_copy = match &mermaid_status {
-            MermaidStatus::Ready(d) | MermaidStatus::Rendering { preview: Some(d) } => {
-                Some(d.cached.clone())
-            }
-            _ => None,
-        };
+        let mermaid_status = mermaid_engine::render_mermaid(code, dark, scale, cx);
+        let is_rendering = matches!(mermaid_status, MermaidStatus::Rendering);
+        let has_diagram = matches!(mermaid_status, MermaidStatus::Ready(_));
         let diagram_el: AnyElement = match mermaid_status {
-            MermaidStatus::Ready(diagram)
-            | MermaidStatus::Rendering {
-                preview: Some(diagram),
-            } => div()
+            MermaidStatus::Ready(diagram) => div()
                 .w_full()
                 .flex()
                 .justify_center()
@@ -42,7 +35,7 @@ impl MarkdownWorkspace {
                         .max_w_full(),
                 )
                 .into_any_element(),
-            MermaidStatus::Rendering { preview: None } => div()
+            MermaidStatus::Rendering => div()
                 .w_full()
                 .py(px(18.))
                 .flex()
@@ -86,7 +79,7 @@ impl MarkdownWorkspace {
             .child(Icon::default().path("icons/chevron-down.svg").size(px(11.)));
         let template_btn = self.menu_trigger(tpl_key, template_btn);
 
-        let copy_img_enabled = diagram_for_copy.is_some();
+        let copy_img_enabled = has_diagram;
         let copy_img_tip = locale.text("copy_image");
         let copy_img_btn = div()
             .id(("mmd-copy-img", block_id))
@@ -107,9 +100,10 @@ impl MarkdownWorkspace {
                         gpui_kit::component::tooltip::Tooltip::new(copy_img_tip).build(window, cx)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(cached) = diagram_for_copy.clone().or_else(|| {
+                        // 屏上那张按屏幕倍率光栅化，复制时另画一张 2× 高清图
+                        if let Some(cached) =
                             mermaid_engine::get_cached_mermaid_image(&code_for_img_copy, dark)
-                        }) {
+                        {
                             this.copy_cached_image_to_clipboard(cached, window, cx);
                         }
                     }))
@@ -848,7 +842,7 @@ impl MarkdownWorkspace {
                             )
                             .into_any_element();
                     }
-                    MathStatus::Pending | MathStatus::Unavailable => {}
+                    MathStatus::Pending => {}
                 }
             }
 

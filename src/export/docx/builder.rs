@@ -7,7 +7,7 @@
 //! - GitHub 5 种提示块与自定义 Emoji 高亮块（柔和底纹 + 左侧 3pt 主题色竖条）
 //! - 精确 `w:tblGrid` + `w:tblHeader` + `w:cantSplit` + 左中右对齐的 GFM 表格
 //! - 真多级列表（`numbering.xml`）与任务清单复选框
-//! - 原生可编辑 OMML 公式（MathJax MathML 优先 + 纯 Rust 离线回退 + SVG 高清图兜底）
+//! - 原生可编辑 OMML 公式（mathra MathML 优先 + 纯 Rust 回退 + SVG 高清图兜底）
 //! - Mermaid v11 / `mermaid-svg` 双轨矢量图嵌入（`asvg:svgBlip` + 2× PNG 兜底）
 //! - 原生 Word 脚注（`word/footnotes.xml`）
 
@@ -26,7 +26,6 @@ use crate::markdown::lang;
 use crate::media::mermaid_engine;
 use crate::markdown::style::AlertKind;
 
-use super::DocxPreloaded;
 use super::math_omml::compile_formula_to_omml;
 use super::media::MediaRegistry;
 use super::ooxml_parts::{
@@ -114,7 +113,6 @@ struct ListContext {
 
 pub struct DocxBuilder<'a> {
     base_dir: Option<&'a Path>,
-    preloaded: &'a DocxPreloaded,
     pub body_xml: String,
     pub rels: Vec<DocRelationship>,
     pub footnote_rels: Vec<DocRelationship>,
@@ -142,10 +140,9 @@ pub struct DocxBuilder<'a> {
 }
 
 impl<'a> DocxBuilder<'a> {
-    pub fn new(base_dir: Option<&'a Path>, preloaded: &'a DocxPreloaded) -> Self {
+    pub fn new(base_dir: Option<&'a Path>) -> Self {
         Self {
             base_dir,
-            preloaded,
             body_xml: String::with_capacity(32 * 1024),
             rels: Vec::new(),
             footnote_rels: Vec::new(),
@@ -594,12 +591,7 @@ impl<'a> DocxBuilder<'a> {
         let raw_lang = code.lang.as_deref().unwrap_or("").trim();
         if raw_lang.eq_ignore_ascii_case("mermaid") {
             let trimmed = code.value.trim();
-            let svg = self
-                .preloaded
-                .mermaid_svg
-                .get(trimmed)
-                .cloned()
-                .or_else(|| mermaid_engine::mermaid_svg_for_export(trimmed, false));
+            let svg = mermaid_engine::mermaid_svg_for_export(trimmed, false);
             if let Some(svg_str) = svg {
                 let max_px = self.image_max_px;
                 let mut new_rels = Vec::new();
@@ -711,12 +703,8 @@ impl<'a> DocxBuilder<'a> {
 
     fn emit_display_math(&mut self, tex: &str, out: &mut String) {
         let trimmed = tex.trim();
-        let pre_mml = self
-            .preloaded
-            .mathml
-            .get(&(trimmed.to_string(), true))
-            .map(String::as_str);
-        if let Some(omml) = compile_formula_to_omml(trimmed, pre_mml, true) {
+        let mml = mermaid_engine::math_mathml_for_export(trimmed, true);
+        if let Some(omml) = compile_formula_to_omml(trimmed, mml.as_deref(), true) {
             let ind = self.ind_xml();
             let _ = writeln!(
                 out,
@@ -724,7 +712,7 @@ impl<'a> DocxBuilder<'a> {
             );
             return;
         }
-        // 第三级兜底：若已缓存 MathJax SVG，则光栅化 3× 高清图嵌入
+        // 第三级兜底：公式 SVG 光栅化 3× 高清图嵌入
         if let Some(svg) = mermaid_engine::math_svg_for_export(trimmed, true) {
             let colored = svg.replace("currentColor", "#1F2328");
             let max_px = self.image_max_px.min(540.0);
@@ -757,12 +745,8 @@ impl<'a> DocxBuilder<'a> {
 
     fn emit_inline_math(&mut self, tex: &str, out: &mut String) {
         let trimmed = tex.trim();
-        let pre_mml = self
-            .preloaded
-            .mathml
-            .get(&(trimmed.to_string(), false))
-            .map(String::as_str);
-        if let Some(omml) = compile_formula_to_omml(trimmed, pre_mml, false) {
+        let mml = mermaid_engine::math_mathml_for_export(trimmed, false);
+        if let Some(omml) = compile_formula_to_omml(trimmed, mml.as_deref(), false) {
             out.push_str(&omml);
             return;
         }

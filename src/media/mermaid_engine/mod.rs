@@ -1,33 +1,25 @@
-//! 混合式高保真 Mermaid 图表渲染引擎：
-//! - 主引擎（Windows 含 WebView2 运行时）：离屏隐藏 WebView2 加载随插件内嵌的官方 Mermaid v11.17.2（MIT，零网络请求）
-//! - 瞬时首帧与无 WebView2 环境回退（兼容 Windows Server 2016）：纯 Rust `mermaid-svg 0.7`（支持 23 类 Mermaid 图表）
-//! - SVG 结果持久化到 `%APPDATA%/Plume/mermaid-cache/`，2× DPI `resvg` 光栅化，
-//!   并同步保留 PNG / RGBA 像素供“复制图片”按钮一键写入系统剪贴板。
-//! - 同一个离屏页面里还内嵌了 MathJax 3.2.2（Apache-2.0）给公式出 SVG：公式和图表共用一个 WebView2 进程，
-//!   公式按批渲染，SVG 和尺寸缓存在 `math-cache/`，光栅图按字号、颜色、缩放另缓存。
+//! 图表与公式渲染引擎：
+//! - Mermaid：纯 Rust `mermaid-svg 0.7`（支持 23 类图表）出 SVG，`resvg` 按窗口缩放倍率光栅化，只留内存缓存，
+//!   不启动 WebView2（见 `mermaid.rs`）。
+//! - 公式：纯 Rust `mathra`（STIX Two Math）排成 SVG 路径，后台线程光栅化，按字号、颜色、缩放缓存（见 `math.rs`）。
+//! - 只有复杂 SVG 图片（`@font-face`、`foreignObject` 等）的浏览器级光栅化还走离屏 WebView2，空闲 45 秒释放。
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-
 
 use crate::media::image_cache::{self, CachedImage};
 use crate::storage;
 
-const MERMAID_BUNDLE_ZLIB: &[u8] = include_bytes!("../../../assets/mermaid.min.js.zlib");
-const MERMAID_VERSION: &str = "11.17.2-v1";
-const MATHJAX_BUNDLE_ZLIB: &[u8] = include_bytes!("../../../assets/mathjax-tex-svg-full.js.zlib");
-const MATHJAX_VERSION: &str = "3.2.2-v1";
-/// 一次交给 MathJax 的公式数
-const MATH_BATCH: usize = 64;
-const MAX_MEMORY_FORMULAS: usize = 4000;
-const MAX_DISK_FORMULAS: usize = 3000;
+/// Mermaid 渲染结果的缓存键版本（换渲染库或主题时改它）。
+const MERMAID_ENGINE_VERSION: &str = "mermaid-svg-0.7-v1";
+/// 公式排版结果的缓存键版本（换排版库或字体时改它）。
+const MATH_ENGINE_VERSION: &str = "mathra-1.12-v1";
+/// 排好的公式 SVG（换字号、颜色时重画用）；现排只要约 0.1ms，不必多留
+const MAX_MEMORY_FORMULAS: usize = 512;
 const MAX_MATH_RASTERS: usize = 1500;
-/// 公式相对正文字号的放大倍数：MathJax 的 x 高度比正文字体矮，浏览器里 MathJax 也会按 x 高度放大约 1.13 倍
-const MATH_SCALE: f32 = 1.12;
-const MAX_MEMORY_DIAGRAMS: usize = 96;
-const MAX_DISK_DIAGRAMS: usize = 300;
+/// 公式相对正文字号的放大倍数，让公式的 x 高度与正文字体接近（STIX Two Math 的 x 高度约 0.47em）。
+const MATH_SCALE: f32 = 1.10;
 const MAX_DIAGRAM_WIDTH: f32 = 760.0;
 
 #[derive(Clone)]
@@ -39,8 +31,8 @@ pub struct MermaidDiagram {
 
 pub enum MermaidStatus {
     Ready(MermaidDiagram),
-    /// WebView2 正在首次启动或渲染官方 v11 图表；若纯 Rust 引擎可先出图，则附带即时预览。
-    Rendering { preview: Option<MermaidDiagram> },
+    /// 后台线程正在解析和光栅化
+    Rendering,
     Error(String),
 }
 
@@ -48,64 +40,34 @@ mod math;
 mod mermaid;
 mod worker;
 
-pub use math::{math_svg_for_export, render_math};
+pub use math::{math_mathml_for_export, math_svg_for_export, render_math};
 pub use mermaid::{get_cached_mermaid_image, mermaid_svg_for_export, render_mermaid};
-pub use worker::{drain_svg_raster_queue, preload_for_docx};
+#[cfg(test)]
+pub use mermaid::render_mermaid_sync;
+pub use worker::drain_svg_raster_queue;
 
 /// 清空 Mermaid 与公式光栅内存缓存并登记释放 GPU 纹理（关闭所有文档回主页时调用）。
 pub fn clear_memory_caches() {
     ENGINE.with(|s| {
         let mut st = s.borrow_mut();
-        for (_, entry) in st.done.drain() {
-            if let OfficialEntry::Ready(diag) = entry {
-                image_cache::queue_drop_image(diag.cached.render_image.clone());
-            }
-        }
-        st.order.clear();
-        st.order.shrink_to_fit();
         for (_, img) in st.math_rasters.drain() {
             image_cache::queue_drop_image(img.cached.render_image.clone());
         }
         st.math_rasters.shrink_to_fit();
+        st.math_done = HashMap::new();
+        st.math_order = VecDeque::new();
     });
-    if let Ok(mut fb) = mermaid::fallback_cache().lock() {
-        for (_, entry) in fb.drain() {
-            if let Ok(diag) = entry {
-                image_cache::queue_drop_image(diag.cached.render_image.clone());
-            }
-        }
-        fb.shrink_to_fit();
+    if let Ok(mut cache) = mermaid::diagram_cache().lock() {
+        cache.clear();
     }
 }
-#[cfg(test)]
-pub use mermaid::render_mermaid_fallback_sync;
-#[cfg(test)]
-pub use worker::build_mermaid_driver_html;
-
-#[derive(Clone)]
-enum OfficialEntry {
-    Ready(MermaidDiagram),
-    /// 官方引擎无法用纯 SVG 绘制（如需要 foreignObject 或语法错误）
-    Failed(String),
-}
-
-enum JobKind {
-    Mermaid { source: String, dark: bool },
-    Math { tex: String, display: bool },
-    SvgRaster { cache_key: String, svg_bytes: Vec<u8> },
-    DocxPreload {
-        formulas: Vec<(String, bool)>,
-        diagrams: Vec<String>,
-        reply: futures::channel::oneshot::Sender<crate::export::docx::DocxPreloaded>,
-    },
-}
-
+/// 交给离屏 WebView2 做浏览器级光栅化的复杂 SVG。
 struct RenderJob {
-    key: u64,
-    kind: JobKind,
+    cache_key: String,
+    svg_bytes: Vec<u8>,
 }
 
-/// MathJax 出的一条公式：SVG（颜色用 currentColor，按 16px 字号的尺寸）和以 em 计的宽、高、基线下深度。
+/// 排好的一条公式：SVG（颜色用 currentColor，按 16px 字号的尺寸）和以 em 计的宽、高、基线下深度。
 pub struct MathSvg {
     svg: String,
     pub width_em: f32,
@@ -123,31 +85,25 @@ pub struct MathImage {
 
 pub enum MathStatus {
     Ready(Arc<MathImage>),
-    /// 排队中或 WebView2 正在启动
+    /// 后台线程正在排版、光栅化
     Pending,
-    /// TeX 写错了等，附 MathJax 的错误信息
+    /// TeX 写错了等，附排版器的错误信息
     Failed(String),
-    /// 没有 WebView2（或非 Windows），只能显示源码
-    Unavailable,
 }
+
+/// 公式光栅图缓存键：(公式键, 字号, RGBA, 缩放)
+type RasterKey = (u64, u32, u32, u32);
 
 #[derive(Default)]
 struct EngineState {
-    done: HashMap<u64, OfficialEntry>,
-    order: VecDeque<u64>,
     queue: VecDeque<RenderJob>,
     queue_tx: Option<futures::channel::mpsc::UnboundedSender<()>>,
-    drawing: Vec<u64>,
-    mermaid_bg_loading: HashSet<u64>,
     worker_running: bool,
     webview2_unavailable: bool,
-    disk_pruned: bool,
     math_done: HashMap<u64, Result<Arc<MathSvg>, String>>,
     math_order: VecDeque<u64>,
-    math_rasters: HashMap<(u64, u32, u32, u32), Arc<MathImage>>,
-    math_disk_loading: HashSet<u64>,
-    math_rasterizing: HashSet<(u64, u32, u32, u32)>,
-    math_disk_pruned: bool,
+    math_rasters: HashMap<RasterKey, Arc<MathImage>>,
+    math_rasterizing: HashSet<RasterKey>,
 }
 
 impl EngineState {
@@ -174,46 +130,6 @@ impl EngineState {
             }
         }
     }
-
-    fn insert(&mut self, key: u64, entry: OfficialEntry) {
-        let new_ptr = match &entry {
-            OfficialEntry::Ready(d) => Some(&d.cached.render_image),
-            OfficialEntry::Failed(_) => None,
-        };
-        if matches!(entry, OfficialEntry::Ready(_)) {
-            if let Ok(mut fb) = mermaid::fallback_cache().lock() {
-                if let Some(Ok(old_fb)) = fb.remove(&key) {
-                    if new_ptr.is_none_or(|p| !Arc::ptr_eq(p, &old_fb.cached.render_image)) {
-                        image_cache::queue_drop_image(old_fb.cached.render_image.clone());
-                    }
-                }
-            }
-        }
-        if let Some(prev) = self.done.insert(key, entry) {
-            if let OfficialEntry::Ready(old_diag) = prev {
-                let same = self
-                    .done
-                    .get(&key)
-                    .and_then(|cur| match cur {
-                        OfficialEntry::Ready(d) => Some(&d.cached.render_image),
-                        OfficialEntry::Failed(_) => None,
-                    })
-                    .is_some_and(|p| Arc::ptr_eq(p, &old_diag.cached.render_image));
-                if !same {
-                    image_cache::queue_drop_image(old_diag.cached.render_image.clone());
-                }
-            }
-        } else {
-            self.order.push_back(key);
-        }
-        while self.order.len() > MAX_MEMORY_DIAGRAMS {
-            if let Some(old) = self.order.pop_front() {
-                if let Some(OfficialEntry::Ready(old_diag)) = self.done.remove(&old) {
-                    image_cache::queue_drop_image(old_diag.cached.render_image.clone());
-                }
-            }
-        }
-    }
 }
 
 thread_local! {
@@ -222,53 +138,21 @@ thread_local! {
     static INBOX_WAKE: RefCell<Option<futures::channel::mpsc::UnboundedSender<()>>> = RefCell::default();
 }
 
-fn cache_dir_named(name: &str) -> Option<PathBuf> {
-    let dir = storage::data_dir()?.join(name);
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir)
-}
-
-fn cache_dir() -> Option<PathBuf> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| cache_dir_named("mermaid-cache")).clone()
-}
-
-fn read_disk_svg(key: u64) -> Option<Vec<u8>> {
-    std::fs::read(cache_dir()?.join(format!("{key:016x}.svg"))).ok()
-}
-
-fn take_disk_prune_flag() -> bool {
-    ENGINE.with(|e| !std::mem::replace(&mut e.borrow_mut().disk_pruned, true))
-}
-
-fn write_disk_svg_with_prune(key: u64, svg: &[u8], prune: bool) {
-    let Some(dir) = cache_dir() else {
-        return;
-    };
-    write_disk_file(&dir, key, svg, prune.then_some(MAX_DISK_DIAGRAMS));
-}
-
-/// 原子写入缓存文件；`prune` 给了上限时顺便把最旧的文件删到上限的 3/4。
-fn write_disk_file(dir: &std::path::Path, key: u64, svg: &[u8], prune: Option<usize>) {
-    let tmp = dir.join(format!("{key:016x}.{}.part", std::process::id()));
-    if std::fs::write(&tmp, svg).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join(format!("{key:016x}.svg")));
-    }
-    if let Some(cap) = prune {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            let mut files: Vec<_> = entries
-                .flatten()
-                .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-                .collect();
-            if files.len() > cap {
-                files.sort();
-                let drop_n = files.len() - cap * 3 / 4;
-                for (_, p) in &files[..drop_n] {
-                    let _ = std::fs::remove_file(p);
+/// 旧版本留下的磁盘缓存（MathJax 公式 SVG、官方 Mermaid SVG），新引擎不再读写；后台删掉一次。
+pub fn remove_legacy_disk_caches() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let Some(dir) = storage::data_dir() else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("plume-legacy-cache-cleanup".into())
+            .spawn(move || {
+                for name in ["math-cache", "mermaid-cache"] {
+                    let _ = std::fs::remove_dir_all(dir.join(name));
                 }
-            }
-        }
-    }
+            });
+    });
 }
 
 /// 非 Windows 没有 WebView2；设了 PLUME_NO_WEBVIEW2 时也当作没有（模拟 Server 2016 等环境测回退）。
@@ -284,50 +168,106 @@ fn webview2_disabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::math::{parse_math_batch, rasterize_math};
+    use super::math::{math_svg_from, rasterize_math, render_math_svg};
     use super::worker::parse_answer;
 
     #[test]
-    fn bundled_mermaid_v11_inflates_cleanly() {
-        let html = build_mermaid_driver_html().expect("bundled mermaid.min.js.zlib inflates");
-        assert!(html.len() > 2_500_000);
-        assert!(html.contains("plumeRenderMermaid"));
-        assert!(html.contains("plumeRenderMath"));
-        // MathJax 先配置再加载，配置脚本必须在前
-        assert!(html.find("startup: { typeset: false }") < html.find("MathJax.tex2svg"));
+    fn svg_driver_page_has_no_math_engine() {
+        let html = worker::build_svg_driver_html();
+        assert!(html.contains("plumeRasterSvg"));
+        assert!(!html.contains("MathJax") && !html.contains("plumeRenderMermaid"));
     }
 
     #[test]
-    fn math_batch_answers_keep_order_and_errors() {
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" data-plume-w="1" data-plume-h="1" data-plume-d="0.25" viewBox="0 -750 1000 1000"><path fill="currentColor" d="M0 0L500 -500L1000 0Z"/></svg>"#;
-        let json = serde_json::to_string(&serde_json::json!([{ "svg": svg }, { "err": "Missing close brace" }])).unwrap();
-        let out = parse_math_batch(&json, 3);
-        let first = out[0].as_ref().expect("first formula parsed");
+    fn math_svg_metrics_come_from_view_box() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -750 1000 1000" width="1em" height="1em" style="vertical-align: -0.25em"><title id="t">x</title><metadata><m>tree</m></metadata><style>svg:root{color:#111}</style><path fill="currentColor" d="M0 0L500 -500L1000 0Z"/></svg>"#;
+        let first = math_svg_from(svg).expect("parsed");
         assert_eq!((first.width_em, first.height_em, first.depth_em), (1.0, 1.0, 0.25));
-        assert_eq!(out[1].as_ref().err().map(String::as_str), Some("Missing close brace"));
-        assert!(out[2].is_err());
+        assert!(!first.svg.contains("<metadata") && !first.svg.contains("<title") && !first.svg.contains("<style"));
+        assert!(first.svg.contains("width=\"16\" height=\"16\""));
         // 按字号缩放、换颜色画出来，基线在图顶往下 (1 - 0.25) em
-        let img = rasterize_math(first, 20.0 / MATH_SCALE, gpui_kit::black(), 2.0).expect("rasterizes");
+        let img = rasterize_math(&first, 20.0 / MATH_SCALE, gpui_kit::black(), 2.0).expect("rasterizes");
         let round = |v: f32| (v * 100.0).round() / 100.0;
         assert_eq!((round(img.width), round(img.height), round(img.baseline)), (20.0, 20.0, 15.0));
     }
 
     #[test]
-    fn fallback_mermaid_svg_renders_flowchart_and_sequence() {
-        let flow = render_mermaid_fallback_sync(
+    fn native_math_renders_and_reports_errors() {
+        let frac = render_math_svg(r"\sum_{i=1}^{n} i = \frac{n(n+1)}{2}", true).expect("renders");
+        assert!(frac.width_em > 4.0 && frac.height_em > 2.0 && frac.depth_em > 0.5);
+        let matrix = render_math_svg(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", true).expect("matrix");
+        assert!(matrix.height_em > 2.0, "two rows: {}", matrix.height_em);
+        assert!(render_math_svg(r"\ce{H2O}", false).is_ok(), "mhchem works");
+        // 写错的 TeX 报错显示源码；只是不支持的命令则像 MathJax 一样照排、命令画成红字
+        assert!(render_math_svg(r"\frac{1}{", false).is_err());
+        assert!(render_math_svg(r"x^", false).is_err());
+        assert!(render_math_svg(r"\unknowncmd{x}", false).is_ok());
+        // 嵌套过深由 mathra 报错，不会爆栈
+        assert!(render_math_svg(&format!("{}x{}", "{".repeat(5000), "}".repeat(5000)), false).is_err());
+        // mathra 没有 MathML 写法的交给 Word 导出的内置回退
+        assert!(math_mathml_for_export(r"\boxed{x}", false).is_none());
+        assert!(render_math_svg(r"\boxed{x}", false).is_ok());
+        // 导出用：宽高按 em、行内公式往下对齐基线、颜色跟随网页
+        let inline = math_svg_for_export("x^2", false).expect("exports");
+        assert!(inline.contains("vertical-align:-") && inline.contains("currentColor") && inline.contains("em\""));
+        let mml = math_mathml_for_export(r"\frac{a}{b}", true).expect("mathml");
+        assert!(mml.contains("<mfrac>") && mml.contains("display=\"block\""));
+    }
+
+    #[test]
+    fn every_formula_in_the_sample_documents_renders() {
+        use markdown::mdast::Node;
+        fn walk(node: &Node, out: &mut Vec<(String, bool)>) {
+            match node {
+                Node::InlineMath(m) => out.push((m.value.clone(), false)),
+                Node::Math(m) => out.push((m.value.clone(), true)),
+                _ => {}
+            }
+            for kid in node.children().into_iter().flatten() {
+                walk(kid, out);
+            }
+        }
+        let mut options = markdown::ParseOptions::gfm();
+        options.constructs.math_text = true;
+        options.constructs.math_flow = true;
+        for locale in [crate::ui::i18n::Locale::Chinese, crate::ui::i18n::Locale::English] {
+            let tree = markdown::to_mdast(locale.text("home_sample_md"), &options).expect("sample parses");
+            let mut formulas = Vec::new();
+            walk(&tree, &mut formulas);
+            assert!(formulas.len() >= 3);
+            for (tex, display) in formulas {
+                assert!(render_math_svg(tex.trim(), display).is_ok(), "{tex}");
+            }
+        }
+    }
+
+    #[test]
+    fn cjk_text_in_formula_uses_system_fallback_font() {
+        let svg = render_math_svg(r"\text{中文} + x", false).expect("CJK renders");
+        assert!(svg.width_em > 2.0, "two CJK glyphs drawn: {}", svg.width_em);
+    }
+
+    #[test]
+    fn native_mermaid_renders_flowchart_and_sequence() {
+        let flow = render_mermaid_sync(
             "flowchart LR\n  A[开始] --> B{检查}\n  B -->|通过| C[发布]",
             false,
+            2.0,
         )
         .expect("flowchart renders");
         assert!(flow.width > 20.0 && flow.height > 20.0);
         assert!(flow.cached.to_png().unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
 
-        let seq = render_mermaid_fallback_sync(
+        let seq = render_mermaid_sync(
             "sequenceDiagram\n  User->>Server: Request\n  Server-->>User: Response",
             true,
+            1.0,
         )
         .expect("sequence renders");
         assert!(seq.width > 20.0 && seq.height > 20.0);
+        // 1× 屏幕按 1× 光栅化：像素尺寸等于逻辑尺寸，不再固定 2× 多占 4 倍内存
+        assert_eq!(seq.cached.width, seq.width.round() as u32);
+        assert_eq!(flow.cached.width, (flow.width * 2.0).round() as u32);
     }
 
     #[test]

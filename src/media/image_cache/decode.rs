@@ -147,9 +147,15 @@ pub fn rasterize_svg_bytes(
 /// - 普通阅读列 704px、宽屏 984px，宽度上限 1600px 在 HiDPI 下仍保持锐利且显示宽度与原图一致；
 /// - 同时限制高度与总像素数，防止超长或超高分辨率截图单张占用数十 MB。
 pub(super) fn scaled_decode_dims(width: u32, height: u32) -> Option<(u32, u32)> {
+    scaled_decode_dims_max(width, height, MAX_DECODE_WIDTH)
+}
+
+/// 同 [`scaled_decode_dims`]，但宽度上限取 `max_width`（不超过 [`MAX_DECODE_WIDTH`]）。
+pub(super) fn scaled_decode_dims_max(width: u32, height: u32, max_width: u32) -> Option<(u32, u32)> {
+    let max_width = max_width.clamp(1, MAX_DECODE_WIDTH);
     let mut scale = 1.0f64;
-    if width > MAX_DECODE_WIDTH {
-        scale = scale.min(f64::from(MAX_DECODE_WIDTH) / f64::from(width));
+    if width > max_width {
+        scale = scale.min(f64::from(max_width) / f64::from(width));
     }
     if height > MAX_DECODE_HEIGHT {
         scale = scale.min(f64::from(MAX_DECODE_HEIGHT) / f64::from(height));
@@ -166,8 +172,52 @@ pub(super) fn scaled_decode_dims(width: u32, height: u32) -> Option<(u32, u32)> 
     Some((tw, th))
 }
 
-/// 将任意支持的图片字节流（PNG/JPEG/GIF/WebP/BMP/ICO/SVG）解码为 `CachedImage`。
+/// 将任意支持的图片字节流（PNG/JPEG/GIF/WebP/BMP/ICO/SVG）解码为 `CachedImage`（宽度上限 1600px，
+/// 供粘贴、导出、复制等需要清晰原图的场合）。
 pub fn decode_image_bytes(bytes: &[u8], hint: Option<&str>) -> Result<CachedImage, String> {
+    decode_image_bytes_max(bytes, hint, MAX_DECODE_WIDTH)
+}
+
+/// 后台工作线程同时进行的解码数：每张 2400×1425 截图解码瞬间要 13.7MB 全尺寸缓冲，
+/// 下载仍可 4 路并行，只把解码这一段收窄到 2 路，压低同时存在的全尺寸缓冲。
+/// 只在后台线程的解码处取（`fetch::decode_bytes_with_svg_upgrade` 与异步 data: 大图），粘贴、视频封面、同步 data: 小图等调用方不排队。
+const MAX_CONCURRENT_DECODES: usize = 2;
+
+pub(super) struct DecodePermit;
+
+impl DecodePermit {
+    fn slots() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+        static SLOTS: OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> = OnceLock::new();
+        SLOTS.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+    }
+
+    pub(super) fn acquire() -> Self {
+        let (lock, cv) = Self::slots();
+        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy >= MAX_CONCURRENT_DECODES {
+            busy = cv.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy += 1;
+        DecodePermit
+    }
+}
+
+impl Drop for DecodePermit {
+    fn drop(&mut self) {
+        let (lock, cv) = Self::slots();
+        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *busy = busy.saturating_sub(1);
+        cv.notify_one();
+    }
+}
+
+/// 按显示所需宽度解码光栅图：像素宽度不超过 `max_width`，但 `logical_width/height` 仍按 1600px 上限的原图尺寸给出，
+/// 这样 HTML 卡片、Word 导出算出的显示尺寸与以前完全一致，只是屏幕上少存了用不到的像素。
+pub(super) fn decode_image_bytes_max(
+    bytes: &[u8],
+    hint: Option<&str>,
+    max_width: u32,
+) -> Result<CachedImage, String> {
     if bytes.is_empty() {
         return Err("empty image data".to_string());
     }
@@ -185,9 +235,13 @@ pub fn decode_image_bytes(bytes: &[u8], hint: Option<&str>) -> Result<CachedImag
     limits.max_alloc = Some(192 * 1024 * 1024);
     reader.limits(limits);
     let mut dyn_img = reader.decode().map_err(|e| e.to_string())?;
-    // 限制极端分辨率图片内存占用，同时保持清晰度
-    if let Some((tw, th)) = scaled_decode_dims(dyn_img.width(), dyn_img.height()) {
-        dyn_img = dyn_img.thumbnail(tw, th);
+    let (src_w, src_h) = (dyn_img.width(), dyn_img.height());
+    // 逻辑尺寸沿用 1600px 上限的结果（与旧版布局一致），像素只解到显示需要的宽度
+    let (logical_w, logical_h) = scaled_decode_dims(src_w, src_h).unwrap_or((src_w, src_h));
+    if let Some((tw, th)) = scaled_decode_dims_max(src_w, src_h, max_width) {
+        // 一次从原图缩到目标尺寸，并尽早释放全尺寸缓冲；用 exact 保证像素宽正好等于目标宽
+        // （`thumbnail` 按高度取整后宽度可能少几像素，低于列宽会让图片固有宽度变窄）
+        dyn_img = dyn_img.thumbnail_exact(tw, th);
     }
     let rgba_img = dyn_img.into_rgba8();
     let (w, h) = (rgba_img.width(), rgba_img.height());
@@ -198,8 +252,8 @@ pub fn decode_image_bytes(bytes: &[u8], hint: Option<&str>) -> Result<CachedImag
         render_image,
         width: w,
         height: h,
-        logical_width: w as f32,
-        logical_height: h as f32,
+        logical_width: logical_w as f32,
+        logical_height: logical_h as f32,
     })
 }
 
@@ -262,6 +316,10 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
 }
 
 pub(super) fn decode_data_uri(uri: &str) -> Result<CachedImage, String> {
+    decode_data_uri_max(uri, MAX_DECODE_WIDTH)
+}
+
+pub(super) fn decode_data_uri_max(uri: &str, max_width: u32) -> Result<CachedImage, String> {
     let rest = uri.strip_prefix("data:").ok_or("not a data URI")?;
     let (meta, payload) = rest.split_once(',').ok_or("malformed data URI")?;
     let is_base64 = meta
@@ -273,7 +331,7 @@ pub(super) fn decode_data_uri(uri: &str) -> Result<CachedImage, String> {
     } else {
         percent_decode_utf8(payload).into_bytes()
     };
-    decode_image_bytes(&bytes, Some(mime))
+    decode_image_bytes_max(&bytes, Some(mime), max_width)
 }
 
 fn render_badge_svg(svg: &str, w: u32, h: u32) -> Arc<RenderImage> {

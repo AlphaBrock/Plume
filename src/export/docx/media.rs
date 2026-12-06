@@ -321,8 +321,11 @@ fn load_image_source(
         }
     }
 
-    // 远端图片如果编辑器已缓存过，直接转为 PNG 并保留逻辑尺寸（避免 2× SVG 徽章在 Word 里放大两倍）
-    if let Some(cached) = image_cache::get_cached_image(trimmed, base_dir) {
+    // 远端图片如果编辑器已缓存过，直接转为 PNG 并保留逻辑尺寸（避免 2× SVG 徽章在 Word 里放大两倍）；
+    // 缓存里那张若按屏幕少解了像素，从磁盘缓存重解一张清晰原图
+    if image_cache::get_cached_image(trimmed, base_dir).is_some()
+        && let Ok(cached) = image_cache::load_image_full(trimmed, base_dir)
+    {
         if let Ok(png) = cached.to_png() {
             return Some((
                 png,
@@ -335,7 +338,7 @@ fn load_image_source(
     // 离屏远端图（如未滚动到的 Star History 或 shields.io 徽章）：导出在后台线程执行，按需读取磁盘缓存/拉取
     #[cfg(not(test))]
     if image_cache::is_remote_uri(&image_cache::normalize_uri(trimmed)) {
-        if let Ok(cached) = image_cache::load_image_blocking(trimmed, base_dir) {
+        if let Ok(cached) = image_cache::load_image_full(trimmed, base_dir) {
             if let Ok(png) = cached.to_png() {
                 return Some((
                     png,

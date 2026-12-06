@@ -16,6 +16,8 @@ bytes = "1"
 futures = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 markdown = "1"
+# 纯 Rust LaTeX 公式排版（内嵌 STIX Two Math 子集，chem 特性支持 \ce{}），替代 WebView2 + MathJax
+mathra = "1.12"
 mermaid-svg = "0.7"
 miniz_oxide = "0.9"
 notify = "8"

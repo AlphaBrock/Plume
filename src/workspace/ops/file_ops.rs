@@ -681,8 +681,7 @@ impl MarkdownWorkspace {
     }
 
     /// 导出 Word (.docx)：
-    /// 先通过共享离屏 WebView2（可用时）批量预取公式 MathML 与官方 Mermaid v11 SVG，
-    /// 再在后台线程编译为原生 ECMA-376 OOXML `.docx`（含原生可编辑 OMML 公式、双轨矢量图、高亮代码块与提示块）。
+    /// 在后台线程用纯 Rust 引擎（mathra 公式、mermaid-svg 图表）编译为原生 ECMA-376 OOXML `.docx`（含原生可编辑 OMML 公式、双轨矢量图、高亮代码块与提示块）。
     pub(in crate::workspace) fn export_docx(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
         let title = self.document_title(locale);
@@ -709,8 +708,6 @@ impl MarkdownWorkspace {
                     cx,
                 );
             });
-            let spec = crate::export::docx::collect_export_assets(&md);
-            let preloaded = crate::media::mermaid_engine::preload_for_docx(spec, cx).await;
             let write_res = cx
                 .background_spawn({
                     let path = path.clone();
@@ -719,7 +716,6 @@ impl MarkdownWorkspace {
                             &title,
                             &md,
                             base_dir.as_deref(),
-                            &preloaded,
                         )?;
                         fs::write(&path, bytes).map_err(|e| e.to_string())
                     }

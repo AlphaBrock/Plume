@@ -1,7 +1,7 @@
 //! 基于 `gpui-kit` 的 Markdown WYSIWYG 样式配置、GitHub Alert 解析与行内原子渲染插件：
 //! - 紧凑舒适的行高与段落/表格/代码块样式（`wysiwyg_base_text_view_style`）
 //! - GFM 提示块（`[!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]`）解析与配色
-//! - 行内原子渲染（行内公式 MathJax、上标、下标、脚注编号），通过 `OnceLock` 单例复用
+//! - 行内原子渲染（行内公式、上标、下标、脚注编号），通过 `OnceLock` 单例复用
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -259,7 +259,7 @@ pub fn parse_alert_blockquote_source(raw: &str) -> Option<(AlertKind, String, St
 }
 
 // ============================================================================
-// 2. 行内原子渲染插件（上标、下标、脚注编号、MathJax 行内公式）
+// 2. 行内原子渲染插件（上标、下标、脚注编号、行内公式）
 // ============================================================================
 
 struct InlineAtomPlugin {
@@ -338,7 +338,7 @@ impl MarkdownPlugin for InlineAtomPlugin {
                 Some(InlineElement::new(el).with_baseline(small * 0.55))
             }
             _ => {
-                // 行内公式：MathJax 出的图，基线和正文对齐；还没出图、没有 WebView2 或写错时显示源码
+                // 行内公式：mathra 排好的图，基线和正文对齐；还没出图或写错时显示源码
                 let color = context.text_style().color;
                 let status = mermaid_engine::render_math(
                     &text,
@@ -412,7 +412,7 @@ mod tests {
     #[test]
     fn mermaid_renderer_produces_valid_image() {
         let src = "flowchart LR\n  A[Start] --> B[End]";
-        let diagram = mermaid_engine::render_mermaid_fallback_sync(src, false)
+        let diagram = mermaid_engine::render_mermaid_sync(src, false, 2.0)
             .expect("mermaid renders");
         assert!(diagram.width > 10.0);
         assert!(diagram.height > 10.0);

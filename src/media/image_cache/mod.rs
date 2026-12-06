@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use futures::channel::mpsc::UnboundedSender;
@@ -27,6 +27,25 @@ pub(super) const MAX_DECODE_HEIGHT: u32 = 4096;
 pub(super) const MAX_DECODE_PIXELS: u64 = 1600 * 2048;
 /// 固定后台图片工作线程池大小，避免加载大量网络图时派生数十个 OS 线程及并发解码峰值内存暴涨。
 const MAX_BG_IMAGE_WORKERS: usize = 4;
+/// 已解码图片离开虚拟化渲染窗口这么多帧后，先释放它的 GPU 纹理（CPU 像素仍留在缓存里，滚回来时重新上传，
+/// 布局尺寸不变、不闪占位卡）。核显（如 Surface 的 Iris Xe）的纹理占的是系统内存，这一步直接省下同等大小的进程内存。
+const GPU_IDLE_FRAMES: u64 = 2;
+
+/// 屏幕上需要的光栅图解码宽度（设备像素）：正文列最大逻辑宽 × 窗口缩放，不低于列宽、不超过 [`MAX_DECODE_WIDTH`]。
+/// 图片在 TextView 里以像素尺寸作固有布局尺寸并被 `max_w(100%)` 限宽，所以只要解码宽度不小于列宽，排版就与解到 1600px 时完全一样。
+static DISPLAY_DECODE_WIDTH: AtomicU32 = AtomicU32::new(MAX_DECODE_WIDTH);
+
+/// 编辑区每帧调用：按当前正文列最大逻辑宽与窗口缩放更新显示解码宽度。
+pub fn set_display_column(column_logical_width: f32, scale_factor: f32) {
+    let col = column_logical_width.max(1.0);
+    let scale = if scale_factor.is_finite() { scale_factor.max(1.0) } else { 1.0 };
+    let target = ((col * scale).ceil() as u32).clamp(col.ceil() as u32, MAX_DECODE_WIDTH);
+    DISPLAY_DECODE_WIDTH.store(target, Ordering::Relaxed);
+}
+
+pub(super) fn display_decode_width() -> u32 {
+    DISPLAY_DECODE_WIDTH.load(Ordering::Relaxed)
+}
 
 /// 解码就绪的图片：仅保留 GPUI 绘制用的 `Arc<RenderImage>`，复制剪贴板时按需转换 RGBA/PNG，
 /// 较旧版同时存 3 份像素拷贝直接节省约 65% CPU 内存并消除解码期 PNG 压缩开销。
@@ -62,6 +81,11 @@ impl CachedImage {
         Ok(rgba)
     }
 
+    /// 是否为屏幕显示少解了像素（像素宽小于 1600px 上限下的逻辑宽）。复制、导出要用清晰原图时据此改从源图重解。
+    pub fn is_display_reduced(&self) -> bool {
+        (self.width as f32) + 0.5 < self.logical_width
+    }
+
     /// 按需将当前图像编码为标准 PNG（仅在复制/粘贴转存时调用）。
     pub fn to_png(&self) -> Result<Vec<u8>, String> {
         let rgba = self.to_rgba()?;
@@ -82,6 +106,13 @@ pub fn queue_drop_image(img: Arc<RenderImage>) {
 }
 
 pub fn drain_dropped_images(window: &mut gpui_kit::Window) {
+    let idle = store()
+        .lock()
+        .map(|mut s| s.take_gpu_releases())
+        .unwrap_or_default();
+    for img in idle {
+        let _ = window.drop_image(img);
+    }
     let pending: Vec<Arc<RenderImage>> = match dropped_image_queue().lock() {
         Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
         _ => return,
@@ -159,6 +190,8 @@ struct StoredEntry {
     entry: CacheEntry,
     /// 最近一次被渲染帧引用时的帧代际（用于钉住当前视口工作集，杜绝缓存淘汰-重载死循环）。
     last_used_gen: u64,
+    /// GPU 纹理是否视为在用；离屏若干帧后置 `false` 并登记释放，再被渲染引用时置回 `true` 并撤销尚未执行的释放。
+    gpu_resident: bool,
 }
 
 #[derive(Default)]
@@ -168,6 +201,8 @@ struct ImageStore {
     total_bytes: usize,
     render_gen: u64,
     disk_pruned: bool,
+    /// 离屏待释放 GPU 纹理的缓存键：在主线程 `drain_dropped_images` 时再确认一次仍不在用才真正释放。
+    gpu_release_pending: Vec<String>,
 }
 
 impl ImageStore {
@@ -177,6 +212,39 @@ impl ImageStore {
         if self.total_bytes > MAX_MEMORY_BYTES || self.order.len() > MAX_MEMORY_IMAGES {
             self.evict_to_budget(MAX_MEMORY_IMAGES, MAX_MEMORY_BYTES);
         }
+        self.release_idle_gpu_textures();
+    }
+
+    /// 离开渲染窗口超过 [`GPU_IDLE_FRAMES`] 帧的已解码图片：登记释放 GPU 纹理，CPU 像素保留。
+    fn release_idle_gpu_textures(&mut self) {
+        let gen_now = self.render_gen;
+        for (key, stored) in self.entries.iter_mut() {
+            if stored.gpu_resident
+                && stored.entry.image().is_some()
+                && stored.last_used_gen.saturating_add(GPU_IDLE_FRAMES) < gen_now
+            {
+                stored.gpu_resident = false;
+                self.gpu_release_pending.push(key.clone());
+            }
+        }
+    }
+
+    /// 取出仍处于离屏状态的待释放纹理（已被重新引用的自动跳过）。
+    fn take_gpu_releases(&mut self) -> Vec<Arc<RenderImage>> {
+        if self.gpu_release_pending.is_empty() {
+            return Vec::new();
+        }
+        let pending = std::mem::take(&mut self.gpu_release_pending);
+        pending
+            .into_iter()
+            .filter_map(|key| {
+                let stored = self.entries.get(&key)?;
+                if stored.gpu_resident {
+                    return None;
+                }
+                stored.entry.image().map(|img| img.render_image.clone())
+            })
+            .collect()
     }
 
     fn clear_all(&mut self) {
@@ -188,6 +256,8 @@ impl ImageStore {
         self.order.clear();
         self.order.shrink_to_fit();
         self.entries.shrink_to_fit();
+        self.gpu_release_pending.clear();
+        self.gpu_release_pending.shrink_to_fit();
         self.total_bytes = 0;
     }
 
@@ -221,6 +291,7 @@ impl ImageStore {
     fn touch_entry(&mut self, key: &str) {
         if let Some(stored) = self.entries.get_mut(key) {
             stored.last_used_gen = self.render_gen;
+            stored.gpu_resident = true;
         }
         self.touch_lru(key);
     }
@@ -258,6 +329,7 @@ impl ImageStore {
         let stored = StoredEntry {
             entry,
             last_used_gen,
+            gpu_resident: true,
         };
         if let Some(prev) = self.entries.insert(key.clone(), stored) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.entry.byte_size());
@@ -329,6 +401,51 @@ impl ImageStore {
 pub fn begin_render_frame() {
     if let Ok(mut s) = store().lock() {
         s.begin_render_frame();
+        mem_diag::report(&s);
+    }
+}
+
+/// 设置环境变量 `PLUME_MEM_DIAG=<文件路径>` 后，每秒最多一次把图片缓存占用追加写进该文件，用来区分缓存与其他内存。
+mod mem_diag {
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    pub(super) fn report(s: &super::ImageStore) {
+        static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        static LAST: Mutex<Option<(Instant, usize, usize, usize)>> = Mutex::new(None);
+        let Some(path) = PATH
+            .get_or_init(|| std::env::var_os("PLUME_MEM_DIAG").map(std::path::PathBuf::from))
+            .as_ref()
+        else {
+            return;
+        };
+        let ready = s.entries.values().filter(|e| e.entry.image().is_some()).count();
+        let gpu = s
+            .entries
+            .values()
+            .filter(|e| e.gpu_resident && e.entry.image().is_some())
+            .map(|e| e.entry.byte_size())
+            .sum::<usize>();
+        let Ok(mut last) = LAST.lock() else { return };
+        let now = Instant::now();
+        if let Some((t, b, r, g)) = *last {
+            if (b, r, g) == (s.total_bytes, ready, gpu) || now.duration_since(t).as_millis() < 1000 {
+                return;
+            }
+        }
+        *last = Some((now, s.total_bytes, ready, gpu));
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(
+                f,
+                "images: {} ready / {} entries, cpu {:.1} MB, gpu-resident {:.1} MB, decode width {}px",
+                ready,
+                s.entries.len(),
+                s.total_bytes as f64 / 1048576.0,
+                gpu as f64 / 1048576.0,
+                super::display_decode_width(),
+            );
+        }
     }
 }
 
@@ -689,6 +806,6 @@ pub use decode::{
     encode_rgba_to_png, needs_browser_svg_raster, rasterize_svg_bytes,
 };
 pub use fetch::{
-    ImageLookup, get_cached_image, invalidate_image, load_image_blocking, lookup_image_or_load,
-    resolve_image_source, seed_cached_image,
+    ImageLookup, cached_image_is_full, get_cached_image, invalidate_image,
+    load_image_full, lookup_image_or_load, resolve_image_source, seed_cached_image,
 };

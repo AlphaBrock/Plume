@@ -13,7 +13,7 @@
 Plume 基于 Rust + GPUI（DirectX 11 / DirectComposition GPU 渲染），与 Electron / Web 应用存在本质区别：
 
 1. **编译态 UI 树**：GPUI 的视图（`Render`）、事件分发、布局（Taffy）和文本排版全部静态编译为原生机器码并单文件链接在 `Plume.exe` 中，进程内不存在可动态 `eval()` 的 JS/DOM 引擎。
-2. **资源与资产管线**：图标、多语言词条（`locales/*.json`）、字体、Mermaid/MathJax 离线脚本包、主题配色表等通过 `AssetSource` 与配置/缓存层加载，具备天然的热替换潜力。
+2. **资源与资产管线**：图标、多语言词条（`locales/*.json`）、字体、主题配色表等通过 `AssetSource` 与配置/缓存层加载，具备天然的热替换潜力。
 3. **Windows NTFS 运行期二进制替换机制**：Windows 不允许原地覆盖或删除正在映射执行的 `Plume.exe`，但 **NTFS 允许对运行中的可执行文件执行 `MoveFileExW` / `rename`（例如重命名为 `Plume.exe.old`）**，随后即可把新版本二进制写入原路径 `Plume.exe`，待旧进程退出后由新进程启动时自动清理 `.old` 文件。
 
 ### 1.2 三种备选方案对比
@@ -117,7 +117,7 @@ GitHub Release（`https://github.com/AlphaBrock/Plume/releases`）沿用语义�
 - 支持以下资产的 **进程内 0ms 热加载**（无需重启进程、不重建窗口）：
   1. **国际化词条**：`locales/zh_CN.json`、`locales/en_US.json` 及新增语种，热加载后调用 `cx.refresh_windows()` 立即全局刷新。
   2. **主题与语法高亮配色**：外置 JSON 配色表（亮/暗两套 `Palette` + 代码高亮 token 色板），下载后重新执行 `theme::apply(cx)` 瞬时生效。
-  3. **离线渲染引擎脚本**：`mermaid.min.js.zlib` 与 `mathjax-tex-svg-full.js.zlib`，写入新版本文件后重置离屏 WebView2 worker 即可升级 Mermaid / MathJax 版本。
+  3. **离线渲染引擎**：公式（`mathra`）与 Mermaid（`mermaid-svg`）都已改为编译进程序的纯 Rust 引擎，不再内嵌脚本，随程序本体升级。
   4. **语言图标与模板清单**：代码围栏 50+ 语言 SVG 图标、Mermaid 模板、快捷键说明表。
 
 ### Phase 3：增量清单驱动的分层分发（`manifest.json`）

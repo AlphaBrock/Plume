@@ -7,7 +7,10 @@ use gpui_kit::{ImageSource, SharedUri};
 
 use crate::platform;
 use super::*;
-use super::decode::{decode_data_uri, error_placeholder_image, loading_placeholder_image};
+use super::decode::{
+    decode_data_uri, decode_data_uri_max, decode_image_bytes_max, error_placeholder_image,
+    loading_placeholder_image,
+};
 
 /// 预写入缓存（例如粘贴剪贴板图片后立即可见，零闪烁）。
 pub fn seed_cached_image(raw_uri: &str, base_dir: Option<&Path>, img: CachedImage) {
@@ -70,46 +73,62 @@ pub fn invalidate_image(raw_uri: &str, base_dir: Option<&Path>) {
     }
 
     // 已有旧图时在后台静默重载，解码完成后再无缝替换并刷新 UI，零塌陷零跳动
-    let base_owned = base_dir.map(Path::to_path_buf);
-    let norm_owned = norm;
-    let key_owned = key;
+    spawn_reload(key, norm, base_dir.map(Path::to_path_buf));
+}
+
+/// 后台重新加载一张仍保留旧图（`Reloading`）的图片：按当前显示解码宽度重解，完成后无缝替换。
+fn spawn_reload(key_owned: String, norm_owned: String, base_owned: Option<std::path::PathBuf>) {
     run_bounded_image_job(move || {
         if !is_entry_pending(&key_owned) {
             return;
         }
-        let res = if norm_owned.starts_with("data:") {
-            decode_data_uri(&norm_owned).map(|img| (img, None))
-        } else if is_remote_uri(&norm_owned) {
-            fetch_and_decode_remote(&norm_owned)
-        } else if let Some(path) = resolve_local_image_path(&norm_owned, base_owned.as_deref()) {
-            std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| decode_bytes_with_svg_upgrade(&bytes, path.to_str()))
-        } else {
-            Err("image not found".to_string())
-        };
-        let mut pending_svg = None;
-        let mut inserted = false;
-        if let Ok(mut s) = store().lock() {
-            match res {
-                Ok((img, svg_up)) => {
-                    inserted = s.insert_completed(key_owned.clone(), CacheEntry::Ready(Arc::new(img)));
-                    if inserted {
-                        pending_svg = svg_up;
-                    }
-                }
-                Err(_) => {
-                    inserted = s.insert_completed(key_owned.clone(), CacheEntry::Failed);
+        let res = load_for_display(&norm_owned, base_owned.as_deref());
+        finish_display_load(key_owned, res);
+    });
+}
+
+/// 按当前显示解码宽度加载任意来源的图片（data: / 远程 / 本地）。
+fn load_for_display(
+    norm: &str,
+    base_dir: Option<&Path>,
+) -> Result<(CachedImage, Option<Vec<u8>>), String> {
+    let max_w = display_decode_width();
+    if norm.starts_with("data:") {
+        decode_data_uri_max(norm, max_w).map(|img| (img, None))
+    } else if is_remote_uri(norm) {
+        fetch_and_decode_remote(norm, max_w)
+    } else if let Some(path) = resolve_local_image_path(norm, base_dir) {
+        std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| decode_bytes_with_svg_upgrade(&bytes, path.to_str(), max_w))
+    } else {
+        Err("image not found".to_string())
+    }
+}
+
+/// 后台加载结束：回填缓存（文档已关则丢弃）、登记复杂 SVG 升级、唤醒重绘。
+fn finish_display_load(key: String, res: Result<(CachedImage, Option<Vec<u8>>), String>) {
+    let mut pending_svg = None;
+    let mut inserted = false;
+    if let Ok(mut s) = store().lock() {
+        match res {
+            Ok((img, svg_up)) => {
+                inserted = s.insert_completed(key.clone(), CacheEntry::Ready(Arc::new(img)));
+                if inserted {
+                    pending_svg = svg_up;
                 }
             }
+            Err(_) => {
+                inserted = s.insert_completed(key.clone(), CacheEntry::Failed);
+            }
         }
-        if let Some(svg_bytes) = pending_svg {
-            queue_browser_svg_upgrade(key_owned, svg_bytes);
-        }
-        if inserted {
-            notify_ui_refresh();
-        }
-    });
+    }
+    if let Some(svg_bytes) = pending_svg {
+        queue_browser_svg_upgrade(key, svg_bytes);
+    }
+    if inserted {
+        notify_ui_refresh();
+    }
 }
 
 /// 供后台同步拉取并解码（例如在用户复制尚未加载完成的图片时使用）。
@@ -119,16 +138,8 @@ pub fn load_image_blocking(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc
     }
     let norm = normalize_uri(raw_uri);
     let key = cache_key_for(&norm, base_dir);
-    let (decoded, pending_svg) = if norm.starts_with("data:") {
-        (decode_data_uri(&norm)?, None)
-    } else if is_remote_uri(&norm) {
-        fetch_and_decode_remote(&norm)?
-    } else if let Some(path) = resolve_local_image_path(&norm, base_dir) {
-        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-        decode_bytes_with_svg_upgrade(&bytes, path.to_str())?
-    } else {
-        return Err(format!("image not found: {raw_uri}"));
-    };
+    let (decoded, pending_svg) = load_full_resolution(&norm, base_dir)
+        .map_err(|e| if e == "image not found" { format!("image not found: {raw_uri}") } else { e })?;
     let arc = Arc::new(decoded);
     if let Ok(mut s) = store().lock() {
         s.insert(key.clone(), CacheEntry::Ready(arc.clone()));
@@ -140,28 +151,66 @@ pub fn load_image_blocking(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc
     Ok(arc)
 }
 
+/// 加载 1600px 上限的清晰原图（复制到剪贴板、导出 Word 用）。
+fn load_full_resolution(
+    norm: &str,
+    base_dir: Option<&Path>,
+) -> Result<(CachedImage, Option<Vec<u8>>), String> {
+    if norm.starts_with("data:") {
+        decode_data_uri(norm).map(|img| (img, None))
+    } else if is_remote_uri(norm) {
+        fetch_and_decode_remote(norm, MAX_DECODE_WIDTH)
+    } else if let Some(path) = resolve_local_image_path(norm, base_dir) {
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        decode_bytes_with_svg_upgrade(&bytes, path.to_str(), MAX_DECODE_WIDTH)
+    } else {
+        Err("image not found".to_string())
+    }
+}
+
+/// 取清晰原图：缓存里那张若是按屏幕少解了像素，就从源图（远程走磁盘缓存）重解一张，不写回缓存。
+/// 复制图片、导出 Word 用，避免拿到只够屏幕显示的缩小图。可能读盘或联网，请在后台线程调用。
+pub fn load_image_full(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc<CachedImage>, String> {
+    if let Some(hit) = get_cached_image(raw_uri, base_dir) {
+        if !hit.is_display_reduced() {
+            return Ok(hit);
+        }
+        let norm = normalize_uri(raw_uri);
+        return load_full_resolution(&norm, base_dir).map(|(img, _)| Arc::new(img));
+    }
+    load_image_blocking(raw_uri, base_dir)
+}
+
+/// 缓存里的图是否只够屏幕显示（复制前据此决定能否直接用，避免主线程读盘）。
+pub fn cached_image_is_full(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<CachedImage>> {
+    get_cached_image(raw_uri, base_dir).filter(|img| !img.is_display_reduced())
+}
+
 /// 解码图片字节流；若为含 `@font-face` / `<feDisplacementMap>` / `<foreignObject>` 等复杂 SVG：
 /// 1. 优先秒读已落盘的 WebView2 高保真光栅缓存；
 /// 2. 未命中时先用 `resvg` 立即产出初版预览，返回原始 SVG 字节供调用方在入库**之后**再登记 WebView2 升级队列（避免升级先完成被回填覆盖）。
 fn decode_bytes_with_svg_upgrade(
     bytes: &[u8],
     hint: Option<&str>,
+    max_width: u32,
 ) -> Result<(CachedImage, Option<Vec<u8>>), String> {
+    // 只在后台线程调用（工作线程池、复制/导出的后台任务）：限制同时解码数，下载与读盘不受限
+    let _permit = super::decode::DecodePermit::acquire();
     if needs_browser_svg_raster(bytes, hint) {
         if let Some(hit) = read_svg_browser_cache(bytes) {
             return Ok((hit, None));
         }
-        let fallback = decode_image_bytes(bytes, hint)?;
+        let fallback = decode_image_bytes_max(bytes, hint, max_width)?;
         return Ok((fallback, Some(bytes.to_vec())));
     }
-    Ok((decode_image_bytes(bytes, hint)?, None))
+    Ok((decode_image_bytes_max(bytes, hint, max_width)?, None))
 }
 
-fn fetch_and_decode_remote(url: &str) -> Result<(CachedImage, Option<Vec<u8>>), String> {
+fn fetch_and_decode_remote(url: &str, max_width: u32) -> Result<(CachedImage, Option<Vec<u8>>), String> {
     // 1. 先检查磁盘缓存
     if let Some(disk_path) = disk_cache_path(url) {
         if let Ok(cached_bytes) = std::fs::read(&disk_path) {
-            if let Ok(decoded) = decode_bytes_with_svg_upgrade(&cached_bytes, Some(url)) {
+            if let Ok(decoded) = decode_bytes_with_svg_upgrade(&cached_bytes, Some(url), max_width) {
                 return Ok(decoded);
             }
             let _ = std::fs::remove_file(&disk_path);
@@ -179,7 +228,8 @@ fn fetch_and_decode_remote(url: &str) -> Result<(CachedImage, Option<Vec<u8>>), 
         return Err(format!("HTTP {status} for {url}"));
     }
     let hint = content_type.as_deref().or(Some(url));
-    let decoded = decode_bytes_with_svg_upgrade(&bytes, hint)?;
+    let decoded = decode_bytes_with_svg_upgrade(&bytes, hint, max_width)?;
+    // 下载缓冲在写盘后立即释放，不随解码结果驻留
     write_disk_cache(url, &bytes);
     Ok(decoded)
 }
@@ -209,6 +259,16 @@ pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLook
         });
         if let Some(status) = hit {
             s.touch_entry(&key);
+            // 窗口移到更高缩放的屏幕或切到宽版后，按屏幕少解了像素的图在后台按新宽度重解（期间照常显示旧图）
+            if let ImageLookup::Ready(img) = &status {
+                let needed = display_decode_width();
+                if img.is_display_reduced() && needed > img.width + 16 {
+                    let img = img.clone();
+                    s.insert(key.clone(), CacheEntry::Reloading(img));
+                    drop(s);
+                    spawn_reload(key, norm, base_dir.map(Path::to_path_buf));
+                }
+            }
             return status;
         }
         if !sync_data_uri {
@@ -241,7 +301,10 @@ pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLook
             if !is_entry_pending(&key) {
                 return;
             }
-            let res = decode_data_uri(&uri_owned);
+            let res = {
+                let _permit = super::decode::DecodePermit::acquire();
+                decode_data_uri_max(&uri_owned, display_decode_width())
+            };
             let mut inserted = false;
             if let Ok(mut s) = store().lock() {
                 inserted = match res {
@@ -264,34 +327,8 @@ pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLook
             if !is_entry_pending(&key) {
                 return;
             }
-            let res = resolve_local_image_path(&norm_owned, base_owned.as_deref())
-                .ok_or_else(|| "image not found".to_string())
-                .and_then(|path| {
-                    std::fs::read(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|bytes| decode_bytes_with_svg_upgrade(&bytes, path.to_str()))
-                });
-            let mut pending_svg = None;
-            let mut inserted = false;
-            if let Ok(mut s) = store().lock() {
-                match res {
-                    Ok((img, svg_up)) => {
-                        inserted = s.insert_completed(key.clone(), CacheEntry::Ready(Arc::new(img)));
-                        if inserted {
-                            pending_svg = svg_up;
-                        }
-                    }
-                    Err(_) => {
-                        inserted = s.insert_completed(key.clone(), CacheEntry::Failed);
-                    }
-                }
-            }
-            if let Some(svg_bytes) = pending_svg {
-                queue_browser_svg_upgrade(key, svg_bytes);
-            }
-            if inserted {
-                notify_ui_refresh();
-            }
+            let res = load_for_display(&norm_owned, base_owned.as_deref());
+            finish_display_load(key, res);
         });
         return ImageLookup::Loading;
     }
@@ -302,28 +339,8 @@ pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLook
         if !is_entry_pending(&key) {
             return;
         }
-        let res = fetch_and_decode_remote(&url_owned);
-        let mut pending_svg = None;
-        let mut inserted = false;
-        if let Ok(mut s) = store().lock() {
-            match res {
-                Ok((img, svg_up)) => {
-                    inserted = s.insert_completed(key.clone(), CacheEntry::Ready(Arc::new(img)));
-                    if inserted {
-                        pending_svg = svg_up;
-                    }
-                }
-                Err(_) => {
-                    inserted = s.insert_completed(key.clone(), CacheEntry::Failed);
-                }
-            }
-        }
-        if let Some(svg_bytes) = pending_svg {
-            queue_browser_svg_upgrade(key, svg_bytes);
-        }
-        if inserted {
-            notify_ui_refresh();
-        }
+        let res = fetch_and_decode_remote(&url_owned, display_decode_width());
+        finish_display_load(key, res);
     });
     ImageLookup::Loading
 }
@@ -561,6 +578,70 @@ mod tests {
         s.clear_all();
         assert!(s.entries.is_empty());
         assert_eq!(s.total_bytes, 0);
+    }
+
+    #[test]
+    fn offscreen_gpu_textures_release_and_retouch_cancels() {
+        let mut s = ImageStore::default();
+        s.begin_render_frame(); // gen 1
+        s.insert("a".to_string(), CacheEntry::Ready(make_dummy_cached(800, 600)));
+        s.insert("b".to_string(), CacheEntry::Ready(make_dummy_cached(800, 600)));
+        s.insert("loading".to_string(), CacheEntry::Loading);
+
+        // 一直在屏上的 a 每帧被引用；b 离屏
+        for _ in 0..4 {
+            s.begin_render_frame();
+            s.touch_entry("a");
+        }
+        let released = s.take_gpu_releases();
+        assert_eq!(released.len(), 1, "only offscreen b is released; a stays, Loading has no texture");
+        assert!(s.entries.contains_key("b"), "CPU pixels kept so layout and re-upload need no reload");
+        assert_eq!(s.total_bytes, 2 * 800 * 600 * 4);
+
+        // b 再次离屏后登记释放，但在主线程执行释放前又被渲染引用：撤销释放
+        s.touch_entry("b");
+        for _ in 0..4 {
+            s.begin_render_frame();
+            s.touch_entry("a");
+        }
+        s.touch_entry("b");
+        assert!(s.take_gpu_releases().is_empty(), "retouched texture must not be dropped");
+    }
+
+    #[test]
+    fn display_width_decode_keeps_logical_size_and_flags_reduction() {
+        let rgba = vec![200u8; 2400 * 100 * 4];
+        let png = encode_rgba_to_png(&rgba, 2400, 100).unwrap();
+
+        let screen = super::super::decode::decode_image_bytes_max(&png, None, 820).unwrap();
+        assert_eq!((screen.width, screen.height), (820, 34));
+        // 逻辑尺寸与旧版 1600px 上限一致，HTML 卡片与 Word 导出算出的显示尺寸不变
+        assert_eq!((screen.logical_width, screen.logical_height), (1600.0, 67.0));
+        assert!(screen.is_display_reduced());
+
+        let full = decode_image_bytes(&png, None).unwrap();
+        assert_eq!((full.width, full.height), (1600, 67));
+        assert!(!full.is_display_reduced());
+
+        // 小于目标宽度的图原样解码
+        let small = encode_rgba_to_png(&vec![1u8; 300 * 20 * 4], 300, 20).unwrap();
+        let small = super::super::decode::decode_image_bytes_max(&small, None, 820).unwrap();
+        assert_eq!(small.width, 300);
+        assert!(!small.is_display_reduced());
+    }
+
+    #[test]
+    fn display_column_width_is_clamped_between_column_and_cap() {
+        set_display_column(820.0, 1.0);
+        assert_eq!(display_decode_width(), 820);
+        set_display_column(820.0, 1.5);
+        assert_eq!(display_decode_width(), 1230);
+        set_display_column(1100.0, 2.0);
+        assert_eq!(display_decode_width(), MAX_DECODE_WIDTH);
+        set_display_column(820.0, 0.5);
+        assert_eq!(display_decode_width(), 820, "never below the column width");
+        set_display_column(1100.0, 1.0);
+        set_display_column(MAX_DECODE_WIDTH as f32, 1.0);
     }
 
     #[test]

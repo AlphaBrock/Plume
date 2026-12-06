@@ -1,13 +1,12 @@
 //! 混合式 LaTeX / MathML → Microsoft Word 原生 OMML（`<m:oMath>` / `<m:oMathPara>`）编译器：
-//! - 主路径：接收内嵌 MathJax 3.2.2 `tex2mml` 输出的标准 W3C MathML，编译为 Word 原生可编辑公式 OMML；
-//! - 离线/无 WebView2 回退路径：内置纯 Rust LaTeX → MathML 递归下降解析器，再走同一套 MathML → OMML 编译器，
-//!   保证无 WebView2 环境（如 Windows Server 2016）也能直接产出可双击编辑的原生 Word 公式。
+//! - 主路径：接收 `mathra` 输出的标准 W3C MathML，编译为 Word 原生可编辑公式 OMML；
+//! - 回退路径：mathra 排不了的公式走内置纯 Rust LaTeX → MathML 递归下降解析器，再走同一套 MathML → OMML 编译器。
 
 use std::fmt::Write as _;
 
 use super::xml::write_xml_escaped;
 
-/// 将 MathJax 产出的 MathML（优先）或原始 LaTeX（纯 Rust 离线回退）编译为 `<m:oMath>…</m:oMath>`
+/// 将 mathra 产出的 MathML（优先）或原始 LaTeX（纯 Rust 回退）编译为 `<m:oMath>…</m:oMath>`
 ///（块级公式自动包成居中 `<m:oMathPara>`）。
 pub fn compile_formula_to_omml(
     tex: &str,
@@ -522,7 +521,7 @@ fn is_bar_char(s: &str) -> bool {
 }
 
 fn emit_sequence(elems: &[&XmlElem], out: &mut String, style: MathStyle) {
-    // 识别 MathJax 包裹定界符的 `<mrow><mo stretchy="true">(</mo>…<mo>)</mo></mrow>` → 原生 `<m:d>`
+    // 识别包裹定界符的 `<mrow><mo stretchy="true">(</mo>…<mo>)</mo></mrow>` → 原生 `<m:d>`
     if elems.len() >= 2 && elems[0].tag == "mo" && elems[elems.len() - 1].tag == "mo" {
         let open = strip_invisible_math_chars(&elems[0].text_content());
         let close = strip_invisible_math_chars(&elems[elems.len() - 1].text_content());
@@ -537,7 +536,9 @@ fn emit_sequence(elems: &[&XmlElem], out: &mut String, style: MathStyle) {
                 "mfrac" | "mtable" | "msqrt" | "mroot" | "munderover" | "msubsup" | "mrow"
             )
         });
-        if (stretchy || has_tall_inner) && is_open_fence(o) && (is_close_fence(c) || c.is_empty()) {
+        // 明确标了 stretchy="false" 的是普通括号（如 f(x)），不当定界符
+        let plain = elems[0].attr("stretchy") == Some("false");
+        if !plain && (stretchy || has_tall_inner) && is_open_fence(o) && (is_close_fence(c) || c.is_empty()) {
             out.push_str("<m:d><m:dPr><m:begChr m:val=\"");
             write_xml_escaped(out, o);
             out.push_str("\"/><m:endChr m:val=\"");
@@ -826,10 +827,10 @@ fn emit_node(node: &XmlElem, out: &mut String, inherited: MathStyle) {
 }
 
 // ============================================================================
-// 3. 离线 / 无 WebView2 纯 Rust LaTeX → MathML 回退解析器
+// 3. 纯 Rust LaTeX → MathML 回退解析器
 // ============================================================================
 
-/// 纯 Rust 轻量 LaTeX → Presentation MathML 解析器（当 WebView2 不可用或单元测试时自动接管）。
+/// 纯 Rust 轻量 LaTeX → Presentation MathML 解析器（mathra 排不了时接管）。
 pub fn tex_to_mathml(tex: &str) -> String {
     let mut parser = TexParser::new(tex);
     let body = parser.parse_until(&[]);

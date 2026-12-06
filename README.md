@@ -38,7 +38,7 @@
 
 **⚡ Native Rust + GPUI rendering pipeline.** Built directly on [GPUI](https://github.com/zed-industries/zed) (`gpui-kit`) with no Electron runtime. Directory scans, Markdown AST parsing, system font warmup, and image/SVG rasterization execute off the UI thread — typing in a 1 MB (9,551-block) document measures `0.67 ms` P50 (`1.33 ms` P99), leaving ample headroom inside a 120 Hz `8.33 ms` frame budget.
 
-**✍️ End-to-end authoring and publishing.** Switch seamlessly between live WYSIWYG and syntax-highlighted source mode (`Ctrl+/`), render offline MathJax 3, Mermaid v11, and WYSIWYG HTML blocks inline, and export directly to self-contained HTML, ISO 32000-1 bookmarked PDF, or OOXML Word (`.docx`) with native OMML equations.
+**✍️ End-to-end authoring and publishing.** Switch seamlessly between live WYSIWYG and syntax-highlighted source mode (`Ctrl+/`), render offline LaTeX math, Mermaid diagrams, and WYSIWYG HTML blocks inline with pure-Rust engines, and export directly to self-contained HTML, ISO 32000-1 bookmarked PDF, or OOXML Word (`.docx`) with native OMML equations.
 
 ## Features
 
@@ -49,7 +49,7 @@ Headings (H1–H6) with Scroll-Spy outline and live `[TOC]`, nested bullet/order
 ### Code, Math, Diagrams & HTML
 
 - **58-language code blocks**: Type ```` ``` ```` to search languages with authentic full-color SVG icons and fuzzy aliases; bundled with **JetBrains Mono NL**.
-- **Offline LaTeX & Mermaid**: Bundled **MathJax 3** (`$...$` and `$$...$$`) and **Mermaid v11** (with drag-reorder, templates, PNG copy, and a pure-Rust `mermaid-svg` fallback) work completely offline.
+- **Offline LaTeX & Mermaid**: Pure-Rust **[mathra](https://github.com/matheusmota-dev-br/mathra)** math (`$...$` and `$$...$$`, STIX Two Math) and **[mermaid-svg](https://github.com/xmiksay/mermaid)** diagrams (with drag-reorder, templates, and PNG copy) work completely offline, with no browser engine.
 - **WYSIWYG HTML blocks, CSS colors & autocomplete**: Renders centered headings, badges, button links, `<picture>` light/dark sources, multi-image strips, multi-block collapsible `<details>`, `<font>`/`<span style>` CSS colors, `<dl>`, `<progress>`, `<meter>`, `<ruby>`, and inline `<svg>` — with automatic `</` closing-tag completion in both WYSIWYG and source modes; complex browser-dependent SVGs (`@font-face`, filters, `<foreignObject>`) rasterize at 2x via an offscreen WebView2 cache.
 - **Media library & inline video**: Dragged or pasted images and videos are deduplicated by content hash and archived by date (`~/Pictures/Plume/YYYY/MM/DD/`, `~/Videos/Plume/YYYY/MM/DD/`); `<video>` plays inline.
 
@@ -75,7 +75,7 @@ Switch between multiple local workspaces from the Home dashboard (grid/list view
 
 - [x] Dual-mode WYSIWYG + syntax-highlighted source editor with lossless round-trip save
 - [x] GFM tables, alerts, footnotes, `[TOC]`, 58-language code blocks with SVG icons
-- [x] Offline MathJax 3, Mermaid v11, WYSIWYG HTML blocks, and complex SVG 2x rasterization
+- [x] Pure-Rust offline math and Mermaid, WYSIWYG HTML blocks, and complex SVG 2x rasterization
 - [x] Multi-format export with native outlines: HTML sidebar, PDF `/Outlines`, Word `.docx` (OMML)
 - [x] High-load optimizations: lazy tab restore, zero-extra-`stat` tree scan, off-UI-thread I/O
 - [x] Windows installer/uninstaller, Explorer integration, single-instance IPC, and Scheme A hot updates
@@ -168,14 +168,14 @@ Plume/
 │   ├── main.rs            # Entrypoint, shell globals, window creation, single-instance IPC
 │   ├── markdown/          # Block/inline parser, HTML AST, RichDoc model, syntax highlighting, Emoji
 │   ├── export/            # Standalone HTML, WebView2 PDF + ISO 32000-1 outlines, OOXML .docx
-│   ├── media/             # Async image/SVG cache, Mermaid/MathJax/SVG WebView2 worker, inline video
+│   ├── media/             # Async image/SVG cache, native Mermaid & math engines, SVG WebView2 worker, inline video
 │   ├── storage/           # Prefs, date-archived media library, crash recovery, file I/O, fs watcher
 │   ├── ui/                # Theme/MicaAlt, typography, animations, i18n, SVG icons, WYSIWYG canvas
 │   ├── platform/          # Win32 DPI/backdrop, WinHTTP, clipboard, shell integration, hot-update engine
 │   ├── workspace/         # App shell (chrome / editing / editor_view / home_view / ops / overlays / tabs)
 │   └── tests/             # Editing, lossless Markdown round-trip, and Release perf benchmarks
 ├── locales/               # Embedded UI strings (en_US.json / zh_CN.json)
-├── assets/                # JetBrains Mono NL, 58 language SVG icons, offline Mermaid & MathJax
+├── assets/                # JetBrains Mono NL, 58 language SVG icons
 ├── docs/                  # Architecture notes (HOT_UPDATE_DESIGN.md)
 ├── installer/             # Inno Setup script & localization
 ├── scripts/               # Release & installer packaging script
@@ -198,7 +198,7 @@ Plume builds on and takes inspiration from:
 
 - **[quiet-md](https://github.com/s1dashu/quiet-md)** — calm minimalist design philosophy, Home card layout, settings structure, block drag feel, and export aesthetics.
 - **[GPUI](https://github.com/zed-industries/zed)** & **[gpui-kit](https://github.com/longbridge/gpui-kit)** — GPU-accelerated native desktop UI framework and component library.
-- **[Mermaid](https://github.com/mermaid-js/mermaid)**, **[MathJax](https://github.com/mathjax/MathJax)**, **[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)**, **[Devicon](https://github.com/devicons/devicon)**, **[Material Icon Theme](https://github.com/PKief/vscode-material-icon-theme)**, **[markdown-rs](https://github.com/wooorm/markdown-rs)**, **[resvg](https://github.com/linebender/resvg)**, and **[syntect](https://github.com/trishume/syntect)**.
+- **[mermaid-svg](https://github.com/xmiksay/mermaid)**, **[mathra](https://github.com/matheusmota-dev-br/mathra)** & **[STIX Two](https://github.com/stipub/stixfonts)**, **[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)**, **[Devicon](https://github.com/devicons/devicon)**, **[Material Icon Theme](https://github.com/PKief/vscode-material-icon-theme)**, **[markdown-rs](https://github.com/wooorm/markdown-rs)**, **[resvg](https://github.com/linebender/resvg)**, and **[syntect](https://github.com/trishume/syntect)**.
 
 Complete third-party license notices are listed in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
 

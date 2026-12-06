@@ -1,6 +1,6 @@
 //! 导出 PDF 与离屏 WebView2 公共宿主：
 //! - Windows 下复用本机 Microsoft Edge WebView2 运行时，将与“导出 HTML”同源的独立页面按 A4 版式打印为 PDF
-//! - `wv2::OffscreenWebView2` 同时被 `mermaid_engine`（官方 Mermaid v11 + MathJax）与本模块共用，
+//! - `wv2::OffscreenWebView2` 同时被 `mermaid_engine`（复杂 SVG 光栅化）与本模块共用，
 //!   共享同一个 WebView2 用户配置目录，避免重复创建 Win32 隐藏窗口与 COM 环境代码
 
 use std::path::PathBuf;
@@ -130,7 +130,7 @@ pub(crate) mod wv2 {
         dir
     }
 
-    /// 通用 WebView2 环境 + 控制器初始化（供离屏 PDF/Mermaid/MathJax 渲染与行内视频播放器复用）。
+    /// 通用 WebView2 环境 + 控制器初始化（供离屏 PDF、复杂 SVG 光栅化与行内视频播放器复用）。
     pub(crate) async fn create_webview2(
         host: HWND,
         profile_dir: &Path,

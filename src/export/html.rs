@@ -5,7 +5,7 @@
 //! - 代码块按语言做内联 `<span style="color:#...">` 语法高亮，附带语言标签；
 //! - 本地图片（如 `assets/...`）自动内联为 `data:<mime>;base64,...`，单文件 HTML 与离屏 PDF 都不丢图；
 //! - Mermaid 图表内嵌成矢量 SVG（优先用官方 Mermaid 缓存，否则纯 Rust 引擎出图）；
-//! - 公式内嵌 MathJax 出的 SVG（颜色跟随正文），未缓存公式保留源码；
+//! - 公式内嵌 mathra 现排的 SVG（颜色跟随正文），写错的公式保留源码；
 //! - 编辑区额外认的 `==高亮==`、`^上标^`、`:表情:` 只在文本节点里替换（代码里不动）；
 //! - `[TOC]` 生成目录，标题带锚点；附带 `@media print` 样式供 WebView2 A4 打印为 PDF。
 
@@ -600,7 +600,7 @@ fn render_body_and_headings(
     toc.push_str("</ul></nav>");
     body = body.replace("<p>[TOC]</p>", &toc);
 
-    // 公式：MathJax 出过图的换成 SVG，没出过的保留源码
+    // 公式：现排成 SVG，写错的保留源码
     body = replace_wrapped(
         &body,
         "<pre><code class=\"language-math math-display\">",
@@ -1188,9 +1188,11 @@ mod tests {
     }
 
     #[test]
-    fn uncached_formulas_keep_their_source() {
-        let body = markdown_to_html_body("行内 $\\notcached{q}$\n", false);
-        assert!(body.contains("\\notcached{q}"));
+    fn formulas_export_as_svg_and_broken_ones_keep_their_source() {
+        // 公式现排成 SVG，不再依赖编辑器里是否出过图；写错的保留源码
+        let body = markdown_to_html_body("行内 $x^2$ 和 $\\frac{1}{$\n", false);
+        assert!(body.contains("<svg") && body.contains("vertical-align:-"));
+        assert!(body.contains("\\frac{1}{"));
     }
 
     #[test]

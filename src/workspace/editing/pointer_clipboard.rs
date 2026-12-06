@@ -354,14 +354,15 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         let base_dir = self.asset_base_dir();
-        if let Some(cached) = image_cache::get_cached_image(&url, base_dir.as_deref()) {
+        if let Some(cached) = image_cache::cached_image_is_full(&url, base_dir.as_deref()) {
             self.copy_cached_image_to_clipboard(cached, window, cx);
             return;
         }
+        // 未加载或只按屏幕解了缩小图：后台取清晰原图再复制
         cx.spawn_in(window, async move |this, cx| {
             let loaded = cx
                 .background_spawn(async move {
-                    image_cache::load_image_blocking(&url, base_dir.as_deref())
+                    image_cache::load_image_full(&url, base_dir.as_deref())
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match loaded {

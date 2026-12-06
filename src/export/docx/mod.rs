@@ -1,8 +1,8 @@
 //! 将 Markdown 导出为原生 Microsoft Word `.docx`（ECMA-376 OOXML）文档：
 //! - 零外部依赖（不依赖 Pandoc / LibreOffice / 本机 Office），复用本插件现有 AST、代码高亮、
-//!   Mermaid v11 / `mermaid-svg`、MathJax 3.2.2 与 `resvg` / `miniz_oxide` 引擎；
-//! - 公式采用双轨合体：优先使用离屏 WebView2 内嵌 MathJax `tex2mml` → 原生 Word OMML，
-//!   无 WebView2 环境自动回退纯 Rust LaTeX → MathML → OMML，产出原生可双击编辑公式；
+//!   `mermaid-svg`、`mathra` 与 `resvg` / `miniz_oxide` 引擎；
+//! - 公式：`mathra` 出的 MathML → 原生 Word OMML，mathra 排不了的回退内置纯 Rust LaTeX → MathML，
+//!   产出原生可双击编辑公式；
 //! - Mermaid 与 SVG 图片按 `[MS-ODRAWXML]` 双轨嵌入（2× 高清 PNG 兜底 + `asvg:svgBlip` 矢量图）。
 
 mod builder;
@@ -12,10 +12,7 @@ mod ooxml_parts;
 mod xml;
 mod zip_writer;
 
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
-
-use markdown::mdast::Node;
 
 use self::builder::DocxBuilder;
 use self::ooxml_parts::{
@@ -25,20 +22,6 @@ use self::ooxml_parts::{
 };
 use self::zip_writer::ZipWriter;
 
-/// 导出 `.docx` 前从 Markdown AST 预采集的异步渲染需求（去重公式与 Mermaid 图表）。
-#[derive(Default)]
-pub struct DocxPreloadSpec {
-    pub formulas: Vec<(String, bool)>,
-    pub diagrams: Vec<String>,
-}
-
-/// 离屏 WebView2 预渲染回传的 MathML（供原生 OMML）与官方 Mermaid v11 SVG 缓存。
-#[derive(Default, Clone)]
-pub struct DocxPreloaded {
-    pub mathml: HashMap<(String, bool), String>,
-    pub mermaid_svg: HashMap<String, String>,
-}
-
 fn parse_options() -> markdown::ParseOptions {
     let mut options = markdown::ParseOptions::gfm();
     options.constructs.math_text = true;
@@ -47,67 +30,15 @@ fn parse_options() -> markdown::ParseOptions {
     options
 }
 
-/// 扫描 Markdown 文档中的全部公式与 Mermaid 代码块，供离屏 WebView2 一次性批量预渲染。
-pub fn collect_export_assets(md: &str) -> DocxPreloadSpec {
-    let mut spec = DocxPreloadSpec::default();
-    let Ok(tree) = markdown::to_mdast(md, &parse_options()) else {
-        return spec;
-    };
-    let mut seen_math: HashSet<(String, bool)> = HashSet::new();
-    let mut seen_mmd: HashSet<String> = HashSet::new();
-    fn walk(
-        node: &Node,
-        spec: &mut DocxPreloadSpec,
-        seen_math: &mut HashSet<(String, bool)>,
-        seen_mmd: &mut HashSet<String>,
-    ) {
-        match node {
-            Node::InlineMath(m) => {
-                let tex = m.value.trim().to_string();
-                if !tex.is_empty() && seen_math.insert((tex.clone(), false)) {
-                    spec.formulas.push((tex, false));
-                }
-            }
-            Node::Math(m) => {
-                let tex = m.value.trim().to_string();
-                if !tex.is_empty() && seen_math.insert((tex.clone(), true)) {
-                    spec.formulas.push((tex, true));
-                }
-            }
-            Node::Code(c) => {
-                let lang = c.lang.as_deref().unwrap_or("").trim();
-                let src = c.value.trim().to_string();
-                if src.is_empty() {
-                    return;
-                }
-                if lang.eq_ignore_ascii_case("mermaid") && seen_mmd.insert(src.clone()) {
-                    spec.diagrams.push(src);
-                } else if lang.eq_ignore_ascii_case("math") && seen_math.insert((src.clone(), true)) {
-                    spec.formulas.push((src, true));
-                }
-            }
-            _ => {}
-        }
-        if let Some(kids) = node.children() {
-            for k in kids {
-                walk(k, spec, seen_math, seen_mmd);
-            }
-        }
-    }
-    walk(&tree, &mut spec, &mut seen_math, &mut seen_mmd);
-    spec
-}
-
 /// 将 Markdown 编译并打包为标准 `.docx` 字节流（可在后台线程纯 CPU 执行）。
 pub fn render_docx(
     title: &str,
     md: &str,
     base_dir: Option<&Path>,
-    preloaded: &DocxPreloaded,
 ) -> Result<Vec<u8>, String> {
     let tree = markdown::to_mdast(md, &parse_options())
         .map_err(|e| format!("Markdown parse error: {e}"))?;
-    let mut builder = DocxBuilder::new(base_dir, preloaded);
+    let mut builder = DocxBuilder::new(base_dir);
     builder.build(&tree);
 
     let doc_xml = document_xml(&builder.body_xml);
@@ -218,6 +149,29 @@ mod tests {
     }
 
     #[test]
+    fn mathra_mathml_compiles_to_native_word_structures() {
+        use crate::media::mermaid_engine::math_mathml_for_export;
+        let omml = |tex: &str, display: bool| {
+            let mml = math_mathml_for_export(tex, display).expect("mathra renders");
+            math_omml::compile_formula_to_omml(tex, Some(&mml), display).expect("compiles to OMML")
+        };
+        let sum = omml(r"\sum_{i=1}^{n} i = \frac{n(n+1)}{2}", true);
+        assert!(sum.contains("<m:nary>") && sum.contains("<m:f><m:num>"), "{sum}");
+        let integral = omml(r"\int_{-\infty}^{+\infty} e^{-x^2}\,dx = \sqrt{\pi}", true);
+        assert!(integral.contains("<m:nary>") && integral.contains("<m:rad>"), "{integral}");
+        let matrix = omml(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", true);
+        assert!(matrix.contains("<m:d>") && matrix.contains("<m:m>"), "{matrix}");
+        let cases = omml(r"f(x)=\begin{cases} 1 & x>0 \\ 0 & \text{otherwise}\end{cases}", true);
+        assert!(cases.contains("<m:begChr m:val=\"{\"/><m:endChr m:val=\"\"/>"), "{cases}");
+        // f(x) 里的普通括号不当成伸缩定界符
+        assert!(!cases.starts_with("<m:oMathPara><m:oMathParaPr><m:jc m:val=\"center\"/></m:oMathParaPr><m:oMath><m:d>"), "{cases}");
+        let fenced = omml(r"\left( \frac{a}{b} \right)^2", false);
+        assert!(fenced.contains("<m:d>") && fenced.contains("<m:sSup>"), "{fenced}");
+        let text = omml(r"\text{中文} + \mathbb{R}", false);
+        assert!(text.contains("中文") && text.contains('ℝ'), "{text}");
+    }
+
+    #[test]
     fn mathml_and_pure_rust_tex_compile_to_valid_word_omml() {
         // 1. 纯 Rust 离线回退：分式、上下标、求和、积分、根号、矩阵、希腊字母
         let omml = math_omml::compile_formula_to_omml(
@@ -233,7 +187,7 @@ mod tests {
         assert!(omml.contains("π"));
         assert!(omml.contains("∞"));
 
-        // 2. MathJax 3.2.2 风格 MathML（含十六进制实体与不可见乘号）→ 原生 Word OMML
+        // 2. MathJax 风格 MathML（含十六进制实体与不可见乘号）→ 原生 Word OMML
         let mj_mml = r#"<math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mrow><mi>E</mi><mo>=</mo><mi>m</mi><mo>&#x2062;</mo><msup><mi>c</mi><mn>2</mn></msup><mo>+</mo><mfrac linethickness="0"><mi>n</mi><mi>k</mi></mfrac></mrow></math>"#;
         let from_mj = math_omml::compile_formula_to_omml("E=mc^2", Some(mj_mml), false)
             .expect("MathJax MathML compiles to OMML");
@@ -257,11 +211,7 @@ mod tests {
     #[test]
     fn full_markdown_sample_exports_to_valid_ooxml_docx() {
         let zh_sample = crate::ui::i18n::Locale::Chinese.text("home_sample_md");
-        let spec = collect_export_assets(zh_sample);
-        assert!(spec.formulas.len() >= 3, "should detect inline & display math");
-        assert_eq!(spec.diagrams.len(), 1, "should detect mermaid diagram");
-
-        let bytes = render_docx("示例文档", zh_sample, None, &DocxPreloaded::default())
+        let bytes = render_docx("示例文档", zh_sample, None)
             .expect("render_docx succeeds");
         if let Ok(dump) = std::env::var("PLUME_DUMP_TEST_DOCX") {
             let _ = std::fs::write(dump, &bytes);
@@ -323,7 +273,7 @@ mod tests {
 
         // 英文示例文档同样能无错导出
         let en_sample = crate::ui::i18n::Locale::English.text("home_sample_md");
-        let en_bytes = render_docx("Guide", en_sample, None, &DocxPreloaded::default())
+        let en_bytes = render_docx("Guide", en_sample, None)
             .expect("english sample render_docx succeeds");
         let en_files = unzip_and_verify(&en_bytes);
         assert!(en_files.contains_key("word/document.xml"));
@@ -349,7 +299,7 @@ mod tests {
         .unwrap();
 
         let md = "正文含非法控制字符\x07和脚注[^ref]。\n\n![PNG](pixel.png)\n\n![SVG](icon.svg)\n\n[^ref]: 参考 [官网](https://example.com/spec)\n";
-        let bytes = render_docx("测试", md, Some(&dir), &DocxPreloaded::default()).unwrap();
+        let bytes = render_docx("测试", md, Some(&dir)).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         assert!(!doc.contains('\x07'), "illegal XML 1.0 control char must be stripped");
@@ -365,7 +315,7 @@ mod tests {
     #[test]
     fn in_document_anchor_links_jump_to_heading_bookmarks() {
         let md = "# 安装 指南\n\n## Quick Start\n\n## Quick Start\n\n[去安装](#安装-指南) [编码的](#%E5%AE%89%E8%A3%85-%E6%8C%87%E5%8D%97) [第二个](#quick-start-1) [不存在](#nowhere)\n";
-        let bytes = render_docx("测试", md, None, &DocxPreloaded::default()).unwrap();
+        let bytes = render_docx("测试", md, None).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         assert_eq!(doc.matches("w:anchor=\"_Toc_1\"").count(), 2, "slug and percent-encoded slug both hit heading 1");
@@ -382,7 +332,7 @@ mod tests {
         let wide = crate::media::image_cache::encode_rgba_to_png(&vec![200u8; 1600 * 400 * 4], 1600, 400).unwrap();
         std::fs::write(dir.join("wide.png"), &wide).unwrap();
         let md = "| 名称 | 截图 | 说明 |\n| --- | --- | --- |\n| 一 | ![a](wide.png) | 很长很长的一段说明文字用来抢列宽 |\n| 二 | <img src=\"wide.png\" width=\"320\" /> | x |\n\n<img src=\"wide.png\" width=\"320\" />\n";
-        let bytes = render_docx("测试", md, Some(&dir), &DocxPreloaded::default()).unwrap();
+        let bytes = render_docx("测试", md, Some(&dir)).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         let nums = |key: &str| -> Vec<i64> {
@@ -414,7 +364,7 @@ mod tests {
         let wide = crate::media::image_cache::encode_rgba_to_png(&vec![90u8; 1600 * 300 * 4], 1600, 300).unwrap();
         std::fs::write(dir.join("wide.png"), &wide).unwrap();
         let md = "![body](wide.png)\n\n- 第一层 ![l0](wide.png)\n  - 第二层 ![l1](wide.png)\n- [ ] 任务 ![task](wide.png)\n\n> 引用 ![q](wide.png)\n\n> [!NOTE]\n> 提示 ![n](wide.png)\n";
-        let bytes = render_docx("测试", md, Some(&dir), &DocxPreloaded::default()).unwrap();
+        let bytes = render_docx("测试", md, Some(&dir)).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         let extents: Vec<i64> = doc
@@ -445,7 +395,7 @@ mod tests {
         let wide = crate::media::image_cache::encode_rgba_to_png(&vec![90u8; 1600 * 300 * 4], 1600, 300).unwrap();
         std::fs::write(dir.join("wide.png"), &wide).unwrap();
         let md = "- 第一项\n\n  第二段文字\n\n  ![shot](wide.png)\n\n  ```rust\n  fn main() {}\n  ```\n\n  - 子项\n\n    子项第二段\n\n顶层段落\n";
-        let bytes = render_docx("测试", md, Some(&dir), &DocxPreloaded::default()).unwrap();
+        let bytes = render_docx("测试", md, Some(&dir)).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         let content = xml::CONTENT_W_DXA;
@@ -495,7 +445,7 @@ mod tests {
 
 ## Features
 "##;
-        let bytes = render_docx("Quiet", md, Some(&dir), &DocxPreloaded::default()).unwrap();
+        let bytes = render_docx("Quiet", md, Some(&dir)).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         let rels = String::from_utf8(files["word/_rels/document.xml.rels"].clone()).unwrap();
@@ -518,7 +468,7 @@ mod tests {
         std::fs::write(dir.join("badge.svg"), svg).unwrap();
 
         let md = "颜色 <span style=\"color:#ff0000\">红字</span> 脚注[^1] 与代码脚注[^2]\n\n1. 外层\n\n   5. 内层从5起\n\n![badge](badge.svg)\n\n[^1]: 带图脚注 ![b](badge.svg)\n\n[^2]:\n    ```rust\n    fn ok() {}\n    ```\n";
-        let bytes = render_docx("Reg", md, Some(&dir), &DocxPreloaded::default()).unwrap();
+        let bytes = render_docx("Reg", md, Some(&dir)).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         let numbering = String::from_utf8(files["word/numbering.xml"].clone()).unwrap();

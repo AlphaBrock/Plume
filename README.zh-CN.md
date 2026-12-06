@@ -38,7 +38,7 @@
 
 **⚡ 原生 Rust + GPUI 渲染管线。** 基于 [GPUI](https://github.com/zed-industries/zed)（`gpui-kit`）直接通过 GPU 绘制，摒弃 Electron 壳层开销；目录扫描、Markdown 解析、字体库预热与图片/SVG 光栅化全部异步移出主线程。实测 1 MB（9,551 块）大文档下连续输入 P50 仅 `0.67 ms`（P99 `1.33 ms`），在 120 Hz 高刷屏 `8.33 ms` 帧预算内依然游刃有余。
 
-**✍️ 写作、渲染与交付一体化。** 支持所见即所得与语法高亮源码双模式一键切换（`Ctrl+/`），内置离线 MathJax 3、Mermaid v11 与所见即所得 HTML 块级渲染，并可直接输出带原生目录结构的单文件 HTML、ISO 32000-1 书签 PDF 与含 OMML 原生公式的 Word（`.docx`）。
+**✍️ 写作、渲染与交付一体化。** 支持所见即所得与语法高亮源码双模式一键切换（`Ctrl+/`），以纯 Rust 引擎离线渲染 LaTeX 公式、Mermaid 图表与所见即所得 HTML 块，并可直接输出带原生目录结构的单文件 HTML、ISO 32000-1 书签 PDF 与含 OMML 原生公式的 Word（`.docx`）。
 
 ## 功能
 
@@ -49,7 +49,7 @@
 ### 代码、公式、图表与 HTML
 
 - **58 种语言代码块**：行首输入 ```` ``` ```` 弹出支持别名模糊检索的下拉框，展示 58 种语言原版全彩 SVG 图标，内置 **JetBrains Mono NL** 等宽字体。
-- **离线 LaTeX 与 Mermaid**：内置离线 **MathJax 3**（`$...$` 与 `$$...$$`）与官方 **Mermaid v11**（支持块拖拽、5 种模板、高清 PNG 复制，无 WebView2 环境自动回退纯 Rust `mermaid-svg`）。
+- **离线 LaTeX 与 Mermaid**：纯 Rust **[mathra](https://github.com/matheusmota-dev-br/mathra)** 公式（`$...$` 与 `$$...$$`，STIX Two Math 字体）与 **[mermaid-svg](https://github.com/xmiksay/mermaid)** 图表（支持块拖拽、5 种模板、高清 PNG 复制），完全离线，不启动浏览器内核。
 - **HTML 块所见即所得、CSS 配色与标签补全**：直接渲染居中标题、徽章、按钮链接、`<picture>` 浅/深色资源、多图横排、跨块 `<details>` 折叠、`<font>`/`<span style>` 颜色样式、`<dl>`、`<progress>`、`<meter>`、`<ruby>` 与内联 `<svg>`，并在所见即所得与源码模式下均支持 `</` 闭合标签自动补全；依赖浏览器能力的复杂 SVG（`@font-face`、滤镜、`<foreignObject>`）通过离屏 WebView2 2x 光栅化并本地缓存。
 - **自动归档媒体库与内嵌视频**：拖入或粘贴的图片与视频按内容哈希去重并按年/月/日归档至 `~/Pictures/Plume/` 与 `~/Videos/Plume/`；`<video>` 支持卡片内嵌播放。
 
@@ -75,7 +75,7 @@
 
 - [x] 所见即所得与语法高亮源码双模式，逐字节无损往返保存
 - [x] GFM 表格、提示块、脚注、`[TOC]` 与 58 种语言原版 SVG 图标代码块
-- [x] 离线 MathJax 3、Mermaid v11、HTML 块所见即所得与复杂 SVG 2x 光栅化
+- [x] 纯 Rust 离线公式与 Mermaid、HTML 块所见即所得与复杂 SVG 2x 光栅化
 - [x] 带原生目录的多格式导出：HTML 侧边栏、PDF `/Outlines`、Word `.docx`（OMML）
 - [x] 高负载防卡顿：多标签延迟恢复、零额外 `stat` 目录扫描、全异步后台 I/O
 - [x] Windows 安装/卸载程序、右键菜单与文件关联、单实例 IPC 与方案 A 热更新
@@ -168,14 +168,14 @@ Plume/
 │   ├── main.rs            # 入口、全局 Shell 状态、窗口创建与单实例 IPC
 │   ├── markdown/          # 块级/行内解析、HTML AST、RichDoc 模型、语法高亮与 Emoji
 │   ├── export/            # 独立 HTML、离屏 WebView2 PDF + ISO 32000-1 书签、OOXML .docx
-│   ├── media/             # 异步图片/SVG 缓存、Mermaid/MathJax/SVG WebView2 工作线程、内嵌视频
+│   ├── media/             # 异步图片/SVG 缓存、原生 Mermaid 与公式引擎、SVG WebView2 工作线程、内嵌视频
 │   ├── storage/           # 配置、按日期归档媒体库、崩溃恢复、文件 IO 与目录监听
 │   ├── ui/                # 主题与 MicaAlt、排版、动效、i18n、SVG 图标与 WYSIWYG 画布
 │   ├── platform/          # Win32 DPI/材质、WinHTTP、剪贴板、系统集成与热更新引擎
 │   ├── workspace/         # 应用主控（chrome / editing / editor_view / home_view / ops / overlays / tabs）
 │   └── tests/             # 编辑行为、Markdown 往返保真与 Release 性能基准测试
 ├── locales/               # 内嵌中英文界面文案（en_US.json / zh_CN.json）
-├── assets/                # JetBrains Mono NL 字体、58 种语言 SVG 图标、离线 Mermaid 与 MathJax
+├── assets/                # JetBrains Mono NL 字体、58 种语言 SVG 图标
 ├── docs/                  # 架构文档（HOT_UPDATE_DESIGN.md）
 ├── installer/             # Inno Setup 安装脚本与语言包
 ├── scripts/               # Release 编译与打包脚本
@@ -198,7 +198,7 @@ Plume 的设计与实现受益于以下开源项目：
 
 - **[quiet-md](https://github.com/s1dashu/quiet-md)**：极简界面哲学、主页文档卡片布局、设置分组、块拖拽手感与导出样式灵感。
 - **[GPUI](https://github.com/zed-industries/zed)** 与 **[gpui-kit](https://github.com/longbridge/gpui-kit)**：GPU 加速原生桌面渲染框架与组件库。
-- **[Mermaid](https://github.com/mermaid-js/mermaid)**、[MathJax](https://github.com/mathjax/MathJax)、[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)、[Devicon](https://github.com/devicons/devicon)、[Material Icon Theme](https://github.com/PKief/vscode-material-icon-theme)、[markdown-rs](https://github.com/wooorm/markdown-rs)、[resvg](https://github.com/linebender/resvg)、[syntect](https://github.com/trishume/syntect)。
+- **[mermaid-svg](https://github.com/xmiksay/mermaid)**、[mathra](https://github.com/matheusmota-dev-br/mathra) 与 [STIX Two](https://github.com/stipub/stixfonts)、[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)、[Devicon](https://github.com/devicons/devicon)、[Material Icon Theme](https://github.com/PKief/vscode-material-icon-theme)、[markdown-rs](https://github.com/wooorm/markdown-rs)、[resvg](https://github.com/linebender/resvg)、[syntect](https://github.com/trishume/syntect)。
 
 完整第三方许可证清单见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
 

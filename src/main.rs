@@ -251,6 +251,7 @@ fn main() {
     install_panic_log();
     platform::enable_dpi_awareness();
     platform::updater::cleanup_stale_old_binary();
+    media::mermaid_engine::remove_legacy_disk_caches();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);

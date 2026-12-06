@@ -80,6 +80,11 @@ impl MarkdownWorkspace {
         // 文本块首次或状态变化时会实测一次；含图片/Mermaid/公式的异步块仅在进入虚拟窗口后才渲染与加载，
         // 避免单张图就绪触发全局 epoch 递增时把整篇文档离屏图片全部唤醒重排。
         image_cache::begin_render_frame();
+        // 光栅图只解到“正文列最大宽 × 屏幕缩放”所需的像素：1× 屏上 2400px 截图从 1600px 降到 820px，CPU 与 GPU 各省约 3/4
+        image_cache::set_display_column(
+            if self.prefs.wide_paper { 1100.0 } else { 820.0 },
+            window.scale_factor(),
+        );
         mermaid_engine::drain_svg_raster_queue(cx);
         let total = self.doc.blocks.len();
         // 识别跨块 `<details><summary>...</summary> ... </details>` 折叠组（不改底层 RichDoc，100% 无损往返）
@@ -366,7 +371,7 @@ impl MarkdownWorkspace {
             let mut rendered = if let RichBlock::CodeBlock { code, .. } = block
                 && block.is_mermaid()
             {
-                self.render_mermaid_card(block_id, code, pal, dark, locale, cx)
+                self.render_mermaid_card(block_id, code, pal, dark, locale, window.scale_factor(), cx)
             } else if let RichBlock::Toc { .. } = block {
                 self.render_toc_card(block_id, pal, locale, cx)
             } else {

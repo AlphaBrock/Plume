@@ -1,53 +1,132 @@
-//! MathJax 数学公式渲染、尺寸解析、按色光栅化与磁盘缓存。
+//! 纯 Rust 数学公式渲染：`mathra`（内嵌 STIX Two Math 子集字体）把 LaTeX 排成 SVG 路径与 MathML，
+//! `resvg` 按字号、颜色、缩放光栅化。一条公式排版约 0.1–1ms，不需要 WebView2，也不写磁盘缓存。
+//! `\text{中文}` 这类数学字体没有的字符第一次出现时，才在后台线程装入一份系统中文字体做回退。
 
-use std::sync::Arc;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{App, Hsla, Rgba};
 
 use crate::media::image_cache::{self, fnv1a_64, rasterize_svg_bytes};
 use super::*;
-use super::worker::run_webview2_worker;
 
 pub fn math_cache_key(tex: &str, display: bool) -> u64 {
     fnv1a_64(&[
         b"math",
-        MATHJAX_VERSION.as_bytes(),
+        MATH_ENGINE_VERSION.as_bytes(),
         &[u8::from(display)],
         tex.as_bytes(),
     ])
 }
 
-/// 从 SVG 根元素上取驱动页写进去的尺寸属性。
-fn svg_attr_f32(svg: &str, name: &str) -> Option<f32> {
-    let head = &svg[..svg.find('>')?];
-    let at = head.find(&format!(" {name}=\""))? + name.len() + 3;
-    let rest = &head[at..];
-    rest[..rest.find('"')?].parse().ok()
-}
-
-pub(super) fn math_svg_from(svg: String) -> Option<MathSvg> {
-    Some(MathSvg {
-        width_em: svg_attr_f32(&svg, "data-plume-w")?,
-        height_em: svg_attr_f32(&svg, "data-plume-h")?,
-        depth_em: svg_attr_f32(&svg, "data-plume-d")?,
-        svg,
+/// 数学字体缺字时的回退字体：按顺序取第一个存在的系统字体，整个进程只装一次。
+/// mathra 会把字体文件整份留在内存里，所以优先体积小的黑体（约 10MB），没有再用微软雅黑等。
+fn cjk_fallback_font() -> Option<mathra::font::FallbackFont> {
+    static FONT: OnceLock<Option<mathra::font::FallbackFont>> = OnceLock::new();
+    *FONT.get_or_init(|| {
+        let dir = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join("Fonts");
+        [
+            "simhei.ttf",
+            "msyh.ttc",
+            "Deng.ttf",
+            "msjh.ttc",
+            "YuGothR.ttc",
+            "malgun.ttf",
+        ]
+        .iter()
+        .find_map(|name| {
+            let bytes = std::fs::read(dir.join(name)).ok()?;
+            mathra::font::FallbackFont::load(bytes).ok()
+        })
     })
 }
 
-fn read_disk_math(key: u64) -> Option<MathSvg> {
-    let bytes = std::fs::read(cache_dir_named("math-cache")?.join(format!("{key:016x}.svg"))).ok()?;
-    math_svg_from(String::from_utf8(bytes).ok()?)
+/// 回退字体已经装过就返回它（不触发装载）。
+fn loaded_fallback_font() -> Vec<mathra::font::FallbackFont> {
+    mathra::font::FallbackFont::loaded().into_iter().take(1).collect()
 }
 
-pub(super) fn take_math_disk_prune_flag() -> bool {
-    ENGINE.with(|e| !std::mem::replace(&mut e.borrow_mut().math_disk_pruned, true))
-}
-
-pub(super) fn write_disk_math_with_prune(key: u64, svg: &MathSvg, prune: bool) {
-    let Some(dir) = cache_dir_named("math-cache") else {
-        return;
+/// 排版一条公式。先按严格模式：括号不配对、缺参数等写错的 TeX 报错（与原先 MathJax 一致，显示源码）；
+/// 只是用了不支持的命令时，和 MathJax 一样照排、把该命令画成红字。缺字时装入回退字体再排，
+/// 回退字体也没有的字符用宽松模式画成方框。嵌套深度由 mathra 限制在 64 层，不会爆栈。
+pub(super) fn convert(tex: &str, display: bool) -> Result<mathra::Output, String> {
+    let run = |strict: bool, fallback_fonts: &[mathra::font::FallbackFont]| {
+        let mut options = mathra::Options::default();
+        options.display = display;
+        options.strict = strict;
+        options.fallback_fonts = fallback_fonts.to_vec();
+        std::panic::catch_unwind(AssertUnwindSafe(|| mathra::convert(tex, &options)))
+            .map_err(|_| "formula renderer crashed".to_string())
     };
-    write_disk_file(&dir, key, svg.svg.as_bytes(), prune.then_some(MAX_DISK_FORMULAS));
+    let mut fallback = loaded_fallback_font();
+    let mut strict = run(true, &fallback)?;
+    if matches!(strict, Err(mathra::Error::MissingGlyph { .. })) {
+        fallback = cjk_fallback_font().into_iter().collect();
+        strict = run(true, &fallback)?;
+    }
+    match strict {
+        Ok(out) => Ok(out),
+        Err(mathra::Error::MissingGlyph { .. }) => run(false, &fallback)?.map_err(|e| e.to_string()),
+        Err(err) => match run(false, &fallback)? {
+            Ok(out) if !out.warnings.is_empty() && out.warnings.iter().all(|w| w.rule == "E-REC-1") => Ok(out),
+            _ => Err(err.to_string()),
+        },
+    }
+}
+
+/// 根元素属性值（双引号）。
+fn root_attr<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!(" {name}=\"");
+    let at = head.find(&needle)? + needle.len();
+    let rest = &head[at..];
+    Some(&rest[..rest.find('"')?])
+}
+
+/// 把 mathra 的 SVG 规整成 `MathSvg`：尺寸从 viewBox 取（每 em 1000 单位，含字形左右出墨），
+/// 根元素宽高改成按 16px 字号的像素值；去掉 `<title>`/`<metadata>`/`<style>`（语音、结构树、盲文），
+/// 只留路径，缓存与导出都更小。颜色保持 `currentColor`。
+pub(super) fn math_svg_from(svg: &str) -> Option<MathSvg> {
+    let head_end = svg.find('>')?;
+    let head = &svg[..head_end];
+    let vb: Vec<f32> = root_attr(head, "viewBox")?
+        .split([' ', ','])
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    let [vx, vy, vw, vh] = vb[..] else {
+        return None;
+    };
+    if !(vw > 0.0 && vh > 0.0) {
+        return None;
+    }
+    let (w, h, d) = (vw / 1000.0, vh / 1000.0, ((vh + vy) / 1000.0).max(0.0));
+    let mut body = svg[head_end + 1..].to_string();
+    for (open, close) in [("<title", "</title>"), ("<metadata", "</metadata>"), ("<style", "</style>")] {
+        if let Some(start) = body.find(open)
+            && let Some(len) = body[start..].find(close)
+        {
+            body.replace_range(start..start + len + close.len(), "");
+        }
+    }
+    Some(MathSvg {
+        svg: format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{vx} {vy} {vw} {vh}\" width=\"{}\" height=\"{}\">{body}",
+            w * 16.0,
+            h * 16.0
+        ),
+        width_em: w,
+        height_em: h,
+        depth_em: d,
+    })
+}
+
+/// 排版并规整成 `MathSvg`（后台线程或导出时调用）。
+pub(super) fn render_math_svg(tex: &str, display: bool) -> Result<MathSvg, String> {
+    let out = convert(tex, display)?;
+    math_svg_from(&out.svg).ok_or_else(|| "formula has no size".to_string())
 }
 
 fn hex_color(color: Hsla) -> String {
@@ -71,8 +150,17 @@ pub(super) fn rasterize_math(svg: &MathSvg, font_px: f32, color: Hsla, scale: f3
     })
 }
 
-/// 取一条公式的图：缓存里有就直接给，没有就放到后台线程查磁盘缓存/光栅化或排进 MathJax 队列。
-/// 渲染热路径只做纯内存哈希查找，绝不在 UI 线程同步读盘或调用 `resvg` 光栅化。
+fn store_raster(s: &mut EngineState, raster_key: RasterKey, img: MathImage) {
+    if s.math_rasters.len() >= MAX_MATH_RASTERS {
+        for (_, prev) in s.math_rasters.drain() {
+            image_cache::queue_drop_image(prev.cached.render_image.clone());
+        }
+    }
+    s.math_rasters.insert(raster_key, Arc::new(img));
+}
+
+/// 取一条公式的图：缓存里有就直接给，没有就放到后台线程排版并光栅化。
+/// 渲染热路径只做纯内存哈希查找，绝不在 UI 线程排版或调用 `resvg`。
 pub fn render_math(tex: &str, display: bool, font_px: f32, color: Hsla, scale: f32, cx: &mut App) -> MathStatus {
     let tex = tex.trim();
     if tex.is_empty() {
@@ -81,131 +169,53 @@ pub fn render_math(tex: &str, display: bool, font_px: f32, color: Hsla, scale: f
     let key = math_cache_key(tex, display);
     let raster_key = (key, font_px.to_bits(), u32::from_be_bytes(hex_rgba(color)), scale.to_bits());
 
-    enum Decision {
-        Done(MathStatus),
-        RasterizeInBg(Arc<MathSvg>),
-        LoadDiskOrEnqueue,
-    }
-    let decision = ENGINE.with(|state| {
+    let known = ENGINE.with(|state| {
         let mut s = state.borrow_mut();
         if let Some(img) = s.math_rasters.get(&raster_key) {
-            return Decision::Done(MathStatus::Ready(img.clone()));
+            return Err(MathStatus::Ready(img.clone()));
         }
-        match s.math_done.get(&key).cloned() {
-            Some(Ok(svg)) => {
-                if s.math_rasterizing.insert(raster_key) {
-                    return Decision::RasterizeInBg(svg);
-                }
-                return Decision::Done(MathStatus::Pending);
-            }
-            Some(Err(err)) => return Decision::Done(MathStatus::Failed(err)),
-            None => {}
+        let known = match s.math_done.get(&key).cloned() {
+            Some(Err(err)) => return Err(MathStatus::Failed(err)),
+            other => other.and_then(Result::ok),
+        };
+        if !s.math_rasterizing.insert(raster_key) {
+            return Err(MathStatus::Pending);
         }
-        if s.math_disk_loading.contains(&key)
-            || s.drawing.contains(&key)
-            || s.queue.iter().any(|j| j.key == key)
-        {
-            return Decision::Done(MathStatus::Pending);
-        }
-        if s.webview2_unavailable || webview2_disabled() {
-            return Decision::Done(MathStatus::Unavailable);
-        }
-        s.math_disk_loading.insert(key);
-        Decision::LoadDiskOrEnqueue
+        Ok(known)
     });
+    let known = match known {
+        Ok(known) => known,
+        Err(status) => return status,
+    };
 
-    match decision {
-        Decision::Done(status) => status,
-        Decision::RasterizeInBg(svg) => {
-            cx.spawn(async move |cx| {
-                let res = cx
-                    .background_executor()
-                    .spawn(async move { rasterize_math(&svg, font_px, color, scale) })
-                    .await;
-                ENGINE.with(|state| {
-                    let mut s = state.borrow_mut();
-                    s.math_rasterizing.remove(&raster_key);
-                    match res {
-                        Ok(img) => {
-                            if s.math_rasters.len() >= MAX_MATH_RASTERS {
-                                for (_, prev) in s.math_rasters.drain() {
-                                    image_cache::queue_drop_image(prev.cached.render_image.clone());
-                                }
-                            }
-                            s.math_rasters.insert(raster_key, Arc::new(img));
-                        }
-                        Err(err) => {
-                            s.insert_math(key, Err(err));
-                        }
-                    }
-                });
-                image_cache::notify_ui_refresh();
+    let tex_owned = tex.to_string();
+    cx.spawn(async move |cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                let svg = match known {
+                    Some(svg) => svg,
+                    None => Arc::new(render_math_svg(&tex_owned, display)?),
+                };
+                let img = rasterize_math(&svg, font_px, color, scale)?;
+                Ok::<_, String>((svg, img))
             })
-            .detach();
-            MathStatus::Pending
-        }
-        Decision::LoadDiskOrEnqueue => {
-            let tex_owned = tex.to_string();
-            cx.spawn(async move |cx| {
-                // 后台线程一次性完成磁盘缓存查询与 `resvg` 光栅化，彻底不阻塞 UI 线程
-                let disk_hit = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let svg = Arc::new(read_disk_math(key)?);
-                        let raster = rasterize_math(&svg, font_px, color, scale);
-                        Some((svg, raster))
-                    })
-                    .await;
-
-                if let Some((svg, raster)) = disk_hit {
-                    ENGINE.with(|state| {
-                        let mut s = state.borrow_mut();
-                        s.math_disk_loading.remove(&key);
-                        s.insert_math(key, Ok(svg));
-                        match raster {
-                            Ok(img) => {
-                                if s.math_rasters.len() >= MAX_MATH_RASTERS {
-                                    for (_, prev) in s.math_rasters.drain() {
-                                        image_cache::queue_drop_image(prev.cached.render_image.clone());
-                                    }
-                                }
-                                s.math_rasters.insert(raster_key, Arc::new(img));
-                            }
-                            Err(err) => s.insert_math(key, Err(err)),
-                        }
-                    });
-                    image_cache::notify_ui_refresh();
-                    return;
+            .await;
+        ENGINE.with(|state| {
+            let mut s = state.borrow_mut();
+            s.math_rasterizing.remove(&raster_key);
+            match res {
+                Ok((svg, img)) => {
+                    s.insert_math(key, Ok(svg));
+                    store_raster(&mut s, raster_key, img);
                 }
-
-                let should_spawn = ENGINE.with(|state| {
-                    let mut s = state.borrow_mut();
-                    s.math_disk_loading.remove(&key);
-                    if s.webview2_unavailable || webview2_disabled() {
-                        return false;
-                    }
-                    if s.math_done.contains_key(&key)
-                        || s.drawing.contains(&key)
-                        || s.queue.iter().any(|j| j.key == key)
-                    {
-                        return false;
-                    }
-                    s.enqueue(RenderJob {
-                        key,
-                        kind: JobKind::Math {
-                            tex: tex_owned,
-                            display,
-                        },
-                    })
-                });
-                if should_spawn {
-                    run_webview2_worker(cx).await;
-                }
-            })
-            .detach();
-            MathStatus::Pending
-        }
-    }
+                Err(err) => s.insert_math(key, Err(err)),
+            }
+        });
+        image_cache::notify_ui_refresh();
+    })
+    .detach();
+    MathStatus::Pending
 }
 
 fn hex_rgba(color: Hsla) -> [u8; 4] {
@@ -214,56 +224,31 @@ fn hex_rgba(color: Hsla) -> [u8; 4] {
     [b(c.r), b(c.g), b(c.b), b(c.a)]
 }
 
-/// 导出 HTML 用的公式 SVG：取已出过图的（内存或磁盘缓存），宽高换成 em、颜色留 currentColor 跟随网页文字；
-/// 行内公式按深度往下对齐基线。没出过图返回 None（导出里保留源码）。
+/// 导出 HTML/Word 用的公式 SVG：现排（任意线程可调），宽高换成 em、颜色留 currentColor 跟随网页文字；
+/// 行内公式按深度往下对齐基线。TeX 写错时返回 None（导出里保留源码）。
 pub fn math_svg_for_export(tex: &str, display: bool) -> Option<String> {
-    let tex = tex.trim();
-    let key = math_cache_key(tex, display);
-    let svg = ENGINE.with(|s| match s.borrow().math_done.get(&key) {
-        Some(Ok(svg)) => Some(svg.clone()),
-        _ => None,
-    });
-    let svg = match svg {
-        Some(svg) => svg,
-        None => Arc::new(read_disk_math(key)?),
-    };
-    let head_end = svg.svg.find('>')?;
-    let mut head = svg.svg[..head_end].to_string();
-    for name in ["width", "height", "style"] {
-        let needle = format!(" {name}=\"");
-        if let Some(at) = head.find(&needle) {
-            if let Some(len) = head[at + needle.len()..].find('"') {
-                head.replace_range(at..at + needle.len() + len + 1, "");
-            }
-        }
-    }
+    let svg = render_math_svg(tex.trim(), display).ok()?;
+    let body = &svg.svg[svg.svg.find('>')? + 1..];
     let em = |v: f32| format!("{:.3}em", v * MATH_SCALE);
-    head.push_str(&format!(" width=\"{}\" height=\"{}\"", em(svg.width_em), em(svg.height_em)));
-    if !display {
-        head.push_str(&format!(" style=\"vertical-align:-{}\"", em(svg.depth_em)));
-    }
-    Some(format!("{head}{}", &svg.svg[head_end..]))
+    let head = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{}\" width=\"{}\" height=\"{}\"",
+        root_attr(&svg.svg, "viewBox")?,
+        em(svg.width_em),
+        em(svg.height_em)
+    );
+    let style = if display {
+        String::new()
+    } else {
+        format!(" style=\"vertical-align:-{}\"", em(svg.depth_em))
+    };
+    Some(format!("{head}{style}>{body}"))
 }
 
-
-/// 驱动页一批公式的回答：JSON 数组，每项是 {svg} 或 {err}。
-pub(super) fn parse_math_batch(json: &str, n: usize) -> Vec<Result<MathSvg, String>> {
-    let items: Vec<serde_json::Value> = serde_json::from_str(json).unwrap_or_default();
-    (0..n)
-        .map(|i| match items.get(i) {
-            Some(item) => {
-                if let Some(svg) = item.get("svg").and_then(|v| v.as_str()) {
-                    math_svg_from(svg.to_string()).ok_or_else(|| "MathJax output has no size".to_string())
-                } else {
-                    Err(item
-                        .get("err")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("MathJax error")
-                        .to_string())
-                }
-            }
-            None => Err("MathJax returned too few results".to_string()),
-        })
-        .collect()
+/// 导出 Word 用的 MathML（Presentation MathML，供编译成原生 OMML）。TeX 写错，或 mathra 没有对应 MathML
+/// 写法（`\boxed`、`\cancel` 等给出 `<semantics>` 源码注解）时返回 None，交给内置 LaTeX → MathML 回退。
+pub fn math_mathml_for_export(tex: &str, display: bool) -> Option<String> {
+    convert(tex.trim(), display)
+        .ok()
+        .map(|out| out.mathml)
+        .filter(|mml| !mml.contains("<semantics"))
 }
-
