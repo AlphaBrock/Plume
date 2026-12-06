@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4" alt="支持 Windows 10 和 11">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="使用 Rust 和 GPUI 构建">
   <img src="https://img.shields.io/badge/installer-~14%20MB-2ea043" alt="安装包约 14 MB">
-  <img src="https://img.shields.io/badge/version-v0.4.1-6e7781" alt="版本 0.4.1">
+  <img src="https://img.shields.io/badge/version-v0.4.2-6e7781" alt="版本 0.4.2">
 </p>
 
 <p align="center">
@@ -88,7 +88,7 @@
 
 | 平台 | 安装包 | 系统要求 |
 | :--- | :--- | :--- |
-| **Windows**（x64 安装程序） | [Plume-Setup-0.4.1-x64.exe](https://github.com/AlphaBrock/Plume/releases/latest) | Windows 10 / 11 或 Windows Server 2016+ |
+| **Windows**（x64 安装程序） | [Plume-Setup-0.4.2-x64.exe](https://github.com/AlphaBrock/Plume/releases/latest) | Windows 10 / 11 或 Windows Server 2016+ |
 | **Windows**（热更新单文件） | [Plume.exe + SHA-256](https://github.com/AlphaBrock/Plume/releases/latest) | 供应用内无感热更新自动下载校验 |
 
 - 运行安装程序即可安装，支持可选注册资源管理器右键菜单（「使用 Plume 打开」）与 `.md` 文件关联；卸载不会删除你的 Markdown 文档。
@@ -186,6 +186,7 @@ Plume/
 
 ## 近期更新
 
+- **0.4.2**（12 月 6 日）：切换为纯 Rust 离线 `mermaid-svg` 与 `mathra` 引擎并通过 `memmap-fonts` 使 Mermaid 渲染提速约 120 倍，重构图片加载体验与原生大图灯箱，对齐 Typora 列表与子内容编辑体验，深度回收 GPU/堆内存与 6 秒可释放 `syntect`，加固重命名/删除/热更新场景崩溃恢复，将版本说明升级为设置内嵌子页，并新增基于 `vX.Y.Z` 标签的 GitHub Actions 自动发版流。
 - **0.4.1**（12 月 4 日）：全面覆盖 HTML 块与行内 CSS 配色（`<font>`、`<span style>`、`<dl>`、`<progress>`、`<meter>`、`<ruby>`、内联 `<svg>`）、双模式 `</` HTML 闭合标签自动补全、跨块 `<details>` 折叠渲染、外部修改即时热加载与冲突一键重载、相对路径文件与 `#标题` 锚点跳转、`<sub>` 长说明自动换行、侧边栏/快捷键抽屉去闪烁优化、版本说明弹窗重构以及 UTF-8 字符边界切片安全修复。
 - **0.4.0**（12 月 4 日）：新增 HTML 块所见即所得渲染、复杂 SVG 的 WebView2 2x 离屏光栅化、HTML 与 PDF 原生 H1–H6 目录书签、Word 完整 HTML 块导出、方案 A 无感热更新、58 种语言原版 SVG 图标、`#191A1C` 深色画布与 MicaAlt 同步、免重启实时缩放、窗口缩放视口锚定、全异步后台防卡顿优化、胶囊脚注升级、全块菜单上下插入以及双语多版本更新日志弹窗。
 - **0.3.1**（12 月 4 日）：首个独立桌面版本，包含所见即所得与源码双模式、可视化表格、离线 MathJax 与 Mermaid、多工作区主页、自动归档媒体库、HTML/PDF/Word 导出与 Windows 系统集成。

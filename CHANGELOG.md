@@ -4,6 +4,28 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.4.2] - 2026-12-06
+
+### Added
+
+- **Pure-Rust Offline Mermaid & LaTeX Math Engines**: Replaced the bundled WebView2 + Mermaid v11 / MathJax 3.2.2 pipelines with native pure-Rust `mermaid-svg` and `mathra` (embedded STIX Two Math subset with `mhchem`), removing `mermaid.min.js.zlib`, `mathjax-tex-svg-full.js.zlib`, and disk caches; HTML and Word (`.docx`) exports now typeset formulas directly on any thread without WebView2 preloading, leaving WebView2 exclusively for complex SVGs, inline video, and PDF printing.
+- **Overhauled Image UX & Lightbox Viewer**: Added `gpui-kit` Skeleton/Spinner/ShimmerText loading placeholders, an in-place spinning reload button with request deduplication and toast feedback, an icon-only copy button, and a native `gpui-kit` Dialog image zoom viewer.
+- **Typora-Style List & Sub-Content Editing**: Aligned list editing with Typora—`Backspace` at a list item start converts to aligned sub-content with ordered-list renumbering, `Enter` / double-`Enter` handles sub-content exits cleanly, `Tab`/`Shift+Tab` and `Ctrl+[/]` indent or outdent paragraphs, and sub-content list shortcuts maintain quote- and orphan-safe round-trip serialization.
+- **Settings Release Notes Sub-View & Automated CI Releases**: Redesigned Release Notes as a native Settings -> About sub-view backed by `CHANGELOG.md` and `CHANGELOG.zh-CN.md` as the single source of truth across `build.rs`, `Plume.iss`, and `build-installer.ps1`, and added a GitHub Actions workflow triggered strictly by `vX.Y.Z` tags to build Windows x64 installer/hot-update assets with SHA-256 verification and bilingual release notes.
+
+### Improved & Performance
+
+- **~120x Faster Mermaid Rendering & Editor Polish**: Enabled `resvg` `memmap-fonts` with shared system font memory maps for ~120x faster Mermaid rendering, placed the Mermaid source editor above the rendered diagram with last-preview fallback, and kept the top-left Home icon neutral on the homepage to match other top-bar icons.
+- **Deep GPU & Heap Memory Reclamation**: Lowered DirectX dedicated polychrome texture thresholds so column-width images allocate exact-sized textures and free immediately, decoded images at display column width (re-decoding full resolution only for copy/export), drained dropped GPU textures right after WYSIWYG frames and when switching to Home/Source mode, tightened image (32 MB), Mermaid (16 MB), and LRU math (512 entries / 16 MB) caches, bounded video metadata probing to a 2-worker pool, and added `PLUME_MEM_DIAG` diagnostics—eliminating 400 MB+ remote-image memory bloat.
+- **Unified Releasable Syntect & Lazy Font/WebView2 Lifecycle**: Disabled `gpui-kit`'s bundled `syntect` and redundant default syntaxes in favor of a single on-demand `Arc<SyntaxSet>` shared across WYSIWYG, Source mode, and HTML/PDF/DOCX exports that releases after 6 seconds idle or immediately when closing documents; bypassed `system_fontdb` for pure-path SVGs and `mathra` formulas, removed startup font pre-warming, and tightened complex-SVG WebView2 idle shutdown to 8 seconds.
+- **RichDoc Deduplication & Background Tab Hibernation**: Added 128-bit `RichBlock::content_fingerprint()` to replace full block clones in `BlockOrigin`, `MeasureKey`, and `stats_cache`, implemented `Arc` structural sharing in `UndoSnapshot`, and hibernated oldest clean background file tabs beyond 8 loaded tabs.
+
+### Fixed
+
+- Fixed crash-recovery drafts detaching or resurfacing as ghost documents across rename, move, delete, restart, and hot update: every tab's recovery entry (including background dirty tabs and case-only renames) is atomically relocated with old autosaves cancelled, deleted lazy tabs stay clean instead of becoming empty unsaved docs, startup restores all untitled drafts while skipping drafts owned by other running Plume instances, and hot-update handoffs carry untitled recovery slot IDs.
+- Fixed soft line breaks reflowing when clicking into or out of paragraphs by preserving line-break layout consistently across focused and unfocused states.
+- Fixed 27+ bugs across richtext/inline editing, the Find panel, HTML/DOCX/PDF export, Windows platform/updater/WebView2 lifecycle, file I/O, and workspace tab synchronization.
+
 ## [0.4.1] - 2026-12-04
 
 ### Added

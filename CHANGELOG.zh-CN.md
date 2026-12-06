@@ -4,6 +4,28 @@
 
 记录 Plume 每个正式版本的新增功能、体验与性能优化以及问题修复。
 
+## [0.4.2] - 2026-12-06
+
+### 新增功能
+
+- **纯 Rust 离线 Mermaid 与 LaTeX 公式引擎**：使用纯 Rust 的 `mermaid-svg` 与 `mathra`（内嵌 STIX Two Math 子集及 `mhchem`）替换原 WebView2 + Mermaid v11 / MathJax 3.2.2 方案，移除 `mermaid.min.js.zlib`、`mathjax-tex-svg-full.js.zlib` 与磁盘缓存；HTML 和 Word（`.docx`）导出支持在任意线程直接排版公式、无需 WebView2 预热，WebView2 仅保留用于复杂 SVG、内嵌视频与 PDF 打印。
+- **图片加载体验重构与原生大图灯箱**：引入 `gpui-kit` Skeleton/Spinner/ShimmerText 加载占位、带去重防抖与 Toast 反馈的原地旋转重载按钮、精简图标复制按钮，以及基于 `gpui-kit` Dialog 的原生图片缩放灯箱查看器。
+- **Typora 风格列表与子内容编辑体验**：对齐 Typora 列表交互——列表项行首按 `Backspace` 转为对齐子内容并自动重排有序列表编号，`Enter` / 双击 `Enter` 顺滑处理子内容换行与退出，支持 `Tab`/`Shift+Tab` 与 `Ctrl+[/]` 段落缩进/反缩进及子内容快捷列表，同时保证引用块与孤立项的往返序列化安全。
+- **内嵌版本说明子页与 CI 自动发布流**：将版本更新说明重构为「设置 -> 关于」内嵌子页，统一以 `CHANGELOG.md` / `CHANGELOG.zh-CN.md` 作为 `build.rs`、`Plume.iss` 与 `build-installer.ps1` 的单一版本与日志来源；新增仅由 `vX.Y.Z` 标签触发的 GitHub Actions 发布流，自动构建 Windows x64 安装包与热更新单文件、生成 SHA-256 校验并提取中英文 Release 说明。
+
+### 体验与性能优化
+
+- **Mermaid 渲染提速约 120 倍与界面打磨**：启用 `resvg` `memmap-fonts` 共享系统字体内存映射使 Mermaid 渲染提速约 120 倍；将 Mermaid 源码编辑区移至预览图上方并支持保留上一次成功预览回退；主页左上角 Home 图标改为中性样式以与顶栏图标统一。
+- **GPU 与堆内存深度回收**：下调 DirectX 独立彩色纹理阈值使正文列宽图片分配精确尺寸并即时释放，图片按展示列宽解码（仅复制/导出时按原图全分辨率解码），在 WYSIWYG 渲染帧后及切回主页/源码模式时及时回收废弃与常驻 GPU 纹理；收紧图片（32 MB）、Mermaid（16 MB）与公式 LRU（512 项 / 16 MB）缓存上限，将视频元数据探测限制为 2 线程工作池，并新增 `PLUME_MEM_DIAG` 内存诊断，彻底消除 400 MB+ 远程图片内存膨胀。
+- **统一可释放语法高亮与按需字体/WebView2 生命周期**：禁用 `gpui-kit` 内置 `syntect` 与冗余语法集，改为 WYSIWYG、源码视图与 HTML/PDF/DOCX 导出共享单实例按需 `Arc<SyntaxSet>`，空闲 6 秒或关闭文档时即时释放；纯路径 SVG 与 `mathra` 公式跳过 `system_fontdb`，移除启动字体预热，并将复杂 SVG WebView2 空闲退出收紧至 8 秒。
+- **RichDoc 内存去重与后台标签休眠**：以 128 位 `RichBlock::content_fingerprint()` 替代 `BlockOrigin`、`MeasureKey` 与 `stats_cache` 中的整块克隆，在 `UndoSnapshot` 中引入 `Arc` 结构共享，并在已加载标签超过 8 个时自动休眠最久未访问的干净后台文件标签。
+
+### 问题修复
+
+- 修复重命名、移动、删除、重启及热更新场景下崩溃恢复草稿脱离标签或出现幽灵恢复文档的问题：对所有标签（含后台未保存标签与仅改大小写重命名）原子迁移恢复键并取消旧键定时保存，已删除的延迟加载标签不再变成空白未保存文档，启动时恢复全部未命名草稿并跳过其他运行中 Plume 实例持有的草稿，热更新交接快照同步携带未命名恢复槽位 ID。
+- 修复点击进入或离开段落时软换行重新折行的问题，保证聚焦与非聚焦态换行排版一致。
+- 修复富文本/行内编辑、查找面板、HTML/DOCX/PDF 导出、Windows 平台/热更新/WebView2 生命周期、文件 I/O 及工作区标签同步中的 27+ 处问题。
+
 ## [0.4.1] - 2026-12-04
 
 ### 新增功能
