@@ -1,0 +1,258 @@
+name: Build and Release Plume
+
+on:
+  push:
+    tags:
+      # 仅允许推送形如 vX.Y.Z 的语义化正式版本标签触发（排除四段版本号、预发布后缀与构建元数据）
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+      - '!v*.*.*.*'
+      - '!v*-*'
+      - '!v*+*'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate Tag & Changelog
+    runs-on: ubuntu-latest
+    outputs:
+      valid: ${{ steps.check_tag.outputs.valid }}
+      version: ${{ steps.check_tag.outputs.version }}
+      tag: ${{ steps.check_tag.outputs.tag }}
+
+    steps:
+      - name: Validate Tag Format (vX.Y.Z)
+        id: check_tag
+        shell: bash
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" == refs/tags/* && "${TAG_NAME}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+            echo "valid=true" >> "${GITHUB_OUTPUT}"
+            echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+            echo "tag=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
+            echo "Validated release tag: ${TAG_NAME} (version=${VERSION})"
+          else
+            echo "valid=false" >> "${GITHUB_OUTPUT}"
+            echo "Skipping build & release: ref '${GITHUB_REF}' does not strictly match git tag vX.Y.Z."
+          fi
+
+      - name: Checkout Code
+        if: steps.check_tag.outputs.valid == 'true'
+        uses: actions/checkout@v4
+
+      - name: Validate Bilingual Changelog
+        if: steps.check_tag.outputs.valid == 'true'
+        shell: bash
+        run: |
+          python3 scripts/render_release_notes.py \
+            --version "${{ steps.check_tag.outputs.version }}" \
+            --changelog-zh CHANGELOG.zh-CN.md \
+            --changelog-en CHANGELOG.md \
+            --require-latest \
+            --output /tmp/release-notes-check.md
+
+  build:
+    name: Build on ${{ matrix.os_name }}
+    needs: [validate]
+    if: needs.validate.outputs.valid == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Windows x64（当前正式支持的发行平台；后续扩展架构或平台可在此追加 matrix 项）
+          - os_name: Windows-x64
+            runner: windows-latest
+            asset_arch: x64
+
+    env:
+      BUILD_VERSION: ${{ needs.validate.outputs.version }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Rust Toolchain
+        shell: pwsh
+        run: |
+          # 自动遵循仓库根目录 rust-toolchain.toml 固定的工具链版本
+          rustup show active-toolchain
+          rustc -vV
+          cargo --version
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve Windows SDK fxc.exe
+        if: startsWith(matrix.os_name, 'Windows')
+        shell: pwsh
+        run: |
+          # gpui-pre-windows Release 编译需要 fxc.exe 预编译 HLSL 着色器；
+          # 显式定位真实存在 fxc.exe 的最新 Windows SDK 目录，避免多 SDK 环境误选空目录
+          $fxc = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+            Where-Object { (Split-Path (Split-Path $_.DirectoryName -Parent) -Leaf) -match '^\d+(\.\d+)+$' } |
+            Sort-Object { [version](Split-Path (Split-Path $_.DirectoryName -Parent) -Leaf) } -Descending |
+            Select-Object -First 1
+
+          if ($fxc) {
+            "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+            Write-Host "Resolved GPUI_FXC_PATH=$($fxc.FullName)"
+          } else {
+            Write-Warning "fxc.exe not found under Windows Kits\10\bin\*\x64; falling back to build.rs auto-detection"
+          }
+
+      - name: Ensure Inno Setup (>= 6.5.0)
+        if: startsWith(matrix.os_name, 'Windows')
+        shell: pwsh
+        run: |
+          # installer/inno/ChineseSimplified.isl 要求 Inno Setup 6.5.0+（或 Inno Setup 7）
+          function Find-ValidInnoSetup {
+            $candidates = @(
+              "C:\Program Files\Inno Setup 7\ISCC.exe",
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe",
+              (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
+            ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
+
+            foreach ($candidate in $candidates) {
+              $defaultIsl = Join-Path (Split-Path -Parent $candidate) "Default.isl"
+              if (Test-Path -LiteralPath $defaultIsl) {
+                $header = Get-Content -LiteralPath $defaultIsl -TotalCount 1
+                Write-Host "Found Inno Setup: $candidate ($header)"
+                if ($header -match 'Inno Setup version (\d+\.\d+\.\d+)' -and ([version]$Matches[1] -ge [version]'6.5.0')) {
+                  return $candidate
+                }
+              }
+            }
+            return $null
+          }
+
+          $validIscc = Find-ValidInnoSetup
+          if (-not $validIscc) {
+            Write-Host "Installing or upgrading Inno Setup via Chocolatey..."
+            choco upgrade innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install/upgrade Inno Setup (exit code $LASTEXITCODE)"
+            }
+            $validIscc = Find-ValidInnoSetup
+            if (-not $validIscc) {
+              throw "Inno Setup >= 6.5.0 not found even after Chocolatey upgrade"
+            }
+          }
+
+          # 将校验通过的 ISCC.exe 目录置顶到 GITHUB_PATH，确保 build-installer.ps1 优先选用该版本
+          $isccDir = Split-Path -Parent $validIscc
+          $isccDir >> $env:GITHUB_PATH
+          Write-Host "Selected Inno Setup: $validIscc"
+
+      - name: Build Release Binary and Windows Installer
+        if: startsWith(matrix.os_name, 'Windows')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .\scripts\build-installer.ps1 -NoSyncDocs
+
+      - name: Verify Packages and Generate Checksums
+        if: startsWith(matrix.os_name, 'Windows')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:BUILD_VERSION
+          $arch = "${{ matrix.asset_arch }}"
+          $distDir = Join-Path $env:GITHUB_WORKSPACE "dist"
+          $setupName = "Plume-Setup-$ver-$arch.exe"
+          $setupPath = Join-Path $distDir $setupName
+          $exePath = Join-Path $distDir "Plume.exe"
+          $exeShaPath = Join-Path $distDir "Plume.exe.sha256"
+          $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
+
+          foreach ($path in @($setupPath, $exePath, $exeShaPath)) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Required build output not found: $path"
+            }
+            if ((Get-Item -LiteralPath $path).Length -le 0) {
+              throw "Required build output is empty: $path"
+            }
+          }
+
+          # 校验二进制与安装包内嵌 ProductVersion 与目标标签版本一致
+          $exeProductVer = ([string](Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion).Trim()
+          if ($exeProductVer -ne $ver) {
+            throw "Plume.exe ProductVersion mismatch: expected '$ver', got '$exeProductVer'"
+          }
+          $setupProductVer = ([string](Get-Item -LiteralPath $setupPath).VersionInfo.ProductVersion).Trim()
+          if ($setupProductVer -ne $ver) {
+            throw "$setupName ProductVersion mismatch: expected '$ver', got '$setupProductVer'"
+          }
+
+          # 校验 Plume.exe.sha256 并生成汇总 SHA256SUMS.txt（供安装器校验与热更新回退）
+          $exeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $recordedSha = (Get-Content -LiteralPath $exeShaPath -Raw).Trim()
+          if ($recordedSha -ne "$exeHash  Plume.exe") {
+            throw "Plume.exe.sha256 content mismatch: got '$recordedSha'"
+          }
+
+          $setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsContent = "$setupHash  $setupName`n$exeHash  Plume.exe`n"
+          [System.IO.File]::WriteAllText($sumsPath, $sumsContent, [System.Text.UTF8Encoding]::new($false))
+
+          Write-Host "Verified release artifacts for v${ver}:"
+          Get-Item -LiteralPath $setupPath, $exePath, $exeShaPath, $sumsPath |
+            Select-Object Name, Length |
+            Format-Table -AutoSize
+          Write-Host "SHA256SUMS.txt:`n$sumsContent"
+
+      - name: Upload Build Artifacts
+        if: startsWith(matrix.os_name, 'Windows')
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.os_name }}
+          path: |
+            dist/Plume-Setup-${{ env.BUILD_VERSION }}-${{ matrix.asset_arch }}.exe
+            dist/Plume.exe
+            dist/Plume.exe.sha256
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    if: success() && needs.validate.outputs.valid == 'true' && startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Generate Bilingual Release Notes
+        shell: bash
+        run: |
+          python3 scripts/render_release_notes.py \
+            --version "${{ needs.validate.outputs.version }}" \
+            --changelog-zh CHANGELOG.zh-CN.md \
+            --changelog-en CHANGELOG.md \
+            --require-latest \
+            --output release-notes.md
+          cat release-notes.md
+
+      - name: Download All Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          body_path: release-notes.md
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
