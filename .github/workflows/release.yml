@@ -3,11 +3,10 @@ name: Build and Release Plume
 on:
   push:
     tags:
-      # 仅允许推送形如 vX.Y.Z 的语义化正式版本标签触发（排除四段版本号、预发布后缀与构建元数据）
+      # 仅允许推送形如 vX.Y.Z 的语义化正式版本标签触发（排除四段版本号与预发布后缀，其余由 validate 阶段严格正则兜底）
       - 'v[0-9]*.[0-9]*.[0-9]*'
       - '!v*.*.*.*'
       - '!v*-*'
-      - '!v*+*'
 
 permissions:
   contents: read
