@@ -135,10 +135,17 @@ async function plumeRasterSvg(id, svgBase64, maxW, scale) {
     }
     const vbAttr = (root.getAttribute('viewBox') || '').trim();
     const vb = vbAttr ? vbAttr.split(/[\s,]+/).map(Number) : [];
-    let rawW = parseFloat(root.getAttribute('width') || '0');
-    let rawH = parseFloat(root.getAttribute('height') || '0');
-    if (!(rawW > 0) && vb.length >= 4 && vb[2] > 0) rawW = vb[2];
-    if (!(rawH > 0) && vb.length >= 4 && vb[3] > 0) rawH = vb[3];
+    const parseAbsDim = (v) => {
+      if (!v) return 0;
+      const t = v.trim();
+      if (!t || t.endsWith('%')) return 0;
+      const n = parseFloat(t);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    let rawW = parseAbsDim(root.getAttribute('width'));
+    let rawH = parseAbsDim(root.getAttribute('height'));
+    if (!(rawW > 0) && vb.length >= 4 && Number.isFinite(vb[2]) && vb[2] > 0) rawW = vb[2];
+    if (!(rawH > 0) && vb.length >= 4 && Number.isFinite(vb[3]) && vb[3] > 0) rawH = vb[3];
     if (!(rawW > 0 && rawH > 0)) {
       rawW = 800;
       rawH = 500;
@@ -149,8 +156,10 @@ async function plumeRasterSvg(id, svgBase64, maxW, scale) {
     const fit = rawW > maxW ? (maxW / rawW) : 1.0;
     const logicalW = Math.max(1, rawW * fit);
     const logicalH = Math.max(1, rawH * fit);
-    const pxW = Math.max(1, Math.min(3200, Math.round(logicalW * scale)));
-    const pxH = Math.max(1, Math.min(3200, Math.round(logicalH * scale)));
+    // 等比约束最大边长 3200px，避免超长/超宽 SVG 单轴截断变形
+    const effScale = Math.max(0.01, Math.min(scale, 3200 / logicalW, 3200 / logicalH));
+    const pxW = Math.max(1, Math.min(3200, Math.round(logicalW * effScale)));
+    const pxH = Math.max(1, Math.min(3200, Math.round(logicalH * effScale)));
     root.setAttribute('width', String(pxW));
     root.setAttribute('height', String(pxH));
     const serialized = new XMLSerializer().serializeToString(root);

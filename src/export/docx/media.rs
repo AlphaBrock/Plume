@@ -198,7 +198,7 @@ impl MediaRegistry {
                 blip,
                 "<a:blip r:embed=\"{blip_rid}\">\
                  <a:extLst>\
-                 <a:ext uri=\"{{28A0092B-C50C-407E-A947-70E740481C1C}}\">\
+                 <a:ext uri=\"{{96DAC541-7B7A-43D3-8B79-37D633B846F1}}\">\
                  <asvg:svgBlip r:embed=\"{s_rid}\"/>\
                  </a:ext>\
                  </a:extLst>\

@@ -541,6 +541,11 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
+                "[" | "]" => {
+                    self.handle_wysiwyg_indent(key == "[", cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 "0" | "1" | "2" | "3" | "4" | "5" | "6" => {
                     let level = key.parse::<u8>().unwrap_or(0);
                     let idx = self.current_block_index();

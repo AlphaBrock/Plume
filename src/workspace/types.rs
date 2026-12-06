@@ -574,6 +574,7 @@ pub(super) fn block_has_async_content(block: &RichBlock) -> bool {
             contains_ascii_ci(html, "<img")
                 || contains_ascii_ci(html, "<picture")
                 || contains_ascii_ci(html, "<source")
+                || contains_ascii_ci(html, "<svg")
         }
         RichBlock::Table { headers, rows, .. } => {
             headers.iter().chain(rows.iter().flatten()).any(text_async)
@@ -616,9 +617,15 @@ pub(super) fn estimate_block_height(block: &RichBlock, line_height: f32) -> f32 
             if block.rich_text().is_some_and(has_img) {
                 return 340.0;
             }
-            // 用字节长度粗估字符数（零解析），避免冷启动或改窗宽时触发全文档 to_mdast
-            let est_chars = block.rich_text().map_or(1, |rt| (rt.src().len() / 2).max(1));
-            10.0 + (est_chars as f32 / 40.0).ceil().max(1.0) * line_height
+            // 用字节长度与显式换行粗估行数（零解析），避免冷启动或改窗宽时触发全文档 to_mdast
+            let est_lines = block.rich_text().map_or(1.0f32, |rt| {
+                rt.src()
+                    .split('\n')
+                    .map(|line| ((line.len() / 2).max(1) as f32 / 40.0).ceil().max(1.0))
+                    .sum::<f32>()
+                    .max(1.0)
+            });
+            10.0 + est_lines * line_height
         }
     }
 }
@@ -639,12 +646,19 @@ pub(super) fn quote_edges(doc: &RichDoc, i: usize) -> (bool, bool) {
     (i > 0 && !quoted(i - 1), i + 1 < doc.blocks.len() && !quoted(i + 1))
 }
 
-/// 第 `i` 块在文档流里的上下外边距：块本身的边距，加上进出引用的空白
+/// 第 `i` 块在文档流里的上下外边距：块本身的边距，加上列表子内容紧贴排布与进出引用的空白
 pub(super) fn flow_margins(doc: &RichDoc, i: usize) -> (f32, f32) {
     let Some(block) = doc.blocks.get(i) else {
         return (0.0, 0.0);
     };
-    let (mut mt, mut mb) = block_margins(block);
+    let (mut mt, mut mb) = if matches!(block, RichBlock::Paragraph { .. })
+        && matches!(doc.nest_of(i).last(), Some(Ctn::Item(_)))
+    {
+        // 列表项下的子内容段落：比顶层正文段落更紧凑，视觉上归属父列表项（与 Typora 列表子段一致）
+        (2.0, 4.0)
+    } else {
+        block_margins(block)
+    };
     let (first, last) = quote_edges(doc, i);
     if first {
         mt += QUOTE_EDGE;

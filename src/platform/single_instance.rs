@@ -95,26 +95,28 @@ pub fn spawn_listener() -> mpsc::UnboundedReceiver<Vec<PathBuf>> {
     let name_str = pipe_name();
     thread::spawn(move || {
         let name = HSTRING::from(name_str);
+        // 在循环外创建并持续复用命名管道实例，消除每次连接后销毁/重建之间的空窗期（避免并发打开误报 FILE_NOT_FOUND）
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                &name,
+                PIPE_ACCESS_INBOUND,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                8,
+                PIPE_BUFFER,
+                PIPE_BUFFER,
+                0,
+                None,
+            )
+        };
+        if pipe == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let guard = HandleGuard(pipe);
         loop {
-            let pipe = unsafe {
-                CreateNamedPipeW(
-                    &name,
-                    PIPE_ACCESS_INBOUND,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                    8,
-                    PIPE_BUFFER,
-                    PIPE_BUFFER,
-                    0,
-                    None,
-                )
-            };
-            if pipe == INVALID_HANDLE_VALUE {
-                break;
-            }
-            let guard = HandleGuard(pipe);
             let connected = unsafe { ConnectNamedPipe(guard.0, None) }.is_ok()
                 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
             if !connected {
+                let _ = unsafe { DisconnectNamedPipe(guard.0) };
                 continue;
             }
 

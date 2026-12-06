@@ -84,6 +84,20 @@ pub fn format_duration(secs: f32) -> String {
     }
 }
 
+/// 清空视频封面图内存缓存并登记释放 GPU 纹理（关闭最后文档回主页时调用）。
+pub fn clear_memory_cache() {
+    if let Ok(mut map) = meta_store().lock() {
+        for (_, prev) in map.drain() {
+            if let MetaEntry::Ready(meta) = prev {
+                if let Some(poster) = &meta.poster {
+                    image_cache::queue_drop_image(poster.render_image.clone());
+                }
+            }
+        }
+        map.shrink_to_fit();
+    }
+}
+
 /// 获取指定视频的封面图与元信息；若尚未加载则在后台线程异步提取并唤醒 UI 重绘。
 pub fn get_video_meta(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<VideoMeta>> {
     let key = cache_key(raw_uri, base_dir);
@@ -117,7 +131,11 @@ pub fn get_video_meta(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<Vide
         let local_path = resolve_local_video_path(&raw_owned, base_owned.as_deref());
         let meta = Arc::new(load_or_extract_meta(&key_owned, local_path.as_deref()));
         if let Ok(mut map) = meta_store().lock() {
-            map.insert(key_owned, MetaEntry::Ready(meta));
+            if let Some(MetaEntry::Ready(prev)) = map.insert(key_owned, MetaEntry::Ready(meta)) {
+                if let Some(poster) = &prev.poster {
+                    image_cache::queue_drop_image(poster.render_image.clone());
+                }
+            }
         }
         image_cache::notify_ui_refresh();
     });

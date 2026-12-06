@@ -3,6 +3,12 @@
 use super::*;
 use std::ops::Range;
 
+/// 仅当文本中每个字符转为小写后的 UTF-8 字节总长均与原字符一致时，小写串字节偏移才严格等于原串字节偏移。
+fn lowercase_preserves_byte_offsets(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_ascii() || c.to_lowercase().map(char::len_utf8).sum::<usize>() == c.len_utf8())
+}
+
 impl RichDoc {
     /// 在表格末尾加一行（最后一行按回车时用）。
     pub fn table_add_row(&mut self, block_index: usize) {
@@ -374,18 +380,20 @@ impl RichDoc {
             let block_index = addr.block_index();
             let text = self.leaf_rendered_text(addr);
             let lower = text.to_lowercase();
-            // 仅当大小写转换不改变字节长度时直接映射（中英文 ASCII 均成立），否则按字符回退
-            if lower.len() == text.len() {
+            // 逐字符确认大小写转换不改变任何单字符 UTF-8 字节长，避免增短抵消（如 `İ` + `ẞ`）导致总长相等但内部偏移错位 panic
+            if lowercase_preserves_byte_offsets(&text) {
                 let mut from = 0usize;
                 while let Some(rel) = lower[from..].find(&q) {
                     let start = from + rel;
                     let end = start + q.len();
-                    hits.push(SearchHit {
-                        block_index,
-                        leaf_key,
-                        addr,
-                        byte_range: start..end,
-                    });
+                    if text.is_char_boundary(start) && text.is_char_boundary(end) {
+                        hits.push(SearchHit {
+                            block_index,
+                            leaf_key,
+                            addr,
+                            byte_range: start..end,
+                        });
+                    }
                     from = end;
                 }
             } else if lower.contains(&q) {
@@ -411,7 +419,9 @@ impl RichDoc {
             .filter(|hit| {
                 // 大小写转换会改变字节长度的文字无法精确定位，search 给的是整段范围，不替换
                 let text = self.leaf_rendered_text(hit.addr);
-                text.to_lowercase().len() == text.len()
+                lowercase_preserves_byte_offsets(&text)
+                    && text.is_char_boundary(hit.byte_range.start)
+                    && text.is_char_boundary(hit.byte_range.end)
             })
             .collect();
         if hits.is_empty() {
@@ -434,22 +444,9 @@ impl RichDoc {
             }
         }
         self.dirty = true;
+        self.bump_revision();
+        self.refresh_defs();
         hits.len()
-    }
-
-    /// 源码模式下的全部替换：用户看到的就是 Markdown 原文，直接替换原文。
-    pub fn replace_all_in_source(&mut self, query: &str, replacement: &str) -> usize {
-        if query.is_empty() {
-            return 0;
-        }
-        let raw = self.to_markdown();
-        let count = raw.matches(query).count();
-        if count == 0 {
-            return 0;
-        }
-        let replaced = raw.replace(query, replacement);
-        self.replace_from_markdown(&replaced);
-        count
     }
 
     /// 供 `editor_host` 渲染用的 `Vec<(block_index, BlockNode)>`（不含 Mermaid 特殊块）。
@@ -464,24 +461,44 @@ impl RichDoc {
     }
 
     /// 有序列表各项显示的编号：第一项用自己的编号，后面依次加一（和 CommonMark 一样），
-    /// 中间插入、删除一项后编号自动接上，文件里的编号不用改写。
+    /// 中间插入、删除一项或包含续行子内容后编号自动接上，且不同引用容器/更深子列表之间互不串号。
     pub fn display_numbers(&self) -> HashMap<usize, u32> {
         let mut out = HashMap::new();
-        let mut counters: HashMap<u8, u32> = HashMap::new();
+        // (外层容器路径, 列表缩进层级, 当前编号)
+        let mut open: Vec<(Vec<Ctn>, u8, u32)> = Vec::new();
         for (i, b) in self.blocks.iter().enumerate() {
-            let continuation = self.nest_of(i).iter().any(|c| matches!(c, Ctn::Item(_)));
-            match b {
-                RichBlock::OrderedListItem { indent, number, .. } => {
-                    let n = counters.get(indent).map_or(*number, |prev| prev + 1);
-                    counters.retain(|l, _| *l <= *indent);
-                    counters.insert(*indent, n);
-                    out.insert(i, n);
+            let path = self.nest_of(i);
+            let is_ordered = matches!(b, RichBlock::OrderedListItem { .. });
+            let list_indent = b.list_indent();
+            while let Some((scope, level, _)) = open.last() {
+                let stays = if let Some(bl) = list_indent {
+                    if path == scope.as_slice() {
+                        bl > *level || (bl == *level && is_ordered)
+                    } else {
+                        path.starts_with(scope)
+                            && matches!(path.get(scope.len()), Some(Ctn::Item(l)) if *l >= *level)
+                    }
+                } else {
+                    path.starts_with(scope)
+                        && matches!(path.get(scope.len()), Some(Ctn::Item(l)) if *l >= *level)
+                };
+                if stays {
+                    break;
                 }
-                RichBlock::BulletListItem { indent, .. } | RichBlock::TaskListItem { indent, .. } => {
-                    counters.retain(|l, _| *l < *indent);
-                }
-                _ if continuation => {}
-                _ => counters.clear(),
+                open.pop();
+            }
+            if let RichBlock::OrderedListItem { indent, number, .. } = b {
+                let n = match open.last_mut() {
+                    Some((scope, level, count)) if scope.as_slice() == path && *level == *indent => {
+                        *count = count.saturating_add(1);
+                        *count
+                    }
+                    _ => {
+                        open.push((path.to_vec(), *indent, *number));
+                        *number
+                    }
+                };
+                out.insert(i, n);
             }
         }
         out

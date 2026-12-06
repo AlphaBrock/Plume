@@ -516,6 +516,7 @@ impl<'a> DocxBuilder<'a> {
             self.next_ordered_num_id += 1;
             self.ordered_lists.push(OrderedListDef {
                 num_id: id,
+                ilvl: level.min(8),
                 start: list.start.unwrap_or(1),
             });
             id
@@ -1408,59 +1409,48 @@ impl<'a> DocxBuilder<'a> {
 
     fn apply_inline_html(&mut self, raw: &str, style: &mut RunStyle, out: &mut String) {
         let trimmed = raw.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("<br") {
-            out.push_str("<w:r><w:br/></w:r>");
-        } else if lower.starts_with("<img") {
-            if let Some(src) = extract_html_attr(trimmed, "src") {
-                let alt = extract_html_attr(trimmed, "alt").unwrap_or_default();
-                let want_px = html_img_width(trimmed, self.image_max_px);
-                self.emit_inline_image(&src, &alt, want_px, out);
+        let Some((is_close, tag)) = parse_inline_html_tag(trimmed) else {
+            return;
+        };
+        match (is_close, tag.as_str()) {
+            (false, "br") => out.push_str("<w:r><w:br/></w:r>"),
+            (false, "img") => {
+                if let Some(src) = extract_html_attr(trimmed, "src") {
+                    let alt = extract_html_attr(trimmed, "alt").unwrap_or_default();
+                    let want_px = html_img_width(trimmed, self.image_max_px);
+                    self.emit_inline_image(&src, &alt, want_px, out);
+                }
             }
-        } else if lower.starts_with("<u") && !lower.starts_with("</") {
-            style.underline = true;
-        } else if lower.starts_with("</u") {
-            style.underline = false;
-        } else if (lower.starts_with("<b") || lower.starts_with("<strong")) && !lower.starts_with("</") {
-            style.bold = true;
-        } else if lower.starts_with("</b") || lower.starts_with("</strong") {
-            style.bold = false;
-        } else if (lower.starts_with("<i") || lower.starts_with("<em")) && !lower.starts_with("</") {
-            style.italic = true;
-        } else if lower.starts_with("</i") || lower.starts_with("</em") {
-            style.italic = false;
-        } else if (lower.starts_with("<s") || lower.starts_with("<del")) && !lower.starts_with("<sub") && !lower.starts_with("<sup") && !lower.starts_with("</") {
-            style.strike = true;
-        } else if (lower.starts_with("</s") || lower.starts_with("</del")) && !lower.starts_with("</sub") && !lower.starts_with("</sup") {
-            style.strike = false;
-        } else if lower.starts_with("<sup") {
-            style.sup = true;
-        } else if lower.starts_with("</sup") {
-            style.sup = false;
-        } else if lower.starts_with("<sub") {
-            style.sub = true;
-        } else if lower.starts_with("</sub") {
-            style.sub = false;
-        } else if lower.starts_with("<mark") {
-            style.highlight_bg = Some("FEF08A");
-        } else if lower.starts_with("</mark") {
-            style.highlight_bg = None;
-        } else if lower.starts_with("<kbd") {
-            style.kbd = true;
-        } else if lower.starts_with("</kbd") {
-            style.kbd = false;
-        } else if (lower.starts_with("<font") || lower.starts_with("<span")) && !lower.starts_with("</") {
-            let tag_name = if lower.starts_with("<font") { "font" } else { "span" };
-            let parsed = html_ast::parse_inline_open_tag_style(tag_name, trimmed);
-            if parsed.bold { style.bold = true; }
-            if parsed.italic { style.italic = true; }
-            if parsed.underline { style.underline = true; }
-            if parsed.strike { style.strike = true; }
-            if let Some(c) = parsed.color { style.custom_color = Some(c); }
-            if let Some(bg) = parsed.bg_color { style.custom_bg = Some(bg); }
-        } else if lower.starts_with("</font") || lower.starts_with("</span") {
-            style.custom_color = None;
-            style.custom_bg = None;
+            (false, "u" | "ins") => style.underline = true,
+            (true, "u" | "ins") => style.underline = false,
+            (false, "b" | "strong") => style.bold = true,
+            (true, "b" | "strong") => style.bold = false,
+            (false, "i" | "em") => style.italic = true,
+            (true, "i" | "em") => style.italic = false,
+            (false, "s" | "del" | "strike") => style.strike = true,
+            (true, "s" | "del" | "strike") => style.strike = false,
+            (false, "sup") => style.sup = true,
+            (true, "sup") => style.sup = false,
+            (false, "sub") => style.sub = true,
+            (true, "sub") => style.sub = false,
+            (false, "mark") => style.highlight_bg = Some("FEF08A"),
+            (true, "mark") => style.highlight_bg = None,
+            (false, "kbd") => style.kbd = true,
+            (true, "kbd") => style.kbd = false,
+            (false, "font" | "span") => {
+                let parsed = html_ast::parse_inline_open_tag_style(&tag, trimmed);
+                if parsed.bold { style.bold = true; }
+                if parsed.italic { style.italic = true; }
+                if parsed.underline { style.underline = true; }
+                if parsed.strike { style.strike = true; }
+                if let Some(c) = parsed.color { style.custom_color = Some(c); }
+                if let Some(bg) = parsed.bg_color { style.custom_bg = Some(bg); }
+            }
+            (true, "font" | "span") => {
+                style.custom_color = None;
+                style.custom_bg = None;
+            }
+            _ => {}
         }
     }
 
@@ -1591,7 +1581,20 @@ impl<'a> DocxBuilder<'a> {
                         }
                         self.emit_inlines(&p.children, RunStyle::default(), &mut fn_xml);
                         fn_xml.push_str("</w:p>");
+                    } else {
+                        if first {
+                            first = false;
+                            fn_xml.push_str(
+                                "<w:p><w:pPr><w:pStyle w:val=\"FootnoteText\"/></w:pPr><w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteRef/></w:r></w:p>",
+                            );
+                        }
+                        self.emit_blocks(std::slice::from_ref(n), &mut fn_xml, None, false, None);
                     }
+                }
+                if fn_xml.is_empty() {
+                    fn_xml.push_str(
+                        "<w:p><w:pPr><w:pStyle w:val=\"FootnoteText\"/></w:pPr><w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteRef/></w:r></w:p>",
+                    );
                 }
             }
             self.in_footnote = prev_in_fn;
@@ -1606,6 +1609,26 @@ impl<'a> DocxBuilder<'a> {
             "<w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteReference w:id=\"{id}\"/></w:r>"
         );
     }
+}
+
+fn parse_inline_html_tag(raw: &str) -> Option<(bool, String)> {
+    let rest = raw.strip_prefix('<')?;
+    let (is_close, after) = match rest.strip_prefix('/') {
+        Some(r) => (true, r.trim_start()),
+        None => (false, rest.trim_start()),
+    };
+    let name_len = after
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .count();
+    if name_len == 0 {
+        return None;
+    }
+    let next = after.as_bytes().get(name_len).copied();
+    if !matches!(next, None | Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+        return None;
+    }
+    Some((is_close, after[..name_len].to_ascii_lowercase()))
 }
 
 fn html_align_jc(align: HtmlAlign) -> &'static str {

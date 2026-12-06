@@ -140,8 +140,16 @@ impl MarkdownWorkspace {
             self.doc.move_block_down(idx)
         };
         if let Some(new_idx) = moved {
-            let addr = LeafAddr::Block(new_idx);
+            // 移动表格/不可编辑块时定位到目标块内首个合法叶子，避免光标落到无效 Block 地址
+            let addr = self
+                .doc
+                .ordered_leaves()
+                .into_iter()
+                .map(|(_, a)| a)
+                .find(|a| a.block_index() == new_idx)
+                .unwrap_or(LeafAddr::Block(new_idx));
             self.place_caret(addr, Caret::new(0), false);
+            self.clamp_cursor_after_doc_change();
             window.focus(&self.focus_handle, cx);
             self.schedule_caret_reveal(window, cx);
             cx.notify();
@@ -245,11 +253,12 @@ impl MarkdownWorkspace {
     ) {
         if self.mode != EditorViewMode::Wysiwyg {
             let sample = Self::locale(cx).text("alert_sample");
-            let prefix = emoji
-                .as_deref()
-                .map(|em| format!("{em} "))
-                .unwrap_or_default();
-            self.insert_source_snippet(&format!("\n> [!TIP]\n> {prefix}{sample}\n"), window, cx);
+            let tag = kind.label();
+            let header = match emoji.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+                Some(em) => format!("> [!{tag}] {em}"),
+                None => format!("> [!{tag}]"),
+            };
+            self.insert_source_snippet(&format!("\n{header}\n> {sample}\n"), window, cx);
             return;
         }
         let prev_origin = self

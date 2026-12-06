@@ -183,8 +183,9 @@ struct UndoSnapshot {
 /// 打开时某一块的原文。块没被改过就原样写回，保存不会动用户没碰过的内容。
 #[derive(Clone, Debug)]
 struct BlockOrigin {
-    /// 刚解析出来时的样子，和当前块相等就说明没改过（撤销回原样也算）
+    /// 刚解析出来时的样子，和当前块及容器路径都相等就说明没改过（撤销回原样也算）
     parsed: RichBlock,
+    nest: Vec<Ctn>,
     text: String,
     /// 在原文中是第几块，用来判断两块原来是否相邻
     order: usize,

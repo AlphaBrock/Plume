@@ -15,6 +15,7 @@ enum ExternalTabChange {
     Reloaded {
         tab_id: u64,
         path: PathBuf,
+        expected_stamp: Option<DiskStamp>,
         stamp: Option<DiskStamp>,
         text: String,
         doc: RichDoc,
@@ -60,6 +61,7 @@ fn probe_tab(probe: TabProbe) -> Option<(ExternalTabChange, TabProbe)> {
         ExternalTabChange::Reloaded {
             tab_id,
             path,
+            expected_stamp: known_stamp,
             stamp: cur_stamp,
             text,
             doc,
@@ -174,6 +176,7 @@ impl MarkdownWorkspace {
                 ExternalTabChange::Reloaded {
                     tab_id,
                     path,
+                    expected_stamp,
                     stamp,
                     text,
                     doc: reloaded,
@@ -181,6 +184,10 @@ impl MarkdownWorkspace {
                     let Some(ix) = self.tabs.iter().position(|t| t.id == tab_id) else {
                         continue;
                     };
+                    // 探测期间若发生过本机保存/重载，已知快照已前进，忽略陈旧的后台重载结果，避免覆盖刚保存的新内容
+                    if self.tab_disk_stamp(ix) != expected_stamp {
+                        continue;
+                    }
                     {
                         let doc = self.tab_doc(ix);
                         if doc.dirty
@@ -336,6 +343,8 @@ impl MarkdownWorkspace {
                         this.sync_source_editor_from_doc(false, window, cx);
                     }
                 } else {
+                    storage::clear_recovery_for(Some(&path.to_string_lossy()));
+                    this.tabs[ix].recovery_hash = None;
                     this.tabs[ix].doc = reloaded;
                     this.tabs[ix].measured.blocks.clear();
                     this.tabs[ix].collapsed_code_blocks.clear();

@@ -30,6 +30,8 @@ struct DirectXAtlasTexture {
     texture: ID3D11Texture2D,
     view: [Option<ID3D11ShaderResourceView>; 1],
     live_atlas_keys: u32,
+    /// 大尺寸独立图（超过 1024×1024）独享纹理页，不让小图标拼入，确保 drop_image 时整张 D3D11 纹理立即可释放。
+    dedicated: bool,
 }
 
 impl DirectXAtlas {
@@ -122,7 +124,16 @@ impl AtlasBackend for DirectXAtlasTextures {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
-                textures.free_list.push(texture.id.index as usize);
+                let idx = texture.id.index as usize;
+                let should_flush = id.kind == AtlasTextureKind::Polychrome;
+                drop(texture);
+                textures.free_list.push(idx);
+                if should_flush {
+                    // 立即冲刷 D3D11 延迟销毁队列，使释放的图片纹理显存/共享系统内存尽快归还操作系统。
+                    unsafe {
+                        self.device_context.Flush();
+                    }
+                }
             } else {
                 *texture_slot = Some(texture);
             }
@@ -131,21 +142,34 @@ impl AtlasBackend for DirectXAtlasTextures {
 }
 
 impl DirectXAtlasTextures {
+    const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+        width: DevicePixels(1024),
+        height: DevicePixels(1024),
+    };
+
+    fn is_dedicated_size(size: Size<DevicePixels>, kind: AtlasTextureKind) -> bool {
+        kind == AtlasTextureKind::Polychrome
+            && (size.width > Self::DEFAULT_ATLAS_SIZE.width
+                || size.height > Self::DEFAULT_ATLAS_SIZE.height)
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
     ) -> Option<AtlasTile> {
-        {
+        let dedicated = Self::is_dedicated_size(size, texture_kind);
+        if !dedicated {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
                 AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
                 AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
             };
 
+            // 从最旧纹理页开始顺序分配：常驻小图标/字形紧凑留在前几页，避免钉死后续为大图新开的临时纹理页。
             if let Some(tile) = textures
                 .iter_mut()
-                .rev()
+                .filter(|texture| !texture.dedicated)
                 .find_map(|texture| texture.allocate(size))
             {
                 return Some(tile);
@@ -161,17 +185,18 @@ impl DirectXAtlasTextures {
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
     ) -> Option<&mut DirectXAtlasTexture> {
-        const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(1024),
-            height: DevicePixels(1024),
-        };
+        let dedicated = Self::is_dedicated_size(min_size, kind);
         // Max texture size for DirectX. See:
         // https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-limits
         const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        let size = if dedicated {
+            min_size.min(&MAX_ATLAS_SIZE)
+        } else {
+            min_size.min(&MAX_ATLAS_SIZE).max(&Self::DEFAULT_ATLAS_SIZE)
+        };
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;
@@ -240,6 +265,7 @@ impl DirectXAtlasTextures {
             texture,
             view,
             live_atlas_keys: 0,
+            dedicated,
         };
         if let Some(ix) = index {
             texture_list.textures[ix] = Some(atlas_texture);
@@ -416,5 +442,41 @@ mod tests {
 
         let tile_b = insert_tile(&atlas, big_key_b, big);
         assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+    }
+
+    #[test]
+    fn test_dedicated_large_polychrome_texture_is_freed_despite_small_icons() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let small = Size {
+            width: DevicePixels(32),
+            height: DevicePixels(32),
+        };
+        let huge = Size {
+            width: DevicePixels(1600),
+            height: DevicePixels(1200),
+        };
+
+        let huge_key = make_image_key(10);
+        let icon_key = make_image_key(11);
+
+        let huge_tile = insert_tile(&atlas, huge_key.clone(), huge);
+        let icon_tile = insert_tile(&atlas, icon_key, small);
+        assert_ne!(
+            huge_tile.texture_id, icon_tile.texture_id,
+            "small persistent icons must not share a dedicated oversized image texture"
+        );
+
+        atlas.remove(&huge_key);
+        assert!(
+            atlas.get_texture_view(huge_tile.texture_id).is_none(),
+            "dropping oversized image must immediately free its dedicated D3D11 texture"
+        );
+        assert!(
+            atlas.get_texture_view(icon_tile.texture_id).is_some(),
+            "small icon texture remains alive"
+        );
     }
 }

@@ -314,9 +314,21 @@ pub fn relocate_cached_media_in(
         let mut search_from = 0;
         while let Some(found) = out[search_from..].find(&prefix) {
             let start = search_from + found;
-            let end = out[start..]
-                .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | '<'))
-                .map_or(out.len(), |n| start + n);
+            // 若路径包含在 `<...>`、`"` 或 `'` 内，则匹配对应闭合分隔符；
+            // 否则从 `prefix` 之后（避免在含空格的 Windows 用户名目录如 `C:/Users/Jack Chen/` 内被提前截断）开始找边界。
+            let prev_byte = start.checked_sub(1).and_then(|i| out.as_bytes().get(i)).copied();
+            let scan_from = start + prefix.len();
+            let end = match prev_byte {
+                Some(b'<') => out[scan_from..]
+                    .find(|c: char| matches!(c, '>' | '\n' | '\r'))
+                    .map_or(out.len(), |n| scan_from + n),
+                Some(q @ (b'"' | b'\'')) => out[scan_from..]
+                    .find(|c: char| c == q as char || matches!(c, '\n' | '\r'))
+                    .map_or(out.len(), |n| scan_from + n),
+                _ => out[scan_from..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | '<'))
+                    .map_or(out.len(), |n| scan_from + n),
+            };
             let source = PathBuf::from(&out[start..end]);
             let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 search_from = end;
@@ -524,6 +536,27 @@ mod tests {
         assert_eq!(out, format!("![](<{}>)", markdown_abs_path(&renamed)));
         assert_eq!(fs::read(pics.join(&name)).unwrap(), b"other doc's image");
         assert_eq!(fs::read(&renamed).unwrap(), b"new");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn relocating_cached_media_supports_spaces_in_cache_path() {
+        let dir = temp_dir("media relocate space");
+        let cache = dir.join("cache dir");
+        let home = dir.join("home dir");
+        let ymd = (2026, 12, 6);
+        let cached =
+            cache_media_bytes_in(&cache, MediaKind::Image, "2026-12-06", b"img-bytes", "shot", "png")
+                .unwrap();
+        let md = format!("![alt](<{}>)\n<img src=\"{}\">", markdown_abs_path(&cached), markdown_abs_path(&cached));
+        let out = relocate_cached_media_in(&md, &cache, &home, ymd)
+            .unwrap()
+            .expect("should relocate both angle-bracket and quoted paths with spaces");
+        let target = media_library_dated_dir_in(&home, MediaKind::Image, ymd)
+            .join(cached.file_name().unwrap());
+        let expected_abs = markdown_abs_path(&target);
+        assert_eq!(out, format!("![alt](<{expected_abs}>)\n<img src=\"{expected_abs}\">"));
+        assert!(target.is_file());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

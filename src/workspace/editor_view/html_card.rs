@@ -1418,8 +1418,27 @@ impl MarkdownWorkspace {
                 return;
             }
             self.open_file_from_path(candidate, window, cx);
-        } else if !platform::open_local_path(&candidate) {
-            platform::reveal_in_explorer(&candidate);
+        } else {
+            #[cfg(windows)]
+            if platform::is_dangerous_local_target(&candidate) {
+                // 可执行/脚本/快捷方式或 UNC 网络共享绝不直接 ShellExecute 运行；本地文件仅在资源管理器定位，UNC 直接提示拦截
+                let is_unc = candidate.to_string_lossy().starts_with(r"\\");
+                if !is_unc {
+                    platform::reveal_in_explorer(&candidate);
+                }
+                let name = candidate
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| candidate.to_string_lossy().into_owned());
+                window.push_notification(
+                    Notification::warning(Self::locale(cx).format("error_notice", "error", &name)),
+                    cx,
+                );
+                return;
+            }
+            if !platform::open_local_path(&candidate) {
+                platform::reveal_in_explorer(&candidate);
+            }
         }
     }
 
@@ -1554,7 +1573,12 @@ fn clean_resolved_path(path: &Path) -> PathBuf {
     match std::fs::canonicalize(path) {
         Ok(canon) => {
             let s = canon.to_string_lossy();
-            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            if let Some(rest) = s
+                .strip_prefix(r"\\?\UNC\")
+                .or_else(|| s.strip_prefix(r"\\?\unc\"))
+            {
+                PathBuf::from(format!(r"\\{rest}"))
+            } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
                 PathBuf::from(stripped)
             } else {
                 canon

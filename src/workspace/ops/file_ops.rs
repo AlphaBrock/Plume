@@ -428,10 +428,15 @@ impl MarkdownWorkspace {
                 Ok((scanned, relocated, stamp)) => {
                     let saved_hash = match relocated {
                         Some(md) => {
+                            // 仅当保存期间用户未继续修改正文时才用搬迁后的 Markdown 同步回文档，避免覆盖并发输入
                             if this.tabs[this.active_tab].id == tab_id {
-                                this.adopt_saved_markdown(&md, window, cx);
+                                if content_hash(&this.current_markdown(cx)) == saved_hash {
+                                    this.adopt_saved_markdown(&md, window, cx);
+                                }
                             } else if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
-                                tab.doc.replace_from_markdown(&md);
+                                if content_hash(&tab.doc.to_markdown()) == saved_hash {
+                                    tab.doc.replace_from_markdown(&md);
+                                }
                             }
                             content_hash(&md)
                         }
@@ -474,22 +479,58 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         let locale = Self::locale(cx);
-        // 保存期间切到了别的标签：结果记到原来那个标签上
+        // 保存期间切到了别的标签：结果记到原来那个标签上（含错误提示、旧恢复清理与关闭收尾）
         if self.tabs[self.active_tab].id != tab_id {
-            if let (Ok(()), Some(tab)) = (&result, self.tabs.iter_mut().find(|t| t.id == tab_id)) {
-                tab.doc.file_path = Some(path.clone());
-                tab.doc.dirty = content_hash(&tab.doc.to_markdown()) != saved_hash;
-                tab.deleted_name = None;
-                tab.disk_stamp = disk_stamp;
-                storage::clear_recovery_for(Some(&path.to_string_lossy()));
-                self.prefs.record_recent(&path.to_string_lossy());
-                if let Some((root, entries, nodes)) = scanned {
-                    self.tree_scan_gen = self.tree_scan_gen.wrapping_add(1);
-                    self.sync_folder_views(root, entries, nodes, false, cx);
+            match result {
+                Ok(()) => {
+                    let mut still_dirty = false;
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        let old_key = tab
+                            .doc
+                            .file_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .or_else(|| tab.untitled_recovery_id.clone());
+                        storage::clear_recovery_for(old_key.as_deref());
+                        storage::clear_recovery_for(Some(&path.to_string_lossy()));
+                        tab.recovery_hash = None;
+                        tab.doc.file_path = Some(path.clone());
+                        still_dirty = content_hash(&tab.doc.to_markdown()) != saved_hash;
+                        tab.doc.dirty = still_dirty;
+                        tab.deleted_name = None;
+                        tab.disk_stamp = disk_stamp;
+                    }
+                    self.prefs.record_recent(&path.to_string_lossy());
+                    if let Some((root, entries, nodes)) = scanned {
+                        self.tree_scan_gen = self.tree_scan_gen.wrapping_add(1);
+                        self.sync_folder_views(root, entries, nodes, false, cx);
+                    }
+                    storage::save_prefs(&self.prefs);
+                    self.mark_home_dirty_or_refresh(cx);
+                    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    window.push_notification(
+                        Notification::success(locale.format("saved_notice", "name", &file_name)),
+                        cx,
+                    );
+                    self.save_session();
+                    if close_after && !still_dirty {
+                        if self.pending_close == Some(PendingClose::Tab(tab_id)) {
+                            self.pending_close = None;
+                            self.close_tab_by_id(tab_id, window, cx);
+                        } else {
+                            self.continue_pending_close(window, cx);
+                        }
+                    }
                 }
-                self.save_session();
-                cx.notify();
+                Err(error) => {
+                    if close_after {
+                        self.pending_close = None;
+                    }
+                    let msg = locale.format("error_notice", "error", &error);
+                    window.push_notification(Notification::error(msg), cx);
+                }
             }
+            cx.notify();
             return;
         }
         match result {

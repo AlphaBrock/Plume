@@ -5,7 +5,6 @@ use super::*;
 pub(super) struct Builder<'a> {
     pub(super) src: &'a str,
     pub(super) reveal: Option<usize>,
-    pub(super) focused: bool,
     pub(super) fn_numbers: HashMap<String, usize>,
     pub(super) defs_map: HashMap<String, (String, Option<String>)>,
     pub(super) view: InlineView,
@@ -71,19 +70,13 @@ impl<'a> Builder<'a> {
         self.cursor = self.cursor.max(src.end);
     }
 
-    /// 原样输出源码（露出的符号、没被任何节点覆盖的空白）
+    /// 原样输出源码（露出的符号、没被任何节点覆盖的空白；软换行始终按换行显示，避免单击聚焦时重排跳动）
     fn exact_src(&mut self, r: Range<usize>, style: &Style) {
         if r.is_empty() {
             return;
         }
         let text = &self.src[r.clone()];
-        // 软换行：不在编辑的段落显示成空格
-        let shown: String = if self.focused {
-            text.to_string()
-        } else {
-            text.replace('\n', " ")
-        };
-        self.push(r, &shown, true, style);
+        self.push(r, text, true, style);
     }
 
     fn hide(&mut self, r: Range<usize>) {
@@ -260,7 +253,7 @@ impl<'a> Builder<'a> {
             }
         }
         self.gap_to(r.start, style);
-        let pieces = align(&self.src[r.clone()], r.start, value);
+        let pieces = align(&self.src[r.clone()], r.start, value, true);
         let disp: String = pieces.iter().map(|p| p.disp.as_str()).collect();
         let patterns = find_patterns(&disp);
         // 每个片段在显示里的起点
@@ -348,8 +341,6 @@ impl<'a> Builder<'a> {
     fn piece(&mut self, p: &Piece, style: &Style) {
         if p.disp.is_empty() {
             self.hide(p.src.clone());
-        } else if p.soft_break && !self.focused {
-            self.push(p.src.clone(), " ", true, style);
         } else {
             self.push(p.src.clone(), &p.disp, p.exact, style);
         }
@@ -410,11 +401,9 @@ impl<'a> Builder<'a> {
                 } else {
                     self.hide(r.start..inner_r.start);
                 }
-                let pieces = align(&self.src[inner_r.clone()], inner_r.start, &c.value);
+                let pieces = align(&self.src[inner_r.clone()], inner_r.start, &c.value, false);
                 for p in &pieces {
-                    // 代码里的换行按规范显示成空格
-                    let p = Piece { soft_break: false, ..p.clone() };
-                    self.piece(&p, &code_style);
+                    self.piece(p, &code_style);
                 }
                 self.cursor = self.cursor.max(inner_r.end);
                 if revealed {

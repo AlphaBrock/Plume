@@ -55,7 +55,7 @@ pub const LANGS: &[LangSpec] = &[
     lang_entry!("sql", "sql", "DB", 0x7c3aed, &["mysql", "postgres", "sqlite"]),
     lang_entry!("json", "json", "{}", 0xca8a04, &["jsonc", "jsonl"]),
     lang_entry!("yaml", "yaml", "YM", 0xcb171e, &["yml"]),
-    lang_entry!("toml", "toml", "[T]", 0x64748b, &["ini", "cfg"]),
+    lang_entry!("toml", "toml", "[T]", 0x64748b, &["cfg"]),
     lang_entry!("xml", "xml", "<>", 0xea580c, &["svg", "plist"]),
     lang_entry!("html", "html", "H5", 0xe34f26, &["htm"]),
     lang_entry!("css", "css", "CS", 0x264de4, &[]),
@@ -139,17 +139,20 @@ pub fn icon_render_image(spec: &'static LangSpec) -> Option<Arc<RenderImage>> {
     rendered
 }
 
-/// 按语言标识或别名查找规格；找不到时返回 None。
+/// 按语言标识或别名查找规格（优先精确匹配 token/label，其次匹配别名）；找不到时返回 None。
 pub fn lookup(lang: &str) -> Option<&'static LangSpec> {
     let q = lang.trim().to_ascii_lowercase();
     if q.is_empty() {
         return None;
     }
-    LANGS.iter().find(|spec| {
-        spec.token == q
-            || spec.label == q
-            || spec.aliases.iter().any(|a| *a == q)
-    })
+    LANGS
+        .iter()
+        .find(|spec| spec.token == q || spec.label == q)
+        .or_else(|| {
+            LANGS
+                .iter()
+                .find(|spec| spec.aliases.iter().any(|a| *a == q))
+        })
 }
 
 /// 按输入前缀过滤语言列表：精确匹配 > token/label/别名开头匹配 > 包含匹配。
@@ -200,6 +203,8 @@ mod tests {
         assert_eq!(rs[0].token, "rust");
 
         assert_eq!(lookup("yml").unwrap().token, "yaml");
+        assert_eq!(lookup("ini").unwrap().token, "ini");
+        assert_eq!(lookup("toml").unwrap().token, "toml");
     }
 
     #[test]

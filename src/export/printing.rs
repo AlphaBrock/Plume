@@ -306,6 +306,11 @@ pub(crate) mod wv2 {
         let (nav_tx, nav_rx) = oneshot_slot::<bool>();
         let mut token = 0i64;
         unsafe {
+            // 导出 PDF 渲染纯静态页面：强制禁用脚本与消息通道，防止不可信 Markdown 中的内联事件处理器（如 onerror/onload）执行 JS
+            if let Ok(web_settings) = view.web.Settings() {
+                let _ = web_settings.SetIsScriptEnabled(false);
+                let _ = web_settings.SetIsWebMessageEnabled(false);
+            }
             view.web
                 .add_NavigationCompleted(
                     &NavigationCompletedEventHandler::create(Box::new(move |_, args| {

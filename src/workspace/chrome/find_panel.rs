@@ -7,7 +7,7 @@ impl MarkdownWorkspace {
         if self.find_open && !self.find_replace_tab {
             self.find_open = false;
             self.search_hits.clear();
-            window.focus(&self.focus_handle, cx);
+            self.focus_active_editor(window, cx);
             cx.notify();
         } else if !self.just_dismissed(OverlayKind::Find) {
             self.open_find_panel(false, window, cx);
@@ -38,28 +38,55 @@ impl MarkdownWorkspace {
             return;
         }
         let query = self.find_input.read(cx).value().to_string();
-        self.search_hits = self.doc.search(&query);
+        if self.mode == EditorViewMode::Wysiwyg {
+            self.search_hits = self.doc.search(&query);
+        } else {
+            let raw = self.source_editor.read(cx).value().to_string();
+            self.search_hits = search_source_ranges(&raw, &query)
+                .into_iter()
+                .map(|byte_range| SearchHit {
+                    block_index: 0,
+                    leaf_key: 0,
+                    addr: LeafAddr::Block(0),
+                    byte_range,
+                })
+                .collect();
+        }
         if self.current_hit >= self.search_hits.len() {
             self.current_hit = 0;
         }
     }
 
     pub(in crate::workspace) fn jump_to_current_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(hit) = self.search_hits.get(self.current_hit).cloned() {
-            self.editing_html_id = match self.doc.blocks.get(hit.addr.block_index()) {
-                Some(RichBlock::HtmlBlock { id, .. }) => Some(*id),
-                _ => None,
-            };
-            self.cursor_leaf = Some(hit.addr);
-            self.anchor_leaf = None;
-            self.cursor_anchor = hit.byte_range.start;
-            self.cursor_head = Caret::new(hit.byte_range.end);
-            self.sync_doc_cursor();
-            self.reset_caret_blink();
-            if self.mode == EditorViewMode::Wysiwyg {
-                self.scroll_to_leaf(hit.addr, window, cx);
-            }
+        let Some(hit) = self.search_hits.get(self.current_hit).cloned() else {
+            return;
+        };
+        if self.mode != EditorViewMode::Wysiwyg {
+            let raw = self.source_editor.read(cx).value().to_string();
+            let pos = clamp_str_boundary(&raw, hit.byte_range.start);
+            let prefix = &raw[..pos];
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+            let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+            let col = prefix[line_start..].chars().count() as u32;
+            self.source_editor.update(cx, |ed, cx| {
+                ed.set_cursor_position(Position::new(line, col), window, cx);
+            });
+            return;
         }
+        self.editing_html_id = match self.doc.blocks.get(hit.addr.block_index()) {
+            Some(RichBlock::HtmlBlock { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let text = self.doc.leaf_rendered_text(hit.addr);
+        let start = clamp_str_boundary(&text, hit.byte_range.start);
+        let end = clamp_str_boundary(&text, hit.byte_range.end);
+        self.cursor_leaf = Some(hit.addr);
+        self.anchor_leaf = None;
+        self.cursor_anchor = start;
+        self.cursor_head = Caret::new(end);
+        self.sync_doc_cursor();
+        self.reset_caret_blink();
+        self.scroll_to_leaf(hit.addr, window, cx);
     }
 
     pub(in crate::workspace) fn step_search(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -84,17 +111,36 @@ impl MarkdownWorkspace {
         let query = self.find_input.read(cx).value().to_string();
         let replacement = self.replace_input.read(cx).value().to_string();
         let count = if self.mode == EditorViewMode::Wysiwyg {
-            self.doc.replace_all(&query, &replacement)
-        } else {
-            self.doc.replace_all_in_source(&query, &replacement)
-        };
-        if count > 0 {
-            if self.mode != EditorViewMode::Wysiwyg {
-                self.sync_source_editor_from_doc(false, window, cx);
+            let n = self.doc.replace_all(&query, &replacement);
+            if n > 0 {
+                self.clamp_cursor_after_doc_change();
+                self.refresh_search(cx);
             }
-            self.clamp_cursor_after_doc_change();
-            self.refresh_search(cx);
-        }
+            n
+        } else {
+            let raw = self.source_editor.read(cx).value().to_string();
+            let ranges = search_source_ranges(&raw, &query);
+            let n = ranges.len();
+            if n > 0 {
+                let mut replaced = String::with_capacity(raw.len());
+                let mut last = 0usize;
+                for r in ranges {
+                    replaced.push_str(&raw[last..r.start]);
+                    replaced.push_str(&replacement);
+                    last = r.end;
+                }
+                replaced.push_str(&raw[last..]);
+                self.doc.replace_from_markdown(&replaced);
+                self.source_prev_len.set(replaced.len());
+                self.with_sync_suppressed(|this| {
+                    this.source_editor
+                        .update(cx, |s, cx| s.set_value(replaced, window, cx));
+                });
+                self.clamp_cursor_after_doc_change();
+                self.refresh_search(cx);
+            }
+            n
+        };
         window.push_notification(
             Notification::success(locale.format("replaced_notice", "count", &count)),
             cx,
@@ -151,7 +197,7 @@ impl MarkdownWorkspace {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.find_open = false;
                         this.search_hits.clear();
-                        window.focus(&this.focus_handle, cx);
+                        this.focus_active_editor(window, cx);
                         cx.notify();
                     })),
             );
@@ -290,4 +336,44 @@ impl MarkdownWorkspace {
                 .into_any_element(),
         )
     }
+}
+
+/// 源码模式大小写不敏感查找：按字符折叠并保留原文精确 UTF-8 字节范围，兼容 `İ` / `ẞ` 等变长大小写字符。
+fn search_source_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut folded = String::with_capacity(text.len());
+    let mut map: Vec<(usize, usize)> = Vec::new(); // (folded_byte_start, orig_byte_start)
+    for (orig_start, ch) in text.char_indices() {
+        let f_start = folded.len();
+        for lc in ch.to_lowercase() {
+            folded.push(lc);
+        }
+        map.push((f_start, orig_start));
+    }
+    map.push((folded.len(), text.len()));
+
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = folded[from..].find(&q) {
+        let f_start = from + rel;
+        let f_end = f_start + q.len();
+        if let (Ok(si), Ok(ei)) = (
+            map.binary_search_by_key(&f_start, |(fb, _)| *fb),
+            map.binary_search_by_key(&f_end, |(fb, _)| *fb),
+        ) {
+            let orig_start = map[si].1;
+            let orig_end = map[ei].1;
+            if orig_start < orig_end
+                && text.is_char_boundary(orig_start)
+                && text.is_char_boundary(orig_end)
+            {
+                out.push(orig_start..orig_end);
+            }
+        }
+        from = f_end;
+    }
+    out
 }

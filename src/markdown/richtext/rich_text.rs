@@ -9,8 +9,6 @@ pub struct RichText {
     src: String,
     /// 光标的源码偏移：包含它的行内元素露出符号
     reveal: Option<usize>,
-    /// 光标在这一段里：软换行显示成换行
-    focused: bool,
     /// 文档里的链接定义、脚注定义原文，引用式链接和脚注编号靠它解析
     defs: Arc<str>,
     view: OnceLock<Arc<InlineView>>,
@@ -52,7 +50,7 @@ impl RichText {
 
     fn view(&self) -> &InlineView {
         self.view
-            .get_or_init(|| Arc::new(build_inline(&self.src, &self.defs, self.reveal, self.focused)))
+            .get_or_init(|| Arc::new(build_inline(&self.src, &self.defs, self.reveal)))
     }
 
     fn touch(&mut self) {
@@ -60,20 +58,19 @@ impl RichText {
         self.plain = OnceLock::new();
     }
 
-    /// 换源码；光标原来在这一段时，露出跟着新的光标位置
+    /// 换源码；光标原来在这一段时，露出跟着新的光标位置（确保落在合法 UTF-8 字符边界）
     fn set_src(&mut self, src: String, caret: usize) {
         self.src = src;
         if self.reveal.is_some() {
-            self.reveal = Some(caret.min(self.src.len()));
+            self.reveal = Some(clamp_str_boundary(&self.src, caret));
         }
         self.touch();
     }
 
-    pub fn set_reveal(&mut self, reveal: Option<usize>, focused: bool) {
-        if self.reveal != reveal || self.focused != focused {
+    pub fn set_reveal(&mut self, reveal: Option<usize>) {
+        if self.reveal != reveal {
             self.reveal = reveal;
-            self.focused = focused;
-            // 光标露出与聚焦状态不影响纯文本结果，只失效 view 保留 plain 缓存
+            // 光标露出状态不影响纯文本结果，只失效 view 保留 plain 缓存
             self.view = OnceLock::new();
         }
     }
@@ -127,10 +124,10 @@ impl RichText {
     pub fn plain_text(&self) -> String {
         self.plain
             .get_or_init(|| {
-                if self.reveal.is_none() && (self.focused || !self.src.contains('\n')) {
+                if self.reveal.is_none() {
                     Arc::from(self.view().plain())
                 } else {
-                    Arc::from(build_inline(&self.src, &self.defs, None, true).plain())
+                    Arc::from(build_inline(&self.src, &self.defs, None).plain())
                 }
             })
             .to_string()
@@ -317,6 +314,15 @@ impl RichText {
         self.view().elems.iter().filter(|e| e.kind == Kind::Image).collect()
     }
 
+    /// 收集当前富文本中引用的全部图片 URI（用于关闭标签时精确保留其他打开文档的图片缓存）。
+    pub fn image_urls(&self) -> Vec<String> {
+        self.images()
+            .into_iter()
+            .filter_map(|e| e.url.clone())
+            .filter(|u| !u.is_empty())
+            .collect()
+    }
+
     /// 指定偏移处的图片：`(第几张, 替代文字, 地址)`（点击图片时显示浮动编辑栏）。
     pub fn image_at(&self, offset: usize) -> Option<(usize, &str, &str)> {
         let v = self.view();
@@ -436,72 +442,118 @@ impl RichText {
         self.set_src(merged, caret);
     }
 
-    pub fn toggle_format(&mut self, range: Range<usize>, format: InlineFormat) {
+    pub fn toggle_format(&mut self, range: Range<usize>, format: InlineFormat) -> Range<usize> {
         let target = !self.has_format(range.clone(), format);
-        self.set_format(range, format, target);
+        self.set_format(range, format, target)
     }
 
     pub fn has_format(&self, range: Range<usize>, format: InlineFormat) -> bool {
         self.view().all_have(range, |s| format.test(s))
     }
 
-    pub fn set_format(&mut self, range: Range<usize>, format: InlineFormat, target_val: bool) {
+    pub fn set_format(
+        &mut self,
+        range: Range<usize>,
+        format: InlineFormat,
+        target_val: bool,
+    ) -> Range<usize> {
+        let range = range.start.min(range.end)..range.start.max(range.end);
         if range.is_empty() {
-            return;
+            return range;
         }
-        let a = self.to_src(range.start, false);
-        let b = self.to_src(range.end, true).max(a);
+        let a = clamp_str_boundary(&self.src, self.to_src(range.start, false));
+        let b = clamp_str_boundary(&self.src, self.to_src(range.end, true).max(a));
         let kind = format.kind();
         // 先去掉范围里已有的同种格式，加的时候再整体包一次，避免嵌套
         let any = self.view().any_have(range.clone(), |s| format.test(s));
         let mut src = self.src.clone();
+        let mut next_a = a;
+        let mut next_b = b;
         if any {
+            let before_len = src.len();
             src = inline::unwrap_kind(&self.src, self.view(), a, b, kind);
+            let removed = before_len.saturating_sub(src.len());
+            next_b = b.saturating_sub(removed).max(a.min(src.len()));
+            next_a = a.min(next_b);
         }
-        let caret = self.reveal.unwrap_or(0);
+        let caret = clamp_str_boundary(&src, next_b);
         self.set_src(src, caret);
         if target_val {
-            // 去掉格式后显示文字不变，按同一显示范围重新算源码范围
-            let a = self.to_src(range.start, true);
-            let b = self.to_src(range.end, false).max(a);
+            // 按最新显示范围重新算源码范围并确保落在字符边界，避免露出状态变化导致偏移错位
+            let disp_len = self.rendered_len();
+            let d_start = if any {
+                self.to_disp(next_a).min(disp_len)
+            } else {
+                range.start.min(disp_len)
+            };
+            let d_end = if any {
+                self.to_disp(next_b).clamp(d_start, disp_len)
+            } else {
+                range.end.clamp(d_start, disp_len)
+            };
+            let a = clamp_str_boundary(&self.src, self.to_src(d_start, true));
+            let b = clamp_str_boundary(&self.src, self.to_src(d_end, false).max(a));
             let content = self.src[a..b].to_string();
             let (open, close) = format.markers(&content);
-            let (src, _) = inline::wrap_range(&self.src, a, b, &open, &close);
+            let (src, inner_r) = inline::wrap_range(&self.src, a, b, &open, &close);
+            let caret = clamp_str_boundary(&src, inner_r.end);
             self.set_src(src, caret);
+            let new_start = self.to_disp(inner_r.start);
+            let new_end = self.to_disp(inner_r.end).max(new_start);
+            return new_start..new_end;
         }
+        let new_start = self.to_disp(next_a);
+        let new_end = self.to_disp(next_b).max(new_start);
+        new_start..new_end
     }
 
     /// 给显示范围加链接（已在链接里就改地址），`None` 去掉链接保留文字。
     pub fn set_link(&mut self, range: Range<usize>, url: Option<String>) {
-        let a = self.to_src(range.start, false);
-        let b = self.to_src(range.end, true).max(a);
+        let a = clamp_str_boundary(&self.src, self.to_src(range.start, false));
+        let b = clamp_str_boundary(&self.src, self.to_src(range.end, true).max(a));
         let v = self.view();
-        let hits: Vec<Elem> = v
+        let mut hits: Vec<Elem> = v
             .elems
             .iter()
             .filter(|e| e.kind == Kind::Link && e.src.start < b.max(a + 1) && a < e.src.end)
             .cloned()
             .collect();
+        // 过滤被外层包含的嵌套链接命中，防止从后往前替换缩短字符串后外层区间越界 panic
+        hits.sort_by_key(|e| (e.src.start, std::cmp::Reverse(e.src.end)));
+        let mut disjoint: Vec<Elem> = Vec::with_capacity(hits.len());
+        for e in hits {
+            if disjoint.last().is_some_and(|prev| e.src.start < prev.src.end) {
+                continue;
+            }
+            disjoint.push(e);
+        }
         let mut src = self.src.clone();
+        let mut caret = a;
         match url {
             None => {
-                for e in hits.iter().rev() {
+                for e in disjoint.iter().rev() {
                     let inner = self.src[e.inner.clone()].to_string();
                     src.replace_range(e.src.clone(), &inner);
+                    caret = e.src.start + inner.len();
                 }
             }
             Some(url) => {
-                if let Some(e) = hits.iter().find(|e| e.inner.start <= a && b <= e.inner.end) {
+                if let Some(e) = disjoint
+                    .iter()
+                    .find(|e| e.src.start <= a && b <= e.src.end)
+                {
                     let text = &self.src[e.inner.clone()];
                     let rep = format!("[{text}]({})", link_dest(&url, e.title.as_deref()));
                     src.replace_range(e.src.clone(), &rep);
+                    caret = e.src.start + rep.len();
                 } else {
                     let text = self.src[a..b].to_string();
-                    src.replace_range(a..b, &format!("[{text}]({})", link_dest(&url, None)));
+                    let rep = format!("[{text}]({})", link_dest(&url, None));
+                    src.replace_range(a..b, &rep);
+                    caret = a + rep.len();
                 }
             }
         }
-        let caret = self.reveal.unwrap_or(0);
         self.set_src(src, caret);
     }
 
@@ -617,7 +669,7 @@ impl RichText {
 impl RichText {
     /// 不露出符号时，满足条件的样式片段的显示文字（相邻片段合并）
     pub fn texts_where(&self, f: impl Fn(&Style) -> bool) -> Vec<String> {
-        let v = build_inline(&self.src, &self.defs, None, false);
+        let v = build_inline(&self.src, &self.defs, None);
         let mut out: Vec<String> = Vec::new();
         let mut last_end = usize::MAX;
         for (r, s) in &v.runs {
@@ -634,7 +686,7 @@ impl RichText {
     }
 
     pub fn atoms(&self) -> Vec<Atom> {
-        build_inline(&self.src, &self.defs, None, false)
+        build_inline(&self.src, &self.defs, None)
             .atoms
             .into_iter()
             .map(|(_, a)| a)

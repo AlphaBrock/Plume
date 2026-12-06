@@ -875,16 +875,19 @@ fn parse_dom(input: &str) -> Vec<DomNode> {
 }
 
 fn auto_close_implicit_parent(next_tag: &str, stack: &mut Vec<DomElement>) {
-    let should_pop = match (stack.last().map(|e| e.tag.as_str()), next_tag) {
-        (Some("li"), "li")
-        | (Some("dt"), "dt" | "dd")
-        | (Some("dd"), "dt" | "dd")
-        | (Some("td" | "th"), "td" | "th" | "tr")
-        | (Some("tr"), "tr")
-        | (Some("p"), "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "dl" | "table" | "blockquote" | "pre" | "hr" | "details") => true,
-        _ => false,
-    };
-    if should_pop && stack.len() > 1 {
+    while stack.len() > 1 {
+        let should_pop = match (stack.last().map(|e| e.tag.as_str()), next_tag) {
+            (Some("li"), "li")
+            | (Some("dt"), "dt" | "dd")
+            | (Some("dd"), "dt" | "dd")
+            | (Some("td" | "th"), "td" | "th" | "tr")
+            | (Some("tr"), "tr")
+            | (Some("p"), "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "dl" | "table" | "blockquote" | "pre" | "hr" | "details") => true,
+            _ => false,
+        };
+        if !should_pop {
+            break;
+        }
         let finished = stack.pop().unwrap();
         if let Some(parent) = stack.last_mut() {
             parent.children.push(DomNode::Element(finished));
@@ -2271,5 +2274,14 @@ mod tests {
         let mut stack = Vec::new();
         push_net_unclosed_html_tags("<details>\n<summary>T</summary>", &mut stack);
         assert_eq!(stack, vec!["details".to_string()]);
+    }
+
+    #[test]
+    fn implicit_table_cell_and_row_autoclose_produces_multiple_rows() {
+        let blocks = parse_html_block("<table><tr><td>A<tr><td>B</table>");
+        let HtmlBlock::Table { rows, .. } = &blocks[0] else {
+            panic!("expected table, got {blocks:?}");
+        };
+        assert_eq!(rows.len(), 2, "unclosed <tr><td> must auto-close both td and tr on next <tr>");
     }
 }

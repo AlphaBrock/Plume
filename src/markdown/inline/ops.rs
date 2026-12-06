@@ -46,16 +46,18 @@ fn split_parts(src: &str, view: &InlineView, at: usize) -> (String, String, usiz
     (left, right, at)
 }
 
-/// 拼接两段源码，首尾正好是同一种格式时去掉中间多余的一对符号（`**a**` + `**b**` → `**ab**`）
-pub fn merge(left: &str, right: &str) -> String {
+/// 拼接两段源码，首尾正好是同一种格式时去掉中间多余的一对符号（`**a**` + `**b**` → `**ab**`），
+/// 同时同步修正接缝光标偏移 `seam`，避免剥离闭合符号后偏移落入右侧多字节 UTF-8 字符内部。
+fn merge_with_seam(left: &str, right: &str, mut seam: usize) -> (String, usize) {
     let mut l = left.to_string();
     let mut r = right.to_string();
+    seam = seam.min(l.len());
     for _ in 0..6 {
         if l.is_empty() || r.is_empty() {
             break;
         }
-        let lv = build(&l, "", None, true);
-        let rv = build(&r, "", None, true);
+        let lv = build(&l, "", None);
+        let rv = build(&r, "", None);
         let pair = lv.elems.iter().filter(|e| e.kind.mergeable() && e.src.end == l.len() && !e.inner.is_empty()).find_map(|le| {
             let lopen = &l[le.src.start..le.inner.start];
             let lclose = &l[le.inner.end..le.src.end];
@@ -73,11 +75,17 @@ pub fn merge(left: &str, right: &str) -> String {
             Some((lc, ro)) => {
                 l.truncate(l.len() - lc);
                 r.drain(..ro);
+                seam = seam.min(l.len());
             }
             None => break,
         }
     }
-    l + &r
+    (l + &r, seam)
+}
+
+/// 拼接两段源码，首尾正好是同一种格式时去掉中间多余的一对符号（`**a**` + `**b**` → `**ab**`）
+pub fn merge(left: &str, right: &str) -> String {
+    merge_with_seam(left, right, left.len()).0
 }
 
 /// 拆段落：返回 (左边, 右边)
@@ -90,7 +98,7 @@ pub fn split(src: &str, view: &InlineView, at: usize) -> (String, String) {
 pub fn delete(src: &str, view: &InlineView, a: usize, b: usize) -> (String, usize) {
     let (left, _, at) = split_parts(src, view, a);
     let (_, right, _) = split_parts(src, view, b.max(a));
-    (merge(&left, &right), at)
+    merge_with_seam(&left, &right, at)
 }
 
 /// 取一段源码，两端补齐符号，单独成立
@@ -121,8 +129,17 @@ pub fn unwrap_kind(src: &str, view: &InlineView, a: usize, b: usize, kind: Kind)
         .iter()
         .filter(|e| e.kind == kind && e.src.start < b.max(a + 1) && a < e.src.end)
         .collect();
-    hits.sort_by_key(|e| std::cmp::Reverse(e.src.start));
+    // 过滤被外层覆盖的嵌套同类元素（如 `**a **b** c**`、`<span>a <span>b</span> c</span>`），
+    // 避免内层先替换缩短字符串后，外层再用旧 `e.src` 范围切片触发越界/UTF-8 边界 panic。
+    hits.sort_by_key(|e| (e.src.start, std::cmp::Reverse(e.src.end)));
+    let mut disjoint: Vec<&Elem> = Vec::with_capacity(hits.len());
     for e in hits {
+        if disjoint.last().is_some_and(|prev| e.src.start < prev.src.end) {
+            continue;
+        }
+        disjoint.push(e);
+    }
+    for e in disjoint.into_iter().rev() {
         let open = &src[e.src.start..e.inner.start];
         let close = &src[e.inner.end..e.src.end];
         let ia = a.clamp(e.inner.start, e.inner.end);

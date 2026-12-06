@@ -54,9 +54,27 @@ impl MarkdownWorkspace {
             .map(|p| p.to_string_lossy().into_owned())
     }
 
+    /// 当前文档的恢复存储键：已保存文档用文件路径，未命名文档用当前标签独立槽位 ID。
+    pub(super) fn doc_recovery_key(&self) -> Option<String> {
+        self.doc_path_key().or_else(|| {
+            self.tabs
+                .get(self.active_tab)
+                .and_then(|t| t.untitled_recovery_id.clone())
+        })
+    }
+
     pub(super) fn recovery_data(&self, cx: &App) -> RecoveryData {
+        let file_path = self.doc_path_key();
+        let untitled_id = if file_path.is_none() {
+            self.tabs
+                .get(self.active_tab)
+                .and_then(|t| t.untitled_recovery_id.clone())
+        } else {
+            None
+        };
         RecoveryData {
-            file_path: self.doc_path_key(),
+            file_path,
+            untitled_id,
             content: self.current_markdown(cx),
             saved_at: platform::now_string(),
             bom: self.doc.file_format.bom,
@@ -83,7 +101,7 @@ impl MarkdownWorkspace {
         self.last_recovery_rev = rev;
         // 写盘放到后台线程，避免大文档 JSON 序列化与原子替换阻塞 UI 线程。
         // 先领取代数：写盘前这份恢复数据若已被保存/放弃删掉，或有更新的写入，这次就不落盘
-        let epoch = storage::reserve_recovery_write(data.file_path.as_deref());
+        let epoch = storage::reserve_recovery_write(data.storage_key());
         cx.spawn(async move |this, cx| {
             let saved = cx
                 .background_spawn(async move { storage::save_recovery_reserved(&data, epoch) })
@@ -103,7 +121,7 @@ impl MarkdownWorkspace {
 
     /// 丢弃当前文档的恢复数据（保存成功、选择不保存、换文档时）。
     pub(super) fn discard_recovery(&mut self) {
-        storage::clear_recovery_for(self.doc_path_key().as_deref());
+        storage::clear_recovery_for(self.doc_recovery_key().as_deref());
         self.last_recovery_hash = None;
         self.last_recovery_rev = None;
     }

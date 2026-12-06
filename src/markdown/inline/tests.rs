@@ -1,12 +1,12 @@
 use super::*;
 
 fn disp(src: &str) -> String {
-    build(src, "", None, false).display
+    build(src, "", None).display
 }
 
 #[test]
 fn hides_markers_and_styles_content() {
-    let v = build("a **b *c* d** e", "", None, false);
+    let v = build("a **b *c* d** e", "", None);
     assert_eq!(v.display, "a b c d e");
     assert!(v.runs.iter().any(|(r, s)| &v.display[r.clone()] == "c" && s.bold && s.italic));
 }
@@ -14,16 +14,16 @@ fn hides_markers_and_styles_content() {
 #[test]
 fn reveals_markers_around_caret() {
     let src = "x **ab** y";
-    assert_eq!(build(src, "", Some(4), true).display, "x **ab** y");
-    assert_eq!(build(src, "", Some(0), true).display, "x ab y");
+    assert_eq!(build(src, "", Some(4)).display, "x **ab** y");
+    assert_eq!(build(src, "", Some(0)).display, "x ab y");
     // 紧挨着元素也露出
-    assert_eq!(build(src, "", Some(2), true).display, "x **ab** y");
+    assert_eq!(build(src, "", Some(2)).display, "x **ab** y");
 }
 
 #[test]
 fn offsets_round_trip_through_hidden_markers() {
     let src = "x **ab** y";
-    let v = build(src, "", None, false);
+    let v = build(src, "", None);
     assert_eq!(v.display, "x ab y");
     assert_eq!(v.to_src(2, false), 2);
     assert_eq!(v.to_src(2, true), 4);
@@ -37,8 +37,12 @@ fn offsets_round_trip_through_hidden_markers() {
 #[test]
 fn entities_escapes_and_soft_breaks() {
     assert_eq!(disp("a &copy; b \\* c"), "a © b * c");
-    assert_eq!(disp("line1\nline2"), "line1 line2");
-    assert_eq!(build("line1\nline2", "", None, true).display, "line1\nline2");
+    // 软换行无论是否聚焦均按换行渲染（与 Typora 一致），避免单击聚焦时出现重刷新换行
+    assert_eq!(disp("line1\nline2"), "line1\nline2");
+    assert_eq!(build("line1\nline2", "", Some(0)).display, "line1\nline2");
+    assert_eq!(disp("**title**\nbody"), "title\nbody");
+    assert_eq!(disp("`a\nb`"), "a\nb");
+    assert_eq!(build("`a\nb`", "", Some(2)).display, "`a\nb`");
     assert_eq!(disp("a\\\nb"), "a\nb");
 }
 
@@ -51,16 +55,16 @@ fn escape_at_text_start_is_hidden() {
 #[test]
 fn links_autolinks_and_references() {
     assert_eq!(disp("[t](http://x) <http://a.com> http://b.com"), "t http://a.com http://b.com");
-    let v = build("[t][ref]", "[ref]: http://x", None, false);
+    let v = build("[t][ref]", "[ref]: http://x", None);
     assert_eq!(v.display, "t");
     assert_eq!(v.elems[0].url.as_deref(), Some("http://x"));
-    let v = build("[**粗**](u)", "", None, false);
+    let v = build("[**粗**](u)", "", None);
     assert!(v.runs.iter().any(|(_, s)| s.bold && s.link.as_deref() == Some("u")));
 }
 
 #[test]
 fn atoms_for_images_math_footnotes_and_sup() {
-    let v = build("a ![i](p.png) $x^2$ b[^1] ^2^", "[^1]: note", None, false);
+    let v = build("a ![i](p.png) $x^2$ b[^1] ^2^", "[^1]: note", None);
     let kinds: Vec<_> = v.atoms.iter().map(|(_, a)| std::mem::discriminant(a)).collect();
     assert_eq!(kinds.len(), 4);
     assert!(matches!(v.atoms[1].1, Atom::Math { ref tex } if tex == "x^2"));
@@ -69,7 +73,7 @@ fn atoms_for_images_math_footnotes_and_sup() {
 
 #[test]
 fn html_inline_tags_style_content() {
-    let v = build("a <kbd>K</kbd> <u>u</u> <mark>m</mark> <!-- c --> z", "", None, false);
+    let v = build("a <kbd>K</kbd> <u>u</u> <mark>m</mark> <!-- c --> z", "", None);
     assert_eq!(v.display, "a K u m  z");
     assert!(v.runs.iter().any(|(r, s)| &v.display[r.clone()] == "u" && s.underline));
     assert!(v.runs.iter().any(|(r, s)| &v.display[r.clone()] == "m" && s.highlight));
@@ -77,7 +81,7 @@ fn html_inline_tags_style_content() {
 
 #[test]
 fn highlight_extension() {
-    let v = build("a ==hi== b", "", None, false);
+    let v = build("a ==hi== b", "", None);
     assert_eq!(v.display, "a hi b");
     assert!(v.runs.iter().any(|(r, s)| &v.display[r.clone()] == "hi" && s.highlight));
 }
@@ -85,7 +89,7 @@ fn highlight_extension() {
 #[test]
 fn split_and_merge_keep_formatting_balanced() {
     let src = "**abcd**";
-    let v = build(src, "", None, false);
+    let v = build(src, "", None);
     let (l, r) = split(src, &v, 4);
     assert_eq!((l.as_str(), r.as_str()), ("**ab**", "**cd**"));
     assert_eq!(merge(&l, &r), "**abcd**");
@@ -94,7 +98,7 @@ fn split_and_merge_keep_formatting_balanced() {
 #[test]
 fn delete_across_formatting() {
     let src = "**abcd** ef";
-    let v = build(src, "", None, false);
+    let v = build(src, "", None);
     let (out, at) = delete(src, &v, 4, 10);
     assert_eq!(out, "**ab**f");
     assert_eq!(at, 4);
@@ -106,7 +110,7 @@ fn delete_across_formatting() {
 #[test]
 fn unwrap_and_wrap() {
     let src = "**abcd**";
-    let v = build(src, "", None, false);
+    let v = build(src, "", None);
     assert_eq!(unwrap_kind(src, &v, 3, 5, Kind::Strong), "**a**bc**d**");
     assert_eq!(wrap_range("a bc d", 1, 5, "**", "**").0, "a **bc** d");
 }
@@ -114,7 +118,7 @@ fn unwrap_and_wrap() {
 #[test]
 fn slice_is_balanced() {
     let src = "x **abcd** y";
-    let v = build(src, "", None, false);
+    let v = build(src, "", None);
     assert_eq!(slice(src, &v, 5, 12), "**bcd** y");
 }
 
@@ -122,7 +126,7 @@ fn slice_is_balanced() {
 fn revealed_image_separates_source_and_preview_with_newlines() {
     // 单独图片露出源码时，源码与预览图片之间必须强制换行，避免路径末尾文字与大图挤在同一行
     let src = "![截图](C:/long/path/img-dcaab794.png)";
-    let v = build(src, "", Some(src.len()), true);
+    let v = build(src, "", Some(src.len()));
     assert_eq!(v.display, format!("{src}\n{ATOM_CHAR}"));
     assert_eq!(v.atoms.len(), 1);
     assert_eq!(v.atoms[0].0, src.len() + 1);
@@ -137,7 +141,7 @@ fn revealed_image_separates_source_and_preview_with_newlines() {
     let inline_src = "前 ![图](a.png) 后";
     let img_start = "前 ".len();
     let img_end = img_start + "![图](a.png)".len();
-    let v2 = build(inline_src, "", Some(img_start + 1), true);
+    let v2 = build(inline_src, "", Some(img_start + 1));
     assert_eq!(v2.display, format!("前 ![图](a.png)\n{ATOM_CHAR}\n 后"));
     assert_eq!(v2.to_disp(img_end), img_end);
     assert_eq!(v2.to_disp(img_end + 1), img_end + 1 + ATOM_LEN + 1 + 1);
@@ -151,7 +155,7 @@ fn revealed_image_separates_source_and_preview_with_newlines() {
 #[test]
 fn inline_font_and_span_render_colors_backgrounds_and_nested_tags() {
     let src = r#"正文 <font color="red">红色</font> 与 <span style="color:#2563eb; background-color:#eff6ff; font-weight:bold">蓝字</span>"#;
-    let v = build(src, "", None, false);
+    let v = build(src, "", None);
     assert_eq!(v.display, "正文 红色 与 蓝字");
     assert!(v.runs.iter().any(|(r, s)| {
         &v.display[r.clone()] == "红色" && s.fg_color == Some([255, 0, 0, 255])
@@ -165,7 +169,7 @@ fn inline_font_and_span_render_colors_backgrounds_and_nested_tags() {
 
     // 同名嵌套 `<span>` 正确配对
     let nested = r#"<span style="color:green">外 <span style="color:red">内</span> 外</span>"#;
-    let v2 = build(nested, "", None, false);
+    let v2 = build(nested, "", None);
     assert_eq!(v2.display, "外 内 外");
     assert!(v2.runs.iter().any(|(r, s)| {
         &v2.display[r.clone()] == "内" && s.fg_color == Some([255, 0, 0, 255])
@@ -178,14 +182,14 @@ fn inline_font_and_span_render_colors_backgrounds_and_nested_tags() {
 #[test]
 fn short_sub_stays_atom_while_long_or_rich_sub_wraps_inline() {
     // 短纯文本上下标保持原子基线偏移（如 H₂O、x²）
-    let short = build("H<sub>2</sub>O 与 x<sup>2n+1</sup>", "", None, false);
+    let short = build("H<sub>2</sub>O 与 x<sup>2n+1</sup>", "", None);
     assert_eq!(short.atoms.len(), 2);
     assert!(matches!(&short.atoms[0].1, Atom::Sub { text } if text == "2"));
     assert!(matches!(&short.atoms[1].1, Atom::Sup { text } if text == "2n+1"));
 
     // 长 <sub> 说明段或内含行内代码/链接时转为可自动换行的普通行内文本，绝不溢出编辑器右边界
     let long_src = "<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM，复现命令：`cargo test` 详见 [性能报告](docs/PERF.md)</sub>";
-    let long = build(long_src, "", None, false);
+    let long = build(long_src, "", None);
     assert!(long.atoms.is_empty(), "long <sub> must not become an unbreakable inline atom");
     assert!(long.display.starts_with("Intel Core i5-12600KF"));
     assert!(long.display.contains("cargo test"));
@@ -193,4 +197,31 @@ fn short_sub_stays_atom_while_long_or_rich_sub_wraps_inline() {
     assert!(long.runs.iter().any(|(r, s)| {
         &long.display[r.clone()] == "性能报告" && s.link.as_deref() == Some("docs/PERF.md")
     }));
+}
+
+#[test]
+fn inline_code_backslashes_and_cjk_delete_seam_and_nested_unwrap() {
+    // 行内代码中的 `\\` 不得按 Markdown 转义跳过，确保 Windows 路径对齐与显示一致
+    let v = build(r"`C:\\Users\test`", "", None);
+    assert_eq!(v.display, r"C:\\Users\test");
+    assert_eq!(v.to_src(4, false), 5, "'U' in display[4] must align to source[5]");
+    assert_eq!(v.to_disp(5), 4);
+
+    // 跨 CJK 粗体区间删除后合并接缝偏移必须落在合法 UTF-8 字符边界上
+    let src = "**中文** 和 **世界**";
+    let v = build(src, "", None);
+    let mid_start = v.display.find(" 和 ").unwrap();
+    let mid_end = mid_start + " 和 ".len();
+    let src_a = v.to_src(mid_start, false);
+    let src_b = v.to_src(mid_end, true);
+    let (new_src, seam) = delete(src, &v, src_a, src_b);
+    assert!(new_src.is_char_boundary(seam), "seam {seam} must be valid UTF-8 boundary in {new_src:?}");
+    assert_eq!(new_src, "**中文世界**");
+    assert_eq!(&new_src[..seam], "**中文");
+
+    // 嵌套同类标记解包不得触发 panic 或乱序切片
+    let nested = "**a **b** c**";
+    let vn = build(nested, "", None);
+    let unwrapped = unwrap_kind(nested, &vn, 0, nested.len(), Kind::Strong);
+    assert!(unwrapped.contains('a') && unwrapped.contains('b') && unwrapped.contains('c'));
 }

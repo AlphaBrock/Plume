@@ -33,7 +33,7 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1,
     WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
     WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
     WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_TYPE,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
     WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
@@ -43,7 +43,9 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GetProcessHeap, GlobalAlloc, GlobalLock, GlobalUnlock, HeapCompact,
+};
 use windows::Win32::System::Ole::CF_DIB;
 use windows::Win32::System::SystemInformation::{GetLocalTime, OSVERSIONINFOW};
 use windows::Win32::UI::HiDpi::{
@@ -404,6 +406,9 @@ pub fn sanitize_url_for_winhttp(raw: &str) -> String {
 
 fn crack_url(url: &str) -> anyhow::Result<(bool, String, u16, String)> {
     let sanitized = sanitize_url_for_winhttp(url);
+    if sanitized.is_empty() {
+        bail!("empty URL");
+    }
     let url_wide: Vec<u16> = sanitized.encode_utf16().collect();
     let mut host_buf = vec![0u16; 512];
     let mut path_buf = vec![0u16; 4096];
@@ -425,9 +430,10 @@ fn crack_url(url: &str) -> anyhow::Result<(bool, String, u16, String)> {
     let host = String::from_utf16_lossy(&host_buf[..comps.dwHostNameLength as usize]);
     let mut path_and_query = String::from_utf16_lossy(&path_buf[..comps.dwUrlPathLength as usize]);
     if comps.dwExtraInfoLength > 0 {
-        path_and_query.push_str(&String::from_utf16_lossy(
-            &extra_buf[..comps.dwExtraInfoLength as usize],
-        ));
+        let extra = String::from_utf16_lossy(&extra_buf[..comps.dwExtraInfoLength as usize]);
+        // RFC 9110: HTTP 请求行不得包含 `#fragment`，WinHttpCrackUrl 会把 `#...` 放进 lpszExtraInfo，需在此截断
+        let query_only = extra.split_once('#').map_or(extra.as_str(), |(q, _)| q);
+        path_and_query.push_str(query_only);
     }
     if path_and_query.is_empty() {
         path_and_query.push('/');
@@ -523,7 +529,7 @@ fn fetch_with_winhttp_once(
     }
     let req = WinHttpHandle(req_raw);
 
-    let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     let _ = unsafe {
         WinHttpSetOption(
             Some(req.0),
@@ -622,12 +628,21 @@ pub fn fetch_url_bytes(url: &str, method: &str) -> anyhow::Result<(u16, Option<S
     if first.is_ok() {
         return first;
     }
+    if let Err(err) = &first {
+        if err.to_string().contains("exceeds ") || err.to_string().contains("empty URL") {
+            return first;
+        }
+    }
     // 若系统自动代理/PAC 失败，回退直连重试
     if let Ok(ok) = fetch_with_winhttp_once(url, method, WINHTTP_ACCESS_TYPE_NO_PROXY, false) {
         return Ok(ok);
     }
     // 若是 HTTPS 且在老旧 Windows Server 2016 上默认未开 TLS 1.2，显式启用 TLS 1.2 重试
-    if url.trim().starts_with("https://") {
+    let is_https = url
+        .trim()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if is_https {
         if let Ok(ok) =
             fetch_with_winhttp_once(url, method, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, true)
         {
@@ -721,7 +736,7 @@ fn download_with_winhttp_once(
     }
     let req = WinHttpHandle(req_raw);
 
-    let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     let _ = unsafe {
         WinHttpSetOption(
             Some(req.0),
@@ -825,6 +840,11 @@ pub fn download_url_bytes_with_progress(
     if first.is_ok() {
         return first;
     }
+    if let Err(err) = &first {
+        if err.to_string().contains("exceeds ") || err.to_string().contains("empty URL") {
+            return first;
+        }
+    }
     if let Ok(ok) = download_with_winhttp_once(
         url,
         WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -834,7 +854,11 @@ pub fn download_url_bytes_with_progress(
     ) {
         return Ok(ok);
     }
-    if url.trim().starts_with("https://") {
+    let is_https = url
+        .trim()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if is_https {
         if let Ok(ok) = download_with_winhttp_once(
             url,
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -926,6 +950,28 @@ mod tests {
             "https://example.com/my%20shot/%E6%88%AA%E5%9B%BE%201.png?a=1&b=2"
         );
     }
+
+    #[test]
+    fn crack_url_rejects_empty_and_strips_fragment() {
+        assert!(crack_url("").is_err());
+        let (https, host, port, path) =
+            crack_url("https://example.com/a/b?x=1#section").expect("valid URL");
+        assert!(https);
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 443);
+        assert_eq!(path, "/a/b?x=1");
+    }
+
+    #[test]
+    fn dangerous_local_targets_block_executables_and_unc() {
+        use std::path::Path;
+        assert!(is_dangerous_local_target(Path::new(r"C:\tmp\run.exe")));
+        assert!(is_dangerous_local_target(Path::new(r"C:\tmp\script.PS1")));
+        assert!(is_dangerous_local_target(Path::new(r"C:\tmp\shortcut.lnk")));
+        assert!(is_dangerous_local_target(Path::new(r"\\evil-server\share\doc.pdf")));
+        assert!(!is_dangerous_local_target(Path::new(r"C:\docs\manual.pdf")));
+        assert!(!is_dangerous_local_target(Path::new(r"C:\docs\photo.png")));
+    }
 }
 
 /// 把文件或文件夹移到回收站（可以从回收站恢复），不弹系统确认框和进度框。
@@ -965,6 +1011,56 @@ pub fn reveal_in_explorer(path: &std::path::Path) {
 pub fn open_folder_in_explorer(path: &std::path::Path) {
     let _ = std::fs::create_dir_all(path);
     let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+}
+
+/// 合并并归还进程默认堆上的空闲内存页（关闭重图文档后调用，加速回落工作集）。
+pub fn compact_process_heap() {
+    unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, Default::default());
+        }
+    }
+}
+
+/// 判断本地路径是否属于可直接触发程序执行或 NTLM 凭据泄漏的危险目标（可执行脚本/二进制或 UNC 网络路径）。
+pub fn is_dangerous_local_target(path: &std::path::Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return true;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "msi"
+            | "msp"
+            | "ps1"
+            | "psm1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "scr"
+            | "pif"
+            | "lnk"
+            | "hta"
+            | "reg"
+            | "msc"
+            | "cpl"
+            | "jar"
+            | "dll"
+            | "ocx"
+            | "inf"
+            | "scf"
+            | "url"
+    )
 }
 
 /// 使用 Windows 默认关联程序打开本地文件或目录（无黑框闪烁，支持空格与中文路径）。

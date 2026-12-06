@@ -17,9 +17,10 @@ pub struct DocRelationship {
     pub external: bool,
 }
 
-/// 每个独立有序列表注册一条 `<w:num>`，通过 `<w:startOverride>` 确保从指定序号（默认 1）重新编号。
+/// 每个独立有序列表注册一条 `<w:num>`，通过 `<w:startOverride>` 确保从指定层级与序号（默认 1）重新编号。
 pub struct OrderedListDef {
     pub num_id: u32,
+    pub ilvl: u32,
     pub start: u32,
 }
 
@@ -586,10 +587,11 @@ pub fn numbering_xml(ordered_lists: &[OrderedListDef]) -> String {
         "  <w:num w:numId=\"{BULLET_NUM_ID}\"><w:abstractNumId w:val=\"0\"/></w:num>"
     );
     for def in ordered_lists {
+        let ilvl = def.ilvl.min(8);
         let _ = writeln!(
             out,
-            "  <w:num w:numId=\"{}\"><w:abstractNumId w:val=\"1\"/><w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"{}\"/></w:lvlOverride></w:num>",
-            def.num_id, def.start
+            "  <w:num w:numId=\"{}\"><w:abstractNumId w:val=\"1\"/><w:lvlOverride w:ilvl=\"{}\"><w:startOverride w:val=\"{}\"/></w:lvlOverride></w:num>",
+            def.num_id, ilvl, def.start
         );
     }
     out.push_str("</w:numbering>");
@@ -621,7 +623,7 @@ pub fn footer_xml() -> &'static str {
 pub fn footnotes_xml(items: &[FootnoteItem]) -> String {
     let mut out = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
   <w:footnote w:type="separator" w:id="-1">
     <w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p>
   </w:footnote>

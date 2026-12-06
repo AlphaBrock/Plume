@@ -129,15 +129,21 @@ fn is_hot_updatable_exe_name(name: &str) -> bool {
     lower == "plume.exe" || lower.starts_with("plume")
 }
 
-fn is_sha256_asset_name(name: &str, exe_name: Option<&str>) -> bool {
+fn is_exact_sha256_asset_name(name: &str, exe_name: Option<&str>) -> bool {
+    let Some(exe) = exe_name else {
+        return false;
+    };
     let lower = name.to_ascii_lowercase();
-    if let Some(exe) = exe_name {
-        let exe_lower = exe.to_ascii_lowercase();
-        if lower == format!("{exe_lower}.sha256") || lower == format!("{exe_lower}.sha256.txt") {
-            return true;
-        }
-    }
-    lower.ends_with(".sha256") || lower == "sha256sums" || lower == "sha256sums.txt"
+    let exe_lower = exe.to_ascii_lowercase();
+    lower == format!("{exe_lower}.sha256") || lower == format!("{exe_lower}.sha256.txt")
+}
+
+fn is_manifest_sha256_asset_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "sha256sums" | "sha256sums.txt" | "checksums.txt" | "sha256.txt"
+    )
 }
 
 /// 解析 GitHub Releases API 响应，自动识别是否有支持一键热更新的独立 `Plume.exe` 及 `.sha256` 校验资产。
@@ -170,10 +176,17 @@ pub fn parse_github_release(
                         .find(|a| is_hot_updatable_exe_name(&a.name))
                 });
             let exe_name = exe_asset.map(|a| a.name.clone());
+            // 优先精确匹配 `<exe>.sha256`（避免字母序靠前的 `Plume-Setup-*.exe.sha256` 抢占），再回退到通用清单文件
             let sha256_asset = payload
                 .assets
                 .iter()
-                .find(|a| is_sha256_asset_name(&a.name, exe_name.as_deref()));
+                .find(|a| is_exact_sha256_asset_name(&a.name, exe_name.as_deref()))
+                .or_else(|| {
+                    payload
+                        .assets
+                        .iter()
+                        .find(|a| is_manifest_sha256_asset_name(&a.name))
+                });
 
             ReleaseCheckOutcome::Available(ReleaseUpdateInfo {
                 version: remote.to_string(),
@@ -277,7 +290,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// 从 `sha256sum` 文本或裸 64 位十六进制串中提取目标文件的期望 SHA-256 摘要。
 pub fn parse_sha256_text(text: &str, filename: Option<&str>) -> Option<String> {
     let is_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let mut fallback = None;
+    let mut bare_fallback = None;
+    let mut any_named_line = false;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -289,8 +303,9 @@ pub fn parse_sha256_text(text: &str, filename: Option<&str>) -> Option<String> {
             continue;
         }
         let hash_lower = hash.to_ascii_lowercase();
-        if let Some(target) = filename {
-            if let Some(rest) = parts.next() {
+        if let Some(rest) = parts.next() {
+            any_named_line = true;
+            if let Some(target) = filename {
                 let clean_name = rest.trim_start_matches('*');
                 let base = Path::new(clean_name)
                     .file_name()
@@ -299,13 +314,19 @@ pub fn parse_sha256_text(text: &str, filename: Option<&str>) -> Option<String> {
                 if base.eq_ignore_ascii_case(target) {
                     return Some(hash_lower);
                 }
+            } else if bare_fallback.is_none() {
+                bare_fallback = Some(hash_lower);
             }
-        }
-        if fallback.is_none() {
-            fallback = Some(hash_lower);
+        } else if bare_fallback.is_none() {
+            bare_fallback = Some(hash_lower);
         }
     }
-    fallback
+    // 若清单里列了文件名但未命中目标文件名，绝不误用其他文件的哈希
+    if filename.is_some() && any_named_line {
+        None
+    } else {
+        bare_fallback
+    }
 }
 
 /// 校验下载到的 Windows PE 二进制头部（`MZ`）及可选的 SHA-256 摘要。
@@ -386,7 +407,14 @@ impl SwapGuard {
         }
         self.committed = true;
         if self.backup_exe.exists() {
-            let _ = fs::remove_file(&self.current_exe);
+            // Windows 上正在运行的新 exe 无法直接 remove_file，但 NTFS 允许重命名挪走后再还原旧版
+            if fs::remove_file(&self.current_exe).is_err() && self.current_exe.exists() {
+                let mut broken = self.current_exe.as_os_str().to_os_string();
+                broken.push(format!(".failed.{}", std::process::id()));
+                let broken_path = PathBuf::from(broken);
+                let _ = fs::remove_file(&broken_path);
+                let _ = fs::rename(&self.current_exe, &broken_path);
+            }
             let _ = fs::rename(&self.backup_exe, &self.current_exe);
         }
     }
@@ -743,5 +771,57 @@ mod tests {
         let loaded = load_and_remove_handoff_snapshot(&path).expect("load snapshot");
         assert_eq!(loaded, snap);
         assert!(!path.exists(), "snapshot must be removed immediately after load");
+    }
+
+    #[test]
+    fn sha256_asset_selection_prefers_exact_exe_hash_and_rejects_mismatched_file() {
+        let body = serde_json::json!({
+            "tag_name": "v1.0.0",
+            "html_url": "https://example.com/releases/v1.0.0",
+            "body": "notes",
+            "assets": [
+                {
+                    "name": "Plume-Setup-v1.0.0.exe",
+                    "browser_download_url": "https://example.com/Plume-Setup-v1.0.0.exe",
+                    "size": 1000
+                },
+                {
+                    "name": "Plume-Setup-v1.0.0.exe.sha256",
+                    "browser_download_url": "https://example.com/Plume-Setup-v1.0.0.exe.sha256",
+                    "size": 80
+                },
+                {
+                    "name": "Plume.exe",
+                    "browser_download_url": "https://example.com/Plume.exe",
+                    "size": 900
+                },
+                {
+                    "name": "Plume.exe.sha256",
+                    "browser_download_url": "https://example.com/Plume.exe.sha256",
+                    "size": 80
+                }
+            ]
+        })
+        .to_string();
+        let ReleaseCheckOutcome::Available(info) =
+            parse_github_release(200, body.as_bytes(), "0.4.1")
+        else {
+            panic!("expected Available");
+        };
+        assert_eq!(info.exe_asset_name.as_deref(), Some("Plume.exe"));
+        assert_eq!(
+            info.sha256_asset_url.as_deref(),
+            Some("https://example.com/Plume.exe.sha256"),
+            "must never select installer's .sha256 for portable Plume.exe"
+        );
+
+        let other_only = format!("{}  Plume-Setup-v1.0.0.exe\n", "a".repeat(64));
+        assert_eq!(
+            parse_sha256_text(&other_only, Some("Plume.exe")),
+            None,
+            "must not fall back to another file's hash"
+        );
+        let bare_hash = format!("{}\n", "b".repeat(64));
+        assert_eq!(parse_sha256_text(&bare_hash, Some("Plume.exe")), Some("b".repeat(64)));
     }
 }

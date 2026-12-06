@@ -479,7 +479,12 @@ fn collect_name_tree_dests(
         }
     }
     if let Some(names_arr) = extract_dict_bracket_array(s, "/Names") {
-        let content = names_arr.trim_matches(['[', ']']);
+        // 只剥除外层单个 `[` 与 `]`，避免 `trim_matches` 把末尾目标数组 `[page /XYZ ...]` 的右括号 `]` 一并删掉
+        let trimmed = names_arr.trim();
+        let content = trimmed
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .unwrap_or(trimmed);
         let bytes = content.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -746,5 +751,21 @@ mod tests {
         assert!(updated[new_offsets[&7]..].starts_with(b"7 0 obj\n"));
         assert!(updated[new_offsets[&8]..].starts_with(b"8 0 obj\n"));
         assert!(updated[new_offsets[&9]..].starts_with(b"9 0 obj\n"));
+    }
+
+    #[test]
+    fn name_tree_leaf_preserves_last_destination_bracket() {
+        let mut pdf = Vec::new();
+        let mut offsets = vec![0usize];
+        let mut add = |id: u32, body: &str| {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        add(1, "<</Names [(plume-pdf-h0) [3 0 R /XYZ null 700 null] (plume-pdf-h1) [4 0 R /XYZ null 500 null]]>>");
+        let map_offsets: HashMap<u32, usize> = [(1u32, offsets[1])].into_iter().collect();
+        let mut dests = HashMap::new();
+        collect_name_tree_dests(&pdf, &map_offsets, 1, &mut dests, 0);
+        assert_eq!(dests.get("plume-pdf-h0").map(String::as_str), Some("[3 0 R /XYZ null 700 null]"));
+        assert_eq!(dests.get("plume-pdf-h1").map(String::as_str), Some("[4 0 R /XYZ null 500 null]"));
     }
 }

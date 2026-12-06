@@ -294,7 +294,7 @@ fn paint_chrome(
         }
     }
 
-    // 拖动整行/整列：落点画一条粗线
+    // 拖动整行/整列：落点画一条粗线（使用边界安全访问，防止表格撤销/修改瞬间越界 panic）
     if let Some(TableDrag::Move {
         cols,
         started: true,
@@ -303,13 +303,19 @@ fn paint_chrome(
     }) = drag
     {
         let line = if cols {
-            let x = edges.cols[k];
-            rect(x - 1.5, t - BAR_GAP - BAR_W, x + 1.5, b)
+            edges
+                .cols
+                .get(k)
+                .map(|&x| rect(x - 1.5, t - BAR_GAP - BAR_W, x + 1.5, b))
         } else {
-            let y = edges.rows[k];
-            rect(l - BAR_GAP - BAR_W, y - 1.5, r, y + 1.5)
+            edges
+                .rows
+                .get(k)
+                .map(|&y| rect(l - BAR_GAP - BAR_W, y - 1.5, r, y + 1.5))
         };
-        window.paint_quad(fill(line, colors.accent).corner_radii(px(1.5)));
+        if let Some(line) = line {
+            window.paint_quad(fill(line, colors.accent).corner_radii(px(1.5)));
+        }
     }
 }
 

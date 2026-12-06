@@ -242,17 +242,45 @@ impl RichDoc {
             return (caret, false);
         }
 
-        // 块级快捷触发（支持普通段落与无序列表内输入 `# ` / `- ` / `1. ` / `[]` / `[ ] ` / `- [ ] ` / `> `）
+        // 块级快捷触发（支持普通段落、列表续行子段落与无序列表内输入 `# ` / `- ` / `1. ` / `[]` / `[ ] ` / `- [ ] ` / `> `）
         if let LeafAddr::Block(idx) = addr {
             if matches!(
                 self.blocks.get(idx),
                 Some(RichBlock::Paragraph { .. } | RichBlock::BulletListItem { .. })
             ) {
+                let block_id = self.blocks[idx].id();
                 let literal = self.blocks[idx].clone();
+                let literal_nest = self.nest.get(&block_id).cloned();
+                let mut meta = self.ordered_run_meta();
                 if let Some(new_caret) = self.try_paragraph_block_shortcut(idx, caret, &inserted) {
                     let converted = std::mem::replace(&mut self.blocks[idx], literal);
+                    let converted_nest = match literal_nest {
+                        Some(old) => self.nest.insert(block_id, old),
+                        None => self.nest.remove(&block_id),
+                    };
                     self.push_undo();
                     self.blocks[idx] = converted;
+                    match converted_nest {
+                        Some(new_path) => {
+                            self.nest.insert(block_id, new_path);
+                        }
+                        None => {
+                            self.nest.remove(&block_id);
+                        }
+                    }
+                    if let RichBlock::OrderedListItem { number, .. } = &self.blocks[idx] {
+                        // 保留用户显式输入的起始号（如 `5. `），若紧接在已有有序列表下方则并入重排
+                        meta.insert(
+                            block_id,
+                            super::block_ops::OrderedRunInfo {
+                                start: *number,
+                                all_ones: false,
+                            },
+                        );
+                        self.restore_ordered_runs(&meta);
+                    } else if self.blocks[idx].is_list_item() {
+                        self.restore_ordered_runs(&meta);
+                    }
                     return (new_caret, true);
                 }
             }
@@ -413,6 +441,7 @@ impl RichDoc {
             return start;
         }
         self.push_undo();
+        let mut meta = self.ordered_run_meta();
         self.dirty = true;
         let (sb, eb) = (Self::block_of(start.leaf), Self::block_of(end.leaf));
         // 表格里的单元格只清掉选中的文字
@@ -472,8 +501,26 @@ impl RichDoc {
         }
         let upper = if merged { eb + 1 } else { eb };
         if sb + 1 < upper {
-            self.blocks.drain(sb + 1..upper);
+            for removed in self.blocks.drain(sb + 1..upper) {
+                let rid = removed.id();
+                self.nest.remove(&rid);
+                meta.remove(&rid);
+            }
         }
+        // 若删掉跨块选区后紧随其后的块成了无父列表项的孤儿续行，按外层作用域自动解除孤儿嵌套
+        if let Some(next_idx) = (sb + 1 < self.blocks.len()).then_some(sb + 1) {
+            let next_path = self.nest_of(next_idx).to_vec();
+            if let Some(&Ctn::Item(orphan_level)) = next_path.last() {
+                let scope = &next_path[..next_path.len() - 1];
+                let covered = self
+                    .item_level_in_scope(sb, scope)
+                    .is_some_and(|l| l >= orphan_level);
+                if !covered {
+                    self.detach_orphaned_list_children_from(next_idx, orphan_level, scope, &mut meta);
+                }
+            }
+        }
+        self.restore_ordered_runs(&meta);
         self.refresh_defs();
         start
     }
@@ -600,9 +647,13 @@ impl RichDoc {
         if let Some((prefix_len, checked)) = task_prefix {
             let mut rt = content.clone();
             rt.delete_range(0..prefix_len);
+            // 若当前段落是列表项下的续行子内容，剥离末尾 `Ctn::Item(level)` 并升为下一层子列表项
+            let indent = self
+                .pop_trailing_item_nest(id)
+                .map_or(0, |l| (l + 1).min(5));
             self.blocks[idx] = RichBlock::TaskListItem {
                 id,
-                indent: 0,
+                indent,
                 checked,
                 content: rt,
             };
@@ -612,9 +663,12 @@ impl RichDoc {
         if caret == 2 && (plain.starts_with("- ") || plain.starts_with("* ") || plain.starts_with("+ ")) {
             let mut rt = content.clone();
             rt.delete_range(0..2);
+            let indent = self
+                .pop_trailing_item_nest(id)
+                .map_or(0, |l| (l + 1).min(5));
             self.blocks[idx] = RichBlock::BulletListItem {
                 id,
-                indent: 0,
+                indent,
                 content: rt,
             };
             return Some(0);
@@ -625,9 +679,12 @@ impl RichDoc {
             if let Ok(number) = plain[..digits].parse::<u32>() {
                 let mut rt = content.clone();
                 rt.delete_range(0..digits + 2);
+                let indent = self
+                    .pop_trailing_item_nest(id)
+                    .map_or(0, |l| (l + 1).min(5));
                 self.blocks[idx] = RichBlock::OrderedListItem {
                     id,
-                    indent: 0,
+                    indent,
                     number,
                     content: rt,
                 };

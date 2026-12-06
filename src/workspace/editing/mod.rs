@@ -576,6 +576,7 @@ impl MarkdownWorkspace {
             window.focus(&self.focus_handle, cx);
         }
         self.mode = next;
+        self.refresh_search(cx);
         cx.notify();
     }
 

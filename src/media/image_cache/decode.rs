@@ -19,27 +19,36 @@ pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8
     Ok(out)
 }
 
-pub fn rgba_to_render_image(rgba: &[u8], width: u32, height: u32) -> Option<Arc<RenderImage>> {
-    // GPUI 的 RenderImage 像素格式为 BGRA，交换 R/B 通道
-    let mut bgra = rgba.to_vec();
-    for px in bgra.chunks_exact_mut(4) {
+pub fn rgba_vec_to_render_image(mut rgba: Vec<u8>, width: u32, height: u32) -> Option<Arc<RenderImage>> {
+    // GPUI 的 RenderImage 像素格式为 BGRA，原地交换 R/B 通道，零额外整帧拷贝
+    for px in rgba.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
-    let img = RgbaImage::from_raw(width, height, bgra)?;
+    let img = RgbaImage::from_raw(width, height, rgba)?;
     Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
 }
 
+pub fn rgba_to_render_image(rgba: &[u8], width: u32, height: u32) -> Option<Arc<RenderImage>> {
+    rgba_vec_to_render_image(rgba.to_vec(), width, height)
+}
+
 pub(super) fn looks_like_svg(bytes: &[u8], hint: Option<&str>) -> bool {
-    if hint.is_some_and(|h| {
-        h.to_ascii_lowercase().contains("svg") || h.to_ascii_lowercase().ends_with(".svg")
-    }) {
-        return true;
+    // 已知光栅图魔数（PNG/JPEG/GIF/WebP/BMP/ICO）绝不误判为 SVG，避免路径含 "svg" 子串时把真图片当 XML 解析失败
+    if image::guess_format(bytes).is_ok() {
+        return false;
     }
-    let prefix = bytes
-        .iter()
-        .copied()
-        .take(2048)
-        .collect::<Vec<_>>();
+    if let Some(h) = hint {
+        let lower = h.trim().to_ascii_lowercase();
+        let mime_svg = lower.starts_with("image/svg+xml");
+        let path_part = lower
+            .split_once('#')
+            .map_or(lower.as_str(), |(p, _)| p);
+        let path_part = path_part.split_once('?').map_or(path_part, |(p, _)| p);
+        if mime_svg || path_part.ends_with(".svg") || path_part.ends_with(".svgz") {
+            return true;
+        }
+    }
+    let prefix = bytes.iter().copied().take(2048).collect::<Vec<_>>();
     let s = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
     s.contains("<svg")
 }
@@ -68,11 +77,10 @@ pub fn decode_png_with_logical_size(
     logical_height: f32,
 ) -> Result<CachedImage, String> {
     let dyn_img = image::load_from_memory(png_bytes).map_err(|e| e.to_string())?;
-    let rgba_img = dyn_img.to_rgba8();
+    let rgba_img = dyn_img.into_rgba8();
     let (w, h) = (rgba_img.width(), rgba_img.height());
-    let rgba_bytes = rgba_img.into_raw();
-    let render_image =
-        rgba_to_render_image(&rgba_bytes, w, h).ok_or_else(|| "RenderImage failed".to_string())?;
+    let render_image = rgba_vec_to_render_image(rgba_img.into_raw(), w, h)
+        .ok_or_else(|| "RenderImage failed".to_string())?;
     Ok(CachedImage {
         render_image,
         width: w,
@@ -103,21 +111,25 @@ pub fn rasterize_svg_bytes(
     };
     let logical_w = (raw_w * fit).max(1.0);
     let logical_h = (raw_h * fit).max(1.0);
-    let px_w = ((logical_w * scale).round() as u32).clamp(1, 3200);
-    let px_h = ((logical_h * scale).round() as u32).clamp(1, 3200);
+    // 等比限制最大光栅边长 3200px，避免超长/超宽 SVG 单轴截断造成比例失真
+    let max_dim_scale = (3200.0 / logical_w).min(3200.0 / logical_h);
+    let eff_scale = scale.min(max_dim_scale).max(0.01);
+    let px_w = ((logical_w * eff_scale).round() as u32).clamp(1, 3200);
+    let px_h = ((logical_h * eff_scale).round() as u32).clamp(1, 3200);
     let mut pixmap = Pixmap::new(px_w, px_h).ok_or_else(|| "invalid svg dimensions".to_string())?;
     let sx = px_w as f32 / raw_w;
     let sy = px_h as f32 / raw_h;
     resvg::render(&tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
 
-    // tiny-skia 输出预乘 RGBA，反预乘后得到标准直通 RGBA
-    let mut rgba = Vec::with_capacity((px_w as usize) * (px_h as usize) * 4);
+    // tiny-skia 输出预乘 RGBA，反预乘后直接写出 BGRA，零二次拷贝
+    let mut bgra = Vec::with_capacity((px_w as usize) * (px_h as usize) * 4);
     for pixel in pixmap.pixels() {
         let c = pixel.demultiply();
-        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+        bgra.extend_from_slice(&[c.blue(), c.green(), c.red(), c.alpha()]);
     }
-    let render_image =
-        rgba_to_render_image(&rgba, px_w, px_h).ok_or_else(|| "RenderImage failed".to_string())?;
+    let img_buf = RgbaImage::from_raw(px_w, px_h, bgra)
+        .ok_or_else(|| "RenderImage failed".to_string())?;
+    let render_image = Arc::new(RenderImage::new(vec![Frame::new(img_buf)]));
     Ok((
         CachedImage {
             render_image,
@@ -164,16 +176,23 @@ pub fn decode_image_bytes(bytes: &[u8], hint: Option<&str>) -> Result<CachedImag
         return Ok(img);
     }
 
-    let mut dyn_img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    reader.limits(limits);
+    let mut dyn_img = reader.decode().map_err(|e| e.to_string())?;
     // 限制极端分辨率图片内存占用，同时保持清晰度
     if let Some((tw, th)) = scaled_decode_dims(dyn_img.width(), dyn_img.height()) {
         dyn_img = dyn_img.thumbnail(tw, th);
     }
-    let rgba_img = dyn_img.to_rgba8();
+    let rgba_img = dyn_img.into_rgba8();
     let (w, h) = (rgba_img.width(), rgba_img.height());
-    let rgba_bytes = rgba_img.into_raw();
-    let render_image =
-        rgba_to_render_image(&rgba_bytes, w, h).ok_or_else(|| "RenderImage failed".to_string())?;
+    let render_image = rgba_vec_to_render_image(rgba_img.into_raw(), w, h)
+        .ok_or_else(|| "RenderImage failed".to_string())?;
 
     Ok(CachedImage {
         render_image,

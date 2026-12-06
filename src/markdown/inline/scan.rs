@@ -8,33 +8,32 @@ pub(super) struct Piece {
     pub(super) src: Range<usize>,
     pub(super) disp: String,
     pub(super) exact: bool,
-    pub(super) soft_break: bool,
 }
 
 /// 把文本节点的源码和 markdown-rs 给出的值逐字对齐：转义和实体折成一个单元，
 /// 续行开头被去掉的空白隐藏，代码里的换行显示成空格。
-pub(super) fn align(src: &str, base: usize, value: &str) -> Vec<Piece> {
+/// `allow_escapes` 仅对普通文本为 `true`；行内代码里的反斜杠与 `&...;` 是字面量，不做转义折叠。
+pub(super) fn align(src: &str, base: usize, value: &str, allow_escapes: bool) -> Vec<Piece> {
     let mut out = Vec::new();
     let (mut i, mut k) = (0usize, 0usize);
     let bytes = src.as_bytes();
     while i < src.len() {
         let sc = src[i..].chars().next().unwrap();
         let vc = value[k..].chars().next();
-        if sc == '\\' && i + 1 < src.len() {
+        if allow_escapes && sc == '\\' && i + 1 < src.len() {
             let nc = bytes[i + 1] as char;
             if nc.is_ascii_punctuation() && vc == Some(nc) {
                 out.push(Piece {
                     src: base + i..base + i + 2,
                     disp: nc.to_string(),
                     exact: false,
-                    soft_break: false,
                 });
                 i += 2;
                 k += 1;
                 continue;
             }
         }
-        if sc == '&' && vc != Some('&') {
+        if allow_escapes && sc == '&' && vc != Some('&') {
             if let Some(semi) = src[i..].find(';').filter(|&s| (2..=32).contains(&s)) {
                 let name = &src[i + 1..i + semi];
                 let looks = name.starts_with('#') || name.chars().all(|c| c.is_ascii_alphanumeric());
@@ -44,7 +43,6 @@ pub(super) fn align(src: &str, base: usize, value: &str) -> Vec<Piece> {
                             src: base + i..base + i + semi + 1,
                             disp: vc.to_string(),
                             exact: false,
-                            soft_break: false,
                         });
                         i += semi + 1;
                         k += vc.len_utf8();
@@ -58,7 +56,6 @@ pub(super) fn align(src: &str, base: usize, value: &str) -> Vec<Piece> {
                 src: base + i..base + i + sc.len_utf8(),
                 disp: sc.to_string(),
                 exact: true,
-                soft_break: sc == '\n',
             });
             i += sc.len_utf8();
             k += sc.len_utf8();
@@ -69,7 +66,6 @@ pub(super) fn align(src: &str, base: usize, value: &str) -> Vec<Piece> {
                 src: base + i..base + i + 1,
                 disp: " ".into(),
                 exact: true,
-                soft_break: false,
             });
             i += 1;
             k += 1;
@@ -80,7 +76,6 @@ pub(super) fn align(src: &str, base: usize, value: &str) -> Vec<Piece> {
                 src: base + i..base + i + 1,
                 disp: String::new(),
                 exact: false,
-                soft_break: false,
             });
             i += 1;
             continue;
@@ -90,7 +85,6 @@ pub(super) fn align(src: &str, base: usize, value: &str) -> Vec<Piece> {
             src: base + i..base + src.len(),
             disp: value[k..].to_string(),
             exact: false,
-            soft_break: false,
         });
         return out;
     }

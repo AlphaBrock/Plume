@@ -255,10 +255,12 @@ impl<'a> XmlParser<'a> {
                 }
             }
             if self.rest().starts_with('<') {
+                let saved = self.pos;
                 if let Some(child) = self.parse_element() {
                     children.push(XmlNode::Element(child));
                 } else {
-                    self.pos += 1;
+                    // `parse_element` 失败时可能已前进至末尾；恢复到 `<` 后跳过 1 字节，杜绝越界 slice panic
+                    self.pos = saved + 1;
                 }
             } else {
                 let next_lt = self.rest().find('<').unwrap_or(self.rest().len());

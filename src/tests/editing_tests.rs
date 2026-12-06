@@ -815,3 +815,260 @@ fn typing_triple_backticks_keeps_literal_fence_prefix() {
     type_chars(&mut doc, 0, "py");
     assert_eq!(text_of(&doc, 0), "```py");
 }
+
+#[test]
+fn typora_ordered_list_backspace_creates_subcontent_and_renumbers() {
+    use crate::markdown::blocks::Ctn;
+
+    let mut doc = RichDoc::from_markdown("1. 第一项\n2. 第二项\n3. 第三项\n", None);
+    assert_eq!(ordered_numbers(&doc), [(0, 1), (0, 2), (0, 3)]);
+
+    // 1. 在序号 1 末尾回车：插入新序号 2，原序号 2/3 自动重排为 3/4
+    let rt0 = doc.blocks[0].rich_text().unwrap().clone();
+    let (l0, r0) = rt0.split_at(rt0.rendered_len());
+    let new_idx = doc.split_block_on_enter(0, l0, r0);
+    assert_eq!(new_idx, 1);
+    assert_eq!(ordered_numbers(&doc), [(0, 1), (0, 2), (0, 3), (0, 4)]);
+    assert_eq!(doc.to_markdown(), "1. 第一项\n2. \n3. 第二项\n4. 第三项\n");
+
+    // 2. 在空的序号 2 行首按 Backspace（Typora 行为）：删掉序号样式变为序号 1 的子内容，后续重排回 2/3
+    assert!(doc.backspace_at_start_of_list_item(1));
+    assert!(matches!(doc.blocks[1], RichBlock::Paragraph { .. }));
+    assert_eq!(doc.nest_of(1), &[Ctn::Item(0)]);
+    assert_eq!(ordered_numbers(&doc), [(0, 1), (0, 2), (0, 3)]);
+
+    // 3. 输入第一行子内容并回车：新增另一行同级子内容段落
+    type_chars(&mut doc, 1, "子内容第一行");
+    let rt1 = doc.blocks[1].rich_text().unwrap().clone();
+    let (l1, r1) = rt1.split_at(rt1.rendered_len());
+    let sub2_idx = doc.split_block_on_enter(1, l1, r1);
+    assert_eq!(sub2_idx, 2);
+    assert!(matches!(doc.blocks[2], RichBlock::Paragraph { .. }));
+    assert_eq!(doc.nest_of(2), &[Ctn::Item(0)]);
+    type_chars(&mut doc, 2, "子内容第二行");
+    assert_eq!(ordered_numbers(&doc), [(0, 1), (0, 2), (0, 3)]);
+
+    // 序列化与重新解析往返一致
+    let saved = doc.to_markdown();
+    assert_eq!(
+        saved,
+        "1. 第一项\n\n   子内容第一行\n\n   子内容第二行\n\n2. 第二项\n3. 第三项\n"
+    );
+    let reparsed = RichDoc::from_markdown(&saved, None);
+    assert_eq!(reparsed.blocks.len(), 5);
+    assert_eq!(reparsed.nest_of(1), &[Ctn::Item(0)]);
+    assert_eq!(reparsed.nest_of(2), &[Ctn::Item(0)]);
+    assert_eq!(ordered_numbers(&reparsed), [(0, 1), (0, 2), (0, 3)]);
+
+    // 4. 在子内容第二行末尾回车得到空子内容行，再次回车（Typora 双回车）自动升级为序号 2，后续重排为 3/4
+    let rt2 = doc.blocks[2].rich_text().unwrap().clone();
+    let (l2, r2) = rt2.split_at(rt2.rendered_len());
+    let empty_sub = doc.split_block_on_enter(2, l2, r2);
+    assert_eq!(empty_sub, 3);
+    assert_eq!(doc.nest_of(3), &[Ctn::Item(0)]);
+    assert!(doc.enter_on_empty_list_continuation(3));
+    assert!(matches!(
+        doc.blocks[3],
+        RichBlock::OrderedListItem {
+            indent: 0,
+            number: 2,
+            ..
+        }
+    ));
+    assert!(doc.nest_of(3).is_empty());
+    assert_eq!(ordered_numbers(&doc), [(0, 1), (0, 2), (0, 3), (0, 4)]);
+
+    // 5. 在空的序号 2 上再回车：退出有序列表回到普通段落，下方新列表从 1 开始重新编号
+    assert!(doc.exit_empty_top_level_list_item(3));
+    assert!(matches!(doc.blocks[3], RichBlock::Paragraph { .. }));
+    assert!(doc.nest_of(3).is_empty());
+    assert_eq!(ordered_numbers(&doc), [(0, 1), (0, 1), (0, 2)]);
+
+    // 6. 连续撤销逐步还原
+    doc.undo();
+    assert_eq!(ordered_numbers(&doc), [(0, 1), (0, 2), (0, 3), (0, 4)]);
+    doc.undo();
+    assert_eq!(doc.nest_of(3), &[Ctn::Item(0)]);
+    assert_eq!(ordered_numbers(&doc), [(0, 1), (0, 2), (0, 3)]);
+}
+
+#[test]
+fn typora_backspace_handles_nonempty_first_nested_and_quoted_list_items() {
+    use crate::markdown::blocks::Ctn;
+
+    // 1. 非空第 2 项行首退格变为第 1 项子内容并重排第 3 项，再退格合并回第 1 项
+    let mut doc = RichDoc::from_markdown("1. 标题\n2. 补充说明\n3. 下项\n", None);
+    assert!(doc.backspace_at_start_of_list_item(1));
+    assert_eq!(doc.nest_of(1), &[Ctn::Item(0)]);
+    assert_eq!(text_of(&doc, 1), "补充说明");
+    assert_eq!(ordered_numbers(&doc), [(0, 1), (0, 2)]);
+    let md = doc.to_markdown();
+    assert_eq!(md, "1. 标题\n\n   补充说明\n\n2. 下项\n");
+    let back = RichDoc::from_markdown(&md, None);
+    assert_eq!(back.blocks.len(), 3);
+    assert_eq!(back.nest_of(1), &[Ctn::Item(0)]);
+
+    let join = doc.merge_paragraph_into_prev(1).expect("should merge into item 1");
+    assert_eq!(join, "标题".len());
+    assert_eq!(text_of(&doc, 0), "标题补充说明");
+    assert_eq!(ordered_numbers(&doc), [(0, 1), (0, 2)]);
+
+    // 2. 第 1 项行首退格：退为顶层普通段落，剩余列表从 1 重排且保存时带空行不触发懒续行合并
+    let mut doc2 = RichDoc::from_markdown("1. 首项\n2. 次项\n3. 末项\n", None);
+    assert!(doc2.backspace_at_start_of_list_item(0));
+    assert!(matches!(doc2.blocks[0], RichBlock::Paragraph { .. }));
+    assert!(doc2.nest_of(0).is_empty());
+    assert_eq!(ordered_numbers(&doc2), [(0, 1), (0, 2)]);
+    let md2 = doc2.to_markdown();
+    assert_eq!(md2, "首项\n\n1. 次项\n2. 末项\n");
+    let back2 = RichDoc::from_markdown(&md2, None);
+    assert_eq!(back2.blocks.len(), 3);
+    assert!(matches!(back2.blocks[0], RichBlock::Paragraph { .. }));
+
+    // 3. 嵌套列表退格：子列表第 2 项退为 Ctn::Item(1)，子列表第 1 项退为父项 Ctn::Item(0)
+    let mut doc3 = RichDoc::from_markdown("1. a\n    1. a1\n    2. a2\n    3. a3\n2. b\n", None);
+    assert!(doc3.backspace_at_start_of_list_item(2));
+    assert_eq!(doc3.nest_of(2), &[Ctn::Item(1)]);
+    assert_eq!(ordered_numbers(&doc3), [(0, 1), (1, 1), (1, 2), (0, 2)]);
+
+    assert!(doc3.backspace_at_start_of_list_item(1));
+    assert_eq!(doc3.nest_of(1), &[Ctn::Item(0)]);
+    // a1 原下的子内容 a2 跟随降级到 Ctn::Item(0)，后续 a3 重新从 1 开始
+    assert_eq!(doc3.nest_of(2), &[Ctn::Item(0)]);
+    assert_eq!(ordered_numbers(&doc3), [(0, 1), (1, 1), (0, 2)]);
+
+    // 4. 引用块内有序列表与块外有序列表互不串号，退格保留外层 Ctn::Quote
+    let mut doc4 = RichDoc::from_markdown("> 1. q1\n> 2. q2\n> 3. q3\n\n1. out\n", None);
+    assert_eq!(ordered_numbers(&doc4), [(0, 1), (0, 2), (0, 3), (0, 1)]);
+    assert!(doc4.backspace_at_start_of_list_item(1));
+    assert_eq!(doc4.nest_of(1), &[Ctn::Quote, Ctn::Item(0)]);
+    assert_eq!(ordered_numbers(&doc4), [(0, 1), (0, 2), (0, 1)]);
+    let md4 = doc4.to_markdown();
+    let back4 = RichDoc::from_markdown(&md4, None);
+    assert_eq!(back4.nest_of(1), &[Ctn::Quote, Ctn::Item(0)]);
+    assert_eq!(ordered_numbers(&back4), [(0, 1), (0, 2), (0, 1)]);
+}
+
+#[test]
+fn typora_bullet_task_subcontent_and_tab_shift_tab_paragraphs() {
+    use crate::markdown::blocks::Ctn;
+
+    // 1. 无序列表与任务列表同样支持退格转子内容 + 空子内容回车恢复列表项
+    let mut bdoc = RichDoc::from_markdown("- 项目一\n- \n", None);
+    assert!(bdoc.backspace_at_start_of_list_item(1));
+    assert_eq!(bdoc.nest_of(1), &[Ctn::Item(0)]);
+    assert!(bdoc.enter_on_empty_list_continuation(1));
+    assert!(matches!(bdoc.blocks[1], RichBlock::BulletListItem { indent: 0, .. }));
+
+    let mut tdoc = RichDoc::from_markdown("- [x] 已完成\n", None);
+    let trt0 = tdoc.blocks[0].rich_text().unwrap().clone();
+    let (tl0, tr0) = trt0.split_at(trt0.rendered_len());
+    let next_task = tdoc.split_block_on_enter(0, tl0, tr0);
+    assert_eq!(next_task, 1);
+    assert!(matches!(
+        tdoc.blocks[1],
+        RichBlock::TaskListItem {
+            indent: 0,
+            checked: false,
+            ..
+        }
+    ));
+    assert!(tdoc.backspace_at_start_of_list_item(1));
+    assert_eq!(tdoc.nest_of(1), &[Ctn::Item(0)]);
+    type_chars(&mut tdoc, 1, "备注细节");
+    let tmd = tdoc.to_markdown();
+    assert_eq!(tmd, "- [x] 已完成\n\n  备注细节\n");
+    let tback = RichDoc::from_markdown(&tmd, None);
+    assert_eq!(tback.blocks.len(), 2);
+    assert_eq!(tback.nest_of(1), &[Ctn::Item(0)]);
+
+    let rt = tdoc.blocks[1].rich_text().unwrap().clone();
+    let (l, r) = rt.split_at(rt.rendered_len());
+    let empty_sub = tdoc.split_block_on_enter(1, l, r);
+    assert!(tdoc.enter_on_empty_list_continuation(empty_sub));
+    assert!(matches!(
+        tdoc.blocks[empty_sub],
+        RichBlock::TaskListItem {
+            indent: 0,
+            checked: false,
+            ..
+        }
+    ));
+
+    // 2. Tab / Shift+Tab 自由拉入与退出列表子内容，并自动合并/拆分前后有序列表编号
+    let mut pdoc = RichDoc::from_markdown("1. 一\n\n普通段落\n\n1. 二\n", None);
+    assert_eq!(ordered_numbers(&pdoc), [(0, 1), (0, 1)]);
+    assert!(pdoc.indent_paragraph_in_list(1, 1));
+    assert_eq!(pdoc.nest_of(1), &[Ctn::Item(0)]);
+    assert_eq!(ordered_numbers(&pdoc), [(0, 1), (0, 2)]);
+    assert!(!pdoc.indent_paragraph_in_list(1, 1)); // 上方只有 0 级，不能再缩进
+
+    assert!(pdoc.indent_paragraph_in_list(1, -1));
+    assert!(pdoc.nest_of(1).is_empty());
+    assert_eq!(ordered_numbers(&pdoc), [(0, 1), (0, 1)]);
+
+    // 3. 嵌套列表下的段落逐级 Tab：无 -> Item(0) -> Item(1)，Shift+Tab 逐级退回
+    let mut ndoc = RichDoc::from_markdown("1. a\n    1. a1\n\n说明\n", None);
+    assert!(ndoc.indent_paragraph_in_list(2, 1));
+    assert_eq!(ndoc.nest_of(2), &[Ctn::Item(0)]);
+    assert!(ndoc.indent_paragraph_in_list(2, 1));
+    assert_eq!(ndoc.nest_of(2), &[Ctn::Item(1)]);
+    assert!(!ndoc.indent_paragraph_in_list(2, 1));
+    assert!(ndoc.indent_paragraph_in_list(2, -1));
+    assert_eq!(ndoc.nest_of(2), &[Ctn::Item(0)]);
+    assert!(ndoc.indent_paragraph_in_list(2, -1));
+    assert!(ndoc.nest_of(2).is_empty());
+}
+
+#[test]
+fn typora_subcontent_shortcuts_enter_with_children_and_orphan_safety() {
+    use crate::markdown::blocks::Ctn;
+
+    // 1. 在列表子内容段落里输入 `- ` / `1. ` / `[]` 自动升为干净的下一层子列表项，且撤销同时恢复 nest
+    let mut doc = RichDoc::from_markdown("1. 主项\n2. \n", None);
+    assert!(doc.backspace_at_start_of_list_item(1));
+    assert_eq!(doc.nest_of(1), &[Ctn::Item(0)]);
+    type_chars(&mut doc, 1, "- ");
+    assert!(matches!(doc.blocks[1], RichBlock::BulletListItem { indent: 1, .. }));
+    assert!(doc.nest_of(1).is_empty(), "list item must not retain Ctn::Item in nest");
+    doc.undo();
+    assert!(matches!(doc.blocks[1], RichBlock::Paragraph { .. }));
+    assert_eq!(doc.nest_of(1), &[Ctn::Item(0)]);
+
+    // 输入 `5. ` 在普通段落应保留自定义起始号 5
+    let mut custom = RichDoc::from_markdown("", None);
+    type_chars(&mut custom, 0, "5. ");
+    assert!(matches!(
+        custom.blocks[0],
+        RichBlock::OrderedListItem {
+            indent: 0,
+            number: 5,
+            ..
+        }
+    ));
+
+    // 2. 列表项下方已有子内容时，在非空列表项末尾按 Enter 应插入同层子内容而非抢走原有子内容
+    let mut with_sub = RichDoc::from_markdown("1. 标题\n\n   既有子内容\n\n2. 下一项\n", None);
+    let rt0 = with_sub.blocks[0].rich_text().unwrap().clone();
+    let (l0, r0) = rt0.split_at(rt0.rendered_len());
+    let inserted = with_sub.split_block_on_enter(0, l0, r0);
+    assert_eq!(inserted, 1);
+    assert!(matches!(with_sub.blocks[1], RichBlock::Paragraph { .. }));
+    assert_eq!(with_sub.nest_of(1), &[Ctn::Item(0)]);
+    assert_eq!(with_sub.nest_of(2), &[Ctn::Item(0)]);
+    assert_eq!(ordered_numbers(&with_sub), [(0, 1), (0, 2)]);
+
+    // 3. 删除带子内容的顶层第 1 项或 Delete 向上合并时，不得残留孤儿 Ctn::Item，且后续自动重排
+    let mut del_doc = RichDoc::from_markdown("1. 首项\n\n   子说明\n\n2. 次项\n3. 末项\n", None);
+    del_doc.delete_block(0);
+    assert!(matches!(del_doc.blocks[0], RichBlock::Paragraph { .. }));
+    assert!(del_doc.nest_of(0).is_empty());
+    assert_eq!(ordered_numbers(&del_doc), [(0, 1), (0, 2)]);
+
+    let mut merge_doc = RichDoc::from_markdown("正文\n\n1. 首项\n\n   子说明\n\n2. 次项\n", None);
+    assert!(merge_doc.merge_next_into_block(0));
+    assert_eq!(text_of(&merge_doc, 0), "正文首项");
+    assert!(merge_doc.nest_of(1).is_empty());
+    assert_eq!(ordered_numbers(&merge_doc), [(0, 1)]);
+    let _ = doc;
+}

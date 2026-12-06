@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// 记录某段有序列表在结构变更前的起始编号与书写风格（供变更后自动重编号）
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OrderedRunInfo {
+    pub(super) start: u32,
+    /// 原列表是否为全写 `1.` 风格（如 `1. 一\n1. 二\n1. 三`），若是则保持每项为 `1.`
+    pub(super) all_ones: bool,
+}
+
 impl RichDoc {
     /// 点文档底部空白时在最后追加一个顶层空段落给光标落脚（引用、列表后面也在容器外）。
     /// 文末空段落不写进文件，所以不算改动。
@@ -510,7 +518,9 @@ impl RichDoc {
     /// 回车拆块：
     /// - H1–H6 标题在最左侧（`left_rt` 为空）按回车时，原行变为不带标题样式的普通空段落，
     ///   标题样式与内容整体下移到新行，光标落在新行（标题行）开头。
-    /// - 其余块按常规拆分：左侧留在当前块，右侧写入新块并继承容器嵌套。
+    /// - 若非空列表项下方紧跟属于它的续行子块（如 `Paragraph[Ctn::Item(level)]`），在项内回车插入同层续行子段，
+    ///   避免新建空列表项把原有子内容“抢走”（与 Typora `<li><p>...</p><p>...</p></li>` 行为一致）。
+    /// - 其余块按常规拆分：左侧留在当前块，右侧写入新块并继承容器嵌套，有序列表自动重编号。
     pub fn split_block_on_enter(
         &mut self,
         idx: usize,
@@ -518,6 +528,7 @@ impl RichDoc {
         right_rt: RichText,
     ) -> usize {
         self.push_undo();
+        let meta = self.ordered_run_meta();
         if let RichBlock::Heading { id, level, .. } = self.blocks[idx] {
             if left_rt.is_empty() {
                 let para_id = self.alloc_id();
@@ -547,10 +558,42 @@ impl RichDoc {
             };
             self.nest.entry(id).or_default().push(Ctn::Quote);
         }
+        let cur_list_indent = self.blocks[idx].list_indent();
+        let cur_scope = self.nest_of(idx).to_vec();
+        // 列表项下方紧跟该项自己的续行子块（非子列表项）且左侧非空时，回车新增同层续行子段落
+        let insert_as_continuation = if let Some(level) = cur_list_indent {
+            !left_rt.is_empty()
+                && self.blocks.get(idx + 1).is_some_and(|next| {
+                    !next.is_list_item() && {
+                        let np = self.nest_of(idx + 1);
+                        np.starts_with(&cur_scope)
+                            && np.get(cur_scope.len()) == Some(&Ctn::Item(level))
+                    }
+                })
+        } else {
+            false
+        };
+        let prev_display_num = self.display_numbers().get(&idx).copied();
         if let Some(rt) = self.blocks[idx].rich_text_mut() {
             *rt = left_rt;
         }
         let next_id = self.alloc_id();
+        let next_idx = idx + 1;
+        if insert_as_continuation {
+            let level = cur_list_indent.unwrap_or(0);
+            self.blocks.insert(
+                next_idx,
+                RichBlock::Paragraph {
+                    id: next_id,
+                    content: right_rt,
+                },
+            );
+            let mut cont_path = cur_scope;
+            cont_path.push(Ctn::Item(level));
+            self.nest.insert(next_id, cont_path);
+            self.dirty = true;
+            return next_idx;
+        }
         let next_block = match &self.blocks[idx] {
             RichBlock::BulletListItem { indent, .. } => RichBlock::BulletListItem {
                 id: next_id,
@@ -560,7 +603,7 @@ impl RichDoc {
             RichBlock::OrderedListItem { indent, number, .. } => RichBlock::OrderedListItem {
                 id: next_id,
                 indent: *indent,
-                number: number + 1,
+                number: prev_display_num.unwrap_or(*number).saturating_add(1),
                 content: right_rt,
             },
             RichBlock::TaskListItem { indent, .. } => RichBlock::TaskListItem {
@@ -574,9 +617,11 @@ impl RichDoc {
                 content: right_rt,
             },
         };
-        let next_idx = idx + 1;
         self.blocks.insert(next_idx, next_block);
         self.inherit_nest(idx, next_idx);
+        if cur_list_indent.is_some() {
+            self.restore_ordered_runs(&meta);
+        }
         self.dirty = true;
         next_idx
     }
@@ -651,16 +696,16 @@ impl RichDoc {
         let Some(block) = self.blocks.get(index).cloned() else {
             return;
         };
+        let Some(content) = block.rich_text().cloned() else {
+            return;
+        };
         let id = block.id();
         self.push_undo();
         self.blocks[index] = match block {
-            RichBlock::Blockquote { content, .. } | RichBlock::Alert { content, .. } => {
+            RichBlock::Blockquote { .. } | RichBlock::Alert { .. } => {
                 RichBlock::Paragraph { id, content }
             }
-            other => RichBlock::Blockquote {
-                id,
-                content: other.rich_text().cloned().unwrap_or_default(),
-            },
+            _ => RichBlock::Blockquote { id, content },
         };
         self.dirty = true;
     }
@@ -669,16 +714,31 @@ impl RichDoc {
         let Some(block) = self.blocks.get(index).cloned() else {
             return;
         };
+        let Some(content) = block.rich_text().cloned() else {
+            return;
+        };
         let id = block.id();
         self.push_undo();
-        self.blocks[index] = match block {
-            RichBlock::BulletListItem { content, .. } => RichBlock::Paragraph { id, content },
-            other => RichBlock::BulletListItem {
-                id,
-                indent: 0,
-                content: other.rich_text().cloned().unwrap_or_default(),
-            },
-        };
+        let mut meta = self.ordered_run_meta();
+        let scope = self.nest_of(index).to_vec();
+        match block {
+            RichBlock::BulletListItem { indent, .. } => {
+                self.blocks[index] = RichBlock::Paragraph { id, content };
+                self.detach_orphaned_list_children_from(index + 1, indent, &scope, &mut meta);
+            }
+            other => {
+                let indent = if let Some(cur) = other.list_indent() {
+                    cur
+                } else if let Some(cont_level) = self.pop_trailing_item_nest(id) {
+                    (cont_level + 1).min(5)
+                } else {
+                    0
+                };
+                meta.remove(&id);
+                self.blocks[index] = RichBlock::BulletListItem { id, indent, content };
+            }
+        }
+        self.restore_ordered_runs(&meta);
         self.dirty = true;
     }
 
@@ -686,25 +746,46 @@ impl RichDoc {
         let Some(block) = self.blocks.get(index).cloned() else {
             return;
         };
+        let Some(content) = block.rich_text().cloned() else {
+            return;
+        };
         let id = block.id();
-        let next_num = if index > 0 {
-            match self.blocks.get(index - 1) {
-                Some(RichBlock::OrderedListItem { number, .. }) => number + 1,
-                _ => 1,
-            }
-        } else {
-            1
-        };
         self.push_undo();
-        self.blocks[index] = match block {
-            RichBlock::OrderedListItem { content, .. } => RichBlock::Paragraph { id, content },
-            other => RichBlock::OrderedListItem {
-                id,
-                indent: 0,
-                number: next_num,
-                content: other.rich_text().cloned().unwrap_or_default(),
-            },
-        };
+        let mut meta = self.ordered_run_meta();
+        let scope = self.nest_of(index).to_vec();
+        match block {
+            RichBlock::OrderedListItem { indent, .. } => {
+                meta.remove(&id);
+                self.blocks[index] = RichBlock::Paragraph { id, content };
+                self.detach_orphaned_list_children_from(index + 1, indent, &scope, &mut meta);
+            }
+            other => {
+                let indent = if let Some(cur) = other.list_indent() {
+                    cur
+                } else if let Some(cont_level) = self.pop_trailing_item_nest(id) {
+                    (cont_level + 1).min(5)
+                } else {
+                    0
+                };
+                let new_scope = self.nest_of(index).to_vec();
+                let next_num = index
+                    .checked_sub(1)
+                    .and_then(|p| self.list_item_at_level_above_in_scope(p, indent, &new_scope))
+                    .and_then(|p| {
+                        matches!(self.blocks[p], RichBlock::OrderedListItem { .. })
+                            .then(|| self.display_numbers().get(&p).copied().unwrap_or(1) + 1)
+                    })
+                    .unwrap_or(1);
+                meta.remove(&id);
+                self.blocks[index] = RichBlock::OrderedListItem {
+                    id,
+                    indent,
+                    number: next_num,
+                    content,
+                };
+            }
+        }
+        self.restore_ordered_runs(&meta);
         self.dirty = true;
     }
 
@@ -712,17 +793,36 @@ impl RichDoc {
         let Some(block) = self.blocks.get(index).cloned() else {
             return;
         };
+        let Some(content) = block.rich_text().cloned() else {
+            return;
+        };
         let id = block.id();
         self.push_undo();
-        self.blocks[index] = match block {
-            RichBlock::TaskListItem { content, .. } => RichBlock::Paragraph { id, content },
-            other => RichBlock::TaskListItem {
-                id,
-                indent: 0,
-                checked: false,
-                content: other.rich_text().cloned().unwrap_or_default(),
-            },
-        };
+        let mut meta = self.ordered_run_meta();
+        let scope = self.nest_of(index).to_vec();
+        match block {
+            RichBlock::TaskListItem { indent, .. } => {
+                self.blocks[index] = RichBlock::Paragraph { id, content };
+                self.detach_orphaned_list_children_from(index + 1, indent, &scope, &mut meta);
+            }
+            other => {
+                let indent = if let Some(cur) = other.list_indent() {
+                    cur
+                } else if let Some(cont_level) = self.pop_trailing_item_nest(id) {
+                    (cont_level + 1).min(5)
+                } else {
+                    0
+                };
+                meta.remove(&id);
+                self.blocks[index] = RichBlock::TaskListItem {
+                    id,
+                    indent,
+                    checked: false,
+                    content,
+                };
+            }
+        }
+        self.restore_ordered_runs(&meta);
         self.dirty = true;
     }
 
@@ -864,6 +964,8 @@ impl RichDoc {
         }
         self.push_undo();
         if self.blocks.len() == 1 {
+            let old_id = self.blocks[0].id();
+            self.nest.remove(&old_id);
             let id = self.alloc_id();
             self.blocks[0] = RichBlock::Paragraph {
                 id,
@@ -873,13 +975,28 @@ impl RichDoc {
             self.refresh_defs();
             return 0;
         }
-        self.blocks.remove(index);
+        let mut meta = self.ordered_run_meta();
+        let removed_level = self.blocks[index].list_indent();
+        let removed_scope = self.nest_of(index).to_vec();
+        let removed_id = self.blocks.remove(index).id();
+        self.nest.remove(&removed_id);
+        meta.remove(&removed_id);
+        if let Some(level) = removed_level {
+            let still_has_parent = index > 0
+                && self
+                    .item_level_in_scope(index - 1, &removed_scope)
+                    .is_some_and(|pl| pl >= level);
+            if !still_has_parent {
+                self.detach_orphaned_list_children_from(index, level, &removed_scope, &mut meta);
+            }
+        }
+        self.restore_ordered_runs(&meta);
         self.dirty = true;
         self.refresh_defs();
         index.min(self.blocks.len().saturating_sub(1))
     }
 
-    /// 拖动块手柄时一起搬走的块：列表项带上紧跟其后属于它的内容（缩进更深的子项、
+    /// 拖动块手柄时一起搬走的块：列表项带上紧跟其后属于它的内容（同引用作用域内缩进更深的子项、
     /// 缩进在它下面的段落/代码块/图片等），其他块就是它自己
     pub fn drag_span(&self, index: usize) -> std::ops::Range<usize> {
         let Some(level) = self.blocks.get(index).map(RichBlock::list_indent) else {
@@ -887,14 +1004,19 @@ impl RichDoc {
         };
         let mut end = index + 1;
         if let Some(level) = level {
-            let belongs = |b: &RichBlock| match b.list_indent() {
-                Some(l) => l > level,
-                None => self
-                    .nest
-                    .get(&b.id())
-                    .is_some_and(|n| n.iter().any(|c| matches!(c, Ctn::Item(l) if *l >= level))),
+            let scope = self.nest_of(index);
+            let belongs = |k: usize| {
+                let b = &self.blocks[k];
+                let p = self.nest_of(k);
+                match b.list_indent() {
+                    Some(l) if p == scope => l > level,
+                    _ => {
+                        p.starts_with(scope)
+                            && matches!(p.get(scope.len()), Some(Ctn::Item(l)) if *l >= level)
+                    }
+                }
             };
-            while self.blocks.get(end).is_some_and(belongs) {
+            while end < self.blocks.len() && belongs(end) {
                 end += 1;
             }
         }
@@ -909,61 +1031,146 @@ impl RichDoc {
             return None;
         }
         self.push_undo();
-        let mut starts = self.ordered_run_starts();
+        let mut meta = self.ordered_run_meta();
         let count = range.len();
         let start = super::table_and_query::move_span(&mut self.blocks, range, to);
-        self.relevel_moved(start..start + count, &mut starts);
-        self.restore_ordered_starts(&starts);
+        self.relevel_moved(start..start + count, &mut meta);
+        self.restore_ordered_runs(&meta);
         self.dirty = true;
         self.refresh_defs();
         Some(start)
     }
 
-    /// 第 `k` 块所在的列表层级：列表项是自己的缩进，列表项里的续行段落/代码块是所属那项的层级
-    fn item_level(&self, k: usize) -> Option<u8> {
-        let b = self.blocks.get(k)?;
-        b.list_indent().or_else(|| {
-            self.nest_of(k)
-                .iter()
-                .filter_map(|c| match c {
-                    Ctn::Item(l) => Some(*l),
-                    Ctn::Quote => None,
-                })
-                .max()
-        })
+    /// 如果 `id` 的容器路径末尾是 `Ctn::Item(level)`，弹出它并返回 `Some(level)`（空路径同步清理）
+    pub(super) fn pop_trailing_item_nest(&mut self, id: u64) -> Option<u8> {
+        let path = self.nest.get_mut(&id)?;
+        let level = match path.last() {
+            Some(&Ctn::Item(l)) => l,
+            _ => return None,
+        };
+        path.pop();
+        if path.is_empty() {
+            self.nest.remove(&id);
+        }
+        Some(level)
     }
 
-    /// 从第 `from` 块往上找同一串列表里第 `level` 层的列表项（碰到更浅的项或列表外的块就停）
-    fn list_item_at_level_above(&self, from: usize, level: u8) -> Option<usize> {
-        for k in (0..=from.min(self.blocks.len().checked_sub(1)?)).rev() {
-            match self.blocks[k].list_indent() {
-                Some(l) if l == level => return Some(k),
-                Some(l) if l < level => return None,
-                Some(_) => {}
-                None => {
-                    if self.item_level(k)? < level {
-                        return None;
-                    }
-                }
+    /// 在指定外层作用域 `scope`（如顶层 `[]` 或引用内 `[Ctn::Quote]`）内，第 `k` 块所处的列表层级：
+    /// 同作用域列表项返回自身缩进；同作用域列表项内容区内的续行块返回该作用域下一层的 `Ctn::Item(l)`。
+    pub(super) fn item_level_in_scope(&self, k: usize, scope: &[Ctn]) -> Option<u8> {
+        let b = self.blocks.get(k)?;
+        let p = self.nest_of(k);
+        if p == scope {
+            return b.list_indent();
+        }
+        if p.starts_with(scope) {
+            if let Some(&Ctn::Item(l)) = p.get(scope.len()) {
+                return Some(l);
             }
         }
         None
     }
 
+    /// 从第 `from` 块往上找同一作用域 `scope`、同一串列表里第 `level` 层的列表项（碰到更浅的项或列表外/跨作用域块就停）
+    fn list_item_at_level_above_in_scope(&self, from: usize, level: u8, scope: &[Ctn]) -> Option<usize> {
+        for k in (0..=from.min(self.blocks.len().checked_sub(1)?)).rev() {
+            let p = self.nest_of(k);
+            if p == scope {
+                match self.blocks[k].list_indent() {
+                    Some(l) if l == level => return Some(k),
+                    Some(l) if l < level => return None,
+                    Some(_) => {}
+                    None => return None,
+                }
+            } else if p.starts_with(scope) {
+                match p.get(scope.len()) {
+                    Some(&Ctn::Item(l)) if l >= level => {}
+                    _ => return None,
+                }
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// 当位于 `scope`、层级 `parent_level` 的列表项被删除或降级为列表外段落时，
+    /// 清理紧跟其后从属于它的子块，避免残留无父列表项的孤儿 `Ctn::Item` 或越级子项。
+    pub(super) fn detach_orphaned_list_children_from(
+        &mut self,
+        start_idx: usize,
+        parent_level: u8,
+        scope: &[Ctn],
+        meta: &mut HashMap<u64, OrderedRunInfo>,
+    ) {
+        let mut k = start_idx;
+        while k < self.blocks.len() {
+            let id = self.blocks[k].id();
+            let p = self.nest_of(k).to_vec();
+            if p == scope {
+                match self.blocks[k].list_indent() {
+                    Some(l) if l > parent_level => {
+                        meta.remove(&id);
+                        match &mut self.blocks[k] {
+                            RichBlock::BulletListItem { indent, .. }
+                            | RichBlock::OrderedListItem { indent, .. }
+                            | RichBlock::TaskListItem { indent, .. } => {
+                                *indent = l.saturating_sub(1);
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    _ => break,
+                }
+            } else if p.starts_with(scope) {
+                match p.get(scope.len()) {
+                    Some(&Ctn::Item(l)) if l >= parent_level => {
+                        meta.remove(&id);
+                        if let Some(nest) = self.nest.get_mut(&id) {
+                            if l == parent_level {
+                                if parent_level == 0 {
+                                    nest.remove(scope.len());
+                                } else {
+                                    nest[scope.len()] = Ctn::Item(parent_level - 1);
+                                }
+                            } else {
+                                nest[scope.len()] = Ctn::Item(l - 1);
+                            }
+                            if nest.is_empty() {
+                                self.nest.remove(&id);
+                            }
+                        }
+                        k += 1;
+                    }
+                    _ => break,
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     /// 列表项落在 `prev` 和 `next` 两块之间时该在第几层，以及该学哪一项的列表类型：
     /// 下面紧跟的是列表项就当它的同级（最多比上面深一层），否则当上面那项的同级；
     /// 上面不是列表就回到最外层
-    fn drop_level(&self, prev: Option<usize>, next: Option<usize>) -> (u8, Option<usize>) {
-        let pl = prev.and_then(|k| self.item_level(k));
-        let next_item = next.filter(|&k| self.blocks.get(k).is_some_and(RichBlock::is_list_item));
+    fn drop_level(&self, prev: Option<usize>, next: Option<usize>, scope: &[Ctn]) -> (u8, Option<usize>) {
+        let pl = prev.and_then(|k| self.item_level_in_scope(k, scope));
+        let next_item = next.filter(|&k| {
+            self.blocks.get(k).is_some_and(RichBlock::is_list_item) && self.nest_of(k) == scope
+        });
         let nl = next_item.and_then(|k| self.blocks[k].list_indent());
         match (prev, pl, nl) {
             (Some(p), Some(pl), Some(nl)) => {
                 let level = nl.min(pl + 1);
-                let like = if level == nl { next_item } else { self.list_item_at_level_above(p, level) };
+                let like = if level == nl {
+                    next_item
+                } else {
+                    self.list_item_at_level_above_in_scope(p, level, scope)
+                };
                 (level, like)
             }
-            (Some(p), Some(pl), None) => (pl, self.list_item_at_level_above(p, pl)),
+            (Some(p), Some(pl), None) => (pl, self.list_item_at_level_above_in_scope(p, pl, scope)),
             (_, _, Some(0)) => (0, next_item),
             _ => (0, None),
         }
@@ -1014,29 +1221,41 @@ impl RichDoc {
         };
     }
 
-    /// 把 `span` 这组块整体从第 `cur` 层挪到第 `next` 层：列表项改缩进，续行段落等改容器里的层级。
+    /// 把 `span` 这组块在 `scope` 作用域内整体从第 `cur` 层挪到第 `next` 层：列表项改缩进，续行段落等改容器里的层级。
     /// 挪了的有序项不再算原来那段的：编号由它们落进的那段决定
-    fn shift_span_levels(&mut self, span: std::ops::Range<usize>, cur: u8, next: u8, starts: &mut HashMap<u64, u32>) {
+    fn shift_span_levels(
+        &mut self,
+        span: std::ops::Range<usize>,
+        cur: u8,
+        next: u8,
+        scope: &[Ctn],
+        meta: &mut HashMap<u64, OrderedRunInfo>,
+    ) {
         let d = i16::from(next) - i16::from(cur);
         let shift = |l: u8| (i16::from(l) + d).clamp(0, 5) as u8;
         for k in span {
             let id = self.blocks[k].id();
-            starts.remove(&id);
+            meta.remove(&id);
             if d == 0 {
                 continue;
             }
-            match &mut self.blocks[k] {
-                RichBlock::BulletListItem { indent, .. }
-                | RichBlock::OrderedListItem { indent, .. }
-                | RichBlock::TaskListItem { indent, .. } => *indent = shift(*indent),
-                _ => {
-                    if let Some(nest) = self.nest.get_mut(&id) {
-                        for c in nest.iter_mut() {
-                            if let Ctn::Item(l) = c {
-                                if *l >= cur {
-                                    *l = shift(*l);
-                                }
-                            }
+            let same_scope = self.nest_of(k) == scope;
+            if same_scope {
+                match &mut self.blocks[k] {
+                    RichBlock::BulletListItem { indent, .. }
+                    | RichBlock::OrderedListItem { indent, .. }
+                    | RichBlock::TaskListItem { indent, .. } => {
+                        *indent = shift(*indent);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(nest) = self.nest.get_mut(&id) {
+                if nest.starts_with(scope) {
+                    if let Some(Ctn::Item(l)) = nest.get_mut(scope.len()) {
+                        if *l >= cur {
+                            *l = shift(*l);
                         }
                     }
                 }
@@ -1046,16 +1265,17 @@ impl RichDoc {
 
     /// 搬到新位置的一组块：领头的是列表项就按新邻居定层级和列表类型（子项跟着一起挪层），
     /// 编号交给落进的那段列表重新数
-    fn relevel_moved(&mut self, span: std::ops::Range<usize>, starts: &mut HashMap<u64, u32>) {
+    fn relevel_moved(&mut self, span: std::ops::Range<usize>, meta: &mut HashMap<u64, OrderedRunInfo>) {
         let Some(cur) = self.blocks.get(span.start).and_then(RichBlock::list_indent) else {
             for k in span {
-                starts.remove(&self.blocks[k].id());
+                meta.remove(&self.blocks[k].id());
             }
             return;
         };
-        let (level, like) = self.drop_level(span.start.checked_sub(1), Some(span.end));
+        let scope = self.nest_of(span.start).to_vec();
+        let (level, like) = self.drop_level(span.start.checked_sub(1), Some(span.end), &scope);
         let first = span.start;
-        self.shift_span_levels(span, cur, level, starts);
+        self.shift_span_levels(span, cur, level, &scope, meta);
         if let Some(like) = like {
             self.adopt_list_kind(first, like, false);
         }
@@ -1066,7 +1286,8 @@ impl RichDoc {
         let Some(cur) = self.blocks.get(span.start).and_then(RichBlock::list_indent) else {
             return 0;
         };
-        let (level, _) = self.drop_level(to.checked_sub(1), Some(to));
+        let scope = self.nest_of(span.start);
+        let (level, _) = self.drop_level(to.checked_sub(1), Some(to), scope);
         i16::from(level) - i16::from(cur)
     }
 
@@ -1078,92 +1299,351 @@ impl RichDoc {
         if cur == 0 {
             return false;
         }
+        let scope = self.nest_of(index).to_vec();
         let target = cur - 1;
-        let like = index.checked_sub(1).and_then(|p| self.list_item_at_level_above(p, target));
+        let like = index
+            .checked_sub(1)
+            .and_then(|p| self.list_item_at_level_above_in_scope(p, target, &scope));
         self.push_undo();
-        let mut starts = self.ordered_run_starts();
+        let mut meta = self.ordered_run_meta();
         let span = self.drag_span(index);
-        self.shift_span_levels(span, cur, target, &mut starts);
+        self.shift_span_levels(span, cur, target, &scope, &mut meta);
         if let Some(like) = like {
             self.adopt_list_kind(index, like, true);
         }
-        self.restore_ordered_starts(&starts);
+        self.restore_ordered_runs(&meta);
         self.dirty = true;
         true
     }
 
-    /// 有序列表一段段地找出来：每段是同一缩进、中间只隔着更深内容的那些有序项（下标）
+    /// 空顶层列表项回车：退出列表变为同作用域普通段落，清理可能存在的孤儿续行子块，并重排后续有序列表编号。
+    pub fn exit_empty_top_level_list_item(&mut self, index: usize) -> bool {
+        let Some(cur) = self.blocks.get(index) else {
+            return false;
+        };
+        if cur.list_indent() != Some(0) || !cur.rich_text().is_some_and(RichText::is_empty) {
+            return false;
+        }
+        let id = cur.id();
+        let scope = self.nest_of(index).to_vec();
+        self.push_undo();
+        let mut meta = self.ordered_run_meta();
+        meta.remove(&id);
+        self.blocks[index] = RichBlock::Paragraph {
+            id,
+            content: RichText::default(),
+        };
+        self.detach_orphaned_list_children_from(index + 1, 0, &scope, &mut meta);
+        self.restore_ordered_runs(&meta);
+        self.dirty = true;
+        true
+    }
+
+    /// 空列表子内容段落（`Paragraph[.., Ctn::Item(level)]`）按 Enter（Typora 双回车体验）：
+    /// 升级为第 `level` 层的下一个同级列表项（自动匹配父列表的有序/无序/任务类型并连续编号）；
+    /// 若找不到父列表项则兜底剥离 `Ctn::Item` 回到普通段落。
+    pub fn enter_on_empty_list_continuation(&mut self, index: usize) -> bool {
+        let Some(RichBlock::Paragraph { id, content }) = self.blocks.get(index) else {
+            return false;
+        };
+        if !content.is_empty() {
+            return false;
+        }
+        let id = *id;
+        let path = self.nest_of(index);
+        let Some(&Ctn::Item(level)) = path.last() else {
+            return false;
+        };
+        let scope = path[..path.len() - 1].to_vec();
+        let parent = index
+            .checked_sub(1)
+            .and_then(|p| self.list_item_at_level_above_in_scope(p, level, &scope));
+        self.push_undo();
+        let mut meta = self.ordered_run_meta();
+        if scope.is_empty() {
+            self.nest.remove(&id);
+        } else {
+            self.nest.insert(id, scope);
+        }
+        if let Some(p_idx) = parent {
+            match &self.blocks[p_idx] {
+                RichBlock::OrderedListItem { .. } => {
+                    let next_num = self.display_numbers().get(&p_idx).copied().unwrap_or(1).saturating_add(1);
+                    self.blocks[index] = RichBlock::OrderedListItem {
+                        id,
+                        indent: level,
+                        number: next_num,
+                        content: RichText::default(),
+                    };
+                }
+                RichBlock::BulletListItem { .. } => {
+                    self.blocks[index] = RichBlock::BulletListItem {
+                        id,
+                        indent: level,
+                        content: RichText::default(),
+                    };
+                }
+                RichBlock::TaskListItem { .. } => {
+                    self.blocks[index] = RichBlock::TaskListItem {
+                        id,
+                        indent: level,
+                        checked: false,
+                        content: RichText::default(),
+                    };
+                }
+                _ => {}
+            }
+        }
+        meta.remove(&id);
+        self.restore_ordered_runs(&meta);
+        self.dirty = true;
+        true
+    }
+
+    /// 列表项行首按 Backspace（Typora 列表子内容核心体验）：
+    /// - 若上方（同引用作用域内）存在前驱列表项或列表续行块：移除当前列表序号/圆点/复选框，
+    ///   将其转为所属前驱列表项的子内容段落（`Paragraph[.., Ctn::Item(target)]`），不打断列表且自动重排后续编号；
+    /// - 若本身已是列表第一项：转为同作用域普通段落，清理可能残留的孤儿续行，并让剩余有序列表从原起始号重新编号。
+    pub fn backspace_at_start_of_list_item(&mut self, index: usize) -> bool {
+        let Some(cur_indent) = self.blocks.get(index).and_then(RichBlock::list_indent) else {
+            return false;
+        };
+        let scope = self.nest_of(index).to_vec();
+        let prev_level = index
+            .checked_sub(1)
+            .and_then(|p| self.item_level_in_scope(p, &scope));
+        self.push_undo();
+        let mut meta = self.ordered_run_meta();
+        let span = self.drag_span(index);
+        let (id, content) = match &mut self.blocks[index] {
+            RichBlock::BulletListItem { id, content, .. }
+            | RichBlock::OrderedListItem { id, content, .. }
+            | RichBlock::TaskListItem { id, content, .. } => (*id, std::mem::take(content)),
+            _ => return false,
+        };
+        meta.remove(&id);
+        self.blocks[index] = RichBlock::Paragraph { id, content };
+        if let Some(pl) = prev_level {
+            let target = pl.min(cur_indent);
+            if target < cur_indent && span.end > index + 1 {
+                self.shift_span_levels(index + 1..span.end, cur_indent, target, &scope, &mut meta);
+            }
+            let mut cont_path = scope;
+            cont_path.push(Ctn::Item(target));
+            self.nest.insert(id, cont_path);
+        } else if span.end > index + 1 {
+            self.detach_orphaned_list_children_from(index + 1, cur_indent, &scope, &mut meta);
+        }
+        self.restore_ordered_runs(&meta);
+        self.dirty = true;
+        true
+    }
+
+    /// 段落行首按 Backspace 向上合并进前一个富文本块，清理被移除块的容器嵌套并自动重排有序列表编号。
+    pub fn merge_paragraph_into_prev(&mut self, index: usize) -> Option<usize> {
+        if index == 0 || index >= self.blocks.len() {
+            return None;
+        }
+        if !matches!(self.blocks[index], RichBlock::Paragraph { .. })
+            || self.blocks[index - 1].rich_text().is_none()
+        {
+            return None;
+        }
+        self.push_undo();
+        let meta = self.ordered_run_meta();
+        let join_offset = self.blocks[index - 1]
+            .rich_text()
+            .map_or(0, RichText::rendered_len);
+        let removed = self.blocks.remove(index);
+        let removed_id = removed.id();
+        self.nest.remove(&removed_id);
+        if let RichBlock::Paragraph { content, .. } = removed {
+            if let Some(prev_rt) = self.blocks[index - 1].rich_text_mut() {
+                prev_rt.append(content);
+            }
+        }
+        self.restore_ordered_runs(&meta);
+        self.dirty = true;
+        self.refresh_defs();
+        Some(join_offset)
+    }
+
+    /// 块尾按 Delete 把紧邻的下一富文本块并入当前块，处理列表子块归属并自动重排有序列表编号。
+    pub fn merge_next_into_block(&mut self, index: usize) -> bool {
+        if index + 1 >= self.blocks.len()
+            || self.blocks[index].rich_text().is_none()
+            || self.blocks[index + 1].rich_text().is_none()
+        {
+            return false;
+        }
+        self.push_undo();
+        let mut meta = self.ordered_run_meta();
+        let next_level = self.blocks[index + 1].list_indent();
+        let next_scope = self.nest_of(index + 1).to_vec();
+        let next_rt = self.blocks[index + 1]
+            .rich_text()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(cur_rt) = self.blocks[index].rich_text_mut() {
+            cur_rt.append(next_rt);
+        }
+        let removed_id = self.blocks.remove(index + 1).id();
+        self.nest.remove(&removed_id);
+        meta.remove(&removed_id);
+        if let Some(level) = next_level {
+            let cur_covers = self
+                .item_level_in_scope(index, &next_scope)
+                .is_some_and(|cl| cl >= level);
+            if !cur_covers {
+                self.detach_orphaned_list_children_from(index + 1, level, &next_scope, &mut meta);
+            }
+        }
+        self.restore_ordered_runs(&meta);
+        self.dirty = true;
+        self.refresh_defs();
+        true
+    }
+
+    /// 单个段落在列表上下文中执行 Tab / Shift+Tab（不压撤销，供单块和跨块批量共用）：
+    /// - `delta > 0`（Tab）：若前一块（同作用域）处于列表项或续行内，按层逐步缩进为列表子内容 `Ctn::Item(level)`；
+    /// - `delta < 0`（Shift+Tab）：从列表子内容逐层退回，直到回到同作用域普通段落。
+    fn try_indent_paragraph_inner(&mut self, index: usize, delta: i8) -> Option<Vec<Ctn>> {
+        if !matches!(self.blocks.get(index), Some(RichBlock::Paragraph { .. })) || delta == 0 {
+            return None;
+        }
+        let path = self.nest_of(index);
+        let (scope, cur_item) = match path.last() {
+            Some(&Ctn::Item(l)) => (&path[..path.len() - 1], Some(l)),
+            _ => (path, None),
+        };
+        let next_item = if delta > 0 {
+            let prev_level = index
+                .checked_sub(1)
+                .and_then(|p| self.item_level_in_scope(p, scope))?;
+            match cur_item {
+                None => Some(0),
+                Some(l) if l < prev_level => Some(l + 1),
+                _ => return None,
+            }
+        } else {
+            let l = cur_item?;
+            if l > 0 { Some(l - 1) } else { None }
+        };
+        let mut new_path = scope.to_vec();
+        if let Some(l) = next_item {
+            new_path.push(Ctn::Item(l));
+        }
+        Some(new_path)
+    }
+
+    /// 单段落 Tab / Shift+Tab 进出列表子内容（单步撤销并自动重排有序列表）。
+    pub fn indent_paragraph_in_list(&mut self, index: usize, delta: i8) -> bool {
+        let Some(new_path) = self.try_indent_paragraph_inner(index, delta) else {
+            return false;
+        };
+        self.push_undo();
+        let meta = self.ordered_run_meta();
+        let id = self.blocks[index].id();
+        if new_path.is_empty() {
+            self.nest.remove(&id);
+        } else {
+            self.nest.insert(id, new_path);
+        }
+        self.restore_ordered_runs(&meta);
+        self.dirty = true;
+        true
+    }
+
+    /// 有序列表一段段地找出来：每段是同一外层作用域、同一缩进、中间只隔着更深内容或续行块的那些有序项（下标）
     fn ordered_runs(&self) -> Vec<Vec<usize>> {
         let mut done = Vec::new();
-        let mut open: Vec<(u8, Vec<usize>)> = Vec::new();
-        let mut close_deeper = |open: &mut Vec<(u8, Vec<usize>)>, keep: Option<u8>, inclusive: bool| {
-            while let Some((l, _)) = open.last() {
-                let close = match keep {
-                    None => true,
-                    Some(k) if inclusive => *l >= k,
-                    Some(k) => *l > k,
+        let mut open: Vec<(Vec<Ctn>, u8, Vec<usize>)> = Vec::new();
+        for (i, b) in self.blocks.iter().enumerate() {
+            let path = self.nest_of(i);
+            let is_ordered = matches!(b, RichBlock::OrderedListItem { .. });
+            let list_indent = b.list_indent();
+            while let Some((scope, level, _)) = open.last() {
+                let stays = if let Some(bl) = list_indent {
+                    if path == scope.as_slice() {
+                        bl > *level || (bl == *level && is_ordered)
+                    } else {
+                        path.starts_with(scope)
+                            && matches!(path.get(scope.len()), Some(Ctn::Item(l)) if *l >= *level)
+                    }
+                } else {
+                    path.starts_with(scope)
+                        && matches!(path.get(scope.len()), Some(Ctn::Item(l)) if *l >= *level)
                 };
-                if !close {
+                if stays {
                     break;
                 }
-                done.push(open.pop().map(|(_, r)| r).unwrap_or_default());
+                if let Some((_, _, run)) = open.pop() {
+                    done.push(run);
+                }
             }
-        };
-        for (i, b) in self.blocks.iter().enumerate() {
-            match b {
-                RichBlock::OrderedListItem { indent, .. } => {
-                    close_deeper(&mut open, Some(*indent), false);
-                    match open.last_mut() {
-                        Some((l, run)) if l == indent => run.push(i),
-                        _ => open.push((*indent, vec![i])),
+            if let RichBlock::OrderedListItem { indent, .. } = b {
+                match open.last_mut() {
+                    Some((scope, level, run)) if scope.as_slice() == path && *level == *indent => {
+                        run.push(i);
                     }
-                }
-                RichBlock::BulletListItem { indent, .. } | RichBlock::TaskListItem { indent, .. } => {
-                    close_deeper(&mut open, Some(*indent), true);
-                }
-                _ => {
-                    let level = self.nest.get(&b.id()).and_then(|n| {
-                        n.iter()
-                            .filter_map(|c| match c {
-                                Ctn::Item(l) => Some(*l),
-                                Ctn::Quote => None,
-                            })
-                            .max()
-                    });
-                    close_deeper(&mut open, level, false);
+                    _ => open.push((path.to_vec(), *indent, vec![i])),
                 }
             }
         }
-        close_deeper(&mut open, None, false);
+        while let Some((_, _, run)) = open.pop() {
+            done.push(run);
+        }
         done
     }
 
-    /// 挪块前记下每个有序项所在那段列表的起始编号
-    fn ordered_run_starts(&self) -> HashMap<u64, u32> {
-        let mut starts = HashMap::new();
+    /// 结构变更前记下每个有序项所在那段列表的起始编号与是否全写 `1.` 风格
+    pub(super) fn ordered_run_meta(&self) -> HashMap<u64, OrderedRunInfo> {
+        let mut meta = HashMap::new();
         for run in self.ordered_runs() {
             let first = run.first().and_then(|&i| match &self.blocks[i] {
                 RichBlock::OrderedListItem { number, .. } => Some(*number),
                 _ => None,
             });
-            if let Some(first) = first {
+            if let Some(start) = first {
+                let all_ones = run.len() >= 2
+                    && run
+                        .iter()
+                        .all(|&i| matches!(self.blocks[i], RichBlock::OrderedListItem { number: 1, .. }));
+                let info = OrderedRunInfo { start, all_ones };
                 for i in run {
-                    starts.insert(self.blocks[i].id(), first);
+                    meta.insert(self.blocks[i].id(), info);
                 }
             }
         }
-        starts
+        meta
     }
 
-    /// 挪块后每段有序列表的第一项用挪动前的起始编号（显示时按第一项往下数），
-    /// 把第 1 项挪走后不会变成从 2 开始
-    fn restore_ordered_starts(&mut self, starts: &HashMap<u64, u32>) {
+    /// 结构变更后重排每段有序列表的编号：
+    /// - 保留每段原本的起始号（新冒出来的子列表默认从 1 开始）；
+    /// - 若原段是“全写 `1.`”风格则维持全 `1.` 不破坏原文风格；
+    /// - 其余常规递增列表按位置连续重排（仅改写编号实际发生变化的项，未触碰的列表保持原文无损）。
+    pub(super) fn restore_ordered_runs(&mut self, meta: &HashMap<u64, OrderedRunInfo>) {
         for run in self.ordered_runs() {
-            // 整段都是新冒出来的（缩进出一层新的子列表）：从 1 开始
-            let start = run.iter().filter_map(|&i| starts.get(&self.blocks[i].id())).min().copied().unwrap_or(1);
-            if let Some(&first) = run.first() {
-                if let RichBlock::OrderedListItem { number, .. } = &mut self.blocks[first] {
-                    *number = start;
+            let start = run
+                .iter()
+                .filter_map(|&i| meta.get(&self.blocks[i].id()).map(|m| m.start))
+                .min()
+                .unwrap_or(1);
+            let all_ones = start == 1
+                && run
+                    .iter()
+                    .filter_map(|&i| meta.get(&self.blocks[i].id()))
+                    .any(|m| m.all_ones);
+            for (pos, &idx) in run.iter().enumerate() {
+                let want = if all_ones {
+                    1
+                } else {
+                    start.saturating_add(pos as u32)
+                };
+                if let RichBlock::OrderedListItem { number, .. } = &mut self.blocks[idx] {
+                    if *number != want {
+                        *number = want;
+                    }
                 }
             }
         }
@@ -1174,10 +1654,10 @@ impl RichDoc {
             return None;
         }
         self.push_undo();
-        let mut starts = self.ordered_run_starts();
+        let mut meta = self.ordered_run_meta();
         self.blocks.swap(index - 1, index);
-        self.relevel_moved(index - 1..index, &mut starts);
-        self.restore_ordered_starts(&starts);
+        self.relevel_moved(index - 1..index, &mut meta);
+        self.restore_ordered_runs(&meta);
         self.dirty = true;
         Some(index - 1)
     }
@@ -1187,10 +1667,10 @@ impl RichDoc {
             return None;
         }
         self.push_undo();
-        let mut starts = self.ordered_run_starts();
+        let mut meta = self.ordered_run_meta();
         self.blocks.swap(index, index + 1);
-        self.relevel_moved(index + 1..index + 2, &mut starts);
-        self.restore_ordered_starts(&starts);
+        self.relevel_moved(index + 1..index + 2, &mut meta);
+        self.restore_ordered_runs(&meta);
         self.dirty = true;
         Some(index + 1)
     }
@@ -1199,57 +1679,83 @@ impl RichDoc {
         self.indent_list_items(index, index, delta)
     }
 
-    /// 第 `index` 块最多能缩进到第几层：上面紧挨着的是列表项（或列表项里的续行段落）时，
-    /// 最多比那一项深一层；上面不是列表就不能缩进
+    /// 第 `index` 块最多能缩进到第几层：上面紧挨着的是同作用域列表项（或列表项里的续行段落）时，
+    /// 最多比那一项深一层；上面不是同作用域列表就不能缩进
     fn max_list_indent(&self, index: usize) -> Option<u8> {
         let prev = index.checked_sub(1)?;
-        match self.blocks.get(prev)?.list_indent() {
-            Some(l) => Some((l + 1).min(5)),
-            None => {
-                let level = self.nest_of(prev).iter().filter_map(|c| match c {
-                    Ctn::Item(l) => Some(*l),
-                    Ctn::Quote => None,
-                });
-                level.max().map(|l| (l + 1).min(5))
-            }
-        }
+        let scope = self.nest_of(index);
+        self.item_level_in_scope(prev, scope).map(|l| (l + 1).min(5))
     }
 
-    /// Tab / Shift+Tab：把 `first..=last` 里的列表项缩进或取消缩进一层（一次撤销）。
-    /// 子项和续行段落跟着一起挪；缩进最多比上一项深一层；有序列表缩进后重新编号
+    /// Tab / Shift+Tab：把 `first..=last` 里的列表项及列表子内容段落缩进或取消缩进一层（一次撤销）。
+    /// 列表项的子项和续行段落跟着一起挪；缩进最多比上一项深一层；有序列表缩进后重新编号
     /// （新冒出来的子列表从 1 开始，原来那段接着往下数）。
     pub fn indent_list_items(&mut self, first: usize, last: usize, delta: i8) -> bool {
-        let mut starts = self.ordered_run_starts();
+        let mut meta = self.ordered_run_meta();
         let mut changed = false;
         let mut i = first;
         while i <= last && i < self.blocks.len() {
-            let Some(cur) = self.blocks[i].list_indent() else {
-                i += 1;
-                continue;
-            };
-            let span = self.drag_span(i);
-            let next = if delta > 0 {
-                self.max_list_indent(i).map_or(cur, |max| cur.saturating_add(delta as u8).min(max).max(cur))
-            } else {
-                cur.saturating_sub(delta.unsigned_abs())
-            };
-            if next != cur {
+            if let Some(cur) = self.blocks[i].list_indent() {
+                let span = self.drag_span(i);
+                let scope = self.nest_of(i).to_vec();
+                let next = if delta > 0 {
+                    self.max_list_indent(i)
+                        .map_or(cur, |max| cur.saturating_add(delta as u8).min(max).max(cur))
+                } else {
+                    cur.saturating_sub(delta.unsigned_abs())
+                };
+                if next != cur {
+                    if !changed {
+                        self.push_undo();
+                        changed = true;
+                    }
+                    self.shift_span_levels(span.clone(), cur, next, &scope, &mut meta);
+                }
+                i = span.end.max(i + 1);
+            } else if let Some(new_path) = self.try_indent_paragraph_inner(i, delta) {
                 if !changed {
                     self.push_undo();
                     changed = true;
                 }
-                self.shift_span_levels(span.clone(), cur, next, &mut starts);
+                let id = self.blocks[i].id();
+                if new_path.is_empty() {
+                    self.nest.remove(&id);
+                } else {
+                    self.nest.insert(id, new_path);
+                }
+                i += 1;
+            } else {
+                i += 1;
             }
-            i = span.end.max(i + 1);
         }
         if changed {
-            self.restore_ordered_starts(&starts);
+            self.restore_ordered_runs(&meta);
             self.dirty = true;
         }
         changed
     }
 
-    /// 粘贴多行 Markdown：解析为结构化块并优雅拼接到当前光标所在位置，保留所有富文本样式。
+    /// 将粘贴落点块号映射为合法可编辑叶子（避免落到 Table/ThematicBreak/Toc/Mermaid 的无效 Block 地址）。
+    fn valid_end_leaf_for_block(&self, block_idx: usize) -> (LeafAddr, usize) {
+        let leaves = self.ordered_leaves();
+        if let Some((_, addr)) = leaves.iter().rev().find(|(_, a)| a.block_index() == block_idx) {
+            let len = self.leaf_rendered_text(*addr).len();
+            return (*addr, len);
+        }
+        if let Some((_, addr)) = leaves
+            .iter()
+            .find(|(_, a)| a.block_index() > block_idx)
+            .or_else(|| leaves.iter().rev().find(|(_, a)| a.block_index() < block_idx))
+        {
+            let len = self.leaf_rendered_text(*addr).len();
+            return (*addr, len);
+        }
+        let addr = LeafAddr::Block(block_idx.min(self.blocks.len().saturating_sub(1)));
+        let len = self.leaf_rendered_text(addr).len();
+        (addr, len)
+    }
+
+    /// 粘贴多行 Markdown：解析为结构化块并优雅拼接到当前光标所在位置，保留所有富文本样式与容器嵌套。
     pub fn paste_markdown_blocks(
         &mut self,
         idx: usize,
@@ -1261,15 +1767,20 @@ impl RichDoc {
             return (LeafAddr::Block(idx), sel.start);
         }
         self.push_undo();
+        let parsed_nest = parsed.nest;
         let Some(cur_rt) = self.blocks.get_mut(idx).and_then(RichBlock::rich_text_mut) else {
             let mut last = idx;
             for blk in parsed.blocks {
+                let bid = blk.id();
+                if let Some(path) = parsed_nest.get(&bid) {
+                    self.nest.insert(bid, path.clone());
+                }
                 last += 1;
                 self.blocks.insert(last, blk);
             }
             self.dirty = true;
-            let len = self.leaf_rendered_text(LeafAddr::Block(last)).len();
-            return (LeafAddr::Block(last), len);
+            self.refresh_defs();
+            return self.valid_end_leaf_for_block(last);
         };
         let split_at = cur_rt.delete_range(sel);
         let (left_rt, right_rt) = cur_rt.split_at(split_at);
@@ -1278,21 +1789,28 @@ impl RichDoc {
 
         let mut incoming = parsed.blocks;
         let last_idx: usize;
-        let final_caret: usize;
+        let mut explicit_result: Option<(LeafAddr, usize)> = None;
 
         if left_empty && right_empty {
-            // 当前块为空：直接用粘贴块替换当前块
+            // 当前块为空：直接用粘贴块替换当前块，并继承嵌套容器信息
             let count = incoming.len();
+            for blk in &incoming {
+                if let Some(path) = parsed_nest.get(&blk.id()) {
+                    self.nest.insert(blk.id(), path.clone());
+                }
+            }
             self.blocks.splice(idx..=idx, incoming);
             last_idx = idx + count - 1;
-            final_caret = self.leaf_rendered_text(LeafAddr::Block(last_idx)).len();
         } else {
             if let Some(rt) = self.blocks[idx].rich_text_mut() {
                 *rt = left_rt;
             }
-            // 若首粘贴块是普通段落，合并到 left_rt 末尾，避免多出空行
+            // 若首粘贴块是顶层普通段落，合并到 left_rt 末尾，避免多出空行
             let mut insert_pos = idx + 1;
-            if let Some(RichBlock::Paragraph { .. }) = incoming.first() {
+            let first_is_plain_para = incoming.first().is_some_and(|b| {
+                matches!(b, RichBlock::Paragraph { .. }) && !parsed_nest.contains_key(&b.id())
+            });
+            if first_is_plain_para {
                 if let RichBlock::Paragraph { content, .. } = incoming.remove(0) {
                     if let Some(rt) = self.blocks[idx].rich_text_mut() {
                         rt.append(content);
@@ -1300,14 +1818,19 @@ impl RichDoc {
                 }
             }
             for blk in incoming {
+                let bid = blk.id();
+                if let Some(path) = parsed_nest.get(&bid) {
+                    self.nest.insert(bid, path.clone());
+                }
                 self.blocks.insert(insert_pos, blk);
                 insert_pos += 1;
             }
             last_idx = insert_pos - 1;
             if !right_empty {
                 if let Some(last_rt) = self.blocks[last_idx].rich_text_mut() {
-                    final_caret = last_rt.rendered_len();
+                    let caret = last_rt.rendered_len();
                     last_rt.append(right_rt);
+                    explicit_result = Some((LeafAddr::Block(last_idx), caret));
                 } else {
                     let tail_id = self.alloc_id();
                     self.blocks.insert(
@@ -1317,16 +1840,13 @@ impl RichDoc {
                             content: right_rt,
                         },
                     );
-                    self.dirty = true;
-                    return (LeafAddr::Block(last_idx + 1), 0);
+                    explicit_result = Some((LeafAddr::Block(last_idx + 1), 0));
                 }
-            } else {
-                final_caret = self.leaf_rendered_text(LeafAddr::Block(last_idx)).len();
             }
         }
         self.dirty = true;
         self.refresh_defs();
-        (LeafAddr::Block(last_idx), final_caret)
+        explicit_result.unwrap_or_else(|| self.valid_end_leaf_for_block(last_idx))
     }
 
     pub fn set_task_checked(&mut self, index: usize, value: bool) {

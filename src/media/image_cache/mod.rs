@@ -3,9 +3,10 @@
 //! - 内存中同步保留 `Arc<RenderImage>` 与原始 PNG / RGBA 像素，既可供 GPUI 零延迟渲染，也可供 `Ctrl+C` 一键复制真图片到系统剪贴板
 //! - 加载中与加载失败均渲染清晰的矢量提示卡片，彻底告别“图片静默消失”
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::RenderImage;
@@ -13,9 +14,9 @@ use resvg::usvg;
 
 use crate::{platform, storage};
 
-const MAX_MEMORY_IMAGES: usize = 160;
-/// 图片解码内存上限（按 BGRA 帧像素体积计）：防止高分辨率图集无限增长。
-const MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_MEMORY_IMAGES: usize = 96;
+/// 图片解码内存上限（按 CPU BGRA 像素计）：配合 D3D11 纹理约 2× 总占用，64MB 即可稳住 120MB 内且离屏秒从磁盘缓存恢复。
+const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DISK_CACHE_FILES: usize = 200;
 /// 仅对极小内联 data: URI（≤ 16KB）在渲染线程同步解码，本地与远程图片全部走后台线程，彻底避免滚动期磁盘/解码阻塞。
 pub(super) const SYNC_DATA_URI_MAX_BYTES: usize = 16 * 1024;
@@ -24,8 +25,8 @@ pub(super) const SYNC_DATA_URI_MAX_BYTES: usize = 16 * 1024;
 pub(super) const MAX_DECODE_WIDTH: u32 = 1600;
 pub(super) const MAX_DECODE_HEIGHT: u32 = 4096;
 pub(super) const MAX_DECODE_PIXELS: u64 = 1600 * 2048;
-/// 后台并发加载/解码图片线程上限，防止含大量外链图的文档瞬间起几十个 OS 线程。
-const MAX_BG_IMAGE_WORKERS: usize = 6;
+/// 固定后台图片工作线程池大小，避免加载大量网络图时派生数十个 OS 线程及并发解码峰值内存暴涨。
+const MAX_BG_IMAGE_WORKERS: usize = 4;
 
 /// 解码就绪的图片：仅保留 GPUI 绘制用的 `Arc<RenderImage>`，复制剪贴板时按需转换 RGBA/PNG，
 /// 较旧版同时存 3 份像素拷贝直接节省约 65% CPU 内存并消除解码期 PNG 压缩开销。
@@ -90,26 +91,45 @@ pub fn drain_dropped_images(window: &mut gpui_kit::Window) {
     }
 }
 
-/// 轻量并发限流器：避免同时派生数十个后台图片解码/下载线程。
+/// 固定大小后台线程池：多图文档仅复用 4 个常驻工作线程，消除每图起线程的栈内存与并发解码峰值。
 fn run_bounded_image_job(job: impl FnOnce() + Send + 'static) {
-    use std::sync::Condvar;
-    static SEM: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
-    let sem = SEM.get_or_init(|| (Mutex::new(0), Condvar::new()));
-    std::thread::spawn(move || {
-        {
-            let mut active = sem.0.lock().unwrap_or_else(|e| e.into_inner());
-            while *active >= MAX_BG_IMAGE_WORKERS {
-                active = sem.1.wait(active).unwrap_or_else(|e| e.into_inner());
-            }
-            *active += 1;
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+    struct Pool {
+        queue: Mutex<VecDeque<Job>>,
+        cv: Condvar,
+    }
+    static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let p = Arc::new(Pool {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+        });
+        for idx in 0..MAX_BG_IMAGE_WORKERS {
+            let worker_pool = p.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("plume-img-{idx}"))
+                .spawn(move || loop {
+                    let task = {
+                        let mut q = worker_pool
+                            .queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = worker_pool.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front()
+                    };
+                    if let Some(f) = task {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+                    }
+                });
         }
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-        {
-            let mut active = sem.0.lock().unwrap_or_else(|e| e.into_inner());
-            *active = active.saturating_sub(1);
-            sem.1.notify_one();
-        }
+        p
     });
+    if let Ok(mut q) = pool.queue.lock() {
+        q.push_back(Box::new(job));
+        pool.cv.notify_one();
+    }
 }
 
 #[derive(Clone)]
@@ -153,6 +173,38 @@ struct ImageStore {
 impl ImageStore {
     fn begin_render_frame(&mut self) {
         self.render_gen = self.render_gen.saturating_add(1);
+        // 滚离重图区域后即使没有新图加载，也在预算超限时及时回收已离屏的旧图与 GPU 纹理。
+        if self.total_bytes > MAX_MEMORY_BYTES || self.order.len() > MAX_MEMORY_IMAGES {
+            self.evict_to_budget(MAX_MEMORY_IMAGES, MAX_MEMORY_BYTES);
+        }
+    }
+
+    fn clear_all(&mut self) {
+        for (_, removed) in self.entries.drain() {
+            if let Some(img) = removed.entry.image() {
+                queue_drop_image(img.render_image.clone());
+            }
+        }
+        self.order.clear();
+        self.order.shrink_to_fit();
+        self.entries.shrink_to_fit();
+        self.total_bytes = 0;
+    }
+
+    fn prune_keeping(&mut self, keep_keys: &HashSet<String>) {
+        let mut idx = 0;
+        while idx < self.order.len() {
+            let key = &self.order[idx];
+            if keep_keys.contains(key) {
+                idx += 1;
+            } else {
+                self.evict_at(idx);
+            }
+        }
+        if self.entries.is_empty() {
+            self.entries.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
     }
 
     fn touch_lru(&mut self, key: &str) {
@@ -177,10 +229,14 @@ impl ImageStore {
         self.insert_with_budget(key, entry, false, MAX_MEMORY_IMAGES, MAX_MEMORY_BYTES);
     }
 
-    /// 后台解码完成回填：保留 `Loading`/`Reloading` 登记的最近使用帧代际，
-    /// 若解码期间用户已滚离该区域，该图不会误判为当前帧活跃图而阻挡内存回收。
-    fn insert_completed(&mut self, key: String, entry: CacheEntry) {
+    /// 后台解码完成回填：保留 `Loading`/`Reloading` 登记的最近使用帧代际；
+    /// 若文档已关闭并清理了缓存槽位，直接放弃回填（返回 `false`），彻底杜绝关文档后在途图片倒灌回内存。
+    fn insert_completed(&mut self, key: String, entry: CacheEntry) -> bool {
+        if !self.entries.contains_key(&key) {
+            return false;
+        }
         self.insert_with_budget(key, entry, true, MAX_MEMORY_IMAGES, MAX_MEMORY_BYTES);
+        true
     }
 
     fn insert_with_budget(
@@ -274,6 +330,37 @@ pub fn begin_render_frame() {
     if let Ok(mut s) = store().lock() {
         s.begin_render_frame();
     }
+}
+
+/// 清空全部内存图片缓存并登记释放 GPU 纹理（关闭最后文档或切回空白主页时调用）。
+pub fn clear_memory_cache() {
+    if let Ok(mut s) = store().lock() {
+        s.clear_all();
+    }
+    if let Ok(mut q) = pending_browser_svgs().lock() {
+        q.clear();
+        q.shrink_to_fit();
+    }
+}
+
+/// 按当前仍打开的文档集合裁剪内存图片缓存：立即回收已关闭文档的图片 CPU 像素与 GPU 纹理。
+pub fn prune_memory_cache_keeping(keep_keys: &HashSet<String>) {
+    if keep_keys.is_empty() {
+        clear_memory_cache();
+        return;
+    }
+    if let Ok(mut s) = store().lock() {
+        s.prune_keeping(keep_keys);
+    }
+    if let Ok(mut q) = pending_browser_svgs().lock() {
+        q.retain(|(k, _)| keep_keys.contains(k));
+    }
+}
+
+/// 生成与内部缓存完全一致的键（供标签关闭时精确判断哪些图片仍被其他打开文档引用）。
+pub fn cache_key_for_uri(raw_uri: &str, base_dir: Option<&Path>) -> String {
+    let norm = normalize_uri(raw_uri);
+    cache_key_for(&norm, base_dir)
 }
 
 fn store() -> &'static Mutex<ImageStore> {
@@ -397,49 +484,52 @@ pub fn resolve_local_image_path(raw_uri: &str, base_dir: Option<&Path>) -> Optio
         return None;
     }
 
-    let decoded = percent_decode_utf8(&norm);
-    // 去掉本地路径末尾可能误带的 ?query 或 #hash
-    let clean = decoded
-        .split_once('#')
-        .map_or(decoded.as_str(), |(p, _)| p);
-    let clean = clean.split_once('?').map_or(clean, |(p, _)| p);
+    // 先在百分号解码之前剥离 URL 的 `#fragment` 与 `?query`，避免 `C%23/a.png` 解码出 `#` 后被误截断；
+    // 同时对带字面量 `#` 的未编码本地路径保留回退检测。
+    let stripped_raw = norm.split_once('#').map_or(norm.as_str(), |(p, _)| p);
+    let stripped_raw = stripped_raw.split_once('?').map_or(stripped_raw, |(p, _)| p);
+    let primary = percent_decode_utf8(stripped_raw);
+    let fallback = percent_decode_utf8(&norm);
 
-    let stripped_file = clean
-        .strip_prefix("file:///")
-        .or_else(|| clean.strip_prefix("file://localhost/"))
-        .or_else(|| clean.strip_prefix("file://"));
+    let try_resolve = |clean: &str| -> Option<PathBuf> {
+        let stripped_file = clean
+            .strip_prefix("file:///")
+            .or_else(|| clean.strip_prefix("file://localhost/"))
+            .or_else(|| clean.strip_prefix("file://"));
 
-    if let Some(file_part) = stripped_file {
-        let candidate = PathBuf::from(file_part);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        // 处理 Windows 上 `file:///C:/...` 被额外保留前导 `/` 的情况
-        if let Some(win_path) = file_part.strip_prefix('/') {
-            let c2 = PathBuf::from(win_path);
-            if c2.is_file() {
-                return Some(c2);
+        if let Some(file_part) = stripped_file {
+            let candidate = PathBuf::from(file_part);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            if let Some(win_path) = file_part.strip_prefix('/') {
+                let c2 = PathBuf::from(win_path);
+                if c2.is_file() {
+                    return Some(c2);
+                }
             }
         }
-    }
 
-    let candidate = PathBuf::from(clean);
-    if candidate.is_absolute() && candidate.is_file() {
-        return Some(candidate);
-    }
+        let candidate = PathBuf::from(clean);
+        if candidate.is_absolute() && candidate.is_file() {
+            return Some(candidate);
+        }
 
-    if let Some(dir) = base_dir {
-        let joined = dir.join(clean);
-        if joined.is_file() {
-            return Some(joined);
+        if let Some(dir) = base_dir {
+            let joined = dir.join(clean);
+            if joined.is_file() {
+                return Some(joined);
+            }
+            let native = clean.replace('/', std::path::MAIN_SEPARATOR_STR);
+            let joined_native = dir.join(native);
+            if joined_native.is_file() {
+                return Some(joined_native);
+            }
         }
-        let native = clean.replace('/', std::path::MAIN_SEPARATOR_STR);
-        let joined_native = dir.join(native);
-        if joined_native.is_file() {
-            return Some(joined_native);
-        }
-    }
-    None
+        None
+    };
+
+    try_resolve(&primary).or_else(|| (fallback != primary).then(|| try_resolve(&fallback)).flatten())
 }
 
 /// 纯字符串缓存键：渲染热路径命中时不触发 `Path::is_file()` 系统调用。
@@ -468,13 +558,22 @@ fn disk_cache_path(url: &str) -> Option<PathBuf> {
     Some(disk_cache_dir()?.join(format!("{hash:016x}.bin")))
 }
 
+fn next_cache_tmp_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 fn write_disk_cache(url: &str, bytes: &[u8]) {
     let Some(path) = disk_cache_path(url) else {
         return;
     };
-    let tmp = path.with_extension(format!("{}.part", std::process::id()));
+    let tmp = path.with_extension(format!("{}.{}.part", std::process::id(), next_cache_tmp_seq()));
     if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
     let should_prune = store()
         .lock()
@@ -533,9 +632,13 @@ pub(super) fn write_svg_browser_cache(svg_bytes: &[u8], png_bytes: &[u8], logica
     buf.extend_from_slice(&logical_w.to_le_bytes());
     buf.extend_from_slice(&logical_h.to_le_bytes());
     buf.extend_from_slice(png_bytes);
-    let tmp = path.with_extension(format!("{}.part", std::process::id()));
+    let tmp = path.with_extension(format!("{}.{}.part", std::process::id(), next_cache_tmp_seq()));
     if std::fs::write(&tmp, &buf).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -571,9 +674,10 @@ pub fn upgrade_browser_svg(
     let img = decode_png_with_logical_size(png_bytes, logical_w, logical_h)?;
     write_svg_browser_cache(svg_bytes, png_bytes, logical_w, logical_h);
     if let Ok(mut s) = store().lock() {
-        s.insert_completed(cache_key.to_string(), CacheEntry::Ready(Arc::new(img)));
+        if s.insert_completed(cache_key.to_string(), CacheEntry::Ready(Arc::new(img))) {
+            notify_ui_refresh();
+        }
     }
-    notify_ui_refresh();
     Ok(())
 }
 

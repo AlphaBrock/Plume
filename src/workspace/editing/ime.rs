@@ -15,6 +15,7 @@ impl EntityInputHandler for MarkdownWorkspace {
         let rt_helper = TextUnits::new(text.clone());
         let start = rt_helper.utf16_to_utf8(range_utf16.start);
         let end = rt_helper.utf16_to_utf8(range_utf16.end);
+        let (start, end) = (start.min(end), start.max(end));
         let u16_start = rt_helper.utf8_to_utf16(start);
         let u16_end = rt_helper.utf8_to_utf16(end);
         *adjusted_range = Some(u16_start..u16_end);
@@ -175,21 +176,34 @@ impl EntityInputHandler for MarkdownWorkspace {
         } else {
             self.selected_byte_range()
         };
-        let start = replace_range.start.min(replace_range.end);
+        let pre_start = replace_range.start.min(replace_range.end);
         // 组合开始记一步撤销（或接着连续输入），组合过程中的拼音不记撤销、不触发快捷语法
-        let end = if first_mark {
+        let raw_end = if first_mark {
             self.doc.type_in_leaf(addr, replace_range, new_text, false, false).0
         } else {
             self.doc.replace_in_leaf_silent(addr, replace_range, new_text)
         };
-        if new_text.is_empty() {
+        // 修改后行内语法可能收起导致显示偏移缩短；统一在修改后的显示文本空间计算起止边界，杜绝 start > end 反转区间或越界切片
+        let rendered_after = self.doc.leaf_rendered_text(addr);
+        let end = clamp_str_boundary(&rendered_after, raw_end);
+        let start = if new_text.is_empty() {
+            end
+        } else {
+            let candidate = end.saturating_sub(new_text.len());
+            if rendered_after.get(candidate..end) == Some(new_text) {
+                candidate
+            } else {
+                clamp_str_boundary(&rendered_after, pre_start.min(end))
+            }
+        };
+        if new_text.is_empty() || start >= end {
             self.ime_marked_range = None;
         } else {
             self.ime_marked_range = Some(start..end);
         }
         let caret_pos = if let Some(rel_u16) = new_selected_range_utf16 {
             let helper = TextUnits::new(new_text.to_string());
-            start + helper.utf16_to_utf8(rel_u16.end)
+            clamp_str_boundary(&rendered_after, start + helper.utf16_to_utf8(rel_u16.end))
         } else {
             end
         };

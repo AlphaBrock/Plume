@@ -70,6 +70,7 @@ text-align: center;
   <script>
 const params = new URLSearchParams(location.search);
 const src = params.get('src') || '';
+const key = params.get('key') || '';
 const v = document.getElementById('v');
 const err = document.getElementById('err');
 let reported = false;
@@ -77,6 +78,7 @@ function postMeta() {
   if (reported || !window.chrome || !window.chrome.webview) return;
   reported = true;
   const msg = {
+    key,
     duration: isFinite(v.duration) ? v.duration : null,
     width: v.videoWidth || null,
     height: v.videoHeight || null,
@@ -168,12 +170,21 @@ fn navigate_player(player: &mut ActivePlayer, desired: &DesiredVideo) {
         }
         format!("https://{VIDEO_HOST}/{}", percent_encode_component(fname))
     } else {
+        // 本地视频路径解析失败时停止旧视频播放并清空键，避免旧视频画面残留到新卡片上
+        unsafe {
+            let _ = player.web.ExecuteScript(
+                &HSTRING::from("var v=document.getElementById('v');if(v){v.pause();v.removeAttribute('src');v.load();}"),
+                &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            );
+        }
+        player.current_key = desired.key.clone();
         return;
     };
 
     let page_url = format!(
-        "https://{PLAYER_HOST}/video-player.html?src={}",
-        percent_encode_component(&video_url)
+        "https://{PLAYER_HOST}/video-player.html?src={}&key={}",
+        percent_encode_component(&video_url),
+        percent_encode_component(&desired.key),
     );
     unsafe {
         let _ = player.web.Navigate(&HSTRING::from(page_url));
@@ -234,25 +245,47 @@ pub fn open_or_sync(
         parent_hwnd,
     };
 
-    let need_spawn = RUNTIME.with(|rt| {
+    // 绝不在持有 RefCell 借用期间调用跨进程 COM / Win32 API（STA 消息泵可能重入 WebMessageReceived 触发 BorrowMutError）。
+    let (existing_player, stale_player, need_spawn) = RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
         rt.desired = Some(desired.clone());
-        if let Some(player) = rt.player.as_mut() {
+        if let Some(player) = rt.player.take() {
             if player.parent_hwnd == parent_hwnd {
-                if player.current_key != desired.key {
-                    navigate_player(player, &desired);
-                }
-                apply_rect(player, desired.rect, desired.visible);
-                return false;
+                return (Some(player), None, false);
             }
-            rt.player = None;
+            if rt.opening {
+                return (None, Some(player), false);
+            }
+            rt.opening = true;
+            return (None, Some(player), true);
         }
         if rt.opening {
-            return false;
+            return (None, None, false);
         }
         rt.opening = true;
-        true
+        (None, None, true)
     });
+
+    drop(stale_player);
+
+    if let Some(mut player) = existing_player {
+        if player.current_key != desired.key {
+            navigate_player(&mut player, &desired);
+        }
+        apply_rect(&mut player, desired.rect, desired.visible);
+        // 归还播放器前确认期间未被 close() 清空；若已关闭则在锁外立即销毁。
+        let keep = RUNTIME.with(|rt| {
+            let mut rt = rt.borrow_mut();
+            if rt.desired.is_some() && rt.player.is_none() {
+                rt.player = Some(player);
+                true
+            } else {
+                false
+            }
+        });
+        let _ = keep;
+        return;
+    }
 
     if need_spawn {
         cx.spawn(async move |cx| {
@@ -263,32 +296,45 @@ pub fn open_or_sync(
 }
 
 pub fn hide() {
-    RUNTIME.with(|rt| {
+    let player = RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
         if let Some(d) = rt.desired.as_mut() {
             d.visible = false;
         }
-        if let Some(player) = rt.player.as_mut() {
-            apply_rect(player, player.last_rect, false);
-        }
+        rt.player.take()
     });
+    if let Some(mut player) = player {
+        let rect = player.last_rect;
+        apply_rect(&mut player, rect, false);
+        let drop_it = RUNTIME.with(|rt| {
+            let mut rt = rt.borrow_mut();
+            if rt.desired.is_some() && rt.player.is_none() {
+                rt.player = Some(player);
+                None
+            } else {
+                Some(player)
+            }
+        });
+        drop(drop_it);
+    }
 }
 
 pub fn close() {
-    RUNTIME.with(|rt| {
+    // 先移出 player 并释放 RefCell 借用，再执行 COM ExecuteScript / Close / DestroyWindow
+    let player = RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
         rt.desired = None;
-        // 立即释放 WebView2 控制器与子窗口，归还 100-300MB Edge 子进程内存
-        if let Some(player) = rt.player.take() {
-            unsafe {
-                let _ = player.web.ExecuteScript(
-                    &HSTRING::from("var v=document.getElementById('v');if(v){v.pause();v.removeAttribute('src');v.load();}"),
-                    &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))),
-                );
-            }
-            drop(player);
-        }
+        rt.player.take()
     });
+    if let Some(player) = player {
+        unsafe {
+            let _ = player.web.ExecuteScript(
+                &HSTRING::from("var v=document.getElementById('v');if(v){v.pause();v.removeAttribute('src');v.load();}"),
+                &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            );
+        }
+        drop(player);
+    }
 }
 
 async fn init_player(parent_hwnd: HWND, cx: &mut AsyncApp) -> Result<(), String> {
@@ -354,6 +400,10 @@ async fn init_player(parent_hwnd: HWND, cx: &mut AsyncApp) -> Result<(), String>
                     if a.TryGetWebMessageAsString(&mut raw).is_ok() {
                         let text = webview2_com::take_pwstr(raw);
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                            let msg_key = v
+                                .get("key")
+                                .and_then(|x| x.as_str())
+                                .map(str::to_string);
                             let duration = v
                                 .get("duration")
                                 .and_then(|x| x.as_f64())
@@ -366,42 +416,45 @@ async fn init_player(parent_hwnd: HWND, cx: &mut AsyncApp) -> Result<(), String>
                                 .get("height")
                                 .and_then(|x| x.as_u64())
                                 .map(|x| x as u32);
-                            RUNTIME.with(|rt| {
-                                if let Some(desired) = rt.borrow().desired.as_ref() {
-                                    let key = desired.key.clone();
-                                    let local = resolve_local_image_path(
-                                        &normalize_uri(&desired.raw_src),
-                                        desired.base_dir.as_deref(),
-                                    );
-                                    if let Ok(mut map) = meta_store().lock() {
-                                        let existing_poster = match map.get(&key) {
-                                            Some(MetaEntry::Ready(m)) => m.poster.clone(),
-                                            _ => None,
-                                        };
-                                        let meta = VideoMeta {
-                                            poster: existing_poster,
-                                            duration_secs: duration,
-                                            width,
-                                            height,
-                                        };
-                                        map.insert(key.clone(), MetaEntry::Ready(Arc::new(meta)));
-                                    }
-                                    if let Some((json_path, _)) = disk_cache_paths(
-                                        &key,
-                                        local.as_deref().map_or(0, file_mtime_tag),
-                                    ) {
-                                        let disk = DiskVideoMeta {
-                                            duration_secs: duration,
-                                            width,
-                                            height,
-                                        };
-                                        if let Ok(s) = serde_json::to_string(&disk) {
-                                            let _ = std::fs::write(json_path, s);
-                                        }
-                                    }
-                                    image_cache::notify_ui_refresh();
+                            let desired_snap = RUNTIME.with(|rt| rt.borrow().desired.clone());
+                            if let Some(desired) = desired_snap {
+                                // 仅当消息携带的 key 与当前目标一致时才落盘/更新，杜绝切视频时旧回调串写新视频元数据
+                                if msg_key.as_deref().is_some_and(|k| !k.is_empty() && k != desired.key) {
+                                    return Ok(());
                                 }
-                            });
+                                let key = desired.key.clone();
+                                let local = resolve_local_image_path(
+                                    &normalize_uri(&desired.raw_src),
+                                    desired.base_dir.as_deref(),
+                                );
+                                if let Ok(mut map) = meta_store().lock() {
+                                    let (existing_poster, old_dur, old_w, old_h) = match map.get(&key) {
+                                        Some(MetaEntry::Ready(m)) => (m.poster.clone(), m.duration_secs, m.width, m.height),
+                                        _ => (None, None, None, None),
+                                    };
+                                    let meta = VideoMeta {
+                                        poster: existing_poster,
+                                        duration_secs: duration.or(old_dur),
+                                        width: width.or(old_w),
+                                        height: height.or(old_h),
+                                    };
+                                    map.insert(key.clone(), MetaEntry::Ready(Arc::new(meta)));
+                                }
+                                if let Some((json_path, _)) = disk_cache_paths(
+                                    &key,
+                                    local.as_deref().map_or(0, file_mtime_tag),
+                                ) {
+                                    let disk = DiskVideoMeta {
+                                        duration_secs: duration,
+                                        width,
+                                        height,
+                                    };
+                                    if let Ok(s) = serde_json::to_string(&disk) {
+                                        let _ = std::fs::write(json_path, s);
+                                    }
+                                }
+                                image_cache::notify_ui_refresh();
+                            }
                         }
                     }
                 }
@@ -421,17 +474,27 @@ async fn init_player(parent_hwnd: HWND, cx: &mut AsyncApp) -> Result<(), String>
         visible: false,
     };
 
-    RUNTIME.with(|rt| {
+    let desired_opt = RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
         rt.opening = false;
-        if let Some(desired) = rt.desired.clone() {
-            if desired.parent_hwnd == parent_hwnd {
-                navigate_player(&mut player, &desired);
-                apply_rect(&mut player, desired.rect, desired.visible);
-            }
-        }
-        rt.player = Some(player);
+        rt.desired.clone()
     });
+    // 若初始化期间调用方已 close()（desired == None）或切换了父窗口，立即在锁外销毁播放器避免泄漏 WebView2 进程。
+    let Some(desired) = desired_opt.filter(|d| d.parent_hwnd == parent_hwnd) else {
+        drop(player);
+        return Ok(());
+    };
+    navigate_player(&mut player, &desired);
+    apply_rect(&mut player, desired.rect, desired.visible);
+    let discard = RUNTIME.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        if rt.desired.as_ref().is_some_and(|d| d.parent_hwnd == parent_hwnd) {
+            rt.player.replace(player)
+        } else {
+            Some(player)
+        }
+    });
+    drop(discard);
     cx.update(|cx| cx.refresh_windows());
     Ok(())
 }

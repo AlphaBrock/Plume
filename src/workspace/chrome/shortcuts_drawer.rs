@@ -450,7 +450,11 @@ impl MarkdownWorkspace {
         anim_outer_w: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if anim_outer_w <= 0.5 {
+        if anim_outer_w <= 0.5
+            || (self.show_home
+                && self.home_settings_open
+                && self.settings_page == SettingsPage::Shortcuts)
+        {
             return None;
         }
         let locale = Self::locale(cx);

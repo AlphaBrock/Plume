@@ -345,7 +345,7 @@ fn revealed_image_boundaries_skip_synthetic_preview_lines() {
     // 单独图片露出源码后，末尾按右方向键/Delete 返回 None（可顺滑跨到下一块），退格/左键从 ')' 退回
     let mut rt = RichText::from_markdown("![截图](a.png)");
     let src_len = "![截图](a.png)".len();
-    rt.set_reveal(Some(src_len), true);
+    rt.set_reveal(Some(src_len));
     assert!(rt.rendered_text().contains("\n\u{FFFC}"));
     assert_eq!(rt.next_boundary(src_len), None);
     assert_eq!(rt.prev_boundary(src_len), src_len - 1);
@@ -356,7 +356,7 @@ fn revealed_image_boundaries_skip_synthetic_preview_lines() {
     // 图片后还有同行文字时，next_boundary 直接越过合成换行和预览图跳到后续正文
     let mut rt2 = RichText::from_markdown("![图](a.png) hi");
     let img_len = "![图](a.png)".len();
-    rt2.set_reveal(Some(img_len), true);
+    rt2.set_reveal(Some(img_len));
     let next = rt2
         .next_boundary(img_len)
         .expect("should advance into trailing text");
@@ -475,4 +475,92 @@ fn footnote_repeated_updates_sync_target_and_defs_revision() {
     let rev4 = doc.defs_revision;
     assert!(doc.undo().is_some());
     assert_ne!(doc.defs_revision, rev4);
+}
+
+#[test]
+fn unicode_case_fold_search_replace_and_block_safety_and_fence_roundtrip() {
+    // `İ` (2B -> 3B) 与 `ẞ` (3B -> 2B) 同行长度抵消但内部偏移变化：search/replace_all 不得 panic
+    let mut doc = RichDoc::from_markdown("İ foo ẞ bar foo\n", None);
+    let hits = doc.search("foo");
+    assert!(!hits.is_empty());
+    let _ = doc.replace_all("foo", "baz");
+
+    // 对表格与代码块执行列表切换不得清空块内容
+    let mut tbl_doc = RichDoc::from_markdown("| A | B |\n| - | - |\n| 1 | 2 |\n\n```rust\nfn x() {}\n```\n", None);
+    tbl_doc.toggle_bullet_list(0);
+    assert!(matches!(tbl_doc.blocks[0], RichBlock::Table { .. }));
+    tbl_doc.toggle_ordered_list(1);
+    assert!(matches!(tbl_doc.blocks[1], RichBlock::CodeBlock { .. }));
+
+    // 同时包含 ``` 和 ~~~ 的代码块必须动态升级围栏长度，往返不截断
+    let mut code_doc = RichDoc::from_markdown("", None);
+    code_doc.blocks = vec![RichBlock::CodeBlock {
+        id: 1,
+        lang: "md".into(),
+        code: "```\nfoo\n```\n~~~\nbar\n~~~".into(),
+    }];
+    let serialized = code_doc.to_markdown();
+    assert!(
+        serialized.starts_with("````md\n") || serialized.starts_with("~~~~md\n"),
+        "expected 4-char fence, got:\n{serialized}"
+    );
+    let reparsed = RichDoc::from_markdown(&serialized, None);
+    assert_eq!(reparsed.blocks.len(), 1);
+    assert!(matches!(&reparsed.blocks[0], RichBlock::CodeBlock { code, .. } if code.contains("~~~")));
+
+    // 引用块内嵌多级列表往返不丢缩进
+    let quoted_list = "> - outer\n>   - inner\n";
+    let mut ql_doc = RichDoc::from_markdown(quoted_list, None);
+    ql_doc.blocks[1].rich_text_mut().unwrap().replace_keep_style(5..5, "!");
+    let out = ql_doc.to_markdown();
+    let ql_reparsed = RichDoc::from_markdown(&out, None);
+    assert_eq!(ql_reparsed.blocks[0].list_indent(), Some(0));
+    assert_eq!(ql_reparsed.blocks[1].list_indent(), Some(1));
+
+    // 粘贴含嵌套引用的 Markdown 保留 nest 归属
+    let mut paste_doc = RichDoc::from_markdown("top\n", None);
+    let _ = paste_doc.paste_markdown_blocks(0, 3..3, "> quoted\n>\n> - item\n");
+    let pasted_md = paste_doc.to_markdown();
+    assert!(pasted_md.contains("> - item"), "got:\n{pasted_md}");
+}
+
+#[test]
+fn ordered_list_multiline_items_keep_line_breaks_before_and_after_click() {
+    let md = "1. 第一项标题\n   第一项续行说明内容，用于验证软换行与缩进对齐。\n2. 第二项标题\n第二项无缩进续行说明内容，用于验证点击聚焦不重排。\n";
+    let mut doc = RichDoc::from_markdown(md, None);
+    assert_eq!(doc.blocks.len(), 2);
+
+    // 未点击（非聚焦）态下即必须保留软换行，不得合并为空格导致与 Typora 排版不一致
+    let expected0 = "第一项标题\n第一项续行说明内容，用于验证软换行与缩进对齐。";
+    let expected1 = "第二项标题\n第二项无缩进续行说明内容，用于验证点击聚焦不重排。";
+    assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(0)), expected0);
+    assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(1)), expected1);
+
+    // 单击第 1 项首行与续行、再切换到第 2 项、再清焦：两项渲染文本全程不变，零重刷新跳动
+    let click_line1 = "第一项".len();
+    let (a1, h1) = doc.sync_reveal(Some(LeafAddr::Block(0)), click_line1, None, click_line1);
+    assert_eq!((a1, h1), (click_line1, click_line1));
+    assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(0)), expected0);
+
+    let click_line2 = "第一项标题\n第一项续行".len();
+    let (a2, h2) = doc.sync_reveal(Some(LeafAddr::Block(0)), click_line2, None, click_line2);
+    assert_eq!((a2, h2), (click_line2, click_line2));
+    assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(0)), expected0);
+
+    doc.sync_reveal(Some(LeafAddr::Block(1)), 0, None, 0);
+    assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(0)), expected0);
+    assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(1)), expected1);
+
+    doc.clear_reveal();
+    assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(0)), expected0);
+    assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(1)), expected1);
+
+    // 未修改时逐字节无损往返；编辑续行后仍保留正确缩进与换行结构
+    assert_eq!(doc.to_markdown(), md);
+    let end0 = doc.leaf_rendered_text(LeafAddr::Block(0)).len();
+    doc.replace_in_leaf(LeafAddr::Block(0), end0..end0, "（已验证）");
+    assert_eq!(
+        doc.to_markdown(),
+        "1. 第一项标题\n   第一项续行说明内容，用于验证软换行与缩进对齐。（已验证）\n2. 第二项标题\n第二项无缩进续行说明内容，用于验证点击聚焦不重排。\n"
+    );
 }

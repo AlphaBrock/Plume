@@ -1075,16 +1075,19 @@ impl MarkdownWorkspace {
                             return Err(format!("HTTP {status}"));
                         }
                         let expected_sha = if let Some(sha_url) = sha256_url.as_deref() {
-                            match platform::fetch_url_bytes(sha_url, "GET") {
-                                Ok((st, _, sha_bytes)) if (200..300).contains(&st) => {
-                                    let text = String::from_utf8_lossy(&sha_bytes);
-                                    platform::updater::parse_sha256_text(
-                                        &text,
-                                        exe_name.as_deref(),
-                                    )
-                                }
-                                _ => None,
+                            // 存在校验资产时采用 fail-closed：拉取或解析失败即中止安装，绝不跳过校验直接执行未知二进制
+                            let (st, _, sha_bytes) = platform::fetch_url_bytes(sha_url, "GET")
+                                .map_err(|e| format!("failed to fetch SHA-256 checksum: {e}"))?;
+                            if !(200..300).contains(&st) {
+                                return Err(format!("failed to fetch SHA-256 checksum: HTTP {st}"));
                             }
+                            let text = String::from_utf8_lossy(&sha_bytes);
+                            let parsed = platform::updater::parse_sha256_text(
+                                &text,
+                                exe_name.as_deref(),
+                            )
+                            .ok_or_else(|| "SHA-256 checksum file does not contain matching entry".to_string())?;
+                            Some(parsed)
                         } else {
                             None
                         };
@@ -1160,13 +1163,18 @@ impl MarkdownWorkspace {
                     });
                     std::thread::sleep(std::time::Duration::from_millis(60));
 
-                    if let Err(err) =
-                        platform::updater::spawn_hot_handoff_process(&current_exe, &snap_path, &token)
-                    {
-                        guard.rollback();
-                        let _ = std::fs::remove_file(&snap_path);
-                        return Err(err);
-                    }
+                    let mut child = match platform::updater::spawn_hot_handoff_process(
+                        &current_exe,
+                        &snap_path,
+                        &token,
+                    ) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            guard.rollback();
+                            let _ = std::fs::remove_file(&snap_path);
+                            return Err(err);
+                        }
+                    };
 
                     let ready = ready_rx
                         .recv_timeout(std::time::Duration::from_secs(14))
@@ -1175,6 +1183,9 @@ impl MarkdownWorkspace {
                         guard.commit();
                         Ok(())
                     } else {
+                        // 超时回滚前先结束卡住的新进程，避免可执行文件句柄占用阻止替换
+                        let _ = child.kill();
+                        let _ = child.wait();
                         guard.rollback();
                         let _ = std::fs::remove_file(&snap_path);
                         Err("updated process did not acknowledge readiness; rolled back safely".into())

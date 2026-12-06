@@ -338,12 +338,34 @@ impl RichBlock {
                 list_item_markdown(&pad, &marker, 2, content, false)
             }
             Self::CodeBlock { lang, code, .. } => {
-                let fence = if code.contains("```") { "~~~~" } else { "```" };
+                // 选择严格长于代码内最长连续反引号（或波浪线）的围栏，确保同时含 ``` 与 ~~~~ 的代码块无损往返
+                let max_run = |ch: u8| -> usize {
+                    let mut best = 0usize;
+                    let mut cur = 0usize;
+                    for &b in code.as_bytes() {
+                        if b == ch {
+                            cur += 1;
+                            best = best.max(cur);
+                        } else {
+                            cur = 0;
+                        }
+                    }
+                    best
+                };
+                let max_bt = max_run(b'`');
+                let max_tilde = max_run(b'~');
+                let fence = if max_bt < 3 {
+                    "```".to_string()
+                } else if max_tilde < 4 {
+                    "~~~~".to_string()
+                } else {
+                    "`".repeat(max_bt + 1)
+                };
                 let mut out = format!("{fence}{}\n{code}", lang.trim());
                 if !code.is_empty() && !code.ends_with('\n') {
                     out.push('\n');
                 }
-                out.push_str(fence);
+                out.push_str(&fence);
                 // 列表项里的代码块：每行加回原来的缩进
                 if leading > 0 {
                     out = out

@@ -463,12 +463,12 @@ fn edited_code_spans_with_backticks_read_back() {
 #[test]
 fn edited_hard_breaks_stay_hard() {
     let (out, reread) = edit_paragraph("一\\\n二<br>三  \n四\n五\n", "一");
-    // 三种硬换行原样写回；不在编辑的段落里软换行显示成空格
+    // 三种硬换行原样写回；软换行与硬换行在编辑区均按换行显示（不随聚焦切换跳动）
     assert_eq!(out, "一\\\n二<br>三  \n四\n五改\n");
     let RichBlock::Paragraph { content, .. } = &reread.blocks[0] else {
         panic!()
     };
-    assert_eq!(content.rendered_text(), "一\n二\n三\n四 五改");
+    assert_eq!(content.rendered_text(), "一\n二\n三\n四\n五改");
 }
 
 #[test]

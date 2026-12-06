@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,9 @@ use super::{data_dir, fileio};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecoveryData {
     pub file_path: Option<String>,
+    /// 未命名标签页的独立恢复槽标识，防止多篇未命名草稿互相覆盖或误删。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untitled_id: Option<String>,
     pub content: String,
     pub saved_at: String,
     /// 原文件的 BOM 和换行符，恢复后保存时照原样写回
@@ -22,16 +26,23 @@ pub struct RecoveryData {
     pub crlf: bool,
 }
 
+impl RecoveryData {
+    /// 用于区分落盘恢复文件的逻辑键：优先文件路径，其次未命名槽标识。
+    pub fn storage_key(&self) -> Option<&str> {
+        self.file_path.as_deref().or(self.untitled_id.as_deref())
+    }
+}
+
 /// 旧版本只有这一份，打开时挪到按文档分开的位置
 const LEGACY_RECOVERY: &str = "recovery.json";
 const RECOVERY_PREFIX: &str = "recovery-";
 
-fn recovery_file_in(dir: &Path, file_path: Option<&str>) -> PathBuf {
-    let key = match file_path {
+fn recovery_file_in(dir: &Path, key_str: Option<&str>) -> PathBuf {
+    let key = match key_str {
         Some(path) => {
-            // FNV-1a：不同版本的程序算出来一样，升级后还能找到旧的恢复数据
+            // FNV-1a：统一路径分隔符与大小写，避免 `C:\a.md` 与 `c:/a.md` 落到两份恢复文件
             let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-            for byte in path.to_lowercase().bytes() {
+            for byte in path.replace('\\', "/").to_lowercase().bytes() {
                 hash ^= u64::from(byte);
                 hash = hash.wrapping_mul(0x0100_0000_01b3);
             }
@@ -44,10 +55,7 @@ fn recovery_file_in(dir: &Path, file_path: Option<&str>) -> PathBuf {
 
 fn save_recovery_in(dir: &Path, data: &RecoveryData) -> io::Result<()> {
     let json = serde_json::to_string_pretty(data)?;
-    fileio::write_atomic(
-        &recovery_file_in(dir, data.file_path.as_deref()),
-        json.as_bytes(),
-    )
+    fileio::write_atomic(&recovery_file_in(dir, data.storage_key()), json.as_bytes())
 }
 
 fn migrate_legacy_in(dir: &Path) {
@@ -83,27 +91,35 @@ fn latest_recovery_in(dir: &Path) -> Option<RecoveryData> {
     serde_json::from_str(&fs::read_to_string(newest).ok()?).ok()
 }
 
-// 恢复数据会在后台线程写盘，而保存成功、选择不保存时在 UI 线程删除。每份恢复文件记一个代数：
-// 同步写入和删除都会递增它，后台写入领取代数后若发现代数已变（有更新的写入或已被删除）就放弃，
-// 检查和写盘在同一把锁里完成，过时的草稿不会在删除之后又写回来。
-fn recovery_epochs() -> MutexGuard<'static, HashMap<PathBuf, u64>> {
-    static EPOCHS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
-    EPOCHS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+// 每份恢复文件各自持有独立的原子代数与文件级 IO 锁：
+// - 全局表锁仅用于纳秒级查找/创建槽位，绝不跨越 `write_atomic` / `sync_all` 阻塞 UI 线程；
+// - 同步写入和删除都会原子递增代数，已过时的后台写入在拿锁前后均会立即放弃。
+#[derive(Default)]
+struct RecoverySlot {
+    epoch: AtomicU64,
+    io_lock: Mutex<()>,
 }
 
-fn bump_recovery_epoch(epochs: &mut HashMap<PathBuf, u64>, file: &Path) -> u64 {
-    let epoch = epochs.entry(file.to_path_buf()).or_insert(0);
-    *epoch += 1;
-    *epoch
+fn recovery_slot_for(file: &Path) -> Arc<RecoverySlot> {
+    static SLOTS: OnceLock<Mutex<HashMap<PathBuf, Arc<RecoverySlot>>>> = OnceLock::new();
+    let mut map = SLOTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.entry(file.to_path_buf())
+        .or_insert_with(|| Arc::new(RecoverySlot::default()))
+        .clone()
 }
 
 pub fn save_recovery(data: &RecoveryData) -> io::Result<()> {
     let dir = data_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no data dir"))?;
-    let mut epochs = recovery_epochs();
-    bump_recovery_epoch(&mut epochs, &recovery_file_in(&dir, data.file_path.as_deref()));
+    let file = recovery_file_in(&dir, data.storage_key());
+    let slot = recovery_slot_for(&file);
+    slot.epoch.fetch_add(1, Ordering::SeqCst);
+    let _io = slot
+        .io_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     save_recovery_in(&dir, data)
 }
 
@@ -113,7 +129,8 @@ pub fn reserve_recovery_write(file_path: Option<&str>) -> u64 {
 }
 
 fn reserve_recovery_write_in(dir: &Path, file_path: Option<&str>) -> u64 {
-    bump_recovery_epoch(&mut recovery_epochs(), &recovery_file_in(dir, file_path))
+    let slot = recovery_slot_for(&recovery_file_in(dir, file_path));
+    slot.epoch.fetch_add(1, Ordering::SeqCst) + 1
 }
 
 /// 领取代数之后没有更新的写入或删除时才落盘；已作废返回 `Ok(false)`。
@@ -123,9 +140,16 @@ pub fn save_recovery_reserved(data: &RecoveryData, epoch: u64) -> io::Result<boo
 }
 
 fn save_recovery_reserved_in(dir: &Path, data: &RecoveryData, epoch: u64) -> io::Result<bool> {
-    let file = recovery_file_in(dir, data.file_path.as_deref());
-    let epochs = recovery_epochs();
-    if epochs.get(&file).copied().unwrap_or(0) != epoch {
+    let file = recovery_file_in(dir, data.storage_key());
+    let slot = recovery_slot_for(&file);
+    if slot.epoch.load(Ordering::SeqCst) != epoch {
+        return Ok(false);
+    }
+    let _io = slot
+        .io_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.epoch.load(Ordering::SeqCst) != epoch {
         return Ok(false);
     }
     save_recovery_in(dir, data)?;
@@ -150,8 +174,13 @@ pub fn clear_recovery_for(file_path: Option<&str>) {
 
 fn clear_recovery_in(dir: &Path, file_path: Option<&str>) {
     let file = recovery_file_in(dir, file_path);
-    let mut epochs = recovery_epochs();
-    bump_recovery_epoch(&mut epochs, &file);
+    let slot = recovery_slot_for(&file);
+    // 先原子递增代数使排队中的后台写入立刻失效，再在单文件锁下删盘（不阻塞其他文档）
+    slot.epoch.fetch_add(1, Ordering::SeqCst);
+    let _io = slot
+        .io_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = fs::remove_file(file);
 }
 
@@ -170,6 +199,7 @@ mod tests {
     fn draft(path: Option<&str>, content: &str) -> RecoveryData {
         RecoveryData {
             file_path: path.map(str::to_string),
+            untitled_id: None,
             content: content.to_string(),
             saved_at: "now".into(),
             bom: false,
@@ -218,6 +248,24 @@ mod tests {
         assert_eq!(data.content, "旧草稿");
         assert!(!dir.join(LEGACY_RECOVERY).exists());
         assert_eq!(load_recovery_in(&dir, Some("C:/old.md")).unwrap().content, "旧草稿");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn multiple_untitled_tabs_keep_isolated_recovery_files() {
+        let dir = temp_dir("multi-untitled");
+        let mut d1 = draft(None, "Draft 1");
+        d1.untitled_id = Some("untitled-1".into());
+        let mut d2 = draft(None, "Draft 2");
+        d2.untitled_id = Some("untitled-2".into());
+        save_recovery_in(&dir, &d1).unwrap();
+        save_recovery_in(&dir, &d2).unwrap();
+
+        assert_eq!(load_recovery_in(&dir, Some("untitled-1")).unwrap().content, "Draft 1");
+        assert_eq!(load_recovery_in(&dir, Some("untitled-2")).unwrap().content, "Draft 2");
+        clear_recovery_in(&dir, Some("untitled-1"));
+        assert!(load_recovery_in(&dir, Some("untitled-1")).is_none());
+        assert_eq!(load_recovery_in(&dir, Some("untitled-2")).unwrap().content, "Draft 2");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

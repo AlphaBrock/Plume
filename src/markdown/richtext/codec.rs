@@ -120,6 +120,7 @@ impl RichDoc {
                 },
                 Block::Toc => RichBlock::Toc { id: alloc() },
             };
+            let origin_nest = path.clone();
             if !path.is_empty() {
                 nest.insert(block.id(), path);
             }
@@ -130,6 +131,7 @@ impl RichDoc {
                     block.id(),
                     BlockOrigin {
                         parsed: block.clone(),
+                        nest: origin_nest,
                         text: normalized[start..end].to_string(),
                         order: source_map.count,
                         gap_before: normalized[prev_end..start].to_string(),
@@ -176,7 +178,8 @@ impl RichDoc {
     fn emit(&self) -> (String, Vec<usize>) {
         let mut out = String::new();
         let mut starts = Vec::with_capacity(self.blocks.len());
-        let mut prev: Option<(&RichBlock, Option<usize>)> = None;
+        // (上一块引用, 上一块在原文中的 (序号, 原先是否列表项, 原先容器路径))
+        let mut prev: Option<(&RichBlock, Option<(usize, bool, &[Ctn])>)> = None;
         // 当前这串列表的 (层级, 内容列, 无序标记, 行首空格)：新写的子项每层缩进 4 个空格
         // （夹在上级内容列和内容列 + 3 之间，有序列表下也不会脱离父项或变成代码块），同级沿用上一项的缩进；
         // 无序标记沿用原文或同级上一项的（CommonMark 里换了 - * + 就是另一个列表）
@@ -219,27 +222,54 @@ impl RichDoc {
                         out.push_str(&o.gap_before);
                     }
                 }
-                Some((prev_block, prev_order)) => {
-                    let adjacent = matches!((prev_order, order), (Some(p), Some(c)) if c == p + 1);
-                    match origin {
-                        Some(o) if adjacent => out.push_str(&o.gap_before),
-                        _ => {
-                            let tight = prev_block.is_list_item() && block.is_list_item();
-                            if tight {
-                                out.push('\n');
-                            } else {
-                                // 空行也要带上两块共同的容器前缀，否则引用会断成两个
-                                let blank = with_prefix("", &path[..common], |l| item_col(&list_stack, l));
-                                out.push('\n');
-                                out.push_str(&blank);
-                                out.push('\n');
-                            }
+                Some((prev_block, prev_meta)) => {
+                    let adjacent = matches!((prev_meta, order), (Some((p, _, _)), Some(c)) if c == p + 1);
+                    // 仅当相邻两块容器路径均未变且未在紧密单换行处发生列表项↔非列表块切换时，才沿用原文间隔，
+                    // 避免把已退化为普通段落的块以单换行贴在列表项后触发 CommonMark 懒续行合并。
+                    let reuse_gap = match (prev_meta, origin) {
+                        (Some((_, prev_was_list, prev_orig_nest)), Some(o))
+                            if adjacent && o.nest.as_slice() == path && prev_orig_nest == prev_path =>
+                        {
+                            o.gap_before.matches('\n').count() >= 2
+                                || (prev_was_list == prev_block.is_list_item()
+                                    && o.parsed.is_list_item() == block.is_list_item())
+                        }
+                        _ => false,
+                    };
+                    if reuse_gap {
+                        if let Some(o) = origin {
+                            out.push_str(&o.gap_before);
+                        }
+                    } else {
+                        // 仅当两块处于相同容器路径（避免引用内列表后接顶层列表误合并）时才紧凑换行
+                        let tight =
+                            prev_block.is_list_item() && block.is_list_item() && path == prev_path;
+                        if tight {
+                            out.push('\n');
+                        } else {
+                            // 空行也要带上两块共同的容器前缀，否则引用会断成两个
+                            let blank = with_prefix("", &path[..common], |l| item_col(&list_stack, l));
+                            out.push('\n');
+                            out.push_str(&blank);
+                            out.push('\n');
                         }
                     }
                 }
             }
             starts.push(out.len());
-            let pristine = origin.filter(|o| o.parsed == *block);
+            let pristine = origin.filter(|o| o.parsed == *block && o.nest.as_slice() == path);
+            // 测量原文列宽/前导空格前先剥离 `quotes` 层 `> ` 引用前缀，避免引用内嵌套列表缩进被误算成 0 级
+            fn strip_quote_prefixes<'a>(mut r: &'a str, quotes: usize) -> &'a str {
+                for _ in 0..quotes {
+                    let t = r.trim_start_matches(' ');
+                    if let Some(after) = t.strip_prefix('>') {
+                        r = after.strip_prefix(' ').unwrap_or(after);
+                    } else {
+                        break;
+                    }
+                }
+                r
+            }
             if let Some(level) = block.list_indent() {
                 let mut sibling = None;
                 while let Some(&(l, _, bullet, lead)) = list_stack.last() {
@@ -253,7 +283,7 @@ impl RichDoc {
                 }
                 let sibling_bullet = sibling.map(|(b, _)| b);
                 let original_bullet = origin.and_then(|o| {
-                    o.text
+                    strip_quote_prefixes(&o.text, quotes)
                         .trim_start()
                         .chars()
                         .next()
@@ -262,16 +292,19 @@ impl RichDoc {
                 let bullet = original_bullet.or(sibling_bullet).unwrap_or('-');
                 let (content_col, leading) = if let Some(o) = pristine {
                     out.push_str(&o.text);
-                    (list_content_column(&o.text), leading_spaces(&o.text))
+                    let inner = strip_quote_prefixes(&o.text, quotes);
+                    (list_content_column(inner), leading_spaces(inner))
                 } else {
                     let leading = match (origin, sibling) {
                         (_, Some((_, lead))) => lead,
-                        (Some(o), _) if o.parsed.list_indent() == Some(level) => leading_spaces(&o.text),
+                        (Some(o), _) if o.parsed.list_indent() == Some(level) => {
+                            leading_spaces(strip_quote_prefixes(&o.text, quotes))
+                        }
                         // 原文里就有的项，原来的缩进在上级下面仍然合法就照旧（原样写着的子项才还挂在它下面）；
                         // 新写的或换了层级的才按每层 4 个空格
                         _ => match list_stack.last() {
                             Some(&(_, col, ..)) => origin
-                                .map(|o| leading_spaces(&o.text))
+                                .map(|o| leading_spaces(strip_quote_prefixes(&o.text, quotes)))
                                 .filter(|l| (col..=col + 3).contains(l))
                                 .unwrap_or_else(|| (usize::from(level) * LIST_INDENT).clamp(col, col + 3)),
                             None => usize::from(level) * LIST_INDENT,
@@ -300,10 +333,14 @@ impl RichDoc {
                     }
                 }
             }
-            prev = Some((block, order));
+            prev = Some((
+                block,
+                origin.map(|o| (o.order, o.parsed.is_list_item(), o.nest.as_slice())),
+            ));
             prev_path = path;
         }
-        let ends_original = matches!(prev, Some((_, Some(order))) if order + 1 == self.source.count);
+        let ends_original =
+            matches!(prev, Some((_, Some((order, ..)))) if order + 1 == self.source.count);
         if ends_original || self.source.count == 0 {
             out.push_str(&self.source.trailing);
         } else if self.source.trailing.contains('\n') {
@@ -416,7 +453,7 @@ impl RichDoc {
     pub fn clear_reveal(&mut self) {
         if let Some(old) = self.revealed.take() {
             if let Some(rt) = self.leaf_rich_text_mut(old) {
-                rt.set_reveal(None, false);
+                rt.set_reveal(None);
             }
         }
     }
@@ -528,7 +565,7 @@ impl RichDoc {
         if self.revealed != target {
             if let Some(old) = self.revealed.take() {
                 if let Some(rt) = self.leaf_rich_text_mut(old) {
-                    rt.set_reveal(None, false);
+                    rt.set_reveal(None);
                 }
             }
         }
@@ -551,7 +588,7 @@ impl RichDoc {
                 } else {
                     None
                 };
-                rt.set_reveal(next_reveal, true);
+                rt.set_reveal(next_reveal);
             }
             self.revealed = Some(leaf);
         }

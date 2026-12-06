@@ -1148,8 +1148,8 @@ fn compute_multiblock_details_roles(
             .get(&(open_id, 0))
             .copied()
             .unwrap_or(default_open);
-        // 搜索命中或光标直接落入折叠块内部（或正在编辑闭合 HTML 标签）时自动视为展开，防止光标落入不可见区域
-        if (cur_block > open_idx && cur_block < close_idx)
+        // 搜索命中或光标直接落入折叠块内部/闭合块（或正在编辑闭合 HTML 标签）时自动视为展开，防止光标落入不可见区域
+        if (cur_block > open_idx && cur_block <= close_idx)
             || editing_html_id == Some(close_id)
         {
             is_open = true;

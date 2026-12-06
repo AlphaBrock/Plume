@@ -51,6 +51,32 @@ mod worker;
 pub use math::{math_svg_for_export, render_math};
 pub use mermaid::{get_cached_mermaid_image, mermaid_svg_for_export, render_mermaid};
 pub use worker::{drain_svg_raster_queue, preload_for_docx};
+
+/// 清空 Mermaid 与公式光栅内存缓存并登记释放 GPU 纹理（关闭所有文档回主页时调用）。
+pub fn clear_memory_caches() {
+    ENGINE.with(|s| {
+        let mut st = s.borrow_mut();
+        for (_, entry) in st.done.drain() {
+            if let OfficialEntry::Ready(diag) = entry {
+                image_cache::queue_drop_image(diag.cached.render_image.clone());
+            }
+        }
+        st.order.clear();
+        st.order.shrink_to_fit();
+        for (_, img) in st.math_rasters.drain() {
+            image_cache::queue_drop_image(img.cached.render_image.clone());
+        }
+        st.math_rasters.shrink_to_fit();
+    });
+    if let Ok(mut fb) = mermaid::fallback_cache().lock() {
+        for (_, entry) in fb.drain() {
+            if let Ok(diag) = entry {
+                image_cache::queue_drop_image(diag.cached.render_image.clone());
+            }
+        }
+        fb.shrink_to_fit();
+    }
+}
 #[cfg(test)]
 pub use mermaid::render_mermaid_fallback_sync;
 #[cfg(test)]
@@ -150,16 +176,32 @@ impl EngineState {
     }
 
     fn insert(&mut self, key: u64, entry: OfficialEntry) {
+        let new_ptr = match &entry {
+            OfficialEntry::Ready(d) => Some(&d.cached.render_image),
+            OfficialEntry::Failed(_) => None,
+        };
         if matches!(entry, OfficialEntry::Ready(_)) {
             if let Ok(mut fb) = mermaid::fallback_cache().lock() {
                 if let Some(Ok(old_fb)) = fb.remove(&key) {
-                    image_cache::queue_drop_image(old_fb.cached.render_image.clone());
+                    if new_ptr.is_none_or(|p| !Arc::ptr_eq(p, &old_fb.cached.render_image)) {
+                        image_cache::queue_drop_image(old_fb.cached.render_image.clone());
+                    }
                 }
             }
         }
         if let Some(prev) = self.done.insert(key, entry) {
             if let OfficialEntry::Ready(old_diag) = prev {
-                image_cache::queue_drop_image(old_diag.cached.render_image.clone());
+                let same = self
+                    .done
+                    .get(&key)
+                    .and_then(|cur| match cur {
+                        OfficialEntry::Ready(d) => Some(&d.cached.render_image),
+                        OfficialEntry::Failed(_) => None,
+                    })
+                    .is_some_and(|p| Arc::ptr_eq(p, &old_diag.cached.render_image));
+                if !same {
+                    image_cache::queue_drop_image(old_diag.cached.render_image.clone());
+                }
             }
         } else {
             self.order.push_back(key);

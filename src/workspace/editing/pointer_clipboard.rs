@@ -267,10 +267,23 @@ impl MarkdownWorkspace {
         if range.is_empty() {
             return;
         }
+        let had_selection = !self.selected_byte_range().is_empty();
         self.doc.push_undo();
         if let Some(rt) = self.doc.leaf_rich_text_mut(addr) {
-            rt.toggle_format(range, fmt);
+            let new_range = rt.toggle_format(range, fmt);
+            let rendered = rt.rendered_text();
+            if had_selection {
+                self.cursor_anchor = clamp_str_boundary(&rendered, new_range.start);
+                self.cursor_head = Caret::new(clamp_str_boundary(&rendered, new_range.end));
+            } else {
+                let caret = clamp_str_boundary(&rendered, new_range.end);
+                self.cursor_anchor = caret;
+                self.cursor_head = Caret::new(caret);
+            }
             self.doc.dirty = true;
+            self.doc.bump_revision();
+            self.sync_doc_cursor();
+            self.refresh_search(cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }

@@ -68,7 +68,8 @@ fn walk<'a>(node: &'a Node, visit: &mut impl FnMut(&'a Node)) {
     }
 }
 
-/// 编辑区额外认的行内写法（高亮、上标、表情短码）换成 HTML；只改原文和值一致的文本节点。
+/// 编辑区额外认的行内写法（高亮、上标、表情短码）换成 HTML；
+/// 同时支持单行文本节点与多行/引用续行文本节点（逐行跳过 `>` 前缀避免破坏 Markdown 结构）。
 fn apply_text_extras(md: &str, tree: &Node) -> String {
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     walk(tree, &mut |node| {
@@ -79,34 +80,65 @@ fn apply_text_extras(md: &str, tree: &Node) -> String {
             return;
         };
         let start = pos.start.offset;
-        if md.get(start..pos.end.offset) != Some(text.value.as_str()) {
+        let end = pos.end.offset;
+        let Some(raw_slice) = md.get(start..end) else {
             return;
-        }
-        for p in inline::find_patterns(&text.value) {
-            let open = start + p.open.start..start + p.open.end;
-            let close = start + p.close.start..start + p.close.end;
-            match p.kind {
-                Kind::Highlight => {
-                    edits.push((open, "<mark>".into()));
-                    edits.push((close, "</mark>".into()));
+        };
+        let mut push_segment = |seg_start: usize, seg: &str| {
+            for p in inline::find_patterns(seg) {
+                let open = seg_start + p.open.start..seg_start + p.open.end;
+                let close = seg_start + p.close.start..seg_start + p.close.end;
+                match p.kind {
+                    Kind::Highlight => {
+                        edits.push((open, "<mark>".into()));
+                        edits.push((close, "</mark>".into()));
+                    }
+                    Kind::Sup => {
+                        edits.push((open, "<sup>".into()));
+                        edits.push((close, "</sup>".into()));
+                    }
+                    Kind::Emoji => {
+                        if let Some(emoji) = p.emoji {
+                            edits.push((open.start..close.end, emoji.into()));
+                        }
+                    }
+                    _ => {}
                 }
-                Kind::Sup => {
-                    edits.push((open, "<sup>".into()));
-                    edits.push((close, "</sup>".into()));
-                }
-                Kind::Emoji => {
-                    if let Some(emoji) = p.emoji {
-                        edits.push((open.start..close.end, emoji.into()));
+            }
+        };
+        if raw_slice == text.value.as_str() {
+            push_segment(start, raw_slice);
+        } else {
+            // 引用块/多行续行中 `raw_slice` 可能包含 `\n> ` 前缀，按行切分并在续行剥离前导 `>` 与空白后安全替换
+            let mut offset = 0usize;
+            for (line_idx, line) in raw_slice.split('\n').enumerate() {
+                let mut seg = line;
+                let mut lead = 0usize;
+                if line_idx > 0 {
+                    while let Some(b) = seg.as_bytes().first().copied() {
+                        if b == b' ' || b == b'\t' || b == b'>' {
+                            seg = &seg[1..];
+                            lead += 1;
+                        } else {
+                            break;
+                        }
                     }
                 }
-                _ => {}
+                if !seg.is_empty() {
+                    push_segment(start + offset + lead, seg);
+                }
+                offset += line.len() + 1;
             }
         }
     });
     edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
     let mut out = md.to_string();
+    let mut last_start = usize::MAX;
     for (range, with) in edits {
-        out.replace_range(range, &with);
+        if range.end <= last_start {
+            last_start = range.start;
+            out.replace_range(range, &with);
+        }
     }
     out
 }
@@ -235,8 +267,38 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn path_within_allowed_roots(path: &Path, base_dir: Option<&Path>) -> bool {
+    let Ok(canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    if let Some(base) = base_dir.and_then(|d| fs::canonicalize(d).ok()) {
+        if canon.starts_with(&base) {
+            return true;
+        }
+    }
+    if let Some(data_dir) = crate::storage::data_dir().and_then(|d| fs::canonicalize(d).ok()) {
+        if canon.starts_with(&data_dir) {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_svg_bytes(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(4096)];
+    let s = String::from_utf8_lossy(prefix);
+    let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.starts_with("<svg") || lower.starts_with("<?xml") || lower.starts_with("<!doctype svg"))
+        && lower.contains("<svg")
+}
+
 fn local_image_data_uri(raw_src: &str, base_dir: Option<&Path>) -> Option<String> {
     let path = image_cache::resolve_local_image_path(raw_src, base_dir)?;
+    // 限制本地图片内联范围：仅允许当前文档目录或 Plume 媒体数据目录内的真实图片文件，禁止借 `<img src>` 泄露任意本地敏感文件
+    if !path_within_allowed_roots(&path, base_dir) {
+        return None;
+    }
     let meta = fs::metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > MAX_INLINE_IMAGE_BYTES {
         return None;
@@ -244,21 +306,8 @@ fn local_image_data_uri(raw_src: &str, base_dir: Option<&Path>) -> Option<String
     let bytes = fs::read(&path).ok()?;
     let mime = match image::guess_format(&bytes) {
         Ok(fmt) => fmt.to_mime_type(),
-        Err(_) if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") => "image/svg+xml",
-        Err(_) => match path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("svg") => "image/svg+xml",
-            Some("jpg" | "jpeg") => "image/jpeg",
-            Some("gif") => "image/gif",
-            Some("webp") => "image/webp",
-            Some("bmp") => "image/bmp",
-            Some("ico") => "image/x-icon",
-            _ => "image/png",
-        },
+        Err(_) if looks_like_svg_bytes(&bytes) => "image/svg+xml",
+        Err(_) => return None,
     };
     Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
 }
@@ -296,51 +345,62 @@ fn inline_local_images(html: &str, base_dir: Option<&Path>) -> String {
     out
 }
 
-/// 把 GitHub 提示块（含可选自定义 Emoji，如 `> [!TIP] 🚀`）转换成带语义 class 的 callout HTML。
+/// 把 GitHub 提示块（含可选自定义 Emoji，如 `> [!TIP] 🚀`，大小写不敏感）转换成带语义 class 的 callout HTML。
 fn transform_alerts(html: &str) -> String {
-    let mut out = html.to_string();
-    for kind in AlertKind::ALL {
+    const PREFIX: &str = "<blockquote>\n<p>[!";
+    let mut rebuilt = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find(PREFIX) {
+        rebuilt.push_str(&rest[..at]);
+        let after_prefix = &rest[at + PREFIX.len()..];
+        let matched = AlertKind::ALL.iter().copied().find_map(|kind| {
+            let label = kind.label();
+            let marker_len = label.len() + 1; // `{LABEL}]`
+            let head = after_prefix.get(..marker_len)?;
+            if head[..label.len()].eq_ignore_ascii_case(label) && head.as_bytes()[label.len()] == b']' {
+                Some((kind, &after_prefix[marker_len..]))
+            } else {
+                None
+            }
+        });
+        let Some((kind, after)) = matched else {
+            rebuilt.push_str(PREFIX);
+            rest = after_prefix;
+            continue;
+        };
         let label = kind.label();
         let cls = format!("alert-{}", label.to_ascii_lowercase());
-        let needle = format!("<blockquote>\n<p>[!{label}]");
-        let mut rebuilt = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        while let Some(at) = rest.find(&needle) {
-            rebuilt.push_str(&rest[..at]);
-            let after = &rest[at + needle.len()..];
-            // 仅匹配完整的标记（后接空白、换行或 `</p>`）
-            let next_ch = after.chars().next();
-            if !matches!(next_ch, Some(' ' | '\t' | '\n' | '<') | None) {
-                rebuilt.push_str(&needle);
-                rest = after;
-                continue;
-            }
-            // 提取可选自定义 Emoji（如 `[!TIP] 🚀\n正文`）
-            let trimmed_inline = after.trim_start_matches([' ', '\t']);
-            let first_line_end = trimmed_inline
-                .find(['\n', '<'])
-                .unwrap_or(trimmed_inline.len());
-            let first_token = trimmed_inline[..first_line_end].trim();
-            let (title_html, body_rest) = if !first_token.is_empty()
-                && crate::markdown::emoji::is_single_emoji(first_token)
-            {
-                let consumed = &trimmed_inline[first_line_end..];
-                let consumed = consumed.strip_prefix('\n').unwrap_or(consumed);
-                (format!("{} {label}", escape_html(first_token)), consumed)
-            } else {
-                let consumed = after.strip_prefix('\n').unwrap_or(after);
-                (label.to_string(), consumed)
-            };
-            let _ = write!(
-                rebuilt,
-                "<blockquote class=\"alert {cls}\">\n<p class=\"alert-title\">{title_html}</p><p>"
-            );
-            rest = body_rest;
+        // 仅匹配完整的标记（后接空白、换行或 `</p>`）
+        let next_ch = after.chars().next();
+        if !matches!(next_ch, Some(' ' | '\t' | '\n' | '<') | None) {
+            rebuilt.push_str(&rest[at..at + PREFIX.len() + label.len() + 1]);
+            rest = after;
+            continue;
         }
-        rebuilt.push_str(rest);
-        out = rebuilt;
+        // 提取可选自定义 Emoji（如 `[!TIP] 🚀\n正文`）
+        let trimmed_inline = after.trim_start_matches([' ', '\t']);
+        let first_line_end = trimmed_inline
+            .find(['\n', '<'])
+            .unwrap_or(trimmed_inline.len());
+        let first_token = trimmed_inline[..first_line_end].trim();
+        let (title_html, body_rest) = if !first_token.is_empty()
+            && crate::markdown::emoji::is_single_emoji(first_token)
+        {
+            let consumed = &trimmed_inline[first_line_end..];
+            let consumed = consumed.strip_prefix('\n').unwrap_or(consumed);
+            (format!("{} {label}", escape_html(first_token)), consumed)
+        } else {
+            let consumed = after.strip_prefix('\n').unwrap_or(after);
+            (label.to_string(), consumed)
+        };
+        let _ = write!(
+            rebuilt,
+            "<blockquote class=\"alert {cls}\">\n<p class=\"alert-title\">{title_html}</p><p>"
+        );
+        rest = body_rest;
     }
-    out
+    rebuilt.push_str(rest);
+    rebuilt
 }
 
 fn collect_html_headings_into(
@@ -382,12 +442,20 @@ fn collect_html_headings_into(
     }
 }
 
-/// 在 HTML 片段中自 `from` 起查找下一个 `<h{depth}>` 或 `<h{depth} ...>` 开启标签的字节区间 `(start, gt_pos)`。
+/// 在 HTML 片段中自 `from` 起查找下一个 `<h{depth}>` 或 `<h{depth} ...>` 开启标签的字节区间 `(start, gt_pos)`，
+/// 自动跳过 `<!-- ... -->` HTML 注释，避免把被注释掉的标题误当正文标题注入 `id`。
 fn find_next_heading_open(html: &str, from: usize, depth: u8) -> Option<(usize, usize)> {
     let bytes = html.as_bytes();
     let d_byte = b'0' + depth;
     let mut i = from;
     while i + 3 < bytes.len() {
+        if html.get(i..i + 4) == Some("<!--") {
+            if let Some(end_rel) = html[i + 4..].find("-->") {
+                i += 4 + end_rel + 3;
+                continue;
+            }
+            return None;
+        }
         if bytes[i] == b'<'
             && (bytes[i + 1] == b'h' || bytes[i + 1] == b'H')
             && bytes[i + 2] == d_byte
@@ -403,17 +471,67 @@ fn find_next_heading_open(html: &str, from: usize, depth: u8) -> Option<(usize, 
     None
 }
 
+fn extract_html_id_attr(open_tag: &str) -> Option<String> {
+    let bytes = open_tag.as_bytes();
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        if bytes[i].is_ascii_whitespace()
+            && (bytes[i + 1] == b'i' || bytes[i + 1] == b'I')
+            && (bytes[i + 2] == b'd' || bytes[i + 2] == b'D')
+        {
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'=') {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if let Some(&q @ (b'"' | b'\'')) = bytes.get(j) {
+                    let val_start = j + 1;
+                    if let Some(rel_end) = open_tag[val_start..].find(q as char) {
+                        let val = unescape_html(&open_tag[val_start..val_start + rel_end]);
+                        if !val.is_empty() {
+                            return Some(val);
+                        }
+                    }
+                } else if j < bytes.len() {
+                    let val_start = j;
+                    while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                        j += 1;
+                    }
+                    let val = unescape_html(&open_tag[val_start..j]);
+                    if !val.is_empty() {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn render_body_and_headings(
     markdown: &str,
     dark: bool,
     base_dir: Option<&Path>,
     for_pdf: bool,
 ) -> (String, Vec<ExportHeading>) {
+    // 统一 CRLF -> LF，确保 Windows 文档的文本节点切片与 mdast 偏移精确对齐
+    let normalized_md;
+    let md = if markdown.contains('\r') {
+        normalized_md = markdown.replace("\r\n", "\n").replace('\r', "\n");
+        normalized_md.as_str()
+    } else {
+        markdown
+    };
     let parse = parse_options();
-    let tree = markdown::to_mdast(markdown, &parse).ok();
+    let tree = markdown::to_mdast(md, &parse).ok();
     let source = match &tree {
-        Some(tree) => apply_text_extras(markdown, tree),
-        None => markdown.to_string(),
+        Some(tree) => apply_text_extras(md, tree),
+        None => md.to_string(),
     };
     let options = markdown::Options {
         parse,
@@ -424,7 +542,7 @@ fn render_body_and_headings(
         },
     };
     let mut body = markdown::to_html_with_options(&source, &options)
-        .unwrap_or_else(|_| format!("<pre>{}</pre>", escape_html(markdown)));
+        .unwrap_or_else(|_| format!("<pre>{}</pre>", escape_html(md)));
 
     // 标题锚点 + [TOC] 目录（按文档顺序同时收集 Markdown 标题与 HTML 块 <h1..h6>）
     let mut headings: Vec<ExportHeading> = Vec::new();
@@ -452,15 +570,16 @@ fn render_body_and_headings(
 
     let mut toc = String::from("<nav class=\"toc\"><ul>");
     let mut cursor = 0usize;
-    for h in &headings {
+    for h in &mut headings {
         if let Some((open_start, gt_pos)) = find_next_heading_open(&body, cursor, h.depth) {
             let open_tag = &body[open_start..gt_pos];
-            let has_id = open_tag
-                .to_ascii_lowercase()
-                .contains(" id=");
+            let existing_id = extract_html_id_attr(open_tag);
             let mut replacement = String::with_capacity(open_tag.len() + 64);
             replacement.push_str(open_tag);
-            if !has_id {
+            if let Some(custom_id) = existing_id {
+                // 标题自带 id="..." 时同步到 slug，保证 [TOC] 与侧栏目录跳转不失效
+                h.slug = custom_id;
+            } else {
                 let _ = write!(replacement, " id=\"{}\"", escape_html(&h.slug));
             }
             replacement.push('>');
@@ -1092,5 +1211,33 @@ mod tests {
             assert!(html.contains("<figure class=\"mermaid\"><svg"));
             assert!(html.contains("@media print"));
         }
+    }
+
+    #[test]
+    fn html_export_rejects_non_image_files_handles_ci_alerts_comments_custom_id_and_crlf() {
+        let dir = std::env::temp_dir().join(format!("plume-html-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret.txt");
+        fs::write(&secret, "TOP_SECRET_TOKEN").unwrap();
+
+        // 非图片文件绝不能被伪装为 image/png base64 内联；越界路径同样拒绝
+        let body = markdown_to_html_body_with_base(
+            "<img src=\"secret.txt\"><img src=\"../nonexistent.png\">\n",
+            false,
+            Some(&dir),
+        );
+        assert!(!body.contains("data:image/"), "non-image file must not be inlined: {body}");
+        assert!(!body.contains("VE9QX1NFQ1JFVF9UT0tFTg"), "secret content must not leak");
+        let _ = fs::remove_dir_all(&dir);
+
+        // 大小写不敏感提示块、注释内假标题不抢占 id、自带 id 同步目录、CRLF + 引用块内 ==高亮==
+        let md = "<!-- <h1>Commented</h1> -->\r\n\r\n[TOC]\r\n\r\n# Real Title\r\n\r\n<h2 id=\"custom-sec\">Custom</h2>\r\n\r\n> [!note]\r\n> ==重点== 与 x^2^\r\n";
+        let html = render_standalone_html("Sec", md, false, None);
+        assert!(html.contains("<h1 id=\"real-title\">Real Title</h1>"), "{html}");
+        assert!(html.contains("href=\"#custom-sec\""), "custom id must sync to TOC/sidebar: {html}");
+        assert!(html.contains("alert-note"), "lowercase [!note] must render alert-note: {html}");
+        assert!(html.contains("<mark>重点</mark>"), "CRLF blockquote highlight must work: {html}");
+        assert!(html.contains("x<sup>2</sup>"), "CRLF blockquote sup must work: {html}");
     }
 }

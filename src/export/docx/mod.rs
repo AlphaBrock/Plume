@@ -509,4 +509,48 @@ mod tests {
         assert_eq!(drawing_count, 2, "both side-by-side HTML images exported, got {drawing_count}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn docx_inline_span_footnote_namespaces_svg_guid_and_nested_list_overrides() {
+        let dir = std::env::temp_dir().join(format!("md-docx-reg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#2563eb"/></svg>"##;
+        std::fs::write(dir.join("badge.svg"), svg).unwrap();
+
+        let md = "颜色 <span style=\"color:#ff0000\">红字</span> 脚注[^1] 与代码脚注[^2]\n\n1. 外层\n\n   5. 内层从5起\n\n![badge](badge.svg)\n\n[^1]: 带图脚注 ![b](badge.svg)\n\n[^2]:\n    ```rust\n    fn ok() {}\n    ```\n";
+        let bytes = render_docx("Reg", md, Some(&dir), &DocxPreloaded::default()).unwrap();
+        let files = unzip_and_verify(&bytes);
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        let numbering = String::from_utf8(files["word/numbering.xml"].clone()).unwrap();
+        let footnotes = String::from_utf8(files["word/footnotes.xml"].clone()).unwrap();
+
+        // <span> 不得被误判成 <s> 删除线，应输出正确前景色
+        let red_at = doc.find("红字").expect("red text present");
+        let run_start = doc[..red_at].rfind("<w:r>").unwrap();
+        let red_run = &doc[run_start..red_at];
+        assert!(red_run.contains("w:val=\"FF0000\""), "span color missing: {red_run}");
+        assert!(!red_run.contains("<w:strike/>"), "span misclassified as strike: {red_run}");
+
+        // SVG 扩展必须使用官方 asvg:svgBlip GUID
+        assert!(doc.contains("{96DAC541-7B7A-43D3-8B79-37D633B846F1}"));
+        assert!(!doc.contains("{28A0092B-C50C-407E-A947-70E740481C1C}"));
+
+        // footnotes.xml 必须声明完整 DrawingML / SVG 命名空间，且代码脚注非空含 footnoteRef 与语法高亮代码内容
+        assert!(footnotes.contains("xmlns:wp="));
+        assert!(footnotes.contains("xmlns:a="));
+        assert!(footnotes.contains("xmlns:pic="));
+        assert!(footnotes.contains("xmlns:asvg="));
+        assert!(footnotes.contains(">fn<") && footnotes.contains(">ok<"), "code block missing in footnote: {footnotes}");
+        assert!(footnotes.matches("<w:footnoteRef/>").count() >= 2);
+
+        // 嵌套有序列表起始编号覆写必须写在对应 ilvl="1"
+        assert!(
+            numbering.contains("<w:lvlOverride w:ilvl=\"1\"><w:startOverride w:val=\"5\"/>"),
+            "nested ordered list override missing: {numbering}"
+        );
+
+        // 截断的 MathML 输入不得在 math_omml 解析中 panic
+        let _ = math_omml::mathml_to_omml_inner("<math><mi");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

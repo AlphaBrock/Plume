@@ -206,24 +206,22 @@ impl MarkdownWorkspace {
             return;
         }
 
-        // 空列表项按 Enter：深层的退回上一层接着那层编号，最外层的退出列表回到普通段落
-        let empty_list_id = self.doc.blocks.get(idx).and_then(|cur| {
-            (cur.is_list_item() && cur.rich_text().is_some_and(RichText::is_empty))
-                .then(|| cur.id())
-        });
-        if empty_list_id.is_some() && self.doc.outdent_empty_list_item(idx) {
+        // 空列表子内容段落按 Enter（Typora 双回车）：自动升为该层的下一个同级列表项并接续编号
+        if range.is_empty() && self.doc.enter_on_empty_list_continuation(idx) {
             self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
             self.schedule_caret_reveal(window, cx);
             cx.notify();
             return;
         }
-        if let Some(id) = empty_list_id {
-            self.doc.push_undo();
-            self.doc.blocks[idx] = RichBlock::Paragraph {
-                id,
-                content: RichText::default(),
-            };
-            self.doc.dirty = true;
+
+        // 空列表项按 Enter：深层的退回上一层接着那层编号，最外层的退出列表回到普通段落并重排后续编号
+        let is_empty_list = range.is_empty()
+            && self.doc.blocks.get(idx).is_some_and(|cur| {
+                cur.is_list_item() && cur.rich_text().is_some_and(RichText::is_empty)
+            });
+        if is_empty_list
+            && (self.doc.outdent_empty_list_item(idx) || self.doc.exit_empty_top_level_list_item(idx))
+        {
             self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
             self.schedule_caret_reveal(window, cx);
             cx.notify();
@@ -297,12 +295,20 @@ impl MarkdownWorkspace {
             return;
         };
         match cur {
+            RichBlock::BulletListItem { .. }
+            | RichBlock::OrderedListItem { .. }
+            | RichBlock::TaskListItem { .. } => {
+                self.sync_doc_cursor();
+                if self.doc.backspace_at_start_of_list_item(idx) {
+                    self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
+                    self.schedule_caret_reveal(window, cx);
+                    cx.notify();
+                }
+            }
             RichBlock::Heading { id, content, .. }
             | RichBlock::Blockquote { id, content }
-            | RichBlock::Alert { id, content, .. }
-            | RichBlock::BulletListItem { id, content, .. }
-            | RichBlock::OrderedListItem { id, content, .. }
-            | RichBlock::TaskListItem { id, content, .. } => {
+            | RichBlock::Alert { id, content, .. } => {
+                self.sync_doc_cursor();
                 self.doc.push_undo();
                 self.doc.blocks[idx] = RichBlock::Paragraph { id, content };
                 self.doc.dirty = true;
@@ -333,23 +339,15 @@ impl MarkdownWorkspace {
                         cx.notify();
                     }
                 } else if self.doc.blocks[idx - 1].rich_text().is_some() {
-                    self.doc.push_undo();
-                    let join_offset = self.doc.blocks[idx - 1]
-                        .rich_text()
-                        .map_or(0, RichText::rendered_len);
-                    if let Some(prev_rt) = self.doc.blocks[idx - 1].rich_text_mut() {
-                        prev_rt.append(content);
+                    self.sync_doc_cursor();
+                    if let Some(join_offset) = self.doc.merge_paragraph_into_prev(idx) {
+                        self.place_caret(LeafAddr::Block(idx - 1), Caret::new(join_offset), false);
+                        self.schedule_caret_reveal(window, cx);
+                        cx.notify();
                     }
-                    self.doc.blocks.remove(idx);
-                    self.doc.dirty = true;
-                    self.place_caret(LeafAddr::Block(idx - 1), Caret::new(join_offset), false);
-                    self.schedule_caret_reveal(window, cx);
-                    cx.notify();
                 } else if content.is_empty() {
                     self.sync_doc_cursor();
-                    self.doc.push_undo();
-                    self.doc.blocks.remove(idx);
-                    self.doc.dirty = true;
+                    self.doc.delete_block(idx);
                     if let Some((target_leaf, end_offset)) = self.prev_editable_leaf_before(idx) {
                         self.place_caret(target_leaf, Caret::new(end_offset), false);
                     } else {
@@ -361,9 +359,7 @@ impl MarkdownWorkspace {
             }
             RichBlock::CodeBlock { code, .. } if code.is_empty() && idx > 0 => {
                 self.sync_doc_cursor();
-                self.doc.push_undo();
-                self.doc.blocks.remove(idx);
-                self.doc.dirty = true;
+                self.doc.delete_block(idx);
                 if let Some((target_leaf, end_offset)) = self.prev_editable_leaf_before(idx) {
                     self.place_caret(target_leaf, Caret::new(end_offset), false);
                 } else {
@@ -420,18 +416,11 @@ impl MarkdownWorkspace {
                 && self.doc.blocks[idx].rich_text().is_some()
                 && self.doc.blocks[idx + 1].rich_text().is_some()
             {
-                self.doc.push_undo();
-                let next_rt = self.doc.blocks[idx + 1]
-                    .rich_text()
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(cur_rt) = self.doc.blocks[idx].rich_text_mut() {
-                    cur_rt.append(next_rt);
+                self.sync_doc_cursor();
+                if self.doc.merge_next_into_block(idx) {
+                    self.schedule_caret_reveal(window, cx);
+                    cx.notify();
                 }
-                self.doc.blocks.remove(idx + 1);
-                self.doc.dirty = true;
-                self.schedule_caret_reveal(window, cx);
-                cx.notify();
             }
         }
     }
@@ -659,14 +648,22 @@ impl MarkdownWorkspace {
                     }
                 }
             }
-            LeafAddr::Block(idx) => match self.doc.blocks.get_mut(idx) {
+            LeafAddr::Block(idx) => match self.doc.blocks.get(idx) {
                 Some(
                     RichBlock::BulletListItem { .. }
                     | RichBlock::OrderedListItem { .. }
                     | RichBlock::TaskListItem { .. },
                 ) => {
-                    self.doc.indent_list_items(idx, idx, if shift { -1 } else { 1 });
-                    cx.notify();
+                    self.sync_doc_cursor();
+                    if self.doc.indent_list_items(idx, idx, if shift { -1 } else { 1 }) {
+                        cx.notify();
+                    }
+                }
+                Some(RichBlock::Paragraph { .. }) => {
+                    self.sync_doc_cursor();
+                    if self.doc.indent_paragraph_in_list(idx, if shift { -1 } else { 1 }) {
+                        cx.notify();
+                    }
                 }
                 Some(RichBlock::CodeBlock { .. }) => {
                     let range = self.selected_byte_range();
@@ -679,6 +676,25 @@ impl MarkdownWorkspace {
         }
     }
 
+    /// `Ctrl+]` / `Ctrl+[`（Typora 风格）：增减列表项或列表子内容段落的缩进层级。
+    pub(in crate::workspace) fn handle_wysiwyg_indent(&mut self, outdent: bool, cx: &mut Context<Self>) {
+        let delta = if outdent { -1 } else { 1 };
+        self.sync_doc_cursor();
+        if let Some((start, end)) = self.cross_selection() {
+            let first = start.leaf.block_index();
+            let last = end.leaf.block_index();
+            if self.doc.indent_list_items(first, last, delta) {
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(LeafAddr::Block(idx)) = self.cursor_leaf {
+            if self.doc.indent_list_items(idx, idx, delta) {
+                cx.notify();
+            }
+        }
+    }
+
     fn apply_history_cursor(
         &mut self,
         cursor: crate::markdown::richtext::CursorSnapshot,
@@ -688,6 +704,8 @@ impl MarkdownWorkspace {
         self.close_transient_overlays();
         self.selected_image = None;
         self.ime_marked_range = None;
+        self.table_ui.drag = None;
+        self.block_drag = None;
         self.cursor_leaf = cursor.leaf;
         self.anchor_leaf = None;
         self.cursor_anchor = cursor.anchor;
@@ -699,6 +717,7 @@ impl MarkdownWorkspace {
         } else {
             self.schedule_caret_reveal(window, cx);
         }
+        self.refresh_search(cx);
         cx.notify();
     }
 

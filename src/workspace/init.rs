@@ -14,6 +14,7 @@ impl MarkdownWorkspace {
         let mut status_notice = None;
         let mut opened_directly = initial_file.is_some();
 
+        let mut recovered_untitled_id: Option<String> = None;
         let doc = if let Some(path) = initial_file {
             match fileio::read(&path) {
                 Ok((text, format)) => {
@@ -40,6 +41,9 @@ impl MarkdownWorkspace {
             }
         } else if let Some(recovery) = storage::latest_recovery() {
             opened_directly = true;
+            if recovery.file_path.is_none() {
+                recovered_untitled_id = recovery.untitled_id.clone();
+            }
             status_notice = Some(locale.format("recovered_notice", "time", &recovery.saved_at));
             recovered_doc(recovery)
         } else {
@@ -254,6 +258,7 @@ impl MarkdownWorkspace {
                             if *code != new_code {
                                 *code = new_code;
                                 this.doc.dirty = true;
+                                this.doc.bump_revision();
                                 cx.notify();
                             }
                         }
@@ -291,6 +296,7 @@ impl MarkdownWorkspace {
                                 RichBlock::HtmlBlock { html, .. } if *html != new_html => {
                                     *html = new_html;
                                     this.doc.dirty = true;
+                                    this.doc.bump_revision();
                                     cx.notify();
                                 }
                                 RichBlock::Paragraph { content, .. }
@@ -298,6 +304,7 @@ impl MarkdownWorkspace {
                                 {
                                     *content = RichText::from_markdown(&new_html);
                                     this.doc.dirty = true;
+                                    this.doc.bump_revision();
                                     cx.notify();
                                 }
                                 _ => {}
@@ -324,6 +331,7 @@ impl MarkdownWorkspace {
                         if let Some(rt) = this.doc.leaf_rich_text_mut(addr) {
                             rt.update_image(piece_idx, alt, url);
                             this.doc.dirty = true;
+                            this.doc.bump_revision();
                             cx.notify();
                         }
                     }
@@ -347,6 +355,7 @@ impl MarkdownWorkspace {
                         if let Some(rt) = this.doc.leaf_rich_text_mut(addr) {
                             rt.update_image(piece_idx, alt, url);
                             this.doc.dirty = true;
+                            this.doc.bump_revision();
                             cx.notify();
                         }
                     }
@@ -691,7 +700,13 @@ impl MarkdownWorkspace {
             outline_prefer_cursor: Cell::new(false),
             viewport_anchor: Rc::new(RefCell::new(None)),
             pending_resize_anchor: Rc::new(RefCell::new(None)),
-            tabs: vec![DocTab::new(1, RichDoc::from_markdown("", None), false)],
+            tabs: {
+                let mut t = DocTab::new(1, RichDoc::from_markdown("", None), false);
+                if recovered_untitled_id.is_some() {
+                    t.untitled_recovery_id = recovered_untitled_id;
+                }
+                vec![t]
+            },
             active_tab: 0,
             next_tab_id: 1,
             tab_scroll: ScrollHandle::new(),

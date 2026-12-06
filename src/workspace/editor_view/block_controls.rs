@@ -932,7 +932,7 @@ impl MarkdownWorkspace {
             }
             let current = cursor
                 .filter(|(i, _)| *i == idx)
-                .map(|(_, at)| code[..at.min(code.len())].matches('\n').count());
+                .map(|(_, at)| code[..clamp_str_boundary(code, at)].matches('\n').count());
             blocks.push((key, starts, current));
         }
         if blocks.is_empty() {
