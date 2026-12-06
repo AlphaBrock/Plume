@@ -520,7 +520,7 @@ impl MarkdownWorkspace {
         .detach();
 
         // 有未保存的修改时每 2 秒写一次恢复数据，崩溃或被强制结束最多丢 2 秒内的输入；
-        // 同时检查语法高亮引擎是否空闲超时（20s），超时后整块释放 SyntaxSet（保留轻量结果缓存）并提示堆回收。
+        // 同时检查语法高亮引擎是否空闲超时（6s），超时后整块释放 SyntaxSet（保留轻量结果缓存）并提示堆回收。
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;

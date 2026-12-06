@@ -1,7 +1,7 @@
 //! 统一代码块与源码模式语法高亮：
 //! - 所见即所得代码块、源码模式 `Editor`、HTML/PDF 导出、Word 导出全部共享同一套 `syntect` + `two-face`（200+ 语言）
 //!   单实例可释放引擎与 `SyntaxPalette` 配色体系，视觉 100% 一致
-//! - 按需加载，空闲 20 秒或关闭全部文档时整块释放 `SyntaxSet`（保留轻量结果缓存，零闪烁）
+//! - 按需加载，空闲 6 秒或关闭全部文档时整块释放 `SyntaxSet`（保留轻量结果缓存，零闪烁）
 
 use std::fmt::Write as _;
 use std::ops::Range;

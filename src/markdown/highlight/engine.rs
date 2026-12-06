@@ -1,7 +1,7 @@
 //! 单实例可释放的 `syntect` + `two-face` 语法高亮引擎（200+ 语言）：
 //! - 启动与浏览纯文本文档时完全不加载 `SyntaxSet`（堆占用 0 字节）；
 //! - 首次解析代码块、进入非空源码模式或导出时按需加载唯一一份 `Arc<SyntaxSet>`；
-//! - 空闲超过 `ENGINE_IDLE_TIMEOUT`（20 秒）或关闭全部文档时整块释放 `SyntaxSet`（连同内部已解压的
+//! - 空闲超过 `ENGINE_IDLE_TIMEOUT`（6 秒）或关闭全部文档时整块释放 `SyntaxSet`（连同内部已解压的
 //!   `LazyContexts` 与已编译的 `fancy-regex` 状态机一起归还堆内存），同时保留轻量的渲染结果缓存，零闪烁。
 
 use std::borrow::Cow;
@@ -20,8 +20,8 @@ use gpui_kit::{Context, HighlightStyle, SharedString, Task, Window};
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
-/// 语法引擎空闲释放阈值（秒）：静置阅读命中结果缓存时自动释放 `SyntaxSet`，避免长期占住 15–30MB 堆内存。
-const ENGINE_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// 语法引擎空闲释放阈值（秒）：静置阅读命中结果缓存时自动释放 `SyntaxSet`，避免长期占住数十至百 MB 堆内存。
+const ENGINE_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 /// 单行最大高亮字节数：超长压缩单行（minified JSON/JS/日志）直接跳过，杜绝 `fancy-regex` 回溯卡顿。
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
 /// 源码编辑器同步解析上限：小于 64KB 立即重解析，大文档防抖 150ms 后放后台线程解析。
