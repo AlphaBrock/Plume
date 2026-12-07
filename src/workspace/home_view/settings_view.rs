@@ -6,8 +6,10 @@ use gpui_kit::{BoxShadow, Div, HighlightStyle, RenderImage, StyledText};
 
 use super::super::*;
 use crate::platform::updater::{
-    GITHUB_RELEASES_API_URL, ReleaseCheckOutcome, ReleaseUpdateInfo, parse_github_release,
+    ReleaseCheckOutcome, ReleaseUpdateInfo, check_github_release_update,
 };
+#[cfg(test)]
+use crate::platform::updater::parse_github_release;
 
 const PROJECT_HOMEPAGE_URL: &str = "https://github.com/AlphaBrock/Plume";
 const PROJECT_RELEASES_URL: &str = "https://github.com/AlphaBrock/Plume/releases";
@@ -366,16 +368,21 @@ fn settings_dropdown_trigger(
         )
 }
 
+fn update_state_from_outcome(outcome: ReleaseCheckOutcome) -> UpdateCheckState {
+    match outcome {
+        ReleaseCheckOutcome::UpToDate => UpdateCheckState::UpToDate,
+        ReleaseCheckOutcome::Available(info) => UpdateCheckState::Available(info),
+        ReleaseCheckOutcome::Failed(err) => UpdateCheckState::Failed(err),
+    }
+}
+
+#[cfg(test)]
 fn parse_github_release_update(
     status: u16,
     body: &[u8],
     current_version: &str,
 ) -> UpdateCheckState {
-    match parse_github_release(status, body, current_version) {
-        ReleaseCheckOutcome::UpToDate => UpdateCheckState::UpToDate,
-        ReleaseCheckOutcome::Available(info) => UpdateCheckState::Available(info),
-        ReleaseCheckOutcome::Failed(err) => UpdateCheckState::Failed(err),
-    }
+    update_state_from_outcome(parse_github_release(status, body, current_version))
 }
 
 impl MarkdownWorkspace {
@@ -1074,12 +1081,14 @@ impl MarkdownWorkspace {
                 .background_spawn(async move {
                     #[cfg(windows)]
                     {
-                        match platform::fetch_url_bytes(GITHUB_RELEASES_API_URL, "GET") {
-                            Ok((status, _, body)) => {
-                                parse_github_release_update(status, &body, &current_version)
-                            }
-                            Err(err) => UpdateCheckState::Failed(err.to_string()),
-                        }
+                        update_state_from_outcome(check_github_release_update(
+                            &current_version,
+                            |url, headers| {
+                                platform::fetch_url_bytes_with_headers(url, "GET", headers)
+                                    .map(|(status, _, body)| (status, body))
+                                    .map_err(|err| err.to_string())
+                            },
+                        ))
                     }
                     #[cfg(not(windows))]
                     {
@@ -1184,8 +1193,12 @@ impl MarkdownWorkspace {
                         }
                         let expected_sha = if let Some(sha_url) = sha256_url.as_deref() {
                             // 存在校验资产时采用 fail-closed：拉取或解析失败即中止安装，绝不跳过校验直接执行未知二进制
-                            let (st, _, sha_bytes) = platform::fetch_url_bytes(sha_url, "GET")
-                                .map_err(|e| format!("failed to fetch SHA-256 checksum: {e}"))?;
+                            let (st, _, sha_bytes) = platform::fetch_url_bytes_with_headers(
+                                sha_url,
+                                "GET",
+                                &[("Accept", "*/*")],
+                            )
+                            .map_err(|e| format!("failed to fetch SHA-256 checksum: {e}"))?;
                             if !(200..300).contains(&st) {
                                 return Err(format!("failed to fetch SHA-256 checksum: HTTP {st}"));
                             }

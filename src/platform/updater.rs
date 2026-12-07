@@ -20,6 +20,23 @@ use crate::storage;
 pub const GITHUB_RELEASES_API_URL: &str =
     "https://api.github.com/repos/AlphaBrock/Plume/releases/latest";
 pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/AlphaBrock/Plume/releases";
+pub const GITHUB_LATEST_RELEASE_WEB_URL: &str =
+    "https://github.com/AlphaBrock/Plume/releases/latest";
+const GITHUB_RELEASE_TAG_WEB_BASE_URL: &str =
+    "https://github.com/AlphaBrock/Plume/releases/tag";
+const GITHUB_EXPANDED_ASSETS_BASE_URL: &str =
+    "https://github.com/AlphaBrock/Plume/releases/expanded_assets";
+const GITHUB_RELEASE_TAG_API_BASE_URL: &str =
+    "https://api.github.com/repos/AlphaBrock/Plume/releases/tags";
+const GITHUB_DOWNLOAD_HREF_PREFIX: &str = "/AlphaBrock/Plume/releases/download/";
+const GITHUB_TAG_HREF_PREFIX: &str = "/AlphaBrock/Plume/releases/tag/";
+
+const GITHUB_API_HEADERS: &[(&str, &str)] = &[
+    ("Accept", "application/vnd.github+json"),
+    ("X-GitHub-Api-Version", "2022-11-28"),
+];
+const GITHUB_WEB_JSON_HEADERS: &[(&str, &str)] = &[("Accept", "application/json")];
+const GITHUB_WEB_HTML_HEADERS: &[(&str, &str)] = &[("Accept", "text/html")];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseUpdateInfo {
@@ -149,52 +166,52 @@ fn is_manifest_sha256_asset_name(name: &str) -> bool {
     )
 }
 
-/// 解析 GitHub Releases API 响应，自动识别是否有支持一键热更新的独立 `Plume.exe` 及 `.sha256` 校验资产。
-pub fn parse_github_release(
-    status: u16,
-    body: &[u8],
+#[derive(Deserialize)]
+struct GitHubErrorPayload {
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubWebLatestPayload {
+    #[serde(default)]
+    tag_name: Option<String>,
+}
+
+fn format_http_error(status: u16, body: &[u8]) -> String {
+    if let Ok(err) = serde_json::from_slice::<GitHubErrorPayload>(body)
+        && let Some(msg) = err.message.as_deref().map(str::trim).filter(|m| !m.is_empty())
+    {
+        let first_sentence = msg.split(". ").next().unwrap_or(msg).trim_end_matches('.');
+        let short: String = first_sentence.chars().take(96).collect();
+        return format!("HTTP {status} ({short})");
+    }
+    format!("HTTP {status}")
+}
+
+fn build_release_outcome(
+    tag_name: &str,
+    html_url: Option<String>,
+    assets: &[GitHubAssetPayload],
     current_version: &str,
 ) -> ReleaseCheckOutcome {
-    if status == 404 {
-        return ReleaseCheckOutcome::UpToDate;
-    }
-    if !(200..300).contains(&status) {
-        return ReleaseCheckOutcome::Failed(format!("HTTP {status}"));
-    }
-    let payload: GitHubReleasePayload = match serde_json::from_slice(body) {
-        Ok(p) => p,
-        Err(e) => return ReleaseCheckOutcome::Failed(e.to_string()),
-    };
-    let remote = payload.tag_name.trim().trim_start_matches(['v', 'V']);
+    let remote = tag_name.trim().trim_start_matches(['v', 'V']);
     match compare_semver(remote, current_version) {
         Some(Ordering::Greater) => {
-            let exe_asset = payload
-                .assets
+            let exe_asset = assets
                 .iter()
                 .find(|a| a.name.eq_ignore_ascii_case("Plume.exe"))
-                .or_else(|| {
-                    payload
-                        .assets
-                        .iter()
-                        .find(|a| is_hot_updatable_exe_name(&a.name))
-                });
+                .or_else(|| assets.iter().find(|a| is_hot_updatable_exe_name(&a.name)));
             let exe_name = exe_asset.map(|a| a.name.clone());
             // 优先精确匹配 `<exe>.sha256`（避免字母序靠前的 `Plume-Setup-*.exe.sha256` 抢占），再回退到通用清单文件
-            let sha256_asset = payload
-                .assets
+            let sha256_asset = assets
                 .iter()
                 .find(|a| is_exact_sha256_asset_name(&a.name, exe_name.as_deref()))
-                .or_else(|| {
-                    payload
-                        .assets
-                        .iter()
-                        .find(|a| is_manifest_sha256_asset_name(&a.name))
-                });
+                .or_else(|| assets.iter().find(|a| is_manifest_sha256_asset_name(&a.name)));
 
             ReleaseCheckOutcome::Available(ReleaseUpdateInfo {
                 version: remote.to_string(),
-                html_url: payload
-                    .html_url
+                html_url: html_url
                     .filter(|u| !u.trim().is_empty())
                     .unwrap_or_else(|| GITHUB_RELEASES_PAGE_URL.to_string()),
                 exe_asset_url: exe_asset.map(|a| a.browser_download_url.clone()),
@@ -205,6 +222,148 @@ pub fn parse_github_release(
         }
         Some(Ordering::Equal | Ordering::Less) => ReleaseCheckOutcome::UpToDate,
         None => ReleaseCheckOutcome::Failed("invalid release tag".into()),
+    }
+}
+
+/// 解析 GitHub Releases API 响应，自动识别是否有支持一键热更新的独立 `Plume.exe` 及 `.sha256` 校验资产。
+pub fn parse_github_release(
+    status: u16,
+    body: &[u8],
+    current_version: &str,
+) -> ReleaseCheckOutcome {
+    if status == 404 {
+        return ReleaseCheckOutcome::UpToDate;
+    }
+    if !(200..300).contains(&status) {
+        return ReleaseCheckOutcome::Failed(format_http_error(status, body));
+    }
+    let payload: GitHubReleasePayload = match serde_json::from_slice(body) {
+        Ok(p) => p,
+        Err(e) => return ReleaseCheckOutcome::Failed(e.to_string()),
+    };
+    build_release_outcome(&payload.tag_name, payload.html_url, &payload.assets, current_version)
+}
+
+/// 从 `github.com/AlphaBrock/Plume/releases/latest` 响应（优先 JSON，兼容 HTML 回退）中提取最新 Release 标签。
+/// `github.com` 网页通道不受 `api.github.com` 未认证 60 次/小时 IP 限流（HTTP 403）影响。
+fn parse_github_web_latest_tag(body: &[u8]) -> Option<String> {
+    if let Ok(payload) = serde_json::from_slice::<GitHubWebLatestPayload>(body)
+        && let Some(tag) = payload.tag_name.map(|t| t.trim().to_string())
+        && !tag.is_empty()
+    {
+        return Some(tag);
+    }
+    let text = std::str::from_utf8(body).ok()?;
+    let mut rest = text;
+    while let Some(idx) = rest.find(GITHUB_TAG_HREF_PREFIX) {
+        let after = &rest[idx + GITHUB_TAG_HREF_PREFIX.len()..];
+        let end = after
+            .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '_' | '+'))
+            .unwrap_or(after.len());
+        let candidate = &after[..end];
+        if !candidate.is_empty() && parse_semver(candidate).is_some() {
+            return Some(candidate.to_string());
+        }
+        rest = after;
+    }
+    None
+}
+
+/// 从 `github.com/AlphaBrock/Plume/releases/expanded_assets/<tag>` HTML 片段中提取同仓库官方发布资产列表。
+fn parse_github_expanded_assets(tag: &str, html: &str) -> Vec<GitHubAssetPayload> {
+    let expected_prefix = format!("{GITHUB_DOWNLOAD_HREF_PREFIX}{tag}/");
+    let mut assets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut rest = html;
+    while let Some(idx) = rest.find("href=\"") {
+        let after = &rest[idx + 6..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let href = &after[..end];
+        rest = &after[end + 1..];
+        let clean = href
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(href);
+        let Some(name) = clean.strip_prefix(&expected_prefix) else {
+            continue;
+        };
+        if name.is_empty() || name.contains('/') || name.contains("..") {
+            continue;
+        }
+        if seen.insert(name.to_string()) {
+            assets.push(GitHubAssetPayload {
+                name: name.to_string(),
+                browser_download_url: format!("https://github.com{clean}"),
+                size: None,
+            });
+        }
+    }
+    assets
+}
+
+/// 检查 GitHub 最新正式版本：
+/// 1. 优先走 `github.com/.../releases/latest`（`Accept: application/json`，428 B 轻量响应、无 60 次/小时 API 限流）；
+///    已是最新版时 1 次请求即结束，完全不触发 `api.github.com`；
+/// 2. 发现新版本时，优先解析 `github.com/.../releases/expanded_assets/<tag>` 获取热更新资产链接（同样免 API 限流），
+///    未命中再回退 `api.github.com/.../releases/tags/<tag>`（携带标准 `Accept: application/vnd.github+json`）；
+/// 3. 若网页通道不可用，最后回退 `api.github.com/.../releases/latest` 并在报错时附带 GitHub 具体原因。
+pub fn check_github_release_update<F>(current_version: &str, mut fetch: F) -> ReleaseCheckOutcome
+where
+    F: FnMut(&str, &[(&str, &str)]) -> Result<(u16, Vec<u8>), String>,
+{
+    let mut primary_err: Option<String> = None;
+
+    match fetch(GITHUB_LATEST_RELEASE_WEB_URL, GITHUB_WEB_JSON_HEADERS) {
+        Ok((404, _)) => return ReleaseCheckOutcome::UpToDate,
+        Ok((status, body)) if (200..300).contains(&status) => {
+            if let Some(tag) = parse_github_web_latest_tag(&body) {
+                let remote = tag.trim().trim_start_matches(['v', 'V']);
+                match compare_semver(remote, current_version) {
+                    Some(Ordering::Equal | Ordering::Less) => return ReleaseCheckOutcome::UpToDate,
+                    Some(Ordering::Greater) => {
+                        let html_url = format!("{GITHUB_RELEASE_TAG_WEB_BASE_URL}/{tag}");
+                        let expanded_url = format!("{GITHUB_EXPANDED_ASSETS_BASE_URL}/{tag}");
+                        if let Ok((st, html_bytes)) = fetch(&expanded_url, GITHUB_WEB_HTML_HEADERS)
+                            && (200..300).contains(&st)
+                        {
+                            let html = String::from_utf8_lossy(&html_bytes);
+                            let assets = parse_github_expanded_assets(&tag, &html);
+                            if assets.iter().any(|a| is_hot_updatable_exe_name(&a.name)) {
+                                return build_release_outcome(
+                                    &tag,
+                                    Some(html_url),
+                                    &assets,
+                                    current_version,
+                                );
+                            }
+                        }
+                        // 网页资产列表未命中时再补查单标签 API（可拿精确字节大小），即便 API 403 限流也保留网页下载入口
+                        let tag_api_url = format!("{GITHUB_RELEASE_TAG_API_BASE_URL}/{tag}");
+                        if let Ok((st, api_body)) = fetch(&tag_api_url, GITHUB_API_HEADERS) {
+                            let api_res = parse_github_release(st, &api_body, current_version);
+                            if matches!(api_res, ReleaseCheckOutcome::Available(_)) {
+                                return api_res;
+                            }
+                        }
+                        return build_release_outcome(&tag, Some(html_url), &[], current_version);
+                    }
+                    None => {}
+                }
+            }
+        }
+        Ok((status, body)) => {
+            primary_err = Some(format_http_error(status, &body));
+        }
+        Err(err) => {
+            primary_err = Some(err);
+        }
+    }
+
+    match fetch(GITHUB_RELEASES_API_URL, GITHUB_API_HEADERS) {
+        Ok((status, body)) => parse_github_release(status, &body, current_version),
+        Err(api_err) => ReleaseCheckOutcome::Failed(primary_err.unwrap_or(api_err)),
     }
 }
 
@@ -828,5 +987,137 @@ mod tests {
         );
         let bare_hash = format!("{}\n", "b".repeat(64));
         assert_eq!(parse_sha256_text(&bare_hash, Some("Plume.exe")), Some("b".repeat(64)));
+    }
+
+    #[test]
+    fn update_check_bypasses_github_api_403_rate_limit_via_web_endpoints() {
+        let mut requested_urls = Vec::new();
+        let outcome = check_github_release_update("0.4.1", |url, headers| {
+            requested_urls.push(url.to_string());
+            if url == GITHUB_LATEST_RELEASE_WEB_URL {
+                assert!(headers.contains(&("Accept", "application/json")));
+                return Ok((
+                    200,
+                    br#"{"id":471106528,"tag_name":"v0.4.2","update_url":"/AlphaBrock/Plume/releases/tag/v0.4.2"}"#
+                        .to_vec(),
+                ));
+            }
+            if url == "https://github.com/AlphaBrock/Plume/releases/expanded_assets/v0.4.2" {
+                let html = r#"
+                    <li><a href="/AlphaBrock/Plume/releases/download/v0.4.2/Plume-Setup-0.4.2-x64.exe">Setup</a></li>
+                    <li><a href="/AlphaBrock/Plume/releases/download/v0.4.2/Plume.exe">Plume.exe</a></li>
+                    <li><a href="/AlphaBrock/Plume/releases/download/v0.4.2/Plume.exe.sha256">sha</a></li>
+                    <li><a href="https://evil.example.com/Plume.exe">ignore external</a></li>
+                "#;
+                return Ok((200, html.as_bytes().to_vec()));
+            }
+            // 模拟 api.github.com 彻底返回 403 限流
+            Ok((
+                403,
+                br#"{"message":"API rate limit exceeded for 1.2.3.4."}"#.to_vec(),
+            ))
+        });
+
+        assert_eq!(
+            outcome,
+            ReleaseCheckOutcome::Available(ReleaseUpdateInfo {
+                version: "0.4.2".into(),
+                html_url: "https://github.com/AlphaBrock/Plume/releases/tag/v0.4.2".into(),
+                exe_asset_url: Some(
+                    "https://github.com/AlphaBrock/Plume/releases/download/v0.4.2/Plume.exe".into()
+                ),
+                exe_asset_name: Some("Plume.exe".into()),
+                sha256_asset_url: Some(
+                    "https://github.com/AlphaBrock/Plume/releases/download/v0.4.2/Plume.exe.sha256"
+                        .into()
+                ),
+                expected_size: None,
+            })
+        );
+        assert!(
+            requested_urls.iter().all(|u| !u.contains("api.github.com")),
+            "web channel must succeed without ever touching rate-limited api.github.com: {requested_urls:?}"
+        );
+    }
+
+    #[test]
+    fn update_check_up_to_date_uses_single_web_request_and_falls_back_cleanly() {
+        // 1. 已是最新版本：仅 1 次网页 JSON 请求即返回 UpToDate，零 API 消耗
+        let mut calls = 0usize;
+        let up_to_date = check_github_release_update("0.4.2", |url, _| {
+            calls += 1;
+            assert_eq!(url, GITHUB_LATEST_RELEASE_WEB_URL);
+            Ok((200, br#"{"tag_name":"v0.4.2"}"#.to_vec()))
+        });
+        assert_eq!(up_to_date, ReleaseCheckOutcome::UpToDate);
+        assert_eq!(calls, 1);
+
+        // 2. 网页通道异常时回退 api.github.com 并携带标准 GitHub API 请求头
+        let fallback_ok = check_github_release_update("0.4.1", |url, headers| {
+            if url == GITHUB_LATEST_RELEASE_WEB_URL {
+                return Err("web temporarily unreachable".into());
+            }
+            assert_eq!(url, GITHUB_RELEASES_API_URL);
+            assert!(headers.contains(&("Accept", "application/vnd.github+json")));
+            Ok((
+                200,
+                br#"{"tag_name":"v0.4.2","html_url":"https://github.com/AlphaBrock/Plume/releases/tag/v0.4.2","assets":[]}"#
+                    .to_vec(),
+            ))
+        });
+        assert!(matches!(
+            fallback_ok,
+            ReleaseCheckOutcome::Available(ReleaseUpdateInfo { version, .. }) if version == "0.4.2"
+        ));
+
+        // 3. 两侧均遭遇 403 限流时，透出具体原因而非裸 HTTP 403
+        let both_403 = check_github_release_update("0.4.1", |_, _| {
+            Ok((
+                403,
+                br#"{"message":"API rate limit exceeded for 203.0.113.1. (But here's the good news...)"}"#
+                    .to_vec(),
+            ))
+        });
+        assert_eq!(
+            both_403,
+            ReleaseCheckOutcome::Failed("HTTP 403 (API rate limit exceeded for 203.0.113.1)".into())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires live internet access to github.com"]
+    fn live_winhttp_update_check_detects_release_without_api() {
+        let mut urls = Vec::new();
+        let res = check_github_release_update("0.0.1", |url, headers| {
+            urls.push(url.to_string());
+            crate::platform::fetch_url_bytes_with_headers(url, "GET", headers)
+                .map(|(status, _, body)| (status, body))
+                .map_err(|e| e.to_string())
+        });
+        println!("live check urls={urls:?} res={res:?}");
+        let ReleaseCheckOutcome::Available(info) = res else {
+            panic!("expected Available from live github.com, got {res:?}");
+        };
+        assert!(compare_semver(&info.version, "0.4.0") == Some(Ordering::Greater));
+        assert_eq!(info.exe_asset_name.as_deref(), Some("Plume.exe"));
+        assert!(
+            info.exe_asset_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("https://github.com/AlphaBrock/Plume/releases/download/") && u.ends_with("/Plume.exe")),
+            "unexpected exe_asset_url: {:?}",
+            info.exe_asset_url
+        );
+        assert!(
+            info.sha256_asset_url
+                .as_deref()
+                .is_some_and(|u| u.ends_with("/Plume.exe.sha256")),
+            "unexpected sha256_asset_url: {:?}",
+            info.sha256_asset_url
+        );
+        assert!(
+            urls.iter().all(|u| !u.contains("api.github.com")),
+            "live WinHTTP check must succeed via github.com without touching api.github.com: {urls:?}"
+        );
     }
 }

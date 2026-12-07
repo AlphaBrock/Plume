@@ -448,12 +448,27 @@ fn fetch_with_winhttp_once(
     method: &str,
     access_type: WINHTTP_ACCESS_TYPE,
     force_legacy_tls12: bool,
+    extra_headers: &[(&str, &str)],
 ) -> anyhow::Result<(u16, Option<String>, Vec<u8>)> {
     let (is_https, host, port, path_and_query) = crack_url(url)?;
 
-    let agent = HSTRING::from(
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    );
+    let custom_ua = extra_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("User-Agent"))
+        .map(|(_, v)| *v);
+    let agent = if let Some(ua) = custom_ua {
+        HSTRING::from(ua)
+    } else if !extra_headers.is_empty() {
+        HSTRING::from(concat!(
+            "Plume/",
+            env!("CARGO_PKG_VERSION"),
+            " (Windows NT; Win64; x64)"
+        ))
+    } else {
+        HSTRING::from(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+    };
     let mut session_raw = unsafe {
         WinHttpOpen(&agent, access_type, PCWSTR::null(), PCWSTR::null(), 0)
     };
@@ -538,17 +553,33 @@ fn fetch_with_winhttp_once(
         )
     };
 
-    let accept_header: Vec<u16> =
-        "Accept: image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.9,*/*;q=0.8\r\n"
-            .encode_utf16()
-            .collect();
-    let _ = unsafe {
-        WinHttpAddRequestHeaders(
-            req.0,
-            &accept_header,
-            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-        )
-    };
+    if extra_headers.is_empty() {
+        let accept_header: Vec<u16> =
+            "Accept: image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.9,*/*;q=0.8\r\n"
+                .encode_utf16()
+                .collect();
+        let _ = unsafe {
+            WinHttpAddRequestHeaders(
+                req.0,
+                &accept_header,
+                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+            )
+        };
+    } else {
+        for &(name, value) in extra_headers {
+            if name.eq_ignore_ascii_case("User-Agent") {
+                continue;
+            }
+            let header_line: Vec<u16> = format!("{name}: {value}\r\n").encode_utf16().collect();
+            let _ = unsafe {
+                WinHttpAddRequestHeaders(
+                    req.0,
+                    &header_line,
+                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+                )
+            };
+        }
+    }
 
     unsafe { WinHttpSendRequest(req.0, None, None, 0, 0, 0) }
         .with_context(|| format!("WinHttpSendRequest failed for {url}"))?;
@@ -622,9 +653,19 @@ fn fetch_with_winhttp_once(
     Ok((status_code as u16, content_type, body))
 }
 
-/// 发起 HTTP/HTTPS 请求，自动处理系统代理回退与 TLS 1.3 / 1.2 兼容回退。
-pub fn fetch_url_bytes(url: &str, method: &str) -> anyhow::Result<(u16, Option<String>, Vec<u8>)> {
-    let first = fetch_with_winhttp_once(url, method, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, false);
+/// 发起 HTTP/HTTPS 请求（支持自定义请求头），自动处理系统代理回退与 TLS 1.3 / 1.2 兼容回退。
+pub fn fetch_url_bytes_with_headers(
+    url: &str,
+    method: &str,
+    extra_headers: &[(&str, &str)],
+) -> anyhow::Result<(u16, Option<String>, Vec<u8>)> {
+    let first = fetch_with_winhttp_once(
+        url,
+        method,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        false,
+        extra_headers,
+    );
     if first.is_ok() {
         return first;
     }
@@ -634,7 +675,13 @@ pub fn fetch_url_bytes(url: &str, method: &str) -> anyhow::Result<(u16, Option<S
         }
     }
     // 若系统自动代理/PAC 失败，回退直连重试
-    if let Ok(ok) = fetch_with_winhttp_once(url, method, WINHTTP_ACCESS_TYPE_NO_PROXY, false) {
+    if let Ok(ok) = fetch_with_winhttp_once(
+        url,
+        method,
+        WINHTTP_ACCESS_TYPE_NO_PROXY,
+        false,
+        extra_headers,
+    ) {
         return Ok(ok);
     }
     // 若是 HTTPS 且在老旧 Windows Server 2016 上默认未开 TLS 1.2，显式启用 TLS 1.2 重试
@@ -643,16 +690,31 @@ pub fn fetch_url_bytes(url: &str, method: &str) -> anyhow::Result<(u16, Option<S
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
     if is_https {
-        if let Ok(ok) =
-            fetch_with_winhttp_once(url, method, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, true)
-        {
+        if let Ok(ok) = fetch_with_winhttp_once(
+            url,
+            method,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            true,
+            extra_headers,
+        ) {
             return Ok(ok);
         }
-        if let Ok(ok) = fetch_with_winhttp_once(url, method, WINHTTP_ACCESS_TYPE_NO_PROXY, true) {
+        if let Ok(ok) = fetch_with_winhttp_once(
+            url,
+            method,
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            true,
+            extra_headers,
+        ) {
             return Ok(ok);
         }
     }
     first
+}
+
+/// 发起 HTTP/HTTPS 请求，自动处理系统代理回退与 TLS 1.3 / 1.2 兼容回退。
+pub fn fetch_url_bytes(url: &str, method: &str) -> anyhow::Result<(u16, Option<String>, Vec<u8>)> {
+    fetch_url_bytes_with_headers(url, method, &[])
 }
 
 fn download_with_winhttp_once(
@@ -663,7 +725,11 @@ fn download_with_winhttp_once(
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> anyhow::Result<(u16, Vec<u8>)> {
     let (is_https, host, port, path_and_query) = crack_url(url)?;
-    let ua = HSTRING::from("Plume/0.3 (Windows NT; Win64; x64)");
+    let ua = HSTRING::from(concat!(
+        "Plume/",
+        env!("CARGO_PKG_VERSION"),
+        " (Windows NT; Win64; x64)"
+    ));
     let session_raw = unsafe {
         WinHttpOpen(
             &ua,
