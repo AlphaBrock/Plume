@@ -95,6 +95,81 @@ impl EntityInputHandler for MarkdownWorkspace {
         };
         self.ime_marked_range = None;
         let insert_pos = replace_range.start.min(replace_range.end);
+        let is_rich_text = self.doc.leaf_rich_text(addr).is_some();
+
+        // 成对符号自动匹配（括号/引号、Markdown 符号）：支持选中文本包裹、右符号跳过与成对插入
+        let mut single_chars = text.chars();
+        let single_ch = single_chars.next().filter(|_| single_chars.next().is_none());
+        if !composing && let Some(ch) = single_ch {
+            let rendered_before = self.doc.leaf_rendered_text(addr);
+            let s_pos = clamp_str_boundary(&rendered_before, replace_range.start.min(replace_range.end));
+            let e_pos = clamp_str_boundary(&rendered_before, replace_range.start.max(replace_range.end));
+
+            if s_pos < e_pos {
+                if let Some(close) = auto_pair_closing(
+                    ch,
+                    self.prefs.auto_pair_brackets,
+                    self.prefs.auto_pair_markdown,
+                    is_rich_text,
+                ) {
+                    let selected = &rendered_before[s_pos..e_pos];
+                    let wrapped = format!("{ch}{selected}{close}");
+                    let (end_pos, _) =
+                        self.doc.type_in_leaf(addr, s_pos..e_pos, &wrapped, false, false);
+                    let after_open = s_pos + ch.len_utf8();
+                    let inner_end = end_pos.saturating_sub(close.len_utf8()).max(after_open);
+                    self.place_caret(addr, Caret::new(after_open), false);
+                    self.place_caret(addr, Caret::upstream(inner_end), true);
+                    self.refresh_search(cx);
+                    self.schedule_caret_reveal(window, cx);
+                    cx.notify();
+                    return;
+                }
+            } else {
+                let prev_ch = rendered_before[..s_pos].chars().next_back();
+                let next_ch = rendered_before[s_pos..].chars().next();
+                let allow_skip = is_closing_pair_char(
+                    ch,
+                    self.prefs.auto_pair_brackets,
+                    self.prefs.auto_pair_markdown,
+                    is_rich_text,
+                ) && next_ch == Some(ch)
+                    && !(ch == '`' && prev_ch == Some('`'));
+                if allow_skip {
+                    let next_off = s_pos + ch.len_utf8();
+                    self.place_caret(addr, Caret::new(next_off), false);
+                    self.sync_emoji_autocomplete(addr, next_off);
+                    self.schedule_caret_reveal(window, cx);
+                    cx.notify();
+                    return;
+                }
+                if let Some(close) = auto_pair_closing(
+                    ch,
+                    self.prefs.auto_pair_brackets,
+                    self.prefs.auto_pair_markdown,
+                    is_rich_text,
+                ) {
+                    let suppress = (ch == '`' && prev_ch == Some('`'))
+                        || (matches!(ch, '\'' | '"' | '_')
+                            && prev_ch.is_some_and(|c| c.is_ascii_alphanumeric()));
+                    if !suppress {
+                        let pair = format!("{ch}{close}");
+                        let (end_pos, transformed) =
+                            self.doc.type_in_leaf(addr, s_pos..s_pos, &pair, false, false);
+                        if !transformed {
+                            let mid = end_pos.saturating_sub(close.len_utf8());
+                            self.place_caret(addr, Caret::new(mid), false);
+                            self.sync_emoji_autocomplete(addr, mid);
+                            self.refresh_search(cx);
+                            self.schedule_caret_reveal(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
         let (mut caret, transformed) = self.doc.type_in_leaf(addr, replace_range, text, true, composing);
 
         // HTML 闭合标签自动补全：输入 `</`（如 `<font color="red"></` 或 `<div align="center">内容</`）
@@ -140,6 +215,7 @@ impl EntityInputHandler for MarkdownWorkspace {
             self.sync_slash_query_after_edit(addr, caret, cx);
         } else {
             self.sync_fence_menu(addr, caret);
+            self.sync_emoji_autocomplete(addr, caret);
         }
 
         self.refresh_search(cx);
@@ -320,5 +396,70 @@ impl MarkdownWorkspace {
             return None;
         }
         Some(tag)
+    }
+}
+
+/// 根据编辑器设置返回输入字符 `ch` 对应的自动闭合配对字符。
+pub(in crate::workspace) fn auto_pair_closing(
+    ch: char,
+    brackets: bool,
+    markdown: bool,
+    is_rich_text: bool,
+) -> Option<char> {
+    if brackets {
+        let pair = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '"' => Some('"'),
+            '\'' => Some('\''),
+            '（' => Some('）'),
+            '【' => Some('】'),
+            '「' => Some('」'),
+            '“' => Some('”'),
+            _ => None,
+        };
+        if pair.is_some() {
+            return pair;
+        }
+    }
+    if markdown && is_rich_text {
+        return match ch {
+            '*' => Some('*'),
+            '_' => Some('_'),
+            '`' => Some('`'),
+            '~' => Some('~'),
+            '$' => Some('$'),
+            '=' => Some('='),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn is_closing_pair_char(ch: char, brackets: bool, markdown: bool, is_rich_text: bool) -> bool {
+    if brackets && matches!(ch, ')' | ']' | '}' | '"' | '\'' | '）' | '】' | '」' | '”') {
+        return true;
+    }
+    markdown && is_rich_text && matches!(ch, '*' | '_' | '`' | '~' | '$' | '=')
+}
+
+#[cfg(test)]
+mod ime_pair_tests {
+    use super::{auto_pair_closing, is_closing_pair_char};
+
+    #[test]
+    fn bracket_and_markdown_auto_pairing_respects_flags() {
+        assert_eq!(auto_pair_closing('(', true, false, true), Some(')'));
+        assert_eq!(auto_pair_closing('（', true, false, true), Some('）'));
+        assert_eq!(auto_pair_closing('(', false, true, true), None);
+
+        assert_eq!(auto_pair_closing('*', true, false, true), None);
+        assert_eq!(auto_pair_closing('*', true, true, true), Some('*'));
+        assert_eq!(auto_pair_closing('`', true, true, false), None);
+
+        assert!(is_closing_pair_char(')', true, false, true));
+        assert!(!is_closing_pair_char('*', true, false, true));
+        assert!(is_closing_pair_char('*', false, true, true));
     }
 }

@@ -996,6 +996,47 @@ impl RichDoc {
         index.min(self.blocks.len().saturating_sub(1))
     }
 
+    /// 将文档中所有图片地址精确等于 `old_url` 的图片替换为 `new_url`（用于图床上传完成后替换占位路径）。
+    pub fn replace_image_url(&mut self, old_url: &str, new_url: &str) -> bool {
+        let mut changed = false;
+        for block in &mut self.blocks {
+            match block {
+                RichBlock::Paragraph { content, .. }
+                | RichBlock::Heading { content, .. }
+                | RichBlock::Blockquote { content, .. }
+                | RichBlock::Alert { content, .. }
+                | RichBlock::BulletListItem { content, .. }
+                | RichBlock::OrderedListItem { content, .. }
+                | RichBlock::TaskListItem { content, .. }
+                | RichBlock::FootnoteDef { content, .. } => {
+                    if content.replace_image_url(old_url, new_url) {
+                        changed = true;
+                    }
+                }
+                RichBlock::Table { headers, rows, .. } => {
+                    for cell in headers.iter_mut() {
+                        if cell.replace_image_url(old_url, new_url) {
+                            changed = true;
+                        }
+                    }
+                    for row in rows.iter_mut() {
+                        for cell in row.iter_mut() {
+                            if cell.replace_image_url(old_url, new_url) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.bump_revision();
+        }
+        changed
+    }
+
     /// 拖动块手柄时一起搬走的块：列表项带上紧跟其后属于它的内容（同引用作用域内缩进更深的子项、
     /// 缩进在它下面的段落/代码块/图片等），其他块就是它自己
     pub fn drag_span(&self, index: usize) -> std::ops::Range<usize> {

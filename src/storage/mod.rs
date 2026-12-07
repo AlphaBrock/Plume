@@ -13,7 +13,10 @@ pub use media_library::{
     MediaKind, copy_media_file_to, markdown_abs_path, media_library_dated_dir, media_library_root,
     relocate_cached_media, write_media_bytes_to,
 };
-pub use prefs::{ThemePreference, UiScalePreference, WorkspacePrefs, load_prefs, save_prefs};
+pub use prefs::{
+    DefaultLineEnding, ImageInsertAction, ImageUploaderKind, ThemePreference, UiScalePreference,
+    WorkspacePrefs, load_prefs, save_prefs,
+};
 pub use recovery::{
     RecoveryData, clear_recovery_for, latest_recovery_matching, load_recovery_for, move_recovery,
     relocate_recovery, reserve_recovery_write, save_recovery, save_recovery_reserved,

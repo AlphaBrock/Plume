@@ -674,7 +674,7 @@ impl RichBlock {
     /// 构造 `editor_host::BlockNode`（带稳定 `leaf_key`），用于零闪烁所见即所得渲染。
     #[cfg(test)]
     pub fn to_gpui_block(&self) -> Option<BlockNode> {
-        self.to_gpui_block_with_images(None)
+        self.to_gpui_block_with_images(None, 1.0)
     }
 
     /// 构造 `editor_host::BlockNode`；传入 `Some(base_dir)` 时，未就绪或失败的图片自动转为
@@ -682,6 +682,7 @@ impl RichBlock {
     pub fn to_gpui_block_with_images(
         &self,
         image_base_dir: Option<Option<&std::path::Path>>,
+        zoom: f32,
     ) -> Option<BlockNode> {
         let key = encode_block_leaf_key(self.id());
         match self {
@@ -695,29 +696,29 @@ impl RichBlock {
             )),
             Self::Heading { level, content, .. } => Some(BlockNode::Heading {
                 level: *level,
-                children: content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+                children: content.to_gpui_paragraph_with_images(key, false, false, image_base_dir, zoom),
                 span: None,
             }),
             Self::Paragraph { content, .. } => Some(BlockNode::Paragraph(
-                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir, zoom),
             )),
             Self::Blockquote { content, .. } => Some(BlockNode::Blockquote {
                 children: vec![BlockNode::Paragraph(
-                    content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+                    content.to_gpui_paragraph_with_images(key, false, false, image_base_dir, zoom),
                 )],
                 span: None,
             }),
             Self::Alert { content, .. } => Some(BlockNode::Paragraph(
-                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir, zoom),
             )),
             Self::BulletListItem { content, .. } => Some(BlockNode::Paragraph(
-                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir, zoom),
             )),
             Self::OrderedListItem { content, .. } => Some(BlockNode::Paragraph(
-                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir, zoom),
             )),
             Self::TaskListItem { checked, content, .. } => Some(BlockNode::Paragraph(
-                content.to_gpui_paragraph_with_images(key, false, *checked, image_base_dir),
+                content.to_gpui_paragraph_with_images(key, false, *checked, image_base_dir, zoom),
             )),
             Self::CodeBlock { lang, code, .. } => {
                 if self.is_mermaid() {
@@ -749,6 +750,7 @@ impl RichBlock {
                                 true,
                                 false,
                                 image_base_dir,
+                                zoom,
                             )
                         })
                         .collect(),
@@ -763,6 +765,7 @@ impl RichBlock {
                                     true,
                                     false,
                                     image_base_dir,
+                                    zoom,
                                 )
                             })
                             .collect(),
@@ -791,7 +794,7 @@ impl RichBlock {
                 ))
             }
             Self::FootnoteDef { content, .. } => Some(BlockNode::Paragraph(
-                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir),
+                content.to_gpui_paragraph_with_images(key, false, false, image_base_dir, zoom),
             )),
             // 目录由工作区自己画
             Self::Toc { .. } => None,

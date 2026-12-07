@@ -1,6 +1,7 @@
 //! 编辑器浮动交互层：表格栏、选区格式化条、`/` 斜杠与代码围栏菜单、Emoji 选择器与块级操作菜单。
 
 mod block_menu;
+mod emoji_autocomplete;
 mod emoji_picker;
 mod floating_bars;
 mod footnote_popover;

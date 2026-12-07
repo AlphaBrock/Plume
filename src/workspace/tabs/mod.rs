@@ -347,6 +347,8 @@ impl MarkdownWorkspace {
             tab.recovery_hash,
         );
         self.doc = doc;
+        self.doc
+            .set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
         *self.measured.borrow_mut() = measured;
         self.collapsed_code_blocks = collapsed;
         self.cursor_leaf = cursor_leaf;
@@ -435,11 +437,12 @@ impl MarkdownWorkspace {
     /// 在标签里打开一个文档：能替换当前标签就替换，否则在当前标签右边开一个新的
     pub(in crate::workspace) fn open_doc_in_tab(
         &mut self,
-        doc: RichDoc,
+        mut doc: RichDoc,
         preview: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        doc.set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
         let focus_editor = !preview;
         if self.active_is_replaceable() {
             self.discard_recovery();
@@ -448,6 +451,8 @@ impl MarkdownWorkspace {
             self.tabs[ix] = DocTab::new(id, placeholder_doc(), preview);
             self.active_disk_stamp = doc.file_path.as_deref().and_then(file_disk_stamp);
             self.doc = doc;
+        self.doc
+            .set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
             self.measured.borrow_mut().blocks.clear();
             self.collapsed_code_blocks.clear();
             self.last_recovery_hash = None;
@@ -744,12 +749,16 @@ impl MarkdownWorkspace {
                         restored[ix].doc = placeholder_doc();
                         restored[ix].disk_stamp = stamp;
                         self.doc = doc;
+        self.doc
+            .set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
                         self.active_disk_stamp = stamp;
                     }
                 } else {
                     let stamp = restored[ix].disk_stamp;
                     let doc = std::mem::replace(&mut restored[ix].doc, placeholder_doc());
                     self.doc = doc;
+        self.doc
+            .set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
                     self.active_disk_stamp = stamp;
                 }
                 ix
@@ -1180,6 +1189,7 @@ impl MarkdownWorkspace {
         let settings_page = match self.settings_page {
             SettingsPage::General => "general",
             SettingsPage::Editor => "editor",
+            SettingsPage::Image => "image",
             SettingsPage::Shortcuts => "shortcuts",
             SettingsPage::Storage => "storage",
             SettingsPage::About => "about",
@@ -1297,6 +1307,7 @@ impl MarkdownWorkspace {
         self.home_settings_open = snap.home_settings_open;
         self.settings_page = match snap.settings_page.as_str() {
             "editor" => SettingsPage::Editor,
+            "image" => SettingsPage::Image,
             "shortcuts" => SettingsPage::Shortcuts,
             "storage" => SettingsPage::Storage,
             "about" => SettingsPage::About,

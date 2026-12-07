@@ -115,6 +115,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
     } else {
         &[&["Ctrl", "Click"]]
     };
+    let zoom_combos: &'static [KeyCombo] = if locale == Locale::Chinese {
+        &[&["Ctrl", "滚轮"], &["双指捏合"]]
+    } else {
+        &[&["Ctrl", "Scroll"], &["Pinch"]]
+    };
 
     vec![
         ShortcutSection {
@@ -137,6 +142,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                 ShortcutRow::key(locale.text("sc_toggle_source"), &[&["Ctrl", "/"]], "source wysiwyg yuanma"),
                 ShortcutRow::key(locale.text("sc_focus_mode"), &[&["F8"]], "focus paragraph zhuanzhu"),
                 ShortcutRow::key(locale.text("sc_typewriter_mode"), &[&["F9"]], "typewriter daziji"),
+                ShortcutRow::key(
+                    locale.text("sc_editor_zoom"),
+                    zoom_combos,
+                    "zoom scale font size wheel pinch suofang zihao gunlun",
+                ),
                 ShortcutRow::key(
                     locale.text("menu_shortcuts"),
                     &[&["Ctrl", "Shift", "/"]],

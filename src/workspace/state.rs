@@ -40,6 +40,7 @@ impl MarkdownWorkspace {
             (&self.replace_input, "replace_placeholder"),
             (&self.emoji_search_input, "emoji_search_placeholder"),
             (&self.shortcuts_filter_input, "shortcuts_search_placeholder"),
+            (&self.picgo_path_input, "settings_picgo_path_placeholder"),
         ] {
             let text = locale.text(key).to_string();
             input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
@@ -126,8 +127,17 @@ impl MarkdownWorkspace {
         self.last_recovery_rev = None;
     }
 
+    pub(super) fn base_font_size(&self) -> f32 {
+        self.prefs.font_size.clamp(11.0, 28.0)
+    }
+
+    pub(super) fn editor_zoom(&self) -> f32 {
+        self.editor_zoom
+            .clamp(ops::scroll::EDITOR_ZOOM_MIN, ops::scroll::EDITOR_ZOOM_MAX)
+    }
+
     pub(super) fn font_size(&self) -> f32 {
-        self.prefs.font_size.clamp(13.0, 20.0)
+        self.base_font_size() * self.editor_zoom()
     }
 
     pub(super) fn asset_base_dir(&self) -> Option<PathBuf> {
@@ -144,6 +154,7 @@ impl MarkdownWorkspace {
             || self.fence_menu.is_some()
             || self.block_menu.is_some()
             || self.emoji_picker.is_some()
+            || self.emoji_autocomplete.is_some()
             || self.app_menu.is_some()
             || self.table_resize_block_id.is_some()
             || self.table_resize_hover.is_some()
@@ -154,6 +165,7 @@ impl MarkdownWorkspace {
         self.fence_menu = None;
         self.block_menu = None;
         self.emoji_picker = None;
+        self.emoji_autocomplete = None;
         self.app_menu = None;
         self.table_resize_block_id = None;
         self.table_resize_hover = None;
@@ -365,6 +377,8 @@ impl MarkdownWorkspace {
         self.cancel_smooth_scroll();
         if open {
             self.stop_inline_video();
+            self.zoom_hud_visible = false;
+            self.zoom_hud_hovered = false;
         }
         if self.show_home != open {
             self.view_anim_epoch = self.view_anim_epoch.wrapping_add(1);
@@ -373,6 +387,7 @@ impl MarkdownWorkspace {
         if !open {
             self.home_settings_open = false;
             self.about_release_notes_open = false;
+            self.clear_picgo_verify_result();
         }
         if open {
             if self.home_browse_dir.is_none() {
@@ -408,6 +423,9 @@ impl MarkdownWorkspace {
         }
         if let Some(target) = page {
             if self.settings_page != target || self.about_release_notes_open {
+                if self.settings_page == SettingsPage::Image && target != SettingsPage::Image {
+                    self.clear_picgo_verify_result();
+                }
                 self.settings_page = target;
                 self.about_release_notes_open = false;
                 self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
@@ -426,9 +444,18 @@ impl MarkdownWorkspace {
         if self.home_settings_open {
             self.home_settings_open = false;
             self.about_release_notes_open = false;
+            self.clear_picgo_verify_result();
             self.home_tab_anim_epoch = self.home_tab_anim_epoch.wrapping_add(1);
             self.refresh_home_data(cx);
             cx.notify();
+        }
+    }
+
+    /// 清除设置中心「图像 -> PicGo 验证」已结束的结果条（验证进行中时不打断）。
+    pub(super) fn clear_picgo_verify_result(&mut self) {
+        if !matches!(self.picgo_verify_state, PicGoVerifyState::Testing) {
+            self.picgo_verify_state = PicGoVerifyState::Idle;
+            self.picgo_verify_epoch = self.picgo_verify_epoch.wrapping_add(1);
         }
     }
 

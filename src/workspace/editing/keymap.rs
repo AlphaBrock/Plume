@@ -64,6 +64,50 @@ impl MarkdownWorkspace {
             return;
         }
 
+        // `:keyword` Emoji 自动补全菜单打开时优先接管上下方向键、回车、Tab 与 Esc
+        if self.emoji_autocomplete.is_some() {
+            let matches = self.emoji_autocomplete_matches();
+            match key {
+                "escape" => {
+                    self.emoji_autocomplete = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "up" if !matches.is_empty() => {
+                    if let Some(ac) = &mut self.emoji_autocomplete {
+                        ac.selected = if ac.selected == 0 {
+                            matches.len() - 1
+                        } else {
+                            ac.selected - 1
+                        };
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" if !matches.is_empty() => {
+                    if let Some(ac) = &mut self.emoji_autocomplete {
+                        ac.selected = (ac.selected + 1) % matches.len();
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" | "tab" if !matches.is_empty() => {
+                    let sel = self
+                        .emoji_autocomplete
+                        .as_ref()
+                        .map_or(0, |ac| ac.selected.min(matches.len() - 1));
+                    let glyph = matches[sel].as_str().to_string();
+                    self.apply_emoji_autocomplete(&glyph, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // ``` 围栏语言自动补全菜单打开时优先接管上下方向键、回车、Tab 与 Esc
         if let Some(fence) = &self.fence_menu {
             let matches = lang::filter_languages(&fence.query);
@@ -520,7 +564,7 @@ impl MarkdownWorkspace {
                     return;
                 }
                 "c" => {
-                    self.copy_selection(shift, window, cx);
+                    self.copy_selection(shift || self.prefs.copy_markdown_by_default, window, cx);
                     return;
                 }
                 "x" => {

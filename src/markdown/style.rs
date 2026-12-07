@@ -46,7 +46,7 @@ pub fn body_line_height(font_size: f32) -> f32 {
 }
 
 pub fn heading_font_size_scaled(level: u8, body_size: f32) -> Pixels {
-    let scale = (body_size / BODY_FONT_SIZE).clamp(0.82, 1.35);
+    let scale = (body_size / BODY_FONT_SIZE).clamp(0.45, 2.60);
     let base = match level {
         1 => 27.0,
         2 => 21.5,
@@ -55,7 +55,7 @@ pub fn heading_font_size_scaled(level: u8, body_size: f32) -> Pixels {
         5 => 15.0,
         _ => 14.0,
     };
-    px((base * scale).round())
+    px(base * scale)
 }
 
 /// 为 `editor_host::RenderContext` 构建与外层卡片无缝融合的 `gpui_base::TextViewStyle`：
@@ -73,12 +73,13 @@ pub fn wysiwyg_base_text_view_style(
     code_block.border_widths.right = Some(px(0.).into());
     code_block.border_widths.bottom = Some(px(0.).into());
     code_block.border_widths.left = Some(px(0.).into());
-    // 不再有整行标题栏（语言名和按钮挂在右上角），上下留白一样
-    code_block.padding.top = Some(px(14.).into());
-    code_block.padding.bottom = Some(px(14.).into());
+    // 不再有整行标题栏（语言名和按钮挂在右上角），上下留白随字号等比缩放
+    let code_scale = (font_size / BODY_FONT_SIZE).clamp(0.5, 2.4);
+    code_block.padding.top = Some(px((14.0 * code_scale).round()).into());
+    code_block.padding.bottom = Some(px((14.0 * code_scale).round()).into());
     // 左边留出行号区：三位数行号 + 和代码之间的空（行号画在 code_line_numbers_overlay）
-    code_block.padding.left = Some(px((font_size * 0.875 * 0.9 * 0.6 * 3.0 + 12.0 + 12.0).round()).into());
-    code_block.padding.right = Some(px(16.).into());
+    code_block.padding.left = Some(px((font_size * 0.875 * 0.9 * 0.6 * 3.0 + 12.0 * code_scale + 12.0 * code_scale).round()).into());
+    code_block.padding.right = Some(px((16.0 * code_scale).round()).into());
     code_block.text.line_height = Some(relative(1.5).into());
     code_block.text.font_fallbacks = Some(crate::ui::theme::mono_fallbacks());
     code_block.text.font_family = Some(crate::ui::theme::MONO_FONT.into());

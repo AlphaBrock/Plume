@@ -1,0 +1,542 @@
+//! PicGo (app) 图片上传客户端与路径格式化工具：
+//! - 优先通过 PicGo 内置 HTTP Server（`http://127.0.0.1:36677/upload`，自动读取 `%APPDATA%\picgo\data.json` 端口配置）上传，零进程闪烁
+//! - 若服务未启动则自动回退调用 `<PicGo.exe> upload <path...>` 命令行接口并解析 `[PicGo SUCCESS]:` 返回的图床 URL
+//! - 提供「验证图片上传选项」测试图上传与 Markdown 图片路径相对化 / `./` 前缀 / URL 转义纯函数
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use crate::storage::ImageInsertAction;
+
+/// PicGo 官方发布页（供「下载 PicGo (app)」按钮打开）
+pub const PICGO_DOWNLOAD_URL: &str = "https://github.com/Molunerfinn/PicGo/releases";
+/// Typora PicGo 上传说明文档（供「说明 / 了解更多」链接打开）
+pub const PICGO_DOCS_URL: &str =
+    "https://support.typoraio.cn/Upload-Image/#picgoapp-chinese-language-only";
+
+const DEFAULT_PICGO_PORT: u16 = 36677;
+
+/// 自动探测本机常见的 PicGo (app) / PicList 可执行文件路径。
+pub fn detect_default_picgo_path() -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let base = PathBuf::from(local);
+            candidates.push(base.join("Programs").join("PicGo").join("PicGo.exe"));
+            candidates.push(base.join("Programs").join("piclist").join("PicList.exe"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            let base = PathBuf::from(pf);
+            candidates.push(base.join("PicGo").join("PicGo.exe"));
+            candidates.push(base.join("PicList").join("PicList.exe"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/Applications/PicGo.app/Contents/MacOS/PicGo"));
+        candidates.push(PathBuf::from("/Applications/PicList.app/Contents/MacOS/PicList"));
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// 读取 PicGo / PicList 的 `data.json` 获取本地 HTTP Server 主机与端口，失败则回退 `127.0.0.1:36677`。
+fn resolve_picgo_server_addr() -> (String, u16) {
+    let mut configs = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let base = PathBuf::from(appdata);
+        configs.push(base.join("picgo").join("data.json"));
+        configs.push(base.join("piclist").join("data.json"));
+    }
+    for cfg in configs {
+        let Ok(raw) = fs::read_to_string(cfg) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(server) = val.get("settings").and_then(|s| s.get("server")) {
+            let host = server
+                .get("host")
+                .and_then(|h| h.as_str())
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .unwrap_or("127.0.0.1")
+                .to_string();
+            let port = server
+                .get("port")
+                .and_then(|p| p.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(DEFAULT_PICGO_PORT);
+            return (host, port);
+        }
+    }
+    ("127.0.0.1".to_string(), DEFAULT_PICGO_PORT)
+}
+
+enum HttpUploadOutcome {
+    Uploaded(Vec<String>),
+    /// 已连上 PicGo Server 但图床返回了明确失败原因
+    ServerRejected(String),
+    /// 未连上（PicGo 未运行或未开启 Server）
+    Unreachable(String),
+}
+
+fn upload_via_http(image_paths: &[PathBuf]) -> HttpUploadOutcome {
+    let (host, port) = resolve_picgo_server_addr();
+    let ip: IpAddr = host
+        .parse()
+        .unwrap_or(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+    let addr = SocketAddr::new(ip, port);
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(1200)) {
+        Ok(s) => s,
+        Err(err) => {
+            return HttpUploadOutcome::Unreachable(format!(
+                "PicGo Server ({host}:{port}) unreachable: {err}"
+            ));
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let list: Vec<String> = image_paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let body = serde_json::json!({ "list": list }).to_string();
+    let request = format!(
+        "POST /upload HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    if let Err(err) = stream.write_all(request.as_bytes()) {
+        return HttpUploadOutcome::Unreachable(format!("Failed to write to PicGo Server: {err}"));
+    }
+
+    let mut response = Vec::new();
+    if let Err(err) = stream.read_to_end(&mut response) {
+        return HttpUploadOutcome::ServerRejected(format!(
+            "Failed to read PicGo Server response: {err}"
+        ));
+    }
+
+    let Some((headers, raw_body)) = split_http_response(&response) else {
+        return HttpUploadOutcome::ServerRejected("Malformed HTTP response from PicGo Server".into());
+    };
+    let is_chunked = headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let decoded = if is_chunked {
+        decode_chunked_body(raw_body)
+    } else {
+        raw_body.to_vec()
+    };
+    let body_text = String::from_utf8_lossy(&decoded);
+    match parse_picgo_http_json(&body_text) {
+        Ok(urls) => HttpUploadOutcome::Uploaded(urls),
+        Err(msg) => HttpUploadOutcome::ServerRejected(msg),
+    }
+}
+
+fn split_http_response(bytes: &[u8]) -> Option<(String, &[u8])> {
+    let sep = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let header_str = String::from_utf8_lossy(&bytes[..sep]).into_owned();
+    Some((header_str, &bytes[sep + 4..]))
+}
+
+fn decode_chunked_body(mut raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while !raw.is_empty() {
+        let Some(crlf) = raw.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = String::from_utf8_lossy(&raw[..crlf]);
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
+        let Ok(len) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        raw = &raw[crlf + 2..];
+        if len == 0 || raw.len() < len {
+            break;
+        }
+        out.extend_from_slice(&raw[..len]);
+        raw = &raw[len..];
+        if raw.starts_with(b"\r\n") {
+            raw = &raw[2..];
+        }
+    }
+    out
+}
+
+fn parse_picgo_http_json(body: &str) -> Result<Vec<String>, String> {
+    let val: serde_json::Value = serde_json::from_str(body.trim())
+        .map_err(|e| format!("Invalid PicGo JSON response: {e}"))?;
+    let success = val
+        .get("success")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !success {
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("PicGo upload failed");
+        return Err(msg.to_string());
+    }
+    let urls: Vec<String> = val
+        .get("result")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if urls.is_empty() {
+        return Err("PicGo returned success without image URLs".into());
+    }
+    Ok(urls)
+}
+
+fn parse_picgo_cli_output(output: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut in_success = false;
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains("[PicGo SUCCESS]") {
+            in_success = true;
+            if let Some(after) = line.split("[PicGo SUCCESS]:").nth(1) {
+                let tail = after.trim();
+                if tail.starts_with("http://") || tail.starts_with("https://") {
+                    urls.push(tail.to_string());
+                }
+            }
+            continue;
+        }
+        if line.starts_with("[PicGo ") {
+            in_success = false;
+            continue;
+        }
+        if (in_success || line.starts_with("http://") || line.starts_with("https://"))
+            && (line.starts_with("http://") || line.starts_with("https://"))
+        {
+            urls.push(line.to_string());
+        }
+    }
+    urls
+}
+
+fn upload_via_cli(exe: &Path, image_paths: &[PathBuf]) -> Result<Vec<String>, String> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("upload");
+    for p in image_paths {
+        cmd.arg(p);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to launch PicGo ({}): {e}", exe.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    let urls = parse_picgo_cli_output(&combined);
+    if !urls.is_empty() {
+        return Ok(urls);
+    }
+    let detail = combined.trim();
+    if detail.is_empty() {
+        Err(format!(
+            "PicGo exited with {} without returning an image URL (please enable PicGo Server on port {DEFAULT_PICGO_PORT})",
+            output.status
+        ))
+    } else {
+        let snippet: String = detail.chars().take(240).collect();
+        Err(snippet)
+    }
+}
+
+/// 使用 PicGo (app) 上传一张或多张本地图片，返回对应的远程 URL 列表。
+pub fn upload_images(picgo_path: &str, image_paths: &[PathBuf]) -> Result<Vec<String>, String> {
+    if image_paths.is_empty() {
+        return Err("No images to upload".into());
+    }
+    for p in image_paths {
+        if !p.is_file() {
+            return Err(format!("Image file not found: {}", p.display()));
+        }
+    }
+
+    let configured = picgo_path.trim();
+    if !configured.is_empty() && !Path::new(configured).is_file() {
+        return Err(format!("PicGo executable not found: {configured}"));
+    }
+
+    match upload_via_http(image_paths) {
+        HttpUploadOutcome::Uploaded(urls) => return Ok(urls),
+        HttpUploadOutcome::ServerRejected(err) => return Err(err),
+        HttpUploadOutcome::Unreachable(http_err) => {
+            let exe = if !configured.is_empty() {
+                Some(PathBuf::from(configured))
+            } else {
+                detect_default_picgo_path().map(PathBuf::from)
+            };
+            let Some(exe) = exe else {
+                return Err(format!(
+                    "{http_err}. Please configure PicGo (app) path or start PicGo Server."
+                ));
+            };
+            upload_via_cli(&exe, image_paths)
+        }
+    }
+}
+
+/// 生成一张 8×8 测试 PNG 并调用 PicGo 上传，用于设置页「验证图片上传选项」。
+pub fn verify_upload(picgo_path: &str) -> Result<String, String> {
+    let mut rgba = Vec::with_capacity(8 * 8 * 4);
+    for _ in 0..64 {
+        rgba.extend_from_slice(&[0x00, 0x6c, 0xca, 0xff]);
+    }
+    let png = crate::media::image_cache::encode_rgba_to_png(&rgba, 8, 8)
+        .map_err(|e| format!("Failed to encode test PNG: {e}"))?;
+    let tmp = std::env::temp_dir().join(format!(
+        "plume-picgo-test-{}-{}.png",
+        std::process::id(),
+        crate::platform::timestamp_slug()
+    ));
+    fs::write(&tmp, &png).map_err(|e| format!("Failed to write temp image: {e}"))?;
+    let res = upload_images(picgo_path, &[tmp.clone()]);
+    let _ = fs::remove_file(&tmp);
+    res.and_then(|urls| {
+        urls.into_iter()
+            .next()
+            .ok_or_else(|| "PicGo returned empty result".to_string())
+    })
+}
+
+/// 对 Markdown 图片路径/URL 中需要转义的字符进行百分号编码（保留 `/`、`\`、`:`、`%` 等路径分隔与已有转义）。
+pub fn escape_markdown_image_url(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            ' ' => out.push_str("%20"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '"' => out.push_str("%22"),
+            '#' => out.push_str("%23"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 计算 `target` 相对于 `base_dir` 的相对路径（跨盘符或不同前缀时返回 `None`）。
+pub fn relative_path_from(target: &Path, base_dir: &Path) -> Option<PathBuf> {
+    let a: Vec<Component<'_>> = base_dir.components().collect();
+    let b: Vec<Component<'_>> = target.components().collect();
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    // Windows 盘符大小写不敏感比对
+    let same_comp = |x: &Component<'_>, y: &Component<'_>| match (x, y) {
+        (Component::Prefix(px), Component::Prefix(py)) => px
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&py.as_os_str().to_string_lossy()),
+        (Component::Normal(nx), Component::Normal(ny)) => {
+            #[cfg(windows)]
+            {
+                nx.to_string_lossy()
+                    .eq_ignore_ascii_case(&ny.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                nx == ny
+            }
+        }
+        _ => x == y,
+    };
+    if matches!(a[0], Component::Prefix(_)) != matches!(b[0], Component::Prefix(_)) {
+        return None;
+    }
+    if matches!(a[0], Component::Prefix(_)) && !same_comp(&a[0], &b[0]) {
+        return None;
+    }
+    let mut common = 0usize;
+    while common < a.len() && common < b.len() && same_comp(&a[common], &b[common]) {
+        common += 1;
+    }
+    let mut rel = PathBuf::new();
+    for comp in &a[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            rel.push("..");
+        }
+    }
+    for comp in &b[common..] {
+        rel.push(comp.as_os_str());
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push(".");
+    }
+    Some(rel)
+}
+
+/// 按用户的「图片语法偏好」格式化最终写入 Markdown 的本地图片路径。
+pub fn format_local_image_markdown_path(
+    stored: &Path,
+    doc_path: Option<&Path>,
+    prefer_relative: bool,
+    prepend_dot_slash: bool,
+    escape_url: bool,
+) -> String {
+    let mut formatted = if prefer_relative {
+        if let Some(doc_dir) = doc_path.and_then(Path::parent) {
+            if let Some(rel) = relative_path_from(stored, doc_dir) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if prepend_dot_slash && !s.starts_with("./") && !s.starts_with("../") {
+                    format!("./{s}")
+                } else {
+                    s
+                }
+            } else {
+                crate::storage::markdown_abs_path(stored)
+            }
+        } else {
+            crate::storage::markdown_abs_path(stored)
+        }
+    } else {
+        crate::storage::markdown_abs_path(stored)
+    };
+    if escape_url {
+        formatted = escape_markdown_image_url(&formatted);
+    }
+    formatted
+}
+
+/// 根据「插入图片时…」动作解析本地复制目标目录；返回 `None` 表示不复制（保留原路径或走上传）。
+pub fn resolve_copy_target_dir(
+    action: ImageInsertAction,
+    custom_path: &str,
+    doc_path: Option<&Path>,
+) -> Option<PathBuf> {
+    let doc_dir = doc_path.and_then(Path::parent);
+    let stem = doc_path
+        .and_then(Path::file_stem)
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("untitled");
+
+    match action {
+        ImageInsertAction::NoAction | ImageInsertAction::Upload => None,
+        ImageInsertAction::CopyToCurrentFolder => doc_dir.map(Path::to_path_buf),
+        ImageInsertAction::CopyToAssets => doc_dir.map(|d| d.join("assets")),
+        ImageInsertAction::CopyToFilenameAssets => doc_dir.map(|d| d.join(format!("{stem}.assets"))),
+        ImageInsertAction::CopyToCustomPath => {
+            let trimmed = custom_path.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let expanded = trimmed.replace("${filename}", stem);
+            let p = PathBuf::from(expanded);
+            if p.is_absolute() {
+                Some(p)
+            } else {
+                doc_dir.map(|d| d.join(p))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_picgo_http_json_and_cli_output() {
+        let ok = parse_picgo_http_json(
+            r#"{"success":true,"result":["https://cdn.example.com/a.png"]}"#,
+        )
+        .unwrap();
+        assert_eq!(ok, vec!["https://cdn.example.com/a.png"]);
+
+        let err = parse_picgo_http_json(r#"{"success":false,"message":"token expired"}"#);
+        assert_eq!(err.unwrap_err(), "token expired");
+
+        let cli = "[PicGo INFO]: Uploading...\n[PicGo SUCCESS]:\nhttps://img.example.com/1.png\nhttps://img.example.com/2.png\n";
+        assert_eq!(
+            parse_picgo_cli_output(cli),
+            vec![
+                "https://img.example.com/1.png".to_string(),
+                "https://img.example.com/2.png".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_relative_dot_slash_and_escaped_image_paths() {
+        let doc = Path::new("C:/Docs/notes/guide.md");
+        let img = Path::new("C:/Docs/notes/guide.assets/my shot (1).png");
+        assert_eq!(
+            format_local_image_markdown_path(img, Some(doc), true, false, true),
+            "guide.assets/my%20shot%20%281%29.png"
+        );
+        assert_eq!(
+            format_local_image_markdown_path(img, Some(doc), true, true, true),
+            "./guide.assets/my%20shot%20%281%29.png"
+        );
+        assert_eq!(
+            format_local_image_markdown_path(img, Some(doc), false, true, false),
+            "C:/Docs/notes/guide.assets/my shot (1).png"
+        );
+    }
+
+    #[test]
+    fn resolves_copy_target_directories_for_all_actions() {
+        let doc = Path::new("C:/Docs/report.md");
+        assert_eq!(
+            resolve_copy_target_dir(ImageInsertAction::CopyToCurrentFolder, "", Some(doc)),
+            Some(PathBuf::from("C:/Docs"))
+        );
+        assert_eq!(
+            resolve_copy_target_dir(ImageInsertAction::CopyToAssets, "", Some(doc)),
+            Some(PathBuf::from("C:/Docs/assets"))
+        );
+        assert_eq!(
+            resolve_copy_target_dir(ImageInsertAction::CopyToFilenameAssets, "", Some(doc)),
+            Some(PathBuf::from("C:/Docs/report.assets"))
+        );
+        assert_eq!(
+            resolve_copy_target_dir(
+                ImageInsertAction::CopyToCustomPath,
+                "./images/${filename}",
+                Some(doc)
+            ),
+            Some(PathBuf::from("C:/Docs/./images/report"))
+        );
+        assert_eq!(
+            resolve_copy_target_dir(ImageInsertAction::Upload, "", Some(doc)),
+            None
+        );
+    }
+}

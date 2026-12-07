@@ -68,6 +68,54 @@ impl UiScalePreference {
     }
 }
 
+/// 插入图片时的处理动作（参考 Typora 图像偏好）
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageInsertAction {
+    /// 无特殊操作（本地文件保留原路径，剪贴板截图存入默认图片库）
+    #[default]
+    NoAction,
+    /// 复制图片到当前文档所在文件夹（`./`）
+    CopyToCurrentFolder,
+    /// 复制图片到 `./assets` 文件夹
+    CopyToAssets,
+    /// 复制图片到 `./${filename}.assets` 文件夹
+    CopyToFilenameAssets,
+    /// 调用图床服务上传图片（目前支持 PicGo app）
+    Upload,
+    /// 复制图片到用户指定路径（支持 `${filename}` 变量）
+    CopyToCustomPath,
+}
+
+/// 图片上传服务类型（目前仅提供 PicGo app）
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageUploaderKind {
+    #[default]
+    PicGoApp,
+}
+
+/// 新建文件的默认换行符风格（Windows 默认 CRLF，其他平台默认 LF）
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultLineEnding {
+    Lf,
+    Crlf,
+}
+
+impl Default for DefaultLineEnding {
+    fn default() -> Self {
+        #[cfg(windows)]
+        {
+            Self::Crlf
+        }
+        #[cfg(not(windows))]
+        {
+            Self::Lf
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspacePrefs {
@@ -87,11 +135,45 @@ pub struct WorkspacePrefs {
     pub sidebar_width: f32,
     pub focus_mode: bool,
     pub typewriter_mode: bool,
+    /// 在打字机模式下始终保持光标位于视口正中
+    pub typewriter_keep_center: bool,
     pub font_size: f32,
     pub wide_paper: bool,
     /// 换了存储字段名：旧配置里默认存下的 `format_bar_open: true` 不再生效，大家都从收起开始
     #[serde(rename = "show_format_bar")]
     pub format_bar_open: bool,
+    /// 默认缩进空格数（2 或 4）
+    pub default_indent: u8,
+    /// 引用和嵌套列表对齐缩进
+    pub align_indent: bool,
+    /// 自动配对括号和引号
+    pub auto_pair_brackets: bool,
+    /// 自动配对 Markdown 行内符号（`*` / `_` / `` ` `` / `~` / `$` / `=`）
+    pub auto_pair_markdown: bool,
+    /// 输入 `:keyword` 时开启 Emoji 自动补全
+    pub emoji_autocomplete: bool,
+    /// 即时渲染：在当前聚焦块显示 Markdown 块级前缀（如 `#`、`##`、`>` 等）
+    pub show_block_markdown_source: bool,
+    /// 默认复制行为：复制选中纯文本时输出 Markdown 源码
+    pub copy_markdown_by_default: bool,
+    /// 复制或剪切时若无选区，则复制或剪切光标所在整行/块
+    pub copy_cut_line_without_selection: bool,
+    /// 新建文档默认换行符（LF / CRLF）
+    pub default_line_ending: DefaultLineEnding,
+    /// 图像：插入图片时的动作
+    pub image_insert_action: ImageInsertAction,
+    /// 图像：自定义复制目标路径（仅 `CopyToCustomPath` 时生效，支持 `${filename}`）
+    pub image_custom_path: String,
+    /// 图像语法偏好：优先使用相对路径
+    pub image_prefer_relative: bool,
+    /// 图像语法偏好：为相对路径添加 `./`
+    pub image_prepend_dot_slash: bool,
+    /// 图像语法偏好：插入时自动转义图片 URL
+    pub image_escape_url: bool,
+    /// 图像上传服务
+    pub image_uploader: ImageUploaderKind,
+    /// PicGo (app) 可执行文件路径
+    pub picgo_path: String,
     /// 主页卡片/列表视图偏好
     pub home_grid: bool,
     pub home_sort: HomeSort,
@@ -115,9 +197,26 @@ impl Default for WorkspacePrefs {
             sidebar_width: 264.0,
             focus_mode: false,
             typewriter_mode: false,
+            typewriter_keep_center: true,
             font_size: 15.5,
             wide_paper: false,
             format_bar_open: false,
+            default_indent: 2,
+            align_indent: false,
+            auto_pair_brackets: true,
+            auto_pair_markdown: false,
+            emoji_autocomplete: true,
+            show_block_markdown_source: false,
+            copy_markdown_by_default: false,
+            copy_cut_line_without_selection: false,
+            default_line_ending: DefaultLineEnding::default(),
+            image_insert_action: ImageInsertAction::NoAction,
+            image_custom_path: String::new(),
+            image_prefer_relative: false,
+            image_prepend_dot_slash: false,
+            image_escape_url: true,
+            image_uploader: ImageUploaderKind::PicGoApp,
+            picgo_path: String::new(),
             home_grid: true,
             home_sort: HomeSort::Modified,
             home_sort_desc: true,

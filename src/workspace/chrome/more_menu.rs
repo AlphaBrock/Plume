@@ -30,7 +30,7 @@ impl MarkdownWorkspace {
                         (
                             ws.show_home,
                             ws.mode == EditorViewMode::SourceCode,
-                            ws.font_size(),
+                            ws.base_font_size(),
                             ws.prefs.wide_paper,
                             ws.prefs.focus_mode,
                             ws.prefs.typewriter_mode,
@@ -226,7 +226,7 @@ impl MarkdownWorkspace {
                                             .on_click(move |_, _, cx| {
                                                 let _ = w_dec.update(cx, |ws, cx| {
                                                     ws.prefs.font_size =
-                                                        (ws.font_size() - 0.5).clamp(13.0, 20.0);
+                                                        (ws.base_font_size() - 0.5).clamp(11.0, 28.0);
                                                     storage::save_prefs(&ws.prefs);
                                                     cx.notify();
                                                 });
@@ -259,7 +259,7 @@ impl MarkdownWorkspace {
                                             .on_click(move |_, _, cx| {
                                                 let _ = w_inc.update(cx, |ws, cx| {
                                                     ws.prefs.font_size =
-                                                        (ws.font_size() + 0.5).clamp(13.0, 20.0);
+                                                        (ws.base_font_size() + 0.5).clamp(11.0, 28.0);
                                                     storage::save_prefs(&ws.prefs);
                                                     cx.notify();
                                                 });

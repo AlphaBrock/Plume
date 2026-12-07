@@ -635,3 +635,26 @@ fn block_fingerprint_and_cow_undo_share_unchanged_blocks() {
     assert!(doc.redo().is_some());
     assert!(doc.leaf_rendered_text(LeafAddr::Block(0)).starts_with("Edit2 Edit1 "));
 }
+
+#[test]
+fn replace_image_url_replaces_local_placeholder_including_spaces_and_preserves_other_images() {
+    let local_placeholder = "C:/Users/Jack Chen/Pictures/Plume/2026/12/07/paste-001.png";
+    let remote_url = "https://cdn.example.com/img/paste-001.png";
+    let mut doc = RichDoc::from_markdown("", None);
+    if let Some(rt) = doc.leaf_rich_text_mut(LeafAddr::Block(0)) {
+        rt.insert_str(0, "before ");
+        let pos = rt.rendered_text().len();
+        rt.insert_image(pos, "shot".to_string(), local_placeholder.to_string());
+        let pos2 = rt.rendered_text().len();
+        rt.insert_str(pos2, " middle ");
+        let pos3 = rt.rendered_text().len();
+        rt.insert_image(pos3, "keep".to_string(), "https://keep.example.com/a.png".to_string());
+    }
+    assert!(doc.to_markdown().contains(local_placeholder));
+    assert!(doc.replace_image_url(local_placeholder, remote_url));
+    let md = doc.to_markdown();
+    assert!(md.contains(&format!("![shot]({remote_url})")), "got: {md}");
+    assert!(md.contains("![keep](https://keep.example.com/a.png)"), "got: {md}");
+    assert!(!md.contains(local_placeholder), "placeholder should be gone: {md}");
+    assert!(!doc.replace_image_url(local_placeholder, remote_url));
+}

@@ -66,14 +66,14 @@ use gpui_kit::component::{
     Selectable, Sizable, TitleBar, WindowExt, h_flex, v_flex,
 };
 use gpui_kit::{
-    Anchor, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
+    Anchor, AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, DispatchPhase, Entity,
     EntityInputHandler, ExternalPaths, FocusHandle, Focusable, FontWeight, Global, Hsla,
     ImageSource, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, UTF16Selection,
-    UniformListScrollHandle, WeakEntity, Window, WindowAppearance, WindowBounds,
-    WindowControlArea, WindowOptions, anchored, deferred, div, img, point, prelude::*, px, rgb,
-    rgba, size, transparent_black, uniform_list,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, PinchEvent,
+    Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement,
+    Styled, Subscription, TouchPhase, UTF16Selection, UniformListScrollHandle, WeakEntity, Window,
+    WindowAppearance, WindowBounds, WindowControlArea, WindowOptions, anchored, canvas, deferred,
+    div, img, point, prelude::*, px, rgb, rgba, size, transparent_black, uniform_list,
 };
 
 use crate::Shell;
@@ -291,6 +291,11 @@ pub struct MarkdownWorkspace {
     settings_scroll: ScrollHandle,
     settings_anim_epoch: u64,
     update_check: UpdateCheckState,
+    /// 图像设置页：PicGo 路径输入框、自定义复制路径输入框与验证状态
+    picgo_path_input: Entity<InputState>,
+    image_custom_path_input: Entity<InputState>,
+    picgo_verify_state: PicGoVerifyState,
+    picgo_verify_epoch: u64,
     home_browse_dir: Option<PathBuf>,
     home_snapshot: HomeSnapshot,
     home_search_input: Entity<InputState>,
@@ -442,6 +447,18 @@ pub struct MarkdownWorkspace {
     emoji_picker: Option<EmojiPickerState>,
     emoji_search_input: Entity<InputState>,
     emoji_seed: u64,
+    /// 输入 `:keyword` 触发的行内 Emoji 自动补全浮层
+    emoji_autocomplete: Option<EmojiAutocompleteState>,
+    emoji_ac_anim_epoch: u64,
+    /// 编辑器实时等比缩放倍率（默认 `1.0` = 100%，范围 `0.50..=2.00`，独立于设置里的基准字号）
+    editor_zoom: f32,
+    /// 触控板双指缩放累积增量（平滑步进缩放倍率）
+    pinch_zoom_accum: f32,
+    /// 右上角编辑器缩放浮条（显示当前百分比与 − / + / Reset）
+    zoom_hud_visible: bool,
+    zoom_hud_hovered: bool,
+    zoom_hud_anim_epoch: u64,
+    zoom_hud_timer_epoch: u64,
     /// 侧边栏、右侧快捷键抽屉与格式工具栏平滑开合动效器与拖拽状态。
     sidebar_tween: motion::Tween,
     sidebar_resizing: bool,
@@ -551,6 +568,7 @@ impl Render for MarkdownWorkspace {
                             .appearance(false)
                             .bordered(false)
                             .font(theme::mono_font())
+                            .text_size(px(self.font_size()))
                             .gutter_style(
                                 GutterStyle::default()
                                     .with_gap(px(16.))
@@ -563,6 +581,79 @@ impl Render for MarkdownWorkspace {
 
                 EditorViewMode::Wysiwyg => self.render_wysiwyg_document(pal, window, cx),
             };
+
+            // 在捕获阶段拦截编辑器区域内的 Ctrl+滚轮 与 触控板双指捏合缩放，
+            // 兼顾 WYSIWYG 与源码两种模式，且缩放时阻止文档跟着上下滚动。
+            let zoom_ws = cx.entity().downgrade();
+            let zoom_capture_layer = canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let ws_scroll = zoom_ws.clone();
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture
+                            || !(event.modifiers.control || event.modifiers.platform)
+                            || !bounds.contains(&event.position)
+                        {
+                            return;
+                        }
+                        if window.has_active_dialog(cx) {
+                            return;
+                        }
+                        let mut handled = false;
+                        let _ = ws_scroll.update(cx, |this, cx| {
+                            if !this.show_home
+                                && this.command_palette.is_none()
+                                && this.app_menu.is_none()
+                            {
+                                this.handle_editor_ctrl_wheel(event, cx);
+                                handled = true;
+                            }
+                        });
+                        if handled {
+                            cx.stop_propagation();
+                        }
+                    });
+
+                    let ws_pinch = zoom_ws.clone();
+                    window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
+                            return;
+                        }
+                        if window.has_active_dialog(cx) {
+                            return;
+                        }
+                        let mut handled = false;
+                        let _ = ws_pinch.update(cx, |this, cx| {
+                            if !this.show_home
+                                && this.command_palette.is_none()
+                                && this.app_menu.is_none()
+                            {
+                                this.handle_editor_pinch(event, cx);
+                                handled = true;
+                            }
+                        });
+                        if handled {
+                            cx.stop_propagation();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0();
+
+            let zoom_hud = self.render_editor_zoom_hud(pal, cx);
+            let main_area = div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .h_full()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(main_area)
+                .child(zoom_capture_layer)
+                .when_some(zoom_hud, |d, hud| d.child(hud));
 
             let fmt_h = self.format_bar_tween.value().max(0.0);
             let show_format_bar =

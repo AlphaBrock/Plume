@@ -23,8 +23,11 @@ impl MarkdownWorkspace {
         let ws_for_links = cx.entity().downgrade();
         self.video_viewport_bounds.borrow_mut().clear();
         let cur_block = self.current_block_index();
-        let font_size = self.font_size();
-        let line_height = plugins_md::body_line_height(font_size);
+        let zoom = self.editor_zoom();
+        let base_font = self.base_font_size();
+        let font_size = base_font * zoom;
+        let line_height = plugins_md::body_line_height(base_font) * zoom;
+        let col_max_w_f32 = ops::scroll::proportional_col_max_width(self.prefs.wide_paper, zoom);
 
         let base_rcx = RenderContext::from_app(cx);
         let wysiwyg_style =
@@ -75,11 +78,8 @@ impl MarkdownWorkspace {
         // 文本块首次或状态变化时会实测一次；含图片/Mermaid/公式的异步块仅在进入虚拟窗口后才渲染与加载，
         // 避免单张图就绪触发全局 epoch 递增时把整篇文档离屏图片全部唤醒重排。
         image_cache::begin_render_frame();
-        // 光栅图只解到“正文列最大宽 × 屏幕缩放”所需的像素：1× 屏上 2400px 截图从 1600px 降到 820px，CPU 与 GPU 各省约 3/4
-        image_cache::set_display_column(
-            if self.prefs.wide_paper { 1100.0 } else { 820.0 },
-            window.scale_factor(),
-        );
+        // 光栅图按当前缩放后的正文列最大宽 × 屏幕缩放解码，放大时图片依然锐利清晰
+        image_cache::set_display_column(col_max_w_f32, window.scale_factor());
         mermaid_engine::drain_svg_raster_queue(cx);
         let total = self.doc.blocks.len();
         // 识别跨块 `<details><summary>...</summary> ... </details>` 折叠组（不改底层 RichDoc，100% 无损往返）
@@ -120,10 +120,9 @@ impl MarkdownWorkspace {
                 selected_image_block == Some(idx),
                 self.collapsed_code_blocks.contains(&id),
                 active_link_block == Some(idx),
-                false,
+                self.prefs.show_block_markdown_source && cur_block == idx,
             ]
         };
-        let col_max_w_f32 = if self.prefs.wide_paper { 1100.0 } else { 820.0 };
         let view_w = f32::from(viewport.size.width);
         let effective_col_w = if view_w > 1.0 {
             view_w.min(col_max_w_f32).round() as u32
@@ -255,12 +254,14 @@ impl MarkdownWorkspace {
             rcx = rcx.with_foreground_ranges(key, ranges);
         }
 
-        let host_blocks = self
-            .doc
-            .build_editor_host_blocks_for_render(&render_flags, base_dir_for_html.as_deref());
+        let host_blocks = self.doc.build_editor_host_blocks_for_render(
+            &render_flags,
+            base_dir_for_html.as_deref(),
+            zoom,
+        );
         let numbering = self.doc_display_numbers();
-        // 列表标记列的基础宽度，也是每层缩进的宽度
-        let marker_col = (font_size * 1.6).round();
+        // 列表标记列的基础宽度，也是每层缩进的宽度（随等比缩放倍率同步放大/缩小）
+        let marker_col = (base_font * 1.6).round() * zoom;
         let is_blank_doc = self.doc.blocks.len() == 1
             && matches!(&self.doc.blocks[0], RichBlock::Paragraph { content, .. } if content.is_empty());
         let mut rendered_items: Vec<AnyElement> = Vec::with_capacity(host_blocks.len() * 2 + 2);
@@ -312,7 +313,8 @@ impl MarkdownWorkspace {
             }
             let block = &self.doc.blocks[idx];
             let block_id = block.id();
-            let (mut mt_px, mut mb_px) = flow_margins(&self.doc, idx);
+            let (raw_mt, raw_mb) = flow_margins(&self.doc, idx);
+            let (mut mt_px, mut mb_px) = ((raw_mt * zoom).round(), (raw_mb * zoom).round());
             match details_role {
                 DetailsBlockRole::Open { is_open: true, .. } => {
                     mb_px = 0.0;
@@ -446,6 +448,52 @@ impl MarkdownWorkspace {
                                 .text_color(pal.text_dimmed.opacity(0.5))
                                 .child(format!("H{level}")),
                         )
+                        .into_any_element();
+                }
+            }
+
+            // 即时渲染：在当前聚焦块前显示对应的 Markdown 块级语法标记（标题、引用、列表、任务、提示块）
+            if self.prefs.show_block_markdown_source && is_cursor_in_this {
+                let block_md_prefix: Option<(String, Option<Pixels>, bool)> = match block {
+                    RichBlock::Heading { level, .. } => Some((
+                        "#".repeat((*level).clamp(1, 6) as usize),
+                        Some(plugins_md::heading_font_size_scaled(*level, font_size)),
+                        true,
+                    )),
+                    RichBlock::Blockquote { .. } => Some((">".to_string(), None, false)),
+                    RichBlock::BulletListItem { .. } => Some(("-".to_string(), None, false)),
+                    RichBlock::OrderedListItem { .. } => {
+                        let num = numbering.get(&idx).copied().unwrap_or(1);
+                        Some((format!("{num}."), None, false))
+                    }
+                    RichBlock::TaskListItem { checked, .. } => Some((
+                        if *checked { "- [x]" } else { "- [ ]" }.to_string(),
+                        None,
+                        false,
+                    )),
+                    RichBlock::Alert { kind, .. } => {
+                        Some((format!("> [!{}]", kind.label()), None, false))
+                    }
+                    _ => None,
+                };
+                if let Some((marker, custom_size, is_heading)) = block_md_prefix {
+                    let marker_size = custom_size
+                        .map(|s| px((f32::from(s) * 0.78).max(12.0)))
+                        .unwrap_or(px((font_size * 0.82).clamp(11.0, 15.0)));
+                    let marker_el = div()
+                        .flex_none()
+                        .font(theme::mono_font())
+                        .text_size(marker_size)
+                        .when(is_heading, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .text_color(pal.text_dimmed.opacity(0.75))
+                        .child(marker);
+                    rendered = h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_baseline()
+                        .gap(px(6.))
+                        .child(marker_el)
+                        .child(div().flex_1().min_w_0().child(rendered))
                         .into_any_element();
                 }
             }
@@ -1007,6 +1055,7 @@ impl MarkdownWorkspace {
         let fence_overlay = self.render_fence_overlay(pal, cx);
         let block_menu_overlay = self.render_block_menu_overlay(pal, cx);
         let emoji_overlay = self.render_emoji_picker_overlay(pal, cx);
+        let emoji_ac_overlay = self.render_emoji_autocomplete_overlay(pal, cx);
 
         // 统一右键上下文菜单（原生 ContextMenuExt）+ 记录视口边界供嵌入式视频播放器裁剪跟随
         let scroll_bounds_slot = self.editor_scroll_bounds.clone();
@@ -1075,6 +1124,7 @@ impl MarkdownWorkspace {
             .when_some(fence_overlay, |d, ov| d.child(ov))
             .when_some(block_menu_overlay, |d, ov| d.child(ov))
             .when_some(emoji_overlay, |d, ov| d.child(ov))
+            .when_some(emoji_ac_overlay, |d, ov| d.child(ov))
             .vertical_scrollbar(&self.scroll_handle)
             .into_any_element()
     }
@@ -1374,7 +1424,7 @@ fn desired_resize_offset(prev_offset_from_top: f32, prev_rel_y: f32, new_view_h:
     if new_view_h <= 40.0 {
         return 0.0;
     }
-    let safe_bottom = (new_view_h - 64.0).max(16.0);
+    let safe_bottom = (new_view_h - 64.0).max(24.0);
     if prev_offset_from_top <= 80.0 {
         prev_offset_from_top.min((new_view_h * 0.45).max(12.0))
     } else if prev_offset_from_top <= safe_bottom {

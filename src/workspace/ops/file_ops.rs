@@ -57,7 +57,10 @@ impl MarkdownWorkspace {
     /// 新建空白文档（开一个新标签）
     pub(in crate::workspace) fn new_file_immediate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
-        self.open_doc_in_tab(RichDoc::from_markdown("", None), false, window, cx);
+        let mut doc = RichDoc::from_markdown("", None);
+        doc.file_format.crlf = self.prefs.default_line_ending == storage::DefaultLineEnding::Crlf;
+        doc.set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
+        self.open_doc_in_tab(doc, false, window, cx);
         window.push_notification(Notification::info(locale.text("new_doc_notice")), cx);
     }
 

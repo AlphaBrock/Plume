@@ -169,6 +169,8 @@ impl RichDoc {
             defs: Arc::from(""),
             revealed: None,
             nest,
+            indent_width: LIST_INDENT,
+            align_indent: false,
         };
         doc.refresh_defs();
         doc
@@ -211,12 +213,14 @@ impl RichDoc {
                 cur_quotes = quotes;
             }
             let common = path.iter().zip(prev_path.iter()).take_while(|(a, b)| a == b).count();
+            let indent_step = self.indent_width;
+            let align_indent = self.align_indent;
             let item_col = |stack: &[(u8, usize, char, usize)], level: u8| {
                 stack
                     .iter()
                     .rev()
                     .find(|(l, ..)| *l == level)
-                    .map_or(usize::from(level) * LIST_INDENT + 2, |&(_, col, ..)| col)
+                    .map_or(usize::from(level) * indent_step + 2, |&(_, col, ..)| col)
             };
             match prev {
                 None => {
@@ -309,8 +313,14 @@ impl RichDoc {
                             Some(&(_, col, ..)) => origin
                                 .map(|o| leading_spaces(strip_quote_prefixes(&o.text, quotes)))
                                 .filter(|l| (col..=col + 3).contains(l))
-                                .unwrap_or_else(|| (usize::from(level) * LIST_INDENT).clamp(col, col + 3)),
-                            None => usize::from(level) * LIST_INDENT,
+                                .unwrap_or_else(|| {
+                                    if align_indent {
+                                        col
+                                    } else {
+                                        (usize::from(level) * indent_step).clamp(col, col + 3)
+                                    }
+                                }),
+                            None => usize::from(level) * indent_step,
                         },
                     };
                     let (text, col) = block.to_markdown_at(leading, bullet);
@@ -377,6 +387,12 @@ impl RichDoc {
         let (text, starts) = self.emit();
         let offset = starts.get(block_index).copied().unwrap_or(text.len());
         text[..offset].matches('\n').count()
+    }
+
+    /// 更新编辑器「默认缩进宽度（2/4）」与「对齐缩进」偏好，影响后续新增或改层的列表序列化。
+    pub fn set_indent_prefs(&mut self, spaces: u8, align: bool) {
+        self.indent_width = if spaces == 2 { 2 } else { 4 };
+        self.align_indent = align;
     }
 
     pub fn to_markdown(&self) -> String {

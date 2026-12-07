@@ -37,9 +37,18 @@ static DISPLAY_DECODE_WIDTH: AtomicU32 = AtomicU32::new(MAX_DECODE_WIDTH);
 
 /// 编辑区每帧调用：按当前正文列最大逻辑宽与窗口缩放更新显示解码宽度。
 pub fn set_display_column(column_logical_width: f32, scale_factor: f32) {
-    let col = column_logical_width.max(1.0);
-    let scale = if scale_factor.is_finite() { scale_factor.max(1.0) } else { 1.0 };
-    let target = ((col * scale).ceil() as u32).clamp(col.ceil() as u32, MAX_DECODE_WIDTH);
+    let col = if column_logical_width.is_finite() {
+        column_logical_width.clamp(1.0, MAX_DECODE_WIDTH as f32)
+    } else {
+        1.0
+    };
+    let scale = if scale_factor.is_finite() {
+        scale_factor.max(1.0)
+    } else {
+        1.0
+    };
+    let min_w = (col.ceil() as u32).min(MAX_DECODE_WIDTH);
+    let target = ((col * scale).ceil() as u32).clamp(min_w, MAX_DECODE_WIDTH);
     DISPLAY_DECODE_WIDTH.store(target, Ordering::Relaxed);
 }
 

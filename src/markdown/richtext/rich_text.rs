@@ -377,6 +377,29 @@ impl RichText {
         self.set_src(src, caret);
     }
 
+    /// 将所有图片地址精确等于 `old_url` 的图片替换为 `new_url`（异步图床上传完成后无损替换占位链接，保持当前露出状态不跳动）。
+    pub fn replace_image_url(&mut self, old_url: &str, new_url: &str) -> bool {
+        let saved_reveal = self.reveal;
+        let matches: Vec<usize> = self
+            .images()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, e)| (e.url.as_deref() == Some(old_url)).then_some(i))
+            .collect();
+        if matches.is_empty() {
+            return false;
+        }
+        for ordinal in matches.into_iter().rev() {
+            if let Some((alt, _)) = self.image_by_piece(ordinal) {
+                let alt_owned = alt.to_string();
+                self.update_image(ordinal, alt_owned, new_url.to_string());
+            }
+        }
+        let clamped_reveal = saved_reveal.map(|r| clamp_str_boundary(&self.src, r));
+        self.set_reveal(clamped_reveal);
+        true
+    }
+
     /// 在显示偏移处插入源码，返回插入后的显示偏移。
     pub fn insert_str(&mut self, offset: usize, inserted: &str) -> usize {
         let at = self.to_src(offset, false);
@@ -653,6 +676,7 @@ impl RichText {
         in_table: bool,
         strike_all: bool,
         image_base_dir: Option<Option<&std::path::Path>>,
+        zoom: f32,
     ) -> Paragraph {
         let v = self.view();
         let mut para = Paragraph::default();
@@ -673,6 +697,7 @@ impl RichText {
                 is_standalone_image,
                 leaf_key.wrapping_mul(31).wrapping_add(*at as u64),
                 image_base_dir,
+                zoom,
             ));
             last = at + ATOM_LEN;
         }
@@ -798,7 +823,13 @@ fn atom_node(
     is_standalone_image: bool,
     id_seed: u64,
     image_base_dir: Option<Option<&std::path::Path>>,
+    zoom: f32,
 ) -> InlineNode {
+    let z = if zoom.is_finite() {
+        zoom.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
     match atom {
         Atom::Image {
             alt,
@@ -806,9 +837,12 @@ fn atom_node(
             width,
             height,
         } => {
+            let mut ready_logical_w: Option<f32> = None;
             if let Some(base_dir) = image_base_dir {
                 match crate::media::image_cache::lookup_image_or_load(url, base_dir) {
-                    crate::media::image_cache::ImageLookup::Ready(_) => {}
+                    crate::media::image_cache::ImageLookup::Ready(cached) => {
+                        ready_logical_w = Some(cached.logical_width);
+                    }
                     status => {
                         let loading =
                             matches!(status, crate::media::image_cache::ImageLookup::Loading);
@@ -848,8 +882,8 @@ fn atom_node(
                             (w, h, true)
                         };
                         let spec = crate::markdown::style::ImagePlaceholderSpec {
-                            width: pw,
-                            height: ph,
+                            width: (pw * z).round(),
+                            height: (ph * z).round(),
                             compact,
                             id_seed,
                             alt: alt.clone(),
@@ -866,19 +900,29 @@ fn atom_node(
                 }
             }
 
-            // 表格单元格内的图片限定合适宽度，防止超宽截图撑爆或遮挡相邻列
+            // 图片尺寸随编辑器缩放倍率等比联动，与正文列宽保持一致观感
             let img_width = match (width, in_table) {
                 (Some(w), true) => Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
-                    (*w as f32).min(340.0),
+                    ((*w as f32).min(340.0) * z).round(),
                 )))),
                 (Some(w), false) => Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
-                    (*w as f32).min(760.0),
+                    ((*w as f32).min(760.0) * z).round(),
                 )))),
-                (None, true) => Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(280.0)))),
+                (None, true) => Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
+                    (280.0 * z).round(),
+                )))),
+                (None, false) if (z - 1.0).abs() > 0.01 => ready_logical_w.map(|lw| {
+                    DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
+                        (lw.min(704.0) * z).round(),
+                    )))
+                }),
                 (None, false) => None,
             };
-            let img_height = height
-                .map(|h| DefiniteLength::Absolute(AbsoluteLength::Pixels(px((h as f32).min(520.0)))));
+            let img_height = height.map(|h| {
+                DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
+                    ((h as f32).min(520.0) * z).round(),
+                )))
+            });
             let mut node = ImageNode::default();
             node.url = SharedUri::from(url.clone());
             node.alt = (!alt.is_empty()).then(|| SharedString::from(alt.clone()));

@@ -25,9 +25,19 @@ pub(super) enum SettingsPage {
     #[default]
     General,
     Editor,
+    Image,
     Shortcuts,
     Storage,
     About,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum PicGoVerifyState {
+    #[default]
+    Idle,
+    Testing,
+    Success(String),
+    Failed(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -392,6 +402,16 @@ pub(super) struct BlockMenuState {
 #[derive(Clone)]
 pub(super) struct FenceMenuState {
     pub(super) addr: LeafAddr,
+    pub(super) query: String,
+    pub(super) selected: usize,
+}
+
+/// 输入 `:keyword` 后的 Emoji 自动补全浮层状态
+#[derive(Clone)]
+pub(super) struct EmojiAutocompleteState {
+    pub(super) addr: LeafAddr,
+    /// `:` 字符在叶子渲染文本中的字节偏移
+    pub(super) trigger_offset: usize,
     pub(super) query: String,
     pub(super) selected: usize,
 }

@@ -15,6 +15,7 @@ impl MarkdownWorkspace {
         self.fence_menu = None;
         self.block_menu = None;
         self.emoji_picker = None;
+        self.emoji_autocomplete = None;
         self.table_resize_block_id = None;
         self.table_resize_hover = None;
         self.editing_code_lang_id = None;
@@ -457,9 +458,14 @@ impl MarkdownWorkspace {
         };
         let range = self.selected_byte_range();
         if range.is_empty() {
-            if as_markdown {
+            if as_markdown || self.prefs.copy_cut_line_without_selection {
                 if let Some(blk) = self.doc.blocks.get(self.current_block_index()) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(blk.to_markdown()));
+                    let text = if as_markdown || self.prefs.copy_markdown_by_default {
+                        blk.to_markdown()
+                    } else {
+                        self.doc.leaf_rendered_text(addr).replace(HARD_BREAK, "\n")
+                    };
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
             return;
@@ -468,7 +474,8 @@ impl MarkdownWorkspace {
         let s = clamp_str_boundary(&text, range.start);
         let e = clamp_str_boundary(&text, range.end);
         let raw_slice = &text[s..e];
-        let copied = if as_markdown || raw_slice.contains(IMAGE_ATOM_CHAR) {
+        let use_markdown = as_markdown || self.prefs.copy_markdown_by_default;
+        let copied = if use_markdown || raw_slice.contains(IMAGE_ATOM_CHAR) {
             if let Some(rt) = self.doc.leaf_rich_text(addr) {
                 rt.slice(range).to_markdown()
             } else {
@@ -486,10 +493,12 @@ impl MarkdownWorkspace {
             self.delete_table_selection(cx);
             return;
         }
-        self.copy_selection(true, window, cx);
-        if self.delete_cross_selection() {
-            self.schedule_caret_reveal(window, cx);
-            cx.notify();
+        if self.cross_selection().is_some() {
+            self.copy_selection(true, window, cx);
+            if self.delete_cross_selection() {
+                self.schedule_caret_reveal(window, cx);
+                cx.notify();
+            }
             return;
         }
         let Some(addr) = self.cursor_leaf else {
@@ -497,11 +506,30 @@ impl MarkdownWorkspace {
         };
         let range = self.selected_byte_range();
         if !range.is_empty() {
+            self.copy_selection(true, window, cx);
             self.sync_doc_cursor();
             let (pos, _) = self.doc.replace_in_leaf(addr, range, "");
             self.selected_image = None;
             self.place_caret(addr, Caret::new(pos), false);
             cx.notify();
+        } else if self.prefs.copy_cut_line_without_selection {
+            // 无选区时剪切当前整行/块（按“默认复制 Markdown 源码”偏好写入剪贴板）
+            self.copy_selection(false, window, cx);
+            let len = self.doc.leaf_rendered_text(addr).len();
+            if len > 0 {
+                self.sync_doc_cursor();
+                let (pos, _) = self.doc.replace_in_leaf(addr, 0..len, "");
+                self.selected_image = None;
+                self.place_caret(addr, Caret::new(pos), false);
+                cx.notify();
+            } else if let LeafAddr::Block(idx) = addr {
+                if self.doc.blocks.len() > 1 {
+                    let next_idx = self.doc.delete_block(idx);
+                    self.selected_image = None;
+                    self.place_caret(LeafAddr::Block(next_idx), Caret::new(0), false);
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -519,41 +547,16 @@ impl MarkdownWorkspace {
                 let raw_clip = clip_img.bytes();
                 if let Ok(cached) = image_cache::decode_image_bytes(raw_clip, None) {
                     let stem = format!("paste-{}", platform::timestamp_slug());
-                    let png_owned;
-                    let png_slice = if raw_clip.starts_with(b"\x89PNG\r\n\x1a\n") {
-                        raw_clip
+                    let png_bytes = if raw_clip.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        raw_clip.to_vec()
                     } else {
                         match cached.to_png() {
-                            Ok(bytes) => {
-                                png_owned = bytes;
-                                png_owned.as_slice()
-                            }
+                            Ok(bytes) => bytes,
                             Err(_) => continue,
                         }
                     };
-                    // 存到 ~/Pictures/Plume/YYYY/MM/DD/，写绝对路径（已保存和未命名的文档一样）
-                    let saved = self.store_media_bytes(
-                        storage::MediaKind::Image,
-                        png_slice,
-                        &stem,
-                        "png",
-                    );
-                    if let Err(error) = &saved {
-                        let msg = Self::locale(cx).format("error_notice", "error", error);
-                        window.push_notification(Notification::error(msg), cx);
-                        return;
-                    }
-                    if let Ok((_, display_path)) = saved {
-                        let base_dir = self.asset_base_dir();
-                        image_cache::seed_cached_image(&display_path, base_dir.as_deref(), cached);
-                        self.insert_image_raw("image".to_string(), display_path, window, cx);
-                        let locale = Self::locale(cx);
-                        window.push_notification(
-                            Notification::success(locale.text("image_pasted_notice")),
-                            cx,
-                        );
-                        return;
-                    }
+                    self.insert_pasted_image_bytes(png_bytes, cached, stem, window, cx);
+                    return;
                 }
             }
         }
@@ -585,13 +588,18 @@ impl MarkdownWorkspace {
                     for path in video_paths {
                         self.insert_video_path(path, window, cx);
                     }
-                    let locale = Self::locale(cx);
-                    let notice = if has_vid && !has_img {
-                        locale.text("video_inserted_notice")
-                    } else {
-                        locale.text("image_pasted_notice")
-                    };
-                    window.push_notification(Notification::success(notice), cx);
+                    let uploading_only = has_img
+                        && !has_vid
+                        && self.prefs.image_insert_action == storage::ImageInsertAction::Upload;
+                    if !uploading_only {
+                        let locale = Self::locale(cx);
+                        let notice = if has_vid && !has_img {
+                            locale.text("video_inserted_notice")
+                        } else {
+                            locale.text("image_pasted_notice")
+                        };
+                        window.push_notification(Notification::success(notice), cx);
+                    }
                     return;
                 }
             }

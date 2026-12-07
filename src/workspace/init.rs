@@ -15,7 +15,7 @@ impl MarkdownWorkspace {
         let mut opened_directly = initial_file.is_some();
 
         let mut recovered_untitled_id: Option<String> = None;
-        let doc = if let Some(path) = initial_file {
+        let mut doc = if let Some(path) = initial_file {
             match fileio::read(&path) {
                 Ok((text, format)) => {
                     prefs.record_recent(&path.to_string_lossy());
@@ -57,6 +57,10 @@ impl MarkdownWorkspace {
         } else {
             RichDoc::from_markdown("", None)
         };
+        if doc.file_path.is_none() && !doc.dirty {
+            doc.file_format.crlf = prefs.default_line_ending == storage::DefaultLineEnding::Crlf;
+        }
+        doc.set_indent_prefs(prefs.default_indent, prefs.align_indent);
 
         let show_home = !opened_directly;
 
@@ -141,6 +145,21 @@ impl MarkdownWorkspace {
         let image_url_input = cx.new(|cx| InputState::new(window, cx).placeholder("https://..."));
         let image_alt_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.text("image_alt_placeholder"))
+        });
+        let initial_picgo_path = if prefs.picgo_path.trim().is_empty() {
+            crate::media::picgo::detect_default_picgo_path().unwrap_or_default()
+        } else {
+            prefs.picgo_path.clone()
+        };
+        let picgo_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(locale.text("settings_picgo_path_placeholder"))
+                .default_value(initial_picgo_path)
+        });
+        let image_custom_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("./assets/${filename}")
+                .default_value(prefs.image_custom_path.clone())
         });
         // 侧栏筛选框只留搜索图标，不放占位文字
         let outline_filter_input = cx.new(|cx| {
@@ -246,6 +265,42 @@ impl MarkdownWorkspace {
                 },
             ));
         }
+
+        subscriptions.push(cx.subscribe_in(
+            &picgo_path_input,
+            window,
+            |this, state, event: &InputEvent, _window, cx| {
+                if this.suppress_sync {
+                    return;
+                }
+                if matches!(event, InputEvent::Change) {
+                    let val = state.read(cx).value().trim().to_string();
+                    if this.prefs.picgo_path != val {
+                        this.prefs.picgo_path = val;
+                        this.clear_picgo_verify_result();
+                        storage::save_prefs(&this.prefs);
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &image_custom_path_input,
+            window,
+            |this, state, event: &InputEvent, _window, cx| {
+                if this.suppress_sync {
+                    return;
+                }
+                if matches!(event, InputEvent::Change) {
+                    let val = state.read(cx).value().trim().to_string();
+                    if this.prefs.image_custom_path != val {
+                        this.prefs.image_custom_path = val;
+                        storage::save_prefs(&this.prefs);
+                        cx.notify();
+                    }
+                }
+            },
+        ));
 
         subscriptions.push(cx.subscribe_in(
             &mermaid_input,
@@ -598,6 +653,10 @@ impl MarkdownWorkspace {
             settings_scroll: ScrollHandle::new(),
             settings_anim_epoch: 1,
             update_check: UpdateCheckState::Idle,
+            picgo_path_input,
+            image_custom_path_input,
+            picgo_verify_state: PicGoVerifyState::Idle,
+            picgo_verify_epoch: 0,
             home_browse_dir,
             home_snapshot: HomeSnapshot::default(),
             home_search_input,
@@ -696,6 +755,14 @@ impl MarkdownWorkspace {
             emoji_picker: None,
             emoji_search_input,
             emoji_seed: 1,
+            emoji_autocomplete: None,
+            emoji_ac_anim_epoch: 1,
+            editor_zoom: 1.0,
+            pinch_zoom_accum: 0.0,
+            zoom_hud_visible: false,
+            zoom_hud_hovered: false,
+            zoom_hud_anim_epoch: 1,
+            zoom_hud_timer_epoch: 0,
             sidebar_tween: motion::Tween::new(sidebar_initial_w, motion::SIDEBAR_DURATION),
             sidebar_resizing: false,
             shortcuts_open: false,

@@ -517,6 +517,9 @@ impl MarkdownWorkspace {
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.settings_page != page || this.about_release_notes_open {
+                        if this.settings_page == SettingsPage::Image && page != SettingsPage::Image {
+                            this.clear_picgo_verify_result();
+                        }
                         this.settings_page = page;
                         this.about_release_notes_open = false;
                         this.settings_anim_epoch = this.settings_anim_epoch.wrapping_add(1);
@@ -603,6 +606,13 @@ impl MarkdownWorkspace {
                         "icons/pen-line.svg",
                         locale.text("settings_nav_editor"),
                         SettingsPage::Editor,
+                        cx,
+                    ))
+                    .child(nav_row(
+                        "settings-nav-image",
+                        "icons/image.svg",
+                        locale.text("settings_nav_image"),
+                        SettingsPage::Image,
                         cx,
                     ))
                     .child(nav_row(

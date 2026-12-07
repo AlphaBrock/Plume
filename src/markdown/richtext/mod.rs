@@ -232,5 +232,9 @@ pub struct RichDoc {
     revealed: Option<LeafAddr>,
     /// 块外面的容器（引用、列表项内容区），按块 id 记；没有记录的块不在容器里
     pub nest: HashMap<u64, Vec<Ctn>>,
+    /// 新写出或缩进变更的列表每层空格数（默认 4，可在编辑器设置切换为 2 / 4）
+    indent_width: usize,
+    /// 对齐缩进：子列表项与上级列表项正文列对齐
+    align_indent: bool,
 }
 

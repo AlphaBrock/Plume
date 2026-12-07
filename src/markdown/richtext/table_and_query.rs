@@ -468,12 +468,13 @@ impl RichDoc {
         &self,
         render: &[bool],
         base_dir: Option<&std::path::Path>,
+        zoom: f32,
     ) -> Vec<(usize, Option<BlockNode>)> {
         self.blocks
             .iter()
             .enumerate()
             .filter(|(i, _)| render.get(*i).copied().unwrap_or(true))
-            .map(|(i, b)| (i, b.to_gpui_block_with_images(Some(base_dir))))
+            .map(|(i, b)| (i, b.to_gpui_block_with_images(Some(base_dir), zoom)))
             .collect()
     }
 

@@ -255,32 +255,52 @@ impl MarkdownWorkspace {
             self.selected_image = None;
             self.sync_slash_query_after_edit(addr, pos, cx);
             self.sync_fence_menu(addr, pos);
+            self.sync_emoji_autocomplete(addr, pos);
             self.schedule_caret_reveal(window, cx);
             cx.notify();
             return;
         }
         let head = self.cursor_head.index;
         if head > 0 {
+            let rendered_before = self.doc.leaf_rendered_text(addr);
+            let head_clamped = clamp_str_boundary(&rendered_before, head);
             let prev = if word {
                 if let Some(rt) = self.doc.leaf_rich_text(addr) {
                     rt.prev_word_boundary(head)
                 } else {
-                    prev_word_in_str(&self.doc.leaf_rendered_text(addr), head)
+                    prev_word_in_str(&rendered_before, head)
                 }
             } else if let Some(rt) = self.doc.leaf_rich_text(addr) {
                 rt.prev_boundary(head)
             } else {
-                let text = self.doc.leaf_rendered_text(addr);
-                text[..clamp_str_boundary(&text, head)]
+                rendered_before[..head_clamped]
                     .char_indices()
                     .next_back()
                     .map_or(0, |(i, _)| i)
             };
-            let (pos, _) = self.doc.type_in_leaf(addr, prev..head, "", false, false);
+            // 光标恰好位于空配对符号中间（如 `(|)`、`""`、`**`）按退格时，同步删除成对右符号
+            let mut del_end = head;
+            if !word {
+                let before_ch = rendered_before[..head_clamped].chars().next_back();
+                let after_ch = rendered_before[head_clamped..].chars().next();
+                if let (Some(open), Some(close)) = (before_ch, after_ch) {
+                    let expected = super::ime::auto_pair_closing(
+                        open,
+                        self.prefs.auto_pair_brackets,
+                        self.prefs.auto_pair_markdown,
+                        self.doc.leaf_rich_text(addr).is_some(),
+                    );
+                    if expected == Some(close) {
+                        del_end = head_clamped + close.len_utf8();
+                    }
+                }
+            }
+            let (pos, _) = self.doc.type_in_leaf(addr, prev..del_end, "", false, false);
             self.place_caret(addr, Caret::new(pos), false);
             self.selected_image = None;
             self.sync_slash_query_after_edit(addr, pos, cx);
             self.sync_fence_menu(addr, pos);
+            self.sync_emoji_autocomplete(addr, pos);
             self.schedule_caret_reveal(window, cx);
             cx.notify();
             return;
@@ -288,6 +308,7 @@ impl MarkdownWorkspace {
 
         self.slash_menu = None;
         self.fence_menu = None;
+        self.emoji_autocomplete = None;
         let LeafAddr::Block(idx) = addr else {
             return;
         };
@@ -667,7 +688,8 @@ impl MarkdownWorkspace {
                 }
                 Some(RichBlock::CodeBlock { .. }) => {
                     let range = self.selected_byte_range();
-                    let (pos, _) = self.doc.type_in_leaf(addr, range, "    ", false, false);
+                    let spaces = if self.prefs.default_indent == 2 { "  " } else { "    " };
+                    let (pos, _) = self.doc.type_in_leaf(addr, range, spaces, false, false);
                     self.place_caret(addr, Caret::new(pos), false);
                     cx.notify();
                 }

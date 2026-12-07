@@ -682,6 +682,11 @@ mod tests {
         set_display_column(820.0, 0.5);
         assert_eq!(display_decode_width(), 820, "never below the column width");
         set_display_column(1100.0, 1.0);
+        // 宽版纸面 + 高倍缩放（col > MAX_DECODE_WIDTH）及非有限值不得因 clamp(min > max) 崩溃
+        set_display_column(2200.0, 1.5);
+        assert_eq!(display_decode_width(), MAX_DECODE_WIDTH);
+        set_display_column(f32::NAN, 1.5);
+        assert_eq!(display_decode_width(), 2);
         set_display_column(MAX_DECODE_WIDTH as f32, 1.0);
     }
 
