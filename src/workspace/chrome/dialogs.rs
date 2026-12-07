@@ -583,6 +583,12 @@ impl MarkdownWorkspace {
                 if close {
                     self.find_open = false;
                     self.search_hits.clear();
+                    self.current_hit = 0;
+                    self.source_editor.update(cx, |ed, cx| {
+                        if ed.search_session().is_active() {
+                            ed.close_search(cx);
+                        }
+                    });
                 }
                 close
             }
@@ -590,7 +596,9 @@ impl MarkdownWorkspace {
         if closed {
             self.last_out_dismiss = Some((kind, Instant::now()));
             // 输入框随浮层收起了，焦点交回编辑区；点的是别的输入框时它随后会自己拿走焦点
-            if matches!(kind, OverlayKind::Emoji(_) | OverlayKind::HomeSearch | OverlayKind::Find) {
+            if matches!(kind, OverlayKind::Find) {
+                self.focus_active_editor(window, cx);
+            } else if matches!(kind, OverlayKind::Emoji(_) | OverlayKind::HomeSearch) {
                 window.focus(&self.focus_handle, cx);
             }
             cx.notify();

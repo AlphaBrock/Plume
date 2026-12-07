@@ -45,8 +45,8 @@ use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 use gpui_kit::component::input::{
-    Editor, EditorState, GutterStyle, Input, InputEvent, InputState, Position, Textarea,
-    TextareaState,
+    Editor, EditorState, Escape as InputEscape, GutterStyle, Input, InputEvent, InputState,
+    Position, Replace as InputReplace, Search as InputSearch, Textarea, TextareaState,
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::list::ListItem;
@@ -423,6 +423,12 @@ pub struct MarkdownWorkspace {
 
     /// 源码模式 `EditorState`。
     source_editor: Entity<EditorState>,
+    /// 源码编辑器已同步的 `(tab_id, doc.revision)`；未改文档反复切源码时跳过冗余 `set_value`
+    source_synced_key: Option<(u64, u64)>,
+    /// 自上次同步入源码模式后用户是否实际编辑过源码；未编辑时切回 WYSIWYG 跳过整篇重解析
+    source_edited_since_sync: bool,
+    /// 进入源码模式的时间戳：停留超过 6 秒后延迟释放 WYSIWYG 图片 GPU 纹理，既保短时秒切又不常驻显存/系统内存
+    source_mode_entered_at: Option<Instant>,
 
     /// `Ctrl+P` 命令面板状态与编辑器居中浮层快照。
     command_state: Entity<CommandState>,
@@ -521,7 +527,7 @@ impl Focusable for MarkdownWorkspace {
 
 impl Render for MarkdownWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.show_home || self.mode != EditorViewMode::Wysiwyg {
+        if self.show_home {
             image_cache::release_all_gpu_textures();
         }
         image_cache::drain_dropped_images(window);
@@ -561,18 +567,19 @@ impl Render for MarkdownWorkspace {
                     .h_full()
                     .min_w_0()
                     .min_h_0()
-                    .pt(px(12.))
-                    .pl(px(12.))
+                    .pt(px(14.))
+                    .px(px(16.))
                     .child(
                         Editor::new(&self.source_editor)
                             .appearance(false)
                             .bordered(false)
                             .font(theme::mono_font())
                             .text_size(px(self.font_size()))
+                            .line_height(gpui_kit::relative(1.65))
                             .gutter_style(
                                 GutterStyle::default()
-                                    .with_gap(px(16.))
-                                    .with_line_number_color(pal.text_dimmed)
+                                    .with_gap(px(18.))
+                                    .with_line_number_color(pal.text_dimmed.opacity(0.75))
                                     .with_active_line_number_color(pal.text),
                             )
                             .size_full(),
@@ -767,6 +774,29 @@ impl Render for MarkdownWorkspace {
             .key_context(editing::keymap::KEY_CONTEXT)
             .on_action(cx.listener(|this, _: &editing::keymap::EditorTab, window, cx| this.on_editor_tab(false, window, cx)))
             .on_action(cx.listener(|this, _: &editing::keymap::EditorShiftTab, window, cx| this.on_editor_tab(true, window, cx)))
+            .on_action(cx.listener(|this, _: &InputSearch, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                if this.show_home && !this.home_settings_open {
+                    this.open_home_search(window, cx);
+                } else if !this.show_home {
+                    this.open_find_panel(false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &InputReplace, window, cx| {
+                if window.has_active_dialog(cx) || this.show_home {
+                    return;
+                }
+                this.open_find_panel(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                if this.find_open {
+                    this.close_find_panel(true, window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style.bg(pal.accent.opacity(0.08))
             })

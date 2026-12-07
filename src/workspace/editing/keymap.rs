@@ -284,10 +284,8 @@ impl MarkdownWorkspace {
                     return;
                 }
                 if self.find_open {
-                    self.find_open = false;
-                    self.search_hits.clear();
-                    window.focus(&self.focus_handle, cx);
-                    cx.notify();
+                    self.close_find_panel(true, window, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 if let Some(head) = self.head_pos().filter(|_| self.cross_selection().is_some()) {
@@ -425,10 +423,12 @@ impl MarkdownWorkspace {
                 }
                 "f" if !self.show_home => {
                     self.open_find_panel(false, window, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "h" if !self.show_home => {
                     self.open_find_panel(true, window, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 "b" if !self.show_home => {

@@ -14,7 +14,12 @@ pub type HighlightSpan = (Range<usize>, u32, bool);
 mod engine;
 mod palette;
 
-pub use engine::{input_highlighter_factory, release_engine, release_idle_engine};
+#[cfg(test)]
+use engine::input_highlighter_factory;
+pub use engine::{
+    SourceLineKinds, markdown_editor_highlighter_factory, markdown_line_decoration_provider,
+    release_engine, release_idle_engine,
+};
 #[cfg(test)]
 pub use palette::LIGHT_PALETTE;
 pub use palette::{apply_to_highlight_theme, palette};
@@ -88,8 +93,9 @@ fn style_cache() -> &'static std::sync::Mutex<HighlightStyleCache> {
     })
 }
 
-/// 清空代码块语法高亮样式缓存（关闭所有文档回主页时调用）。
+/// 清空代码块与源码模式语法高亮样式缓存（关闭所有文档回主页时调用）。
 pub fn clear_cache() {
+    engine::clear_source_cache();
     if let Ok(mut guard) = style_cache().lock() {
         guard.map.clear();
         guard.map.shrink_to_fit();
@@ -328,5 +334,58 @@ mod tests {
             sp.iter().any(|(r, hex, _)| &input[r.clone()] == "true" && *hex == LIGHT_PALETTE.literal),
             "normal line after skipped minified line must still highlight"
         );
+    }
+
+    #[test]
+    fn parse_markdown_source_distinguishes_h1_to_h6_and_rich_inline_syntax() {
+        let md = "# Title H1\n## Section H2\n### Subsection H3\n#### H4\n##### H5\n###### H6\n\n> quote with `code`\n- [x] **Microsoft Word (`.docx`)** *italic* ~~gone~~ ==mark== [link](https://example.com) [^1] $a+b$ <span>hi</span>\n\n```rust\nfn main() {}\n```\n";
+        let parsed = engine::parse_markdown_source(md);
+        let sp = &parsed.highlights;
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "#" && *n == "md.h1.marker"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == " Title H1" && *n == "md.h1"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "##" && *n == "md.h2.marker"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == " Section H2" && *n == "md.h2"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "###" && *n == "md.h3.marker"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == " Subsection H3" && *n == "md.h3"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == " H4" && *n == "md.h4"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == " H5" && *n == "md.h5"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == " H6" && *n == "md.h6"));
+        // 整行装饰分类：H1/H2 与围栏代码块各自带独立行标
+        assert_eq!(parsed.line_kinds[0], palette::LINE_KIND_H1);
+        assert_eq!(parsed.line_kinds[1], palette::LINE_KIND_H2);
+        assert_eq!(parsed.line_kinds[2], palette::LINE_KIND_NORMAL);
+        assert_eq!(parsed.line_kinds[10], palette::LINE_KIND_CODE);
+        assert_eq!(parsed.line_kinds[11], palette::LINE_KIND_CODE);
+        // 嵌套粗体内的行内代码胶囊 + 丰富行内语法
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "[x]" && *n == "md.task.done"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "Microsoft Word (" && *n == "md.strong"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == ".docx" && *n == "md.code.inline"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "italic" && *n == "md.italic"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "gone" && *n == "md.strike"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "mark" && *n == "md.highlight"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "https://example.com" && *n == "md.link.uri"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "[^1]" && *n == "md.footnote"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "$a+b$" && *n == "md.math"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "<span>" && *n == "md.html.tag"));
+        assert!(sp.iter().any(|(r, n)| &md[r.clone()] == "rust" && *n == "md.fence.lang"));
+        assert_eq!(parsed.fenced_blocks.len(), 1);
+        assert_eq!(parsed.fenced_blocks[0].0, "rust");
+        // 全区间必须严格单调不重叠且落在合法 UTF-8 字符边界
+        let mut prev_end = 0usize;
+        for (r, _) in sp {
+            assert!(r.start >= prev_end && r.start < r.end && r.end <= md.len());
+            assert!(md.is_char_boundary(r.start) && md.is_char_boundary(r.end));
+            prev_end = r.end;
+        }
+        // 校验每级标题样式在明/暗模式下均有明确区别
+        for dark in [false, true] {
+            let h1 = palette::markdown_source_style("md.h1", dark).unwrap();
+            let h2 = palette::markdown_source_style("md.h2", dark).unwrap();
+            let h3 = palette::markdown_source_style("md.h3", dark).unwrap();
+            let h6 = palette::markdown_source_style("md.h6", dark).unwrap();
+            assert!(h1.underline.is_some() && h2.underline.is_some() && h3.underline.is_none());
+            assert_ne!(h1.color, h6.color);
+            assert!(palette::markdown_source_style("md.code.inline", dark).unwrap().background_color.is_some());
+        }
     }
 }

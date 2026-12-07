@@ -658,3 +658,47 @@ fn replace_image_url_replaces_local_placeholder_including_spaces_and_preserves_o
     assert!(!md.contains(local_placeholder), "placeholder should be gone: {md}");
     assert!(!doc.replace_image_url(local_placeholder, remote_url));
 }
+
+#[test]
+fn source_position_and_block_index_round_trip_across_blocks() {
+    let md = "# Title\n\nParagraph line 1\n\n```rust\nlet a = 1;\nlet b = 2;\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\nFinal paragraph\n";
+    let doc = RichDoc::from_markdown(md, None);
+    // 代码块内第 2 行 (`let b = 2;`)
+    let code_idx = doc
+        .blocks
+        .iter()
+        .position(|b| matches!(b, RichBlock::CodeBlock { .. }))
+        .unwrap();
+    let (code_line, code_col, _) = doc.source_position_for_leaf(
+        LeafAddr::Block(code_idx),
+        "let a = 1;\nlet ".len(),
+    );
+    let out = doc.to_markdown();
+    let lines: Vec<&str> = out.split('\n').collect();
+    assert_eq!(lines[code_line], "let b = 2;");
+    assert_eq!(code_col, 4);
+    assert_eq!(doc.block_index_for_source_line(code_line), code_idx);
+
+    // 表格数据行 (`| 1 | 2 |`)
+    let table_idx = doc
+        .blocks
+        .iter()
+        .position(|b| matches!(b, RichBlock::Table { .. }))
+        .unwrap();
+    let (tbl_line, _, _) = doc.source_position_for_leaf(
+        LeafAddr::TableCell {
+            block: table_idx,
+            row: Some(0),
+            col: 1,
+        },
+        0,
+    );
+    assert_eq!(lines[tbl_line], "| 1 | 2 |");
+    assert_eq!(doc.block_index_for_source_line(tbl_line), table_idx);
+
+    // 末尾段落
+    let last_idx = doc.blocks.len() - 1;
+    let (last_line, _, _) = doc.source_position_for_leaf(LeafAddr::Block(last_idx), 0);
+    assert_eq!(lines[last_line], "Final paragraph");
+    assert_eq!(doc.block_index_for_source_line(last_line), last_idx);
+}

@@ -192,14 +192,22 @@ impl MarkdownWorkspace {
         out
     }
 
-    /// 将当前文档内容同步到源码编辑器（不触发反向脏标记）。
-    pub(super) fn sync_source_editor_from_doc(
+    /// 将指定 Markdown 文本同步到源码编辑器：若 `(tab_id, doc.revision)` 已同步且未经编辑，
+    /// 直接跳过 `set_value`（避免重建 Rope、重置高亮器与软换行排版），实现毫秒级切换。
+    pub(super) fn sync_source_editor_with_markdown(
         &mut self,
+        md: String,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let md = self.doc.to_markdown();
+        let key = self.doc_cache_key();
+        if self.source_synced_key == Some(key) && !self.source_edited_since_sync {
+            if focus {
+                self.source_editor.update(cx, |s, cx| s.focus(window, cx));
+            }
+            return;
+        }
         self.source_prev_len.set(md.len());
         self.with_sync_suppressed(|this| {
             this.source_editor.update(cx, |s, cx| {
@@ -209,6 +217,26 @@ impl MarkdownWorkspace {
                 }
             });
         });
+        self.source_synced_key = Some(key);
+        self.source_edited_since_sync = false;
+    }
+
+    /// 将当前文档内容同步到源码编辑器（不触发反向脏标记）。
+    pub(super) fn sync_source_editor_from_doc(
+        &mut self,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.doc_cache_key();
+        if self.source_synced_key == Some(key) && !self.source_edited_since_sync {
+            if focus {
+                self.source_editor.update(cx, |s, cx| s.focus(window, cx));
+            }
+            return;
+        }
+        let md = self.doc.to_markdown();
+        self.sync_source_editor_with_markdown(md, focus, window, cx);
     }
 
     /// 写入剪贴板并弹出统一的「已复制」轻提示。

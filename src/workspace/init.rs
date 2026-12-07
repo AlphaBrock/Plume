@@ -103,14 +103,24 @@ impl MarkdownWorkspace {
         let file_tree_state = cx.new(|cx| TreeState::new(cx));
 
         // 延迟填充源码编辑器（启动在 WYSIWYG / 主页时无需预序列化完整文档，切到源码模式时由 set_mode 填充）
-        // 绑定 Plume 自管的可释放 syntect 高亮工厂（空正文期 0 字节、空闲/关文档可整块释放）
+        // 绑定 Plume 专属 Markdown 源码高亮与整行章节色带装饰器；关闭内置查找条以复用统一浮动查找替换面板
+        let source_line_kinds = crate::markdown::highlight::SourceLineKinds::new();
         let source_editor = cx.new(|cx| {
             let mut ed = EditorState::new(window, cx)
                 .language("markdown")
                 .line_number(true)
                 .soft_wrap(true)
-                .searchable(true);
-            ed.set_highlighter_factory(crate::markdown::highlight::input_highlighter_factory(), cx);
+                .searchable(false);
+            ed.set_highlighter_factory(
+                crate::markdown::highlight::markdown_editor_highlighter_factory(
+                    source_line_kinds.clone(),
+                ),
+                cx,
+            );
+            let _ = ed.create_line_decorations_collection(
+                crate::markdown::highlight::markdown_line_decoration_provider(source_line_kinds),
+                cx,
+            );
             ed
         });
 
@@ -476,6 +486,8 @@ impl MarkdownWorkspace {
 
                     this.doc.dirty = true;
                     this.doc.bump_revision();
+                    this.source_edited_since_sync = true;
+                    this.source_synced_key = None;
                     this.source_sync_seq = this.source_sync_seq.wrapping_add(1);
                     let seq = this.source_sync_seq;
                     // 350ms 防抖同步到大纲/统计，不再逐键深拷贝整文档撤销快照
@@ -575,15 +587,32 @@ impl MarkdownWorkspace {
         .detach();
 
         // 有未保存的修改时每 2 秒写一次恢复数据，崩溃或被强制结束最多丢 2 秒内的输入；
-        // 同时检查语法高亮引擎是否空闲超时（6s），超时后整块释放 SyntaxSet（保留轻量结果缓存）并提示堆回收。
-        cx.spawn(async move |this, cx| {
+        // 同时检查语法高亮引擎是否空闲超时（6s），超时后整块释放 SyntaxSet（保留轻量结果缓存）并提示堆回收；
+        // 若持续停留在源码模式超过 6 秒，自动延迟释放 WYSIWYG 图片的 GPU 纹理，兼顾短时秒切与低内存常驻。
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 if crate::markdown::highlight::release_idle_engine() {
                     #[cfg(windows)]
                     platform::compact_process_heap();
                 }
-                if this.update(cx, |ws, cx| ws.autosave_recovery(cx)).is_err() {
+                if this
+                    .update_in(cx, |ws, window, cx| {
+                        if ws.mode != EditorViewMode::Wysiwyg
+                            && ws
+                                .source_mode_entered_at
+                                .is_some_and(|t| t.elapsed() >= Duration::from_secs(6))
+                        {
+                            ws.source_mode_entered_at = None;
+                            image_cache::release_all_gpu_textures();
+                            image_cache::drain_dropped_images(window);
+                            #[cfg(windows)]
+                            platform::compact_process_heap();
+                        }
+                        ws.autosave_recovery(cx);
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -740,6 +769,9 @@ impl MarkdownWorkspace {
             image_url_input,
             image_alt_input,
             source_editor,
+            source_synced_key: None,
+            source_edited_since_sync: false,
+            source_mode_entered_at: None,
             command_state,
             command_palette: None,
             command_palette_epoch: 1,

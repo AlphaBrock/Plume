@@ -389,6 +389,119 @@ impl RichDoc {
         text[..offset].matches('\n').count()
     }
 
+    /// 一次 `emit()` 同时产出完整 Markdown 原文与目标叶子对应的 0-based `(line, col, total_lines)`，
+    /// 避免切入源码模式时重复序列化整篇文档。
+    pub fn emit_with_source_position(
+        &self,
+        addr: LeafAddr,
+        disp_offset: usize,
+    ) -> (String, usize, usize, usize) {
+        let (text, starts) = self.emit();
+        let total_lines = text.matches('\n').count() + 1;
+        if self.blocks.is_empty() {
+            return (text, 0, 0, total_lines);
+        }
+        let block_idx = addr.block_index().min(self.blocks.len() - 1);
+        let block_start = starts.get(block_idx).copied().unwrap_or(text.len());
+        let base_line = text[..block_start].matches('\n').count();
+
+        let (raw_line, raw_col) = match addr {
+            LeafAddr::TableCell { row, .. } => match row {
+                None => (base_line, 0),
+                Some(r) => (base_line + 2 + r, 0),
+            },
+            LeafAddr::Block(idx) => match self.blocks.get(idx) {
+                Some(
+                    RichBlock::CodeBlock { code: raw, .. }
+                    | RichBlock::MathBlock { tex: raw, .. }
+                    | RichBlock::Frontmatter { yaml: raw, .. },
+                ) => {
+                    let end = clamp_str_boundary(raw, disp_offset);
+                    let prefix = &raw[..end];
+                    let inner_lines = prefix.matches('\n').count();
+                    let col = prefix
+                        .rsplit('\n')
+                        .next()
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0);
+                    (base_line + 1 + inner_lines, col)
+                }
+                Some(
+                    RichBlock::HtmlBlock { html: raw, .. }
+                    | RichBlock::Definition { text: raw, .. },
+                ) => {
+                    let end = clamp_str_boundary(raw, disp_offset);
+                    let prefix = &raw[..end];
+                    let inner_lines = prefix.matches('\n').count();
+                    let col = prefix
+                        .rsplit('\n')
+                        .next()
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0);
+                    (base_line + inner_lines, col)
+                }
+                Some(block) => {
+                    if let Some(rt) = block.rich_text() {
+                        let src = rt.src();
+                        let src_off = clamp_str_boundary(src, rt.to_src(disp_offset, false));
+                        let prefix = &src[..src_off];
+                        let extra_header = usize::from(matches!(block, RichBlock::Alert { .. }));
+                        let inner_lines = prefix.matches('\n').count();
+                        let col = prefix
+                            .rsplit('\n')
+                            .next()
+                            .map(|s| s.chars().count())
+                            .unwrap_or(0);
+                        (base_line + extra_header + inner_lines, col)
+                    } else {
+                        (base_line, 0)
+                    }
+                }
+                None => (base_line, 0),
+            },
+        };
+
+        let line = raw_line.min(total_lines.saturating_sub(1));
+        let line_char_len = text
+            .split('\n')
+            .nth(line)
+            .map(|l| l.trim_end_matches('\r').chars().count())
+            .unwrap_or(0);
+        (text, line, raw_col.min(line_char_len), total_lines)
+    }
+
+    /// 将 WYSIWYG 叶子地址与显示字节偏移映射为 `to_markdown()` 源码中的 0-based `(line, col)`，
+    /// 以及源码总行数，供切入源码模式时精准定位到当前编辑/阅读行。
+    #[cfg(test)]
+    pub fn source_position_for_leaf(&self, addr: LeafAddr, disp_offset: usize) -> (usize, usize, usize) {
+        let (_, line, col, total) = self.emit_with_source_position(addr, disp_offset);
+        (line, col, total)
+    }
+
+    /// 将源码中的 0-based 行号反查为最接近的文档块索引（供源码模式切回 WYSIWYG 时精准回到同一位置）。
+    pub fn block_index_for_source_line(&self, target_line: usize) -> usize {
+        if self.blocks.is_empty() {
+            return 0;
+        }
+        let (text, starts) = self.emit();
+        let mut best = 0usize;
+        let mut cur_line = 0usize;
+        let mut prev_byte = 0usize;
+        for (idx, &start_byte) in starts.iter().enumerate() {
+            let clamped = start_byte.min(text.len());
+            if clamped > prev_byte {
+                cur_line += text[prev_byte..clamped].matches('\n').count();
+                prev_byte = clamped;
+            }
+            if cur_line <= target_line {
+                best = idx;
+            } else {
+                break;
+            }
+        }
+        best.min(self.blocks.len() - 1)
+    }
+
     /// 更新编辑器「默认缩进宽度（2/4）」与「对齐缩进」偏好，影响后续新增或改层的列表序列化。
     pub fn set_indent_prefs(&mut self, spaces: u8, align: bool) {
         self.indent_width = if spaces == 2 { 2 } else { 4 };

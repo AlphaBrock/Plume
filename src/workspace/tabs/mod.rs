@@ -219,19 +219,17 @@ impl MarkdownWorkspace {
         })
     }
 
-    /// 源码模式下以源码为准：收起标签前先把源码同步回文档
+    /// 源码模式下以源码为准：收起标签前先把源码同步回文档（未在源码区编辑过则直接 O(1) 跳过）
     fn sync_source_into_doc(&mut self, cx: &App) {
-        if self.mode == EditorViewMode::Wysiwyg {
+        if self.mode == EditorViewMode::Wysiwyg || !self.source_edited_since_sync {
             return;
         }
         let raw = self.source_editor.read(cx).value().to_string();
-        if raw == self.doc.to_markdown() {
-            return;
-        }
         let was_dirty = self.doc.dirty;
         let rebuilt = RichDoc::from_markdown(&raw, self.doc.file_path.clone());
         self.doc.adopt_content(rebuilt);
         self.doc.dirty = was_dirty;
+        self.source_edited_since_sync = false;
     }
 
     /// 把当前标签的文档和视图状态收进 `tabs[active]`
@@ -264,6 +262,8 @@ impl MarkdownWorkspace {
         self.dragging = false;
         self.close_anchored_overlays();
         self.geometries.borrow_mut().clear();
+        self.source_synced_key = None;
+        self.source_edited_since_sync = false;
         self.block_tops.borrow_mut().clear();
         self.last_math_preview.borrow_mut().clear();
         self.last_mermaid_preview.borrow_mut().clear();
