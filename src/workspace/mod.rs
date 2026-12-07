@@ -383,6 +383,13 @@ pub struct MarkdownWorkspace {
     /// 光标正在正文行内编辑脚注引用 `[^label]` 时绑定的目标脚注定义 `(叶子, 定义块ID, 最近同步的标签)`，
     /// 保证在正文连续一次、二次、多次更新引用值时实时同步目标脚注定义。
     editing_footnote_def: Option<(LeafAddr, u64, String)>,
+    /// 脚注批注带箭头浮层（鼠标悬停或单击脚注胶囊固定）及其悬停防抖状态
+    footnote_popover: Option<FootnotePopoverState>,
+    footnote_popover_hovered: bool,
+    footnote_popover_close_seq: u64,
+    footnote_popover_epoch: u64,
+    /// 鼠标当前是否正悬停在折叠态脚注胶囊上（决定显示手型指针；移至脚注右侧立即恢复输入光标）
+    hovered_footnote_pill: bool,
     /// 行内正在播放的视频块 ID / 源地址，以及展开 HTML 源码编辑的视频块 ID。
     playing_video_id: Option<u64>,
     /// 最近一次因点外部收起的浮层和时间

@@ -396,6 +396,18 @@ pub(super) struct FenceMenuState {
     pub(super) selected: usize,
 }
 
+/// 脚注引用悬停/点击固定批注浮层状态
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FootnotePopoverState {
+    pub(super) leaf_key: u64,
+    pub(super) addr: LeafAddr,
+    /// 脚注原子在叶子显示文本中的字节范围
+    pub(super) range: Range<usize>,
+    pub(super) label: String,
+    /// 单击脚注胶囊后固定展示，直到点外部 / Esc / 滚动关闭
+    pub(super) pinned: bool,
+}
+
 /// 侧边栏顶栏与编辑器文档标签栏的统一高度（紧凑 35px = 34px 内容区 + 1px 底部分隔线，左右齐平）。
 pub(super) const PANEL_HEADER_HEIGHT: f32 = 35.0;
 

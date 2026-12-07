@@ -271,6 +271,13 @@ pub fn parse_alert_blockquote_source(raw: &str) -> Option<(AlertKind, String, St
 // 2. 行内原子渲染插件（上标、下标、脚注编号、行内公式、图片加载/失败骨架占位）
 // ============================================================================
 
+/// 脚注引用胶囊的强类型参数（供行内原子渲染稳定 ID 与悬停交互）。
+#[derive(Clone, Debug)]
+pub struct FootnoteRefSpec {
+    pub shown: String,
+    pub id_seed: u64,
+}
+
 /// 图片加载中/失败占位符的强类型参数（供 Markdown 行内原子与 HTML 块图片复用同一套 shadcn/ui 视觉）。
 #[derive(Clone, Debug)]
 pub struct ImagePlaceholderSpec {
@@ -482,14 +489,21 @@ impl MarkdownPlugin for InlineAtomPlugin {
         let theme = cx.theme();
         match self.name {
             FOOTNOTE_REF_NODE => {
-                // 脚注引用胶囊上标：淡主题底色 + 细描边 + 轻微上抬，与正文及普通上标明显区分
+                // 脚注引用胶囊上标：淡主题底色 + 细描边 + 轻微上抬；悬停时显示手型指针并提亮描边，右侧恢复输入光标
+                let spec = node.data::<FootnoteRefSpec>();
+                let shown = spec.map_or(text.as_str(), |s| s.shown.as_str()).to_string();
+                let id_seed = spec.map_or(0, |s| s.id_seed);
                 let pill_font = (size * 0.68).max(px(10.5));
                 let pill_h = pill_font + px(4.);
                 let lift = size * 0.24;
+                let hover_bg = theme.link.opacity(0.22);
+                let hover_border = theme.link.opacity(0.62);
                 let pill = div()
+                    .id(("fn-ref-pill", id_seed))
                     .h(pill_h)
                     .px(px(5.))
-                    .mx(px(1.5))
+                    .ml(px(2.))
+                    .mr(px(1.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -501,7 +515,9 @@ impl MarkdownPlugin for InlineAtomPlugin {
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(pill_font)
                     .text_color(theme.link)
-                    .child(text);
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                    .child(shown);
                 let wrap = div().h(pill_h + lift).child(pill);
                 Some(InlineElement::new(wrap).with_baseline(pill_h + lift))
             }

@@ -478,6 +478,25 @@ fn footnote_repeated_updates_sync_target_and_defs_revision() {
 }
 
 #[test]
+fn footnote_atom_at_matches_only_footnote_atoms_not_adjacent_sup() {
+    let md = "质能方程 x^2^[^1] 后文\n\n[^1]: 说明文本";
+    let doc = RichDoc::from_markdown(md, None);
+    let rt = doc.blocks[0].rich_text().unwrap();
+    let disp = rt.rendered_text();
+    let atom_offsets: Vec<usize> = disp.match_indices('\u{FFFC}').map(|(i, _)| i).collect();
+    assert_eq!(atom_offsets.len(), 2);
+    // 第一个原子是上标 `^2^`，不能误判为脚注
+    assert!(rt.footnote_atom_at(atom_offsets[0]).is_none());
+    // 第二个原子才是脚注 `[^1]`
+    assert_eq!(
+        rt.footnote_atom_at(atom_offsets[1]),
+        Some((atom_offsets[1]..atom_offsets[1] + 3, "1".to_string()))
+    );
+    // 脚注右侧偏移不在原子范围内
+    assert!(rt.footnote_atom_at(atom_offsets[1] + 3).is_none());
+}
+
+#[test]
 fn unicode_case_fold_search_replace_and_block_safety_and_fence_roundtrip() {
     // `İ` (2B -> 3B) 与 `ẞ` (3B -> 2B) 同行长度抵消但内部偏移变化：search/replace_all 不得 panic
     let mut doc = RichDoc::from_markdown("İ foo ẞ bar foo\n", None);

@@ -185,6 +185,19 @@ impl RichText {
         next_word_in_str(&self.view().display, offset)
     }
 
+    /// 指定显示偏移处是否为折叠态脚注引用原子（`Atom::FootnoteRef`），若是则返回 `(原子显示范围, label)`。
+    pub fn footnote_atom_at(&self, offset: usize) -> Option<(Range<usize>, String)> {
+        let v = self.view();
+        for (at, atom) in &v.atoms {
+            if let Atom::FootnoteRef { label, .. } = atom {
+                if offset >= *at && offset < at + ATOM_LEN {
+                    return Some((*at..at + ATOM_LEN, label.clone()));
+                }
+            }
+        }
+        None
+    }
+
     /// 偏移位于脚注引用 `[^label]` 内或紧邻其边界时，返回 `(显示范围, label)`；
     /// 同时兼容尚未存在对应定义的 `[^label]` 与编辑中途临时为空的 `[^]`，用于实时同步目标脚注和显示浮动操作条。
     pub fn footnote_syntax_at(&self, offset: usize) -> Option<(Range<usize>, String)> {
@@ -890,8 +903,12 @@ fn atom_node(
             } else {
                 "?".into()
             };
+            let spec = crate::markdown::style::FootnoteRefSpec {
+                shown: shown.clone(),
+                id_seed,
+            };
             InlineNode::custom(
-                MarkdownNode::new(crate::markdown::style::FOOTNOTE_REF_NODE, shown.clone())
+                MarkdownNode::new(crate::markdown::style::FOOTNOTE_REF_NODE, spec)
                     .text(shown),
             )
         }

@@ -20,6 +20,7 @@ impl MarkdownWorkspace {
         self.editing_code_lang_id = None;
         // 表格行列把手、插入点优先
         if self.table_ui_mouse_down(event, window, cx) {
+            self.dismiss_footnote_popover();
             return;
         }
         let prev_table_sel = self.table_ui.sel.take();
@@ -41,6 +42,7 @@ impl MarkdownWorkspace {
             && !matches!(self.doc.blocks.last(), Some(RichBlock::Paragraph { content, .. }) if content.is_empty())
         {
             drop(geoms);
+            self.dismiss_footnote_popover();
             let new_idx = self.doc.append_trailing_paragraph();
             self.selected_image = None;
             self.place_caret(LeafAddr::Block(new_idx), Caret::new(0), false);
@@ -77,16 +79,17 @@ impl MarkdownWorkspace {
             }
         }
 
-        // 检测内联图片原子点击
+        // 检测内联原子（脚注胶囊 / 图片）点击；与悬停命中保持像素级一致
         let atom_range = geoms.get(&leaf_key).and_then(|g| g.atom_at(event.position));
         drop(geoms);
 
-        if let Some(range) = atom_range {
-            if let Some(rt) = self.doc.leaf_rich_text(addr) {
-                if (event.modifiers.control || event.modifiers.platform)
-                    && let Some((_, fn_label)) = rt.footnote_syntax_at(range.start)
-                {
+        if let Some((fn_leaf_key, fn_addr, fn_range, fn_label)) =
+            self.footnote_atom_hit_at(event.position)
+        {
+            if !fn_label.is_empty() {
+                if event.modifiers.control || event.modifiers.platform {
                     if let Some((def_idx, ..)) = self.doc.find_footnote_def(&fn_label) {
+                        self.dismiss_footnote_popover();
                         let target = LeafAddr::Block(def_idx);
                         self.selected_image = None;
                         self.place_caret(target, Caret::new(0), false);
@@ -95,6 +98,49 @@ impl MarkdownWorkspace {
                         return;
                     }
                 }
+                if event.click_count >= 2 {
+                    self.dismiss_footnote_popover();
+                    let def_id = self.doc.find_footnote_def(&fn_label).map(|(_, id, ..)| id);
+                    self.open_footnote_dialog(def_id, fn_label, window, cx);
+                    cx.notify();
+                    return;
+                }
+                // 单击脚注胶囊：保持胶囊渲染态并固定/切换带箭头批注浮层，
+                // 仅在移至脚注右侧（输入光标区）点击或方向键进入时展开 `[^label]` 输入态。
+                self.selected_image = None;
+                self.dragging = false;
+                let already_pinned = self.footnote_popover.as_ref().is_some_and(|p| {
+                    p.pinned && p.leaf_key == fn_leaf_key && p.range == fn_range
+                });
+                if already_pinned {
+                    self.dismiss_footnote_popover();
+                } else {
+                    let is_same = self.footnote_popover.as_ref().is_some_and(|p| {
+                        p.leaf_key == fn_leaf_key && p.range == fn_range
+                    });
+                    self.footnote_popover_close_seq =
+                        self.footnote_popover_close_seq.wrapping_add(1);
+                    if !is_same {
+                        self.footnote_popover_epoch =
+                            self.footnote_popover_epoch.wrapping_add(1);
+                    }
+                    self.footnote_popover = Some(FootnotePopoverState {
+                        leaf_key: fn_leaf_key,
+                        addr: fn_addr,
+                        range: fn_range,
+                        label: fn_label,
+                        pinned: true,
+                    });
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        self.dismiss_footnote_popover();
+
+        if let Some(range) = atom_range {
+            if let Some(rt) = self.doc.leaf_rich_text(addr) {
                 if let Some((piece_idx, alt, url)) = rt.image_at(range.start) {
                     let alt_s = alt.to_string();
                     let url_s = url.to_string();
@@ -170,7 +216,7 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn on_wysiwyg_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.block_drag_move(event, cx) || self.table_ui_mouse_move(event, cx) {
@@ -178,6 +224,9 @@ impl MarkdownWorkspace {
         }
         if !self.dragging || event.pressed_button != Some(MouseButton::Left) {
             self.dragging = false;
+            if event.pressed_button.is_none() {
+                self.update_footnote_hover(event.position, window, cx);
+            }
             return;
         }
         // 拖到哪个叶子都行：锚点留在按下的位置，选区可以跨块

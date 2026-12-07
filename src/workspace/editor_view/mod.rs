@@ -71,18 +71,6 @@ impl MarkdownWorkspace {
             Some((addr.block_index(), addr, range, url))
         });
 
-        // 检测当前光标是否位于正文中的脚注引用 `[^label]` 内（渲染浮动脚注预览与跳转条）
-        let active_footnote_info = self.cursor_leaf.and_then(|addr| {
-            if let LeafAddr::Block(bi) = addr
-                && matches!(self.doc.blocks.get(bi), Some(RichBlock::FootnoteDef { .. }))
-            {
-                return None;
-            }
-            let rt = self.doc.leaf_rich_text(addr)?;
-            let (_, label) = rt.footnote_syntax_at(self.cursor_head.index)?;
-            (!label.is_empty()).then(|| (addr.block_index(), label))
-        });
-
         // ---- 虚拟化：只画视口上下各一屏以内的块，其余换成量好高度的占位 ----
         // 文本块首次或状态变化时会实测一次；含图片/Mermaid/公式的异步块仅在进入虚拟窗口后才渲染与加载，
         // 避免单张图就绪触发全局 epoch 递增时把整篇文档离屏图片全部唤醒重排。
@@ -116,7 +104,6 @@ impl MarkdownWorkspace {
         let virtual_on = effective_view_h > 1.0 && !virtualization_disabled();
         let epoch = image_cache::refresh_epoch();
         let active_link_block = active_link_info.as_ref().map(|(bi, ..)| *bi);
-        let active_footnote_block = active_footnote_info.as_ref().map(|(bi, _)| *bi);
         let anchor_block = self.anchor_leaf.map(LeafAddr::block_index);
         let selected_image_block = self.selected_image.map(|(addr, _)| addr.block_index());
         let block_state = |idx: usize, id: u64| -> [bool; 8] {
@@ -133,7 +120,7 @@ impl MarkdownWorkspace {
                 selected_image_block == Some(idx),
                 self.collapsed_code_blocks.contains(&id),
                 active_link_block == Some(idx),
-                active_footnote_block == Some(idx),
+                false,
             ]
         };
         let col_max_w_f32 = if self.prefs.wide_paper { 1100.0 } else { 820.0 };
@@ -610,7 +597,7 @@ impl MarkdownWorkspace {
                     rendered
                 });
 
-            item_box = self.attach_block_inline_bars(item_box, idx, block_id, &active_link_info, &active_footnote_info, pal, locale, cx);
+            item_box = self.attach_block_inline_bars(item_box, idx, block_id, &active_link_info, pal, locale, cx);
             if let Some(glow) = self.block_glow_overlay(block, dark) {
                 item_box = item_box.child(glow);
             }
@@ -1015,6 +1002,7 @@ impl MarkdownWorkspace {
 
         let selection_bar = self.render_selection_floating_bar(cx);
         let table_bar = self.render_table_floating_bar(cx);
+        let footnote_popover = self.render_footnote_popover(pal, cx);
         let slash_overlay = self.render_slash_overlay(pal, cx);
         let fence_overlay = self.render_fence_overlay(pal, cx);
         let block_menu_overlay = self.render_block_menu_overlay(pal, cx);
@@ -1030,10 +1018,19 @@ impl MarkdownWorkspace {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .map(|d| match self.block_drag_cursor().or_else(|| self.table_ui_cursor()) {
+            .map(|d| match self
+                .block_drag_cursor()
+                .or_else(|| self.table_ui_cursor())
+                .or_else(|| self.footnote_hover_cursor())
+            {
                 Some(style) => d.cursor(style),
                 None => d.cursor_text(),
             })
+            .on_hover(cx.listener(|this, hovering: &bool, window, cx| {
+                if !*hovering {
+                    this.on_editor_scroll_hover_leave(window, cx);
+                }
+            }))
             .flex()
             .flex_col()
             .on_prepaint(move |bounds, _, _| {
@@ -1073,6 +1070,7 @@ impl MarkdownWorkspace {
             .child(scroll_area)
             .when_some(selection_bar, |d, bar| d.child(bar))
             .when_some(table_bar, |d, bar| d.child(bar))
+            .when_some(footnote_popover, |d, pop| d.child(pop))
             .when_some(slash_overlay, |d, ov| d.child(ov))
             .when_some(fence_overlay, |d, ov| d.child(ov))
             .when_some(block_menu_overlay, |d, ov| d.child(ov))
