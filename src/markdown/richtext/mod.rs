@@ -207,6 +207,13 @@ struct SourceMap {
     trailing: String,
 }
 
+/// `RichDoc::adopt_content` 换下来的旧内容，只用来挪到别处释放。
+pub struct ReplacedContent {
+    _blocks: Vec<RichBlock>,
+    _nest: HashMap<u64, Vec<Ctn>>,
+    _source: SourceMap,
+}
+
 #[derive(Clone, Debug)]
 pub struct RichDoc {
     pub blocks: Vec<RichBlock>,

@@ -229,12 +229,80 @@ impl MarkdownWorkspace {
         if self.mode == EditorViewMode::Wysiwyg || !self.source_edited_since_sync {
             return;
         }
-        let raw = self.source_editor.read(cx).value().to_string();
+        let raw = self.source_editor.read(cx).text().to_string();
         let was_dirty = self.doc.dirty;
         let rebuilt = RichDoc::from_markdown(&raw, self.doc.file_path.clone());
         self.doc.adopt_content(rebuilt);
         self.doc.dirty = was_dirty;
         self.source_edited_since_sync = false;
+    }
+
+    /// 持续打字（一直等不到 350ms 停顿）时，距第一笔未同步编辑或上次采用过期结果
+    /// 已过 max(1s, 2 × 上次解析耗时)，就该强制解析一次，让大纲和统计跟上。
+    pub(in crate::workspace) fn source_parse_due(&self) -> bool {
+        let gap = Duration::from_secs(1).max(self.source_parse_last * 2);
+        self.source_unsynced_since.is_some_and(|t| t.elapsed() >= gap)
+    }
+
+    /// 源码模式在后台线程把源码重新解析成文档（大纲、统计、查找跟着更新）。
+    ///
+    /// 1MB 解析约 0.3s、5MB 要 1s 以上，以前放在 UI 线程上每次停顿都卡这么久。同一时间只跑一个解析：
+    /// 停顿触发（`force == false`）赶上解析在跑时只记一笔，跑完若之后没再输入就立刻用最新源码补一次；
+    /// 持续打字的定时强制触发（`force == true`）赶上解析在跑就直接放弃，不会接力把一个核跑满。
+    ///
+    /// 解析完回到 UI 线程：已切回所见即所得，或文档本身换了/改了（切标签、磁盘重载、替换全部等，
+    /// 看文档缓存键；源码打字不改文档版本）就丢弃。期间又有输入（序号变了）的过期结果照样采用，
+    /// 大纲和统计至少跟到解析开始时的源码，但仍记着源码有未同步的编辑；
+    /// 没有新输入的结果采用后记为已同步，之后切回所见即所得或切标签都不用再同步解析。
+    pub(in crate::workspace) fn start_source_parse(&mut self, force: bool, cx: &mut Context<Self>) {
+        // 已切回所见即所得，或源码已全部同步进文档（补跑请求可能晚于一次已经最新的解析）
+        if self.mode == EditorViewMode::Wysiwyg || !self.source_edited_since_sync {
+            self.source_parse_pending = None;
+            return;
+        }
+        if self.source_parse_running {
+            if !force {
+                self.source_parse_pending = Some(self.source_sync_seq);
+            }
+            return;
+        }
+        self.source_parse_running = true;
+        self.source_parse_pending = None;
+        let seq = self.source_sync_seq;
+        let raw = self.source_editor.read(cx).text().to_string();
+        let path = self.doc.file_path.clone();
+        let doc_key = self.doc_cache_key();
+        let started = Instant::now();
+        cx.spawn(async move |weak, cx| {
+            let rebuilt = cx
+                .background_executor()
+                .spawn(async move { RichDoc::from_markdown(&raw, path) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.source_parse_running = false;
+                this.source_parse_last = started.elapsed();
+                if this.mode != EditorViewMode::Wysiwyg && this.doc_cache_key() == doc_key {
+                    let old = this.doc.adopt_content(rebuilt);
+                    // 旧的整篇块树放到后台线程释放，5MB 文档逐块析构也要几十毫秒
+                    cx.background_executor().spawn(async move { drop(old) }).detach();
+                    if this.source_sync_seq == seq {
+                        this.source_edited_since_sync = false;
+                        this.source_synced_key = Some(this.doc_cache_key());
+                        this.source_unsynced_since = None;
+                    } else {
+                        this.source_unsynced_since = Some(Instant::now());
+                    }
+                    this.refresh_search(cx);
+                    cx.notify();
+                }
+                // 停顿之后没再输入：用户多半停手了，立刻补最后一次同步；
+                // 停顿之后又打了字：那次按键自己的停顿计时器会再来触发，不必在这里接力
+                if this.source_parse_pending.take() == Some(this.source_sync_seq) {
+                    this.start_source_parse(false, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// 把当前标签的文档和视图状态收进 `tabs[active]`

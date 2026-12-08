@@ -33,6 +33,10 @@ const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
 /// 切换源码模式或引擎未加载时一律先用零正则快速词法秒出首帧高亮，再由后台线程无缝升级完整 syntect 高亮。
 const SYNC_PARSE_MAX_BYTES: usize = 4 * 1024;
 const PARSE_DEBOUNCE: Duration = Duration::from_millis(120);
+/// 超过此大小的 Markdown 源码在打字时不再同步做结构高亮：只平移旧结果，停顿后在后台重解析。
+const MD_SYNC_STRUCTURE_MAX_BYTES: usize = 256 * 1024;
+/// 只有这么小的增删才算打字走推迟路径；整篇 `set_value` 等大替换（编辑器同样会合成一个 edit）照旧同步出首帧。
+const MD_DEFER_EDIT_MAX_BYTES: usize = 4 * 1024;
 /// 源码模式高亮结果缓存严格限量：最多保留 2 篇文档、单篇不超过 12,000 区间（峰值 < 580 KB），
 /// 兼顾反复切换源码零阻塞与极低常驻内存。
 const MAX_SOURCE_CACHE_ENTRIES: usize = 2;
@@ -538,6 +542,25 @@ fn shift(highlights: &mut SemanticHighlights, edit: &InputEdit) {
             false
         }
     });
+}
+
+/// 编辑增删了换行时同步平移行分类表，后台重解析完成前整行色带不会错位。
+fn shift_line_kinds(line_kinds: &SourceLineKinds, edit: &InputEdit) {
+    let removed = edit.old_end_position.row.saturating_sub(edit.start_position.row);
+    let added = edit.new_end_position.row.saturating_sub(edit.start_position.row);
+    if removed == added {
+        return;
+    }
+    let mut guard = line_kinds.kinds.borrow_mut();
+    if guard.is_empty() {
+        return;
+    }
+    let kinds = Arc::make_mut(&mut *guard);
+    let at = (edit.start_position.row + 1).min(kinds.len());
+    let end = (at + removed).min(kinds.len());
+    // 新行沿用其后一行的分类：代码块内换行仍是代码底色，标题末尾回车得到普通行
+    let fill = kinds.get(end).copied().unwrap_or(0);
+    kinds.splice(at..end, std::iter::repeat_n(fill, added));
 }
 
 /// 源码编辑器与整行装饰器共享的行分类表（每行 1 字节，Arc 原子替换，零拷贝）。
@@ -1188,34 +1211,58 @@ pub(super) fn parse_markdown_source(text: &str) -> ParsedMarkdownSource {
     }
 }
 
+/// 每个围栏代码块的 `syntect` 结果，按 (语言, 块内容) 的哈希记下，区间相对块起点。
+type FencedBlockCache = Arc<Mutex<HashMap<(u64, u64), Arc<SemanticHighlights>>>>;
+
 /// 仅对 Markdown 文档内部的非纯文本围栏代码块调用 `syntect` 精准上色，
 /// 外部标题/粗体/行内代码/链接等始终保留专属 `md.*` 高亮不被 TextMate 降级覆盖。
+///
+/// 内容没变的代码块直接复用 `cache` 里上次的结果：打一个字只重新上色正在改的那一块，
+/// 不再每次把全篇几百个代码块都过一遍 `syntect`（大文档里那要好几个核跑满）。
+/// 全部命中缓存时连 `SyntaxSet` 都不取，引擎照常空闲释放。
 fn splice_fenced_code_highlights(
     base: SemanticHighlights,
     fenced_blocks: &[(String, Range<usize>)],
     text: &str,
+    cache: &FencedBlockCache,
 ) -> SemanticHighlights {
     if fenced_blocks.is_empty() {
         return base;
     }
-    let syntaxes = global_engine().acquire();
+    let previous = cache.lock().map(|c| c.clone()).unwrap_or_default();
+    let mut current = HashMap::with_capacity(fenced_blocks.len());
+    let mut syntaxes: Option<Arc<SyntaxSet>> = None;
     let mut parsed_blocks: Vec<(Range<usize>, SemanticHighlights)> =
         Vec::with_capacity(fenced_blocks.len());
     for (lang, range) in fenced_blocks {
         let Some(slice) = text.get(range.clone()) else {
             continue;
         };
-        let Some(syntax) = find_syntax(&syntaxes, lang) else {
-            continue;
+        let key = hash_source_key(lang, slice);
+        let spans = match current.get(&key).or_else(|| previous.get(&key)) {
+            Some(hit) => Arc::clone(hit),
+            None => {
+                let set = syntaxes.get_or_insert_with(|| global_engine().acquire());
+                let Some(syntax) = find_syntax(set, lang) else {
+                    // 认不出的语言也记一笔空结果，免得每次按键都重新取引擎再查一遍
+                    current.insert(key, Arc::new(Vec::new()));
+                    continue;
+                };
+                Arc::new(parse_with_syntax(set, syntax, slice))
+            }
         };
-        let mut block_spans = parse_with_syntax(&syntaxes, syntax, slice);
-        for (r, _) in &mut block_spans {
-            r.start += range.start;
-            r.end += range.start;
+        current.insert(key, Arc::clone(&spans));
+        if !spans.is_empty() {
+            let shifted = spans
+                .iter()
+                .map(|(r, name)| (r.start + range.start..r.end + range.start, *name))
+                .collect();
+            parsed_blocks.push((range.clone(), shifted));
         }
-        if !block_spans.is_empty() {
-            parsed_blocks.push((range.clone(), block_spans));
-        }
+    }
+    // 只留当前文档里还在的块，缓存大小跟着文档走
+    if let Ok(mut c) = cache.lock() {
+        *c = current;
     }
     if parsed_blocks.is_empty() {
         return base;
@@ -1264,6 +1311,7 @@ struct ReleasableSyntectHighlighter {
     line_kinds: Option<SourceLineKinds>,
     folds: Rc<RefCell<Vec<FoldRange>>>,
     parse_task: Option<Task<()>>,
+    fenced_cache: FencedBlockCache,
 }
 
 impl ReleasableSyntectHighlighter {
@@ -1274,7 +1322,60 @@ impl ReleasableSyntectHighlighter {
             line_kinds,
             folds: Rc::default(),
             parse_task: None,
+            fenced_cache: FencedBlockCache::default(),
         }
+    }
+}
+
+impl ReleasableSyntectHighlighter {
+    /// 大 Markdown 文档打字：UI 线程只平移已有高亮与行分类（已在 `update` 开头做了高亮平移），
+    /// 复制全文、结构扫描与围栏代码块拼接都放到停顿后的后台任务里。
+    fn defer_markdown_parse(
+        &mut self,
+        edit: &InputEdit,
+        text: &Rope,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        if let Some(lk) = &self.line_kinds {
+            shift_line_kinds(lk, edit);
+        }
+        let rope = text.clone();
+        let language = self.language.clone();
+        let highlights = self.highlights.clone();
+        let line_kinds = self.line_kinds.clone();
+        let fenced_cache = Arc::clone(&self.fenced_cache);
+        // 新按键替换 parse_task 即取消旧任务（防抖期内取消，不会叠起多个整篇解析），旧文本的结果不会落地
+        self.parse_task = Some(cx.spawn_in(window, async move |entity, cx| {
+            cx.background_executor().timer(PARSE_DEBOUNCE).await;
+            let (hl, kinds) = cx
+                .background_executor()
+                .spawn(async move {
+                    let text_str = rope.to_string();
+                    let cache_key = hash_source_key(language.as_ref(), &text_str);
+                    if let Some(hit) = get_cached_source_highlights(cache_key) {
+                        return hit;
+                    }
+                    let parsed = parse_markdown_source(&text_str);
+                    let kinds = Arc::new(parsed.line_kinds);
+                    let hl = Arc::new(splice_fenced_code_highlights(
+                        parsed.highlights,
+                        &parsed.fenced_blocks,
+                        &text_str,
+                        &fenced_cache,
+                    ));
+                    put_cached_source_highlights(cache_key, Arc::clone(&hl), Arc::clone(&kinds));
+                    (hl, kinds)
+                })
+                .await;
+            *highlights.borrow_mut() = hl;
+            if let Some(lk) = &line_kinds {
+                lk.set(kinds);
+            }
+            let _ = entity.update(cx, |_, cx| {
+                cx.notify();
+            });
+        }));
     }
 }
 
@@ -1308,6 +1409,17 @@ impl InputHighlighter for ReleasableSyntectHighlighter {
             return;
         }
 
+        let is_markdown = canonical_lang(self.language.as_ref()) == "markdown";
+        if let Some(edit) = edit.filter(|e| {
+            is_markdown
+                && text.len() > MD_SYNC_STRUCTURE_MAX_BYTES
+                && e.old_end_byte - e.start_byte <= MD_DEFER_EDIT_MAX_BYTES
+                && e.new_end_byte - e.start_byte <= MD_DEFER_EDIT_MAX_BYTES
+        }) {
+            self.defer_markdown_parse(&edit, text, window, cx);
+            return;
+        }
+
         let text_str = text.to_string();
         let cache_key = hash_source_key(self.language.as_ref(), &text_str);
         if let Some((cached_hl, cached_kinds)) = get_cached_source_highlights(cache_key) {
@@ -1326,7 +1438,7 @@ impl InputHighlighter for ReleasableSyntectHighlighter {
 
         // Markdown 源码模式：首帧即刻完成全量结构高亮与行装饰表（< 0.2ms），
         // 仅当存在带语言的围栏代码块时才后台异步升级代码块内部 syntect 高亮。
-        if canonical_lang(self.language.as_ref()) == "markdown" {
+        if is_markdown {
             let parsed_md = parse_markdown_source(&text_str);
             let line_kinds_arc = Arc::new(parsed_md.line_kinds);
             if let Some(lk) = &self.line_kinds {
@@ -1348,6 +1460,7 @@ impl InputHighlighter for ReleasableSyntectHighlighter {
 
             let is_typing = edit.is_some();
             let highlights = self.highlights.clone();
+            let fenced_cache = Arc::clone(&self.fenced_cache);
             self.parse_task = Some(cx.spawn_in(window, async move |entity, cx| {
                 if is_typing {
                     cx.background_executor().timer(PARSE_DEBOUNCE).await;
@@ -1359,6 +1472,7 @@ impl InputHighlighter for ReleasableSyntectHighlighter {
                             base_highlights,
                             &fenced_blocks,
                             &text_str,
+                            &fenced_cache,
                         ));
                         put_cached_source_highlights(cache_key, Arc::clone(&merged), line_kinds_arc);
                         merged
@@ -1504,4 +1618,61 @@ fn brace_fold_ranges(text: &str) -> Vec<FoldRange> {
     ranges.sort_by_key(|range| range.start_line);
     ranges.dedup_by_key(|range| range.start_line);
     ranges
+}
+
+#[cfg(test)]
+mod fenced_cache_tests {
+    use super::*;
+
+    fn row_edit(start: usize, old_end: usize, new_end: usize) -> InputEdit {
+        use gpui_kit::component::input::Point;
+        InputEdit {
+            start_byte: 0,
+            old_end_byte: 0,
+            new_end_byte: 0,
+            start_position: Point::new(start, 3),
+            old_end_position: Point::new(old_end, 0),
+            new_end_position: Point::new(new_end, 0),
+        }
+    }
+
+    fn kinds_after(kinds: &[u8], edit: InputEdit) -> Vec<u8> {
+        let lk = SourceLineKinds::new();
+        lk.set(Arc::new(kinds.to_vec()));
+        shift_line_kinds(&lk, &edit);
+        lk.kinds.borrow().as_ref().clone()
+    }
+
+    #[test]
+    fn line_kinds_follow_inserted_and_removed_rows() {
+        // 第 1 行内回车两次：新增两行，沿用其后一行的分类
+        assert_eq!(kinds_after(&[1, 2, 3, 4], row_edit(1, 1, 3)), vec![1, 2, 3, 3, 3, 4]);
+        // 从第 1 行删到第 3 行：三行并成一行
+        assert_eq!(kinds_after(&[1, 2, 3, 4], row_edit(1, 3, 1)), vec![1, 2]);
+        // 同一行内打字：行数不变，原样保留
+        assert_eq!(kinds_after(&[1, 2, 3], row_edit(1, 1, 1)), vec![1, 2, 3]);
+        // 在最后一行末尾回车：后面没有行可沿用，记为普通行
+        assert_eq!(kinds_after(&[1, 2], row_edit(1, 1, 2)), vec![1, 2, 0]);
+    }
+
+    fn splice(text: &str, cache: &FencedBlockCache) -> SemanticHighlights {
+        let parsed = parse_markdown_source(text);
+        splice_fenced_code_highlights(parsed.highlights, &parsed.fenced_blocks, text, cache)
+    }
+
+    #[test]
+    fn cached_fenced_block_highlights_match_a_fresh_pass() {
+        let doc = "# T\n\n```rust\nfn a() { let x = 1; }\n```\n\ntext\n\n```python\ndef b():\n    return 2\n```\n";
+        let cache = FencedBlockCache::default();
+        let cold = splice(doc, &cache);
+        assert_eq!(cache.lock().unwrap().len(), 2);
+        assert_eq!(splice(doc, &cache), cold, "warm cache must give the same result");
+
+        // 改其中一块：只有那一块的缓存换掉，结果和全新计算一致
+        let edited = doc.replace("return 2", "return 42");
+        let warm = splice(&edited, &cache);
+        assert_eq!(warm, splice(&edited, &FencedBlockCache::default()));
+        assert_eq!(cache.lock().unwrap().len(), 2, "stale entries are dropped");
+        assert_ne!(warm, cold);
+    }
 }

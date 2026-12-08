@@ -678,15 +678,16 @@ impl MarkdownWorkspace {
         } else if !was_wysiwyg && next == EditorViewMode::Wysiwyg {
             let src_line = self.source_editor.read(cx).cursor_position().line as usize;
             if self.source_edited_since_sync {
-                let raw = self.source_editor.read(cx).value().to_string();
+                let raw = self.source_editor.read(cx).text().to_string();
                 let was_dirty = self.doc.dirty;
                 let rebuilt = RichDoc::from_markdown(&raw, self.doc.file_path.clone());
                 self.doc.adopt_content(rebuilt);
                 self.doc.dirty = was_dirty;
-                self.geometries.borrow_mut().clear();
                 self.source_edited_since_sync = false;
                 self.source_synced_key = Some(self.doc_cache_key());
             }
+            // 后台解析可能已把源码采用进文档（此时上面跳过），所见即所得的几何缓存一律作废
+            self.geometries.borrow_mut().clear();
             let target_block = self.doc.block_index_for_source_line(src_line);
             let target_addr = LeafAddr::Block(target_block);
             self.place_caret(target_addr, Caret::new(0), false);

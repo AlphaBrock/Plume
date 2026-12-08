@@ -447,78 +447,71 @@ impl MarkdownWorkspace {
                 }
                 if matches!(event, InputEvent::Change) {
                     let prev_len = this.source_prev_len.get();
-                    let (cur_val, cur_pos) = {
+                    // 只读 Rope 的长度和光标前两个字节：大文档逐键复制全文要好几毫秒，
+                    // 只有单键输入恰好构成 `</` 时才复制光标前的文本去找未闭合标签
+                    let (cur_len, close_tag) = {
                         let ed = this.source_editor.read(cx);
-                        (ed.value().to_string(), ed.cursor())
-                    };
-                    let cur_len = cur_val.len();
-                    this.source_prev_len.set(cur_len);
-
-                    // 源码模式下单键输入 `/` 构成 `</` 时自动补全栈顶未闭合 HTML 标签（如 `font>`）
-                    if cur_len == prev_len.saturating_add(1)
-                        && cur_pos <= cur_val.len()
-                        && cur_val.is_char_boundary(cur_pos)
-                        && let Some(prefix) = cur_val[..cur_pos].strip_suffix("</")
-                        && let Some(tag) =
-                        crate::markdown::html_ast::unclosed_html_tag_for_closing_slash(
-                            prefix,
-                        )
-                    {
-                        let expected = format!("{tag}>");
-                        let after = &cur_val[cur_pos..];
-                        let already_present = after
-                            .as_bytes()
-                            .get(..expected.len())
-                            .is_some_and(|s| s.eq_ignore_ascii_case(expected.as_bytes()));
-                        if !already_present {
-                            this.suppress_sync = true;
-                            this.source_editor.update(cx, |ed, cx| {
-                                ed.insert(expected.clone(), window, cx);
-                            });
-                            this.suppress_sync = false;
-                            this.source_prev_len.set(cur_len + expected.len());
+                        let text = ed.text();
+                        let pos = ed.cursor();
+                        let len = text.len();
+                        let mut close_tag = None;
+                        // 源码模式下单键输入 `/` 构成 `</` 时自动补全栈顶未闭合 HTML 标签（如 `font>`）
+                        if len == prev_len.saturating_add(1)
+                            && (2..=len).contains(&pos)
+                            && text.byte(pos - 2) == b'<'
+                            && text.byte(pos - 1) == b'/'
+                        {
+                            let prefix = text.slice(..pos - 2).to_string();
+                            if let Some(tag) =
+                                crate::markdown::html_ast::unclosed_html_tag_for_closing_slash(
+                                    &prefix,
+                                )
+                            {
+                                let expected = format!("{tag}>");
+                                let already_present = pos + expected.len() <= len
+                                    && expected
+                                        .bytes()
+                                        .enumerate()
+                                        .all(|(k, b)| text.byte(pos + k).eq_ignore_ascii_case(&b));
+                                if !already_present {
+                                    close_tag = Some(expected);
+                                }
+                            }
                         }
+                        (len, close_tag)
+                    };
+                    this.source_prev_len.set(cur_len);
+                    if let Some(expected) = close_tag {
+                        this.suppress_sync = true;
+                        this.source_editor.update(cx, |ed, cx| {
+                            ed.insert(expected.clone(), window, cx);
+                        });
+                        this.suppress_sync = false;
+                        this.source_prev_len.set(cur_len + expected.len());
                     }
 
+                    // 文档本身要等后台解析采用后才变，这里不递增文档版本：
+                    // 否则统计、大纲、块索引等按版本缓存的派生数据会逐键对着旧文档白算一遍
                     this.doc.dirty = true;
-                    this.doc.bump_revision();
+                    if !this.source_edited_since_sync {
+                        this.source_unsynced_since = Some(Instant::now());
+                    }
                     this.source_edited_since_sync = true;
                     this.source_synced_key = None;
                     this.source_sync_seq = this.source_sync_seq.wrapping_add(1);
                     let seq = this.source_sync_seq;
-                    // 350ms 防抖同步到大纲/统计，不再逐键深拷贝整文档撤销快照。
-                    // 整篇重新解析放到后台线程（1MB 约 0.3s，以前在 UI 线程上每次停顿都卡这么久），
-                    // 解析完回到 UI 线程时若期间又有输入（序号变了）、已切回所见即所得，
-                    // 或文档本身换了/改了（切标签、磁盘重载等，看文档缓存键），就丢弃这次结果。
+                    // 停顿 350ms 同步到大纲/统计；一直在打字时按 `source_parse_due` 定时强制解析一次，
+                    // 整篇重新解析在后台线程做，见 `start_source_parse`。
                     cx.spawn(async move |weak, cx| {
                         cx.background_executor()
                             .timer(Duration::from_millis(350))
                             .await;
-                        let Ok(Some((raw, path, doc_key))) = weak.update(cx, |this, cx| {
-                            (this.source_sync_seq == seq && this.mode != EditorViewMode::Wysiwyg).then(|| {
-                                (
-                                    this.source_editor.read(cx).value().to_string(),
-                                    this.doc.file_path.clone(),
-                                    this.doc_cache_key(),
-                                )
-                            })
-                        }) else {
-                            return;
-                        };
-                        let rebuilt = cx
-                            .background_executor()
-                            .spawn(async move { RichDoc::from_markdown(&raw, path) })
-                            .await;
                         let _ = weak.update(cx, |this, cx| {
-                            if this.source_sync_seq != seq
-                                || this.mode == EditorViewMode::Wysiwyg
-                                || this.doc_cache_key() != doc_key
-                            {
-                                return;
+                            if this.source_sync_seq == seq {
+                                this.start_source_parse(false, cx);
+                            } else if this.source_parse_due() {
+                                this.start_source_parse(true, cx);
                             }
-                            this.doc.adopt_content(rebuilt);
-                            this.refresh_search(cx);
-                            cx.notify();
                         });
                     })
                     .detach();
@@ -742,6 +735,10 @@ impl MarkdownWorkspace {
             home_snapshot_dirty: false,
             last_activation_rescan: Cell::new(None),
             source_sync_seq: 0,
+            source_parse_running: false,
+            source_parse_pending: None,
+            source_parse_last: Duration::ZERO,
+            source_unsynced_since: None,
             source_prev_len: Cell::new(0),
             slash_menu: None,
             fence_menu: None,

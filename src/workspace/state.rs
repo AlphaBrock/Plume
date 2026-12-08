@@ -496,7 +496,7 @@ impl MarkdownWorkspace {
 
     pub(super) fn current_markdown(&self, cx: &App) -> String {
         if self.mode != EditorViewMode::Wysiwyg {
-            self.source_editor.read(cx).value().to_string()
+            self.source_editor.read(cx).text().to_string()
         } else {
             self.doc.to_markdown()
         }

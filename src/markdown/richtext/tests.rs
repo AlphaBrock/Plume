@@ -823,3 +823,22 @@ fn fence_in_list_item_becomes_code_block_under_previous_item() {
     let (doc, _) = convert("text\n\nfoo\n", 1, "py", "");
     assert!(matches!(doc.blocks[1], RichBlock::CodeBlock { .. }));
 }
+
+#[test]
+fn stats_cache_hits_across_reparse_with_new_block_ids() {
+    // 源码模式每次重新解析都换一批块 ID：字数统计缓存按不含 ID 的内容指纹存，内容没变就整篇命中
+    let md = "# 标题\n\n第一段 some words\n\n- 列表项\n\n```rust\nfn a() {}\n```\n";
+    let first = RichDoc::from_markdown(md, None);
+    let second = RichDoc::from_markdown(md, None);
+    assert_ne!(first.blocks[0].id(), second.blocks[0].id());
+    for (a, b) in first.blocks.iter().zip(&second.blocks) {
+        assert_eq!(a.content_fingerprint_ignoring_id(), b.content_fingerprint_ignoring_id());
+        assert_ne!(a.content_fingerprint(), b.content_fingerprint());
+    }
+    let mut cache = HashMap::new();
+    let cold = first.stats_with(&mut cache);
+    let entries = cache.len();
+    let warm = second.stats_with(&mut cache);
+    assert_eq!((cold.words, cold.chars, cold.lines), (warm.words, warm.chars, warm.lines));
+    assert_eq!(cache.len(), entries);
+}

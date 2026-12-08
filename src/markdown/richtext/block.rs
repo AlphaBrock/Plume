@@ -228,27 +228,44 @@ impl RichBlock {
     /// 计算块级内容的 128 位确定性指纹（覆盖 `RichBlock::PartialEq` 比较的全部字段，含 `id` 与 `RichText::src()`）。
     /// 用于替代 `BlockOrigin`、`MeasureKey`、`stats_cache` 中的整块深拷贝，大幅降低大文档常驻内存。
     pub fn content_fingerprint(&self) -> u128 {
+        self.fingerprint(true)
+    }
+
+    /// 不含块 ID 的内容指纹：重新解析出的块 ID 全换了，内容相同仍能命中按内容缓存的派生数据（如字数统计）。
+    pub fn content_fingerprint_ignoring_id(&self) -> u128 {
+        self.fingerprint(false)
+    }
+
+    fn fingerprint(&self, with_id: bool) -> u128 {
         let mut h = Hasher128::new();
         match self {
             Self::Frontmatter { id, yaml } => {
                 h.write_u8(0);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_str(yaml);
             }
             Self::Heading { id, level, content } => {
                 h.write_u8(1);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_u8(*level);
                 h.write_text(content);
             }
             Self::Paragraph { id, content } => {
                 h.write_u8(2);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_text(content);
             }
             Self::Blockquote { id, content } => {
                 h.write_u8(3);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_text(content);
             }
             Self::Alert {
@@ -258,7 +275,9 @@ impl RichBlock {
                 content,
             } => {
                 h.write_u8(4);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 let kind_tag = match kind {
                     AlertKind::Note => 0,
                     AlertKind::Tip => 1,
@@ -282,7 +301,9 @@ impl RichBlock {
                 content,
             } => {
                 h.write_u8(5);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_u8(*indent);
                 h.write_text(content);
             }
@@ -293,7 +314,9 @@ impl RichBlock {
                 content,
             } => {
                 h.write_u8(6);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_u8(*indent);
                 h.write_u64(u64::from(*number));
                 h.write_text(content);
@@ -305,14 +328,18 @@ impl RichBlock {
                 content,
             } => {
                 h.write_u8(7);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_u8(*indent);
                 h.write_u8(u8::from(*checked));
                 h.write_text(content);
             }
             Self::CodeBlock { id, lang, code } => {
                 h.write_u8(8);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_str(lang);
                 h.write_str(code);
             }
@@ -323,7 +350,9 @@ impl RichBlock {
                 rows,
             } => {
                 h.write_u8(9);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_u64(alignments.len() as u64);
                 for a in alignments {
                     let a_tag = match a {
@@ -348,32 +377,44 @@ impl RichBlock {
             }
             Self::ThematicBreak { id } => {
                 h.write_u8(10);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
             }
             Self::MathBlock { id, tex } => {
                 h.write_u8(11);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_str(tex);
             }
             Self::HtmlBlock { id, html } => {
                 h.write_u8(12);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_str(html);
             }
             Self::Definition { id, text } => {
                 h.write_u8(13);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_str(text);
             }
             Self::FootnoteDef { id, label, content } => {
                 h.write_u8(14);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
                 h.write_str(label);
                 h.write_text(content);
             }
             Self::Toc { id } => {
                 h.write_u8(15);
-                h.write_u64(*id);
+                if with_id {
+                    h.write_u64(*id);
+                }
             }
         }
         h.finish()

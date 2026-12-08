@@ -343,7 +343,7 @@ pub struct MarkdownWorkspace {
     /// 光标块还没排版、先按块的位置滚过去了；下一帧排版好再精确对齐一次
     reveal_after_render: Cell<bool>,
     /// 字数统计按块 128 位内容指纹缓存及按 `(tab_id, revision)` 命中的 O(1) 文档级快照缓存
-    stats_cache: RefCell<HashMap<u64, (u128, usize, usize)>>,
+    stats_cache: RefCell<HashMap<u128, (usize, usize)>>,
     cached_stats: RefCell<Option<((u64, u64), crate::markdown::DocStats)>>,
     cached_outline: DocCache<Arc<Vec<crate::markdown::OutlineItem>>>,
     cached_display_numbers: DocCache<Arc<HashMap<usize, u32>>>,
@@ -363,6 +363,14 @@ pub struct MarkdownWorkspace {
     last_activation_rescan: Cell<Option<Instant>>,
     /// 源码模式输入防抖序列号（避免逐键全量重解析与推送整文档撤销快照）
     source_sync_seq: u64,
+    /// 源码模式后台整篇解析正在跑（同一时间只跑一个）
+    source_parse_running: bool,
+    /// 后台解析期间赶上一次输入停顿（记下当时的输入序号）：跑完若之后没再输入，立刻用最新源码补一次
+    source_parse_pending: Option<u64>,
+    /// 上一次后台整篇解析的耗时（持续打字时强制解析的间隔按它放大）
+    source_parse_last: Duration,
+    /// 源码里第一笔尚未同步进文档的编辑时间（或上次采用过期结果的时间）
+    source_unsynced_since: Option<Instant>,
     /// 源码模式上次文档字节长度（用于精确识别单键输入 `</` 触发 HTML 闭合标签自动补全）
     source_prev_len: Cell<usize>,
     /// `/` 斜杠命令面板状态。

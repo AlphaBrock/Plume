@@ -536,13 +536,15 @@ impl RichDoc {
     }
 
     /// 源码模式切回所见即所得时用：换上重新解析的内容、容器嵌套和原文划分，保留路径、格式、修改状态与撤销历史。
-    pub fn adopt_content(&mut self, rebuilt: RichDoc) {
-        self.blocks = rebuilt.blocks;
-        self.nest = rebuilt.nest;
-        self.source = rebuilt.source;
+    /// 返回换下来的旧内容，调用方可以挪到别的线程去释放（大文档逐块析构不便宜）。
+    pub fn adopt_content(&mut self, rebuilt: RichDoc) -> ReplacedContent {
+        let blocks = std::mem::replace(&mut self.blocks, rebuilt.blocks);
+        let nest = std::mem::replace(&mut self.nest, rebuilt.nest);
+        let source = std::mem::replace(&mut self.source, rebuilt.source);
         self.revealed = None;
         self.refresh_defs();
         self.bump_revision();
+        ReplacedContent { _blocks: blocks, _nest: nest, _source: source }
     }
 
     /// 同步工作区当前光标位置到文档快照中，确保每次 `push_undo` 与 `undo/redo` 均能精确还原光标所在行与字节偏移。

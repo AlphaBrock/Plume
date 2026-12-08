@@ -342,27 +342,24 @@ impl RichDoc {
             .collect()
     }
 
-    /// 字数统计。每块的结果按 128 位内容指纹缓存在 `cache` 里（块没变就不重算），打字时只重算光标所在块。
-    pub fn stats_with(&self, cache: &mut HashMap<u64, (u128, usize, usize)>) -> DocStats {
+    /// 字数统计。每块的结果按不含块 ID 的 128 位内容指纹缓存在 `cache` 里（块没变就不重算），
+    /// 打字时只重算光标所在块；源码模式重新解析出整篇新块（ID 全换）时，内容没变的块照样命中。
+    pub fn stats_with(&self, cache: &mut HashMap<u128, (usize, usize)>) -> DocStats {
         let mut words = 0usize;
         let mut chars = 0usize;
         for block in &self.blocks {
-            let id = block.id();
-            let fp = block.content_fingerprint();
-            let (w, c) = match cache.get(&id) {
-                Some((cached_fp, w, c)) if *cached_fp == fp => (*w, *c),
-                _ => {
-                    let (w, c) = block_stats(block);
-                    cache.insert(id, (fp, w, c));
-                    (w, c)
-                }
-            };
+            let fp = block.content_fingerprint_ignoring_id();
+            let (w, c) = *cache.entry(fp).or_insert_with(|| block_stats(block));
             words += w;
             chars += c;
         }
         if cache.len() > self.blocks.len() * 2 + 64 {
-            let live: HashSet<u64> = self.blocks.iter().map(RichBlock::id).collect();
-            cache.retain(|id, _| live.contains(id));
+            let live: HashSet<u128> = self
+                .blocks
+                .iter()
+                .map(RichBlock::content_fingerprint_ignoring_id)
+                .collect();
+            cache.retain(|fp, _| live.contains(fp));
         }
         DocStats {
             words,

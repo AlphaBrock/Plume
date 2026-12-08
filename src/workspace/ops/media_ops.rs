@@ -201,7 +201,7 @@ impl MarkdownWorkspace {
             .is_some_and(|t| t.id == tab_id);
         if is_active {
             if self.mode != EditorViewMode::Wysiwyg {
-                let cur = self.source_editor.read(cx).value().to_string();
+                let cur = self.source_editor.read(cx).text().to_string();
                 let angle_needle = format!("(<{old_url}>)");
                 let plain_needle = format!("({old_url})");
                 let replacement = format!("({new_url})");
@@ -265,7 +265,7 @@ impl MarkdownWorkspace {
             let mut out = Vec::new();
             for ix in 0..self.tabs.len() {
                 if ix == self.active_tab && self.mode != EditorViewMode::Wysiwyg {
-                    out.push(self.source_editor.read(cx).value().to_string());
+                    out.push(self.source_editor.read(cx).text().to_string());
                 } else if let Some(path) = self.tabs[ix].lazy_path() {
                     out.push(fs::read_to_string(path).unwrap_or_default());
                 } else {

@@ -22,7 +22,7 @@ impl MarkdownWorkspace {
         });
         if focus_editor {
             if let Some(byte_start) = active_source_hit {
-                let raw = self.source_editor.read(cx).value().to_string();
+                let raw = self.source_editor.read(cx).text().to_string();
                 let pos = clamp_str_boundary(&raw, byte_start);
                 let prefix = &raw[..pos];
                 let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
@@ -211,7 +211,7 @@ impl MarkdownWorkspace {
             }
             n
         } else {
-            let raw = self.source_editor.read(cx).value().to_string();
+            let raw = self.source_editor.read(cx).text().to_string();
             let ranges = {
                 let ed = self.source_editor.read(cx);
                 if ed.search_session().is_active() {
