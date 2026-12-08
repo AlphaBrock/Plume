@@ -205,7 +205,7 @@ impl MarkdownWorkspace {
                     this.last_activation_rescan.set(Some(now));
                     if !this.fs_watcher.is_watching() {
                         this.refresh_workspace_tree(None, cx);
-                    } else if this.show_home && this.home_tab == HomeTab::Recent {
+                    } else if this.show_home && this.home.tab == HomeTab::Recent {
                         this.refresh_home_data(cx);
                     }
                 }
@@ -287,7 +287,7 @@ impl MarkdownWorkspace {
                     let val = state.read(cx).value().trim().to_string();
                     if this.prefs.picgo_path != val {
                         this.prefs.picgo_path = val;
-                        this.clear_picgo_verify_result();
+                        this.home.clear_picgo_verify_result();
                         storage::save_prefs(&this.prefs);
                         cx.notify();
                     }
@@ -677,24 +677,10 @@ impl MarkdownWorkspace {
             prefs,
             mode: EditorViewMode::Wysiwyg,
             show_home,
-            home_tab,
-            home_settings_open: false,
-            settings_page: SettingsPage::General,
-            about_release_notes_open: false,
-            release_notes_selected: Some(0),
-            settings_scroll: ScrollHandle::new(),
-            settings_anim_epoch: 1,
-            update_check: UpdateCheckState::Idle,
+            home: HomeSettingsState::new(home_tab, home_browse_dir),
             picgo_path_input,
             image_custom_path_input,
-            picgo_verify_state: PicGoVerifyState::Idle,
-            picgo_verify_epoch: 0,
-            home_browse_dir,
-            home_snapshot: HomeSnapshot::default(),
             home_search_input,
-            home_search_open: false,
-            home_search_anim_epoch: 1,
-            home_scroll: ScrollHandle::new(),
             sidebar_tab: SidebarTab::Outline,
             folder_root,
             fs_watcher,
@@ -726,7 +712,6 @@ impl MarkdownWorkspace {
             last_math_preview: RefCell::default(),
             last_mermaid_preview: RefCell::default(),
             last_recovery_rev: None,
-            home_snapshot_dirty: false,
             last_activation_rescan: Cell::new(None),
             source: SourceModeState::default(),
             slash_menu: None,
@@ -794,7 +779,6 @@ impl MarkdownWorkspace {
             format_bar_tween: motion::Tween::new(format_bar_initial_h, motion::VIEW_DURATION),
             view_anim_epoch: 1,
             sidebar_tab_anim_epoch: 1,
-            home_tab_anim_epoch: 1,
             slash_anim_epoch: 1,
             block_menu_anim_epoch: 1,
             emoji_anim_epoch: 1,

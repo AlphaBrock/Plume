@@ -567,9 +567,9 @@ impl MarkdownWorkspace {
             OverlayKind::Emoji(_) => self.emoji_picker.take().is_some(),
             OverlayKind::HomeSearch => {
                 let empty = self.home_search_input.read(cx).value().is_empty();
-                let close = self.home_search_open && empty;
+                let close = self.home.search_open && empty;
                 if close {
-                    self.home_search_open = false;
+                    self.home.search_open = false;
                 }
                 close
             }
@@ -616,7 +616,7 @@ impl MarkdownWorkspace {
 
 
     pub(in crate::workspace) fn toggle_home_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.home_search_open {
+        if self.home.search_open {
             self.close_home_search(window, cx);
         } else if !self.just_dismissed(OverlayKind::HomeSearch) {
             self.open_home_search(window, cx);
@@ -624,16 +624,13 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn open_home_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.home_search_open {
-            self.home_search_anim_epoch = self.home_search_anim_epoch.wrapping_add(1);
-        }
-        self.home_search_open = true;
+        self.home.open_search();
         self.home_search_input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
     pub(in crate::workspace) fn close_home_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.home_search_open = false;
+        self.home.search_open = false;
         let has_val = !self.home_search_input.read(cx).value().is_empty();
         if has_val {
             self.home_search_input

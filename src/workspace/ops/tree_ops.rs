@@ -480,11 +480,11 @@ impl MarkdownWorkspace {
             remap(last);
         }
         if let Some(moved) = self
-            .home_browse_dir
+            .home.browse_dir
             .as_deref()
             .and_then(|d| sidebar::remap_moved_path(d, old, new))
         {
-            self.home_browse_dir = Some(moved);
+            self.home.browse_dir = Some(moved);
         }
         storage::save_prefs(&self.prefs);
     }

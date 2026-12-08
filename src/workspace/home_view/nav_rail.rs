@@ -10,7 +10,7 @@ impl MarkdownWorkspace {
         has_active_doc: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.home_settings_open {
+        if self.home.settings_open {
             return self.render_settings_nav_rail(pal, locale, has_active_doc, cx);
         }
 
@@ -44,10 +44,7 @@ impl MarkdownWorkspace {
                     d.hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.home_tab != target {
-                        this.home_tab_anim_epoch = this.home_tab_anim_epoch.wrapping_add(1);
-                    }
-                    this.home_tab = target;
+                    this.home.select_tab(target);
                     this.refresh_home_data(cx);
                     cx.notify();
                 }))
@@ -130,9 +127,9 @@ impl MarkdownWorkspace {
                     .as_ref()
                     .is_some_and(|r| r.to_string_lossy().eq_ignore_ascii_case(&ws_str));
                 let is_at_root = is_active_ws
-                    && self.home_tab == HomeTab::AllDocs
+                    && self.home.tab == HomeTab::AllDocs
                     && self
-                        .home_browse_dir
+                        .home.browse_dir
                         .as_ref()
                         .is_none_or(|b| b == &ws_path);
                 let switch_target = ws_path.clone();
@@ -227,11 +224,11 @@ impl MarkdownWorkspace {
                 );
 
                 if is_active_ws {
-                    for (ix, folder) in self.home_snapshot.folders.iter().take(12).enumerate() {
+                    for (ix, folder) in self.home.snapshot.folders.iter().take(12).enumerate() {
                         let target = folder.path.clone();
                         let ctx_sub = folder.path.clone();
-                        let is_cur = self.home_tab == HomeTab::AllDocs
-                            && self.home_browse_dir.as_ref() == Some(&folder.path);
+                        let is_cur = self.home.tab == HomeTab::AllDocs
+                            && self.home.browse_dir.as_ref() == Some(&folder.path);
                         workspace_nav = workspace_nav.child(
                             h_flex()
                                 .id(("home-side-sub", ws_ix * 100 + ix))
@@ -249,8 +246,8 @@ impl MarkdownWorkspace {
                                 .when(is_cur, |d| d.bg(pal.active_bg))
                                 .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.home_tab = HomeTab::AllDocs;
-                                    this.home_browse_dir = Some(target.clone());
+                                    this.home.tab = HomeTab::AllDocs;
+                                    this.home.browse_dir = Some(target.clone());
                                     this.refresh_home_data(cx);
                                     cx.notify();
                                 }))
@@ -341,8 +338,8 @@ impl MarkdownWorkspace {
                         "home-tab-all",
                         "icons/file-text.svg",
                         locale.text("home_tab_all"),
-                        self.home_snapshot.docs.len(),
-                        self.home_tab == HomeTab::AllDocs,
+                        self.home.snapshot.docs.len(),
+                        self.home.tab == HomeTab::AllDocs,
                         HomeTab::AllDocs,
                         cx,
                     ))
@@ -350,8 +347,8 @@ impl MarkdownWorkspace {
                         "home-tab-recent",
                         "icons/clock.svg",
                         locale.text("home_tab_recent"),
-                        self.home_snapshot.recent_docs.len(),
-                        self.home_tab == HomeTab::Recent,
+                        self.home.snapshot.recent_docs.len(),
+                        self.home.tab == HomeTab::Recent,
                         HomeTab::Recent,
                         cx,
                     )),
@@ -494,7 +491,7 @@ impl MarkdownWorkspace {
                        label: &'static str,
                        page: SettingsPage,
                        cx: &mut Context<Self>| {
-            let active = self.settings_page == page;
+            let active = self.home.settings_page == page;
             h_flex()
                 .id(id)
                 .w_full()
@@ -516,14 +513,8 @@ impl MarkdownWorkspace {
                     d.hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.settings_page != page || this.about_release_notes_open {
-                        if this.settings_page == SettingsPage::Image && page != SettingsPage::Image {
-                            this.clear_picgo_verify_result();
-                        }
-                        this.settings_page = page;
-                        this.about_release_notes_open = false;
-                        this.settings_anim_epoch = this.settings_anim_epoch.wrapping_add(1);
-                        this.settings_scroll.set_offset(point(px(0.), px(0.)));
+                    if this.home.switch_settings_page(page) {
+                        this.home.reset_settings_scroll();
                         cx.notify();
                     }
                 }))

@@ -277,7 +277,7 @@ impl MarkdownWorkspace {
             }
             "escape" => {
                 if self.show_home
-                    && (self.home_search_open || !self.home_search_input.read(cx).value().is_empty())
+                    && (self.home.search_open || !self.home_search_input.read(cx).value().is_empty())
                 {
                     self.close_home_search(window, cx);
                     cx.stop_propagation();
@@ -315,11 +315,9 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
-                if self.show_home && self.home_settings_open {
-                    if self.settings_page == SettingsPage::About && self.about_release_notes_open {
-                        self.about_release_notes_open = false;
-                        self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
-                        self.settings_scroll.set_offset(point(px(0.), px(0.)));
+                if self.show_home && self.home.settings_open {
+                    if self.home.settings_page == SettingsPage::About && self.home.release_notes_open {
+                        self.home.close_release_notes();
                         cx.notify();
                     } else {
                         self.close_settings_page(cx);
@@ -416,7 +414,7 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
-                "f" if self.show_home && !self.home_settings_open => {
+                "f" if self.show_home && !self.home.settings_open => {
                     self.open_home_search(window, cx);
                     cx.stop_propagation();
                     return;

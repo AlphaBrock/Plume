@@ -331,8 +331,8 @@ impl MarkdownWorkspace {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.home_browse_dir = Some(folder.clone());
-                this.home_tab = HomeTab::AllDocs;
+                this.home.browse_dir = Some(folder.clone());
+                this.home.tab = HomeTab::AllDocs;
                 this.tree_scan_gen = this.tree_scan_gen.wrapping_add(1);
                 this.sync_folder_views(folder, entries, nodes, true, cx);
                 if !this.show_home {

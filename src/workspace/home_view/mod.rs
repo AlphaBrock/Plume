@@ -29,9 +29,9 @@ impl MarkdownWorkspace {
                 .and_then(RichBlock::rich_text)
                 .is_some_and(|rt| !rt.is_empty());
 
-        let base_docs: &[HomeDocItem] = match self.home_tab {
-            HomeTab::AllDocs => &self.home_snapshot.docs,
-            HomeTab::Recent => &self.home_snapshot.recent_docs,
+        let base_docs: &[HomeDocItem] = match self.home.tab {
+            HomeTab::AllDocs => &self.home.snapshot.docs,
+            HomeTab::Recent => &self.home.snapshot.recent_docs,
         };
         let mut docs: Vec<HomeDocItem> = base_docs
             .iter()
@@ -65,8 +65,8 @@ impl MarkdownWorkspace {
             }),
         }
 
-        let folders: Vec<HomeFolderItem> = if self.home_tab == HomeTab::AllDocs {
-            self.home_snapshot
+        let folders: Vec<HomeFolderItem> = if self.home.tab == HomeTab::AllDocs {
+            self.home.snapshot
                 .folders
                 .iter()
                 .filter(|f| query.is_empty() || f.name.to_lowercase().contains(&query))
@@ -78,24 +78,24 @@ impl MarkdownWorkspace {
 
         let left_rail = self.render_home_nav_rail(pal, locale, has_active_doc, cx);
         let (content_inner, active_scroll, scroll_id, anim_key): (gpui_kit::Div, &ScrollHandle, &'static str, (&'static str, u64)) =
-            if self.home_settings_open {
+            if self.home.settings_open {
                 (
                     self.render_settings_content(pal, locale, &card_shadow, window, cx),
-                    &self.settings_scroll,
+                    &self.home.settings_scroll,
                     "home-settings-scroll",
-                    ("home-settings-anim", self.settings_anim_epoch),
+                    ("home-settings-anim", self.home.settings_anim_epoch),
                 )
             } else {
                 (
                     self.render_home_doc_area(pal, locale, is_zh, &query, &card_shadow, &folders, docs, cx),
-                    &self.home_scroll,
+                    &self.home.scroll,
                     "home-page-scroll",
-                    ("home-tab-anim", self.home_tab_anim_epoch),
+                    ("home-tab-anim", self.home.tab_anim_epoch),
                 )
             };
 
         // 点击顶栏右侧 🔍 或按下 Ctrl+F 时在主页右上角浮出搜索条（设置页不显示）
-        let home_search_overlay = (!self.home_settings_open && (self.home_search_open || !query.is_empty())).then(|| {
+        let home_search_overlay = (!self.home.settings_open && (self.home.search_open || !query.is_empty())).then(|| {
             let bar = theme::floating_panel(cx)
                 .w(px(292.))
                 .h(px(38.))
@@ -140,7 +140,7 @@ impl MarkdownWorkspace {
                 .right(px(24.))
                 .child(motion::animate_popover(
                     bar,
-                    ("home-search-bar-anim", self.home_search_anim_epoch),
+                    ("home-search-bar-anim", self.home.search_anim_epoch),
                     -6.0,
                 ))
         });

@@ -3,10 +3,12 @@
 
 mod find;
 mod footnote_hover;
+mod home_settings;
 mod source_mode;
 mod zoom;
 
 pub(in crate::workspace) use find::FindState;
 pub(in crate::workspace) use footnote_hover::FootnoteHoverState;
+pub(in crate::workspace) use home_settings::HomeSettingsState;
 pub(in crate::workspace) use source_mode::SourceModeState;
 pub(in crate::workspace) use zoom::ZoomState;

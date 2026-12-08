@@ -170,11 +170,11 @@ impl MarkdownWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        if self.settings_page == SettingsPage::About && self.about_release_notes_open {
+        if self.home.settings_page == SettingsPage::About && self.home.release_notes_open {
             return self.render_settings_release_notes(pal, locale, card_shadow, cx);
         }
 
-        let heading = match self.settings_page {
+        let heading = match self.home.settings_page {
             SettingsPage::General => locale.text("settings_nav_general"),
             SettingsPage::Editor => locale.text("settings_nav_editor"),
             SettingsPage::Image => locale.text("settings_nav_image"),
@@ -183,7 +183,7 @@ impl MarkdownWorkspace {
             SettingsPage::About => locale.text("settings_nav_about"),
         };
 
-        let body: AnyElement = match self.settings_page {
+        let body: AnyElement = match self.home.settings_page {
             SettingsPage::General => {
                 self.render_settings_general(pal, locale, card_shadow, window, cx)
             }

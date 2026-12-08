@@ -23,14 +23,14 @@ impl MarkdownWorkspace {
             .min_w_0()
             .text_size(px(17.))
             .font_weight(FontWeight::SEMIBOLD);
-        if self.home_tab == HomeTab::AllDocs {
+        if self.home.tab == HomeTab::AllDocs {
             if let Some(root) = &self.folder_root {
                 let root_name = root
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(str::to_string)
                     .unwrap_or_else(|| root.to_string_lossy().into_owned());
-                let browse = self.home_browse_dir.as_ref().unwrap_or(root);
+                let browse = self.home.browse_dir.as_ref().unwrap_or(root);
                 let rel_parts: Vec<(String, PathBuf)> = browse
                     .strip_prefix(root)
                     .ok()
@@ -52,7 +52,7 @@ impl MarkdownWorkspace {
                         .py(px(2.))
                         .rounded(px(6.))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.home_browse_dir = Some(root_path.clone());
+                            this.home.browse_dir = Some(root_path.clone());
                             this.refresh_home_data(cx);
                             cx.notify();
                         })),
@@ -64,7 +64,7 @@ impl MarkdownWorkspace {
                             .py(px(2.))
                             .rounded(px(6.))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.home_browse_dir = Some(path.clone());
+                                this.home.browse_dir = Some(path.clone());
                                 this.refresh_home_data(cx);
                                 cx.notify();
                             })),
@@ -125,7 +125,7 @@ impl MarkdownWorkspace {
                         .cursor_pointer()
                         .hover(move |s| s.border_color(pal.accent))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.home_browse_dir = Some(target_path.clone());
+                            this.home.browse_dir = Some(target_path.clone());
                             this.refresh_home_data(cx);
                             cx.notify();
                         }))
@@ -210,7 +210,7 @@ impl MarkdownWorkspace {
         let docs_body: AnyElement = if docs.is_empty() {
             let title_text = if !query.is_empty() {
                 locale.text("home_no_match")
-            } else if self.home_tab == HomeTab::AllDocs && self.folder_root.is_none() {
+            } else if self.home.tab == HomeTab::AllDocs && self.folder_root.is_none() {
                 locale.text("home_empty_folder_title")
             } else {
                 locale.text("home_empty_docs_title")

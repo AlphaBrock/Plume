@@ -25,7 +25,7 @@ use chrome::menu::{
     tool_icon_btn, tool_tip, toolbar_input_box,
 };
 use ops::{block_drag, table_ui};
-use substates::{FindState, FootnoteHoverState, SourceModeState, ZoomState};
+use substates::{FindState, FootnoteHoverState, HomeSettingsState, SourceModeState, ZoomState};
 use tabs::{DocTab, PendingClose};
 use types::*;
 use std::cell::{Cell, RefCell};
@@ -101,7 +101,7 @@ use crate::storage::{
     self, RecoveryData, WorkspacePrefs,
     fileio::{self, FileFormat},
     fs_watch::WorkspaceWatcher,
-    home::{self, HomeDocItem, HomeFolderItem, HomeSnapshot, HomeSort},
+    home::{self, HomeDocItem, HomeFolderItem, HomeSort},
     sidebar::{self, FileEntry, TreeNode, scan_tree_nodes, tree_nodes_to_items},
 };
 use crate::ui::{
@@ -293,26 +293,12 @@ pub struct MarkdownWorkspace {
     mode: EditorViewMode,
     /// `true` 时显示主页文档总览，`false` 显示当前文档编辑器。
     show_home: bool,
-    home_tab: HomeTab,
-    home_settings_open: bool,
-    settings_page: SettingsPage,
-    about_release_notes_open: bool,
-    /// 版本说明详情页当前选中的版本下标（`None` 表示查看全部版本时间线）
-    release_notes_selected: Option<usize>,
-    settings_scroll: ScrollHandle,
-    settings_anim_epoch: u64,
-    update_check: UpdateCheckState,
-    /// 图像设置页：PicGo 路径输入框、自定义复制路径输入框与验证状态
+    /// 主页文档总览与设置中心的页面状态（标签、浏览目录、快照、设置页、检查更新、PicGo 验证）
+    home: HomeSettingsState,
+    /// 图像设置页：PicGo 路径输入框与自定义复制路径输入框
     picgo_path_input: Entity<InputState>,
     image_custom_path_input: Entity<InputState>,
-    picgo_verify_state: PicGoVerifyState,
-    picgo_verify_epoch: u64,
-    home_browse_dir: Option<PathBuf>,
-    home_snapshot: HomeSnapshot,
     home_search_input: Entity<InputState>,
-    home_search_open: bool,
-    home_search_anim_epoch: u64,
-    home_scroll: ScrollHandle,
     sidebar_tab: SidebarTab,
     folder_root: Option<PathBuf>,
     /// 操作系统级工作区目录监听器（Windows `ReadDirectoryChangesW` / Linux `inotify` / macOS `FSEvents`）
@@ -359,8 +345,6 @@ pub struct MarkdownWorkspace {
 
     /// 上一次已写盘的文档版本（WYSIWYG 模式下 O(1) 跳过重复序列化）
     last_recovery_rev: Option<u64>,
-    /// 主页快照是否已过期（在编辑页保存/新建文件时不立即扫盘，切回主页再刷新）
-    home_snapshot_dirty: bool,
     /// 窗口切回时的工作区重扫防抖时间戳
     last_activation_rescan: Cell<Option<Instant>>,
     /// 源码模式的同步与后台解析调度状态（源码编辑器实体见 `source_editor`）
@@ -468,7 +452,6 @@ pub struct MarkdownWorkspace {
     /// 各浮层与视图切换的动效版本计数（仅在打开/切换时递增，避免输入时重复播动画）。
     view_anim_epoch: u64,
     sidebar_tab_anim_epoch: u64,
-    home_tab_anim_epoch: u64,
     slash_anim_epoch: u64,
     block_menu_anim_epoch: u64,
     emoji_anim_epoch: u64,
@@ -769,7 +752,7 @@ impl Render for MarkdownWorkspace {
                 if window.has_active_dialog(cx) {
                     return;
                 }
-                if this.show_home && !this.home_settings_open {
+                if this.show_home && !this.home.settings_open {
                     this.open_home_search(window, cx);
                 } else if !this.show_home {
                     this.open_find_panel(false, window, cx);

@@ -1245,7 +1245,7 @@ impl MarkdownWorkspace {
             maximized,
         });
 
-        let settings_page = match self.settings_page {
+        let settings_page = match self.home.settings_page {
             SettingsPage::General => "general",
             SettingsPage::Editor => "editor",
             SettingsPage::Image => "image",
@@ -1262,7 +1262,7 @@ impl MarkdownWorkspace {
             tabs,
             active_tab: self.active_tab,
             show_home: self.show_home,
-            home_settings_open: self.home_settings_open,
+            home_settings_open: self.home.settings_open,
             settings_page,
             sidebar_open: self.prefs.sidebar_open,
             sidebar_files_tab: self.sidebar_tab == SidebarTab::Files,
@@ -1363,8 +1363,8 @@ impl MarkdownWorkspace {
         }
 
         self.show_home = snap.show_home;
-        self.home_settings_open = snap.home_settings_open;
-        self.settings_page = match snap.settings_page.as_str() {
+        self.home.settings_open = snap.home_settings_open;
+        self.home.settings_page = match snap.settings_page.as_str() {
             "editor" => SettingsPage::Editor,
             "image" => SettingsPage::Image,
             "shortcuts" => SettingsPage::Shortcuts,

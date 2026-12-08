@@ -231,14 +231,14 @@ fn parse_github_release_update(
 impl MarkdownWorkspace {
     pub(super) fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
-            self.update_check,
+            self.home.update_check,
             UpdateCheckState::Checking
                 | UpdateCheckState::Downloading { .. }
                 | UpdateCheckState::Installing { .. }
         ) {
             return;
         }
-        self.update_check = UpdateCheckState::Checking;
+        self.home.update_check = UpdateCheckState::Checking;
         cx.notify();
 
         let current_version = env!("CARGO_PKG_VERSION").to_string();
@@ -268,7 +268,7 @@ impl MarkdownWorkspace {
                     let msg = Self::locale(cx).format("error_notice", "error", err);
                     window.push_notification(Notification::error(msg), cx);
                 }
-                this.update_check = result;
+                this.home.update_check = result;
                 cx.notify();
             });
         })
@@ -283,7 +283,7 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         if matches!(
-            self.update_check,
+            self.home.update_check,
             UpdateCheckState::Downloading { .. } | UpdateCheckState::Installing { .. }
         ) {
             return;
@@ -297,7 +297,7 @@ impl MarkdownWorkspace {
         let sha256_url = info.sha256_asset_url.clone();
         let exe_name = info.exe_asset_name.clone();
 
-        self.update_check = UpdateCheckState::Downloading {
+        self.home.update_check = UpdateCheckState::Downloading {
             version: version.clone(),
             downloaded: 0,
             total: expected_size,
@@ -315,8 +315,8 @@ impl MarkdownWorkspace {
                 }
                 let ok = weak
                     .update(cx, |this, cx| {
-                        if matches!(this.update_check, UpdateCheckState::Downloading { .. }) {
-                            this.update_check = UpdateCheckState::Downloading {
+                        if matches!(this.home.update_check, UpdateCheckState::Downloading { .. }) {
+                            this.home.update_check = UpdateCheckState::Downloading {
                                 version: version_prog.clone(),
                                 downloaded: latest.0,
                                 total: latest.1.or(expected_size),
@@ -398,7 +398,7 @@ impl MarkdownWorkspace {
                     let _ = weak.update_in(cx, |this, window, cx| {
                         let msg = Self::locale(cx).format("error_notice", "error", &err);
                         window.push_notification(Notification::error(msg), cx);
-                        this.update_check = UpdateCheckState::Failed(err);
+                        this.home.update_check = UpdateCheckState::Failed(err);
                         cx.notify();
                     });
                     return;
@@ -407,7 +407,7 @@ impl MarkdownWorkspace {
 
             // 2. 切到 Installing 状态并在主线程捕获全工作区无损热交接快照（含所有未保存草稿）
             let snapshot = match weak.update_in(cx, |this, window, cx| {
-                this.update_check = UpdateCheckState::Installing {
+                this.home.update_check = UpdateCheckState::Installing {
                     version: version.clone(),
                 };
                 cx.notify();
@@ -491,7 +491,7 @@ impl MarkdownWorkspace {
                     let _ = weak.update_in(cx, |this, window, cx| {
                         let msg = Self::locale(cx).format("error_notice", "error", &err);
                         window.push_notification(Notification::error(msg), cx);
-                        this.update_check = UpdateCheckState::Failed(err);
+                        this.home.update_check = UpdateCheckState::Failed(err);
                         cx.notify();
                     });
                 }
@@ -512,7 +512,7 @@ impl MarkdownWorkspace {
         let current_ver = env!("CARGO_PKG_VERSION");
         let releases = parsed_changelog(locale);
         let sel = self
-            .release_notes_selected
+            .home.release_notes_selected
             .filter(|&ix| ix < releases.len());
         let current_badge = locale.text("settings_release_notes_current");
 
@@ -531,9 +531,7 @@ impl MarkdownWorkspace {
             .text_color(pal.text_muted)
             .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.about_release_notes_open = false;
-                this.settings_anim_epoch = this.settings_anim_epoch.wrapping_add(1);
-                this.settings_scroll.set_offset(point(px(0.), px(0.)));
+                this.home.close_release_notes();
                 cx.notify();
             }))
             .child(
@@ -618,8 +616,8 @@ impl MarkdownWorkspace {
                             .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.release_notes_selected != Some(ix) {
-                            this.release_notes_selected = Some(ix);
+                        if this.home.release_notes_selected != Some(ix) {
+                            this.home.release_notes_selected = Some(ix);
                             cx.notify();
                         }
                     }))
@@ -666,8 +664,8 @@ impl MarkdownWorkspace {
                             .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if this.release_notes_selected.is_some() {
-                            this.release_notes_selected = None;
+                        if this.home.release_notes_selected.is_some() {
+                            this.home.release_notes_selected = None;
                             cx.notify();
                         }
                     }))
@@ -950,7 +948,7 @@ impl MarkdownWorkspace {
 
         // 卡片 1：版本更新检查与方案 A 一键热更新（已对接 GitHub Releases API）
         let mut progress_ratio: Option<f32> = None;
-        let (update_title, update_control) = match &self.update_check {
+        let (update_title, update_control) = match &self.home.update_check {
             UpdateCheckState::Idle => (
                 locale.format("settings_update_idle", "version", &version),
                 action_button("set-check-update")
@@ -1124,10 +1122,7 @@ impl MarkdownWorkspace {
                     .outline()
                     .label(locale.text("settings_view_release_notes"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.about_release_notes_open = true;
-                        this.release_notes_selected = Some(0);
-                        this.settings_anim_epoch = this.settings_anim_epoch.wrapping_add(1);
-                        this.settings_scroll.set_offset(point(px(0.), px(0.)));
+                        this.home.open_release_notes();
                         cx.notify();
                     }))
                     .into_any_element(),

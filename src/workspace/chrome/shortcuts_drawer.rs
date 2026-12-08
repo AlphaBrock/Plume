@@ -462,8 +462,8 @@ impl MarkdownWorkspace {
     ) -> Option<AnyElement> {
         if anim_outer_w <= 0.5
             || (self.show_home
-                && self.home_settings_open
-                && self.settings_page == SettingsPage::Shortcuts)
+                && self.home.settings_open
+                && self.home.settings_page == SettingsPage::Shortcuts)
         {
             return None;
         }

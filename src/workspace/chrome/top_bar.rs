@@ -15,11 +15,11 @@ impl MarkdownWorkspace {
     ) -> impl IntoElement {
         let locale = Self::locale(cx);
         let title = if self.show_home {
-            if self.home_settings_open {
+            if self.home.settings_open {
                 locale.text("settings_title").to_string()
             } else {
                 let folder_suffix = self
-                    .home_browse_dir
+                    .home.browse_dir
                     .as_ref()
                     .or(self.folder_root.as_ref())
                     .and_then(|p| p.file_name())
@@ -59,7 +59,7 @@ impl MarkdownWorkspace {
                         .tooltip(locale.text("tip_home"))
                         .child(top_icon("icons/house.svg", pal.text))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if this.show_home && this.home_settings_open {
+                            if this.show_home && this.home.settings_open {
                                 this.close_settings_page(cx);
                             } else {
                                 let next = !this.show_home;
@@ -142,7 +142,7 @@ impl MarkdownWorkspace {
         let more_popover = self.render_more_popover(pal, locale, cx);
 
         // 主页顶栏右侧「视图与排序」整合浮层（设置页不显示）
-        let home_view_popover = (self.show_home && !self.home_settings_open).then(|| {
+        let home_view_popover = (self.show_home && !self.home.settings_open).then(|| {
             let cur_grid = self.prefs.home_grid;
             self.menu_trigger(
                 menu_key("home-view", 0),
@@ -168,7 +168,7 @@ impl MarkdownWorkspace {
         });
 
         let home_search_active =
-            self.home_search_open || !self.home_search_input.read(cx).value().trim().is_empty();
+            self.home.search_open || !self.home_search_input.read(cx).value().trim().is_empty();
 
         // 顶部右侧极简图标按钮：主页为 `+` / `⊞` / `🔍` / `…`，文档页为 `+` / `🔍` / `…`
         let right = h_flex()
@@ -190,7 +190,7 @@ impl MarkdownWorkspace {
                     })),
             )
             .when_some(home_view_popover, |d, pop| d.child(pop))
-            .when(self.show_home && !self.home_settings_open, |d| {
+            .when(self.show_home && !self.home.settings_open, |d| {
                 d.child(
                     Button::new("btn-home-search")
                         .ghost()

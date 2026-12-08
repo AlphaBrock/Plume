@@ -232,7 +232,7 @@ impl MarkdownWorkspace {
                             let s = file.to_string_lossy().into_owned();
                             let _ = this.update_in(cx, |this, window, cx| {
                                 this.prefs.picgo_path = s.clone();
-                                this.picgo_verify_state = PicGoVerifyState::Idle;
+                                this.home.picgo_verify_state = PicGoVerifyState::Idle;
                                 storage::save_prefs(&this.prefs);
                                 this.with_sync_suppressed(|this| {
                                     this.picgo_path_input
@@ -246,7 +246,7 @@ impl MarkdownWorkspace {
             )
             .into_any_element();
 
-        let testing = matches!(self.picgo_verify_state, PicGoVerifyState::Testing);
+        let testing = self.home.picgo_verifying();
         let verify_actions = h_flex()
             .w_full()
             .items_center()
@@ -272,7 +272,7 @@ impl MarkdownWorkspace {
                         locale.text("settings_picgo_verify")
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if matches!(this.picgo_verify_state, PicGoVerifyState::Testing) {
+                        if this.home.picgo_verifying() {
                             return;
                         }
                         let path = this.picgo_path_input.read(cx).value().trim().to_string();
@@ -280,9 +280,7 @@ impl MarkdownWorkspace {
                             this.prefs.picgo_path = path.clone();
                             storage::save_prefs(&this.prefs);
                         }
-                        this.picgo_verify_state = PicGoVerifyState::Testing;
-                        this.picgo_verify_epoch = this.picgo_verify_epoch.wrapping_add(1);
-                        let req_epoch = this.picgo_verify_epoch;
+                        let req_epoch = this.home.begin_picgo_verify();
                         cx.notify();
                         cx.spawn_in(window, async move |weak, cx| {
                             let outcome = cx
@@ -293,15 +291,11 @@ impl MarkdownWorkspace {
                             let is_success = outcome.is_ok();
                             let mut settled_epoch = 0u64;
                             let _ = weak.update_in(cx, |this, _, cx| {
-                                if this.picgo_verify_epoch != req_epoch {
+                                let Some(epoch) = this.home.settle_picgo_verify(req_epoch, outcome)
+                                else {
                                     return;
-                                }
-                                this.picgo_verify_state = match outcome {
-                                    Ok(url) => PicGoVerifyState::Success(url),
-                                    Err(err) => PicGoVerifyState::Failed(err),
                                 };
-                                this.picgo_verify_epoch = this.picgo_verify_epoch.wrapping_add(1);
-                                settled_epoch = this.picgo_verify_epoch;
+                                settled_epoch = epoch;
                                 cx.notify();
                             });
                             // 验证成功提示 8 秒后自动收起，也支持点击右侧 × 或离开当前页立即关闭
@@ -310,13 +304,7 @@ impl MarkdownWorkspace {
                                     .timer(Duration::from_secs(8))
                                     .await;
                                 let _ = weak.update(cx, |this, cx| {
-                                    if this.picgo_verify_epoch == settled_epoch
-                                        && matches!(
-                                            this.picgo_verify_state,
-                                            PicGoVerifyState::Success(_)
-                                        )
-                                    {
-                                        this.picgo_verify_state = PicGoVerifyState::Idle;
+                                    if this.home.expire_picgo_success(settled_epoch) {
                                         cx.notify();
                                     }
                                 });
@@ -381,7 +369,7 @@ impl MarkdownWorkspace {
         ];
 
         let dark = theme::is_dark(cx);
-        match &self.picgo_verify_state {
+        match &self.home.picgo_verify_state {
             PicGoVerifyState::Success(url) => {
                 let (fg, bg) = AlertKind::Tip.colors(dark);
                 let url_s = url.clone();
@@ -429,7 +417,7 @@ impl MarkdownWorkspace {
                                 .compact()
                                 .icon(lucide_icon("icons/x.svg"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_picgo_verify_result();
+                                    this.home.clear_picgo_verify_result();
                                     cx.notify();
                                 })),
                         )
@@ -483,7 +471,7 @@ impl MarkdownWorkspace {
                                 .compact()
                                 .icon(lucide_icon("icons/x.svg"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_picgo_verify_result();
+                                    this.home.clear_picgo_verify_result();
                                     cx.notify();
                                 })),
                         )

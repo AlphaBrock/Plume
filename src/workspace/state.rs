@@ -243,18 +243,18 @@ impl MarkdownWorkspace {
         let target = self
             .folder_root
             .as_deref()
-            .or(self.home_browse_dir.as_deref())
+            .or(self.home.browse_dir.as_deref())
             .or_else(|| self.doc.file_path.as_deref().and_then(Path::parent));
         self.fs_watcher.sync_root(target);
     }
 
     pub(super) fn refresh_home_data(&mut self, cx: &mut Context<Self>) {
-        self.home_snapshot_dirty = false;
-        if self.home_browse_dir.as_ref().is_some_and(|d| !d.is_dir()) {
-            self.home_browse_dir = self.folder_root.clone();
+        self.home.snapshot_dirty = false;
+        if self.home.browse_dir.as_ref().is_some_and(|d| !d.is_dir()) {
+            self.home.browse_dir = self.folder_root.clone();
         }
         let dir = self
-            .home_browse_dir
+            .home.browse_dir
             .clone()
             .or_else(|| self.folder_root.clone());
         let recent = self.prefs.recent_files.clone();
@@ -263,7 +263,7 @@ impl MarkdownWorkspace {
                 .background_spawn(async move { home::scan_home(dir.as_deref(), &recent) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.home_snapshot = snapshot;
+                this.home.snapshot = snapshot;
                 cx.notify();
             });
         })
@@ -275,7 +275,7 @@ impl MarkdownWorkspace {
         if self.show_home {
             self.refresh_home_data(cx);
         } else {
-            self.home_snapshot_dirty = true;
+            self.home.snapshot_dirty = true;
         }
     }
 
@@ -309,8 +309,8 @@ impl MarkdownWorkspace {
         if !folder.is_dir() {
             return;
         }
-        self.home_tab = HomeTab::AllDocs;
-        self.home_browse_dir = Some(folder.clone());
+        self.home.tab = HomeTab::AllDocs;
+        self.home.browse_dir = Some(folder.clone());
         self.prefs.add_workspace(&folder.to_string_lossy());
         self.prefs.last_folder = Some(folder.to_string_lossy().into_owned());
         self.folder_root = Some(folder.clone());
@@ -374,7 +374,7 @@ impl MarkdownWorkspace {
                 self.switch_workspace(next_ws, cx);
             } else {
                 self.folder_root = None;
-                self.home_browse_dir = None;
+                self.home.browse_dir = None;
                 self.sync_workspace_watcher();
                 self.prefs.last_folder = None;
                 self.file_entries.clear();
@@ -403,14 +403,10 @@ impl MarkdownWorkspace {
         }
         self.show_home = open;
         if !open {
-            self.home_settings_open = false;
-            self.about_release_notes_open = false;
-            self.clear_picgo_verify_result();
+            self.home.leave_home();
         }
         if open {
-            if self.home_browse_dir.is_none() {
-                self.home_browse_dir = self.folder_root.clone();
-            }
+            self.home.ensure_browse_dir(self.folder_root.as_ref());
             self.refresh_home_data(cx);
         } else {
             if self.mode == EditorViewMode::Wysiwyg {
@@ -430,50 +426,25 @@ impl MarkdownWorkspace {
     ) {
         self.close_transient_overlays();
         self.cancel_smooth_scroll();
-        self.home_search_open = false;
+        self.home.search_open = false;
         if !self.show_home {
             self.stop_inline_video();
             self.show_home = true;
             self.view_anim_epoch = self.view_anim_epoch.wrapping_add(1);
-            if self.home_browse_dir.is_none() {
-                self.home_browse_dir = self.folder_root.clone();
-            }
+            self.home.ensure_browse_dir(self.folder_root.as_ref());
         }
-        if let Some(target) = page
-            && (self.settings_page != target || self.about_release_notes_open)
-        {
-            if self.settings_page == SettingsPage::Image && target != SettingsPage::Image {
-                self.clear_picgo_verify_result();
-            }
-            self.settings_page = target;
-            self.about_release_notes_open = false;
-            self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
+        if let Some(target) = page {
+            self.home.switch_settings_page(target);
         }
-        if !self.home_settings_open {
-            self.home_settings_open = true;
-            self.about_release_notes_open = false;
-            self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
-        }
+        self.home.ensure_settings_open();
         let _ = window;
         cx.notify();
     }
 
     pub(super) fn close_settings_page(&mut self, cx: &mut Context<Self>) {
-        if self.home_settings_open {
-            self.home_settings_open = false;
-            self.about_release_notes_open = false;
-            self.clear_picgo_verify_result();
-            self.home_tab_anim_epoch = self.home_tab_anim_epoch.wrapping_add(1);
+        if self.home.close_settings() {
             self.refresh_home_data(cx);
             cx.notify();
-        }
-    }
-
-    /// 清除设置中心「图像 -> PicGo 验证」已结束的结果条（验证进行中时不打断）。
-    pub(super) fn clear_picgo_verify_result(&mut self) {
-        if !matches!(self.picgo_verify_state, PicGoVerifyState::Testing) {
-            self.picgo_verify_state = PicGoVerifyState::Idle;
-            self.picgo_verify_epoch = self.picgo_verify_epoch.wrapping_add(1);
         }
     }
 
