@@ -7,7 +7,23 @@
 
 use gpui_kit::{Div, SharedString};
 
-use super::super::*;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use gpui_kit::{
+    Anchor, AnyElement, App, Bounds, Context, Entity, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px,
+};
+use gpui_kit::component::{ActiveTheme, ElementExt, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::*;
+
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::OverlayKind;
 
 pub(in crate::workspace) type MenuAction = Rc<dyn Fn(&mut MarkdownWorkspace, &mut Window, &mut Context<MarkdownWorkspace>)>;
 

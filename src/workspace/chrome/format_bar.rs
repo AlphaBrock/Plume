@@ -1,6 +1,19 @@
 //! WYSIWYG 编辑器居中浮动格式工具栏（`Toolbar` / `ToolbarGroup` + 段落/行内/块级/插入分组）。
 
-use super::super::*;
+use gpui_kit::{
+    Anchor, AnyElement, Context, FontWeight, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled, div, px,
+};
+use gpui_kit::component::{Icon, Sizable, h_flex};
+use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
+
+use crate::markdown::richtext::{InlineFormat, RichBlock, RichDoc};
+use crate::ui::theme::Palette;
+use crate::workspace::chrome::menu::{
+    floating_toolbar, menu_key, tool_cell, tool_divider, tool_icon, tool_icon_btn, tool_tip,
+};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::FORMAT_BAR_HEIGHT;
 
 impl MarkdownWorkspace {
     /// 浮动格式工具栏：相对编辑器居中、分 4 组，外观和 / 菜单同一套。

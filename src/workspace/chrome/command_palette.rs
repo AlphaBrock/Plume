@@ -1,6 +1,25 @@
 //! `Ctrl+P` 全局命令面板：命令检索、快捷键提示、焦点陷阱与命令分发执行。
 
-use super::super::*;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
+    MouseButton, ParentElement, Styled, Window, div, px, rgba,
+};
+use gpui_kit::component::{ActiveTheme, FocusTrapElement, IndexPath, h_flex};
+use gpui_kit::component::command::{Command, CommandGroup, CommandItem};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::prelude::*;
+
+use crate::markdown::style::AlertKind;
+use crate::storage;
+use crate::ui::i18n::Locale;
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{CommandPaletteOverlay, EditorViewMode, PaletteAction, lucide_icon};
 
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -1,6 +1,24 @@
 //! 模态弹窗（通用确认 AlertDialog、表格/链接/网络图片弹窗）与浮层外点关闭防抖。
 
-use super::super::*;
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::{
+    App, Context, Focusable, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
+};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::{ActiveTheme, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::dialog::{DialogDescription, DialogFooter, DialogTitle};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::prelude::*;
+
+use crate::markdown::richtext::{LeafAddr, RichDoc};
+use crate::ui::theme;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{EditorViewMode, OverlayKind, action_button, lucide_icon};
 
 /// 对话框确认回调：返回 true 表示可以关掉对话框
 pub(in crate::workspace) type SubmitFn = Rc<dyn Fn(&mut Window, &mut App) -> bool>;

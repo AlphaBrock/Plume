@@ -43,30 +43,21 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::text::editor_host::{Caret, CaretAffinity, FlowPosition, RenderContext};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
-use gpui_kit::component::dialog::{DialogDescription, DialogFooter, DialogTitle};
-use gpui_kit::component::empty::{
-    Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
-};
+use gpui_kit::component::command::{CommandItem, CommandState};
 use gpui_kit::component::input::{
     Editor, EditorState, Escape as InputEscape, GutterStyle, Input, InputEvent, InputState,
     Position, Replace as InputReplace, Search as InputSearch, Textarea, TextareaState,
 };
-use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::list::ListItem;
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::status_bar::StatusBar;
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
 
-use gpui_kit::component::tree::{TreeEntry, TreeState, tree};
+use gpui_kit::component::tree::TreeState;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, ElementExt, FocusTrapElement, GlobalState, Icon, IndexPath,
+    ActiveTheme, Disableable, ElementExt, Icon,
     Selectable, Sizable, TitleBar, WindowExt, h_flex, v_flex,
 };
 use gpui_kit::{
@@ -76,8 +67,8 @@ use gpui_kit::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, PinchEvent,
     Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement,
     Styled, Subscription, TouchPhase, UTF16Selection, UniformListScrollHandle, WeakEntity, Window,
-    WindowAppearance, WindowBounds, WindowControlArea, WindowOptions, anchored, canvas, deferred,
-    div, img, point, prelude::*, px, rgb, rgba, size, transparent_black, uniform_list,
+    WindowAppearance, WindowBounds, WindowOptions, anchored, canvas, deferred,
+    div, img, point, prelude::*, px, rgb, rgba, size, transparent_black,
 };
 
 use crate::Shell;
@@ -88,7 +79,7 @@ use crate::markdown::{
     emoji, lang,
     richtext::{
         DocPos, HARD_BREAK, IMAGE_ATOM_CHAR, IMAGE_ATOM_LEN, InlineFormat, LeafAddr, RichBlock,
-        RichDoc, RichText, SearchHit, clamp_str_boundary, next_word_in_str, prev_word_in_str,
+        RichDoc, RichText, clamp_str_boundary, next_word_in_str, prev_word_in_str,
         utf8_to_utf16_in, utf16_to_utf8_in, word_range_in,
     },
     style::{self as plugins_md, AlertKind},
@@ -103,7 +94,7 @@ use crate::storage::{
     self, RecoveryData, WorkspacePrefs,
     fileio::{self, FileFormat},
     fs_watch::WorkspaceWatcher,
-    home::{self, HomeSort},
+    home::{self},
     sidebar::{self, FileEntry, TreeNode, scan_tree_nodes, tree_nodes_to_items},
 };
 use crate::ui::{

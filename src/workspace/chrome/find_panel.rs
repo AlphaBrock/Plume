@@ -1,6 +1,24 @@
 //! 统一浮动「查找 / 替换」面板视图、匹配索引刷新、跳转步进与全文替换。
 
-use super::super::*;
+use std::ops::Range;
+
+use gpui_kit::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Styled, Window, div, px,
+};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Disableable, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::input::{Input, Position};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::prelude::*;
+
+use crate::markdown::richtext::{LeafAddr, RichBlock, SearchHit, clamp_str_boundary};
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{EditorViewMode, OverlayKind, lucide_icon};
 
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn close_find_panel(

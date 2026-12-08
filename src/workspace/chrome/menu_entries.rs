@@ -1,6 +1,21 @@
 //! 各处下拉按钮和右键菜单的内容（外观统一由 menu.rs 绘制）。
 
-use super::super::*;
+use std::path::PathBuf;
+
+use gpui_kit::{App, Context, Window, rgb};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::WindowExt;
+use gpui_kit::component::notification::Notification;
+
+use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::markdown::style::AlertKind;
+use crate::platform;
+use crate::storage::home::HomeSort;
+use crate::storage::{self, sidebar};
+use crate::ui::theme;
+use crate::workspace::chrome::menu::MenuEntry;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{SlashKind, TableEdit, mermaid_template_source};
 
 impl MarkdownWorkspace {
     /// 格式栏“段落/标题”下拉，当前块类型打勾。

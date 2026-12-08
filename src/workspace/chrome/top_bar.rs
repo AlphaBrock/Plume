@@ -1,6 +1,19 @@
 //! 顶部透明标题栏（含主页视图/排序与搜索按钮、17px 窗口控制钮）与居中格式工具栏。
 
-use super::super::*;
+use gpui_kit::{
+    Anchor, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px, transparent_black,
+};
+use gpui_kit::component::{ActiveTheme, GlobalState, Icon, Selectable, Sizable, h_flex};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::prelude::*;
+
+use crate::ui::theme::Palette;
+use crate::workspace::chrome::menu::{menu_key, tool_cell, tool_tip};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{EditorViewMode, lucide_icon};
 
 impl MarkdownWorkspace {
     // ---- 顶栏界面渲染 ----

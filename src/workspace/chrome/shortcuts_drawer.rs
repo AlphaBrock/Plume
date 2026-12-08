@@ -3,7 +3,21 @@
 //! - 与左侧边栏统一采用 MicaAlt 圆角浮卡、35px 顶栏基线与平滑宽幅缓动，非模态不阻塞边看边练
 //! - 内置实时搜索过滤（匹配中文/英文名称、快捷键组合与 Markdown 触发语法）与分组键帽展示
 
-use super::super::*;
+use gpui_kit::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Icon, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::prelude::*;
+
+use crate::ui::i18n::Locale;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{PANEL_HEADER_BTN_SIZE, PANEL_HEADER_HEIGHT, SettingsPage};
 
 pub(in crate::workspace) const SHORTCUTS_DRAWER_W: f32 = 324.0;
 

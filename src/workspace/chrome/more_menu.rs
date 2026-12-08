@@ -1,6 +1,24 @@
 //! 顶栏右侧统一 `…` 更多菜单浮层（源码模式/阅读设置/字体调节/导出与常用文档命令）。
 
-use super::super::*;
+use gpui_kit::{
+    Anchor, AnyElement, App, Context, InteractiveElement, IntoElement, Keystroke, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
+};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::prelude::*;
+
+use crate::markdown::style as plugins_md;
+use crate::storage;
+use crate::ui::i18n::Locale;
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{EditorViewMode, PaletteAction, lucide_icon};
 
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn render_more_popover(

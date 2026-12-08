@@ -1,6 +1,33 @@
 //! 侧边栏视图（`TabBar::segmented()` 大纲 / 文件切换、大纲列表与原生 `Tree` 文件树）。
 
-use super::super::*;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gpui_kit::{
+    AnyElement, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window,
+    div, px, uniform_list,
+};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::empty::{
+    Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tree::{TreeEntry, tree};
+use gpui_kit::prelude::*;
+
+use crate::storage::sidebar;
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::chrome::menu::menu_key;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{
+    PANEL_HEADER_BTN_SIZE, PANEL_HEADER_HEIGHT, SidebarTab, action_button, lucide_icon,
+};
 
 /// 拖拽文件树条目移动目录时跟随鼠标的浮层预览卡片。
 struct DraggedTreeEntry {
