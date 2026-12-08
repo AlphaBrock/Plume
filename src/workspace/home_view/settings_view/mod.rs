@@ -2,9 +2,30 @@
 
 use std::sync::{Arc, OnceLock};
 
-use gpui_kit::{BoxShadow, Div, HighlightStyle, RenderImage, StyledText};
+use gpui_kit::{BoxShadow, Div, RenderImage};
 
-use super::super::*;
+use std::path::PathBuf;
+
+use gpui_kit::{
+    Anchor, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::prelude::*;
+
+use crate::markdown::style as plugins_md;
+use crate::media::image_cache;
+use crate::{platform, storage};
+use crate::ui::i18n::Locale;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::chrome::menu::{MenuEntry, menu_key};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{SettingsPage, action_button, lucide_icon};
 
 mod about;
 mod image;

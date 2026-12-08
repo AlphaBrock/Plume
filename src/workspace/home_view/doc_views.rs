@@ -1,6 +1,26 @@
 //! 主页右侧文档内容区（面包屑页头、子文件夹卡片、空状态 `Empty` 与宫格/列表文档视图）。
 
-use super::super::*;
+use std::path::PathBuf;
+
+use gpui_kit::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, StatefulInteractiveElement, Styled, div, px,
+};
+use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
+use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::empty::{
+    Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::prelude::*;
+
+use crate::storage::home::{self, HomeDocItem, HomeFolderItem};
+use crate::ui::i18n::Locale;
+use crate::ui::theme::Palette;
+use crate::workspace::chrome::menu::menu_key;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{HomeTab, action_button, lucide_icon};
 
 impl MarkdownWorkspace {
     #[allow(clippy::too_many_arguments)]

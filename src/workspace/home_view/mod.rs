@@ -4,7 +4,23 @@ mod doc_views;
 mod nav_rail;
 mod settings_view;
 
-use super::*;
+use gpui_kit::{
+    AnyElement, Context, ExternalPaths, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
+};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::*;
+
+use crate::markdown::richtext::RichBlock;
+use crate::storage::home::{HomeDocItem, HomeFolderItem, HomeSort};
+use crate::ui::i18n::Locale;
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{HomeTab, OverlayKind, lucide_icon};
 
 impl MarkdownWorkspace {
     /// 主页文档总览（三层视觉层次：左侧 MicaAlt 玻璃导航栏 → 右侧中性浅灰画布 → 纯白带投影卡片）。

@@ -41,13 +41,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::text::editor_host::{Caret, CaretAffinity, FlowPosition, RenderContext};
-use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::dialog::{DialogDescription, DialogFooter, DialogTitle};
 use gpui_kit::component::empty::{
-    Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+    Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 use gpui_kit::component::input::{
     Editor, EditorState, Escape as InputEscape, GutterStyle, Input, InputEvent, InputState,
@@ -104,7 +103,7 @@ use crate::storage::{
     self, RecoveryData, WorkspacePrefs,
     fileio::{self, FileFormat},
     fs_watch::WorkspaceWatcher,
-    home::{self, HomeDocItem, HomeFolderItem, HomeSort},
+    home::{self, HomeSort},
     sidebar::{self, FileEntry, TreeNode, scan_tree_nodes, tree_nodes_to_items},
 };
 use crate::ui::{

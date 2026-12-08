@@ -1,6 +1,27 @@
 //! 设置页「图片」分组：插入图片时的保存位置、PicGo 上传等。
 
-use super::*;
+use std::time::Duration;
+
+use gpui_kit::{
+    Anchor, AnyElement, BoxShadow, Context, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, PathPromptOptions, StatefulInteractiveElement, Styled, div, px,
+};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::prelude::*;
+
+use crate::markdown::style::AlertKind;
+use crate::storage;
+use crate::ui::i18n::Locale;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::chrome::menu::{MenuEntry, menu_key};
+use crate::workspace::home_view::settings_view::{
+    settings_dropdown_trigger, settings_group, settings_row,
+};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{PicGoVerifyState, action_button, lucide_icon};
 
 impl MarkdownWorkspace {
     pub(super) fn render_settings_image(

@@ -1,6 +1,29 @@
 //! 设置页「关于」：版本信息、检查更新与热更新、内置更新日志的解析与展示。
 
-use super::*;
+use std::ops::Range;
+use std::sync::OnceLock;
+
+use gpui_kit::{
+    AnyElement, BoxShadow, Context, Div, FontWeight, HighlightStyle, Hsla, ImageSource,
+    InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, StyledText,
+    Window, div, img, px, rgb, rgba, transparent_black,
+};
+use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::prelude::*;
+
+use crate::{platform, storage};
+use crate::ui::i18n::Locale;
+use crate::ui::theme::Palette;
+use crate::ui::theme;
+use crate::workspace::home_view::settings_view::{
+    app_logo_image, section_icon_path, settings_row, standalone_card,
+};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{UpdateCheckState, action_button, lucide_icon};
 use crate::platform::updater::{
     ReleaseCheckOutcome, ReleaseUpdateInfo, check_github_release_update,
 };

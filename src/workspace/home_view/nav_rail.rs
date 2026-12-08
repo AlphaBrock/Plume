@@ -1,6 +1,23 @@
 //! 主页左侧 MicaAlt 毛玻璃导航栏（全部文档/最近打开、工作区切换与新建文档操作）。
 
-use super::super::*;
+use std::path::PathBuf;
+
+use gpui_kit::{
+    AnyElement, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, div, px, transparent_black,
+};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::prelude::*;
+
+use crate::ui::i18n::Locale;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::chrome::menu::{menu_key, tool_tip};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{HomeTab, SettingsPage, action_button, lucide_icon};
 
 impl MarkdownWorkspace {
     pub(super) fn render_home_nav_rail(
