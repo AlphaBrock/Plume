@@ -32,10 +32,10 @@ struct ImageLightboxView {
 
 impl Drop for ImageLightboxView {
     fn drop(&mut self) {
-        if self.owns_full_texture {
-            if let Some(img) = self.full_image.take() {
-                image_cache::queue_drop_image(img.render_image.clone());
-            }
+        if self.owns_full_texture
+            && let Some(img) = self.full_image.take()
+        {
+            image_cache::queue_drop_image(img.render_image.clone());
         }
     }
 }

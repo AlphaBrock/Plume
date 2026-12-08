@@ -66,18 +66,16 @@ impl MarkdownWorkspace {
         };
 
         // 检测任务列表复选框点击
-        if let LeafAddr::Block(idx) = addr {
-            if let Some(RichBlock::TaskListItem { checked, .. }) = self.doc.blocks.get(idx) {
-                if let Some(geom) = geoms.get(&leaf_key) {
-                    if event.position.x < geom.bounds().left() {
-                        let next_checked = !*checked;
-                        drop(geoms);
-                        self.doc.set_task_checked(idx, next_checked);
-                        cx.notify();
-                        return;
-                    }
-                }
-            }
+        if let LeafAddr::Block(idx) = addr
+            && let Some(RichBlock::TaskListItem { checked, .. }) = self.doc.blocks.get(idx)
+            && let Some(geom) = geoms.get(&leaf_key)
+            && event.position.x < geom.bounds().left()
+        {
+            let next_checked = !*checked;
+            drop(geoms);
+            self.doc.set_task_checked(idx, next_checked);
+            cx.notify();
+            return;
         }
 
         // 检测内联原子（脚注胶囊 / 图片）点击；与悬停命中保持像素级一致
@@ -86,87 +84,86 @@ impl MarkdownWorkspace {
 
         if let Some((fn_leaf_key, fn_addr, fn_range, fn_label)) =
             self.footnote_atom_hit_at(event.position)
+            && !fn_label.is_empty()
         {
-            if !fn_label.is_empty() {
-                if event.modifiers.control || event.modifiers.platform {
-                    if let Some((def_idx, ..)) = self.doc.find_footnote_def(&fn_label) {
-                        self.dismiss_footnote_popover();
-                        let target = LeafAddr::Block(def_idx);
-                        self.selected_image = None;
-                        self.place_caret(target, Caret::new(0), false);
-                        self.smooth_scroll_to_leaf(target, window, cx);
-                        cx.notify();
-                        return;
-                    }
-                }
-                if event.click_count >= 2 {
-                    self.dismiss_footnote_popover();
-                    let def_id = self.doc.find_footnote_def(&fn_label).map(|(_, id, ..)| id);
-                    self.open_footnote_dialog(def_id, fn_label, window, cx);
-                    cx.notify();
-                    return;
-                }
-                // 单击脚注胶囊：保持胶囊渲染态并固定/切换带箭头批注浮层，
-                // 仅在移至脚注右侧（输入光标区）点击或方向键进入时展开 `[^label]` 输入态。
+            if (event.modifiers.control || event.modifiers.platform)
+                && let Some((def_idx, ..)) = self.doc.find_footnote_def(&fn_label)
+            {
+                self.dismiss_footnote_popover();
+                let target = LeafAddr::Block(def_idx);
                 self.selected_image = None;
-                self.dragging = false;
-                let already_pinned = self.footnote_popover.as_ref().is_some_and(|p| {
-                    p.pinned && p.leaf_key == fn_leaf_key && p.range == fn_range
-                });
-                if already_pinned {
-                    self.dismiss_footnote_popover();
-                } else {
-                    let is_same = self.footnote_popover.as_ref().is_some_and(|p| {
-                        p.leaf_key == fn_leaf_key && p.range == fn_range
-                    });
-                    self.footnote_popover_close_seq =
-                        self.footnote_popover_close_seq.wrapping_add(1);
-                    if !is_same {
-                        self.footnote_popover_epoch =
-                            self.footnote_popover_epoch.wrapping_add(1);
-                    }
-                    self.footnote_popover = Some(FootnotePopoverState {
-                        leaf_key: fn_leaf_key,
-                        addr: fn_addr,
-                        range: fn_range,
-                        label: fn_label,
-                        pinned: true,
-                    });
-                }
+                self.place_caret(target, Caret::new(0), false);
+                self.smooth_scroll_to_leaf(target, window, cx);
                 cx.notify();
                 return;
             }
+            if event.click_count >= 2 {
+                self.dismiss_footnote_popover();
+                let def_id = self.doc.find_footnote_def(&fn_label).map(|(_, id, ..)| id);
+                self.open_footnote_dialog(def_id, fn_label, window, cx);
+                cx.notify();
+                return;
+            }
+            // 单击脚注胶囊：保持胶囊渲染态并固定/切换带箭头批注浮层，
+            // 仅在移至脚注右侧（输入光标区）点击或方向键进入时展开 `[^label]` 输入态。
+            self.selected_image = None;
+            self.dragging = false;
+            let already_pinned = self.footnote_popover.as_ref().is_some_and(|p| {
+                p.pinned && p.leaf_key == fn_leaf_key && p.range == fn_range
+            });
+            if already_pinned {
+                self.dismiss_footnote_popover();
+            } else {
+                let is_same = self.footnote_popover.as_ref().is_some_and(|p| {
+                    p.leaf_key == fn_leaf_key && p.range == fn_range
+                });
+                self.footnote_popover_close_seq =
+                    self.footnote_popover_close_seq.wrapping_add(1);
+                if !is_same {
+                    self.footnote_popover_epoch =
+                        self.footnote_popover_epoch.wrapping_add(1);
+                }
+                self.footnote_popover = Some(FootnotePopoverState {
+                    leaf_key: fn_leaf_key,
+                    addr: fn_addr,
+                    range: fn_range,
+                    label: fn_label,
+                    pinned: true,
+                });
+            }
+            cx.notify();
+            return;
         }
 
         self.dismiss_footnote_popover();
 
         if let Some(range) = atom_range {
-            if let Some(rt) = self.doc.leaf_rich_text(addr) {
-                if let Some((piece_idx, alt, url)) = rt.image_at(range.start) {
-                    let alt_s = alt.to_string();
-                    let url_s = url.to_string();
-                    let zoom_alt = alt_s.clone();
-                    let zoom_url = url_s.clone();
-                    self.selected_image = Some((addr, piece_idx));
-                    self.with_sync_suppressed(|this| {
-                        this.image_alt_input
-                            .update(cx, |s, cx| s.set_value(alt_s, window, cx));
-                        this.image_url_input
-                            .update(cx, |s, cx| s.set_value(url_s, window, cx));
-                    });
-                    self.collapse_expanded_block_keeping_viewport(Some(addr.block_index()));
-                    self.cursor_leaf = Some(addr);
-                    self.anchor_leaf = None;
-                    self.cursor_anchor = range.start;
-                    self.cursor_head = Caret::new(range.end);
-                    self.sync_doc_cursor();
-                    self.reset_caret_blink();
-                    if event.click_count >= 2 {
-                        self.open_image_lightbox(zoom_url, zoom_alt, window, cx);
-                    }
-                    cx.notify();
-                    return;
+            if let Some(rt) = self.doc.leaf_rich_text(addr)
+                && let Some((piece_idx, alt, url)) = rt.image_at(range.start)
+            {
+                let alt_s = alt.to_string();
+                let url_s = url.to_string();
+                let zoom_alt = alt_s.clone();
+                let zoom_url = url_s.clone();
+                self.selected_image = Some((addr, piece_idx));
+                self.with_sync_suppressed(|this| {
+                    this.image_alt_input
+                        .update(cx, |s, cx| s.set_value(alt_s, window, cx));
+                    this.image_url_input
+                        .update(cx, |s, cx| s.set_value(url_s, window, cx));
+                });
+                self.collapse_expanded_block_keeping_viewport(Some(addr.block_index()));
+                self.cursor_leaf = Some(addr);
+                self.anchor_leaf = None;
+                self.cursor_anchor = range.start;
+                self.cursor_head = Caret::new(range.end);
+                self.sync_doc_cursor();
+                self.reset_caret_blink();
+                if event.click_count >= 2 {
+                    self.open_image_lightbox(zoom_url, zoom_alt, window, cx);
                 }
+                cx.notify();
+                return;
             }
         } else {
             self.selected_image = None;
@@ -314,10 +311,10 @@ impl MarkdownWorkspace {
             return;
         };
         let mut range = self.selected_byte_range();
-        if range.is_empty() {
-            if let Some(rt) = self.doc.leaf_rich_text(addr) {
-                range = rt.word_range_at(self.cursor_head.index);
-            }
+        if range.is_empty()
+            && let Some(rt) = self.doc.leaf_rich_text(addr)
+        {
+            range = rt.word_range_at(self.cursor_head.index);
         }
         if range.is_empty() {
             return;
@@ -346,21 +343,19 @@ impl MarkdownWorkspace {
 
     /// 获取当前选中的图片信息（点击图片原子或选区恰好覆盖单张图片时均有效）。
     pub(in crate::workspace) fn selected_image_info(&self) -> Option<(LeafAddr, usize, String, String)> {
-        if let Some((addr, piece_idx)) = self.selected_image {
-            if let Some(rt) = self.doc.leaf_rich_text(addr) {
-                if let Some((alt, url)) = rt.image_by_piece(piece_idx) {
-                    return Some((addr, piece_idx, alt.to_string(), url.to_string()));
-                }
-            }
+        if let Some((addr, piece_idx)) = self.selected_image
+            && let Some(rt) = self.doc.leaf_rich_text(addr)
+            && let Some((alt, url)) = rt.image_by_piece(piece_idx)
+        {
+            return Some((addr, piece_idx, alt.to_string(), url.to_string()));
         }
         let addr = self.cursor_leaf?;
         let range = self.selected_byte_range();
-        if range.len() == IMAGE_ATOM_LEN {
-            if let Some(rt) = self.doc.leaf_rich_text(addr) {
-                if let Some((piece_idx, alt, url)) = rt.image_at(range.start) {
-                    return Some((addr, piece_idx, alt.to_string(), url.to_string()));
-                }
-            }
+        if range.len() == IMAGE_ATOM_LEN
+            && let Some(rt) = self.doc.leaf_rich_text(addr)
+            && let Some((piece_idx, alt, url)) = rt.image_at(range.start)
+        {
+            return Some((addr, piece_idx, alt.to_string(), url.to_string()));
         }
         None
     }
@@ -458,15 +453,15 @@ impl MarkdownWorkspace {
         };
         let range = self.selected_byte_range();
         if range.is_empty() {
-            if as_markdown || self.prefs.copy_cut_line_without_selection {
-                if let Some(blk) = self.doc.blocks.get(self.current_block_index()) {
-                    let text = if as_markdown || self.prefs.copy_markdown_by_default {
-                        blk.to_markdown()
-                    } else {
-                        self.doc.leaf_rendered_text(addr).replace(HARD_BREAK, "\n")
-                    };
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
+            if (as_markdown || self.prefs.copy_cut_line_without_selection)
+                && let Some(blk) = self.doc.blocks.get(self.current_block_index())
+            {
+                let text = if as_markdown || self.prefs.copy_markdown_by_default {
+                    blk.to_markdown()
+                } else {
+                    self.doc.leaf_rendered_text(addr).replace(HARD_BREAK, "\n")
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
             return;
         }
@@ -522,13 +517,13 @@ impl MarkdownWorkspace {
                 self.selected_image = None;
                 self.place_caret(addr, Caret::new(pos), false);
                 cx.notify();
-            } else if let LeafAddr::Block(idx) = addr {
-                if self.doc.blocks.len() > 1 {
-                    let next_idx = self.doc.delete_block(idx);
-                    self.selected_image = None;
-                    self.place_caret(LeafAddr::Block(next_idx), Caret::new(0), false);
-                    cx.notify();
-                }
+            } else if let LeafAddr::Block(idx) = addr
+                && self.doc.blocks.len() > 1
+            {
+                let next_idx = self.doc.delete_block(idx);
+                self.selected_image = None;
+                self.place_caret(LeafAddr::Block(next_idx), Caret::new(0), false);
+                cx.notify();
             }
         }
     }
@@ -621,20 +616,19 @@ impl MarkdownWorkspace {
         let range = self.selected_byte_range();
 
         // 在普通富文本块中粘贴多行 Markdown 时，自动解析结构化块并优雅拼接
-        if normalized.contains('\n') {
-            if let LeafAddr::Block(idx) = addr {
-                if !matches!(
-                    self.doc.blocks.get(idx),
-                    Some(b) if b.raw_text().is_some()
-                ) {
-                    let (new_addr, new_caret) =
-                        self.doc.paste_markdown_blocks(idx, range, &normalized);
-                    self.place_caret(new_addr, Caret::new(new_caret), false);
-                    self.schedule_caret_reveal(window, cx);
-                    cx.notify();
-                    return;
-                }
-            }
+        if normalized.contains('\n')
+            && let LeafAddr::Block(idx) = addr
+            && !matches!(
+            self.doc.blocks.get(idx),
+            Some(b) if b.raw_text().is_some()
+            )
+        {
+            let (new_addr, new_caret) =
+                self.doc.paste_markdown_blocks(idx, range, &normalized);
+            self.place_caret(new_addr, Caret::new(new_caret), false);
+            self.schedule_caret_reveal(window, cx);
+            cx.notify();
+            return;
         }
 
         // 单行含 Markdown / <img> 的文本直接转为富文本插入

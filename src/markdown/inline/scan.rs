@@ -33,22 +33,22 @@ pub(super) fn align(src: &str, base: usize, value: &str, allow_escapes: bool) ->
                 continue;
             }
         }
-        if allow_escapes && sc == '&' && vc != Some('&') {
-            if let Some(semi) = src[i..].find(';').filter(|&s| (2..=32).contains(&s)) {
-                let name = &src[i + 1..i + semi];
-                let looks = name.starts_with('#') || name.chars().all(|c| c.is_ascii_alphanumeric());
-                if looks {
-                    if let Some(vc) = vc {
-                        out.push(Piece {
-                            src: base + i..base + i + semi + 1,
-                            disp: vc.to_string(),
-                            exact: false,
-                        });
-                        i += semi + 1;
-                        k += vc.len_utf8();
-                        continue;
-                    }
-                }
+        if allow_escapes && sc == '&' && vc != Some('&')
+            && let Some(semi) = src[i..].find(';').filter(|&s| (2..=32).contains(&s))
+        {
+            let name = &src[i + 1..i + semi];
+            let looks = name.starts_with('#') || name.chars().all(|c| c.is_ascii_alphanumeric());
+            if looks
+                && let Some(vc) = vc
+            {
+                out.push(Piece {
+                    src: base + i..base + i + semi + 1,
+                    disp: vc.to_string(),
+                    exact: false,
+                });
+                i += semi + 1;
+                k += vc.len_utf8();
+                continue;
             }
         }
         if Some(sc) == vc {
@@ -88,11 +88,11 @@ pub(super) fn align(src: &str, base: usize, value: &str, allow_escapes: bool) ->
         });
         return out;
     }
-    if k < value.len() {
-        if let Some(last) = out.last_mut() {
-            last.disp.push_str(&value[k..]);
-            last.exact = false;
-        }
+    if k < value.len()
+        && let Some(last) = out.last_mut()
+    {
+        last.disp.push_str(&value[k..]);
+        last.exact = false;
     }
     out
 }
@@ -112,56 +112,55 @@ pub(crate) fn find_patterns(disp: &str) -> Vec<Pattern> {
     let b = disp.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'=' && b.get(i + 1) == Some(&b'=') && b.get(i + 2).is_some_and(|c| !c.is_ascii_whitespace() && *c != b'=') {
-            if let Some(rel) = disp[i + 2..].find("==") {
-                let end = i + 2 + rel;
-                let inner = &disp[i + 2..end];
-                if !inner.contains('\n') && !inner.ends_with(char::is_whitespace) {
-                    out.push(Pattern {
-                        kind: Kind::Highlight,
-                        open: i..i + 2,
-                        close: end..end + 2,
-                        emoji: None,
-                    });
-                    i = end + 2;
-                    continue;
-                }
+        if b[i] == b'=' && b.get(i + 1) == Some(&b'=') && b.get(i + 2).is_some_and(|c| !c.is_ascii_whitespace() && *c != b'=')
+            && let Some(rel) = disp[i + 2..].find("==")
+        {
+            let end = i + 2 + rel;
+            let inner = &disp[i + 2..end];
+            if !inner.contains('\n') && !inner.ends_with(char::is_whitespace) {
+                out.push(Pattern {
+                    kind: Kind::Highlight,
+                    open: i..i + 2,
+                    close: end..end + 2,
+                    emoji: None,
+                });
+                i = end + 2;
+                continue;
             }
         }
-        if b[i] == b'^' {
-            if let Some(rel) = disp[i + 1..].find('^') {
-                let end = i + 1 + rel;
-                let inner = &disp[i + 1..end];
-                if !inner.is_empty() && !inner.contains(char::is_whitespace) {
-                    out.push(Pattern {
-                        kind: Kind::Sup,
-                        open: i..i + 1,
-                        close: end..end + 1,
-                        emoji: None,
-                    });
-                    i = end + 1;
-                    continue;
-                }
+        if b[i] == b'^'
+            && let Some(rel) = disp[i + 1..].find('^')
+        {
+            let end = i + 1 + rel;
+            let inner = &disp[i + 1..end];
+            if !inner.is_empty() && !inner.contains(char::is_whitespace) {
+                out.push(Pattern {
+                    kind: Kind::Sup,
+                    open: i..i + 1,
+                    close: end..end + 1,
+                    emoji: None,
+                });
+                i = end + 1;
+                continue;
             }
         }
-        if b[i] == b':' {
-            if let Some(rel) = disp[i + 1..].find(':') {
-                let end = i + 1 + rel;
-                let name = &disp[i + 1..end];
-                if (1..=40).contains(&name.len())
-                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_+-".contains(&c))
-                {
-                    if let Some(emoji) = crate::markdown::emoji::lookup(name) {
-                        out.push(Pattern {
-                            kind: Kind::Emoji,
-                            open: i..i + 1,
-                            close: end..end + 1,
-                            emoji: Some(emoji),
-                        });
-                        i = end + 1;
-                        continue;
-                    }
-                }
+        if b[i] == b':'
+            && let Some(rel) = disp[i + 1..].find(':')
+        {
+            let end = i + 1 + rel;
+            let name = &disp[i + 1..end];
+            if (1..=40).contains(&name.len())
+                && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_+-".contains(&c))
+                && let Some(emoji) = crate::markdown::emoji::lookup(name)
+            {
+                out.push(Pattern {
+                    kind: Kind::Emoji,
+                    open: i..i + 1,
+                    close: end..end + 1,
+                    emoji: Some(emoji),
+                });
+                i = end + 1;
+                continue;
             }
         }
         i += disp[i..].chars().next().map_or(1, char::len_utf8);

@@ -90,10 +90,10 @@ pub fn format_duration(secs: f32) -> String {
 pub fn clear_memory_cache() {
     if let Ok(mut map) = meta_store().lock() {
         for (_, prev) in map.drain() {
-            if let MetaEntry::Ready(meta) = prev {
-                if let Some(poster) = &meta.poster {
-                    image_cache::queue_drop_image(poster.render_image.clone());
-                }
+            if let MetaEntry::Ready(meta) = prev
+                && let Some(poster) = &meta.poster
+            {
+                image_cache::queue_drop_image(poster.render_image.clone());
             }
         }
         map.shrink_to_fit();
@@ -154,18 +154,17 @@ impl VideoMetaPool {
                                 local_path.as_deref(),
                             ));
                             let mut accepted = false;
-                            if let Ok(mut map) = meta_store().lock() {
-                                if map.contains_key(&task.key) {
-                                    accepted = true;
-                                    if let Some(MetaEntry::Ready(prev)) =
-                                        map.insert(task.key, MetaEntry::Ready(meta.clone()))
-                                    {
-                                        if let Some(poster) = &prev.poster {
-                                            image_cache::queue_drop_image(
-                                                poster.render_image.clone(),
-                                            );
-                                        }
-                                    }
+                            if let Ok(mut map) = meta_store().lock()
+                                && map.contains_key(&task.key)
+                            {
+                                accepted = true;
+                                if let Some(MetaEntry::Ready(prev)) =
+                                    map.insert(task.key, MetaEntry::Ready(meta.clone()))
+                                    && let Some(poster) = &prev.poster
+                                {
+                                    image_cache::queue_drop_image(
+                                        poster.render_image.clone(),
+                                    );
                                 }
                             }
                             if !accepted {
@@ -204,10 +203,10 @@ pub fn get_video_meta(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<Vide
         }
         if map.len() >= MAX_MEMORY_METAS {
             for (_, prev) in map.drain() {
-                if let MetaEntry::Ready(meta) = prev {
-                    if let Some(poster) = &meta.poster {
-                        image_cache::queue_drop_image(poster.render_image.clone());
-                    }
+                if let MetaEntry::Ready(meta) = prev
+                    && let Some(poster) = &meta.poster
+                {
+                    image_cache::queue_drop_image(poster.render_image.clone());
                 }
             }
         }
@@ -234,14 +233,14 @@ fn disk_cache_paths(key: &str, mtime_tag: u64) -> Option<(PathBuf, PathBuf)> {
 fn file_mtime_tag(path: &Path) -> u64 {
     std::fs::metadata(path)
         .ok()
-        .and_then(|m| {
+        .map(|m| {
             let len = m.len();
             let secs = m
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
-            Some(secs ^ len.rotate_left(17))
+            secs ^ len.rotate_left(17)
         })
         .unwrap_or(0)
 }
@@ -251,22 +250,21 @@ fn load_or_extract_meta(key: &str, local_path: Option<&Path>) -> VideoMeta {
     let paths = disk_cache_paths(key, mtime_tag);
 
     // 1. 优先命中磁盘封面与元数据缓存
-    if let Some((json_path, png_path)) = &paths {
-        if let Ok(raw_json) = std::fs::read_to_string(json_path) {
-            if let Ok(disk) = serde_json::from_str::<DiskVideoMeta>(&raw_json) {
-                let poster = std::fs::read(png_path)
-                    .ok()
-                    .and_then(|b| image_cache::decode_image_bytes(&b, Some("poster.png")).ok())
-                    .map(Arc::new);
-                if poster.is_some() || disk.duration_secs.is_some() {
-                    return VideoMeta {
-                        poster,
-                        duration_secs: disk.duration_secs,
-                        width: disk.width,
-                        height: disk.height,
-                    };
-                }
-            }
+    if let Some((json_path, png_path)) = &paths
+        && let Ok(raw_json) = std::fs::read_to_string(json_path)
+        && let Ok(disk) = serde_json::from_str::<DiskVideoMeta>(&raw_json)
+    {
+        let poster = std::fs::read(png_path)
+            .ok()
+            .and_then(|b| image_cache::decode_image_bytes(&b, Some("poster.png")).ok())
+            .map(Arc::new);
+        if poster.is_some() || disk.duration_secs.is_some() {
+            return VideoMeta {
+                poster,
+                duration_secs: disk.duration_secs,
+                width: disk.width,
+                height: disk.height,
+            };
         }
     }
 
@@ -294,10 +292,10 @@ fn load_or_extract_meta(key: &str, local_path: Option<&Path>) -> VideoMeta {
         if let Some(bytes) = &png_bytes {
             let _ = std::fs::write(png_path, bytes);
         }
-        if poster.is_some() || disk.duration_secs.is_some() {
-            if let Ok(s) = serde_json::to_string(&disk) {
-                let _ = std::fs::write(json_path, s);
-            }
+        if (poster.is_some() || disk.duration_secs.is_some())
+            && let Ok(s) = serde_json::to_string(&disk)
+        {
+            let _ = std::fs::write(json_path, s);
         }
     }
 

@@ -12,6 +12,9 @@ fn snapshot_block(block: &RichBlock) -> Arc<RichBlock> {
     Arc::new(copy)
 }
 
+/// 一个叶子里要上色的 (字节区间, 颜色) 列表
+type ColorRanges = Vec<(Range<usize>, gpui_kit::Hsla)>;
+
 impl RichDoc {
     pub fn alloc_id(&mut self) -> u64 {
         next_global_block_id()
@@ -190,7 +193,8 @@ impl RichDoc {
         let mut out = String::new();
         let mut starts = Vec::with_capacity(self.blocks.len());
         // (上一块引用, 上一块在原文中的 (序号, 原先是否列表项, 原先容器路径))
-        let mut prev: Option<(&RichBlock, Option<(usize, bool, &[Ctn])>)> = None;
+        type PrevOrigin<'a> = Option<(usize, bool, &'a [Ctn])>;
+        let mut prev: Option<(&RichBlock, PrevOrigin)> = None;
         // 当前这串列表的 (层级, 内容列, 无序标记, 行首空格)：新写的子项每层缩进 4 个空格
         // （夹在上级内容列和内容列 + 3 之间，有序列表下也不会脱离父项或变成代码块），同级沿用上一项的缩进；
         // 无序标记沿用原文或同级上一项的（CommonMark 里换了 - * + 就是另一个列表）
@@ -273,7 +277,7 @@ impl RichDoc {
             let pristine =
                 origin.filter(|o| o.parsed_fp == block.content_fingerprint() && o.nest.as_slice() == path);
             // 测量原文列宽/前导空格前先剥离 `quotes` 层 `> ` 引用前缀，避免引用内嵌套列表缩进被误算成 0 级
-            fn strip_quote_prefixes<'a>(mut r: &'a str, quotes: usize) -> &'a str {
+            fn strip_quote_prefixes(mut r: &str, quotes: usize) -> &str {
                 for _ in 0..quotes {
                     let t = r.trim_start_matches(' ');
                     if let Some(after) = t.strip_prefix('>') {
@@ -590,10 +594,10 @@ impl RichDoc {
     }
 
     pub fn clear_reveal(&mut self) {
-        if let Some(old) = self.revealed.take() {
-            if let Some(rt) = self.leaf_rich_text_mut(old) {
-                rt.set_reveal(None);
-            }
+        if let Some(old) = self.revealed.take()
+            && let Some(rt) = self.leaf_rich_text_mut(old)
+        {
+            rt.set_reveal(None);
         }
     }
 
@@ -611,8 +615,8 @@ impl RichDoc {
         render_flags: &[bool],
         marker_color: gpui_kit::Hsla,
         dimmed_color: gpui_kit::Hsla,
-    ) -> Vec<(u64, Vec<(Range<usize>, gpui_kit::Hsla)>)> {
-        let mut by_key: std::collections::HashMap<u64, Vec<(Range<usize>, gpui_kit::Hsla)>> =
+    ) -> Vec<(u64, ColorRanges)> {
+        let mut by_key: std::collections::HashMap<u64, ColorRanges> =
             std::collections::HashMap::new();
 
         let mut push_rt = |key: u64, rt: &RichText| {
@@ -701,12 +705,11 @@ impl RichDoc {
         let anchor_src = to_src(self, anchor_leaf, anchor);
         let collapsed = anchor_leaf == head_leaf && anchor == head;
         let target = head_leaf.filter(|_| head_src.is_some());
-        if self.revealed != target {
-            if let Some(old) = self.revealed.take() {
-                if let Some(rt) = self.leaf_rich_text_mut(old) {
-                    rt.set_reveal(None);
-                }
-            }
+        if self.revealed != target
+            && let Some(old) = self.revealed.take()
+            && let Some(rt) = self.leaf_rich_text_mut(old)
+        {
+            rt.set_reveal(None);
         }
         if let (Some(leaf), Some(hs)) = (target, head_src) {
             if let Some(rt) = self.leaf_rich_text_mut(leaf) {
@@ -753,10 +756,10 @@ impl RichDoc {
                 .iter()
                 .enumerate()
                 .map(|(idx, cur)| {
-                    if let Some(prev_arc) = prev.blocks.get(idx) {
-                        if **prev_arc == *cur {
-                            return Arc::clone(prev_arc);
-                        }
+                    if let Some(prev_arc) = prev.blocks.get(idx)
+                        && **prev_arc == *cur
+                    {
+                        return Arc::clone(prev_arc);
                     }
                     let index = by_id.get_or_insert_with(|| {
                         prev.blocks
@@ -764,10 +767,10 @@ impl RichDoc {
                             .map(|arc| (arc.id(), arc))
                             .collect()
                     });
-                    if let Some(prev_arc) = index.get(&cur.id()) {
-                        if ***prev_arc == *cur {
-                            return Arc::clone(prev_arc);
-                        }
+                    if let Some(prev_arc) = index.get(&cur.id())
+                        && ***prev_arc == *cur
+                    {
+                        return Arc::clone(prev_arc);
                     }
                     snapshot_block(cur)
                 })

@@ -16,14 +16,14 @@ impl MarkdownWorkspace {
 
     /// 光标所在叶子里被选中的字节范围。跨块选区时只是光标这一端所在叶子的那部分。
     pub(in crate::workspace) fn selected_byte_range(&self) -> Range<usize> {
-        if let (Some(anchor), Some(head)) = (self.anchor_pos(), self.head_pos()) {
-            if anchor.leaf != head.leaf {
-                let len = self.doc.leaf_rendered_text(head.leaf).len();
-                return match self.doc.order_positions(anchor, head) {
-                    Some((start, _)) if start == anchor => 0..head.offset,
-                    _ => head.offset..len,
-                };
-            }
+        if let (Some(anchor), Some(head)) = (self.anchor_pos(), self.head_pos())
+            && anchor.leaf != head.leaf
+        {
+            let len = self.doc.leaf_rendered_text(head.leaf).len();
+            return match self.doc.order_positions(anchor, head) {
+                Some((start, _)) if start == anchor => 0..head.offset,
+                _ => head.offset..len,
+            };
         }
         let a = self.cursor_anchor;
         let b = self.cursor_head.index;
@@ -95,11 +95,11 @@ impl MarkdownWorkspace {
             self.editing_footnote_def = None;
             return;
         };
-        if let LeafAddr::Block(bi) = addr {
-            if matches!(self.doc.blocks.get(bi), Some(RichBlock::FootnoteDef { .. })) {
-                self.editing_footnote_def = None;
-                return;
-            }
+        if let LeafAddr::Block(bi) = addr
+            && matches!(self.doc.blocks.get(bi), Some(RichBlock::FootnoteDef { .. }))
+        {
+            self.editing_footnote_def = None;
+            return;
         }
         let syntax = self
             .doc
@@ -109,35 +109,35 @@ impl MarkdownWorkspace {
             self.editing_footnote_def = None;
             return;
         };
-        if let Some((tracked_addr, def_id, prev_label)) = self.editing_footnote_def.clone() {
-            if tracked_addr == addr {
-                if label.is_empty() {
-                    // 退格清空标签的中间态 `[^]`：保留绑定，等待用户输入新值
-                    return;
-                }
-                if label.eq_ignore_ascii_case(&prev_label) {
-                    return;
-                }
-                if let Some((_, existing_id, existing_exact, _)) = self.doc.find_footnote_def(&label)
-                {
-                    self.editing_footnote_def = Some((addr, existing_id, existing_exact));
-                    return;
-                }
-                if self.doc.footnote_ref_count(&prev_label) == 0
-                    && self.doc.rename_footnote_label_only(def_id, &label)
-                {
-                    self.editing_footnote_def = Some((addr, def_id, label));
-                    return;
-                }
-                self.editing_footnote_def = None;
+        if let Some((tracked_addr, def_id, prev_label)) = self.editing_footnote_def.clone()
+            && tracked_addr == addr
+        {
+            if label.is_empty() {
+                // 退格清空标签的中间态 `[^]`：保留绑定，等待用户输入新值
                 return;
             }
+            if label.eq_ignore_ascii_case(&prev_label) {
+                return;
+            }
+            if let Some((_, existing_id, existing_exact, _)) = self.doc.find_footnote_def(&label)
+            {
+                self.editing_footnote_def = Some((addr, existing_id, existing_exact));
+                return;
+            }
+            if self.doc.footnote_ref_count(&prev_label) == 0
+                && self.doc.rename_footnote_label_only(def_id, &label)
+            {
+                self.editing_footnote_def = Some((addr, def_id, label));
+                return;
+            }
+            self.editing_footnote_def = None;
+            return;
         }
-        if !label.is_empty() {
-            if let Some((_, def_id, exact, _)) = self.doc.find_footnote_def(&label) {
-                self.editing_footnote_def = Some((addr, def_id, exact));
-                return;
-            }
+        if !label.is_empty()
+            && let Some((_, def_id, exact, _)) = self.doc.find_footnote_def(&label)
+        {
+            self.editing_footnote_def = Some((addr, def_id, exact));
+            return;
         }
         self.editing_footnote_def = None;
     }
@@ -562,19 +562,18 @@ impl MarkdownWorkspace {
         let view_bottom = view_top + view_h;
 
         if view_h > 10.0 {
-            if let Some(addr) = self.cursor_leaf {
-                if let Some(key) = self.doc.leaf_key_for(addr) {
-                    if let Some(geom) = self.geometries.borrow().get(&key) {
-                        let caret_y = f32::from(geom.position_for_caret(self.cursor_head).y);
-                        let lh = f32::from(geom.line_height()).max(18.0);
-                        if caret_y + lh >= view_top - 4.0 && caret_y <= view_bottom + 4.0 {
-                            let rel_y = ((caret_y - view_top) / view_h).clamp(0.10, 0.78);
-                            let (md, line, col, total) = self
-                                .doc
-                                .emit_with_source_position(addr, self.cursor_head.index);
-                            return (md, line, col, total, rel_y);
-                        }
-                    }
+            if let Some(addr) = self.cursor_leaf
+                && let Some(key) = self.doc.leaf_key_for(addr)
+                && let Some(geom) = self.geometries.borrow().get(&key)
+            {
+                let caret_y = f32::from(geom.position_for_caret(self.cursor_head).y);
+                let lh = f32::from(geom.line_height()).max(18.0);
+                if caret_y + lh >= view_top - 4.0 && caret_y <= view_bottom + 4.0 {
+                    let rel_y = ((caret_y - view_top) / view_h).clamp(0.10, 0.78);
+                    let (md, line, col, total) = self
+                        .doc
+                        .emit_with_source_position(addr, self.cursor_head.index);
+                    return (md, line, col, total, rel_y);
                 }
             }
 

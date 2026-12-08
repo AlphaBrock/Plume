@@ -343,8 +343,8 @@ pub fn upload_images(picgo_path: &str, image_paths: &[PathBuf]) -> Result<Vec<St
     }
 
     match upload_via_http(image_paths) {
-        HttpUploadOutcome::Uploaded(urls) => return Ok(urls),
-        HttpUploadOutcome::ServerRejected(err) => return Err(err),
+        HttpUploadOutcome::Uploaded(urls) => Ok(urls),
+        HttpUploadOutcome::ServerRejected(err) => Err(err),
         HttpUploadOutcome::Unreachable(http_err) => {
             let exe = if !configured.is_empty() {
                 Some(PathBuf::from(configured))
@@ -375,7 +375,7 @@ pub fn verify_upload(picgo_path: &str) -> Result<String, String> {
         crate::platform::timestamp_slug()
     ));
     fs::write(&tmp, &png).map_err(|e| format!("Failed to write temp image: {e}"))?;
-    let res = upload_images(picgo_path, &[tmp.clone()]);
+    let res = upload_images(picgo_path, std::slice::from_ref(&tmp));
     let _ = fs::remove_file(&tmp);
     res.and_then(|urls| {
         urls.into_iter()

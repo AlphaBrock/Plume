@@ -449,15 +449,15 @@ impl MarkdownWorkspace {
                 self.home_browse_dir = self.folder_root.clone();
             }
         }
-        if let Some(target) = page {
-            if self.settings_page != target || self.about_release_notes_open {
-                if self.settings_page == SettingsPage::Image && target != SettingsPage::Image {
-                    self.clear_picgo_verify_result();
-                }
-                self.settings_page = target;
-                self.about_release_notes_open = false;
-                self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
+        if let Some(target) = page
+            && (self.settings_page != target || self.about_release_notes_open)
+        {
+            if self.settings_page == SettingsPage::Image && target != SettingsPage::Image {
+                self.clear_picgo_verify_result();
             }
+            self.settings_page = target;
+            self.about_release_notes_open = false;
+            self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
         }
         if !self.home_settings_open {
             self.home_settings_open = true;
@@ -528,10 +528,10 @@ impl MarkdownWorkspace {
 
     pub(super) fn doc_stats(&self) -> crate::markdown::DocStats {
         let key = self.doc_cache_key();
-        if let Some((k, stats)) = *self.cached_stats.borrow() {
-            if k == key {
-                return stats;
-            }
+        if let Some((k, stats)) = *self.cached_stats.borrow()
+            && k == key
+        {
+            return stats;
         }
         let stats = self.doc.stats_with(&mut self.stats_cache.borrow_mut());
         *self.cached_stats.borrow_mut() = Some((key, stats));
@@ -540,10 +540,10 @@ impl MarkdownWorkspace {
 
     pub(super) fn doc_outline(&self) -> Arc<Vec<crate::markdown::OutlineItem>> {
         let key = self.doc_cache_key();
-        if let Some((k, ref items)) = *self.cached_outline.borrow() {
-            if k == key {
-                return items.clone();
-            }
+        if let Some((k, ref items)) = *self.cached_outline.borrow()
+            && k == key
+        {
+            return items.clone();
         }
         let items = Arc::new(self.doc.outline());
         *self.cached_outline.borrow_mut() = Some((key, items.clone()));
@@ -587,10 +587,10 @@ impl MarkdownWorkspace {
 
     pub(super) fn doc_display_numbers(&self) -> Arc<HashMap<usize, u32>> {
         let key = self.doc_cache_key();
-        if let Some((k, ref nums)) = *self.cached_display_numbers.borrow() {
-            if k == key {
-                return nums.clone();
-            }
+        if let Some((k, ref nums)) = *self.cached_display_numbers.borrow()
+            && k == key
+        {
+            return nums.clone();
         }
         let nums = Arc::new(self.doc.display_numbers());
         *self.cached_display_numbers.borrow_mut() = Some((key, nums.clone()));

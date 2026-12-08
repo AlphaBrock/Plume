@@ -126,18 +126,18 @@ impl MediaRegistry {
         let is_svg = hint_ext.as_deref() == Some("svg")
             || trimmed.starts_with(b"<svg")
             || (trimmed.starts_with(b"<?xml") && bytes.windows(4).any(|w| w == b"<svg"));
-        if is_svg {
-            if let Ok(svg_str) = std::str::from_utf8(&bytes) {
-                return self.embed_svg_sized(
-                    svg_str,
-                    alt,
-                    effective_max_w,
-                    want_px_w,
-                    want_px_h,
-                    2.0,
-                    alloc_rid,
-                );
-            }
+        if is_svg
+            && let Ok(svg_str) = std::str::from_utf8(&bytes)
+        {
+            return self.embed_svg_sized(
+                svg_str,
+                alt,
+                effective_max_w,
+                want_px_w,
+                want_px_h,
+                2.0,
+                alloc_rid,
+            );
         }
 
         let fmt = image::guess_format(&bytes).ok();
@@ -286,10 +286,13 @@ fn clamp_image_emu(w_px: f64, h_px: f64, max_px_w: f32) -> (i64, i64) {
     (cx.max(9525), cy.max(9525))
 }
 
+/// 读到的图片：(字节, 扩展名提示, 逻辑尺寸提示)
+type LoadedImage = (Vec<u8>, Option<String>, Option<(f32, f32)>);
+
 fn load_image_source(
     raw_src: &str,
     base_dir: Option<&Path>,
-) -> Option<(Vec<u8>, Option<String>, Option<(f32, f32)>)> {
+) -> Option<LoadedImage> {
     let trimmed = raw_src.trim();
     if let Some(rest) = trimmed.strip_prefix("data:") {
         let (meta, payload) = rest.split_once(',')?;
@@ -325,28 +328,26 @@ fn load_image_source(
     // 缓存里那张若按屏幕少解了像素，从磁盘缓存重解一张清晰原图
     if image_cache::get_cached_image(trimmed, base_dir).is_some()
         && let Ok(cached) = image_cache::load_image_full(trimmed, base_dir)
+        && let Ok(png) = cached.to_png()
     {
-        if let Ok(png) = cached.to_png() {
-            return Some((
-                png,
-                Some("png".to_string()),
-                Some((cached.logical_width, cached.logical_height)),
-            ));
-        }
+        return Some((
+            png,
+            Some("png".to_string()),
+            Some((cached.logical_width, cached.logical_height)),
+        ));
     }
 
     // 离屏远端图（如未滚动到的 Star History 或 shields.io 徽章）：导出在后台线程执行，按需读取磁盘缓存/拉取
     #[cfg(not(test))]
-    if image_cache::is_remote_uri(&image_cache::normalize_uri(trimmed)) {
-        if let Ok(cached) = image_cache::load_image_full(trimmed, base_dir) {
-            if let Ok(png) = cached.to_png() {
-                return Some((
-                    png,
-                    Some("png".to_string()),
-                    Some((cached.logical_width, cached.logical_height)),
-                ));
-            }
-        }
+    if image_cache::is_remote_uri(&image_cache::normalize_uri(trimmed))
+        && let Ok(cached) = image_cache::load_image_full(trimmed, base_dir)
+        && let Ok(png) = cached.to_png()
+    {
+        return Some((
+            png,
+            Some("png".to_string()),
+            Some((cached.logical_width, cached.logical_height)),
+        ));
     }
     None
 }

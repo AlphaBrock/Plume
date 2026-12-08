@@ -345,10 +345,10 @@ impl MarkdownWorkspace {
 
     /// 这一帧某块画的时候挪多少（x, y）：拖着的块贴着指针，其余按弹簧
     pub(in crate::workspace) fn block_draw_offset(&self, block_id: u64, is_source: bool) -> (f32, f32) {
-        if is_source {
-            if let (Some(drag), Some(span)) = (self.block_drag, self.block_drag_span()) {
-                return self.card_offset(&drag, span.start);
-            }
+        if is_source
+            && let (Some(drag), Some(span)) = (self.block_drag, self.block_drag_span())
+        {
+            return self.card_offset(&drag, span.start);
         }
         self.block_motion.borrow().shifts.get(&block_id).map_or((0.0, 0.0), |s| (s.p[0], s.p[1]))
     }
@@ -544,25 +544,25 @@ impl MarkdownWorkspace {
         let Some(drag) = self.block_drag.take() else {
             return;
         };
-        if drag.started {
-            if let Some(idx) = self.doc.blocks.iter().position(|b| b.id() == drag.block_id) {
-                let span = self.doc.drag_span(idx);
-                let (dx, dy) = self.card_offset(&drag, idx);
-                let body_top = self.block_tops.borrow().get(idx).copied().unwrap_or(0.0) + flow_margins(&self.doc, idx).0;
-                let mut m = self.block_motion.borrow_mut();
-                for s in m.shifts.values_mut() {
-                    s.target = [0.0; 2];
-                }
-                for b in &self.doc.blocks[span] {
-                    m.shifts.insert(b.id(), Spring::from_to([dx, dy], [0.0; 2]));
-                }
-                if let Some((_, f)) = &mut m.lift {
-                    f.to = 0.0;
-                }
-                if let Some(slot) = &mut m.slot {
-                    slot.y.target = [body_top];
-                    slot.alpha.to = 0.0;
-                }
+        if drag.started
+            && let Some(idx) = self.doc.blocks.iter().position(|b| b.id() == drag.block_id)
+        {
+            let span = self.doc.drag_span(idx);
+            let (dx, dy) = self.card_offset(&drag, idx);
+            let body_top = self.block_tops.borrow().get(idx).copied().unwrap_or(0.0) + flow_margins(&self.doc, idx).0;
+            let mut m = self.block_motion.borrow_mut();
+            for s in m.shifts.values_mut() {
+                s.target = [0.0; 2];
+            }
+            for b in &self.doc.blocks[span] {
+                m.shifts.insert(b.id(), Spring::from_to([dx, dy], [0.0; 2]));
+            }
+            if let Some((_, f)) = &mut m.lift {
+                f.to = 0.0;
+            }
+            if let Some(slot) = &mut m.slot {
+                slot.y.target = [body_top];
+                slot.alpha.to = 0.0;
             }
         }
         cx.notify();

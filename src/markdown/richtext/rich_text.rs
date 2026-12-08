@@ -65,17 +65,17 @@ fn scan_footnote_refs(src: &str) -> Box<[Box<str>]> {
     let bytes = src.as_bytes();
     let mut i = 0;
     while i + 3 <= bytes.len() {
-        if bytes[i] == b'[' && bytes[i + 1] == b'^' {
-            if let Some(rel_close) = src[i + 2..].find(']') {
-                let end = i + 2 + rel_close + 1;
-                let is_def = bytes.get(end) == Some(&b':');
-                let inner = &src[i + 2..end - 1];
-                if !is_def && !inner.contains(['[', ']', '\n', '\r']) {
-                    out.push(Box::from(inner.trim()));
-                }
-                i = end;
-                continue;
+        if bytes[i] == b'[' && bytes[i + 1] == b'^'
+            && let Some(rel_close) = src[i + 2..].find(']')
+        {
+            let end = i + 2 + rel_close + 1;
+            let is_def = bytes.get(end) == Some(&b':');
+            let inner = &src[i + 2..end - 1];
+            if !is_def && !inner.contains(['[', ']', '\n', '\r']) {
+                out.push(Box::from(inner.trim()));
             }
+            i = end;
+            continue;
         }
         i += 1;
     }
@@ -272,10 +272,10 @@ impl RichText {
     pub fn footnote_atom_at(&self, offset: usize) -> Option<(Range<usize>, String)> {
         let v = self.view();
         for (at, atom) in &v.atoms {
-            if let Atom::FootnoteRef { label, .. } = atom {
-                if offset >= *at && offset < at + ATOM_LEN {
-                    return Some((*at..at + ATOM_LEN, label.clone()));
-                }
+            if let Atom::FootnoteRef { label, .. } = atom
+                && offset >= *at && offset < at + ATOM_LEN
+            {
+                return Some((*at..at + ATOM_LEN, label.clone()));
             }
         }
         None
@@ -305,19 +305,19 @@ impl RichText {
         let bytes = self.src.as_bytes();
         let mut i = 0;
         while i + 2 <= bytes.len() {
-            if bytes[i] == b'[' && bytes[i + 1] == b'^' {
-                if let Some(rel_close) = self.src[i + 2..].find(']') {
-                    let end = i + 2 + rel_close + 1;
-                    let is_def = bytes.get(end) == Some(&b':');
-                    let inner = &self.src[i + 2..end - 1];
-                    let valid_inner = !inner.contains(['[', ']', '\n', '\r']);
-                    if !is_def && valid_inner && i <= src_pos && src_pos <= end {
-                        let r = v.to_disp(i)..v.to_disp(end);
-                        return Some((r, inner.trim().to_string()));
-                    }
-                    i = end;
-                    continue;
+            if bytes[i] == b'[' && bytes[i + 1] == b'^'
+                && let Some(rel_close) = self.src[i + 2..].find(']')
+            {
+                let end = i + 2 + rel_close + 1;
+                let is_def = bytes.get(end) == Some(&b':');
+                let inner = &self.src[i + 2..end - 1];
+                let valid_inner = !inner.contains(['[', ']', '\n', '\r']);
+                if !is_def && valid_inner && i <= src_pos && src_pos <= end {
+                    let r = v.to_disp(i)..v.to_disp(end);
+                    return Some((r, inner.trim().to_string()));
                 }
+                i = end;
+                continue;
             }
             i += 1;
         }
@@ -347,25 +347,25 @@ impl RichText {
         let mut last = 0;
         let mut changed = false;
         while i + 3 <= bytes.len() {
-            if bytes[i] == b'[' && bytes[i + 1] == b'^' {
-                if let Some(rel_close) = self.src[i + 2..].find(']') {
-                    let end = i + 2 + rel_close + 1;
-                    let is_def = bytes.get(end) == Some(&b':');
-                    let inner = &self.src[i + 2..end - 1];
-                    if !is_def
-                        && !inner.contains(['[', ']', '\n', '\r'])
-                        && inner.trim().eq_ignore_ascii_case(old_label)
-                    {
-                        out.push_str(&self.src[last..i]);
-                        out.push_str("[^");
-                        out.push_str(new_label);
-                        out.push(']');
-                        last = end;
-                        changed = true;
-                    }
-                    i = end;
-                    continue;
+            if bytes[i] == b'[' && bytes[i + 1] == b'^'
+                && let Some(rel_close) = self.src[i + 2..].find(']')
+            {
+                let end = i + 2 + rel_close + 1;
+                let is_def = bytes.get(end) == Some(&b':');
+                let inner = &self.src[i + 2..end - 1];
+                if !is_def
+                    && !inner.contains(['[', ']', '\n', '\r'])
+                    && inner.trim().eq_ignore_ascii_case(old_label)
+                {
+                    out.push_str(&self.src[last..i]);
+                    out.push_str("[^");
+                    out.push_str(new_label);
+                    out.push(']');
+                    last = end;
+                    changed = true;
                 }
+                i = end;
+                continue;
             }
             i += 1;
         }

@@ -152,6 +152,6 @@ mod tests {
         assert!(!tw.is_moving());
         let stopped = tw.value();
         assert!(stopped.is_finite());
-        assert!(stopped <= -100.0 && stopped >= -620.0);
+        assert!((-620.0..=-100.0).contains(&stopped));
     }
 }

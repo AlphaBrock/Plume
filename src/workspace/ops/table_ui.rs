@@ -147,15 +147,15 @@ fn zone_at(edges: &TableEdges, p: Point<Pixels>) -> Option<Zone> {
     let (r, b) = (edges.cols[ncols], edges.rows[nrows]);
     let in_col_strip = y >= t - BAR_HIT && y < t;
     let in_row_strip = x >= l - BAR_HIT && x < l;
-    if in_col_strip && x >= l - DOT_HIT && x <= r + DOT_HIT {
-        if let Some(k) = (0..=ncols).find(|&k| (x - edges.cols[k]).abs() <= DOT_HIT) {
-            return Some(Zone::Insert { cols: true, at: k });
-        }
+    if in_col_strip && x >= l - DOT_HIT && x <= r + DOT_HIT
+        && let Some(k) = (0..=ncols).find(|&k| (x - edges.cols[k]).abs() <= DOT_HIT)
+    {
+        return Some(Zone::Insert { cols: true, at: k });
     }
-    if in_row_strip && y > t + DOT_HIT && y <= b + DOT_HIT {
-        if let Some(k) = (1..=nrows).find(|&k| (y - edges.rows[k]).abs() <= DOT_HIT) {
-            return Some(Zone::Insert { cols: false, at: k });
-        }
+    if in_row_strip && y > t + DOT_HIT && y <= b + DOT_HIT
+        && let Some(k) = (1..=nrows).find(|&k| (y - edges.rows[k]).abs() <= DOT_HIT)
+    {
+        return Some(Zone::Insert { cols: false, at: k });
     }
     if in_col_strip && x >= l && x <= r {
         return Some(Zone::Bar {
@@ -276,19 +276,17 @@ fn paint_chrome(
     };
     let moving = matches!(drag, Some(TableDrag::Move { started: true, .. }));
     if !moving {
-        for k in 0..=ncols {
+        for (k, &x) in edges.cols.iter().enumerate().take(ncols + 1) {
             let active = hover == Some(Zone::Insert { cols: true, at: k });
-            dot(edges.cols[k], t - DOT_OFF, active, window);
+            dot(x, t - DOT_OFF, active, window);
             if active {
-                let x = edges.cols[k];
                 window.paint_quad(fill(rect(x - 1.0, t, x + 1.0, b), colors.accent));
             }
         }
-        for g in 1..=nrows {
+        for (g, &y) in edges.rows.iter().enumerate().take(nrows + 1).skip(1) {
             let active = hover == Some(Zone::Insert { cols: false, at: g });
-            dot(l - DOT_OFF, edges.rows[g], active, window);
+            dot(l - DOT_OFF, y, active, window);
             if active {
-                let y = edges.rows[g];
                 window.paint_quad(fill(rect(l, y - 1.0, r, y + 1.0), colors.accent));
             }
         }
@@ -601,22 +599,21 @@ impl MarkdownWorkspace {
             click_idx,
             ..
         } = drag
+            && let Some((idx, sel, ..)) = self.valid_table_sel()
         {
-            if let Some((idx, sel, ..)) = self.valid_table_sel() {
-                if !started {
-                    self.table_ui.sel = Some(CellSel::line(sel.block_id, cols, click_idx, click_idx));
-                } else if let Some(to) = drop {
-                    let moved = if cols {
-                        self.doc.table_move_cols(idx, a..b + 1, to)
-                    } else {
-                        self.doc.table_move_rows(idx, a - 1..b, to - 1).map(|s| s + 1)
-                    };
-                    if let Some(start) = moved {
-                        let end = start + (b - a);
-                        self.table_ui.sel = Some(CellSel::line(sel.block_id, cols, start, end));
-                        let addr = if cols { cell_addr(idx, 0, start) } else { cell_addr(idx, start, 0) };
-                        self.place_caret(addr, Caret::new(0), false);
-                    }
+            if !started {
+                self.table_ui.sel = Some(CellSel::line(sel.block_id, cols, click_idx, click_idx));
+            } else if let Some(to) = drop {
+                let moved = if cols {
+                    self.doc.table_move_cols(idx, a..b + 1, to)
+                } else {
+                    self.doc.table_move_rows(idx, a - 1..b, to - 1).map(|s| s + 1)
+                };
+                if let Some(start) = moved {
+                    let end = start + (b - a);
+                    self.table_ui.sel = Some(CellSel::line(sel.block_id, cols, start, end));
+                    let addr = if cols { cell_addr(idx, 0, start) } else { cell_addr(idx, start, 0) };
+                    self.place_caret(addr, Caret::new(0), false);
                 }
             }
         }
@@ -633,24 +630,23 @@ impl MarkdownWorkspace {
             LeafAddr::TableCell { block: b0, row: r0, col: c0 },
             LeafAddr::TableCell { block: b1, row: r1, col: c1 },
         ) = (press_addr, addr)
+            && b0 == b1 && (r0, c0) != (r1, c1)
         {
-            if b0 == b1 && (r0, c0) != (r1, c1) {
-                let Some(block_id) = self.doc.blocks.get(b0).map(|b| b.id()) else {
-                    return false;
-                };
-                let sel = CellSel {
-                    block_id,
-                    kind: SelKind::Range,
-                    anchor: (grid_row(r0), c0),
-                    head: (grid_row(r1), c1),
-                };
-                if self.table_ui.sel != Some(sel) {
-                    self.table_ui.sel = Some(sel);
-                    self.place_caret(press_addr, press_caret, false);
-                    cx.notify();
-                }
-                return true;
+            let Some(block_id) = self.doc.blocks.get(b0).map(|b| b.id()) else {
+                return false;
+            };
+            let sel = CellSel {
+                block_id,
+                kind: SelKind::Range,
+                anchor: (grid_row(r0), c0),
+                head: (grid_row(r1), c1),
+            };
+            if self.table_ui.sel != Some(sel) {
+                self.table_ui.sel = Some(sel);
+                self.place_caret(press_addr, press_caret, false);
+                cx.notify();
             }
+            return true;
         }
         // 回到起点格子或拖出了表格：恢复成普通文字选区
         if self.table_ui.sel.take().is_some() {

@@ -186,27 +186,27 @@ impl MarkdownWorkspace {
                     return;
                 }
                 "left" if is_grid_mode && !matches.is_empty() => {
-                    if let Some(s) = &mut self.slash_menu {
-                        if s.selected < grid_len {
-                            s.selected = if s.selected == 0 {
-                                grid_len - 1
-                            } else {
-                                s.selected - 1
-                            };
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
+                    if let Some(s) = &mut self.slash_menu
+                        && s.selected < grid_len
+                    {
+                        s.selected = if s.selected == 0 {
+                            grid_len - 1
+                        } else {
+                            s.selected - 1
+                        };
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
                     }
                 }
                 "right" if is_grid_mode && !matches.is_empty() => {
-                    if let Some(s) = &mut self.slash_menu {
-                        if s.selected < grid_len {
-                            s.selected = (s.selected + 1) % grid_len;
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
+                    if let Some(s) = &mut self.slash_menu
+                        && s.selected < grid_len
+                    {
+                        s.selected = (s.selected + 1) % grid_len;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
                     }
                 }
                 "up" if !matches.is_empty() => {
@@ -239,7 +239,7 @@ impl MarkdownWorkspace {
                             } else if grid_len < matches.len() {
                                 s.selected = grid_len;
                             } else {
-                                s.selected = s.selected % SLASH_GRID_COLS;
+                                s.selected %= SLASH_GRID_COLS;
                             }
                         } else {
                             s.selected = (s.selected + 1) % matches.len();
@@ -456,15 +456,15 @@ impl MarkdownWorkspace {
         }
 
         // Alt+1..8 直达对应标签，Alt+9 直达最后一个标签（Ctrl+0..6 留给设置标题级别）
-        if alt && !ctrl && !shift {
-            if let Some(n @ 1..=9) = key.parse::<usize>().ok() {
-                let target = if n == 9 { self.tabs.len().saturating_sub(1) } else { n - 1 };
-                if target < self.tabs.len() {
-                    self.switch_tab(target, window, cx);
-                }
-                cx.stop_propagation();
-                return;
+        if alt && !ctrl && !shift
+            && let Some(n @ 1..=9) = key.parse::<usize>().ok()
+        {
+            let target = if n == 9 { self.tabs.len().saturating_sub(1) } else { n - 1 };
+            if target < self.tabs.len() {
+                self.switch_tab(target, window, cx);
             }
+            cx.stop_propagation();
+            return;
         }
 
         if alt && shift && key == "5" {
@@ -646,10 +646,11 @@ impl MarkdownWorkspace {
 }
 
 /// 计算 WYSIWYG 模式 `Ctrl+A` 的全选起止范围：
-/// - 光标位于代码块、公式块或源码 HTML 块内（且当前非跨块选区）时，仅全选该块内部文本（与 Typora 一致，空块也安全留守块内）；
+/// - 光标位于代码块、公式块或源码 HTML 块内（且当前非跨块选区）时，第一次只选块内全文；
+///   块内已经全选时再按一次扩大到整篇文档（同 Typora）；空块里始终留在块内。
 /// - 其余普通正文块或已有跨块选区时，全选整篇文档。
-/// `selection` 是同一叶子内的 `(锚点偏移, 光标偏移)`。代码/公式/HTML 块里第一次 Ctrl+A 只选块内全文，
-/// 块内已经全选时再按一次扩大到整篇文档（同 Typora）；空块里始终留在块内。
+///
+/// `selection` 是同一叶子内的 `(锚点偏移, 光标偏移)`。
 fn select_all_target(
     doc: &RichDoc,
     cursor_leaf: Option<LeafAddr>,

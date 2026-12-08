@@ -62,6 +62,7 @@ pub fn heading_font_size_scaled(level: u8, body_size: f32) -> Pixels {
 /// - `paragraph_gap = 0rem`：消除 `gpui-base` 默认 12px 隐藏段距与外层容器叠加导致的过宽行距
 /// - 去掉表格 `Overflow::Scroll`（避免多个表格碰撞同一 `ScrollHandle` ID 导致表格内图片裁切丢失）
 /// - 去掉代码块内部多余边框与背景，保留顶部 38px 给外层透明融合卡片头
+#[allow(clippy::field_reassign_with_default)] // 嵌套很深的 refinement，逐字段赋值更好读
 pub fn wysiwyg_base_text_view_style(
     base: gpui_kit::base::text::TextViewStyle,
     font_size: f32,
@@ -80,7 +81,7 @@ pub fn wysiwyg_base_text_view_style(
     // 左边留出行号区：三位数行号 + 和代码之间的空（行号画在 code_line_numbers_overlay）
     code_block.padding.left = Some(px((font_size * 0.875 * 0.9 * 0.6 * 3.0 + 12.0 * code_scale + 12.0 * code_scale).round()).into());
     code_block.padding.right = Some(px((16.0 * code_scale).round()).into());
-    code_block.text.line_height = Some(relative(1.5).into());
+    code_block.text.line_height = Some(relative(1.5));
     code_block.text.font_fallbacks = Some(crate::ui::theme::mono_fallbacks());
     code_block.text.font_family = Some(crate::ui::theme::MONO_FONT.into());
     // 浅底上 Regular 偏细发虚，用 Medium；深底上浅色字本来就显粗，Regular 正好

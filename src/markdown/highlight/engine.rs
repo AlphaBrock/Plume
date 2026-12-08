@@ -175,10 +175,10 @@ fn put_cached_source_highlights(
     }
     if let Ok(mut g) = source_highlight_cache().lock() {
         if !g.map.contains_key(&key) {
-            if g.order.len() >= MAX_SOURCE_CACHE_ENTRIES {
-                if let Some(old) = g.order.pop_front() {
-                    g.map.remove(&old);
-                }
+            if g.order.len() >= MAX_SOURCE_CACHE_ENTRIES
+                && let Some(old) = g.order.pop_front()
+            {
+                g.map.remove(&old);
             }
             g.order.push_back(key);
         }
@@ -340,20 +340,20 @@ fn parse_with_syntax(
     };
 
     for line in LinesWithEndings::from(text) {
-        if line.len() <= MAX_HIGHLIGHT_LINE_BYTES {
-            if let Ok(operations) = parser.parse_line(line, syntaxes) {
-                let mut cursor = 0usize;
-                for (index, operation) in operations {
-                    push(offset + cursor..offset + index, &scopes, &mut highlights);
-                    let _ = scopes.apply(&operation);
-                    cursor = index;
-                }
-                push(
-                    offset + cursor..offset + line.len(),
-                    &scopes,
-                    &mut highlights,
-                );
+        if line.len() <= MAX_HIGHLIGHT_LINE_BYTES
+            && let Ok(operations) = parser.parse_line(line, syntaxes)
+        {
+            let mut cursor = 0usize;
+            for (index, operation) in operations {
+                push(offset + cursor..offset + index, &scopes, &mut highlights);
+                let _ = scopes.apply(&operation);
+                cursor = index;
             }
+            push(
+                offset + cursor..offset + line.len(),
+                &scopes,
+                &mut highlights,
+            );
         }
         offset += line.len();
     }
@@ -611,10 +611,10 @@ fn push_span(out: &mut SemanticHighlights, start: usize, end: usize, name: &'sta
     if start >= end {
         return;
     }
-    if let Some((last_r, _)) = out.last() {
-        if start < last_r.end {
-            return;
-        }
+    if let Some((last_r, _)) = out.last()
+        && start < last_r.end
+    {
+        return;
     }
     out.push((start..end, name));
 }
@@ -851,16 +851,16 @@ fn scan_inline_markdown(
                     continue;
                 }
                 // 脚注引用 `[^id]`
-                if !is_img && bytes.get(open_bracket + 1) == Some(&b'^') {
-                    if let Some(rel) = line[open_bracket + 2..].find(']') {
-                        let close = open_bracket + 2 + rel;
-                        if close > open_bracket + 2 && close - open_bracket <= 48 {
-                            flush_quote_gap(out, plain_start, i);
-                            push_span(out, offset + i, offset + close + 1, "md.footnote");
-                            i = close + 1;
-                            plain_start = i;
-                            continue;
-                        }
+                if !is_img && bytes.get(open_bracket + 1) == Some(&b'^')
+                    && let Some(rel) = line[open_bracket + 2..].find(']')
+                {
+                    let close = open_bracket + 2 + rel;
+                    if close > open_bracket + 2 && close - open_bracket <= 48 {
+                        flush_quote_gap(out, plain_start, i);
+                        push_span(out, offset + i, offset + close + 1, "md.footnote");
+                        i = close + 1;
+                        plain_start = i;
+                        continue;
                     }
                 }
                 // 链接或图片 `[text](url)`
@@ -887,40 +887,40 @@ fn scan_inline_markdown(
             }
             // HTML 注释 `<!-- ... -->`、自动链接 `<https://...>` 与 HTML 标签 `<tag ...>`
             b'<' if i + 1 < bytes.len() => {
-                if line[i..].starts_with("<!--") {
-                    if let Some(rel) = line[i + 4..].find("-->") {
-                        let end = i + 4 + rel + 3;
+                if line[i..].starts_with("<!--")
+                    && let Some(rel) = line[i + 4..].find("-->")
+                {
+                    let end = i + 4 + rel + 3;
+                    flush_quote_gap(out, plain_start, i);
+                    push_span(out, offset + i, offset + end, "comment");
+                    i = end;
+                    plain_start = i;
+                    continue;
+                }
+                if (line[i + 1..].starts_with("http://") || line[i + 1..].starts_with("https://"))
+                    && let Some(rel) = line[i + 1..].find('>')
+                {
+                    let close = i + 1 + rel;
+                    if !line[i + 1..close].contains(char::is_whitespace) {
                         flush_quote_gap(out, plain_start, i);
-                        push_span(out, offset + i, offset + end, "comment");
-                        i = end;
+                        push_span(out, offset + i, offset + i + 1, "md.syntax");
+                        push_span(out, offset + i + 1, offset + close, "md.link.uri");
+                        push_span(out, offset + close, offset + close + 1, "md.syntax");
+                        i = close + 1;
                         plain_start = i;
                         continue;
                     }
                 }
-                if line[i + 1..].starts_with("http://") || line[i + 1..].starts_with("https://") {
-                    if let Some(rel) = line[i + 1..].find('>') {
-                        let close = i + 1 + rel;
-                        if !line[i + 1..close].contains(char::is_whitespace) {
-                            flush_quote_gap(out, plain_start, i);
-                            push_span(out, offset + i, offset + i + 1, "md.syntax");
-                            push_span(out, offset + i + 1, offset + close, "md.link.uri");
-                            push_span(out, offset + close, offset + close + 1, "md.syntax");
-                            i = close + 1;
-                            plain_start = i;
-                            continue;
-                        }
-                    }
-                }
-                if bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'/' {
-                    if let Some(rel) = line[i + 1..].find('>') {
-                        let end = i + 1 + rel + 1;
-                        if end - i <= 200 {
-                            flush_quote_gap(out, plain_start, i);
-                            push_span(out, offset + i, offset + end, "md.html.tag");
-                            i = end;
-                            plain_start = i;
-                            continue;
-                        }
+                if (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'/')
+                    && let Some(rel) = line[i + 1..].find('>')
+                {
+                    let end = i + 1 + rel + 1;
+                    if end - i <= 200 {
+                        flush_quote_gap(out, plain_start, i);
+                        push_span(out, offset + i, offset + end, "md.html.tag");
+                        i = end;
+                        plain_start = i;
+                        continue;
                     }
                 }
                 i += 1;
@@ -1175,10 +1175,10 @@ pub(super) fn parse_markdown_source(text: &str) -> ParsedMarkdownSource {
     }
 
     // 文件末尾未闭合的围栏代码块同样参与后台语法高亮
-    if let Some((_, _, lang, body_start)) = fence_state {
-        if !is_plain_lang(&lang) && body_start < text.len() {
-            fenced_blocks.push((lang, body_start..text.len()));
-        }
+    if let Some((_, _, lang, body_start)) = fence_state
+        && !is_plain_lang(&lang) && body_start < text.len()
+    {
+        fenced_blocks.push((lang, body_start..text.len()));
     }
 
     ParsedMarkdownSource {

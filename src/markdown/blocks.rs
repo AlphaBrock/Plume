@@ -109,10 +109,10 @@ impl<'a> Walker<'a> {
             lines.end -= 1;
         }
         // 两块不能共用一行（原文按行记）：落在上一块里的直接并进上一块，不单独成块
-        if let Some(prev) = self.out.last() {
-            if lines.start < prev.lines.end {
-                return;
-            }
+        if let Some(prev) = self.out.last()
+            && lines.start < prev.lines.end
+        {
+            return;
         }
         self.out.push(Parsed {
             block,

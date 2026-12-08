@@ -192,7 +192,7 @@ fn create_icon(size: i32) -> Option<HICON> {
         let mut bits = std::ptr::null_mut();
         let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
         let target = std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixmap.data().len());
-        for (target, pixel) in target.chunks_exact_mut(4).zip(pixmap.pixels_mut()) {
+        for (target, pixel) in target.as_chunks_mut::<4>().0.iter_mut().zip(pixmap.pixels_mut()) {
             let c = pixel.demultiply();
             target.copy_from_slice(&[c.blue(), c.green(), c.red(), c.alpha()]);
         }
@@ -355,7 +355,7 @@ pub fn write_image_to_clipboard(
     for y in (0..height as usize).rev() {
         let row_start = y * row_bytes;
         let row = &rgba[row_start..row_start + row_bytes];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             let a = u16::from(px[3]);
             let inv = 255 - a;
             // 透明像素与白底混合，避免画图/微信/Word 等忽略 Alpha 时出现黑底
@@ -669,10 +669,10 @@ pub fn fetch_url_bytes_with_headers(
     if first.is_ok() {
         return first;
     }
-    if let Err(err) = &first {
-        if err.to_string().contains("exceeds ") || err.to_string().contains("empty URL") {
-            return first;
-        }
+    if let Err(err) = &first
+        && (err.to_string().contains("exceeds ") || err.to_string().contains("empty URL"))
+    {
+        return first;
     }
     // 若系统自动代理/PAC 失败，回退直连重试
     if let Ok(ok) = fetch_with_winhttp_once(
@@ -906,10 +906,10 @@ pub fn download_url_bytes_with_progress(
     if first.is_ok() {
         return first;
     }
-    if let Err(err) = &first {
-        if err.to_string().contains("exceeds ") || err.to_string().contains("empty URL") {
-            return first;
-        }
+    if let Err(err) = &first
+        && (err.to_string().contains("exceeds ") || err.to_string().contains("empty URL"))
+    {
+        return first;
     }
     if let Ok(ok) = download_with_winhttp_once(
         url,
@@ -979,10 +979,10 @@ impl HttpClient for WinHttpClient {
             let result = fetch_url_bytes(&url, &method).and_then(|(status, ct, bytes)| {
                 let mut builder = Response::builder()
                     .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK));
-                if let Some(ct) = ct {
-                    if let Ok(hv) = HeaderValue::from_str(&ct) {
-                        builder = builder.header("content-type", hv);
-                    }
+                if let Some(ct) = ct
+                    && let Ok(hv) = HeaderValue::from_str(&ct)
+                {
+                    builder = builder.header("content-type", hv);
                 }
                 builder
                     .body(AsyncBody::from_bytes(Bytes::from(bytes)))
@@ -991,52 +991,6 @@ impl HttpClient for WinHttpClient {
             let _ = tx.send(result);
         });
         async move { rx.await.map_err(|_| anyhow::anyhow!("HTTP worker dropped"))? }.boxed()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn winhttp_crack_url_parses_https_and_query() {
-        let (https, host, port, path) =
-            crack_url("https://img.example.com/img/windows/2026/09/shot.png?v=1").unwrap();
-        assert!(https);
-        assert_eq!(host, "img.example.com");
-        assert_eq!(port, 443);
-        assert_eq!(path, "/img/windows/2026/09/shot.png?v=1");
-    }
-
-    #[test]
-    fn sanitize_url_encodes_spaces_and_cjk_preserving_existing_escapes() {
-        let out = sanitize_url_for_winhttp("https://example.com/my shot/截图%201.png?a=1&b=2");
-        assert_eq!(
-            out,
-            "https://example.com/my%20shot/%E6%88%AA%E5%9B%BE%201.png?a=1&b=2"
-        );
-    }
-
-    #[test]
-    fn crack_url_rejects_empty_and_strips_fragment() {
-        assert!(crack_url("").is_err());
-        let (https, host, port, path) =
-            crack_url("https://example.com/a/b?x=1#section").expect("valid URL");
-        assert!(https);
-        assert_eq!(host, "example.com");
-        assert_eq!(port, 443);
-        assert_eq!(path, "/a/b?x=1");
-    }
-
-    #[test]
-    fn dangerous_local_targets_block_executables_and_unc() {
-        use std::path::Path;
-        assert!(is_dangerous_local_target(Path::new(r"C:\tmp\run.exe")));
-        assert!(is_dangerous_local_target(Path::new(r"C:\tmp\script.PS1")));
-        assert!(is_dangerous_local_target(Path::new(r"C:\tmp\shortcut.lnk")));
-        assert!(is_dangerous_local_target(Path::new(r"\\evil-server\share\doc.pdf")));
-        assert!(!is_dangerous_local_target(Path::new(r"C:\docs\manual.pdf")));
-        assert!(!is_dangerous_local_target(Path::new(r"C:\docs\photo.png")));
     }
 }
 
@@ -1190,4 +1144,50 @@ pub fn open_local_path(path: &std::path::Path) -> bool {
         )
     };
     (res.0 as usize) > 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winhttp_crack_url_parses_https_and_query() {
+        let (https, host, port, path) =
+            crack_url("https://img.example.com/img/windows/2026/09/shot.png?v=1").unwrap();
+        assert!(https);
+        assert_eq!(host, "img.example.com");
+        assert_eq!(port, 443);
+        assert_eq!(path, "/img/windows/2026/09/shot.png?v=1");
+    }
+
+    #[test]
+    fn sanitize_url_encodes_spaces_and_cjk_preserving_existing_escapes() {
+        let out = sanitize_url_for_winhttp("https://example.com/my shot/截图%201.png?a=1&b=2");
+        assert_eq!(
+            out,
+            "https://example.com/my%20shot/%E6%88%AA%E5%9B%BE%201.png?a=1&b=2"
+        );
+    }
+
+    #[test]
+    fn crack_url_rejects_empty_and_strips_fragment() {
+        assert!(crack_url("").is_err());
+        let (https, host, port, path) =
+            crack_url("https://example.com/a/b?x=1#section").expect("valid URL");
+        assert!(https);
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 443);
+        assert_eq!(path, "/a/b?x=1");
+    }
+
+    #[test]
+    fn dangerous_local_targets_block_executables_and_unc() {
+        use std::path::Path;
+        assert!(is_dangerous_local_target(Path::new(r"C:\tmp\run.exe")));
+        assert!(is_dangerous_local_target(Path::new(r"C:\tmp\script.PS1")));
+        assert!(is_dangerous_local_target(Path::new(r"C:\tmp\shortcut.lnk")));
+        assert!(is_dangerous_local_target(Path::new(r"\\evil-server\share\doc.pdf")));
+        assert!(!is_dangerous_local_target(Path::new(r"C:\docs\manual.pdf")));
+        assert!(!is_dangerous_local_target(Path::new(r"C:\docs\photo.png")));
+    }
 }

@@ -497,11 +497,11 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn pin_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get_mut(ix) {
-            if tab.preview {
-                tab.preview = false;
-                cx.notify();
-            }
+        if let Some(tab) = self.tabs.get_mut(ix)
+            && tab.preview
+        {
+            tab.preview = false;
+            cx.notify();
         }
     }
 
@@ -1261,11 +1261,11 @@ impl MarkdownWorkspace {
             let untitled = item.file_path.is_none();
             let path = item.file_path.map(PathBuf::from);
             // 仅对非活动、未修改且文件存在的标签继续走 lazy，其余（含所有未保存改动）直接完整恢复内存态
-            if ix != target_active && !item.dirty && item.content.is_empty() {
-                if path.as_ref().is_some_and(|p| p.is_file()) {
-                    restored_tabs.push(DocTab::lazy(id, path.unwrap()));
-                    continue;
-                }
+            if ix != target_active && !item.dirty && item.content.is_empty()
+                && path.as_ref().is_some_and(|p| p.is_file())
+            {
+                restored_tabs.push(DocTab::lazy(id, path.unwrap()));
+                continue;
             }
             let mut doc = RichDoc::from_markdown(&item.content, path);
             doc.file_format = FileFormat {

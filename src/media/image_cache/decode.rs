@@ -21,7 +21,7 @@ pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8
 
 pub fn rgba_vec_to_render_image(mut rgba: Vec<u8>, width: u32, height: u32) -> Option<Arc<RenderImage>> {
     // GPUI 的 RenderImage 像素格式为 BGRA，原地交换 R/B 通道，零额外整帧拷贝
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     let img = RgbaImage::from_raw(width, height, rgba)?;
@@ -375,19 +375,19 @@ fn render_badge_svg(svg: &str, w: u32, h: u32) -> Arc<RenderImage> {
     } else {
         usvg::Options::default()
     };
-    if let Ok(tree) = usvg::Tree::from_data(svg.as_bytes(), &options) {
-        if let Some(mut pixmap) = Pixmap::new(w, h) {
-            let sx = w as f32 / tree.size().width().max(1.0);
-            let sy = h as f32 / tree.size().height().max(1.0);
-            resvg::render(&tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
-            let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
-            for pixel in pixmap.pixels() {
-                let c = pixel.demultiply();
-                rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
-            }
-            if let Some(img) = rgba_to_render_image(&rgba, w, h) {
-                return img;
-            }
+    if let Ok(tree) = usvg::Tree::from_data(svg.as_bytes(), &options)
+        && let Some(mut pixmap) = Pixmap::new(w, h)
+    {
+        let sx = w as f32 / tree.size().width().max(1.0);
+        let sy = h as f32 / tree.size().height().max(1.0);
+        resvg::render(&tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
+        let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for pixel in pixmap.pixels() {
+            let c = pixel.demultiply();
+            rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+        }
+        if let Some(img) = rgba_to_render_image(&rgba, w, h) {
+            return img;
         }
     }
     let rgba = vec![235u8; (w as usize) * (h as usize) * 4];

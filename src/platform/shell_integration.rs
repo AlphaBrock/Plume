@@ -202,12 +202,12 @@ pub fn unregister_context_menu() -> io::Result<()> {
     for ext in MARKDOWN_EXTS {
         let base = format!(r"Software\Classes\SystemFileAssociations\{ext}\shell\{CONTEXT_MENU_VERB}");
         // 若系统级安装写入了 HKLM，非管理员先尝试删除 HKLM，无权限时在 HKCU 写 LegacyDisable 隐藏该右键项
-        if open_key(HKEY_LOCAL_MACHINE, &base, KEY_QUERY_VALUE).is_some() {
-            if delete_tree_if_exists(HKEY_LOCAL_MACHINE, &base).is_err() {
-                let hkcu = create_key(HKEY_CURRENT_USER, &base)?;
-                set_sz(&hkcu, Some("LegacyDisable"), "")?;
-                continue;
-            }
+        if open_key(HKEY_LOCAL_MACHINE, &base, KEY_QUERY_VALUE).is_some()
+            && delete_tree_if_exists(HKEY_LOCAL_MACHINE, &base).is_err()
+        {
+            let hkcu = create_key(HKEY_CURRENT_USER, &base)?;
+            set_sz(&hkcu, Some("LegacyDisable"), "")?;
+            continue;
         }
         delete_tree_if_exists(HKEY_CURRENT_USER, &base)?;
     }
@@ -319,11 +319,11 @@ pub fn unregister_file_association() -> io::Result<()> {
         for ext in MARKDOWN_EXTS {
             let ext_base = format!(r"Software\Classes\{ext}");
             delete_value_if_exists(root, &format!(r"{ext_base}\OpenWithProgids"), Some(PROG_ID));
-            if let Some(key) = open_key(root, &ext_base, KEY_QUERY_VALUE) {
-                if read_sz(&key, None).as_deref() == Some(PROG_ID) {
-                    drop(key);
-                    delete_value_if_exists(root, &ext_base, None);
-                }
+            if let Some(key) = open_key(root, &ext_base, KEY_QUERY_VALUE)
+                && read_sz(&key, None).as_deref() == Some(PROG_ID)
+            {
+                drop(key);
+                delete_value_if_exists(root, &ext_base, None);
             }
         }
         let _ = delete_tree_if_exists(root, r"Software\Classes\Applications\Plume.exe");

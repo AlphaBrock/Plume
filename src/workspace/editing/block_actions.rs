@@ -270,12 +270,12 @@ impl MarkdownWorkspace {
         let next = self.doc.insert_alert_with_emoji(idx, kind, emoji, &sample);
         let new_id = self.doc.blocks.get(next).map(RichBlock::id);
         self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
-        if open_emoji_picker_after {
-            if let Some(bid) = new_id {
-                let anchor = prev_origin.unwrap_or_else(|| point(px(320.), px(200.)));
-                self.open_emoji_picker(EmojiTarget::AlertBlock(bid), anchor, window, cx);
-                return;
-            }
+        if open_emoji_picker_after
+            && let Some(bid) = new_id
+        {
+            let anchor = prev_origin.unwrap_or_else(|| point(px(320.), px(200.)));
+            self.open_emoji_picker(EmojiTarget::AlertBlock(bid), anchor, window, cx);
+            return;
         }
         cx.notify();
     }

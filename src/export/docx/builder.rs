@@ -806,8 +806,7 @@ impl<'a> DocxBuilder<'a> {
             }
             out.push_str("<w:cantSplit/></w:trPr>");
 
-            for col in 0..col_count {
-                let w = col_widths[col];
+            for (col, &w) in col_widths.iter().enumerate().take(col_count) {
                 let jc = match table.align.get(col).copied().unwrap_or(AlignKind::None) {
                     AlignKind::Center => "center",
                     AlignKind::Right => "right",
@@ -850,18 +849,18 @@ impl<'a> DocxBuilder<'a> {
 
     fn emit_html_block(&mut self, html: &str, out: &mut String) {
         let lower = html.to_ascii_lowercase();
-        if lower.contains("<video") {
-            if let Some(src) = extract_html_attr(html, "src") {
-                let label = format!("🎬 [Video: {src}]");
-                let ind = self.ind_xml();
-                let _ = write!(
-                    out,
-                    "<w:p><w:pPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F4F6\"/>{ind}</w:pPr>"
-                );
-                write_text_run(out, "<w:color w:val=\"57606A\"/>", &label);
-                out.push_str("</w:p>\n");
-                return;
-            }
+        if lower.contains("<video")
+            && let Some(src) = extract_html_attr(html, "src")
+        {
+            let label = format!("🎬 [Video: {src}]");
+            let ind = self.ind_xml();
+            let _ = write!(
+                out,
+                "<w:p><w:pPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F4F6\"/>{ind}</w:pPr>"
+            );
+            write_text_run(out, "<w:color w:val=\"57606A\"/>", &label);
+            out.push_str("</w:p>\n");
+            return;
         }
         let parsed = html_ast::parse_html_block(html);
         if !html_ast::has_visible_content(&parsed) {
@@ -1182,14 +1181,14 @@ impl<'a> DocxBuilder<'a> {
         out: &mut String,
     ) {
         let trimmed = url.trim();
-        if let Some(anchor) = trimmed.strip_prefix('#') {
-            if let Some(bookmark) = self.heading_bookmark_for(anchor) {
-                let safe_anchor = xml_escape(&bookmark);
-                let _ = write!(out, "<w:hyperlink w:anchor=\"{safe_anchor}\" w:history=\"1\">");
-                self.emit_inline_image_sized(src, alt, want_w, want_h, out);
-                out.push_str("</w:hyperlink>");
-                return;
-            }
+        if let Some(anchor) = trimmed.strip_prefix('#')
+            && let Some(bookmark) = self.heading_bookmark_for(anchor)
+        {
+            let safe_anchor = xml_escape(&bookmark);
+            let _ = write!(out, "<w:hyperlink w:anchor=\"{safe_anchor}\" w:history=\"1\">");
+            self.emit_inline_image_sized(src, alt, want_w, want_h, out);
+            out.push_str("</w:hyperlink>");
+            return;
         }
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("http://")

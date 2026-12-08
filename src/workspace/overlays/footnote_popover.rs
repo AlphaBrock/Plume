@@ -74,10 +74,10 @@ impl MarkdownWorkspace {
             let Some(rt) = self.doc.leaf_rich_text(addr) else {
                 continue;
             };
-            if let Some((fn_range, label)) = rt.footnote_atom_at(atom_range.start) {
-                if !label.is_empty() {
-                    return Some((leaf_key, addr, fn_range, label));
-                }
+            if let Some((fn_range, label)) = rt.footnote_atom_at(atom_range.start)
+                && !label.is_empty()
+            {
+                return Some((leaf_key, addr, fn_range, label));
             }
         }
         None
@@ -216,27 +216,27 @@ impl MarkdownWorkspace {
         let geoms = self.geometries.borrow();
 
         // 1. 悬停 / 点击固定的折叠态脚注胶囊
-        if let Some(pop) = self.footnote_popover.as_ref() {
-            if let Some(geom) = geoms.get(&pop.leaf_key) {
-                let left_pt = geom.position_for_caret(Caret::new(pop.range.start));
-                let right_pt = geom.position_for_caret(Caret::upstream(pop.range.end));
-                // 按 style.rs 胶囊真实高度计算锚框，让箭头尖端紧贴上标胶囊底部/顶部
-                let line_h = f32::from(geom.line_height()).max(18.0);
-                let approx_font = (line_h / 1.6).max(12.0);
-                let pill_h = ((approx_font * 0.68).max(10.5) + 4.0).min(line_h);
-                let pill_l = left_pt.x + px(2.0);
-                let pill_r = (right_pt.x - px(1.0)).max(pill_l + px(12.0));
-                let trigger_bounds = Bounds::new(
-                    point(pill_l, left_pt.y),
-                    size(pill_r - pill_l, px(pill_h)),
-                );
-                return Some(ResolvedFootnoteTarget {
-                    label: pop.label.clone(),
-                    trigger_bounds,
-                    anim_key: self.footnote_popover_epoch,
-                    is_hover_or_pin: true,
-                });
-            }
+        if let Some(pop) = self.footnote_popover.as_ref()
+            && let Some(geom) = geoms.get(&pop.leaf_key)
+        {
+            let left_pt = geom.position_for_caret(Caret::new(pop.range.start));
+            let right_pt = geom.position_for_caret(Caret::upstream(pop.range.end));
+            // 按 style.rs 胶囊真实高度计算锚框，让箭头尖端紧贴上标胶囊底部/顶部
+            let line_h = f32::from(geom.line_height()).max(18.0);
+            let approx_font = (line_h / 1.6).max(12.0);
+            let pill_h = ((approx_font * 0.68).max(10.5) + 4.0).min(line_h);
+            let pill_l = left_pt.x + px(2.0);
+            let pill_r = (right_pt.x - px(1.0)).max(pill_l + px(12.0));
+            let trigger_bounds = Bounds::new(
+                point(pill_l, left_pt.y),
+                size(pill_r - pill_l, px(pill_h)),
+            );
+            return Some(ResolvedFootnoteTarget {
+                label: pop.label.clone(),
+                trigger_bounds,
+                anim_key: self.footnote_popover_epoch,
+                is_hover_or_pin: true,
+            });
         }
 
         // 2. 光标位于展开态 `[^label]` 内（例如点击脚注右侧或方向键移入进行行内编辑）

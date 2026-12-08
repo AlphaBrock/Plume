@@ -21,11 +21,11 @@ impl<'a> Builder<'a> {
         if disp.is_empty() {
             return;
         }
-        if let Some((last, s)) = self.view.runs.last_mut() {
-            if last.end == disp.start && s == style {
-                last.end = disp.end;
-                return;
-            }
+        if let Some((last, s)) = self.view.runs.last_mut()
+            && last.end == disp.start && s == style
+        {
+            last.end = disp.end;
+            return;
         }
         self.view.runs.push((disp, style.clone()));
     }
@@ -113,31 +113,31 @@ impl<'a> Builder<'a> {
     pub(super) fn children(&mut self, kids: &[Node], style: &Style) {
         let mut i = 0;
         while i < kids.len() {
-            if let Node::Html(h) = &kids[i] {
-                if let Some(tag) = open_tag(&h.value) {
-                    // 支持同名嵌套标签（如 `<span>外 <span style="color:red">内</span></span>`）
-                    let mut depth = 1usize;
-                    let mut close = None;
-                    for (rel, n) in kids[i + 1..].iter().enumerate() {
-                        if let Node::Html(c) = n {
-                            if open_tag(&c.value).as_deref() == Some(tag.as_str()) {
-                                depth += 1;
-                            } else if is_close_tag(&c.value, &tag) {
-                                depth -= 1;
-                                if depth == 0 {
-                                    close = Some(rel);
-                                    break;
-                                }
+            if let Node::Html(h) = &kids[i]
+                && let Some(tag) = open_tag(&h.value)
+            {
+                // 支持同名嵌套标签（如 `<span>外 <span style="color:red">内</span></span>`）
+                let mut depth = 1usize;
+                let mut close = None;
+                for (rel, n) in kids[i + 1..].iter().enumerate() {
+                    if let Node::Html(c) = n {
+                        if open_tag(&c.value).as_deref() == Some(tag.as_str()) {
+                            depth += 1;
+                        } else if is_close_tag(&c.value, &tag) {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(rel);
+                                break;
                             }
                         }
                     }
-                    if let (Some(rel), Some(open_r)) = (close, pos(&kids[i])) {
-                        let j = i + 1 + rel;
-                        if let Some(close_r) = pos(&kids[j]) {
-                            self.html_pair(&tag, open_r, close_r, &kids[i + 1..j], style);
-                            i = j + 1;
-                            continue;
-                        }
+                }
+                if let (Some(rel), Some(open_r)) = (close, pos(&kids[i])) {
+                    let j = i + 1 + rel;
+                    if let Some(close_r) = pos(&kids[j]) {
+                        self.html_pair(&tag, open_r, close_r, &kids[i + 1..j], style);
+                        i = j + 1;
+                        continue;
                     }
                 }
             }
@@ -516,10 +516,10 @@ impl<'a> Builder<'a> {
         }
         // 替代文字的源码范围，改替代文字时用
         let src = &self.src[r.clone()];
-        if src.starts_with("![") {
-            if let Some(close) = src.find("](").or_else(|| src.find("][")).or_else(|| src.rfind(']')) {
-                self.view.elems[idx].inner = r.start + 2..r.start + close;
-            }
+        if src.starts_with("![")
+            && let Some(close) = src.find("](").or_else(|| src.find("][")).or_else(|| src.rfind(']'))
+        {
+            self.view.elems[idx].inner = r.start + 2..r.start + close;
         }
         self.gap_to(r.start, style);
         let atom = Atom::Image {

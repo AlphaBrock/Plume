@@ -146,9 +146,7 @@ async fn receive_inbox<T>(
                 return Some(val);
             }
         }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return None;
-        };
+        let remaining = deadline.checked_duration_since(Instant::now())?;
         if remaining.is_zero() {
             return None;
         }
@@ -312,27 +310,26 @@ pub(super) async fn run_webview2_worker(cx: &mut AsyncApp) {
                 v.execute_script(&format!("plumeRasterSvg({req_id}, {js_b64}, 760, 2)"));
                 if let Some(Ok(json)) =
                     receive_inbox(Duration::from_secs(15), cx, |m| parse_answer(m, req_id)).await
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&json)
                 {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) {
-                        let png_b64 = val.get("png").and_then(|v| v.as_str()).unwrap_or("");
-                        let lw = val.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                        let lh = val.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                        if let Some(png_bytes) = image_cache::decode_base64_str(png_b64)
-                            && lw > 0.0
-                            && lh > 0.0
-                        {
-                            cx.background_executor()
-                                .spawn(async move {
-                                    let _ = image_cache::upgrade_browser_svg(
-                                        &cache_key,
-                                        &svg_bytes,
-                                        &png_bytes,
-                                        lw,
-                                        lh,
-                                    );
-                                })
-                                .detach();
-                        }
+                    let png_b64 = val.get("png").and_then(|v| v.as_str()).unwrap_or("");
+                    let lw = val.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    let lh = val.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    if let Some(png_bytes) = image_cache::decode_base64_str(png_b64)
+                        && lw > 0.0
+                        && lh > 0.0
+                    {
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = image_cache::upgrade_browser_svg(
+                                    &cache_key,
+                                    &svg_bytes,
+                                    &png_bytes,
+                                    lw,
+                                    lh,
+                                );
+                            })
+                            .detach();
                     }
                 }
             }

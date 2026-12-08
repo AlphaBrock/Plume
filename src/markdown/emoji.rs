@@ -126,7 +126,8 @@ fn parse_cmap_ranges(cmap: &[u8]) -> Option<Vec<(u32, u32)>> {
                 }
             }
         }
-    } else if let Some(off) = fmt4_off {
+    } else {
+        let off = fmt4_off?;
         let seg_count = (read_u16_be(cmap, off + 6)? / 2) as usize;
         let end_codes_off = off + 14;
         let start_codes_off = end_codes_off + seg_count * 2 + 2;
@@ -148,26 +149,24 @@ fn parse_cmap_ranges(cmap: &[u8]) -> Option<Vec<(u32, u32)>> {
                 for cp in start..=end {
                     let glyph_pos =
                         id_range_off + s * 2 + usize::from(range_offset) + ((cp - start) as usize) * 2;
-                    if let Some(gid) = read_u16_be(cmap, glyph_pos) {
-                        if gid != 0 {
-                            raw.push((cp, cp));
-                        }
+                    if let Some(gid) = read_u16_be(cmap, glyph_pos)
+                        && gid != 0
+                    {
+                        raw.push((cp, cp));
                     }
                 }
             }
         }
-    } else {
-        return None;
     }
 
     raw.sort_unstable_by_key(|&(s, _)| s);
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
     for (s, e) in raw {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1.saturating_add(1) {
-                last.1 = last.1.max(e);
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && s <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(e);
+            continue;
         }
         merged.push((s, e));
     }
@@ -182,32 +181,32 @@ fn load_system_emoji_support() -> FontEmojiSupport {
     candidates.push(std::path::PathBuf::from(r"C:\Windows\Fonts\seguiemj.ttf"));
 
     for path in candidates {
-        if let Some(cmap) = read_ttf_cmap_table(&path) {
-            if let Some(ranges) = parse_cmap_ranges(&cmap) {
-                let mut sup = FontEmojiSupport {
-                    ranges,
-                    max_zwj_version: emojis::EmojiVersion::new(12, 0),
-                    has_cmap: true,
-                };
-                // 通过各 Unicode 里程碑单码位探测当前系统 seguiemj.ttf 的真实 Emoji 版本，
-                // 防止系统 GSUB 未包含更新版本 ZWJ 合字时渲染拆裂成两个表情。
-                sup.max_zwj_version = if sup.has_codepoint(0x1FAEB) {
-                    emojis::EmojiVersion::new(18, 0)
-                } else if sup.has_codepoint(0x1FAEA) {
-                    emojis::EmojiVersion::new(17, 0)
-                } else if sup.has_codepoint(0x1FAE9) {
-                    emojis::EmojiVersion::new(16, 0)
-                } else if sup.has_codepoint(0x1FA77) {
-                    emojis::EmojiVersion::new(15, 0)
-                } else if sup.has_codepoint(0x1FAE0) {
-                    emojis::EmojiVersion::new(14, 0)
-                } else if sup.has_codepoint(0x1F972) {
-                    emojis::EmojiVersion::new(13, 0)
-                } else {
-                    emojis::EmojiVersion::new(12, 0)
-                };
-                return sup;
-            }
+        if let Some(cmap) = read_ttf_cmap_table(&path)
+            && let Some(ranges) = parse_cmap_ranges(&cmap)
+        {
+            let mut sup = FontEmojiSupport {
+                ranges,
+                max_zwj_version: emojis::EmojiVersion::new(12, 0),
+                has_cmap: true,
+            };
+            // 通过各 Unicode 里程碑单码位探测当前系统 seguiemj.ttf 的真实 Emoji 版本，
+            // 防止系统 GSUB 未包含更新版本 ZWJ 合字时渲染拆裂成两个表情。
+            sup.max_zwj_version = if sup.has_codepoint(0x1FAEB) {
+                emojis::EmojiVersion::new(18, 0)
+            } else if sup.has_codepoint(0x1FAEA) {
+                emojis::EmojiVersion::new(17, 0)
+            } else if sup.has_codepoint(0x1FAE9) {
+                emojis::EmojiVersion::new(16, 0)
+            } else if sup.has_codepoint(0x1FA77) {
+                emojis::EmojiVersion::new(15, 0)
+            } else if sup.has_codepoint(0x1FAE0) {
+                emojis::EmojiVersion::new(14, 0)
+            } else if sup.has_codepoint(0x1F972) {
+                emojis::EmojiVersion::new(13, 0)
+            } else {
+                emojis::EmojiVersion::new(12, 0)
+            };
+            return sup;
         }
     }
 

@@ -54,10 +54,12 @@ fn loaded_fallback_font() -> Vec<mathra::font::FallbackFont> {
 /// 回退字体也没有的字符用宽松模式画成方框。嵌套深度由 mathra 限制在 64 层，不会爆栈。
 pub(super) fn convert(tex: &str, display: bool) -> Result<mathra::Output, String> {
     let run = |strict: bool, fallback_fonts: &[mathra::font::FallbackFont]| {
-        let mut options = mathra::Options::default();
-        options.display = display;
-        options.strict = strict;
-        options.fallback_fonts = fallback_fonts.to_vec();
+        let options = mathra::Options {
+            display,
+            strict,
+            fallback_fonts: fallback_fonts.to_vec(),
+            ..Default::default()
+        };
         std::panic::catch_unwind(AssertUnwindSafe(|| mathra::convert(tex, &options)))
             .map_err(|_| "formula renderer crashed".to_string())
     };

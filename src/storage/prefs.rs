@@ -96,24 +96,13 @@ pub enum ImageUploaderKind {
 }
 
 /// 新建文件的默认换行符风格（Windows 默认 CRLF，其他平台默认 LF）
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DefaultLineEnding {
+    #[cfg_attr(not(windows), default)]
     Lf,
+    #[cfg_attr(windows, default)]
     Crlf,
-}
-
-impl Default for DefaultLineEnding {
-    fn default() -> Self {
-        #[cfg(windows)]
-        {
-            Self::Crlf
-        }
-        #[cfg(not(windows))]
-        {
-            Self::Lf
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

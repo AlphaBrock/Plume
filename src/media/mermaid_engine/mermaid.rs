@@ -59,12 +59,11 @@ pub(super) struct DiagramCache {
 
 impl DiagramCache {
     fn touch(&mut self, key: u64) {
-        if let Some(pos) = self.order.iter().position(|k| *k == key) {
-            if pos + 1 < self.order.len() {
-                if let Some(k) = self.order.remove(pos) {
-                    self.order.push_back(k);
-                }
-            }
+        if let Some(pos) = self.order.iter().position(|k| *k == key)
+            && pos + 1 < self.order.len()
+            && let Some(k) = self.order.remove(pos)
+        {
+            self.order.push_back(k);
         }
     }
 

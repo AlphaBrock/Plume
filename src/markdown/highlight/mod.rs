@@ -73,8 +73,11 @@ fn hash_code_key(canon: &str, text: &str, dark: bool) -> (u64, u64, bool) {
     (h1, h2 ^ (text.len() as u64).rotate_left(17), dark)
 }
 
+/// (文本哈希, 文本哈希2, 深色)
+type StyleCacheKey = (u64, u64, bool);
+
 struct HighlightStyleCache {
-    map: std::collections::HashMap<(u64, u64, bool), Vec<(Range<usize>, HighlightStyle)>>,
+    map: std::collections::HashMap<StyleCacheKey, Vec<(Range<usize>, HighlightStyle)>>,
     order: std::collections::VecDeque<(u64, u64, bool)>,
 }
 
@@ -116,10 +119,10 @@ pub fn highlight_styles(lang: &str, text: &str, dark: bool) -> Vec<(Range<usize>
     }
     let key = hash_code_key(canon.as_ref(), text, dark);
     let cache = style_cache();
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.map.get(&key) {
-            return hit.clone();
-        }
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.map.get(&key)
+    {
+        return hit.clone();
     }
     let styles: Vec<(Range<usize>, HighlightStyle)> = spans(canon.as_ref(), text, dark)
         .into_iter()
@@ -134,16 +137,16 @@ pub fn highlight_styles(lang: &str, text: &str, dark: bool) -> Vec<(Range<usize>
             )
         })
         .collect();
-    if let Ok(mut guard) = cache.lock() {
-        if !guard.map.contains_key(&key) {
-            if guard.order.len() >= MAX_HIGHLIGHT_CACHE_ENTRIES {
-                if let Some(old) = guard.order.pop_front() {
-                    guard.map.remove(&old);
-                }
-            }
-            guard.order.push_back(key);
-            guard.map.insert(key, styles.clone());
+    if let Ok(mut guard) = cache.lock()
+        && !guard.map.contains_key(&key)
+    {
+        if guard.order.len() >= MAX_HIGHLIGHT_CACHE_ENTRIES
+            && let Some(old) = guard.order.pop_front()
+        {
+            guard.map.remove(&old);
         }
+        guard.order.push_back(key);
+        guard.map.insert(key, styles.clone());
     }
     styles
 }

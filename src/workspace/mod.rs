@@ -173,10 +173,10 @@ pub fn open(
         window_min_size: Some(size(px(820.), px(560.))),
         ..Default::default()
     };
-    if theme::is_glass(cx) {
-        if let Some(backdrop) = platform::backdrop() {
-            options.window_background = backdrop;
-        }
+    if theme::is_glass(cx)
+        && let Some(backdrop) = platform::backdrop()
+    {
+        options.window_background = backdrop;
     }
     let dark = theme::is_dark(cx);
 
@@ -282,6 +282,9 @@ type FootnoteRefIndex = Arc<HashMap<String, Vec<LeafAddr>>>;
 /// 按 `(标签页, 文档版本)` 缓存的文档派生数据
 type DocCache<T> = RefCell<Option<((u64, u64), T)>>;
 
+/// 行内视频播放器同步状态：(block_id, rect, visible)
+type VideoSyncState = (u64, (i32, i32, i32, i32), bool);
+
 pub struct MarkdownWorkspace {
     doc: RichDoc,
     prefs: WorkspacePrefs,
@@ -342,8 +345,8 @@ pub struct MarkdownWorkspace {
     /// 字数统计按块 128 位内容指纹缓存及按 `(tab_id, revision)` 命中的 O(1) 文档级快照缓存
     stats_cache: RefCell<HashMap<u64, (u128, usize, usize)>>,
     cached_stats: RefCell<Option<((u64, u64), crate::markdown::DocStats)>>,
-    cached_outline: RefCell<Option<((u64, u64), Arc<Vec<crate::markdown::OutlineItem>>)>>,
-    cached_display_numbers: RefCell<Option<((u64, u64), Arc<HashMap<usize, u32>>)>>,
+    cached_outline: DocCache<Arc<Vec<crate::markdown::OutlineItem>>>,
+    cached_display_numbers: DocCache<Arc<HashMap<usize, u32>>>,
     cached_footnote_refs: RefCell<Option<((u64, u64), FootnoteRefIndex)>>,
     cached_block_index: DocCache<Rc<DocBlockIndex>>,
     /// 已上传图床、等关标签或退出时再删的本地临时图片
@@ -447,7 +450,7 @@ pub struct MarkdownWorkspace {
     /// 命令面板焦点陷阱句柄（搭配 `gpui-kit` `FocusTrapElement` 防止 Tab 逃逸到背后控件）。
     cmd_palette_focus: FocusHandle,
     /// 行内视频播放器上次同步的 (block_id, rect, visible)，帧间未变时跳过冗余 HWND 同步。
-    last_video_sync: Rc<Cell<Option<(u64, (i32, i32, i32, i32), bool)>>>,
+    last_video_sync: Rc<Cell<Option<VideoSyncState>>>,
 
     find_open: bool,
     /// 查找浮层是否停留在「替换」标签页。
@@ -542,10 +545,10 @@ impl Render for MarkdownWorkspace {
         }
         image_cache::drain_dropped_images(window);
         self.sync_placeholders(window, cx);
-        if self.doc.dirty {
-            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                tab.preview = false;
-            }
+        if self.doc.dirty
+            && let Some(tab) = self.tabs.get_mut(self.active_tab)
+        {
+            tab.preview = false;
         }
 
         self.tick_smooth_scroll(window);

@@ -100,10 +100,10 @@ impl MarkdownWorkspace {
                 if recent_glyphs.len() >= emoji::PER_LINE {
                     break;
                 }
-                if !recent_glyphs.iter().any(|(g, _)| *g == def) {
-                    if let Some(e) = emojis::get(def).filter(|e| emoji::is_supported_emoji(e)) {
-                        recent_glyphs.push((e.as_str(), e.name()));
-                    }
+                if !recent_glyphs.iter().any(|(g, _)| *g == def)
+                    && let Some(e) = emojis::get(def).filter(|e| emoji::is_supported_emoji(e))
+                {
+                    recent_glyphs.push((e.as_str(), e.name()));
                 }
             }
             grid_box = grid_box

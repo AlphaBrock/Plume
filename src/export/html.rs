@@ -271,15 +271,15 @@ fn path_within_allowed_roots(path: &Path, base_dir: Option<&Path>) -> bool {
     let Ok(canon) = fs::canonicalize(path) else {
         return false;
     };
-    if let Some(base) = base_dir.and_then(|d| fs::canonicalize(d).ok()) {
-        if canon.starts_with(&base) {
-            return true;
-        }
+    if let Some(base) = base_dir.and_then(|d| fs::canonicalize(d).ok())
+        && canon.starts_with(&base)
+    {
+        return true;
     }
-    if let Some(data_dir) = crate::storage::data_dir().and_then(|d| fs::canonicalize(d).ok()) {
-        if canon.starts_with(&data_dir) {
-            return true;
-        }
+    if let Some(data_dir) = crate::storage::data_dir().and_then(|d| fs::canonicalize(d).ok())
+        && canon.starts_with(&data_dir)
+    {
+        return true;
     }
     false
 }

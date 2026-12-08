@@ -524,8 +524,6 @@ pub(super) fn mermaid_template_source(kind: &str) -> &'static str {
     }
 }
 
-/// 全局持有当前工作区的弱引用，便于收到 shutdown / EOF 时同步写出恢复数据。
-
 /// 虚拟化的高度缓存：环境（有效排版列宽、字号、宽版、界面缩放）变了递增 `env_gen`，
 /// 保留旧实测高度作离屏回退，避免缩放/最大化瞬间把全篇退回粗估高度导致滚动条剧烈跳动。
 #[derive(Default)]

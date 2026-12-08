@@ -575,10 +575,10 @@ fn quote_with_nested_blocks_is_kept_when_edited() {
     let src = "> 引用第一段\n>\n> - 引用里的列表\n> ```js\n> let a = 1;\n> ```\n";
     let mut doc = RichDoc::from_markdown(src, None);
     assert_eq!(doc.blocks.len(), 3, "{:?}", doc.blocks);
-    for idx in 0..3 {
-        if let Some(rt) = doc.blocks[idx].rich_text_mut() {
+    for block in doc.blocks.iter_mut().take(3) {
+        if let Some(rt) = block.rich_text_mut() {
             rt.insert_str(0, "改");
-        } else if let Some(raw) = doc.blocks[idx].raw_text_mut() {
+        } else if let Some(raw) = block.raw_text_mut() {
             raw.push_str(" // 改");
         }
     }

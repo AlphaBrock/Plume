@@ -7,6 +7,7 @@ use super::*;
 
 struct ExternalConflictNotice;
 
+#[allow(clippy::large_enum_variant)] // 每次外部改动只产生一个，装箱省不下什么
 enum ExternalTabChange {
     Deleted {
         tab_id: u64,

@@ -241,13 +241,12 @@ pub fn push_net_unclosed_html_tags(input: &str, stack: &mut Vec<String>) {
             if j < len {
                 // 仅当闭合标签确实写完了 `>` 才弹出栈
                 j += 1;
-                if !close_name.is_empty() {
-                    if let Some(pos) = stack
-                        .iter()
-                        .rposition(|open| open.eq_ignore_ascii_case(close_name))
-                    {
-                        stack.truncate(pos);
-                    }
+                if !close_name.is_empty()
+                    && let Some(pos) = stack
+                    .iter()
+                    .rposition(|open| open.eq_ignore_ascii_case(close_name))
+                {
+                    stack.truncate(pos);
                 }
             }
             i = j;
@@ -396,7 +395,7 @@ fn parse_hex_color(hex: &str) -> Option<[u8; 4]> {
 }
 
 fn parse_rgb_func(inner: &str) -> Option<[u8; 4]> {
-    let normalized = inner.replace('/', " ").replace(',', " ");
+    let normalized = inner.replace(['/', ','], " ");
     let parts: Vec<&str> = normalized.split_whitespace().collect();
     if parts.len() < 3 {
         return None;
@@ -422,7 +421,7 @@ fn parse_rgb_func(inner: &str) -> Option<[u8; 4]> {
 }
 
 fn parse_hsl_func(inner: &str) -> Option<[u8; 4]> {
-    let normalized = inner.replace('/', " ").replace(',', " ");
+    let normalized = inner.replace(['/', ','], " ");
     let parts: Vec<&str> = normalized.split_whitespace().collect();
     if parts.len() < 3 {
         return None;
@@ -876,15 +875,15 @@ fn parse_dom(input: &str) -> Vec<DomNode> {
 
 fn auto_close_implicit_parent(next_tag: &str, stack: &mut Vec<DomElement>) {
     while stack.len() > 1 {
-        let should_pop = match (stack.last().map(|e| e.tag.as_str()), next_tag) {
+        let should_pop = matches!(
+            (stack.last().map(|e| e.tag.as_str()), next_tag),
             (Some("li"), "li")
             | (Some("dt"), "dt" | "dd")
             | (Some("dd"), "dt" | "dd")
             | (Some("td" | "th"), "td" | "th" | "tr")
             | (Some("tr"), "tr")
-            | (Some("p"), "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "dl" | "table" | "blockquote" | "pre" | "hr" | "details") => true,
-            _ => false,
-        };
+            | (Some("p"), "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "dl" | "table" | "blockquote" | "pre" | "hr" | "details")
+        );
         if !should_pop {
             break;
         }
@@ -1088,14 +1087,14 @@ fn parse_align_attr(attrs: &HashMap<String, String>, fallback: HtmlAlign) -> Htm
             _ => {}
         }
     }
-    if let Some(style) = attrs.get("style") {
-        if let Some(val) = extract_css_prop(style, "text-align") {
-            match val.to_ascii_lowercase().as_str() {
-                "center" => return HtmlAlign::Center,
-                "right" => return HtmlAlign::Right,
-                "left" => return HtmlAlign::Left,
-                _ => {}
-            }
+    if let Some(style) = attrs.get("style")
+        && let Some(val) = extract_css_prop(style, "text-align")
+    {
+        match val.to_ascii_lowercase().as_str() {
+            "center" => return HtmlAlign::Center,
+            "right" => return HtmlAlign::Right,
+            "left" => return HtmlAlign::Left,
+            _ => {}
         }
     }
     fallback
@@ -1238,10 +1237,9 @@ fn apply_css_inline_style(css: &str, style: &mut HtmlTextStyle) {
     }
     if let Some(v) = extract_css_prop(css, "background-color")
         .or_else(|| extract_css_prop(css, "background"))
+        && let Some(c) = parse_css_background_color(v)
     {
-        if let Some(c) = parse_css_background_color(v) {
-            style.bg_color = Some(c);
-        }
+        style.bg_color = Some(c);
     }
     if let Some(w) = extract_css_prop(css, "font-weight") {
         let lw = w.to_ascii_lowercase();
@@ -1892,10 +1890,8 @@ fn parse_picture_element(el: &DomElement) -> Option<HtmlImg> {
                     }
                 }
             }
-            "img" => {
-                if fallback_img.is_none() {
-                    fallback_img = parse_img_element(sub);
-                }
+            "img" if fallback_img.is_none() => {
+                fallback_img = parse_img_element(sub);
             }
             _ => {}
         }
@@ -2165,7 +2161,7 @@ mod tests {
         ));
 
         let open_default = "<details open>\n<summary>Expanded</summary>";
-        assert_eq!(parse_multiblock_details_open(open_default).unwrap().0, true);
+        assert!(parse_multiblock_details_open(open_default).unwrap().0);
 
         assert!(is_multiblock_details_close("</details>"));
         assert!(is_pure_details_close("  </details> <!-- end --> "));

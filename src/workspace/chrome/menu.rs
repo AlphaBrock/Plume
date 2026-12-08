@@ -291,16 +291,15 @@ impl MarkdownWorkspace {
                 cx.notify();
             }
             "right" => {
-                if !menu.in_sub {
-                    if let Some(ix) = menu.selected {
-                        if let Some(MenuEntry::Submenu { entries, .. }) = menu.entries.get(ix) {
-                            let first = step(entries, None, true);
-                            menu.open_sub = Some(ix);
-                            menu.in_sub = true;
-                            menu.sub_selected = first;
-                            cx.notify();
-                        }
-                    }
+                if !menu.in_sub
+                    && let Some(ix) = menu.selected
+                    && let Some(MenuEntry::Submenu { entries, .. }) = menu.entries.get(ix)
+                {
+                    let first = step(entries, None, true);
+                    menu.open_sub = Some(ix);
+                    menu.in_sub = true;
+                    menu.sub_selected = first;
+                    cx.notify();
                 }
             }
             "left" => {
@@ -573,16 +572,15 @@ impl MarkdownWorkspace {
                                 geometry.borrow_mut().sub_rows.insert(ix, bounds);
                             })
                             .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                                if *hovering {
-                                    if let Some(m) = &mut this.app_menu {
-                                        if m.open_sub != Some(ix) {
-                                            m.open_sub = Some(ix);
-                                            m.selected = Some(ix);
-                                            m.in_sub = false;
-                                            m.sub_selected = None;
-                                            cx.notify();
-                                        }
-                                    }
+                                if *hovering
+                                    && let Some(m) = &mut this.app_menu
+                                    && m.open_sub != Some(ix)
+                                {
+                                    m.open_sub = Some(ix);
+                                    m.selected = Some(ix);
+                                    m.in_sub = false;
+                                    m.sub_selected = None;
+                                    cx.notify();
                                 }
                             }))
                             .on_click(cx.listener(move |this, _, _, cx| {

@@ -25,12 +25,11 @@ pub fn seed_cached_image(raw_uri: &str, base_dir: Option<&Path>, img: CachedImag
 pub fn get_cached_image(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<CachedImage>> {
     let norm = normalize_uri(raw_uri);
     let key = cache_key_for(&norm, base_dir);
-    if let Ok(s) = store().lock() {
-        if let Some(stored) = s.entries.get(&key) {
-            if let CacheEntry::Ready(img) | CacheEntry::Reloading(img) = &stored.entry {
-                return Some(img.clone());
-            }
-        }
+    if let Ok(s) = store().lock()
+        && let Some(stored) = s.entries.get(&key)
+        && let CacheEntry::Ready(img) | CacheEntry::Reloading(img) = &stored.entry
+    {
+        return Some(img.clone());
     }
     None
 }
@@ -73,10 +72,10 @@ pub fn reload_image(
         return None;
     }
 
-    if is_remote_uri(&norm) {
-        if let Some(path) = disk_cache_path(&norm) {
-            let _ = std::fs::remove_file(path);
-        }
+    if is_remote_uri(&norm)
+        && let Some(path) = disk_cache_path(&norm)
+    {
+        let _ = std::fs::remove_file(path);
     }
 
     notify_ui_refresh();
@@ -240,13 +239,13 @@ fn decode_bytes_with_svg_upgrade(
 
 fn fetch_and_decode_remote(url: &str, max_width: u32) -> Result<(CachedImage, Option<Vec<u8>>), String> {
     // 1. 先检查磁盘缓存
-    if let Some(disk_path) = disk_cache_path(url) {
-        if let Ok(cached_bytes) = std::fs::read(&disk_path) {
-            if let Ok(decoded) = decode_bytes_with_svg_upgrade(&cached_bytes, Some(url), max_width) {
-                return Ok(decoded);
-            }
-            let _ = std::fs::remove_file(&disk_path);
+    if let Some(disk_path) = disk_cache_path(url)
+        && let Ok(cached_bytes) = std::fs::read(&disk_path)
+    {
+        if let Ok(decoded) = decode_bytes_with_svg_upgrade(&cached_bytes, Some(url), max_width) {
+            return Ok(decoded);
         }
+        let _ = std::fs::remove_file(&disk_path);
     }
     // 2. 通过原生 WinHTTP 下载（自动代理 + TLS 1.2/1.3 回退 + 自动解压）
     #[cfg(windows)]

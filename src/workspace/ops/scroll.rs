@@ -144,10 +144,10 @@ impl MarkdownWorkspace {
                     let retry = cx.entity().downgrade();
                     window.on_next_frame(move |_, cx| {
                         let _ = retry.update(cx, |this, cx| {
-                            if let Some(p2) = this.pending_scroll_leaf.take() {
-                                if this.try_scroll_to_leaf(p2) {
-                                    cx.notify();
-                                }
+                            if let Some(p2) = this.pending_scroll_leaf.take()
+                                && this.try_scroll_to_leaf(p2)
+                            {
+                                cx.notify();
                             }
                         });
                     });
@@ -276,10 +276,10 @@ impl MarkdownWorkspace {
                 delta.is_finite().then(|| (cur_y - delta).clamp(-max_y, 0.0))
             })
         });
-        if let Some(exact) = exact_y {
-            if (exact - self.scroll_tween.target()).abs() > 3.0 {
-                self.scroll_tween.retarget_keep_progress(exact);
-            }
+        if let Some(exact) = exact_y
+            && (exact - self.scroll_tween.target()).abs() > 3.0
+        {
+            self.scroll_tween.retarget_keep_progress(exact);
         }
         let still_moving = self.scroll_tween.is_moving();
         let next_y = if still_moving {
@@ -429,8 +429,7 @@ impl MarkdownWorkspace {
         heading_indices
             .iter()
             .copied()
-            .filter(|&idx| idx <= cur_block)
-            .last()
+            .rfind(|&idx| idx <= cur_block)
             .or_else(|| heading_indices.first().copied())
     }
 
@@ -882,8 +881,7 @@ fn resolve_active_outline_heading(
             return heading_indices
                 .iter()
                 .copied()
-                .filter(|&idx| idx <= cur_block)
-                .last()
+                .rfind(|&idx| idx <= cur_block)
                 .or(Some(first_heading));
         }
     }
@@ -891,8 +889,7 @@ fn resolve_active_outline_heading(
     heading_indices
         .iter()
         .copied()
-        .filter(|&idx| tops.get(idx).is_some_and(|&t| t <= threshold))
-        .last()
+        .rfind(|&idx| tops.get(idx).is_some_and(|&t| t <= threshold))
         .or(Some(first_heading))
 }
 

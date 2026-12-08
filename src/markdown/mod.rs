@@ -19,6 +19,7 @@ pub enum TableAlign {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // CodeBlock / MathBlock / HtmlBlock 是通用叫法，改名只会添乱
 pub enum Block {
     Frontmatter {
         yaml: String,

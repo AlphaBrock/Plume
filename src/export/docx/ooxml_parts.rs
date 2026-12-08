@@ -547,7 +547,7 @@ pub fn numbering_xml(ordered_lists: &[OrderedListDef]) -> String {
     for lvl in 0..9u32 {
         let ch = bullets[(lvl as usize) % bullets.len()];
         let left = super::builder::list_indent_dxa(lvl);
-        let _ = write!(
+        let _ = writeln!(
             out,
             "    <w:lvl w:ilvl=\"{lvl}\">\
              <w:start w:val=\"1\"/>\
@@ -556,7 +556,7 @@ pub fn numbering_xml(ordered_lists: &[OrderedListDef]) -> String {
              <w:lvlJc w:val=\"left\"/>\
              <w:pPr><w:ind w:left=\"{left}\" w:hanging=\"260\"/></w:pPr>\
              <w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Microsoft YaHei\"/></w:rPr>\
-             </w:lvl>\n"
+             </w:lvl>"
         );
     }
     out.push_str(
@@ -570,7 +570,7 @@ pub fn numbering_xml(ordered_lists: &[OrderedListDef]) -> String {
         let fmt = fmts[(lvl as usize) % fmts.len()];
         let left = super::builder::list_indent_dxa(lvl);
         let marker = lvl + 1;
-        let _ = write!(
+        let _ = writeln!(
             out,
             "    <w:lvl w:ilvl=\"{lvl}\">\
              <w:start w:val=\"1\"/>\
@@ -578,7 +578,7 @@ pub fn numbering_xml(ordered_lists: &[OrderedListDef]) -> String {
              <w:lvlText w:val=\"%{marker}.\"/>\
              <w:lvlJc w:val=\"left\"/>\
              <w:pPr><w:ind w:left=\"{left}\" w:hanging=\"280\"/></w:pPr>\
-             </w:lvl>\n"
+             </w:lvl>"
         );
     }
     out.push_str("  </w:abstractNum>\n");

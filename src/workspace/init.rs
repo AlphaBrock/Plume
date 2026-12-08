@@ -84,10 +84,10 @@ impl MarkdownWorkspace {
             None => last_root,
         }
         .filter(|p| p.is_dir());
-        if let Some(root) = &folder_root {
-            if prefs.workspaces.is_empty() {
-                prefs.add_workspace(&root.to_string_lossy());
-            }
+        if let Some(root) = &folder_root
+            && prefs.workspaces.is_empty()
+        {
+            prefs.add_workspace(&root.to_string_lossy());
         }
         let home_browse_dir = folder_root.clone();
         let home_tab = if folder_root.is_some() {
@@ -319,25 +319,24 @@ impl MarkdownWorkspace {
                 if this.suppress_sync {
                     return;
                 }
-                if matches!(event, InputEvent::Change) {
-                    if let Some(target_id) = this.editing_mermaid_id {
-                        let new_code = state.read(cx).value().to_string();
-                        let changed = this.doc.blocks.iter().any(|b| {
-                            matches!(b, RichBlock::CodeBlock { id, code, .. } if *id == target_id && *code != new_code)
-                        });
-                        if changed {
-                            this.record_input_undo(target_id);
-                        }
-                        if let Some(RichBlock::CodeBlock { code, .. }) =
-                            this.doc.blocks.iter_mut().find(|b| b.id() == target_id)
-                        {
-                            if *code != new_code {
-                                *code = new_code;
-                                this.doc.dirty = true;
-                                this.doc.bump_revision();
-                                cx.notify();
-                            }
-                        }
+                if matches!(event, InputEvent::Change)
+                    && let Some(target_id) = this.editing_mermaid_id
+                {
+                    let new_code = state.read(cx).value().to_string();
+                    let changed = this.doc.blocks.iter().any(|b| {
+                        matches!(b, RichBlock::CodeBlock { id, code, .. } if *id == target_id && *code != new_code)
+                    });
+                    if changed {
+                        this.record_input_undo(target_id);
+                    }
+                    if let Some(RichBlock::CodeBlock { code, .. }) =
+                        this.doc.blocks.iter_mut().find(|b| b.id() == target_id)
+                        && *code != new_code
+                    {
+                        *code = new_code;
+                        this.doc.dirty = true;
+                        this.doc.bump_revision();
+                        cx.notify();
                     }
                 }
             },
@@ -350,41 +349,41 @@ impl MarkdownWorkspace {
                 if this.suppress_sync {
                     return;
                 }
-                if matches!(event, InputEvent::Change) {
-                    if let Some(target_id) = this.editing_video_id {
-                        let new_html = state.read(cx).value().to_string();
-                        let changed = this.doc.blocks.iter().any(|b| match b {
-                            RichBlock::HtmlBlock { id, html } if *id == target_id => {
-                                *html != new_html
-                            }
-                            RichBlock::Paragraph { id, content } if *id == target_id => {
-                                content.src() != new_html
-                            }
-                            _ => false,
-                        });
-                        if changed {
-                            this.record_input_undo(target_id ^ 0x5649_4445);
+                if matches!(event, InputEvent::Change)
+                    && let Some(target_id) = this.editing_video_id
+                {
+                    let new_html = state.read(cx).value().to_string();
+                    let changed = this.doc.blocks.iter().any(|b| match b {
+                        RichBlock::HtmlBlock { id, html } if *id == target_id => {
+                            *html != new_html
                         }
-                        if let Some(block) =
-                            this.doc.blocks.iter_mut().find(|b| b.id() == target_id)
-                        {
-                            match block {
-                                RichBlock::HtmlBlock { html, .. } if *html != new_html => {
-                                    *html = new_html;
-                                    this.doc.dirty = true;
-                                    this.doc.bump_revision();
-                                    cx.notify();
-                                }
-                                RichBlock::Paragraph { content, .. }
-                                    if content.src() != new_html =>
-                                {
-                                    *content = RichText::from_markdown(&new_html);
-                                    this.doc.dirty = true;
-                                    this.doc.bump_revision();
-                                    cx.notify();
-                                }
-                                _ => {}
+                        RichBlock::Paragraph { id, content } if *id == target_id => {
+                            content.src() != new_html
+                        }
+                        _ => false,
+                    });
+                    if changed {
+                        this.record_input_undo(target_id ^ 0x5649_4445);
+                    }
+                    if let Some(block) =
+                        this.doc.blocks.iter_mut().find(|b| b.id() == target_id)
+                    {
+                        match block {
+                            RichBlock::HtmlBlock { html, .. } if *html != new_html => {
+                                *html = new_html;
+                                this.doc.dirty = true;
+                                this.doc.bump_revision();
+                                cx.notify();
                             }
+                            RichBlock::Paragraph { content, .. }
+                                if content.src() != new_html =>
+                            {
+                                *content = RichText::from_markdown(&new_html);
+                                this.doc.dirty = true;
+                                this.doc.bump_revision();
+                                cx.notify();
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -398,18 +397,18 @@ impl MarkdownWorkspace {
                 if this.suppress_sync {
                     return;
                 }
-                if matches!(event, InputEvent::Change) {
-                    if let Some((addr, piece_idx)) = this.selected_image {
-                        let url = state.read(cx).value().to_string();
-                        let alt = this.image_alt_input.read(cx).value().to_string();
-                        let target = this.doc.leaf_key_for(addr).unwrap_or(0) ^ ((piece_idx as u64) << 48) ^ 1;
-                        this.record_input_undo(target);
-                        if let Some(rt) = this.doc.leaf_rich_text_mut(addr) {
-                            rt.update_image(piece_idx, alt, url);
-                            this.doc.dirty = true;
-                            this.doc.bump_revision();
-                            cx.notify();
-                        }
+                if matches!(event, InputEvent::Change)
+                    && let Some((addr, piece_idx)) = this.selected_image
+                {
+                    let url = state.read(cx).value().to_string();
+                    let alt = this.image_alt_input.read(cx).value().to_string();
+                    let target = this.doc.leaf_key_for(addr).unwrap_or(0) ^ ((piece_idx as u64) << 48) ^ 1;
+                    this.record_input_undo(target);
+                    if let Some(rt) = this.doc.leaf_rich_text_mut(addr) {
+                        rt.update_image(piece_idx, alt, url);
+                        this.doc.dirty = true;
+                        this.doc.bump_revision();
+                        cx.notify();
                     }
                 }
             },
@@ -422,18 +421,18 @@ impl MarkdownWorkspace {
                 if this.suppress_sync {
                     return;
                 }
-                if matches!(event, InputEvent::Change) {
-                    if let Some((addr, piece_idx)) = this.selected_image {
-                        let alt = state.read(cx).value().to_string();
-                        let url = this.image_url_input.read(cx).value().to_string();
-                        let target = this.doc.leaf_key_for(addr).unwrap_or(0) ^ ((piece_idx as u64) << 48) ^ 2;
-                        this.record_input_undo(target);
-                        if let Some(rt) = this.doc.leaf_rich_text_mut(addr) {
-                            rt.update_image(piece_idx, alt, url);
-                            this.doc.dirty = true;
-                            this.doc.bump_revision();
-                            cx.notify();
-                        }
+                if matches!(event, InputEvent::Change)
+                    && let Some((addr, piece_idx)) = this.selected_image
+                {
+                    let alt = state.read(cx).value().to_string();
+                    let url = this.image_url_input.read(cx).value().to_string();
+                    let target = this.doc.leaf_key_for(addr).unwrap_or(0) ^ ((piece_idx as u64) << 48) ^ 2;
+                    this.record_input_undo(target);
+                    if let Some(rt) = this.doc.leaf_rich_text_mut(addr) {
+                        rt.update_image(piece_idx, alt, url);
+                        this.doc.dirty = true;
+                        this.doc.bump_revision();
+                        cx.notify();
                     }
                 }
             },
@@ -459,28 +458,25 @@ impl MarkdownWorkspace {
                     if cur_len == prev_len.saturating_add(1)
                         && cur_pos <= cur_val.len()
                         && cur_val.is_char_boundary(cur_pos)
+                        && let Some(prefix) = cur_val[..cur_pos].strip_suffix("</")
+                        && let Some(tag) =
+                        crate::markdown::html_ast::unclosed_html_tag_for_closing_slash(
+                            prefix,
+                        )
                     {
-                        if let Some(prefix) = cur_val[..cur_pos].strip_suffix("</") {
-                            if let Some(tag) =
-                                crate::markdown::html_ast::unclosed_html_tag_for_closing_slash(
-                                    prefix,
-                                )
-                            {
-                                let expected = format!("{tag}>");
-                                let after = &cur_val[cur_pos..];
-                                let already_present = after
-                                    .as_bytes()
-                                    .get(..expected.len())
-                                    .is_some_and(|s| s.eq_ignore_ascii_case(expected.as_bytes()));
-                                if !already_present {
-                                    this.suppress_sync = true;
-                                    this.source_editor.update(cx, |ed, cx| {
-                                        ed.insert(expected.clone(), window, cx);
-                                    });
-                                    this.suppress_sync = false;
-                                    this.source_prev_len.set(cur_len + expected.len());
-                                }
-                            }
+                        let expected = format!("{tag}>");
+                        let after = &cur_val[cur_pos..];
+                        let already_present = after
+                            .as_bytes()
+                            .get(..expected.len())
+                            .is_some_and(|s| s.eq_ignore_ascii_case(expected.as_bytes()));
+                        if !already_present {
+                            this.suppress_sync = true;
+                            this.source_editor.update(cx, |ed, cx| {
+                                ed.insert(expected.clone(), window, cx);
+                            });
+                            this.suppress_sync = false;
+                            this.source_prev_len.set(cur_len + expected.len());
                         }
                     }
 

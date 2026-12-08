@@ -372,28 +372,28 @@ impl MarkdownWorkspace {
         );
 
         // 光标在表格里：插入/删除行列放进「表格」子菜单
-        if let Some(LeafAddr::TableCell { block, .. }) = self.cursor_leaf {
-            if matches!(self.doc.blocks.get(block), Some(RichBlock::Table { .. })) {
-                let mut table_items = self.table_insert_menu(block, cx);
-                table_items.push(MenuEntry::separator());
-                for (edit, label) in [
-                    (TableEdit::RemoveRow, locale.text("table_del_row")),
-                    (TableEdit::RemoveCol, locale.text("table_del_col")),
-                ] {
-                    table_items.push(
-                        MenuEntry::item(label, move |this, window, cx| {
-                            this.table_edit_at_cursor(block, edit);
-                            window.focus(&this.focus_handle, cx);
-                        })
-                        .icon("icons/minus.svg", None),
-                    );
-                }
-                entries.push(
-                    MenuEntry::submenu(locale.text("ctx_table"), table_items)
-                        .icon("icons/table.svg", Some(rgb(0x10b981).into())),
+        if let Some(LeafAddr::TableCell { block, .. }) = self.cursor_leaf
+            && matches!(self.doc.blocks.get(block), Some(RichBlock::Table { .. }))
+        {
+            let mut table_items = self.table_insert_menu(block, cx);
+            table_items.push(MenuEntry::separator());
+            for (edit, label) in [
+                (TableEdit::RemoveRow, locale.text("table_del_row")),
+                (TableEdit::RemoveCol, locale.text("table_del_col")),
+            ] {
+                table_items.push(
+                    MenuEntry::item(label, move |this, window, cx| {
+                        this.table_edit_at_cursor(block, edit);
+                        window.focus(&this.focus_handle, cx);
+                    })
+                    .icon("icons/minus.svg", None),
                 );
-                entries.push(MenuEntry::separator());
             }
+            entries.push(
+                MenuEntry::submenu(locale.text("ctx_table"), table_items)
+                    .icon("icons/table.svg", Some(rgb(0x10b981).into())),
+            );
+            entries.push(MenuEntry::separator());
         }
 
         entries.extend([

@@ -16,16 +16,11 @@ const MAX_SNIPPET_BYTES: usize = 3072;
 const MAX_SNIPPET_LINES: usize = 6;
 const MAX_HOME_ITEMS: usize = 200;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeSort {
+    #[default]
     Modified,
     Name,
-}
-
-impl Default for HomeSort {
-    fn default() -> Self {
-        Self::Modified
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -152,18 +147,18 @@ fn strip_inline_syntax(line: &str) -> String {
             continue;
         }
         // 简化 [label](url) 为 label
-        if c == '[' {
-            if let Some(close_b) = chars[i + 1..].iter().position(|&ch| ch == ']') {
-                let end_b = i + 1 + close_b;
-                if chars.get(end_b + 1) == Some(&'(') {
-                    if let Some(close_p) = chars[end_b + 2..].iter().position(|&ch| ch == ')') {
-                        for &ch in &chars[i + 1..end_b] {
-                            out.push(ch);
-                        }
-                        i = end_b + 2 + close_p + 1;
-                        continue;
-                    }
+        if c == '['
+            && let Some(close_b) = chars[i + 1..].iter().position(|&ch| ch == ']')
+        {
+            let end_b = i + 1 + close_b;
+            if chars.get(end_b + 1) == Some(&'(')
+                && let Some(close_p) = chars[end_b + 2..].iter().position(|&ch| ch == ')')
+            {
+                for &ch in &chars[i + 1..end_b] {
+                    out.push(ch);
                 }
+                i = end_b + 2 + close_p + 1;
+                continue;
             }
         }
         out.push(c);
@@ -188,12 +183,12 @@ fn extract_summary(text: &str, fallback_title: &str) -> (String, Vec<String>, bo
             if trimmed == "---" || trimmed == "..." {
                 break;
             }
-            if title.is_none() {
-                if let Some(val) = trimmed.strip_prefix("title:") {
-                    let clean = val.trim().trim_matches(|c| c == '"' || c == '\'');
-                    if !clean.is_empty() {
-                        title = Some(clean.to_string());
-                    }
+            if title.is_none()
+                && let Some(val) = trimmed.strip_prefix("title:")
+            {
+                let clean = val.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !clean.is_empty() {
+                    title = Some(clean.to_string());
                 }
             }
         }
@@ -264,37 +259,37 @@ pub fn scan_home(dir: Option<&Path>, recent_paths: &[String]) -> HomeSnapshot {
     let mut folders = Vec::new();
     let mut docs = Vec::new();
 
-    if let Some(folder) = dir {
-        if let Ok(rd) = fs::read_dir(folder) {
-            for entry in rd.flatten().take(MAX_HOME_ITEMS * 2) {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
+    if let Some(folder) = dir
+        && let Ok(rd) = fs::read_dir(folder)
+    {
+        for entry in rd.flatten().take(MAX_HOME_ITEMS * 2) {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str().map(str::to_string) else {
+                continue;
+            };
+            if is_ignored_entry_name(&name) {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                let doc_count = count_markdown_in_dir(&path, 0);
+                if doc_count > 0 {
+                    folders.push(HomeFolderItem {
+                        path,
+                        name,
+                        doc_count,
+                    });
                 }
-                let file_name = entry.file_name();
-                let Some(name) = file_name.to_str().map(str::to_string) else {
-                    continue;
-                };
-                if is_ignored_entry_name(&name) {
-                    continue;
-                }
-                let path = entry.path();
-                if ft.is_dir() {
-                    let doc_count = count_markdown_in_dir(&path, 0);
-                    if doc_count > 0 {
-                        folders.push(HomeFolderItem {
-                            path,
-                            name,
-                            doc_count,
-                        });
-                    }
-                } else if ft.is_file() && is_markdown_file(&path) && docs.len() < MAX_HOME_ITEMS {
-                    if let Some(doc) = inspect_doc(&path) {
-                        docs.push(doc);
-                    }
-                }
+            } else if ft.is_file() && is_markdown_file(&path) && docs.len() < MAX_HOME_ITEMS
+                && let Some(doc) = inspect_doc(&path)
+            {
+                docs.push(doc);
             }
         }
     }
@@ -302,10 +297,10 @@ pub fn scan_home(dir: Option<&Path>, recent_paths: &[String]) -> HomeSnapshot {
     let mut recent_docs = Vec::new();
     for raw in recent_paths {
         let p = PathBuf::from(raw);
-        if p.is_file() {
-            if let Some(doc) = inspect_doc(&p) {
-                recent_docs.push(doc);
-            }
+        if p.is_file()
+            && let Some(doc) = inspect_doc(&p)
+        {
+            recent_docs.push(doc);
         }
     }
 

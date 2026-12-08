@@ -183,17 +183,17 @@ impl MarkdownWorkspace {
                         .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                             if *hovering {
                                 if adjacent_block.is_some() {
-                                    if let Some(bm) = &mut this.block_menu {
-                                        if bm.table_hover != Some((c, r)) {
-                                            bm.table_hover = Some((c, r));
-                                            cx.notify();
-                                        }
-                                    }
-                                } else if let Some(sm) = &mut this.slash_menu {
-                                    if sm.table_hover != Some((c, r)) {
-                                        sm.table_hover = Some((c, r));
+                                    if let Some(bm) = &mut this.block_menu
+                                        && bm.table_hover != Some((c, r))
+                                    {
+                                        bm.table_hover = Some((c, r));
                                         cx.notify();
                                     }
+                                } else if let Some(sm) = &mut this.slash_menu
+                                    && sm.table_hover != Some((c, r))
+                                {
+                                    sm.table_hover = Some((c, r));
+                                    cx.notify();
                                 }
                             }
                         }))
@@ -356,13 +356,12 @@ impl MarkdownWorkspace {
                                 gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
                             })
                             .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
-                                if *hovering {
-                                    if let Some(sm) = &mut this.slash_menu {
-                                        if sm.sub.is_some() {
-                                            sm.sub = None;
-                                            cx.notify();
-                                        }
-                                    }
+                                if *hovering
+                                    && let Some(sm) = &mut this.slash_menu
+                                    && sm.sub.is_some()
+                                {
+                                    sm.sub = None;
+                                    cx.notify();
                                 }
                             }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -415,13 +414,12 @@ impl MarkdownWorkspace {
                         .when(is_sel || is_sub_open, |d| d.bg(pal.muted_surface))
                         .hover(move |s| s.bg(pal.hover_bg))
                         .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                            if *hovering {
-                                if let Some(sm) = &mut this.slash_menu {
-                                    if sm.sub != sub_kind {
-                                        sm.sub = sub_kind;
-                                        cx.notify();
-                                    }
-                                }
+                            if *hovering
+                                && let Some(sm) = &mut this.slash_menu
+                                && sm.sub != sub_kind
+                            {
+                                sm.sub = sub_kind;
+                                cx.notify();
                             }
                         }))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

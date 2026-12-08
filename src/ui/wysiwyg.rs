@@ -126,20 +126,20 @@ impl<V: EntityInputHandler + 'static> Element for WysiwygSurface<V> {
             overlay(&geoms, window, cx);
         }
 
-        if self.caret_visible {
-            if let Some((leaf_key, caret)) = self.caret {
-                let geoms = self.geometries.borrow();
-                if let Some(geom) = geoms.get(&leaf_key) {
-                    let pos = geom.position_for_caret(caret);
-                    let line_h = geom.line_height().max(px(16.0));
-                    let caret_h = geom.caret_height().max(px(14.0)).min(line_h);
-                    let y_pad = ((line_h - caret_h) * 0.5).max(px(0.0));
-                    let caret_bounds = Bounds::new(
-                        Point::new(pos.x, pos.y + y_pad),
-                        size(px(2.0), caret_h),
-                    );
-                    window.paint_quad(fill(caret_bounds, self.caret_color));
-                }
+        if self.caret_visible
+            && let Some((leaf_key, caret)) = self.caret
+        {
+            let geoms = self.geometries.borrow();
+            if let Some(geom) = geoms.get(&leaf_key) {
+                let pos = geom.position_for_caret(caret);
+                let line_h = geom.line_height().max(px(16.0));
+                let caret_h = geom.caret_height().max(px(14.0)).min(line_h);
+                let y_pad = ((line_h - caret_h) * 0.5).max(px(0.0));
+                let caret_bounds = Bounds::new(
+                    Point::new(pos.x, pos.y + y_pad),
+                    size(px(2.0), caret_h),
+                );
+                window.paint_quad(fill(caret_bounds, self.caret_color));
             }
         }
     }
@@ -257,26 +257,26 @@ impl TableGrid {
 
         // 正向与反向利用 Center 列对称中点推导相邻列边界
         for c in 0..num_cols {
-            if aligns[c] == TableAlign::Center {
-                if let (Some(l), None) = (borders[c], borders[c + 1]) {
-                    let cand = 2.0 * col_center[c] - l;
-                    let valid_lo = cand >= col_max_r[c];
-                    let valid_hi = c + 1 >= num_cols || cand <= col_min_l[c + 1];
-                    if valid_lo && valid_hi {
-                        borders[c + 1] = Some(cand);
-                    }
+            if aligns[c] == TableAlign::Center
+                && let (Some(l), None) = (borders[c], borders[c + 1])
+            {
+                let cand = 2.0 * col_center[c] - l;
+                let valid_lo = cand >= col_max_r[c];
+                let valid_hi = c + 1 >= num_cols || cand <= col_min_l[c + 1];
+                if valid_lo && valid_hi {
+                    borders[c + 1] = Some(cand);
                 }
             }
         }
         for c in (0..num_cols).rev() {
-            if aligns[c] == TableAlign::Center {
-                if let (None, Some(r)) = (borders[c], borders[c + 1]) {
-                    let cand = 2.0 * col_center[c] - r;
-                    let valid_hi = cand <= col_min_l[c];
-                    let valid_lo = c == 0 || cand >= col_max_r[c - 1];
-                    if valid_lo && valid_hi {
-                        borders[c] = Some(cand);
-                    }
+            if aligns[c] == TableAlign::Center
+                && let (None, Some(r)) = (borders[c], borders[c + 1])
+            {
+                let cand = 2.0 * col_center[c] - r;
+                let valid_hi = cand <= col_min_l[c];
+                let valid_lo = c == 0 || cand >= col_max_r[c - 1];
+                if valid_lo && valid_hi {
+                    borders[c] = Some(cand);
                 }
             }
         }
@@ -335,15 +335,15 @@ impl TableGrid {
         }
         // 稀疏行容错：向两侧找最近的现存单元格
         for delta in 1..num_cols {
-            if col_idx >= delta {
-                if let Some(key) = self.cells[row_idx][col_idx - delta] {
-                    return Some(key);
-                }
+            if col_idx >= delta
+                && let Some(key) = self.cells[row_idx][col_idx - delta]
+            {
+                return Some(key);
             }
-            if col_idx + delta < num_cols {
-                if let Some(key) = self.cells[row_idx][col_idx + delta] {
-                    return Some(key);
-                }
+            if col_idx + delta < num_cols
+                && let Some(key) = self.cells[row_idx][col_idx + delta]
+            {
+                return Some(key);
             }
         }
         None
@@ -407,8 +407,8 @@ where
 
     // 2. 构建当前视口内所有表格的完整行列网格并命中测试：
     //    解决同一行某列多行折行撑高行高时，点击右侧空单元格或短单元格下方留白误跳到高单元格的问题。
-    let mut table_groups: BTreeMap<usize, Vec<(Option<usize>, usize, u64, Bounds<Pixels>)>> =
-        BTreeMap::new();
+    type TableCellHit = (Option<usize>, usize, u64, Bounds<Pixels>);
+    let mut table_groups: BTreeMap<usize, Vec<TableCellHit>> = BTreeMap::new();
     for leaf in leaves {
         if let LeafAddr::TableCell { block, row, col } = leaf.addr {
             table_groups

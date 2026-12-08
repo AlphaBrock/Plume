@@ -164,6 +164,7 @@ impl MarkdownWorkspace {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::workspace) fn apply_opened_document(
         &mut self,
         path: PathBuf,
@@ -250,7 +251,7 @@ impl MarkdownWorkspace {
                         &workspaces,
                         from_tree,
                     )
-                    .or_else(|| need_initial_scan.then(|| current_root).flatten());
+                    .or_else(|| need_initial_scan.then_some(current_root).flatten());
                     let scanned = new_root.map(|root| {
                         let nodes = scan_tree_nodes(&root);
                         let entries = sidebar::tree_nodes_to_file_entries(&nodes);
@@ -436,10 +437,10 @@ impl MarkdownWorkspace {
                                 if content_hash(&this.current_markdown(cx)) == saved_hash {
                                     this.adopt_saved_markdown(&md, window, cx);
                                 }
-                            } else if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
-                                if content_hash(&tab.doc.to_markdown()) == saved_hash {
-                                    tab.doc.replace_from_markdown(&md);
-                                }
+                            } else if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
+                                && content_hash(&tab.doc.to_markdown()) == saved_hash
+                            {
+                                tab.doc.replace_from_markdown(&md);
                             }
                             content_hash(&md)
                         }

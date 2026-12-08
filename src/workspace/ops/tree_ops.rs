@@ -78,6 +78,7 @@ impl MarkdownWorkspace {
     }
 
     /// 输入名字的小弹窗。`on_ok` 返回错误文字时弹窗不关，提示错误让用户改。
+    #[allow(clippy::too_many_arguments)]
     fn open_name_dialog(
         &mut self,
         title: &'static str,
@@ -114,7 +115,7 @@ impl MarkdownWorkspace {
             let weak_ok = weak.clone();
             let on_ok = on_ok.clone();
             // 回车和“确定”按钮走同一段：成功返回 true 关窗，名字不对就提示并留着弹窗
-            let submit: Rc<dyn Fn(&mut Window, &mut App) -> bool> = Rc::new(move |window, cx| {
+            let submit: crate::workspace::chrome::dialogs::SubmitFn = Rc::new(move |window, cx| {
                 let name = input_ok.read(cx).value().to_string();
                 match weak_ok.update(cx, |this, cx| on_ok(this, &name, window, cx)) {
                     Ok(Err(msg)) => {
@@ -448,10 +449,10 @@ impl MarkdownWorkspace {
             move |this, raw, _, cx| {
                 let locale = Self::locale(cx);
                 let mut name = sidebar::validate_entry_name(raw).map_err(|e| Self::name_error_text(locale, e))?;
-                if let Some(ext) = &old_ext {
-                    if Path::new(&name).extension().is_none() {
-                        name = format!("{name}.{ext}");
-                    }
+                if let Some(ext) = &old_ext
+                    && Path::new(&name).extension().is_none()
+                {
+                    name = format!("{name}.{ext}");
                 }
                 let target = sidebar::rename_entry(&path, &name).map_err(|e| Self::io_error_text(locale, &e))?;
                 this.after_entry_moved(&path, &target, cx);

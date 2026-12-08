@@ -116,12 +116,13 @@ fn rasterize_square_svg(svg_bytes: &[u8], px_size: u32) -> Option<Pixmap> {
 
 /// 获取指定语言的原版彩色光栅图标（按需首次光栅化为 48×48 高清正方形纹理并全局复用）。
 pub fn icon_render_image(spec: &'static LangSpec) -> Option<Arc<RenderImage>> {
-    static CACHE: OnceLock<Mutex<HashMap<&'static str, Option<Arc<RenderImage>>>>> = OnceLock::new();
+    type IconCache = Mutex<HashMap<&'static str, Option<Arc<RenderImage>>>>;
+    static CACHE: OnceLock<IconCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(LANGS.len())));
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(spec.token) {
-            return hit.clone();
-        }
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(spec.token)
+    {
+        return hit.clone();
     }
     let rendered = rasterize_square_svg(spec.icon_svg, ICON_RASTER_PX).and_then(|pixmap| {
         // tiny-skia 输出预乘 RGBA；反预乘并交换 R/B 通道得到 GPUI 所需的 BGRA

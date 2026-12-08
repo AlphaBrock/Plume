@@ -386,12 +386,11 @@ pub(crate) mod wv2 {
                     let _ = cx
                         .background_executor()
                         .spawn(async move {
-                            if let Ok(raw) = std::fs::read(&pdf_path) {
-                                if let Ok(Some(with_outlines)) =
-                                    crate::export::pdf_outline::inject_pdf_outlines(&raw, &headings)
-                                {
-                                    let _ = std::fs::write(&pdf_path, with_outlines);
-                                }
+                            if let Ok(raw) = std::fs::read(&pdf_path)
+                                && let Ok(Some(with_outlines)) =
+                                crate::export::pdf_outline::inject_pdf_outlines(&raw, &headings)
+                            {
+                                let _ = std::fs::write(&pdf_path, with_outlines);
                             }
                         })
                         .await;

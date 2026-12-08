@@ -588,7 +588,7 @@ impl MarkdownWorkspace {
             table.into_any_element()
         };
 
-        let content_inner = v_flex()
+        v_flex()
             .w_full()
             .max_w(px(1120.))
             .mx_auto()
@@ -598,8 +598,6 @@ impl MarkdownWorkspace {
             .gap(px(22.))
             .child(header_row)
             .when_some(folders_section, |d, sec| d.child(sec))
-            .child(docs_body);
-
-        content_inner
+            .child(docs_body)
     }
 }

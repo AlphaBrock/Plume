@@ -145,33 +145,33 @@ impl MarkdownWorkspace {
                     cx.notify();
                     return;
                 }
-                if let Some(lang) = trimmed.strip_prefix("```") {
-                    if !lang.contains('`') {
-                        self.doc.push_undo();
-                        let id = self.doc.blocks[idx].id();
-                        let lang_s = lang.trim().to_string();
-                        let is_mmd = lang_s.eq_ignore_ascii_case("mermaid");
-                        self.doc.blocks[idx] = RichBlock::CodeBlock {
-                            id,
-                            lang: lang_s,
-                            code: String::new(),
-                        };
-                        self.doc.dirty = true;
-                        if is_mmd {
-                            self.editing_mermaid_id = Some(id);
-                            self.with_sync_suppressed(|this| {
-                                this.mermaid_input.update(cx, |s, cx| {
-                                    s.set_value("", window, cx);
-                                    s.focus(window, cx);
-                                });
+                if let Some(lang) = trimmed.strip_prefix("```")
+                    && !lang.contains('`')
+                {
+                    self.doc.push_undo();
+                    let id = self.doc.blocks[idx].id();
+                    let lang_s = lang.trim().to_string();
+                    let is_mmd = lang_s.eq_ignore_ascii_case("mermaid");
+                    self.doc.blocks[idx] = RichBlock::CodeBlock {
+                        id,
+                        lang: lang_s,
+                        code: String::new(),
+                    };
+                    self.doc.dirty = true;
+                    if is_mmd {
+                        self.editing_mermaid_id = Some(id);
+                        self.with_sync_suppressed(|this| {
+                            this.mermaid_input.update(cx, |s, cx| {
+                                s.set_value("", window, cx);
+                                s.focus(window, cx);
                             });
-                        } else {
-                            self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
-                        }
-                        self.schedule_caret_reveal(window, cx);
-                        cx.notify();
-                        return;
+                        });
+                    } else {
+                        self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
                     }
+                    self.schedule_caret_reveal(window, cx);
+                    cx.notify();
+                    return;
                 }
             }
         }
@@ -453,14 +453,14 @@ impl MarkdownWorkspace {
         let text = self.doc.leaf_rendered_text(addr);
         let head = clamp_str_boundary(&text, self.cursor_head.index);
 
-        if !shift {
-            if let Some((start, end)) = self.cross_selection() {
-                let to = if forward { end } else { start };
-                self.place_caret(to.leaf, Caret::new(to.offset), false);
-                self.ensure_caret_visible();
-                cx.notify();
-                return;
-            }
+        if !shift
+            && let Some((start, end)) = self.cross_selection()
+        {
+            let to = if forward { end } else { start };
+            self.place_caret(to.leaf, Caret::new(to.offset), false);
+            self.ensure_caret_visible();
+            cx.notify();
+            return;
         }
         if !shift && !self.selected_byte_range().is_empty() {
             let r = self.selected_byte_range();
@@ -494,10 +494,10 @@ impl MarkdownWorkspace {
                 self.place_caret(addr, Caret::new(next), shift);
             } else {
                 let leaves = self.doc.ordered_leaves();
-                if let Some(pos) = leaves.iter().position(|(_, a)| *a == addr) {
-                    if let Some((_, next_addr)) = leaves.get(pos + 1) {
-                        self.place_caret(*next_addr, Caret::new(0), shift);
-                    }
+                if let Some(pos) = leaves.iter().position(|(_, a)| *a == addr)
+                    && let Some((_, next_addr)) = leaves.get(pos + 1)
+                {
+                    self.place_caret(*next_addr, Caret::new(0), shift);
                 }
             }
         } else if head > 0 {
@@ -518,12 +518,12 @@ impl MarkdownWorkspace {
             self.place_caret(addr, Caret::new(prev), shift);
         } else {
             let leaves = self.doc.ordered_leaves();
-            if let Some(pos) = leaves.iter().position(|(_, a)| *a == addr) {
-                if pos > 0 {
-                    let (_, prev_addr) = leaves[pos - 1];
-                    let prev_len = self.doc.leaf_rendered_text(prev_addr).len();
-                    self.place_caret(prev_addr, Caret::new(prev_len), shift);
-                }
+            if let Some(pos) = leaves.iter().position(|(_, a)| *a == addr)
+                && pos > 0
+            {
+                let (_, prev_addr) = leaves[pos - 1];
+                let prev_len = self.doc.leaf_rendered_text(prev_addr).len();
+                self.place_caret(prev_addr, Caret::new(prev_len), shift);
             }
         }
         self.slash_menu = None;
@@ -570,20 +570,19 @@ impl MarkdownWorkspace {
             if probe_y >= b.top() && probe_y <= b.bottom() {
                 let mut next_caret = geom.caret_for_position(Point::new(cur_pos.x, probe_y));
                 let mut skip_to_neighbor = false;
-                if !shift {
-                    if let Some(rt) = self.doc.leaf_rich_text(addr) {
-                        if rt.is_synthetic_offset(next_caret.index) {
-                            if down {
-                                if let Some(after) = rt.next_boundary(next_caret.index) {
-                                    next_caret = Caret::new(after);
-                                } else {
-                                    skip_to_neighbor = true;
-                                }
-                            } else {
-                                let src = rt.to_src(next_caret.index, false);
-                                next_caret = Caret::new(rt.to_disp(src));
-                            }
+                if !shift
+                    && let Some(rt) = self.doc.leaf_rich_text(addr)
+                    && rt.is_synthetic_offset(next_caret.index)
+                {
+                    if down {
+                        if let Some(after) = rt.next_boundary(next_caret.index) {
+                            next_caret = Caret::new(after);
+                        } else {
+                            skip_to_neighbor = true;
                         }
+                    } else {
+                        let src = rt.to_src(next_caret.index, false);
+                        next_caret = Caret::new(rt.to_disp(src));
                     }
                 }
                 if !skip_to_neighbor && next_caret != self.cursor_head {
@@ -642,17 +641,17 @@ impl MarkdownWorkspace {
         match addr {
             LeafAddr::TableCell { block, row, col } => {
                 // 最后一格按 Tab 在表尾加一行并跳过去（和 Enter 一样，不会跳出表格）
-                if !shift {
-                    if let Some(RichBlock::Table { headers, rows, .. }) = self.doc.blocks.get(block) {
-                        let last_row = rows.len().checked_sub(1);
-                        if row == last_row && col + 1 >= headers.len() {
-                            let at = rows.len();
-                            self.doc.table_add_row(block);
-                            self.place_caret(LeafAddr::TableCell { block, row: Some(at), col: 0 }, Caret::new(0), false);
-                            self.ensure_caret_visible();
-                            cx.notify();
-                            return;
-                        }
+                if !shift
+                    && let Some(RichBlock::Table { headers, rows, .. }) = self.doc.blocks.get(block)
+                {
+                    let last_row = rows.len().checked_sub(1);
+                    if row == last_row && col + 1 >= headers.len() {
+                        let at = rows.len();
+                        self.doc.table_add_row(block);
+                        self.place_caret(LeafAddr::TableCell { block, row: Some(at), col: 0 }, Caret::new(0), false);
+                        self.ensure_caret_visible();
+                        cx.notify();
+                        return;
                     }
                 }
                 let leaves = self.doc.ordered_leaves();
@@ -710,10 +709,10 @@ impl MarkdownWorkspace {
             }
             return;
         }
-        if let Some(LeafAddr::Block(idx)) = self.cursor_leaf {
-            if self.doc.indent_list_items(idx, idx, delta) {
-                cx.notify();
-            }
+        if let Some(LeafAddr::Block(idx)) = self.cursor_leaf
+            && self.doc.indent_list_items(idx, idx, delta)
+        {
+            cx.notify();
         }
     }
 

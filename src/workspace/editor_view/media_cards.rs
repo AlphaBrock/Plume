@@ -7,7 +7,7 @@ impl MarkdownWorkspace {
     pub(super) fn render_mermaid_card(
         &self,
         block_id: u64,
-        code: &String,
+        code: &str,
         pal: Palette,
         dark: bool,
         locale: Locale,
@@ -15,10 +15,10 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_editing = self.editing_mermaid_id == Some(block_id);
-        let code_for_copy = code.clone();
-        let code_for_edit = code.clone();
-        let code_for_dbl = code.clone();
-        let code_for_img_copy = code.clone();
+        let code_for_copy = code.to_string();
+        let code_for_edit = code.to_string();
+        let code_for_dbl = code.to_string();
+        let code_for_img_copy = code.to_string();
         let mut mermaid_status = mermaid_engine::render_mermaid(code, dark, scale, cx);
         let is_rendering = matches!(mermaid_status, MermaidStatus::Rendering);
         let last_good = self.last_mermaid_preview.borrow().get(&block_id).cloned();

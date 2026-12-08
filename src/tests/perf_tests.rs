@@ -473,10 +473,10 @@ fn perf_benchmark_suite() {
                 let t0 = Instant::now();
                 let mut changed = 0usize;
                 for p in &tab_paths {
-                    if let Ok(m) = fs::metadata(p) {
-                        if m.len() > 0 {
-                            changed += 1;
-                        }
+                    if let Ok(m) = fs::metadata(p)
+                        && m.len() > 0
+                    {
+                        changed += 1;
                     }
                 }
                 black_box(changed);

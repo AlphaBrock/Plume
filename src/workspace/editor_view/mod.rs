@@ -7,6 +7,9 @@ mod media_cards;
 
 use super::*;
 
+/// 画出来的块：(块下标, 块 ID, 量高度用的状态, 上外边距, 下外边距, 拖动让位的偏移)；占位为 None
+type MeasureMeta = Option<(usize, u64, MeasureKey, f32, f32, f32)>;
+
 impl MarkdownWorkspace {
     pub(super) fn render_wysiwyg_document(
         &self,
@@ -159,23 +162,23 @@ impl MarkdownWorkspace {
             && self.pending_scroll_leaf.is_none()
         {
             let mut saved_anchor = self.viewport_anchor.borrow_mut();
-            if let Some(prev) = saved_anchor.as_mut() {
-                if prev.layout_key != layout_key && prev.doc_rev == self.doc.revision {
-                    let mut pending = self.pending_resize_anchor.borrow_mut();
-                    match pending.as_mut() {
-                        Some(existing) => {
-                            // 连续拖拽改窗宽期间沿用最初起点锚点，避免逐帧累积漂移
-                            existing.remaining_frames = 4;
-                        }
-                        None => {
-                            *pending = Some(ResizeAnchor {
-                                anchor: *prev,
-                                remaining_frames: 4,
-                            });
-                        }
+            if let Some(prev) = saved_anchor.as_mut()
+                && prev.layout_key != layout_key && prev.doc_rev == self.doc.revision
+            {
+                let mut pending = self.pending_resize_anchor.borrow_mut();
+                match pending.as_mut() {
+                    Some(existing) => {
+                        // 连续拖拽改窗宽期间沿用最初起点锚点，避免逐帧累积漂移
+                        existing.remaining_frames = 4;
                     }
-                    prev.layout_key = layout_key;
+                    None => {
+                        *pending = Some(ResizeAnchor {
+                            anchor: *prev,
+                            remaining_frames: 4,
+                        });
+                    }
                 }
+                prev.layout_key = layout_key;
             }
         }
         let resize_anchor_block = self
@@ -271,14 +274,14 @@ impl MarkdownWorkspace {
             && matches!(&self.doc.blocks[0], RichBlock::Paragraph { content, .. } if content.is_empty());
         let mut rendered_items: Vec<AnyElement> = Vec::with_capacity(host_blocks.len() * 2 + 2);
         // 和 rendered_items 一一对应：画出来的块记下（块下标、块 ID、量高度用的状态、上外边距、下外边距、拖动让位的偏移），占位记 None
-        let mut measure_metas: Vec<Option<(usize, u64, MeasureKey, f32, f32, f32)>> =
+        let mut measure_metas: Vec<MeasureMeta> =
             Vec::with_capacity(host_blocks.len() * 2 + 2);
         // 和 rendered_items 一一对应：本帧按 tops 预计的外框顶部（相对内容列），排版后用来做滚动锚定
         let mut planned_tops: Vec<f32> = Vec::with_capacity(host_blocks.len() * 2 + 2);
         let mut next_unplaced = 0usize;
         // 上一块什么都没画（没有节点）时：去掉它的记录，按 0 高度记下
         let settle_empty = |items: &Vec<AnyElement>,
-                            metas: &mut Vec<Option<(usize, u64, MeasureKey, f32, f32, f32)>>,
+                            metas: &mut Vec<MeasureMeta>,
                             planned: &mut Vec<f32>| {
             if metas.len() > items.len() {
                 planned.pop();
@@ -437,25 +440,25 @@ impl MarkdownWorkspace {
                             .child(locale.text("empty_line_hint")),
                     )
                     .into_any_element();
-            } else if let RichBlock::Heading { level, content, .. } = block {
-                if content.is_empty() && self.ime_marked_range.is_none() {
-                    rendered = div()
-                        .relative()
-                        .w_full()
-                        .min_w_0()
-                        .child(rendered)
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(px(2.))
-                                .text_size(plugins_md::heading_font_size_scaled(*level, font_size))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(pal.text_dimmed.opacity(0.5))
-                                .child(format!("H{level}")),
-                        )
-                        .into_any_element();
-                }
+            } else if let RichBlock::Heading { level, content, .. } = block
+                && content.is_empty() && self.ime_marked_range.is_none()
+            {
+                rendered = div()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .child(rendered)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(2.))
+                            .text_size(plugins_md::heading_font_size_scaled(*level, font_size))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.text_dimmed.opacity(0.5))
+                            .child(format!("H{level}")),
+                    )
+                    .into_any_element();
             }
 
             // 即时渲染：在当前聚焦块前显示对应的 Markdown 块级语法标记（标题、引用、列表、任务、提示块）
@@ -687,27 +690,27 @@ impl MarkdownWorkspace {
             }
         }
         let mut caret_for_paint: Option<(u64, Caret)> = None;
-        if let Some(addr) = self.cursor_leaf {
-            if let Some(key) = self.doc.leaf_key_for(addr) {
-                let sel = self.selected_byte_range();
-                if !sel.is_empty() && self.cross_selection().is_none() {
-                    decorations.entry(key).or_default().push((sel, sel_color));
-                }
-                if let Some(marked) = &self.ime_marked_range {
-                    if !marked.is_empty() {
-                        let ime_color: Hsla = if dark {
-                            rgba(0xfacc1538).into()
-                        } else {
-                            rgba(0xfacc1566).into()
-                        };
-                        decorations
-                            .entry(key)
-                            .or_default()
-                            .push((marked.clone(), ime_color));
-                    }
-                }
-                caret_for_paint = Some((key, self.cursor_head));
+        if let Some(addr) = self.cursor_leaf
+            && let Some(key) = self.doc.leaf_key_for(addr)
+        {
+            let sel = self.selected_byte_range();
+            if !sel.is_empty() && self.cross_selection().is_none() {
+                decorations.entry(key).or_default().push((sel, sel_color));
             }
+            if let Some(marked) = &self.ime_marked_range
+                && !marked.is_empty()
+            {
+                let ime_color: Hsla = if dark {
+                    rgba(0xfacc1538).into()
+                } else {
+                    rgba(0xfacc1566).into()
+                };
+                decorations
+                    .entry(key)
+                    .or_default()
+                    .push((marked.clone(), ime_color));
+            }
+            caret_for_paint = Some((key, self.cursor_head));
         }
 
         settle_empty(&rendered_items, &mut measure_metas, &mut planned_tops);
@@ -860,22 +863,21 @@ impl MarkdownWorkspace {
                 );
                 if resize_anchor_allowed && new_view_w > 10.0 && new_view_h > 10.0 {
                     let mut saved = viewport_anchor_sink.borrow_mut();
-                    if let Some(prev) = saved.as_mut() {
-                        if prev.layout_key != painted_layout_key
-                            && prev.doc_rev == doc_rev_for_anchor
-                        {
-                            let mut pending = resize_anchor_sink.borrow_mut();
-                            match pending.as_mut() {
-                                Some(existing) => existing.remaining_frames = 4,
-                                None => {
-                                    *pending = Some(ResizeAnchor {
-                                        anchor: *prev,
-                                        remaining_frames: 4,
-                                    });
-                                }
+                    if let Some(prev) = saved.as_mut()
+                        && prev.layout_key != painted_layout_key
+                        && prev.doc_rev == doc_rev_for_anchor
+                    {
+                        let mut pending = resize_anchor_sink.borrow_mut();
+                        match pending.as_mut() {
+                            Some(existing) => existing.remaining_frames = 4,
+                            None => {
+                                *pending = Some(ResizeAnchor {
+                                    anchor: *prev,
+                                    remaining_frames: 4,
+                                });
                             }
-                            prev.layout_key = painted_layout_key;
                         }
+                        prev.layout_key = painted_layout_key;
                     }
                 }
 
@@ -941,18 +943,17 @@ impl MarkdownWorkspace {
                         let origin =
                             outer_top(0).zip(planned_tops.first()).map(|(top, plan)| top - plan);
                         let anchor = bounds.iter().position(|b| b.bottom() > view_top);
-                        if let (Some(origin), Some(k)) = (origin, anchor) {
-                            if let (Some(actual), Some(plan)) = (outer_top(k), planned_tops.get(k))
+                        if let (Some(origin), Some(k)) = (origin, anchor)
+                            && let (Some(actual), Some(plan)) = (outer_top(k), planned_tops.get(k))
+                        {
+                            let delta = actual - (origin + plan);
+                            let above_resized = resized.iter().take(k).any(|r| *r);
+                            if let Some(dy) =
+                                anchor_correction(delta, above_resized, window.scale_factor())
                             {
-                                let delta = actual - (origin + plan);
-                                let above_resized = resized.iter().take(k).any(|r| *r);
-                                if let Some(dy) =
-                                    anchor_correction(delta, above_resized, window.scale_factor())
-                                {
-                                    let offset = scroll.offset();
-                                    scroll.set_offset(point(offset.x, offset.y - px(dy)));
-                                    window.refresh();
-                                }
+                                let offset = scroll.offset();
+                                scroll.set_offset(point(offset.x, offset.y - px(dy)));
+                                window.refresh();
                             }
                         }
                     }
@@ -1140,7 +1141,7 @@ impl MarkdownWorkspace {
     pub(super) fn render_status_bar(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = Self::locale(cx);
         let stats = self.doc_stats();
-        let read_min = (stats.words + 299) / 300;
+        let read_min = stats.words.div_ceil(300);
         let mut counts = format!(
             "{}  ·  {}",
             locale.format("stats_words", "count", &stats.words),
@@ -1557,7 +1558,7 @@ fn desired_resize_offset(prev_offset_from_top: f32, prev_rel_y: f32, new_view_h:
 }
 
 /// 卡片类块外面包了一层挪位置的 div，外边距在这层里面：量高度时按 0 外边距算
-fn zero_card_margins(metas: &mut [Option<(usize, u64, MeasureKey, f32, f32, f32)>]) {
+fn zero_card_margins(metas: &mut [MeasureMeta]) {
     if let Some(Some((_, _, _, mt, mb, _))) = metas.last_mut() {
         *mt = 0.0;
         *mb = 0.0;

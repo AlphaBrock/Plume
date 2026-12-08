@@ -30,10 +30,10 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn cache_and_format_media_path(&self, kind: storage::MediaKind, source: &Path) -> (PathBuf, String) {
         // 一律复制到按年月日分类的图片/视频目录（~/Pictures/Plume/YYYY/MM/DD 或 ~/Videos/Plume/YYYY/MM/DD），写绝对路径：
         // 若源文件本就在 ~/Pictures/Plume/ 或 ~/Videos/Plume/（任意年月日目录）内则直接复用，不再重复复制
-        if let Some(root) = storage::media_library_root(kind) {
-            if source.starts_with(&root) && source.is_file() {
-                return (source.to_path_buf(), storage::markdown_abs_path(source));
-            }
+        if let Some(root) = storage::media_library_root(kind)
+            && source.starts_with(&root) && source.is_file()
+        {
+            return (source.to_path_buf(), storage::markdown_abs_path(source));
         }
         let stored = storage::media_library_dated_dir(kind)
             .and_then(|dir| storage::copy_media_file_to(&dir, kind, source).ok())
@@ -76,14 +76,12 @@ impl MarkdownWorkspace {
         let base_dir = self.asset_base_dir();
         if let Some(cached) = pre_decoded {
             image_cache::seed_cached_image(&display_path, base_dir.as_deref(), cached);
-        } else if fs::metadata(stored_path).is_ok_and(|m| m.len() <= 4 * 1024 * 1024) {
-            if let Ok(bytes) = fs::read(stored_path) {
-                if let Ok(cached) =
-                    image_cache::decode_image_bytes(&bytes, stored_path.to_str())
-                {
-                    image_cache::seed_cached_image(&display_path, base_dir.as_deref(), cached);
-                }
-            }
+        } else if fs::metadata(stored_path).is_ok_and(|m| m.len() <= 4 * 1024 * 1024)
+            && let Ok(bytes) = fs::read(stored_path)
+            && let Ok(cached) =
+            image_cache::decode_image_bytes(&bytes, stored_path.to_str())
+        {
+            image_cache::seed_cached_image(&display_path, base_dir.as_deref(), cached);
         }
         self.insert_image_raw(alt, display_path, window, cx);
     }
@@ -114,8 +112,10 @@ impl MarkdownWorkspace {
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    let res =
-                        crate::media::picgo::upload_images(&picgo_path, &[source_path.clone()]);
+                    let res = crate::media::picgo::upload_images(
+                        &picgo_path,
+                        std::slice::from_ref(&source_path),
+                    );
                     match res {
                         Ok(urls) if !urls.is_empty() => {
                             // 删临时文件之前先解码一份供远程 URL 预热渲染缓存，切换链接时零闪烁
@@ -226,14 +226,14 @@ impl MarkdownWorkspace {
             } else {
                 let replaced = self.doc.replace_image_url(old_url, new_url);
                 if replaced {
-                    if let Some((_, _, _, cur_url)) = self.selected_image_info() {
-                        if cur_url == new_url {
-                            let u = new_url.to_string();
-                            self.with_sync_suppressed(|this| {
-                                this.image_url_input
-                                    .update(cx, |s, cx| s.set_value(u, window, cx));
-                            });
-                        }
+                    if let Some((_, _, _, cur_url)) = self.selected_image_info()
+                        && cur_url == new_url
+                    {
+                        let u = new_url.to_string();
+                        self.with_sync_suppressed(|this| {
+                            this.image_url_input
+                                .update(cx, |s, cx| s.set_value(u, window, cx));
+                        });
                     }
                     self.refresh_search(cx);
                 }
@@ -386,12 +386,11 @@ impl MarkdownWorkspace {
         if action == storage::ImageInsertAction::Upload {
             let placeholder_url = storage::markdown_abs_path(&path);
             let base_dir = self.asset_base_dir();
-            if fs::metadata(&path).is_ok_and(|m| m.len() <= 4 * 1024 * 1024) {
-                if let Ok(bytes) = fs::read(&path) {
-                    if let Ok(cached) = image_cache::decode_image_bytes(&bytes, path.to_str()) {
-                        image_cache::seed_cached_image(&placeholder_url, base_dir.as_deref(), cached);
-                    }
-                }
+            if fs::metadata(&path).is_ok_and(|m| m.len() <= 4 * 1024 * 1024)
+                && let Ok(bytes) = fs::read(&path)
+                && let Ok(cached) = image_cache::decode_image_bytes(&bytes, path.to_str())
+            {
+                image_cache::seed_cached_image(&placeholder_url, base_dir.as_deref(), cached);
             }
             self.insert_image_raw(alt, placeholder_url.clone(), window, cx);
             let tab_id = self.tabs.get(self.active_tab).map(|t| t.id).unwrap_or(0);

@@ -109,17 +109,17 @@ fn decode_xml_entities(input: &str) -> String {
             "apos" => out.push('\''),
             "nbsp" => out.push('\u{00A0}'),
             _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                if let Ok(code) = u32::from_str_radix(&ent[2..], 16) {
-                    if let Some(c) = char::from_u32(code) {
-                        out.push(c);
-                    }
+                if let Ok(code) = u32::from_str_radix(&ent[2..], 16)
+                    && let Some(c) = char::from_u32(code)
+                {
+                    out.push(c);
                 }
             }
             _ if ent.starts_with('#') => {
-                if let Ok(code) = ent[1..].parse::<u32>() {
-                    if let Some(c) = char::from_u32(code) {
-                        out.push(c);
-                    }
+                if let Ok(code) = ent[1..].parse::<u32>()
+                    && let Some(c) = char::from_u32(code)
+                {
+                    out.push(c);
                 }
             }
             _ => {
@@ -162,11 +162,11 @@ impl<'a> XmlParser<'a> {
                     self.pos += end + 3;
                     continue;
                 }
-            } else if self.rest().starts_with("<?") {
-                if let Some(end) = self.rest().find("?>") {
-                    self.pos += end + 2;
-                    continue;
-                }
+            } else if self.rest().starts_with("<?")
+                && let Some(end) = self.rest().find("?>")
+            {
+                self.pos += end + 2;
+                continue;
             }
             break;
         }
@@ -247,11 +247,11 @@ impl<'a> XmlParser<'a> {
                 }
                 break;
             }
-            if self.rest().starts_with("<!--") {
-                if let Some(end) = self.rest().find("-->") {
-                    self.pos += end + 3;
-                    continue;
-                }
+            if self.rest().starts_with("<!--")
+                && let Some(end) = self.rest().find("-->")
+            {
+                self.pos += end + 3;
+                continue;
             }
             if self.rest().starts_with('<') {
                 let saved = self.pos;
@@ -401,7 +401,7 @@ fn is_close_fence(s: &str) -> bool {
     matches!(s, ")" | "]" | "}" | "|" | "‖" | "⟩" | "⌋" | "⌉")
 }
 
-fn extract_nary<'a>(node: &'a XmlElem) -> Option<(String, Option<&'a XmlElem>, Option<&'a XmlElem>, bool)> {
+fn extract_nary(node: &XmlElem) -> Option<(String, Option<&XmlElem>, Option<&XmlElem>, bool)> {
     let kids = node.elem_children();
     match node.tag.as_str() {
         "mo" => {
@@ -985,11 +985,11 @@ impl<'a> TexParser<'a> {
 
     fn read_command_name(&mut self) -> &'a str {
         let start = self.pos;
-        if let Some(first) = self.rest().chars().next() {
-            if !first.is_ascii_alphabetic() {
-                self.pos += first.len_utf8();
-                return &self.src[start..self.pos];
-            }
+        if let Some(first) = self.rest().chars().next()
+            && !first.is_ascii_alphabetic()
+        {
+            self.pos += first.len_utf8();
+            return &self.src[start..self.pos];
         }
         while let Some(c) = self.rest().chars().next() {
             if c.is_ascii_alphabetic() {

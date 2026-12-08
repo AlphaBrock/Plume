@@ -110,15 +110,15 @@ fn parse_changelog_releases(md: &str) -> Vec<ChangelogRelease> {
 
 /// 将条目中的 `**重点前缀**：正文` 拆分为 `(标题前缀, 其余正文)`，保留行内 `` `code` `` 供精细渲染。
 fn split_changelog_bullet(text: &str) -> (Option<String>, String) {
-    if let Some(rest) = text.strip_prefix("**") {
-        if let Some(end) = rest.find("**") {
-            let lead = rest[..end].trim().to_string();
-            let tail = rest[end + 2..]
-                .trim_start_matches(['：', ':', ' '])
-                .to_string();
-            if !lead.is_empty() {
-                return (Some(lead), tail);
-            }
+    if let Some(rest) = text.strip_prefix("**")
+        && let Some(end) = rest.find("**")
+    {
+        let lead = rest[..end].trim().to_string();
+        let tail = rest[end + 2..]
+            .trim_start_matches(['：', ':', ' '])
+            .to_string();
+        if !lead.is_empty() {
+            return (Some(lead), tail);
         }
     }
     (None, text.to_string())
@@ -137,27 +137,26 @@ fn parse_changelog_inline(input: &str) -> (String, Vec<(Range<usize>, InlineSpan
     let mut rest = input;
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix('`') {
-            if let Some(end) = after.find('`') {
-                if end > 0 {
-                    let start = out.len();
-                    out.push_str(&after[..end]);
-                    let stop = out.len();
-                    spans.push((start..stop, InlineSpanKind::Code));
-                    rest = &after[end + 1..];
-                    continue;
-                }
+            if let Some(end) = after.find('`')
+                && end > 0
+            {
+                let start = out.len();
+                out.push_str(&after[..end]);
+                let stop = out.len();
+                spans.push((start..stop, InlineSpanKind::Code));
+                rest = &after[end + 1..];
+                continue;
             }
-        } else if let Some(after) = rest.strip_prefix("**") {
-            if let Some(end) = after.find("**") {
-                if end > 0 {
-                    let start = out.len();
-                    out.push_str(&after[..end]);
-                    let stop = out.len();
-                    spans.push((start..stop, InlineSpanKind::Bold));
-                    rest = &after[end + 2..];
-                    continue;
-                }
-            }
+        } else if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+            && end > 0
+        {
+            let start = out.len();
+            out.push_str(&after[..end]);
+            let stop = out.len();
+            spans.push((start..stop, InlineSpanKind::Bold));
+            rest = &after[end + 2..];
+            continue;
         }
         let mut chars = rest.chars();
         if let Some(ch) = chars.next() {

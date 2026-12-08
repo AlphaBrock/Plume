@@ -320,10 +320,10 @@ pub fn relocate_cached_media_in(
             let scan_from = start + prefix.len();
             let end = match prev_byte {
                 Some(b'<') => out[scan_from..]
-                    .find(|c: char| matches!(c, '>' | '\n' | '\r'))
+                    .find(['>', '\n', '\r'])
                     .map_or(out.len(), |n| scan_from + n),
                 Some(q @ (b'"' | b'\'')) => out[scan_from..]
-                    .find(|c: char| c == q as char || matches!(c, '\n' | '\r'))
+                    .find([q as char, '\n', '\r'])
                     .map_or(out.len(), |n| scan_from + n),
                 _ => out[scan_from..]
                     .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | '<'))

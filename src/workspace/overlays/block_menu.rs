@@ -176,13 +176,12 @@ impl MarkdownWorkspace {
                 .text_color(text_c)
                 .hover(move |s| s.bg(hov_bg))
                 .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
-                    if *hovering {
-                        if let Some(m) = &mut this.block_menu {
-                            if m.sub.is_some() {
-                                m.sub = None;
-                                cx.notify();
-                            }
-                        }
+                    if *hovering
+                        && let Some(m) = &mut this.block_menu
+                        && m.sub.is_some()
+                    {
+                        m.sub = None;
+                        cx.notify();
                     }
                 }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -355,13 +354,12 @@ impl MarkdownWorkspace {
                     })
                     .hover(move |s| s.bg(pal.hover_bg))
                     .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
-                        if *hovering {
-                            if let Some(m) = &mut this.block_menu {
-                                if m.sub.is_none_or(|s| s.edge() != InsertEdge::Above) {
-                                    m.sub = Some(BlockMenuSub::Add(InsertEdge::Above));
-                                    cx.notify();
-                                }
-                            }
+                        if *hovering
+                            && let Some(m) = &mut this.block_menu
+                            && m.sub.is_none_or(|s| s.edge() != InsertEdge::Above)
+                        {
+                            m.sub = Some(BlockMenuSub::Add(InsertEdge::Above));
+                            cx.notify();
                         }
                     }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -407,13 +405,12 @@ impl MarkdownWorkspace {
                     })
                     .hover(move |s| s.bg(pal.hover_bg))
                     .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
-                        if *hovering {
-                            if let Some(m) = &mut this.block_menu {
-                                if m.sub.is_none_or(|s| s.edge() != InsertEdge::Below) {
-                                    m.sub = Some(BlockMenuSub::Add(InsertEdge::Below));
-                                    cx.notify();
-                                }
-                            }
+                        if *hovering
+                            && let Some(m) = &mut this.block_menu
+                            && m.sub.is_none_or(|s| s.edge() != InsertEdge::Below)
+                        {
+                            m.sub = Some(BlockMenuSub::Add(InsertEdge::Below));
+                            cx.notify();
                         }
                     }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -551,13 +548,12 @@ impl MarkdownWorkspace {
                         .when(is_open, |d| d.bg(pal.muted_surface))
                         .hover(move |s| s.bg(pal.hover_bg))
                         .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                            if *hovering {
-                                if let Some(m) = &mut this.block_menu {
-                                    if m.sub != Some(next_sub) {
-                                        m.sub = Some(next_sub);
-                                        cx.notify();
-                                    }
-                                }
+                            if *hovering
+                                && let Some(m) = &mut this.block_menu
+                                && m.sub != Some(next_sub)
+                            {
+                                m.sub = Some(next_sub);
+                                cx.notify();
                             }
                         }))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

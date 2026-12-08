@@ -63,10 +63,10 @@ fn migrate_legacy_in(dir: &Path) {
     let Ok(raw) = fs::read_to_string(&legacy) else {
         return;
     };
-    if let Ok(data) = serde_json::from_str::<RecoveryData>(&raw) {
-        if save_recovery_in(dir, &data).is_err() {
-            return;
-        }
+    if let Ok(data) = serde_json::from_str::<RecoveryData>(&raw)
+        && save_recovery_in(dir, &data).is_err()
+    {
+        return;
     }
     let _ = fs::remove_file(legacy);
 }

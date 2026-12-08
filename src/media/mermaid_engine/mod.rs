@@ -123,12 +123,11 @@ struct EngineState {
 
 impl EngineState {
     fn touch_math_raster(&mut self, key: RasterKey) {
-        if let Some(pos) = self.math_raster_order.iter().position(|k| *k == key) {
-            if pos + 1 < self.math_raster_order.len() {
-                if let Some(k) = self.math_raster_order.remove(pos) {
-                    self.math_raster_order.push_back(k);
-                }
-            }
+        if let Some(pos) = self.math_raster_order.iter().position(|k| *k == key)
+            && pos + 1 < self.math_raster_order.len()
+            && let Some(k) = self.math_raster_order.remove(pos)
+        {
+            self.math_raster_order.push_back(k);
         }
     }
 
@@ -158,13 +157,13 @@ impl EngineState {
             else {
                 break;
             };
-            if let Some(old_key) = self.math_raster_order.remove(pos) {
-                if let Some(old_img) = self.math_rasters.remove(&old_key) {
-                    self.math_raster_bytes = self
-                        .math_raster_bytes
-                        .saturating_sub(old_img.cached.byte_size());
-                    image_cache::queue_drop_image(old_img.cached.render_image.clone());
-                }
+            if let Some(old_key) = self.math_raster_order.remove(pos)
+                && let Some(old_img) = self.math_rasters.remove(&old_key)
+            {
+                self.math_raster_bytes = self
+                    .math_raster_bytes
+                    .saturating_sub(old_img.cached.byte_size());
+                image_cache::queue_drop_image(old_img.cached.render_image.clone());
             }
         }
     }

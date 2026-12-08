@@ -41,16 +41,16 @@ impl RichDoc {
     }
 
     fn place_block_at_or_after(&mut self, index: usize, block: RichBlock) -> usize {
-        if let Some(RichBlock::Paragraph { id: old_id, content }) = self.blocks.get(index) {
-            if content.is_empty() {
-                let old_id = *old_id;
-                let new_id = block.id();
-                if let Some(path) = self.nest.remove(&old_id) {
-                    self.nest.insert(new_id, path);
-                }
-                self.blocks[index] = block;
-                return index;
+        if let Some(RichBlock::Paragraph { id: old_id, content }) = self.blocks.get(index)
+            && content.is_empty()
+        {
+            let old_id = *old_id;
+            let new_id = block.id();
+            if let Some(path) = self.nest.remove(&old_id) {
+                self.nest.insert(new_id, path);
             }
+            self.blocks[index] = block;
+            return index;
         }
         let insert_at = (index + 1).min(self.blocks.len());
         self.blocks.insert(insert_at, block);
@@ -354,10 +354,10 @@ impl RichDoc {
     pub fn next_footnote_number(&self) -> usize {
         let mut max_n = 0usize;
         for b in &self.blocks {
-            if let RichBlock::FootnoteDef { label, .. } = b {
-                if let Ok(n) = label.parse::<usize>() {
-                    max_n = max_n.max(n);
-                }
+            if let RichBlock::FootnoteDef { label, .. } = b
+                && let Ok(n) = label.parse::<usize>()
+            {
+                max_n = max_n.max(n);
             }
         }
         max_n + 1
@@ -579,26 +579,26 @@ impl RichDoc {
     ) -> usize {
         self.push_undo();
         let meta = self.ordered_run_meta();
-        if let RichBlock::Heading { id, level, .. } = self.blocks[idx] {
-            if left_rt.is_empty() {
-                let para_id = self.alloc_id();
-                self.blocks[idx] = RichBlock::Paragraph {
-                    id: para_id,
-                    content: RichText::default(),
-                };
-                let next_idx = idx + 1;
-                self.blocks.insert(
-                    next_idx,
-                    RichBlock::Heading {
-                        id,
-                        level,
-                        content: right_rt,
-                    },
-                );
-                self.inherit_nest(next_idx, idx);
-                self.dirty = true;
-                return next_idx;
-            }
+        if let RichBlock::Heading { id, level, .. } = self.blocks[idx]
+            && left_rt.is_empty()
+        {
+            let para_id = self.alloc_id();
+            self.blocks[idx] = RichBlock::Paragraph {
+                id: para_id,
+                content: RichText::default(),
+            };
+            let next_idx = idx + 1;
+            self.blocks.insert(
+                next_idx,
+                RichBlock::Heading {
+                    id,
+                    level,
+                    content: right_rt,
+                },
+            );
+            self.inherit_nest(next_idx, idx);
+            self.dirty = true;
+            return next_idx;
         }
         // 单段引用回车：变成引用里的两段（原来这块改成引用里的段落，新段落继承同样的容器）
         if let RichBlock::Blockquote { id, .. } = self.blocks[idx] {
@@ -1154,10 +1154,10 @@ impl RichDoc {
         if p == scope {
             return b.list_indent();
         }
-        if p.starts_with(scope) {
-            if let Some(&Ctn::Item(l)) = p.get(scope.len()) {
-                return Some(l);
-            }
+        if p.starts_with(scope)
+            && let Some(&Ctn::Item(l)) = p.get(scope.len())
+        {
+            return Some(l);
         }
         None
     }
@@ -1342,14 +1342,12 @@ impl RichDoc {
                     _ => {}
                 }
             }
-            if let Some(nest) = self.nest.get_mut(&id) {
-                if nest.starts_with(scope) {
-                    if let Some(Ctn::Item(l)) = nest.get_mut(scope.len()) {
-                        if *l >= cur {
-                            *l = shift(*l);
-                        }
-                    }
-                }
+            if let Some(nest) = self.nest.get_mut(&id)
+                && nest.starts_with(scope)
+                && let Some(Ctn::Item(l)) = nest.get_mut(scope.len())
+                && *l >= cur
+            {
+                *l = shift(*l);
             }
         }
     }
@@ -1548,10 +1546,10 @@ impl RichDoc {
         let removed = self.blocks.remove(index);
         let removed_id = removed.id();
         self.nest.remove(&removed_id);
-        if let RichBlock::Paragraph { content, .. } = removed {
-            if let Some(prev_rt) = self.blocks[index - 1].rich_text_mut() {
-                prev_rt.append(content);
-            }
+        if let RichBlock::Paragraph { content, .. } = removed
+            && let Some(prev_rt) = self.blocks[index - 1].rich_text_mut()
+        {
+            prev_rt.append(content);
         }
         self.restore_ordered_runs(&meta);
         self.dirty = true;
@@ -1731,10 +1729,10 @@ impl RichDoc {
                 } else {
                     start.saturating_add(pos as u32)
                 };
-                if let RichBlock::OrderedListItem { number, .. } = &mut self.blocks[idx] {
-                    if *number != want {
-                        *number = want;
-                    }
+                if let RichBlock::OrderedListItem { number, .. } = &mut self.blocks[idx]
+                    && *number != want
+                {
+                    *number = want;
                 }
             }
         }
@@ -1901,12 +1899,11 @@ impl RichDoc {
             let first_is_plain_para = incoming.first().is_some_and(|b| {
                 matches!(b, RichBlock::Paragraph { .. }) && !parsed_nest.contains_key(&b.id())
             });
-            if first_is_plain_para {
-                if let RichBlock::Paragraph { content, .. } = incoming.remove(0) {
-                    if let Some(rt) = self.blocks[idx].rich_text_mut() {
-                        rt.append(content);
-                    }
-                }
+            if first_is_plain_para
+                && let RichBlock::Paragraph { content, .. } = incoming.remove(0)
+                && let Some(rt) = self.blocks[idx].rich_text_mut()
+            {
+                rt.append(content);
             }
             for blk in incoming {
                 let bid = blk.id();
@@ -1941,14 +1938,14 @@ impl RichDoc {
     }
 
     pub fn set_task_checked(&mut self, index: usize, value: bool) {
-        if let Some(RichBlock::TaskListItem { checked, .. }) = self.blocks.get(index) {
-            if *checked != value {
-                self.push_undo();
-                if let Some(RichBlock::TaskListItem { checked, .. }) = self.blocks.get_mut(index) {
-                    *checked = value;
-                }
-                self.dirty = true;
+        if let Some(RichBlock::TaskListItem { checked, .. }) = self.blocks.get(index)
+            && *checked != value
+        {
+            self.push_undo();
+            if let Some(RichBlock::TaskListItem { checked, .. }) = self.blocks.get_mut(index) {
+                *checked = value;
             }
+            self.dirty = true;
         }
     }
 

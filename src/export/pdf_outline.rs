@@ -303,10 +303,10 @@ fn parse_xref_table(pdf: &[u8], start: usize) -> HashMap<u32, usize> {
                 break;
             };
             let ep: Vec<&str> = entry.split_whitespace().collect();
-            if ep.len() >= 3 && ep[2] == "n" {
-                if let Ok(off) = ep[0].parse::<usize>() {
-                    map.insert(obj_id, off);
-                }
+            if ep.len() >= 3 && ep[2] == "n"
+                && let Ok(off) = ep[0].parse::<usize>()
+            {
+                map.insert(obj_id, off);
             }
             obj_id += 1;
         }
@@ -427,13 +427,13 @@ fn parse_dests_dict(inner: &[u8], map: &mut HashMap<String, String>) {
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j < bytes.len() && bytes[j] == b'[' {
-                if let Some(rel_end) = s[j..].find(']') {
-                    let arr = s[j..=j + rel_end].trim().to_string();
-                    map.insert(name.to_string(), arr);
-                    i = j + rel_end + 1;
-                    continue;
-                }
+            if j < bytes.len() && bytes[j] == b'['
+                && let Some(rel_end) = s[j..].find(']')
+            {
+                let arr = s[j..=j + rel_end].trim().to_string();
+                map.insert(name.to_string(), arr);
+                i = j + rel_end + 1;
+                continue;
             }
             i = j;
         } else {
@@ -496,12 +496,12 @@ fn collect_name_tree_dests(
                     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                         j += 1;
                     }
-                    if j < bytes.len() && bytes[j] == b'[' {
-                        if let Some(ae) = content[j..].find(']') {
-                            map.insert(key.to_string(), content[j..=j + ae].to_string());
-                            i = j + ae + 1;
-                            continue;
-                        }
+                    if j < bytes.len() && bytes[j] == b'['
+                        && let Some(ae) = content[j..].find(']')
+                    {
+                        map.insert(key.to_string(), content[j..=j + ae].to_string());
+                        i = j + ae + 1;
+                        continue;
                     }
                 }
             }

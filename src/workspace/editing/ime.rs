@@ -174,13 +174,13 @@ impl EntityInputHandler for MarkdownWorkspace {
 
         // HTML 闭合标签自动补全：输入 `</`（如 `<font color="red"></` 或 `<div align="center">内容</`）
         // 自动查找当前或前序 HTML 块栈顶未闭合的标签并立即补全 `tag>`（跳过空元素、注释、行内代码与非 HTML 代码块）。
-        if !transformed && text == "/" {
-            if let Some(tag) = self.pending_html_close_tag_at(addr, caret) {
-                let suffix = format!("{tag}>");
-                let (next_caret, _) =
-                    self.doc.type_in_leaf(addr, caret..caret, &suffix, false, true);
-                caret = next_caret;
-            }
+        if !transformed && text == "/"
+            && let Some(tag) = self.pending_html_close_tag_at(addr, caret)
+        {
+            let suffix = format!("{tag}>");
+            let (next_caret, _) =
+                self.doc.type_in_leaf(addr, caret..caret, &suffix, false, true);
+            caret = next_caret;
         }
 
         // 刚敲的字正好占满一行时，光标留在这一行末尾（不跳到下一行行首）

@@ -2,6 +2,9 @@
 
 use super::super::*;
 
+/// 对话框确认回调：返回 true 表示可以关掉对话框
+pub(in crate::workspace) type SubmitFn = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+
 impl MarkdownWorkspace {
     /// 通用弹窗底部「取消 / 确定」操作栏（使用 `gpui-kit` 原生 `DialogFooter` + `Button`）。
     /// `gpui-kit` 的普通 `Dialog` 不会根据 `button_props` 渲染按钮，故由所有表单弹窗统一复用此方法。
@@ -10,7 +13,7 @@ impl MarkdownWorkspace {
         cancel: &'static str,
         ok: &'static str,
         danger: bool,
-        submit: Rc<dyn Fn(&mut Window, &mut App) -> bool>,
+        submit: SubmitFn,
     ) -> DialogFooter {
         let ok_btn = action_button(gpui_kit::SharedString::from(format!("{id_prefix}-ok")))
             .label(ok);
@@ -197,7 +200,7 @@ impl MarkdownWorkspace {
             let cols_in = cols_input.clone();
             let rows_in = rows_input.clone();
             let weak_ok = weak.clone();
-            let submit: Rc<dyn Fn(&mut Window, &mut App) -> bool> = Rc::new(move |window, cx| {
+            let submit: SubmitFn = Rc::new(move |window, cx| {
                 let cols = cols_in
                     .read(cx)
                     .value()
@@ -356,7 +359,7 @@ impl MarkdownWorkspace {
             let url_in = url_input.clone();
             let weak_ok = weak.clone();
             let range_ok = target_range.clone();
-            let submit: Rc<dyn Fn(&mut Window, &mut App) -> bool> = Rc::new(move |window, cx| {
+            let submit: SubmitFn = Rc::new(move |window, cx| {
                 let link_text = text_in.read(cx).value().trim().to_string();
                 let link_url = url_in.read(cx).value().trim().to_string();
                 if link_url.is_empty() {
@@ -443,7 +446,7 @@ impl MarkdownWorkspace {
             let lbl_in = label_input.clone();
             let body_in = content_input.clone();
             let weak_ok = weak.clone();
-            let submit: Rc<dyn Fn(&mut Window, &mut App) -> bool> = Rc::new(move |window, cx| {
+            let submit: SubmitFn = Rc::new(move |window, cx| {
                 let raw_label = lbl_in.read(cx).value().to_string();
                 let Some(clean_label) = RichDoc::sanitize_footnote_label(&raw_label) else {
                     return false;
@@ -512,7 +515,7 @@ impl MarkdownWorkspace {
             let url_in = url_input.clone();
             let alt_in = alt_input.clone();
             let weak_ok = weak.clone();
-            let submit: Rc<dyn Fn(&mut Window, &mut App) -> bool> = Rc::new(move |window, cx| {
+            let submit: SubmitFn = Rc::new(move |window, cx| {
                 let url = url_in.read(cx).value().trim().to_string();
                 if url.is_empty() {
                     return false;

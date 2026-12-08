@@ -84,7 +84,7 @@ impl CachedImage {
             .as_bytes(0)
             .ok_or_else(|| "missing render image frame".to_string())?;
         let mut rgba = bgra.to_vec();
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         Ok(rgba)
@@ -310,12 +310,11 @@ impl ImageStore {
     }
 
     fn touch_lru(&mut self, key: &str) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            if pos + 1 < self.order.len() {
-                if let Some(k) = self.order.remove(pos) {
-                    self.order.push_back(k);
-                }
-            }
+        if let Some(pos) = self.order.iter().position(|k| k == key)
+            && pos + 1 < self.order.len()
+            && let Some(k) = self.order.remove(pos)
+        {
+            self.order.push_back(k);
         }
     }
 
@@ -468,10 +467,10 @@ mod mem_diag {
             .sum::<usize>();
         let Ok(mut last) = LAST.lock() else { return };
         let now = Instant::now();
-        if let Some((t, b, r, g)) = *last {
-            if (b, r, g) == (s.total_bytes, ready, gpu) || now.duration_since(t).as_millis() < 1000 {
-                return;
-            }
+        if let Some((t, b, r, g)) = *last
+            && ((b, r, g) == (s.total_bytes, ready, gpu) || now.duration_since(t).as_millis() < 1000)
+        {
+            return;
         }
         *last = Some((now, s.total_bytes, ready, gpu));
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -552,10 +551,10 @@ pub fn refresh_epoch() -> u64 {
 
 pub fn notify_ui_refresh() {
     REFRESH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let Ok(slot) = refresh_channel().lock() {
-        if let Some(tx) = slot.as_ref() {
-            let _ = tx.unbounded_send(());
-        }
+    if let Ok(slot) = refresh_channel().lock()
+        && let Some(tx) = slot.as_ref()
+    {
+        let _ = tx.unbounded_send(());
     }
 }
 
@@ -630,12 +629,12 @@ pub fn percent_decode_utf8(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -771,20 +770,19 @@ fn write_disk_cache(url: &str, bytes: &[u8]) {
         .lock()
         .map(|mut s| !std::mem::replace(&mut s.disk_pruned, true))
         .unwrap_or(false);
-    if should_prune {
-        if let Some(dir) = disk_cache_dir() {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                let mut files: Vec<_> = entries
-                    .flatten()
-                    .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-                    .collect();
-                if files.len() > MAX_DISK_CACHE_FILES {
-                    files.sort();
-                    let drop_n = files.len() - MAX_DISK_CACHE_FILES * 3 / 4;
-                    for (_, p) in &files[..drop_n] {
-                        let _ = std::fs::remove_file(p);
-                    }
-                }
+    if should_prune
+        && let Some(dir) = disk_cache_dir()
+        && let Ok(entries) = std::fs::read_dir(&dir)
+    {
+        let mut files: Vec<_> = entries
+            .flatten()
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        if files.len() > MAX_DISK_CACHE_FILES {
+            files.sort();
+            let drop_n = files.len() - MAX_DISK_CACHE_FILES * 3 / 4;
+            for (_, p) in &files[..drop_n] {
+                let _ = std::fs::remove_file(p);
             }
         }
     }
@@ -836,15 +834,16 @@ pub(super) fn write_svg_browser_cache(svg_bytes: &[u8], png_bytes: &[u8], logica
 
 /// 待由离屏 WebView2 升级光栅化的复杂 SVG 队列（含缓存键与原始 SVG 字节）。
 fn pending_browser_svgs() -> &'static Mutex<Vec<(String, Vec<u8>)>> {
-    static Q: OnceLock<Mutex<Vec<(String, Vec<u8>)>>> = OnceLock::new();
+    type SvgQueue = Mutex<Vec<(String, Vec<u8>)>>;
+    static Q: OnceLock<SvgQueue> = OnceLock::new();
     Q.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 pub(super) fn queue_browser_svg_upgrade(cache_key: String, svg_bytes: Vec<u8>) {
-    if let Ok(mut q) = pending_browser_svgs().lock() {
-        if !q.iter().any(|(k, _)| k == &cache_key) {
-            q.push((cache_key, svg_bytes));
-        }
+    if let Ok(mut q) = pending_browser_svgs().lock()
+        && !q.iter().any(|(k, _)| k == &cache_key)
+    {
+        q.push((cache_key, svg_bytes));
     }
 }
 
@@ -865,10 +864,10 @@ pub fn upgrade_browser_svg(
 ) -> Result<(), String> {
     let img = decode_png_with_logical_size(png_bytes, logical_w, logical_h)?;
     write_svg_browser_cache(svg_bytes, png_bytes, logical_w, logical_h);
-    if let Ok(mut s) = store().lock() {
-        if s.insert_completed(cache_key.to_string(), CacheEntry::Ready(Arc::new(img))) {
-            notify_ui_refresh();
-        }
+    if let Ok(mut s) = store().lock()
+        && s.insert_completed(cache_key.to_string(), CacheEntry::Ready(Arc::new(img)))
+    {
+        notify_ui_refresh();
     }
     Ok(())
 }

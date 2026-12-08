@@ -433,13 +433,12 @@ impl RichDoc {
         // 同一段里从后往前替换，前面匹配的位置不受影响
         for hit in hits.iter().rev() {
             let range = hit.byte_range.clone();
-            if let LeafAddr::Block(idx) = hit.addr {
-                if let Some(RichBlock::CodeBlock { code: raw, .. } | RichBlock::Frontmatter { yaml: raw, .. } | RichBlock::MathBlock { tex: raw, .. } | RichBlock::HtmlBlock { html: raw, .. } | RichBlock::Definition { text: raw, .. }) =
-                    self.blocks.get_mut(idx)
-                {
-                    raw.replace_range(range, replacement);
-                    continue;
-                }
+            if let LeafAddr::Block(idx) = hit.addr
+                && let Some(RichBlock::CodeBlock { code: raw, .. } | RichBlock::Frontmatter { yaml: raw, .. } | RichBlock::MathBlock { tex: raw, .. } | RichBlock::HtmlBlock { html: raw, .. } | RichBlock::Definition { text: raw, .. }) =
+                self.blocks.get_mut(idx)
+            {
+                raw.replace_range(range, replacement);
+                continue;
             }
             if let Some(rt) = self.leaf_rich_text_mut(hit.addr) {
                 rt.replace_keep_style(range, replacement);

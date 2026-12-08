@@ -243,46 +243,46 @@ impl RichDoc {
         }
 
         // 块级快捷触发（支持普通段落、列表续行子段落与无序列表内输入 `# ` / `- ` / `1. ` / `[]` / `[ ] ` / `- [ ] ` / `> `）
-        if let LeafAddr::Block(idx) = addr {
-            if matches!(
-                self.blocks.get(idx),
-                Some(RichBlock::Paragraph { .. } | RichBlock::BulletListItem { .. })
-            ) {
-                let block_id = self.blocks[idx].id();
-                let literal = self.blocks[idx].clone();
-                let literal_nest = self.nest.get(&block_id).cloned();
-                let mut meta = self.ordered_run_meta();
-                if let Some(new_caret) = self.try_paragraph_block_shortcut(idx, caret, &inserted) {
-                    let converted = std::mem::replace(&mut self.blocks[idx], literal);
-                    let converted_nest = match literal_nest {
-                        Some(old) => self.nest.insert(block_id, old),
-                        None => self.nest.remove(&block_id),
-                    };
-                    self.push_undo();
-                    self.blocks[idx] = converted;
-                    match converted_nest {
-                        Some(new_path) => {
-                            self.nest.insert(block_id, new_path);
-                        }
-                        None => {
-                            self.nest.remove(&block_id);
-                        }
+        if let LeafAddr::Block(idx) = addr
+            && matches!(
+            self.blocks.get(idx),
+            Some(RichBlock::Paragraph { .. } | RichBlock::BulletListItem { .. })
+            )
+        {
+            let block_id = self.blocks[idx].id();
+            let literal = self.blocks[idx].clone();
+            let literal_nest = self.nest.get(&block_id).cloned();
+            let mut meta = self.ordered_run_meta();
+            if let Some(new_caret) = self.try_paragraph_block_shortcut(idx, caret, &inserted) {
+                let converted = std::mem::replace(&mut self.blocks[idx], literal);
+                let converted_nest = match literal_nest {
+                    Some(old) => self.nest.insert(block_id, old),
+                    None => self.nest.remove(&block_id),
+                };
+                self.push_undo();
+                self.blocks[idx] = converted;
+                match converted_nest {
+                    Some(new_path) => {
+                        self.nest.insert(block_id, new_path);
                     }
-                    if let RichBlock::OrderedListItem { number, .. } = &self.blocks[idx] {
-                        // 保留用户显式输入的起始号（如 `5. `），若紧接在已有有序列表下方则并入重排
-                        meta.insert(
-                            block_id,
-                            super::block_ops::OrderedRunInfo {
-                                start: *number,
-                                all_ones: false,
-                            },
-                        );
-                        self.restore_ordered_runs(&meta);
-                    } else if self.blocks[idx].is_list_item() {
-                        self.restore_ordered_runs(&meta);
+                    None => {
+                        self.nest.remove(&block_id);
                     }
-                    return (new_caret, true);
                 }
+                if let RichBlock::OrderedListItem { number, .. } = &self.blocks[idx] {
+                    // 保留用户显式输入的起始号（如 `5. `），若紧接在已有有序列表下方则并入重排
+                    meta.insert(
+                        block_id,
+                        super::block_ops::OrderedRunInfo {
+                            start: *number,
+                            all_ones: false,
+                        },
+                    );
+                    self.restore_ordered_runs(&meta);
+                } else if self.blocks[idx].is_list_item() {
+                    self.restore_ordered_runs(&meta);
+                }
+                return (new_caret, true);
             }
         }
         (caret, false)
@@ -446,10 +446,10 @@ impl RichDoc {
         let (sb, eb) = (Self::block_of(start.leaf), Self::block_of(end.leaf));
         // 表格里的单元格只清掉选中的文字
         for (_, addr, range) in &spans {
-            if matches!(addr, LeafAddr::TableCell { .. }) {
-                if let Some(rt) = self.leaf_rich_text_mut(*addr) {
-                    rt.delete_range(range.clone());
-                }
+            if matches!(addr, LeafAddr::TableCell { .. })
+                && let Some(rt) = self.leaf_rich_text_mut(*addr)
+            {
+                rt.delete_range(range.clone());
             }
         }
         if sb == eb {
@@ -602,18 +602,18 @@ impl RichDoc {
 
         // Heading: "# " .. "###### "
         let hashes = plain.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) && caret == hashes + 1 {
-            if let Some(rest) = plain[hashes..].strip_prefix(' ') {
-                let mut rt = content.clone();
-                rt.delete_range(0..hashes + 1);
-                let _ = rest;
-                self.blocks[idx] = RichBlock::Heading {
-                    id,
-                    level: hashes as u8,
-                    content: rt,
-                };
-                return Some(0);
-            }
+        if (1..=6).contains(&hashes) && caret == hashes + 1
+            && let Some(rest) = plain[hashes..].strip_prefix(' ')
+        {
+            let mut rt = content.clone();
+            rt.delete_range(0..hashes + 1);
+            let _ = rest;
+            self.blocks[idx] = RichBlock::Heading {
+                id,
+                level: hashes as u8,
+                content: rt,
+            };
+            return Some(0);
         }
         // Task list: `[]` / `[] ` / `[ ] ` / `[x] ` / `- [] ` / `- [ ] ` / `- [x] ` / `【】`
         let task_prefix: Option<(usize, bool)> = if plain == "[]" && typed.ends_with(']') {
@@ -675,36 +675,36 @@ impl RichDoc {
         }
         // Ordered list: "1. "
         let digits = plain.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if (1..=4).contains(&digits) && caret == digits + 2 && plain[digits..].starts_with(". ") {
-            if let Ok(number) = plain[..digits].parse::<u32>() {
-                let mut rt = content.clone();
-                rt.delete_range(0..digits + 2);
-                let indent = self
-                    .pop_trailing_item_nest(id)
-                    .map_or(0, |l| (l + 1).min(5));
-                self.blocks[idx] = RichBlock::OrderedListItem {
-                    id,
-                    indent,
-                    number,
-                    content: rt,
-                };
-                return Some(0);
-            }
+        if (1..=4).contains(&digits) && caret == digits + 2 && plain[digits..].starts_with(". ")
+            && let Ok(number) = plain[..digits].parse::<u32>()
+        {
+            let mut rt = content.clone();
+            rt.delete_range(0..digits + 2);
+            let indent = self
+                .pop_trailing_item_nest(id)
+                .map_or(0, |l| (l + 1).min(5));
+            self.blocks[idx] = RichBlock::OrderedListItem {
+                id,
+                indent,
+                number,
+                content: rt,
+            };
+            return Some(0);
         }
         // Alert shortcut: "> [!TIP] " etc.
         if let Some(after_gt) = plain.strip_prefix("> ") {
-            if let Some(tag_end) = after_gt.find(' ').filter(|&t| caret == 2 + t + 1) {
-                if let Some(kind) = AlertKind::parse_tag(&after_gt[..tag_end]) {
-                    let mut rt = content.clone();
-                    rt.delete_range(0..2 + tag_end + 1);
-                    self.blocks[idx] = RichBlock::Alert {
-                        id,
-                        kind,
-                        emoji: None,
-                        content: rt,
-                    };
-                    return Some(0);
-                }
+            if let Some(tag_end) = after_gt.find(' ').filter(|&t| caret == 2 + t + 1)
+                && let Some(kind) = AlertKind::parse_tag(&after_gt[..tag_end])
+            {
+                let mut rt = content.clone();
+                rt.delete_range(0..2 + tag_end + 1);
+                self.blocks[idx] = RichBlock::Alert {
+                    id,
+                    kind,
+                    emoji: None,
+                    content: rt,
+                };
+                return Some(0);
             }
             if caret != 2 {
                 return None;
