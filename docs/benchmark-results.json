@@ -1,0 +1,2319 @@
+{
+  "Meta": {
+    "Date": "2026-12-08 17:42",
+    "Commit": "3883cec (Before: + PLUME_BENCH_LOG only; After: + fixes)",
+    "Cpu": "12th Gen Intel(R) Core(TM) i5-12600KF",
+    "RamGB": 31.8,
+    "Os": "Windows 11 IoT Enterprise LTSC 26100",
+    "Runs": 5,
+    "IdleSec": 10
+  },
+  "Before": {
+    "baseline": {
+      "Label": "空启动（无文档）",
+      "Files": 0,
+      "Bytes": 0.0,
+      "WindowMs": {
+        "Median": 312.0,
+        "Min": 293.0,
+        "Max": 479.0
+      },
+      "FirstFrameMs": {
+        "Median": 335.0,
+        "Min": 322.1,
+        "Max": 495.5
+      },
+      "MainMs": {
+        "Median": 32.6,
+        "Min": 23.0,
+        "Max": 37.7
+      },
+      "ReadyMs": {
+        "Median": 335.0,
+        "Min": 322.1,
+        "Max": 495.5
+      },
+      "SettledMs": {
+        "Median": 1676.0,
+        "Min": 1161.0,
+        "Max": 4970.0
+      },
+      "LoadCpuMs": {
+        "Median": 453.0,
+        "Min": 391.0,
+        "Max": 688.0
+      },
+      "IdleCpuPct": {
+        "Median": 2.03,
+        "Min": 1.72,
+        "Max": 5.94
+      },
+      "PrivateMB": {
+        "Median": 74.8,
+        "Min": 74.4,
+        "Max": 75.4
+      },
+      "WorkingSetMB": {
+        "Median": 66.2,
+        "Min": 65.8,
+        "Max": 70.9
+      },
+      "PeakPrivMB": {
+        "Median": 84.2,
+        "Min": 84.1,
+        "Max": 84.9
+      },
+      "PeakWsMB": {
+        "Median": 68.0,
+        "Min": 67.7,
+        "Max": 68.5
+      },
+      "GpuDedMB": {
+        "Median": 40.4,
+        "Min": 40.3,
+        "Max": 40.4
+      },
+      "GpuShrMB": {
+        "Median": 1.0,
+        "Min": 1.0,
+        "Max": 1.4
+      },
+      "Children": {
+        "Median": 0.0,
+        "Min": 0,
+        "Max": 0
+      },
+      "ChildPrivMB": {
+        "Median": 0.0,
+        "Min": 0.0,
+        "Max": 0.0
+      },
+      "Runs": [
+        {
+          "WindowMs": 314.0,
+          "FirstFrameMs": 326.5,
+          "MainMs": 23.0,
+          "ReadyMs": 326.5,
+          "SettledMs": 1161.0,
+          "LoadCpuMs": 391.0,
+          "IdleCpuPct": 5.94,
+          "PrivateMB": 75.4,
+          "WorkingSetMB": 70.9,
+          "PeakPrivMB": 84.4,
+          "PeakWsMB": 68.0,
+          "GpuDedMB": 40.4,
+          "GpuShrMB": 1.4,
+          "Children": 0,
+          "ChildPrivMB": 0.0
+        },
+        {
+          "WindowMs": 293.0,
+          "FirstFrameMs": 322.1,
+          "MainMs": 32.6,
+          "ReadyMs": 322.1,
+          "SettledMs": 3003.0,
+          "LoadCpuMs": 453.0,
+          "IdleCpuPct": 1.88,
+          "PrivateMB": 74.6,
+          "WorkingSetMB": 65.8,
+          "PeakPrivMB": 84.9,
+          "PeakWsMB": 68.5,
+          "GpuDedMB": 40.3,
+          "GpuShrMB": 1.0,
+          "Children": 0,
+          "ChildPrivMB": 0.0
+        },
+        {
+          "WindowMs": 306.0,
+          "FirstFrameMs": 335.0,
+          "MainMs": 37.7,
+          "ReadyMs": 335.0,
+          "SettledMs": 4970.0,
+          "LoadCpuMs": 688.0,
+          "IdleCpuPct": 2.5,
+          "PrivateMB": 74.9,
+          "WorkingSetMB": 66.8,
+          "PeakPrivMB": 84.1,
+          "PeakWsMB": 67.7,
+          "GpuDedMB": 40.4,
+          "GpuShrMB": 1.0,
+          "Children": 0,
+          "ChildPrivMB": 0.0
+        },
+        {
+          "WindowMs": 479.0,
+          "FirstFrameMs": 495.5,
+          "MainMs": 35.0,
+          "ReadyMs": 495.5,
+          "SettledMs": 1594.0,
+          "LoadCpuMs": 484.0,
+          "IdleCpuPct": 1.72,
+          "PrivateMB": 74.4,
+          "WorkingSetMB": 66.2,
+          "PeakPrivMB": 84.2,
+          "PeakWsMB": 68.2,
+          "GpuDedMB": 40.4,
+          "GpuShrMB": 1.0,
+          "Children": 0,
+          "ChildPrivMB": 0.0
+        },
+        {
+          "WindowMs": 312.0,
+          "FirstFrameMs": 345.9,
+          "MainMs": 32.0,
+          "ReadyMs": 345.9,
+          "SettledMs": 1676.0,
+          "LoadCpuMs": 422.0,
+          "IdleCpuPct": 2.03,
+          "PrivateMB": 74.8,
+          "WorkingSetMB": 66.0,
+          "PeakPrivMB": 84.1,
+          "PeakWsMB": 67.7,
+          "GpuDedMB": 40.4,
+          "GpuShrMB": 1.0,
+          "Children": 0,
+          "ChildPrivMB": 0.0
+        }
+      ]
+    },
+    "single-small": {
+      "Label": "单文件 · 小（10 KB）",
+      "Files": 1,
+      "Bytes": 10630.0,
+      "WindowMs": {
+        "Median": 291.0,
+        "Min": 274.0,
+        "Max": 319.0
+      },
+      "FirstFrameMs": {
+        "Median": 369.2,
+        "Min": 356.6,
+        "Max": 399.0
+      },
+      "MainMs": {
+        "Median": 30.1,
+        "Min": 24.0,
+        "Max": 39.5
+      },
+      "ReadyMs": {
+        "Median": 369.2,
+        "Min": 356.6,
+        "Max": 399.0
+      },
+      "SettledMs": {
+        "Median": 944.0,
+        "Min": 679.0,
+        "Max": 4348.0
+      },
+      "LoadCpuMs": {
+        "Median": 547.0,
+        "Min": 391.0,
+        "Max": 750.0
+      },
+      "IdleCpuPct": {
+        "Median": 3.75,
+        "Min": 2.97,
+        "Max": 5.62
+      },
+      "PrivateMB": {
+        "Median": 90.8,
+        "Min": 89.9,
+        "Max": 97.1
+      },
+      "WorkingSetMB": {
+        "Median": 81.7,
+        "Min": 81.5,
+        "Max": 92.4
+      },
+      "PeakPrivMB": {
+        "Median": 116.7,
+        "Min": 115.9,
+        "Max": 124.4
+      },
+      "PeakWsMB": {
+        "Median": 99.8,
+        "Min": 99.6,
+        "Max": 111.1
+      },
+      "GpuDedMB": {
+        "Median": 44.4,
+        "Min": 44.3,
+        "Max": 44.4
+      },
+      "GpuShrMB": {
+        "Median": 1.1,
+        "Min": 1.1,
+        "Max": 1.5
+      },
+      "Children": {
+        "Median": 0.0,
+        "Min": 0,
+        "Max": 0
+      },
+      "ChildPrivMB": {
+        "Median": 0.0,
+        "Min": 0.0,
+        "Max": 0.0
+      },
+      "ScrollCpuPct": {
+        "Median": 22.2,
+        "Min": 8.1,
+        "Max": 30.7
+      },
+      "ScrollPrivMB": {
+        "Median": 93.2,
+        "Min": 92.9,
+        "Max": 99.9
+      },
+      "ScrollPeakWsMB": {
+        "Median": 99.8,
+        "Min": 99.6,
+        "Max": 111.1
+      },
+      "Runs": [
+        {
+          "WindowMs": 307.0,
+          "FirstFrameMs": 399.0,
+          "MainMs": 30.1,
+          "ReadyMs": 399.0,
+          "SettledMs": 4348.0,
+          "LoadCpuMs": 750.0,
+          "IdleCpuPct": 3.75,
+          "PrivateMB": 97.1,
+          "WorkingSetMB": 92.4,
+          "PeakPrivMB": 124.4,
+          "PeakWsMB": 111.1,
+          "GpuDedMB": 44.3,
+          "GpuShrMB": 1.1,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 30.7,
+          "ScrollPrivMB": 99.9,
+          "ScrollPeakWsMB": 111.1
+        },
+        {
+          "WindowMs": 280.0,
+          "FirstFrameMs": 356.6,
+          "MainMs": 24.0,
+          "ReadyMs": 356.6,
+          "SettledMs": 679.0,
+          "LoadCpuMs": 391.0,
+          "IdleCpuPct": 5.62,
+          "PrivateMB": 90.7,
+          "WorkingSetMB": 81.6,
+          "PeakPrivMB": 116.5,
+          "PeakWsMB": 99.6,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.1,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 23.3,
+          "ScrollPrivMB": 93.2,
+          "ScrollPeakWsMB": 99.6
+        },
+        {
+          "WindowMs": 274.0,
+          "FirstFrameMs": 360.6,
+          "MainMs": 28.4,
+          "ReadyMs": 360.6,
+          "SettledMs": 944.0,
+          "LoadCpuMs": 500.0,
+          "IdleCpuPct": 2.97,
+          "PrivateMB": 90.8,
+          "WorkingSetMB": 81.7,
+          "PeakPrivMB": 117.7,
+          "PeakWsMB": 100.3,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.1,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 8.1,
+          "ScrollPrivMB": 93.2,
+          "ScrollPeakWsMB": 100.3
+        },
+        {
+          "WindowMs": 319.0,
+          "FirstFrameMs": 369.2,
+          "MainMs": 33.7,
+          "ReadyMs": 369.2,
+          "SettledMs": 942.0,
+          "LoadCpuMs": 547.0,
+          "IdleCpuPct": 2.97,
+          "PrivateMB": 89.9,
+          "WorkingSetMB": 81.5,
+          "PeakPrivMB": 115.9,
+          "PeakWsMB": 99.8,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.1,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 22.2,
+          "ScrollPrivMB": 92.9,
+          "ScrollPeakWsMB": 99.8
+        },
+        {
+          "WindowMs": 291.0,
+          "FirstFrameMs": 373.0,
+          "MainMs": 39.5,
+          "ReadyMs": 373.0,
+          "SettledMs": 3005.0,
+          "LoadCpuMs": 578.0,
+          "IdleCpuPct": 5.16,
+          "PrivateMB": 93.4,
+          "WorkingSetMB": 84.2,
+          "PeakPrivMB": 116.7,
+          "PeakWsMB": 99.7,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.5,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 13.1,
+          "ScrollPrivMB": 94.8,
+          "ScrollPeakWsMB": 99.7
+        }
+      ]
+    },
+    "single-large": {
+      "Label": "单文件 · 大（1 MB）",
+      "Files": 1,
+      "Bytes": 1076151.0,
+      "WindowMs": {
+        "Median": 311.0,
+        "Min": 285.0,
+        "Max": 336.0
+      },
+      "FirstFrameMs": {
+        "Median": 628.2,
+        "Min": 593.5,
+        "Max": 633.1
+      },
+      "MainMs": {
+        "Median": 28.9,
+        "Min": 25.5,
+        "Max": 59.3
+      },
+      "ReadyMs": {
+        "Median": 628.2,
+        "Min": 593.5,
+        "Max": 633.1
+      },
+      "SettledMs": {
+        "Median": 5847.0,
+        "Min": 3216.0,
+        "Max": 8209.0
+      },
+      "LoadCpuMs": {
+        "Median": 3484.0,
+        "Min": 3219.0,
+        "Max": 3906.0
+      },
+      "IdleCpuPct": {
+        "Median": 3.59,
+        "Min": 2.03,
+        "Max": 15.31
+      },
+      "PrivateMB": {
+        "Median": 128.8,
+        "Min": 126.6,
+        "Max": 136.2
+      },
+      "WorkingSetMB": {
+        "Median": 116.1,
+        "Min": 114.5,
+        "Max": 128.3
+      },
+      "PeakPrivMB": {
+        "Median": 200.1,
+        "Min": 198.7,
+        "Max": 201.0
+      },
+      "PeakWsMB": {
+        "Median": 179.7,
+        "Min": 179.1,
+        "Max": 180.5
+      },
+      "GpuDedMB": {
+        "Median": 44.4,
+        "Min": 44.4,
+        "Max": 44.4
+      },
+      "GpuShrMB": {
+        "Median": 1.2,
+        "Min": 1.2,
+        "Max": 1.8
+      },
+      "Children": {
+        "Median": 0.0,
+        "Min": 0,
+        "Max": 0
+      },
+      "ChildPrivMB": {
+        "Median": 0.0,
+        "Min": 0.0,
+        "Max": 0.0
+      },
+      "ScrollCpuPct": {
+        "Median": 28.0,
+        "Min": 16.8,
+        "Max": 38.8
+      },
+      "ScrollPrivMB": {
+        "Median": 129.2,
+        "Min": 128.2,
+        "Max": 138.7
+      },
+      "ScrollPeakWsMB": {
+        "Median": 179.7,
+        "Min": 179.1,
+        "Max": 180.5
+      },
+      "Runs": [
+        {
+          "WindowMs": 285.0,
+          "FirstFrameMs": 625.7,
+          "MainMs": 25.5,
+          "ReadyMs": 625.7,
+          "SettledMs": 8209.0,
+          "LoadCpuMs": 3656.0,
+          "IdleCpuPct": 3.59,
+          "PrivateMB": 129.0,
+          "WorkingSetMB": 116.3,
+          "PeakPrivMB": 200.1,
+          "PeakWsMB": 179.5,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 31.3,
+          "ScrollPrivMB": 129.2,
+          "ScrollPeakWsMB": 179.5
+        },
+        {
+          "WindowMs": 311.0,
+          "FirstFrameMs": 593.5,
+          "MainMs": 26.5,
+          "ReadyMs": 593.5,
+          "SettledMs": 4181.0,
+          "LoadCpuMs": 3281.0,
+          "IdleCpuPct": 2.03,
+          "PrivateMB": 128.8,
+          "WorkingSetMB": 116.1,
+          "PeakPrivMB": 201.0,
+          "PeakWsMB": 180.5,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 38.8,
+          "ScrollPrivMB": 128.7,
+          "ScrollPeakWsMB": 180.5
+        },
+        {
+          "WindowMs": 333.0,
+          "FirstFrameMs": 630.8,
+          "MainMs": 59.3,
+          "ReadyMs": 630.8,
+          "SettledMs": 5847.0,
+          "LoadCpuMs": 3484.0,
+          "IdleCpuPct": 3.44,
+          "PrivateMB": 127.1,
+          "WorkingSetMB": 114.5,
+          "PeakPrivMB": 200.4,
+          "PeakWsMB": 179.8,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 25.6,
+          "ScrollPrivMB": 129.3,
+          "ScrollPeakWsMB": 179.8
+        },
+        {
+          "WindowMs": 307.0,
+          "FirstFrameMs": 633.1,
+          "MainMs": 28.9,
+          "ReadyMs": 633.1,
+          "SettledMs": 7180.0,
+          "LoadCpuMs": 3906.0,
+          "IdleCpuPct": 15.31,
+          "PrivateMB": 136.2,
+          "WorkingSetMB": 128.3,
+          "PeakPrivMB": 199.9,
+          "PeakWsMB": 179.7,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.8,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 16.8,
+          "ScrollPrivMB": 138.7,
+          "ScrollPeakWsMB": 179.7
+        },
+        {
+          "WindowMs": 336.0,
+          "FirstFrameMs": 628.2,
+          "MainMs": 33.4,
+          "ReadyMs": 628.2,
+          "SettledMs": 3216.0,
+          "LoadCpuMs": 3219.0,
+          "IdleCpuPct": 8.28,
+          "PrivateMB": 126.6,
+          "WorkingSetMB": 114.5,
+          "PeakPrivMB": 198.7,
+          "PeakWsMB": 179.1,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.5,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 28.0,
+          "ScrollPrivMB": 128.2,
+          "ScrollPeakWsMB": 179.1
+        }
+      ]
+    },
+    "single-huge": {
+      "Label": "单文件 · 超大（5 MB）",
+      "Files": 1,
+      "Bytes": 5258119.0,
+      "WindowMs": {
+        "Median": 306.0,
+        "Min": 288.0,
+        "Max": 317.0
+      },
+      "FirstFrameMs": {
+        "Median": 1517.8,
+        "Min": 1492.4,
+        "Max": 1548.6
+      },
+      "MainMs": {
+        "Median": 32.6,
+        "Min": 26.2,
+        "Max": 54.5
+      },
+      "ReadyMs": {
+        "Median": 1517.8,
+        "Min": 1492.4,
+        "Max": 1548.6
+      },
+      "SettledMs": {
+        "Median": 42551.0,
+        "Min": 42168.0,
+        "Max": 54261.0
+      },
+      "LoadCpuMs": {
+        "Median": 42438.0,
+        "Min": 42203.0,
+        "Max": 49188.0
+      },
+      "IdleCpuPct": {
+        "Median": 8.44,
+        "Min": 2.19,
+        "Max": 21.25
+      },
+      "PrivateMB": {
+        "Median": 270.8,
+        "Min": 263.2,
+        "Max": 286.9
+      },
+      "WorkingSetMB": {
+        "Median": 235.2,
+        "Min": 221.4,
+        "Max": 250.3
+      },
+      "PeakPrivMB": {
+        "Median": 336.4,
+        "Min": 336.2,
+        "Max": 336.9
+      },
+      "PeakWsMB": {
+        "Median": 287.0,
+        "Min": 286.6,
+        "Max": 287.3
+      },
+      "GpuDedMB": {
+        "Median": 44.4,
+        "Min": 44.4,
+        "Max": 44.4
+      },
+      "GpuShrMB": {
+        "Median": 1.2,
+        "Min": 1.2,
+        "Max": 1.6
+      },
+      "Children": {
+        "Median": 0.0,
+        "Min": 0,
+        "Max": 0
+      },
+      "ChildPrivMB": {
+        "Median": 0.0,
+        "Min": 0.0,
+        "Max": 0.0
+      },
+      "ScrollCpuPct": {
+        "Median": 82.4,
+        "Min": 78.6,
+        "Max": 84.1
+      },
+      "ScrollPrivMB": {
+        "Median": 270.6,
+        "Min": 263.3,
+        "Max": 287.3
+      },
+      "ScrollPeakWsMB": {
+        "Median": 287.0,
+        "Min": 286.6,
+        "Max": 287.3
+      },
+      "Runs": [
+        {
+          "WindowMs": 306.0,
+          "FirstFrameMs": 1509.9,
+          "MainMs": 29.7,
+          "ReadyMs": 1509.9,
+          "SettledMs": 54261.0,
+          "LoadCpuMs": 49188.0,
+          "IdleCpuPct": 8.44,
+          "PrivateMB": 270.8,
+          "WorkingSetMB": 235.2,
+          "PeakPrivMB": 336.2,
+          "PeakWsMB": 286.6,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 82.2,
+          "ScrollPrivMB": 287.3,
+          "ScrollPeakWsMB": 286.6
+        },
+        {
+          "WindowMs": 288.0,
+          "FirstFrameMs": 1548.6,
+          "MainMs": 26.2,
+          "ReadyMs": 1548.6,
+          "SettledMs": 42551.0,
+          "LoadCpuMs": 42344.0,
+          "IdleCpuPct": 2.19,
+          "PrivateMB": 263.2,
+          "WorkingSetMB": 221.4,
+          "PeakPrivMB": 336.9,
+          "PeakWsMB": 287.3,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 84.1,
+          "ScrollPrivMB": 264.0,
+          "ScrollPeakWsMB": 287.3
+        },
+        {
+          "WindowMs": 317.0,
+          "FirstFrameMs": 1529.6,
+          "MainMs": 54.5,
+          "ReadyMs": 1529.6,
+          "SettledMs": 42486.0,
+          "LoadCpuMs": 42438.0,
+          "IdleCpuPct": 4.22,
+          "PrivateMB": 263.2,
+          "WorkingSetMB": 221.5,
+          "PeakPrivMB": 336.4,
+          "PeakWsMB": 287.0,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 82.6,
+          "ScrollPrivMB": 263.3,
+          "ScrollPeakWsMB": 287.0
+        },
+        {
+          "WindowMs": 301.0,
+          "FirstFrameMs": 1492.4,
+          "MainMs": 32.6,
+          "ReadyMs": 1492.4,
+          "SettledMs": 42168.0,
+          "LoadCpuMs": 42203.0,
+          "IdleCpuPct": 11.25,
+          "PrivateMB": 286.2,
+          "WorkingSetMB": 249.8,
+          "PeakPrivMB": 336.5,
+          "PeakWsMB": 287.2,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 78.6,
+          "ScrollPrivMB": 270.6,
+          "ScrollPeakWsMB": 287.2
+        },
+        {
+          "WindowMs": 316.0,
+          "FirstFrameMs": 1517.8,
+          "MainMs": 45.0,
+          "ReadyMs": 1517.8,
+          "SettledMs": 46599.0,
+          "LoadCpuMs": 43109.0,
+          "IdleCpuPct": 21.25,
+          "PrivateMB": 286.9,
+          "WorkingSetMB": 250.3,
+          "PeakPrivMB": 336.3,
+          "PeakWsMB": 286.9,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.6,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 82.4,
+          "ScrollPrivMB": 270.9,
+          "ScrollPeakWsMB": 286.9
+        }
+      ]
+    },
+    "multi-small": {
+      "Label": "多文件 · 小（20 × 10 KB）",
+      "Files": 20,
+      "Bytes": 212814.0,
+      "WindowMs": {
+        "Median": 300.0,
+        "Min": 291.0,
+        "Max": 323.0
+      },
+      "FirstFrameMs": {
+        "Median": 413.2,
+        "Min": 404.6,
+        "Max": 425.4
+      },
+      "MainMs": {
+        "Median": 32.8,
+        "Min": 23.2,
+        "Max": 40.6
+      },
+      "ReadyMs": {
+        "Median": 819.6,
+        "Min": 791.4,
+        "Max": 881.1
+      },
+      "SettledMs": {
+        "Median": 9809.0,
+        "Min": 3697.0,
+        "Max": 12941.0
+      },
+      "LoadCpuMs": {
+        "Median": 1203.0,
+        "Min": 891.0,
+        "Max": 1422.0
+      },
+      "IdleCpuPct": {
+        "Median": 5.31,
+        "Min": 4.06,
+        "Max": 5.94
+      },
+      "PrivateMB": {
+        "Median": 100.7,
+        "Min": 100.1,
+        "Max": 102.0
+      },
+      "WorkingSetMB": {
+        "Median": 90.8,
+        "Min": 89.7,
+        "Max": 91.4
+      },
+      "PeakPrivMB": {
+        "Median": 144.8,
+        "Min": 142.6,
+        "Max": 146.8
+      },
+      "PeakWsMB": {
+        "Median": 124.3,
+        "Min": 123.1,
+        "Max": 125.7
+      },
+      "GpuDedMB": {
+        "Median": 44.4,
+        "Min": 44.4,
+        "Max": 44.4
+      },
+      "GpuShrMB": {
+        "Median": 1.8,
+        "Min": 1.7,
+        "Max": 2.0
+      },
+      "Children": {
+        "Median": 0.0,
+        "Min": 0,
+        "Max": 0
+      },
+      "ChildPrivMB": {
+        "Median": 0.0,
+        "Min": 0.0,
+        "Max": 0.0
+      },
+      "ScrollCpuPct": {
+        "Median": 21.5,
+        "Min": 10.8,
+        "Max": 32.6
+      },
+      "ScrollPrivMB": {
+        "Median": 103.0,
+        "Min": 101.4,
+        "Max": 103.4
+      },
+      "ScrollPeakWsMB": {
+        "Median": 124.3,
+        "Min": 123.1,
+        "Max": 125.7
+      },
+      "Runs": [
+        {
+          "WindowMs": 291.0,
+          "FirstFrameMs": 404.6,
+          "MainMs": 23.2,
+          "ReadyMs": 819.6,
+          "SettledMs": 4226.0,
+          "LoadCpuMs": 891.0,
+          "IdleCpuPct": 4.84,
+          "PrivateMB": 100.6,
+          "WorkingSetMB": 90.0,
+          "PeakPrivMB": 146.8,
+          "PeakWsMB": 125.7,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.8,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 32.6,
+          "ScrollPrivMB": 103.4,
+          "ScrollPeakWsMB": 125.7
+        },
+        {
+          "WindowMs": 316.0,
+          "FirstFrameMs": 421.9,
+          "MainMs": 34.0,
+          "ReadyMs": 808.6,
+          "SettledMs": 3697.0,
+          "LoadCpuMs": 922.0,
+          "IdleCpuPct": 5.31,
+          "PrivateMB": 101.8,
+          "WorkingSetMB": 91.2,
+          "PeakPrivMB": 144.1,
+          "PeakWsMB": 123.7,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.8,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 10.8,
+          "ScrollPrivMB": 102.6,
+          "ScrollPeakWsMB": 123.7
+        },
+        {
+          "WindowMs": 293.0,
+          "FirstFrameMs": 412.8,
+          "MainMs": 40.6,
+          "ReadyMs": 831.8,
+          "SettledMs": 12429.0,
+          "LoadCpuMs": 1203.0,
+          "IdleCpuPct": 5.94,
+          "PrivateMB": 102.0,
+          "WorkingSetMB": 91.4,
+          "PeakPrivMB": 145.5,
+          "PeakWsMB": 125.0,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.0,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 28.4,
+          "ScrollPrivMB": 103.0,
+          "ScrollPeakWsMB": 125.0
+        },
+        {
+          "WindowMs": 300.0,
+          "FirstFrameMs": 413.2,
+          "MainMs": 30.3,
+          "ReadyMs": 881.1,
+          "SettledMs": 9809.0,
+          "LoadCpuMs": 1406.0,
+          "IdleCpuPct": 5.47,
+          "PrivateMB": 100.1,
+          "WorkingSetMB": 89.7,
+          "PeakPrivMB": 144.8,
+          "PeakWsMB": 124.3,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.8,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 21.5,
+          "ScrollPrivMB": 103.0,
+          "ScrollPeakWsMB": 124.3
+        },
+        {
+          "WindowMs": 323.0,
+          "FirstFrameMs": 425.4,
+          "MainMs": 32.8,
+          "ReadyMs": 791.4,
+          "SettledMs": 12941.0,
+          "LoadCpuMs": 1422.0,
+          "IdleCpuPct": 4.06,
+          "PrivateMB": 100.7,
+          "WorkingSetMB": 90.8,
+          "PeakPrivMB": 142.6,
+          "PeakWsMB": 123.1,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.7,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 19.3,
+          "ScrollPrivMB": 101.4,
+          "ScrollPeakWsMB": 123.1
+        }
+      ]
+    },
+    "multi-large": {
+      "Label": "多文件 · 大（10 × 1 MB）",
+      "Files": 10,
+      "Bytes": 10764812.0,
+      "WindowMs": {
+        "Median": 292.0,
+        "Min": 275.0,
+        "Max": 320.0
+      },
+      "FirstFrameMs": {
+        "Median": 609.2,
+        "Min": 593.6,
+        "Max": 655.2
+      },
+      "MainMs": {
+        "Median": 34.6,
+        "Min": 22.3,
+        "Max": 44.8
+      },
+      "ReadyMs": {
+        "Median": 2918.3,
+        "Min": 2880.1,
+        "Max": 3111.1
+      },
+      "SettledMs": {
+        "Median": 8588.0,
+        "Min": 6225.0,
+        "Max": 27393.0
+      },
+      "LoadCpuMs": {
+        "Median": 9688.0,
+        "Min": 9219.0,
+        "Max": 10328.0
+      },
+      "IdleCpuPct": {
+        "Median": 5.62,
+        "Min": 4.53,
+        "Max": 10.47
+      },
+      "PrivateMB": {
+        "Median": 332.0,
+        "Min": 331.3,
+        "Max": 334.9
+      },
+      "WorkingSetMB": {
+        "Median": 312.4,
+        "Min": 311.1,
+        "Max": 316.5
+      },
+      "PeakPrivMB": {
+        "Median": 811.0,
+        "Min": 783.1,
+        "Max": 827.1
+      },
+      "PeakWsMB": {
+        "Median": 753.4,
+        "Min": 730.2,
+        "Max": 762.7
+      },
+      "GpuDedMB": {
+        "Median": 44.4,
+        "Min": 44.4,
+        "Max": 44.4
+      },
+      "GpuShrMB": {
+        "Median": 1.3,
+        "Min": 1.3,
+        "Max": 2.0
+      },
+      "Children": {
+        "Median": 0.0,
+        "Min": 0,
+        "Max": 0
+      },
+      "ChildPrivMB": {
+        "Median": 0.0,
+        "Min": 0.0,
+        "Max": 0.0
+      },
+      "ScrollCpuPct": {
+        "Median": 31.1,
+        "Min": 23.5,
+        "Max": 38.7
+      },
+      "ScrollPrivMB": {
+        "Median": 332.0,
+        "Min": 329.3,
+        "Max": 338.6
+      },
+      "ScrollPeakWsMB": {
+        "Median": 753.4,
+        "Min": 730.2,
+        "Max": 762.7
+      },
+      "Runs": [
+        {
+          "WindowMs": 275.0,
+          "FirstFrameMs": 593.6,
+          "MainMs": 22.3,
+          "ReadyMs": 2891.5,
+          "SettledMs": 8588.0,
+          "LoadCpuMs": 9281.0,
+          "IdleCpuPct": 6.25,
+          "PrivateMB": 331.3,
+          "WorkingSetMB": 312.6,
+          "PeakPrivMB": 793.3,
+          "PeakWsMB": 732.0,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.3,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 23.5,
+          "ScrollPrivMB": 329.3,
+          "ScrollPeakWsMB": 732.0
+        },
+        {
+          "WindowMs": 313.0,
+          "FirstFrameMs": 626.6,
+          "MainMs": 44.8,
+          "ReadyMs": 2918.3,
+          "SettledMs": 27393.0,
+          "LoadCpuMs": 10328.0,
+          "IdleCpuPct": 10.47,
+          "PrivateMB": 334.9,
+          "WorkingSetMB": 316.5,
+          "PeakPrivMB": 811.0,
+          "PeakWsMB": 753.7,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.0,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 38.7,
+          "ScrollPrivMB": 332.7,
+          "ScrollPeakWsMB": 753.7
+        },
+        {
+          "WindowMs": 320.0,
+          "FirstFrameMs": 655.2,
+          "MainMs": 34.9,
+          "ReadyMs": 3111.1,
+          "SettledMs": 6225.0,
+          "LoadCpuMs": 9703.0,
+          "IdleCpuPct": 5.62,
+          "PrivateMB": 332.3,
+          "WorkingSetMB": 311.1,
+          "PeakPrivMB": 812.2,
+          "PeakWsMB": 753.4,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.8,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 31.1,
+          "ScrollPrivMB": 338.6,
+          "ScrollPeakWsMB": 753.4
+        },
+        {
+          "WindowMs": 287.0,
+          "FirstFrameMs": 609.2,
+          "MainMs": 34.6,
+          "ReadyMs": 2921.6,
+          "SettledMs": 6296.0,
+          "LoadCpuMs": 9219.0,
+          "IdleCpuPct": 4.69,
+          "PrivateMB": 332.0,
+          "WorkingSetMB": 311.5,
+          "PeakPrivMB": 827.1,
+          "PeakWsMB": 762.7,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.3,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 33.8,
+          "ScrollPrivMB": 332.0,
+          "ScrollPeakWsMB": 762.7
+        },
+        {
+          "WindowMs": 292.0,
+          "FirstFrameMs": 601.4,
+          "MainMs": 28.3,
+          "ReadyMs": 2880.1,
+          "SettledMs": 19260.0,
+          "LoadCpuMs": 9688.0,
+          "IdleCpuPct": 4.53,
+          "PrivateMB": 331.5,
+          "WorkingSetMB": 312.4,
+          "PeakPrivMB": 783.1,
+          "PeakWsMB": 730.2,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.3,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 30.2,
+          "ScrollPrivMB": 331.7,
+          "ScrollPeakWsMB": 730.2
+        }
+      ]
+    }
+  },
+  "After": {
+    "baseline": {
+      "Label": "空启动（无文档）",
+      "Files": 0,
+      "Bytes": 0.0,
+      "WindowMs": {
+        "Median": 309.0,
+        "Min": 279.0,
+        "Max": 421.0
+      },
+      "FirstFrameMs": {
+        "Median": 318.7,
+        "Min": 312.0,
+        "Max": 466.6
+      },
+      "MainMs": {
+        "Median": 29.2,
+        "Min": 24.2,
+        "Max": 44.9
+      },
+      "ReadyMs": {
+        "Median": 318.7,
+        "Min": 312.0,
+        "Max": 466.6
+      },
+      "SettledMs": {
+        "Median": 1111.0,
+        "Min": 617.0,
+        "Max": 1515.0
+      },
+      "LoadCpuMs": {
+        "Median": 406.0,
+        "Min": 266.0,
+        "Max": 438.0
+      },
+      "IdleCpuPct": {
+        "Median": 2.81,
+        "Min": 2.34,
+        "Max": 3.59
+      },
+      "PrivateMB": {
+        "Median": 74.6,
+        "Min": 74.4,
+        "Max": 74.8
+      },
+      "WorkingSetMB": {
+        "Median": 65.9,
+        "Min": 65.7,
+        "Max": 66.2
+      },
+      "PeakPrivMB": {
+        "Median": 84.5,
+        "Min": 84.2,
+        "Max": 85.2
+      },
+      "PeakWsMB": {
+        "Median": 68.0,
+        "Min": 67.7,
+        "Max": 68.3
+      },
+      "GpuDedMB": {
+        "Median": 40.4,
+        "Min": 40.3,
+        "Max": 40.4
+      },
+      "GpuShrMB": {
+        "Median": 1.0,
+        "Min": 1.0,
+        "Max": 1.0
+      },
+      "Children": {
+        "Median": 0.0,
+        "Min": 0,
+        "Max": 0
+      },
+      "ChildPrivMB": {
+        "Median": 0.0,
+        "Min": 0.0,
+        "Max": 0.0
+      },
+      "Runs": [
+        {
+          "WindowMs": 421.0,
+          "FirstFrameMs": 466.6,
+          "MainMs": 29.2,
+          "ReadyMs": 466.6,
+          "SettledMs": 1515.0,
+          "LoadCpuMs": 438.0,
+          "IdleCpuPct": 2.34,
+          "PrivateMB": 74.8,
+          "WorkingSetMB": 66.0,
+          "PeakPrivMB": 85.2,
+          "PeakWsMB": 68.3,
+          "GpuDedMB": 40.4,
+          "GpuShrMB": 1.0,
+          "Children": 0,
+          "ChildPrivMB": 0.0
+        },
+        {
+          "WindowMs": 362.0,
+          "FirstFrameMs": 389.8,
+          "MainMs": 44.9,
+          "ReadyMs": 389.8,
+          "SettledMs": 1425.0,
+          "LoadCpuMs": 438.0,
+          "IdleCpuPct": 2.81,
+          "PrivateMB": 74.6,
+          "WorkingSetMB": 65.7,
+          "PeakPrivMB": 84.3,
+          "PeakWsMB": 67.7,
+          "GpuDedMB": 40.4,
+          "GpuShrMB": 1.0,
+          "Children": 0,
+          "ChildPrivMB": 0.0
+        },
+        {
+          "WindowMs": 309.0,
+          "FirstFrameMs": 318.7,
+          "MainMs": 24.2,
+          "ReadyMs": 318.7,
+          "SettledMs": 641.0,
+          "LoadCpuMs": 375.0,
+          "IdleCpuPct": 3.59,
+          "PrivateMB": 74.4,
+          "WorkingSetMB": 66.2,
+          "PeakPrivMB": 84.2,
+          "PeakWsMB": 68.0,
+          "GpuDedMB": 40.4,
+          "GpuShrMB": 1.0,
+          "Children": 0,
+          "ChildPrivMB": 0.0
+        },
+        {
+          "WindowMs": 279.0,
+          "FirstFrameMs": 312.0,
+          "MainMs": 26.2,
+          "ReadyMs": 312.0,
+          "SettledMs": 617.0,
+          "LoadCpuMs": 266.0,
+          "IdleCpuPct": 2.66,
+          "PrivateMB": 74.6,
+          "WorkingSetMB": 65.9,
+          "PeakPrivMB": 84.5,
+          "PeakWsMB": 68.2,
+          "GpuDedMB": 40.3,
+          "GpuShrMB": 1.0,
+          "Children": 0,
+          "ChildPrivMB": 0.0
+        },
+        {
+          "WindowMs": 287.0,
+          "FirstFrameMs": 314.2,
+          "MainMs": 31.3,
+          "ReadyMs": 314.2,
+          "SettledMs": 1111.0,
+          "LoadCpuMs": 406.0,
+          "IdleCpuPct": 2.81,
+          "PrivateMB": 74.6,
+          "WorkingSetMB": 65.8,
+          "PeakPrivMB": 84.5,
+          "PeakWsMB": 67.9,
+          "GpuDedMB": 40.3,
+          "GpuShrMB": 1.0,
+          "Children": 0,
+          "ChildPrivMB": 0.0
+        }
+      ]
+    },
+    "single-small": {
+      "Label": "单文件 · 小（10 KB）",
+      "Files": 1,
+      "Bytes": 10630.0,
+      "WindowMs": {
+        "Median": 291.0,
+        "Min": 285.0,
+        "Max": 322.0
+      },
+      "FirstFrameMs": {
+        "Median": 372.6,
+        "Min": 360.2,
+        "Max": 385.4
+      },
+      "MainMs": {
+        "Median": 28.6,
+        "Min": 27.3,
+        "Max": 51.3
+      },
+      "ReadyMs": {
+        "Median": 372.6,
+        "Min": 360.2,
+        "Max": 385.4
+      },
+      "SettledMs": {
+        "Median": 976.0,
+        "Min": 669.0,
+        "Max": 3838.0
+      },
+      "LoadCpuMs": {
+        "Median": 438.0,
+        "Min": 391.0,
+        "Max": 547.0
+      },
+      "IdleCpuPct": {
+        "Median": 2.66,
+        "Min": 2.03,
+        "Max": 3.75
+      },
+      "PrivateMB": {
+        "Median": 90.8,
+        "Min": 90.6,
+        "Max": 91.1
+      },
+      "WorkingSetMB": {
+        "Median": 81.5,
+        "Min": 81.4,
+        "Max": 81.8
+      },
+      "PeakPrivMB": {
+        "Median": 117.0,
+        "Min": 116.7,
+        "Max": 118.0
+      },
+      "PeakWsMB": {
+        "Median": 100.1,
+        "Min": 99.6,
+        "Max": 100.4
+      },
+      "GpuDedMB": {
+        "Median": 44.4,
+        "Min": 44.3,
+        "Max": 44.4
+      },
+      "GpuShrMB": {
+        "Median": 1.1,
+        "Min": 1.1,
+        "Max": 1.1
+      },
+      "Children": {
+        "Median": 0.0,
+        "Min": 0,
+        "Max": 0
+      },
+      "ChildPrivMB": {
+        "Median": 0.0,
+        "Min": 0.0,
+        "Max": 0.0
+      },
+      "ScrollCpuPct": {
+        "Median": 19.1,
+        "Min": 9.7,
+        "Max": 28.0
+      },
+      "ScrollPrivMB": {
+        "Median": 93.4,
+        "Min": 93.2,
+        "Max": 93.9
+      },
+      "ScrollPeakWsMB": {
+        "Median": 100.1,
+        "Min": 99.6,
+        "Max": 100.4
+      },
+      "Runs": [
+        {
+          "WindowMs": 291.0,
+          "FirstFrameMs": 368.8,
+          "MainMs": 27.3,
+          "ReadyMs": 368.8,
+          "SettledMs": 3838.0,
+          "LoadCpuMs": 547.0,
+          "IdleCpuPct": 3.75,
+          "PrivateMB": 91.1,
+          "WorkingSetMB": 81.6,
+          "PeakPrivMB": 118.0,
+          "PeakWsMB": 100.4,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.1,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 9.7,
+          "ScrollPrivMB": 93.4,
+          "ScrollPeakWsMB": 100.4
+        },
+        {
+          "WindowMs": 285.0,
+          "FirstFrameMs": 360.2,
+          "MainMs": 28.2,
+          "ReadyMs": 360.2,
+          "SettledMs": 669.0,
+          "LoadCpuMs": 422.0,
+          "IdleCpuPct": 2.03,
+          "PrivateMB": 90.7,
+          "WorkingSetMB": 81.8,
+          "PeakPrivMB": 116.7,
+          "PeakWsMB": 99.9,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.1,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 16.3,
+          "ScrollPrivMB": 93.2,
+          "ScrollPeakWsMB": 99.9
+        },
+        {
+          "WindowMs": 322.0,
+          "FirstFrameMs": 385.4,
+          "MainMs": 51.3,
+          "ReadyMs": 385.4,
+          "SettledMs": 1995.0,
+          "LoadCpuMs": 438.0,
+          "IdleCpuPct": 2.66,
+          "PrivateMB": 90.6,
+          "WorkingSetMB": 81.4,
+          "PeakPrivMB": 117.0,
+          "PeakWsMB": 100.1,
+          "GpuDedMB": 44.3,
+          "GpuShrMB": 1.1,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 28.0,
+          "ScrollPrivMB": 93.7,
+          "ScrollPeakWsMB": 100.1
+        },
+        {
+          "WindowMs": 301.0,
+          "FirstFrameMs": 383.5,
+          "MainMs": 28.6,
+          "ReadyMs": 383.5,
+          "SettledMs": 676.0,
+          "LoadCpuMs": 391.0,
+          "IdleCpuPct": 2.97,
+          "PrivateMB": 90.8,
+          "WorkingSetMB": 81.5,
+          "PeakPrivMB": 116.8,
+          "PeakWsMB": 99.6,
+          "GpuDedMB": 44.3,
+          "GpuShrMB": 1.1,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 19.9,
+          "ScrollPrivMB": 93.9,
+          "ScrollPeakWsMB": 99.6
+        },
+        {
+          "WindowMs": 291.0,
+          "FirstFrameMs": 372.6,
+          "MainMs": 37.9,
+          "ReadyMs": 372.6,
+          "SettledMs": 976.0,
+          "LoadCpuMs": 469.0,
+          "IdleCpuPct": 2.34,
+          "PrivateMB": 90.8,
+          "WorkingSetMB": 81.5,
+          "PeakPrivMB": 117.3,
+          "PeakWsMB": 100.2,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.1,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 19.1,
+          "ScrollPrivMB": 93.3,
+          "ScrollPeakWsMB": 100.2
+        }
+      ]
+    },
+    "single-large": {
+      "Label": "单文件 · 大（1 MB）",
+      "Files": 1,
+      "Bytes": 1076151.0,
+      "WindowMs": {
+        "Median": 310.0,
+        "Min": 297.0,
+        "Max": 328.0
+      },
+      "FirstFrameMs": {
+        "Median": 307.5,
+        "Min": 304.5,
+        "Max": 343.0
+      },
+      "MainMs": {
+        "Median": 36.5,
+        "Min": 25.5,
+        "Max": 50.0
+      },
+      "ReadyMs": {
+        "Median": 505.8,
+        "Min": 498.5,
+        "Max": 536.2
+      },
+      "SettledMs": {
+        "Median": 2863.0,
+        "Min": 2617.0,
+        "Max": 4215.0
+      },
+      "LoadCpuMs": {
+        "Median": 2094.0,
+        "Min": 1922.0,
+        "Max": 2594.0
+      },
+      "IdleCpuPct": {
+        "Median": 3.44,
+        "Min": 3.28,
+        "Max": 5.94
+      },
+      "PrivateMB": {
+        "Median": 108.9,
+        "Min": 107.5,
+        "Max": 114.3
+      },
+      "WorkingSetMB": {
+        "Median": 96.2,
+        "Min": 95.3,
+        "Max": 109.3
+      },
+      "PeakPrivMB": {
+        "Median": 171.6,
+        "Min": 169.8,
+        "Max": 172.1
+      },
+      "PeakWsMB": {
+        "Median": 157.6,
+        "Min": 156.9,
+        "Max": 157.8
+      },
+      "GpuDedMB": {
+        "Median": 44.4,
+        "Min": 44.4,
+        "Max": 44.4
+      },
+      "GpuShrMB": {
+        "Median": 2.3,
+        "Min": 2.3,
+        "Max": 2.5
+      },
+      "Children": {
+        "Median": 0.0,
+        "Min": 0,
+        "Max": 0
+      },
+      "ChildPrivMB": {
+        "Median": 0.0,
+        "Min": 0.0,
+        "Max": 0.0
+      },
+      "ScrollCpuPct": {
+        "Median": 16.7,
+        "Min": 5.3,
+        "Max": 24.6
+      },
+      "ScrollPrivMB": {
+        "Median": 109.9,
+        "Min": 109.7,
+        "Max": 114.6
+      },
+      "ScrollPeakWsMB": {
+        "Median": 157.6,
+        "Min": 156.9,
+        "Max": 157.8
+      },
+      "Runs": [
+        {
+          "WindowMs": 297.0,
+          "FirstFrameMs": 304.5,
+          "MainMs": 25.5,
+          "ReadyMs": 502.3,
+          "SettledMs": 2863.0,
+          "LoadCpuMs": 1922.0,
+          "IdleCpuPct": 3.44,
+          "PrivateMB": 107.5,
+          "WorkingSetMB": 95.3,
+          "PeakPrivMB": 171.6,
+          "PeakWsMB": 157.8,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.5,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 18.6,
+          "ScrollPrivMB": 109.8,
+          "ScrollPeakWsMB": 157.8
+        },
+        {
+          "WindowMs": 306.0,
+          "FirstFrameMs": 307.5,
+          "MainMs": 29.9,
+          "ReadyMs": 505.8,
+          "SettledMs": 3403.0,
+          "LoadCpuMs": 2094.0,
+          "IdleCpuPct": 3.44,
+          "PrivateMB": 108.9,
+          "WorkingSetMB": 96.1,
+          "PeakPrivMB": 171.8,
+          "PeakWsMB": 157.6,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.3,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 5.3,
+          "ScrollPrivMB": 109.9,
+          "ScrollPeakWsMB": 157.6
+        },
+        {
+          "WindowMs": 328.0,
+          "FirstFrameMs": 343.0,
+          "MainMs": 50.0,
+          "ReadyMs": 536.2,
+          "SettledMs": 2617.0,
+          "LoadCpuMs": 1953.0,
+          "IdleCpuPct": 4.69,
+          "PrivateMB": 114.0,
+          "WorkingSetMB": 107.5,
+          "PeakPrivMB": 169.8,
+          "PeakWsMB": 156.9,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.3,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 24.6,
+          "ScrollPrivMB": 114.6,
+          "ScrollPeakWsMB": 156.9
+        },
+        {
+          "WindowMs": 310.0,
+          "FirstFrameMs": 304.9,
+          "MainMs": 36.5,
+          "ReadyMs": 498.5,
+          "SettledMs": 2838.0,
+          "LoadCpuMs": 2094.0,
+          "IdleCpuPct": 3.28,
+          "PrivateMB": 108.9,
+          "WorkingSetMB": 96.2,
+          "PeakPrivMB": 172.1,
+          "PeakWsMB": 157.7,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.3,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 12.2,
+          "ScrollPrivMB": 109.7,
+          "ScrollPeakWsMB": 157.7
+        },
+        {
+          "WindowMs": 314.0,
+          "FirstFrameMs": 325.7,
+          "MainMs": 36.7,
+          "ReadyMs": 519.4,
+          "SettledMs": 4215.0,
+          "LoadCpuMs": 2594.0,
+          "IdleCpuPct": 5.94,
+          "PrivateMB": 114.3,
+          "WorkingSetMB": 109.3,
+          "PeakPrivMB": 171.4,
+          "PeakWsMB": 157.5,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.4,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 16.7,
+          "ScrollPrivMB": 114.3,
+          "ScrollPeakWsMB": 157.5
+        }
+      ]
+    },
+    "single-huge": {
+      "Label": "单文件 · 超大（5 MB）",
+      "Files": 1,
+      "Bytes": 5258119.0,
+      "WindowMs": {
+        "Median": 306.0,
+        "Min": 296.0,
+        "Max": 330.0
+      },
+      "FirstFrameMs": {
+        "Median": 322.6,
+        "Min": 308.1,
+        "Max": 340.5
+      },
+      "MainMs": {
+        "Median": 44.6,
+        "Min": 27.6,
+        "Max": 61.3
+      },
+      "ReadyMs": {
+        "Median": 1183.8,
+        "Min": 1165.7,
+        "Max": 1213.8
+      },
+      "SettledMs": {
+        "Median": 10948.0,
+        "Min": 10154.0,
+        "Max": 14359.0
+      },
+      "LoadCpuMs": {
+        "Median": 9406.0,
+        "Min": 9219.0,
+        "Max": 9953.0
+      },
+      "IdleCpuPct": {
+        "Median": 3.44,
+        "Min": 2.97,
+        "Max": 14.22
+      },
+      "PrivateMB": {
+        "Median": 152.3,
+        "Min": 148.9,
+        "Max": 165.3
+      },
+      "WorkingSetMB": {
+        "Median": 138.0,
+        "Min": 135.3,
+        "Max": 156.3
+      },
+      "PeakPrivMB": {
+        "Median": 215.5,
+        "Min": 214.6,
+        "Max": 216.0
+      },
+      "PeakWsMB": {
+        "Median": 199.5,
+        "Min": 199.1,
+        "Max": 200.8
+      },
+      "GpuDedMB": {
+        "Median": 44.4,
+        "Min": 44.4,
+        "Max": 44.4
+      },
+      "GpuShrMB": {
+        "Median": 2.2,
+        "Min": 2.2,
+        "Max": 2.8
+      },
+      "Children": {
+        "Median": 0.0,
+        "Min": 0,
+        "Max": 0
+      },
+      "ChildPrivMB": {
+        "Median": 0.0,
+        "Min": 0.0,
+        "Max": 0.0
+      },
+      "ScrollCpuPct": {
+        "Median": 15.8,
+        "Min": 11.5,
+        "Max": 25.8
+      },
+      "ScrollPrivMB": {
+        "Median": 153.5,
+        "Min": 149.9,
+        "Max": 163.5
+      },
+      "ScrollPeakWsMB": {
+        "Median": 199.5,
+        "Min": 199.1,
+        "Max": 200.8
+      },
+      "Runs": [
+        {
+          "WindowMs": 296.0,
+          "FirstFrameMs": 308.1,
+          "MainMs": 27.6,
+          "ReadyMs": 1165.7,
+          "SettledMs": 10767.0,
+          "LoadCpuMs": 9469.0,
+          "IdleCpuPct": 3.44,
+          "PrivateMB": 152.2,
+          "WorkingSetMB": 138.0,
+          "PeakPrivMB": 214.6,
+          "PeakWsMB": 199.1,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 25.0,
+          "ScrollPrivMB": 153.5,
+          "ScrollPeakWsMB": 199.1
+        },
+        {
+          "WindowMs": 300.0,
+          "FirstFrameMs": 322.6,
+          "MainMs": 44.6,
+          "ReadyMs": 1183.8,
+          "SettledMs": 14359.0,
+          "LoadCpuMs": 9953.0,
+          "IdleCpuPct": 14.22,
+          "PrivateMB": 165.3,
+          "WorkingSetMB": 156.3,
+          "PeakPrivMB": 215.5,
+          "PeakWsMB": 199.5,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.8,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 25.8,
+          "ScrollPrivMB": 163.5,
+          "ScrollPeakWsMB": 199.5
+        },
+        {
+          "WindowMs": 306.0,
+          "FirstFrameMs": 315.6,
+          "MainMs": 37.7,
+          "ReadyMs": 1175.6,
+          "SettledMs": 10948.0,
+          "LoadCpuMs": 9406.0,
+          "IdleCpuPct": 2.97,
+          "PrivateMB": 152.3,
+          "WorkingSetMB": 138.0,
+          "PeakPrivMB": 215.1,
+          "PeakWsMB": 199.5,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 11.5,
+          "ScrollPrivMB": 153.3,
+          "ScrollPeakWsMB": 199.5
+        },
+        {
+          "WindowMs": 322.0,
+          "FirstFrameMs": 330.6,
+          "MainMs": 46.6,
+          "ReadyMs": 1213.8,
+          "SettledMs": 10154.0,
+          "LoadCpuMs": 9328.0,
+          "IdleCpuPct": 3.75,
+          "PrivateMB": 152.4,
+          "WorkingSetMB": 138.3,
+          "PeakPrivMB": 215.6,
+          "PeakWsMB": 199.8,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 15.8,
+          "ScrollPrivMB": 149.9,
+          "ScrollPeakWsMB": 199.8
+        },
+        {
+          "WindowMs": 330.0,
+          "FirstFrameMs": 340.5,
+          "MainMs": 61.3,
+          "ReadyMs": 1188.9,
+          "SettledMs": 11437.0,
+          "LoadCpuMs": 9219.0,
+          "IdleCpuPct": 3.12,
+          "PrivateMB": 148.9,
+          "WorkingSetMB": 135.3,
+          "PeakPrivMB": 216.0,
+          "PeakWsMB": 200.8,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.3,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 12.9,
+          "ScrollPrivMB": 154.2,
+          "ScrollPeakWsMB": 200.8
+        }
+      ]
+    },
+    "multi-small": {
+      "Label": "多文件 · 小（20 × 10 KB）",
+      "Files": 20,
+      "Bytes": 212814.0,
+      "WindowMs": {
+        "Median": 303.0,
+        "Min": 290.0,
+        "Max": 312.0
+      },
+      "FirstFrameMs": {
+        "Median": 413.2,
+        "Min": 401.3,
+        "Max": 442.5
+      },
+      "MainMs": {
+        "Median": 35.4,
+        "Min": 26.8,
+        "Max": 45.4
+      },
+      "ReadyMs": {
+        "Median": 822.2,
+        "Min": 810.5,
+        "Max": 840.0
+      },
+      "SettledMs": {
+        "Median": 3193.0,
+        "Min": 1403.0,
+        "Max": 3481.0
+      },
+      "LoadCpuMs": {
+        "Median": 891.0,
+        "Min": 719.0,
+        "Max": 969.0
+      },
+      "IdleCpuPct": {
+        "Median": 4.69,
+        "Min": 3.59,
+        "Max": 5.78
+      },
+      "PrivateMB": {
+        "Median": 101.3,
+        "Min": 99.6,
+        "Max": 101.5
+      },
+      "WorkingSetMB": {
+        "Median": 90.7,
+        "Min": 89.7,
+        "Max": 90.8
+      },
+      "PeakPrivMB": {
+        "Median": 144.7,
+        "Min": 141.9,
+        "Max": 145.6
+      },
+      "PeakWsMB": {
+        "Median": 124.3,
+        "Min": 121.6,
+        "Max": 124.6
+      },
+      "GpuDedMB": {
+        "Median": 44.4,
+        "Min": 44.4,
+        "Max": 44.4
+      },
+      "GpuShrMB": {
+        "Median": 1.7,
+        "Min": 1.7,
+        "Max": 1.8
+      },
+      "Children": {
+        "Median": 0.0,
+        "Min": 0,
+        "Max": 0
+      },
+      "ChildPrivMB": {
+        "Median": 0.0,
+        "Min": 0.0,
+        "Max": 0.0
+      },
+      "ScrollCpuPct": {
+        "Median": 23.3,
+        "Min": 12.6,
+        "Max": 36.8
+      },
+      "ScrollPrivMB": {
+        "Median": 102.4,
+        "Min": 102.2,
+        "Max": 103.1
+      },
+      "ScrollPeakWsMB": {
+        "Median": 124.3,
+        "Min": 121.6,
+        "Max": 124.6
+      },
+      "Runs": [
+        {
+          "WindowMs": 303.0,
+          "FirstFrameMs": 413.2,
+          "MainMs": 34.3,
+          "ReadyMs": 840.0,
+          "SettledMs": 3207.0,
+          "LoadCpuMs": 906.0,
+          "IdleCpuPct": 3.59,
+          "PrivateMB": 99.6,
+          "WorkingSetMB": 89.7,
+          "PeakPrivMB": 144.7,
+          "PeakWsMB": 124.6,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.8,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 19.9,
+          "ScrollPrivMB": 102.4,
+          "ScrollPeakWsMB": 124.6
+        },
+        {
+          "WindowMs": 290.0,
+          "FirstFrameMs": 401.3,
+          "MainMs": 26.8,
+          "ReadyMs": 822.2,
+          "SettledMs": 1403.0,
+          "LoadCpuMs": 766.0,
+          "IdleCpuPct": 4.69,
+          "PrivateMB": 100.8,
+          "WorkingSetMB": 90.6,
+          "PeakPrivMB": 144.5,
+          "PeakWsMB": 123.9,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.7,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 28.1,
+          "ScrollPrivMB": 103.1,
+          "ScrollPeakWsMB": 123.9
+        },
+        {
+          "WindowMs": 309.0,
+          "FirstFrameMs": 407.1,
+          "MainMs": 35.4,
+          "ReadyMs": 838.1,
+          "SettledMs": 3481.0,
+          "LoadCpuMs": 969.0,
+          "IdleCpuPct": 5.31,
+          "PrivateMB": 101.5,
+          "WorkingSetMB": 90.8,
+          "PeakPrivMB": 141.9,
+          "PeakWsMB": 121.6,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.8,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 36.8,
+          "ScrollPrivMB": 102.2,
+          "ScrollPeakWsMB": 121.6
+        },
+        {
+          "WindowMs": 303.0,
+          "FirstFrameMs": 429.7,
+          "MainMs": 38.6,
+          "ReadyMs": 821.6,
+          "SettledMs": 2730.0,
+          "LoadCpuMs": 719.0,
+          "IdleCpuPct": 5.78,
+          "PrivateMB": 101.3,
+          "WorkingSetMB": 90.8,
+          "PeakPrivMB": 145.6,
+          "PeakWsMB": 124.6,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.7,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 12.6,
+          "ScrollPrivMB": 102.8,
+          "ScrollPeakWsMB": 124.6
+        },
+        {
+          "WindowMs": 312.0,
+          "FirstFrameMs": 442.5,
+          "MainMs": 45.4,
+          "ReadyMs": 810.5,
+          "SettledMs": 3193.0,
+          "LoadCpuMs": 891.0,
+          "IdleCpuPct": 3.91,
+          "PrivateMB": 101.5,
+          "WorkingSetMB": 90.7,
+          "PeakPrivMB": 145.1,
+          "PeakWsMB": 124.3,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 1.7,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 23.3,
+          "ScrollPrivMB": 102.2,
+          "ScrollPeakWsMB": 124.3
+        }
+      ]
+    },
+    "multi-large": {
+      "Label": "多文件 · 大（10 × 1 MB）",
+      "Files": 10,
+      "Bytes": 10764812.0,
+      "WindowMs": {
+        "Median": 297.0,
+        "Min": 291.0,
+        "Max": 303.0
+      },
+      "FirstFrameMs": {
+        "Median": 312.3,
+        "Min": 301.4,
+        "Max": 325.5
+      },
+      "MainMs": {
+        "Median": 31.0,
+        "Min": 25.7,
+        "Max": 45.8
+      },
+      "ReadyMs": {
+        "Median": 2110.7,
+        "Min": 2106.5,
+        "Max": 2146.4
+      },
+      "SettledMs": {
+        "Median": 12581.0,
+        "Min": 4775.0,
+        "Max": 19904.0
+      },
+      "LoadCpuMs": {
+        "Median": 5469.0,
+        "Min": 5078.0,
+        "Max": 6250.0
+      },
+      "IdleCpuPct": {
+        "Median": 4.84,
+        "Min": 1.88,
+        "Max": 6.72
+      },
+      "PrivateMB": {
+        "Median": 213.0,
+        "Min": 212.8,
+        "Max": 213.6
+      },
+      "WorkingSetMB": {
+        "Median": 201.1,
+        "Min": 199.3,
+        "Max": 203.1
+      },
+      "PeakPrivMB": {
+        "Median": 360.5,
+        "Min": 348.2,
+        "Max": 390.2
+      },
+      "PeakWsMB": {
+        "Median": 340.6,
+        "Min": 329.0,
+        "Max": 371.9
+      },
+      "GpuDedMB": {
+        "Median": 44.4,
+        "Min": 44.4,
+        "Max": 44.4
+      },
+      "GpuShrMB": {
+        "Median": 2.2,
+        "Min": 2.2,
+        "Max": 2.3
+      },
+      "Children": {
+        "Median": 0.0,
+        "Min": 0,
+        "Max": 0
+      },
+      "ChildPrivMB": {
+        "Median": 0.0,
+        "Min": 0.0,
+        "Max": 0.0
+      },
+      "ScrollCpuPct": {
+        "Median": 14.7,
+        "Min": 12.2,
+        "Max": 24.7
+      },
+      "ScrollPrivMB": {
+        "Median": 213.5,
+        "Min": 212.6,
+        "Max": 213.7
+      },
+      "ScrollPeakWsMB": {
+        "Median": 340.6,
+        "Min": 329.0,
+        "Max": 371.9
+      },
+      "Runs": [
+        {
+          "WindowMs": 303.0,
+          "FirstFrameMs": 325.5,
+          "MainMs": 45.8,
+          "ReadyMs": 2146.4,
+          "SettledMs": 19904.0,
+          "LoadCpuMs": 6250.0,
+          "IdleCpuPct": 4.84,
+          "PrivateMB": 212.9,
+          "WorkingSetMB": 201.2,
+          "PeakPrivMB": 351.2,
+          "PeakWsMB": 332.3,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 12.2,
+          "ScrollPrivMB": 213.6,
+          "ScrollPeakWsMB": 332.3
+        },
+        {
+          "WindowMs": 296.0,
+          "FirstFrameMs": 312.3,
+          "MainMs": 25.7,
+          "ReadyMs": 2106.5,
+          "SettledMs": 14113.0,
+          "LoadCpuMs": 5969.0,
+          "IdleCpuPct": 4.84,
+          "PrivateMB": 213.6,
+          "WorkingSetMB": 203.1,
+          "PeakPrivMB": 388.2,
+          "PeakWsMB": 371.3,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 14.7,
+          "ScrollPrivMB": 212.6,
+          "ScrollPeakWsMB": 371.3
+        },
+        {
+          "WindowMs": 302.0,
+          "FirstFrameMs": 309.1,
+          "MainMs": 28.8,
+          "ReadyMs": 2110.7,
+          "SettledMs": 9209.0,
+          "LoadCpuMs": 5453.0,
+          "IdleCpuPct": 3.91,
+          "PrivateMB": 213.0,
+          "WorkingSetMB": 199.6,
+          "PeakPrivMB": 360.5,
+          "PeakWsMB": 340.6,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 17.0,
+          "ScrollPrivMB": 213.5,
+          "ScrollPeakWsMB": 340.6
+        },
+        {
+          "WindowMs": 291.0,
+          "FirstFrameMs": 301.4,
+          "MainMs": 32.8,
+          "ReadyMs": 2109.2,
+          "SettledMs": 12581.0,
+          "LoadCpuMs": 5469.0,
+          "IdleCpuPct": 1.88,
+          "PrivateMB": 212.8,
+          "WorkingSetMB": 199.3,
+          "PeakPrivMB": 348.2,
+          "PeakWsMB": 329.0,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.2,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 12.2,
+          "ScrollPrivMB": 213.7,
+          "ScrollPeakWsMB": 329.0
+        },
+        {
+          "WindowMs": 297.0,
+          "FirstFrameMs": 321.2,
+          "MainMs": 31.0,
+          "ReadyMs": 2136.9,
+          "SettledMs": 4775.0,
+          "LoadCpuMs": 5078.0,
+          "IdleCpuPct": 6.72,
+          "PrivateMB": 213.1,
+          "WorkingSetMB": 201.1,
+          "PeakPrivMB": 390.2,
+          "PeakWsMB": 371.9,
+          "GpuDedMB": 44.4,
+          "GpuShrMB": 2.3,
+          "Children": 0,
+          "ChildPrivMB": 0.0,
+          "ScrollCpuPct": 24.7,
+          "ScrollPrivMB": 213.4,
+          "ScrollPeakWsMB": 371.9
+        }
+      ]
+    }
+  }
+}

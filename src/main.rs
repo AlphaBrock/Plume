@@ -248,6 +248,7 @@ fn resolve_initial_locale(args: &[String], prefs: &storage::WorkspacePrefs) -> L
 }
 
 fn main() {
+    platform::bench_log::mark("main", "");
     install_panic_log();
     platform::enable_dpi_awareness();
     platform::updater::cleanup_stale_old_binary();

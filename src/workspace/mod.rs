@@ -151,6 +151,7 @@ pub fn open(
     }
     let first_file = initial_files.first().cloned();
     let extra_files: Vec<PathBuf> = initial_files.into_iter().skip(1).collect();
+    let opened_first_file = first_file.is_some();
 
     let result = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title(locale.text("window_title"));
@@ -159,6 +160,13 @@ pub fn open(
         let entity = cx.new(|cx| MarkdownWorkspace::new(first_file, initial_dir, window, cx));
         // 大文档不在创建窗口时同步解析：先出空白标签，再走后台解析替换进来
         let deferred_first = entity.update(cx, |this, _| this.pending_initial_open.take());
+        if platform::bench_log::enabled() {
+            // 首个文件在 MarkdownWorkspace::new 里同步解析时，首帧画出即为加载完成；转到后台的另记 doc_ready
+            let with_doc = opened_first_file && deferred_first.is_none();
+            window.on_next_frame(move |_, _| {
+                platform::bench_log::mark("first_frame", if with_doc { "with_doc" } else { "" });
+            });
+        }
         if let Some(path) = deferred_first {
             entity.update(cx, |this, cx| this.open_file_from_path(path, window, cx));
         }

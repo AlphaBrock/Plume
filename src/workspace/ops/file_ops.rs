@@ -215,6 +215,10 @@ impl MarkdownWorkspace {
             self.sync_folder_views(parent, entries, nodes, false, cx);
         }
         self.open_doc_in_tab(doc, preview, window, cx);
+        if crate::platform::bench_log::enabled() {
+            let name = path.to_string_lossy().into_owned();
+            window.on_next_frame(move |_, _| crate::platform::bench_log::mark("doc_ready", &name));
+        }
         self.status_notice =
             recovered_at.map(|time| locale.format("recovered_notice", "time", &time));
         storage::save_prefs(&self.prefs);

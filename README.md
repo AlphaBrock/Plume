@@ -36,7 +36,7 @@
 
 **📁 Local-first `.md` with byte-preserving saves.** Zero accounts, zero cloud lock-in, and no proprietary storage layer. Workspaces map directly to folders on disk, and unedited Markdown blocks serialize back byte-for-byte so Git diffs stay clean and reviewable.
 
-**⚡ Native Rust + GPUI rendering pipeline.** Built directly on [GPUI](https://github.com/zed-industries/zed) (`gpui-kit`) with no Electron runtime. Directory scans, Markdown AST parsing, system font warmup, and image/SVG rasterization execute off the UI thread — typing in a 1 MB (9,551-block) document measures `0.67 ms` P50 (`1.33 ms` P99), leaving ample headroom inside a 120 Hz `8.33 ms` frame budget.
+**⚡ Native Rust + GPUI rendering pipeline.** Built directly on [GPUI](https://github.com/zed-industries/zed) (`gpui-kit`) with no Electron runtime. Directory scans, Markdown AST parsing, system font warmup, and image/SVG rasterization execute off the UI thread — typing in a 1 MB (9,551-block) document measures `0.54 ms` P50 (`0.66 ms` P99), leaving ample headroom inside a 120 Hz `8.33 ms` frame budget.
 
 **✍️ End-to-end authoring and publishing.** Switch seamlessly between live WYSIWYG and syntax-highlighted source mode (`Ctrl+/`), render offline LaTeX math, Mermaid diagrams, and WYSIWYG HTML blocks inline with pure-Rust engines, and export directly to self-contained HTML, ISO 32000-1 bookmarked PDF, or OOXML Word (`.docx`) with native OMML equations.
 
@@ -97,43 +97,30 @@ Switch between multiple local workspaces from the Home dashboard (grid/list view
 
 ## Performance
 
-Measured with the built-in Release benchmark suite ([`src/tests/perf_tests.rs`](src/tests/perf_tests.rs)):
+End-to-end results from launching the real `Plume.exe` (median of 5 runs, timed from process creation; full method, before/after comparison and remaining issues in [docs/BENCHMARK.md](docs/BENCHMARK.md)):
 
-| Operation | P50 | P95 | P99 |
-| :--- | ---: | ---: | ---: |
-| ⌨️ Typing in 1 MB doc (9,551 blocks + 36-block virtual viewport) | **0.67 ms** | 1.16 ms | 1.33 ms |
-| 📑 Cold restore of 200 tabs (lazy: 1 active + 199 placeholders) | **7.64 ms** | 12.25 ms | 14.94 ms |
-| 🌲 Directory scan (3,000 `.md` / 150 dirs + 1,000 noise files) | **14.91 ms** | 17.44 ms | 20.16 ms |
-| 🔍 200-tab external change probe (`stat`) | **5.85 ms** | 7.71 ms | 8.65 ms |
+| Scenario | Documents ready | CPU time to settle | Steady memory (Private) | Peak working set | GPU (dedicated) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Empty window | **319 ms** | 0.41 s | 75 MB | 68 MB | 40 MB |
+| 1 small file (10 KB) | **373 ms** | 0.44 s | 91 MB | 100 MB | 44 MB |
+| 1 large file (1 MB) | **506 ms** | 2.09 s | 109 MB | 158 MB | 44 MB |
+| 20 small files (20 × 10 KB) | **822 ms** | 0.89 s | 101 MB | 124 MB | 44 MB |
+| 10 large files (10 × 1 MB) | **2.11 s** | 5.47 s | 213 MB | 341 MB | 44 MB |
+
+| Operation (in-process, [`src/tests/perf_tests.rs`](src/tests/perf_tests.rs)) | P50 | P99 |
+| :--- | ---: | ---: |
+| ⌨️ Typing in 1 MB doc (9,551 blocks + 36-block virtual viewport) | **0.54 ms** | 0.66 ms |
+| 📄 1 MB document parse (9,551 blocks) | **168 ms** | 191 ms |
+| 📑 Cold restore of 200 tabs (lazy: 1 active + 199 placeholders) | **7.07 ms** | 11.76 ms |
+| 🌲 Directory scan (3,000 `.md` / 150 dirs + 1,000 noise files) | **14.35 ms** | 15.24 ms |
 
 | | |
 | :--- | :--- |
 | Windows installer | ~14.3 MB |
-| Baseline RSS | ~9.0 MB (Private ~3.6 MB) |
+| Idle CPU | 1–3% of one core on a quiet machine; no child processes for text documents |
 | Runtime | Native Rust + GPUI, no Electron |
 
-<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM, Windows 11 Build 26100, Release build (`Thin LTO`). Reproduce with `cargo test --release perf_benchmark_suite -- --ignored --nocapture`.</sub>
-
-<details>
-<summary>Full benchmark results (13 scenarios)</summary>
-
-| Scenario | Avg | P50 | P95 | P99 | Memory (RSS / Delta) |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| Directory tree scan (500 md / 50 dirs + 300 noise) | 4.77 ms | 4.66 ms | 5.39 ms | 6.53 ms | 10.55 MB (+1.12 MB) |
-| Directory tree scan (3,000 md / 150 dirs + 1,000 noise) | 15.40 ms | 14.91 ms | 17.44 ms | 20.16 ms | 13.10 MB (+1.97 MB) |
-| Home dashboard scan (200 summaries / 30 dirs / 12 recent) | 17.73 ms | 17.51 ms | 25.53 ms | 25.96 ms | 11.79 MB (< 2 MB) |
-| 200-tab cold restore (lazy: 1 active + 199 placeholders) | 8.00 ms | 7.64 ms | 12.25 ms | 14.94 ms | 13.28 MB (+1.44 MB) |
-| 200-tab eager parse (6–60 KB mixed, 40,160 blocks) | 9.52 ms/doc | 7.22 ms | 21.37 ms | 23.67 ms | 110.32 MB (+97.04 MB) |
-| 200-tab external change probe (200 `stat` calls) | 6.04 ms | 5.85 ms | 7.71 ms | 8.65 ms | +0.00 MB |
-| 100 KB document parse (960 blocks) | 22.39 ms | 22.31 ms | 24.21 ms | 24.62 ms | 48.81 MB |
-| 100 KB single-key edit + virtual viewport (36 blocks) | 0.07 ms | 0.07 ms | 0.08 ms | 0.08 ms | +0.24 MB |
-| 500 KB document parse (4,744 blocks) | 156.39 ms | 157.73 ms | 171.07 ms | 171.54 ms | 114.32 MB |
-| 500 KB single-key edit + virtual viewport (36 blocks) | 0.27 ms | 0.25 ms | 0.32 ms | 0.38 ms | +0.07 MB |
-| 1 MB document parse (9,551 blocks) | 386.97 ms | 384.54 ms | 400.96 ms | 413.39 ms | 159.29 MB |
-| 1 MB single-key edit + virtual viewport (36 blocks) | 0.71 ms | 0.67 ms | 1.16 ms | 1.33 ms | +1.93 MB |
-| ```` ``` ```` 58-language fuzzy filter & SVG rasterization | < 0.01 ms | < 0.01 ms | < 0.01 ms | 0.01 ms | +1.41 MB (texture cache) |
-
-</details>
+<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / RTX 4070 SUPER, Windows 11 Build 26100, Release build (`Thin LTO`) based on `3883cec` with the fixes from the benchmark report. Reproduce with `pwsh -File scripts/benchmark.ps1` and `cargo test --release perf_benchmark_suite -- --ignored --nocapture`.</sub>
 
 ## Build from source
 
