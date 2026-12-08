@@ -225,3 +225,54 @@ fn inline_code_backslashes_and_cjk_delete_seam_and_nested_unwrap() {
     let unwrapped = unwrap_kind(nested, &vn, 0, nested.len(), Kind::Strong);
     assert!(unwrapped.contains('a') && unwrapped.contains('b') && unwrapped.contains('c'));
 }
+
+#[test]
+fn defs_are_filtered_per_leaf_but_footnote_numbers_follow_document_order() {
+    let defs = "[^a]: one\n[^A]: duplicate\n[^b]: two\n[^c]: three\n[link]: http://x\n";
+    // 没有 `[` 的段落不带任何定义
+    let (kept, numbers) = relevant_defs("plain text", defs);
+    assert!(kept.is_empty() && numbers.is_empty());
+    // 只保留被引用的脚注，编号仍按全文出现顺序（重复标签只算一次）
+    let (kept, numbers) = relevant_defs("see[^c]", defs);
+    assert_eq!(kept, "[^c]: three\n");
+    assert_eq!(numbers.get("c"), Some(&3));
+    let v = build("x[^b] y[^c]", defs, None);
+    let nums: Vec<_> = v
+        .atoms
+        .iter()
+        .filter_map(|(_, a)| match a {
+            Atom::FootnoteRef { number, .. } => Some(*number),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nums, vec![2, 3]);
+}
+
+#[test]
+fn filtered_defs_keep_link_refs_matching_case_whitespace_and_continuations() {
+    let v = build("[t][Foo\n  Bar]", "[other]: http://o\n[foo bar]: http://x\n", None);
+    assert_eq!(v.elems[0].url.as_deref(), Some("http://x"));
+    let (kept, _) = relevant_defs("[t][r]", "[r]: http://x\n  \"Title\"\n[s]: http://y\n");
+    assert_eq!(kept, "[r]: http://x\n  \"Title\"\n");
+    // 标签里有转义的条目宁多勿少地保留
+    let (kept, _) = relevant_defs(r"[t][a\]b]", "[a\\]b]: http://z\n");
+    assert_eq!(kept, "[a\\]b]: http://z\n");
+}
+
+#[test]
+fn shared_defs_index_follows_arc_identity_and_content_changes() {
+    let first: std::sync::Arc<str> = std::sync::Arc::from("[^a]: one\n[^b]: two\n");
+    let number = |v: &InlineView| {
+        v.atoms.iter().find_map(|(_, a)| match a {
+            Atom::FootnoteRef { number, .. } => Some(*number),
+            _ => None,
+        })
+    };
+    assert_eq!(number(&build_shared("x[^b]", &first, None)), Some(2));
+    // 定义变了（新的 Arc）就重建索引，编号随之更新
+    let second: std::sync::Arc<str> = std::sync::Arc::from("[^b]: two\n[^a]: one\n");
+    assert_eq!(number(&build_shared("x[^b]", &second, None)), Some(1));
+    assert_eq!(number(&build_shared("x[^b]", &first, None)), Some(2));
+    // 引用了不存在的脚注：保持原样文本
+    assert_eq!(build_shared("x[^zz]", &first, None).display, "x[^zz]");
+}

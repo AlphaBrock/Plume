@@ -70,6 +70,9 @@ lto = "thin"
 # 让 GPUI 能在 Windows Server 2016 / 1607 上运行并修复 PopUp 窗口样式
 [patch.crates-io]
 gpui-pre-windows = { path = "vendor/gpui-pre-windows-0.3.15" }
+# markdown-rs 1.0.0 的 EditMap 每次加编辑都线性扫描，GFM 表格多的大文档解析退化为平方级（5MB 约 110s）；
+# 只在 src/util/edit_map.rs 加了位置索引，解析结果与上游逐字节一致
+markdown = { path = "vendor/markdown-1.0.0" }
 
 [dev-dependencies]
 # 只在往返测试里当语义对照

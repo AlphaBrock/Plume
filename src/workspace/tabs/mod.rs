@@ -275,6 +275,8 @@ impl MarkdownWorkspace {
         self.cached_outline.borrow_mut().take();
         self.cached_stats.borrow_mut().take();
         self.cached_display_numbers.borrow_mut().take();
+        self.cached_footnote_refs.borrow_mut().take();
+        self.cached_block_index.borrow_mut().take();
         self.pending_scroll_leaf = None;
         self.cancel_smooth_scroll();
         self.stop_inline_video();

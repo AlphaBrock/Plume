@@ -276,6 +276,12 @@ pub fn open(
     }
 }
 
+/// 全文脚注引用索引：ASCII 小写标签 → 引用它的叶子（文档顺序）。
+type FootnoteRefIndex = Arc<HashMap<String, Vec<LeafAddr>>>;
+
+/// 按 `(标签页, 文档版本)` 缓存的文档派生数据
+type DocCache<T> = RefCell<Option<((u64, u64), T)>>;
+
 pub struct MarkdownWorkspace {
     doc: RichDoc,
     prefs: WorkspacePrefs,
@@ -338,6 +344,8 @@ pub struct MarkdownWorkspace {
     cached_stats: RefCell<Option<((u64, u64), crate::markdown::DocStats)>>,
     cached_outline: RefCell<Option<((u64, u64), Arc<Vec<crate::markdown::OutlineItem>>)>>,
     cached_display_numbers: RefCell<Option<((u64, u64), Arc<HashMap<usize, u32>>)>>,
+    cached_footnote_refs: RefCell<Option<((u64, u64), FootnoteRefIndex)>>,
+    cached_block_index: DocCache<Rc<DocBlockIndex>>,
     /// 公式块与 Mermaid 块最近一次画成功的图：编辑源码时新图出来之前先显示它，块不会一跳一跳
     last_math_preview: RefCell<HashMap<u64, Arc<mermaid_engine::MathImage>>>,
     last_mermaid_preview: RefCell<HashMap<u64, mermaid_engine::MermaidDiagram>>,

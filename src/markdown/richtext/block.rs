@@ -2,6 +2,66 @@
 
 use super::*;
 
+/// 128 位确定性内容哈希（两路独立 64 位流），块指纹与 `RichText` 源码哈希共用。
+pub(super) struct Hasher128 {
+    h1: u64,
+    h2: u64,
+}
+impl Hasher128 {
+    pub(super) fn new() -> Self {
+        Self {
+            h1: 0xcbf2_9ce4_8422_2325,
+            h2: 0x8422_2325_cbf2_9ce4 ^ 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+    #[inline]
+    pub(super) fn write_u8(&mut self, v: u8) {
+        self.h1 ^= u64::from(v);
+        self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01b3);
+        self.h2 = self.h2.rotate_left(7) ^ u64::from(v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.h2 = self.h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    #[inline]
+    pub(super) fn write_u64(&mut self, v: u64) {
+        for b in v.to_le_bytes() {
+            self.write_u8(b);
+        }
+    }
+    #[inline]
+    pub(super) fn write_str(&mut self, s: &str) {
+        self.write_u64(s.len() as u64);
+        for &b in s.as_bytes() {
+            self.h1 ^= u64::from(b);
+            self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01b3);
+            self.h2 = self.h2.wrapping_mul(0x94d0_49bb_1331_11eb) ^ u64::from(b);
+            self.h2 = self.h2.rotate_left(13);
+        }
+        self.write_u8(0xff);
+    }
+    /// 写入行内文本：用它缓存的源码哈希（已含长度）一步混入，代替逐字节哈希
+    /// （每帧虚拟化都要算全部块的指纹，表格每个单元格都是一段文本）
+    #[inline]
+    pub(super) fn write_text(&mut self, text: &RichText) {
+        let hash = text.facts().src_hash;
+        let (hi, lo) = ((hash >> 64) as u64, hash as u64);
+        self.h1 = (self.h1 ^ lo).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29) ^ hi;
+        self.h2 = (self.h2 ^ hi).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(31) ^ lo;
+        self.write_u8(0xff);
+    }
+    #[inline]
+    pub(super) fn finish(self) -> u128 {
+        let mix = |mut x: u64| -> u64 {
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        };
+        ((u128::from(mix(self.h1 ^ self.h2.rotate_left(19)))) << 64)
+            | u128::from(mix(self.h2 ^ self.h1.rotate_right(23)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RichBlock {
     Frontmatter {
@@ -168,55 +228,6 @@ impl RichBlock {
     /// 计算块级内容的 128 位确定性指纹（覆盖 `RichBlock::PartialEq` 比较的全部字段，含 `id` 与 `RichText::src()`）。
     /// 用于替代 `BlockOrigin`、`MeasureKey`、`stats_cache` 中的整块深拷贝，大幅降低大文档常驻内存。
     pub fn content_fingerprint(&self) -> u128 {
-        struct Hasher128 {
-            h1: u64,
-            h2: u64,
-        }
-        impl Hasher128 {
-            fn new() -> Self {
-                Self {
-                    h1: 0xcbf2_9ce4_8422_2325,
-                    h2: 0x8422_2325_cbf2_9ce4 ^ 0x9e37_79b9_7f4a_7c15,
-                }
-            }
-            #[inline]
-            fn write_u8(&mut self, v: u8) {
-                self.h1 ^= u64::from(v);
-                self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01b3);
-                self.h2 = self.h2.rotate_left(7) ^ u64::from(v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                self.h2 = self.h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            }
-            #[inline]
-            fn write_u64(&mut self, v: u64) {
-                for b in v.to_le_bytes() {
-                    self.write_u8(b);
-                }
-            }
-            #[inline]
-            fn write_str(&mut self, s: &str) {
-                self.write_u64(s.len() as u64);
-                for &b in s.as_bytes() {
-                    self.h1 ^= u64::from(b);
-                    self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01b3);
-                    self.h2 = self.h2.wrapping_mul(0x94d0_49bb_1331_11eb) ^ u64::from(b);
-                    self.h2 = self.h2.rotate_left(13);
-                }
-                self.write_u8(0xff);
-            }
-            #[inline]
-            fn finish(self) -> u128 {
-                let mix = |mut x: u64| -> u64 {
-                    x ^= x >> 30;
-                    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                    x ^= x >> 27;
-                    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-                    x ^ (x >> 31)
-                };
-                ((u128::from(mix(self.h1 ^ self.h2.rotate_left(19)))) << 64)
-                    | u128::from(mix(self.h2 ^ self.h1.rotate_right(23)))
-            }
-        }
-
         let mut h = Hasher128::new();
         match self {
             Self::Frontmatter { id, yaml } => {
@@ -228,17 +239,17 @@ impl RichBlock {
                 h.write_u8(1);
                 h.write_u64(*id);
                 h.write_u8(*level);
-                h.write_str(content.src());
+                h.write_text(content);
             }
             Self::Paragraph { id, content } => {
                 h.write_u8(2);
                 h.write_u64(*id);
-                h.write_str(content.src());
+                h.write_text(content);
             }
             Self::Blockquote { id, content } => {
                 h.write_u8(3);
                 h.write_u64(*id);
-                h.write_str(content.src());
+                h.write_text(content);
             }
             Self::Alert {
                 id,
@@ -263,7 +274,7 @@ impl RichBlock {
                     }
                     None => h.write_u8(0),
                 }
-                h.write_str(content.src());
+                h.write_text(content);
             }
             Self::BulletListItem {
                 id,
@@ -273,7 +284,7 @@ impl RichBlock {
                 h.write_u8(5);
                 h.write_u64(*id);
                 h.write_u8(*indent);
-                h.write_str(content.src());
+                h.write_text(content);
             }
             Self::OrderedListItem {
                 id,
@@ -285,7 +296,7 @@ impl RichBlock {
                 h.write_u64(*id);
                 h.write_u8(*indent);
                 h.write_u64(u64::from(*number));
-                h.write_str(content.src());
+                h.write_text(content);
             }
             Self::TaskListItem {
                 id,
@@ -297,7 +308,7 @@ impl RichBlock {
                 h.write_u64(*id);
                 h.write_u8(*indent);
                 h.write_u8(u8::from(*checked));
-                h.write_str(content.src());
+                h.write_text(content);
             }
             Self::CodeBlock { id, lang, code } => {
                 h.write_u8(8);
@@ -325,13 +336,13 @@ impl RichBlock {
                 }
                 h.write_u64(headers.len() as u64);
                 for cell in headers {
-                    h.write_str(cell.src());
+                    h.write_text(cell);
                 }
                 h.write_u64(rows.len() as u64);
                 for row in rows {
                     h.write_u64(row.len() as u64);
                     for cell in row {
-                        h.write_str(cell.src());
+                        h.write_text(cell);
                     }
                 }
             }
@@ -358,7 +369,7 @@ impl RichBlock {
                 h.write_u8(14);
                 h.write_u64(*id);
                 h.write_str(label);
-                h.write_str(content.src());
+                h.write_text(content);
             }
             Self::Toc { id } => {
                 h.write_u8(15);

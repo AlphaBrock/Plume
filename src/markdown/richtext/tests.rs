@@ -702,3 +702,37 @@ fn source_position_and_block_index_round_trip_across_blocks() {
     assert_eq!(lines[last_line], "Final paragraph");
     assert_eq!(doc.block_index_for_source_line(last_line), last_idx);
 }
+
+#[test]
+fn cached_text_facts_follow_source_edits() {
+    let mut rt = RichText::from_markdown("see [^a] and [^ A ] but not [^a]: def");
+    assert_eq!(rt.count_footnote_refs("a"), 2);
+    assert!(rt.facts().has_ref && !rt.facts().has_async);
+    let before = RichBlock::Paragraph { id: 1, content: rt.clone() }.content_fingerprint();
+    // 改了源码：缓存的派生信息和块指纹都要跟着变
+    rt.append(RichText::from_markdown(" ![i](p.png) [^a]"));
+    assert_eq!(rt.count_footnote_refs("A"), 3);
+    assert!(rt.facts().has_async && rt.facts().has_image_hint);
+    let after = RichBlock::Paragraph { id: 1, content: rt.clone() }.content_fingerprint();
+    assert_ne!(before, after);
+    // 内容相同的文本指纹相同，与缓存是否已经算过无关
+    let fresh = RichText::from_markdown(rt.src());
+    assert_eq!(after, RichBlock::Paragraph { id: 1, content: fresh }.content_fingerprint());
+}
+
+#[test]
+fn footnote_ref_index_matches_per_label_scan() {
+    let src = "Intro[^a] and [^B] and [^a] again.\n\n| h[^b] | x |\n| --- | --- |\n| [^A] | [^c] |\n\n- item [^c]\n\n[^a]: Def a [^b]\n[^b]: Def b\n[^c]: Def c\n";
+    let doc = RichDoc::from_markdown(src, None);
+    let index = doc.footnote_ref_index();
+    for label in ["a", "b", "c", "A", "missing"] {
+        let expected = doc.footnote_ref_locations(label);
+        let got = index
+            .get(&label.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(got, expected, "label {label}");
+    }
+    assert_eq!(index.get("a").map(Vec::len), Some(2));
+    assert!(!index.contains_key("missing"));
+}

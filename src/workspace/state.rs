@@ -509,9 +509,21 @@ impl MarkdownWorkspace {
             tabs::doc_title(&self.doc, locale)
         }
     }
+    /// 文档派生缓存的键：`(标签页, 文档版本 ⊕ 文档身份)`。
+    /// 新解析的文档版本号都从 0 开始，同一标签页换进另一篇文档时单靠版本号可能撞上旧缓存
+    /// （缓存里的块下标会越界），所以再混入块数与首尾块 ID（块 ID 全局唯一）。
     pub(super) fn doc_cache_key(&self) -> (u64, u64) {
         let tab_id = self.tabs.get(self.active_tab).map_or(0, |t| t.id);
-        (tab_id, self.doc.revision)
+        let blocks = &self.doc.blocks;
+        let mut identity = 0x9e37_79b9_7f4a_7c15u64;
+        for v in [
+            blocks.len() as u64,
+            blocks.first().map_or(0, RichBlock::id),
+            blocks.last().map_or(0, RichBlock::id),
+        ] {
+            identity = (identity ^ v).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(31);
+        }
+        (tab_id, self.doc.revision ^ identity)
     }
 
     pub(super) fn doc_stats(&self) -> crate::markdown::DocStats {
@@ -536,6 +548,41 @@ impl MarkdownWorkspace {
         let items = Arc::new(self.doc.outline());
         *self.cached_outline.borrow_mut() = Some((key, items.clone()));
         items
+    }
+
+    /// 标题块下标与跨块 `<details>` 分组，按 `(标签页, 文档版本)` 缓存。
+    pub(super) fn doc_block_index(&self) -> Rc<DocBlockIndex> {
+        let key = self.doc_cache_key();
+        if let Some((k, ref index)) = *self.cached_block_index.borrow()
+            && k == key
+        {
+            return index.clone();
+        }
+        let index = Rc::new(DocBlockIndex {
+            headings: self
+                .doc
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, b)| matches!(b, RichBlock::Heading { .. }).then_some(idx))
+                .collect(),
+            details_spans: editor_view::multiblock_details_spans(&self.doc),
+        });
+        *self.cached_block_index.borrow_mut() = Some((key, index.clone()));
+        index
+    }
+
+    /// 全文脚注引用位置索引（小写标签 → 引用所在叶子，按文档顺序），按 `(标签页, 文档版本)` 缓存。
+    pub(super) fn doc_footnote_refs(&self) -> FootnoteRefIndex {
+        let key = self.doc_cache_key();
+        if let Some((k, ref refs)) = *self.cached_footnote_refs.borrow()
+            && k == key
+        {
+            return refs.clone();
+        }
+        let refs = Arc::new(self.doc.footnote_ref_index());
+        *self.cached_footnote_refs.borrow_mut() = Some((key, refs.clone()));
+        refs
     }
 
     pub(super) fn doc_display_numbers(&self) -> Arc<HashMap<usize, u32>> {

@@ -717,6 +717,8 @@ impl MarkdownWorkspace {
             cached_stats: RefCell::default(),
             cached_outline: RefCell::default(),
             cached_display_numbers: RefCell::default(),
+            cached_footnote_refs: RefCell::default(),
+            cached_block_index: RefCell::default(),
             last_math_preview: RefCell::default(),
             last_mermaid_preview: RefCell::default(),
             last_recovery_rev: None,

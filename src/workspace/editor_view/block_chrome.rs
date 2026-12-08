@@ -96,7 +96,11 @@ impl MarkdownWorkspace {
                 let badge_label = label.clone();
                 let edit_label = label.clone();
                 let edit_tip = locale.text("footnote_edit_tip");
-                let refs = self.doc.footnote_ref_locations(label);
+                // 全文脚注引用位置按 (标签页, 文档版本) 缓存：每个可见定义块各扫一遍全文会让大文档每帧 O(定义数 × 全文)
+                let refs_index = self.doc_footnote_refs();
+                let refs = refs_index
+                    .get(&label.to_ascii_lowercase())
+                    .map_or(&[][..], Vec::as_slice);
                 let ref_count = refs.len();
                 let first_ref = refs.first().copied();
                 let back_tip = locale.text("footnote_jump_ref");

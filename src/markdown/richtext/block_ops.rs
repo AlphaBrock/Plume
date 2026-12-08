@@ -132,7 +132,9 @@ impl RichDoc {
         })
     }
 
-    /// 查找文档中所有引用 `[^label]` 的叶子位置（用于从脚注定义一键跳回正文引用处）。
+    /// 查找文档中所有引用 `[^label]` 的叶子位置（逐标签全文扫描；界面走 [`Self::footnote_ref_index`]，
+    /// 这里保留作测试对照）。
+    #[cfg(test)]
     pub fn footnote_ref_locations(&self, target_label: &str) -> Vec<LeafAddr> {
         let mut out = Vec::new();
         if target_label.is_empty() {
@@ -161,6 +163,44 @@ impl RichDoc {
                         .is_some_and(|rt| rt.count_footnote_refs(target_label) > 0)
                     {
                         out.push(LeafAddr::Block(idx));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 一次遍历建出全文脚注引用索引：ASCII 小写标签 → 引用它的叶子（文档顺序，每个叶子只记一次）。
+    /// 与逐个标签全文扫描的结果一致，但只扫一遍全文。
+    pub fn footnote_ref_index(&self) -> HashMap<String, Vec<LeafAddr>> {
+        let mut out: HashMap<String, Vec<LeafAddr>> = HashMap::new();
+        let mut add = |rt: &RichText, addr: LeafAddr| {
+            let mut seen: Vec<String> = Vec::new();
+            for label in rt.footnote_ref_labels() {
+                let key = label.to_ascii_lowercase();
+                if key.is_empty() || seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key.clone());
+                out.entry(key).or_default().push(addr);
+            }
+        };
+        for (idx, b) in self.blocks.iter().enumerate() {
+            match b {
+                RichBlock::Table { headers, rows, .. } => {
+                    for (col, cell) in headers.iter().enumerate() {
+                        add(cell, LeafAddr::TableCell { block: idx, row: None, col });
+                    }
+                    for (r, row) in rows.iter().enumerate() {
+                        for (col, cell) in row.iter().enumerate() {
+                            add(cell, LeafAddr::TableCell { block: idx, row: Some(r), col });
+                        }
+                    }
+                }
+                RichBlock::FootnoteDef { .. } => {}
+                other => {
+                    if let Some(rt) = other.rich_text() {
+                        add(rt, LeafAddr::Block(idx));
                     }
                 }
             }

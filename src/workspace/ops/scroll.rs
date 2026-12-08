@@ -404,13 +404,8 @@ impl MarkdownWorkspace {
     /// 绝不误回退到停留在文末的离屏光标）；仅当用户刚点击/编辑且光标仍在当前视口内时跟随光标所在章节。
     /// 直接遍历标题块索引，不触发 `doc.outline()` 的标题解析与堆分配。
     pub(in crate::workspace) fn active_outline_block(&self) -> Option<usize> {
-        let heading_indices: Vec<usize> = self
-            .doc
-            .blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, b)| matches!(b, RichBlock::Heading { .. }).then_some(idx))
-            .collect();
+        let index = self.doc_block_index();
+        let heading_indices = &index.headings;
         if heading_indices.is_empty() {
             return None;
         }
@@ -422,7 +417,7 @@ impl MarkdownWorkspace {
             if view_h > 1.0 && tops.len() > 1 {
                 let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
                 return resolve_active_outline_heading(
-                    &heading_indices,
+                    heading_indices,
                     &tops,
                     scroll_top,
                     view_h,

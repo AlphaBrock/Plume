@@ -4,8 +4,11 @@
 //! 源码里的一个字节要么原样显示（exact，逐字节对应），要么被隐藏（语法符号），要么折成一个显示单元
 //! （opaque：转义 `\*`、实体 `&copy;`、图片、公式、硬换行）。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use markdown::mdast::Node;
 use markdown::{ParseOptions, to_mdast};
@@ -171,20 +174,171 @@ fn pos(node: &Node) -> Option<Range<usize>> {
     node.position().map(|p| p.start.offset..p.end.offset)
 }
 
-/// 定义里的脚注按出现顺序编号
-fn footnote_numbers(defs: &str) -> HashMap<String, usize> {
-    let mut map = HashMap::new();
-    for line in defs.lines() {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix("[^") {
-            if let Some(end) = rest.find("]:") {
-                let label = rest[..end].to_lowercase();
-                let n = map.len() + 1;
-                map.entry(label).or_insert(n);
+/// 引用标签的宽松归一化：空白折叠成单个空格（去掉首尾），再做 lower→upper 近似 Unicode 大小写折叠。
+fn fold_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        for lower in ch.to_lowercase() {
+            out.extend(lower.to_uppercase());
+        }
+    }
+    out
+}
+
+/// 一条定义：在定义串里的字节范围（含续行），脚注另带（小写标签，按全文出现顺序的编号）
+type DefEntry = (Range<usize>, Option<(String, usize)>);
+
+/// 文档定义的索引。各叶子共享同一个定义串 `Arc<str>`，只在它变化时解析一次；叶子按自己正文里的
+/// `[...]` 去查，单个叶子的开销与它的引用数成正比，而不是与全文定义数成正比。
+///
+/// 以前每个叶子都把全文定义原样拼到自己后面交给 markdown-rs 解析，开销是「叶子数 × 定义总长」，
+/// 脚注多的大文档打开时会长时间卡死。
+struct DefsIndex {
+    defs: Arc<str>,
+    /// 每条定义在 `defs` 里的字节范围（含续行），脚注另带（小写标签，按全文出现顺序的编号）
+    entries: Vec<DefEntry>,
+    /// 归一化标签（脚注带 `^` 前缀）→ 条目序号
+    by_label: HashMap<String, Vec<usize>>,
+    /// 标签解析不出或含转义的条目：宁多勿少，总是带上
+    always: Vec<usize>,
+}
+
+impl DefsIndex {
+    fn new(defs: Arc<str>) -> Self {
+        let mut entries: Vec<DefEntry> = Vec::new();
+        let mut by_label: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut always = Vec::new();
+        let mut footnote_order: HashMap<String, usize> = HashMap::new();
+        let mut offset = 0;
+        for line in defs.split_inclusive('\n') {
+            let start = offset;
+            offset += line.len();
+            let t = line.trim_start();
+            if !t.starts_with('[') {
+                // 不以 `[` 开头的是上一条定义的续行（如换行后的标题），并入上一条
+                if let Some(last) = entries.last_mut() {
+                    last.0.end = offset;
+                }
+                continue;
+            }
+            let ix = entries.len();
+            let footnote = t
+                .strip_prefix("[^")
+                .and_then(|rest| rest.find("]:").map(|end| &rest[..end]));
+            let mut footnote_info = None;
+            if let Some(label) = footnote {
+                let key = label.to_lowercase();
+                let next = footnote_order.len() + 1;
+                let number = *footnote_order.entry(key.clone()).or_insert(next);
+                footnote_info = Some((key, number));
+                by_label.entry(fold_label(&format!("^{label}"))).or_default().push(ix);
+            } else {
+                match t[1..].find("]:").map(|end| &t[1..1 + end]) {
+                    Some(label) if !label.contains('\\') && !fold_label(label).is_empty() => {
+                        by_label.entry(fold_label(label)).or_default().push(ix);
+                    }
+                    _ => always.push(ix),
+                }
+            }
+            entries.push((start..offset, footnote_info));
+        }
+        Self { defs, entries, by_label, always }
+    }
+
+    /// 挑出 `src` 可能引用到的定义（保持全文顺序）和这些脚注的编号
+    fn select(&self, src: &str) -> (String, HashMap<String, usize>) {
+        let mut kept = String::new();
+        let mut numbers = HashMap::new();
+        // 链接引用和脚注引用都要写 `[`，没有就不可能引用任何定义
+        if self.entries.is_empty() || !src.contains('[') {
+            return (kept, numbers);
+        }
+        let mut picked = self.always.clone();
+        for label in bracket_labels(src) {
+            if let Some(ixs) = self.by_label.get(&fold_label(label)) {
+                picked.extend_from_slice(ixs);
+            }
+        }
+        picked.sort_unstable();
+        picked.dedup();
+        for ix in picked {
+            let (range, footnote) = &self.entries[ix];
+            let text = &self.defs[range.clone()];
+            kept.push_str(text);
+            if !text.ends_with('\n') {
+                kept.push('\n');
+            }
+            if let Some((key, number)) = footnote {
+                numbers.entry(key.clone()).or_insert(*number);
+            }
+        }
+        (kept, numbers)
+    }
+}
+
+/// 正文里每个 `[` 到其后第一个未转义 `]` 之间的文本（标签里不允许出现未转义的 `[`）
+fn bracket_labels(src: &str) -> Vec<&str> {
+    // 标签最多 999 个字符，按字节放宽到 4 KiB 以容纳中日韩字符
+    const MAX_LABEL_BYTES: usize = 4096;
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'[' {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < bytes.len() && j - i <= MAX_LABEL_BYTES {
+            match bytes[j] {
+                // 跳过被转义的字符；落进多字节字符中间也无妨，续字节不会是 `[` `]` `\`
+                b'\\' => j += 2,
+                b']' => {
+                    out.push(&src[i + 1..j]);
+                    break;
+                }
+                b'[' => break,
+                _ => j += 1,
             }
         }
     }
-    map
+    out
+}
+
+thread_local! {
+    static DEFS_INDEX_CACHE: RefCell<Vec<Rc<DefsIndex>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 按 `Arc` 身份缓存最近几份定义的索引（缓存持有 `Arc`，地址不会被复用成别的内容）
+fn cached_defs_index(defs: &Arc<str>) -> Rc<DefsIndex> {
+    const CAPACITY: usize = 4;
+    DEFS_INDEX_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|ix| Arc::ptr_eq(&ix.defs, defs)) {
+            let hit = cache.remove(pos);
+            cache.insert(0, Rc::clone(&hit));
+            return hit;
+        }
+        let built = Rc::new(DefsIndex::new(Arc::clone(defs)));
+        cache.insert(0, Rc::clone(&built));
+        cache.truncate(CAPACITY);
+        built
+    })
+}
+
+/// 从全文定义里挑出 `src` 可能引用到的条目，并按全文出现顺序给脚注编号（只返回挑中的脚注）
+fn relevant_defs(src: &str, defs: &str) -> (String, HashMap<String, usize>) {
+    if defs.is_empty() || !src.contains('[') {
+        return (String::new(), HashMap::new());
+    }
+    DefsIndex::new(Arc::from(defs)).select(src)
 }
 
 const FORMAT_TAGS: &[&str] = &[
@@ -267,10 +421,31 @@ use scan::{Piece, align};
 /// 解析行内源码。`defs` 是文档里的链接定义和脚注定义原文，`reveal` 是光标的源码偏移。
 /// 软换行 `\n` 无论是否聚焦均按换行渲染（与 Typora 所见即所得排版一致），避免单击进入编辑时重排跳动。
 pub fn build(src: &str, defs: &str, reveal: Option<usize>) -> InlineView {
+    let (defs, fn_numbers) = relevant_defs(src, defs);
+    build_selected(src, &defs, fn_numbers, reveal)
+}
+
+/// 同 [`build`]，但 `defs` 是文档里各叶子共享的定义串：索引按 `Arc` 身份缓存，不必每个叶子重新扫一遍。
+pub fn build_shared(src: &str, defs: &Arc<str>, reveal: Option<usize>) -> InlineView {
+    let (defs, fn_numbers) = if defs.is_empty() || !src.contains('[') {
+        (String::new(), HashMap::new())
+    } else {
+        cached_defs_index(defs).select(src)
+    };
+    build_selected(src, &defs, fn_numbers, reveal)
+}
+
+/// `defs` 已是本段可能引用到的定义，`fn_numbers` 是这些脚注按全文顺序的编号
+fn build_selected(
+    src: &str,
+    defs: &str,
+    fn_numbers: HashMap<String, usize>,
+    reveal: Option<usize>,
+) -> InlineView {
     let mut b = Builder {
         src,
         reveal,
-        fn_numbers: footnote_numbers(defs),
+        fn_numbers,
         defs_map: HashMap::new(),
         view: InlineView {
             src_len: src.len(),

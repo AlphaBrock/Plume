@@ -22,7 +22,7 @@ use gpui_kit::base::text::editor_host::{
 use gpui_kit::component::text::MarkdownNode;
 use std::sync::{Arc, OnceLock};
 
-use crate::markdown::inline::{self, ATOM_LEN, Atom, Elem, InlineView, Kind, Style, build as build_inline, link_dest};
+use crate::markdown::inline::{self, ATOM_LEN, Atom, Elem, InlineView, Kind, Style, build_shared as build_inline, link_dest};
 use gpui_kit::{AbsoluteLength, DefiniteLength, SharedString, SharedUri, px};
 
 use crate::storage::fileio::FileFormat;

@@ -14,6 +14,72 @@ pub struct RichText {
     view: OnceLock<Arc<InlineView>>,
     /// 缓存纯文本（用于大纲、统计、搜索），仅在 `src` 或 `defs` 变动时失效，不受光标露出影响
     plain: OnceLock<Arc<str>>,
+    /// 只由 `src` 决定的派生信息，仅在 `src` 变动时失效（见 [`TextFacts`]）
+    facts: OnceLock<TextFacts>,
+}
+
+/// 只由源码决定、每帧虚拟化规划都要用的派生信息。
+///
+/// 规划每帧要对全部块算指纹、判断异步内容与引用、粗估高度；以前每次都逐字节扫描源码，
+/// 大文档滚动时每帧都是 O(全文字节)。现在每段文本只在源码变化后算一次。
+#[derive(Clone)]
+pub(crate) struct TextFacts {
+    /// 源码的 128 位内容哈希（块指纹用）
+    pub(crate) src_hash: u128,
+    /// 粗估高度用的“含图片”：`![`、`<img`、`<IMG`
+    pub(crate) has_image_hint: bool,
+    /// 含异步渲染内容：图片（`![`、不区分大小写的 `<img`）或行内公式（`$`）
+    pub(crate) has_async: bool,
+    /// 含脚注引用或引用式链接（`[^`、`][`），排版随文档定义变化
+    pub(crate) has_ref: bool,
+    /// 按字节长度与显式换行粗估的行数（零解析）
+    pub(crate) est_lines: f32,
+    /// 每处脚注引用 `[^label]` 去掉首尾空白的标签（不含定义 `[^label]:`）
+    footnote_refs: Box<[Box<str>]>,
+}
+
+impl TextFacts {
+    fn compute(src: &str) -> Self {
+        let mut hasher = super::block::Hasher128::new();
+        hasher.write_str(src);
+        let est_lines = src
+            .split('\n')
+            .map(|line| ((line.len() / 2).max(1) as f32 / 40.0).ceil().max(1.0))
+            .sum::<f32>()
+            .max(1.0);
+        let has_img_tag_ci = src.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"<img"));
+        Self {
+            src_hash: hasher.finish(),
+            has_image_hint: src.contains("![") || src.contains("<img") || src.contains("<IMG"),
+            has_async: src.contains("![") || src.contains('$') || has_img_tag_ci,
+            has_ref: src.contains("[^") || src.contains("]["),
+            est_lines,
+            footnote_refs: scan_footnote_refs(src),
+        }
+    }
+}
+
+/// 扫出正文里每处脚注引用 `[^label]` 的标签（排除定义 `[^label]:`，标签里不能有方括号或换行）
+fn scan_footnote_refs(src: &str) -> Box<[Box<str>]> {
+    let mut out = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b'[' && bytes[i + 1] == b'^' {
+            if let Some(rel_close) = src[i + 2..].find(']') {
+                let end = i + 2 + rel_close + 1;
+                let is_def = bytes.get(end) == Some(&b':');
+                let inner = &src[i + 2..end - 1];
+                if !is_def && !inner.contains(['[', ']', '\n', '\r']) {
+                    out.push(Box::from(inner.trim()));
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.into_boxed_slice()
 }
 
 impl std::fmt::Debug for RichText {
@@ -64,7 +130,18 @@ impl RichText {
         if self.reveal.is_some() {
             self.reveal = Some(clamp_str_boundary(&self.src, caret));
         }
+        self.facts = OnceLock::new();
         self.touch();
+    }
+
+    /// 只由源码决定的派生信息（按源码变化失效的缓存）
+    pub(crate) fn facts(&self) -> &TextFacts {
+        self.facts.get_or_init(|| TextFacts::compute(&self.src))
+    }
+
+    /// 正文里每处脚注引用 `[^label]` 去掉首尾空白的标签（不含定义）
+    pub(crate) fn footnote_ref_labels(&self) -> impl Iterator<Item = &str> {
+        self.facts().footnote_refs.iter().map(|label| &**label)
     }
 
     pub fn set_reveal(&mut self, reveal: Option<usize>) {
@@ -246,28 +323,11 @@ impl RichText {
         if target_label.is_empty() {
             return 0;
         }
-        let mut count = 0usize;
-        let bytes = self.src.as_bytes();
-        let mut i = 0;
-        while i + 3 <= bytes.len() {
-            if bytes[i] == b'[' && bytes[i + 1] == b'^' {
-                if let Some(rel_close) = self.src[i + 2..].find(']') {
-                    let end = i + 2 + rel_close + 1;
-                    let is_def = bytes.get(end) == Some(&b':');
-                    let inner = &self.src[i + 2..end - 1];
-                    if !is_def
-                        && !inner.contains(['[', ']', '\n', '\r'])
-                        && inner.trim().eq_ignore_ascii_case(target_label)
-                    {
-                        count += 1;
-                    }
-                    i = end;
-                    continue;
-                }
-            }
-            i += 1;
-        }
-        count
+        self.facts()
+            .footnote_refs
+            .iter()
+            .filter(|label| label.eq_ignore_ascii_case(target_label))
+            .count()
     }
 
     /// 将当前富文本中所有引用 `[^old_label]`（大小写不敏感、排除定义行）批量替换为 `[^new_label]`。
