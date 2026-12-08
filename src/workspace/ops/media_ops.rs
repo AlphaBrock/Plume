@@ -89,7 +89,9 @@ impl MarkdownWorkspace {
     }
 
     /// 异步调用 PicGo 上传已占位的本地图片文件：
-    /// - 剪贴板图片已先临时缓存到 Plume 目录并插入占位语法，上传成功后替换链接并删除临时缓存文件；失败则保留本地缓存。
+    /// - 剪贴板图片已先临时缓存到 Plume 目录并插入占位语法，上传成功后替换链接；
+    ///   临时文件只在确实替换成功后登记待删，等关掉那个标签或退出时、确认没有打开的文档再引用它才删
+    ///   （撤销到上传之前仍能显示）。占位已找不到（标签关了、图被改了）就保留本地文件并如实提示。
     /// - 拖入/选中的本地文件已直接用原始绝对路径占位，上传成功后仅替换链接，绝不删除原文件。
     #[allow(clippy::too_many_arguments)]
     fn upload_and_replace_image(
@@ -108,6 +110,7 @@ impl MarkdownWorkspace {
         let base_dir = self.asset_base_dir();
         window.push_notification(Notification::info(locale.text("picgo_uploading_notice")), cx);
 
+        let upload_path = source_path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
@@ -127,9 +130,6 @@ impl MarkdownWorkspace {
                             } else {
                                 None
                             };
-                            if delete_on_success {
-                                let _ = fs::remove_file(&source_path);
-                            }
                             Ok((urls[0].clone(), pre_cached))
                         }
                         Ok(_) => Err("empty URL".to_string()),
@@ -150,17 +150,30 @@ impl MarkdownWorkspace {
                         if let Some(cached) = pre_cached {
                             image_cache::seed_cached_image(&final_url, base_dir.as_deref(), cached);
                         }
-                        this.replace_uploaded_image_placeholder(
+                        let replaced = this.replace_uploaded_image_placeholder(
                             tab_id,
                             &placeholder_url,
                             &final_url,
                             window,
                             cx,
                         );
-                        window.push_notification(
-                            Notification::success(loc.text("picgo_upload_success_notice")),
-                            cx,
-                        );
+                        if replaced {
+                            if delete_on_success {
+                                this.pending_upload_cleanup.borrow_mut().push(UploadCleanup {
+                                    tab_id,
+                                    path: upload_path.clone(),
+                                    url: placeholder_url.clone(),
+                                });
+                            }
+                            window.push_notification(
+                                Notification::success(loc.text("picgo_upload_success_notice")),
+                                cx,
+                            );
+                        } else {
+                            let path = upload_path.display().to_string();
+                            let msg = loc.format("picgo_upload_placeholder_missing_notice", "path", &path);
+                            window.push_notification(Notification::warning(msg), cx);
+                        }
                     }
                     Err(err) => {
                         let msg = loc.format("picgo_upload_failed_notice", "error", &err);
@@ -172,7 +185,8 @@ impl MarkdownWorkspace {
         .detach();
     }
 
-    /// 将指定标签文档里的占位图片路径无损替换为图床远程 URL（同时兼容 WYSIWYG、源码模式与后台标签）。
+    /// 将指定标签文档里的占位图片路径无损替换为图床远程 URL（同时兼容 WYSIWYG、源码模式与后台标签），
+    /// 返回是否真的替换到了（标签已关或占位已被改掉时为 false）。
     fn replace_uploaded_image_placeholder(
         &mut self,
         tab_id: u64,
@@ -180,7 +194,7 @@ impl MarkdownWorkspace {
         new_url: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let is_active = self
             .tabs
             .get(self.active_tab)
@@ -198,6 +212,7 @@ impl MarkdownWorkspace {
                 } else {
                     None
                 };
+                let in_source = updated.is_some();
                 if let Some(next_src) = updated {
                     self.with_sync_suppressed(|this| {
                         this.source_editor
@@ -205,7 +220,9 @@ impl MarkdownWorkspace {
                     });
                     self.doc.dirty = true;
                 }
-                self.doc.replace_image_url(old_url, new_url);
+                let in_doc = self.doc.replace_image_url(old_url, new_url);
+                cx.notify();
+                return in_source || in_doc;
             } else {
                 let replaced = self.doc.replace_image_url(old_url, new_url);
                 if replaced {
@@ -220,15 +237,53 @@ impl MarkdownWorkspace {
                     }
                     self.refresh_search(cx);
                 }
+                cx.notify();
+                return replaced;
             }
+        }
+        let replaced = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|tab| tab.doc.replace_image_url(old_url, new_url));
+        if replaced {
             cx.notify();
+        }
+        replaced
+    }
+
+    /// 删除已上传图床、登记待删的本地临时图片：
+    /// 平时只处理所属标签已经关掉的（标签还开着就可能被撤销回本地路径）；`quitting` 时处理全部。
+    /// 任何打开的文档（含源码区当前内容、休眠标签的磁盘原文）还引用它就保留不删。
+    pub(in crate::workspace) fn flush_upload_cleanup(&self, quitting: bool, cx: &App) {
+        if self.pending_upload_cleanup.borrow().is_empty() {
             return;
         }
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            if tab.doc.replace_image_url(old_url, new_url) {
-                cx.notify();
+        let open_tab_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let mut texts: Option<Vec<String>> = None;
+        let mut collect_texts = || {
+            let mut out = Vec::new();
+            for ix in 0..self.tabs.len() {
+                if ix == self.active_tab && self.mode != EditorViewMode::Wysiwyg {
+                    out.push(self.source_editor.read(cx).value().to_string());
+                } else if let Some(path) = self.tabs[ix].lazy_path() {
+                    out.push(fs::read_to_string(path).unwrap_or_default());
+                } else {
+                    out.push(self.tab_doc(ix).to_markdown());
+                }
             }
-        }
+            out
+        };
+        self.pending_upload_cleanup.borrow_mut().retain(|item| {
+            if !quitting && open_tab_ids.contains(&item.tab_id) {
+                return true;
+            }
+            let texts = texts.get_or_insert_with(&mut collect_texts);
+            if !texts.iter().any(|t| t.contains(item.url.as_str())) {
+                let _ = fs::remove_file(&item.path);
+            }
+            false
+        });
     }
 
     /// 剪贴板位图（截图等）按用户「图像」偏好写入本地目录或先临时缓存到 Plume 目录占位再通过 PicGo 上传替换。

@@ -371,8 +371,9 @@ impl RichDoc {
         }
     }
 
+    /// 大小写不敏感查找。查询词原样使用（不去首尾空白），这样才能搜带首尾空格的内容。
     pub fn search(&self, query: &str) -> Vec<SearchHit> {
-        let q = query.trim().to_lowercase();
+        let q = query.to_lowercase();
         if q.is_empty() {
             return Vec::new();
         }

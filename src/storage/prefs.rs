@@ -181,6 +181,31 @@ pub struct WorkspacePrefs {
     /// 上次打开着的标签（文件路径）和当前标签下标，下次启动恢复
     pub open_tabs: Vec<String>,
     pub active_tab: usize,
+    /// 这份设置上次与磁盘同步（读入或写出）时的内容，保存时据此只写自己改过的项，见 [`save_prefs`]
+    #[serde(skip)]
+    synced: SyncedSnapshot,
+}
+
+/// 设置上次同步时的 JSON 快照（不参与序列化；克隆时一起带上）
+#[derive(Debug, Default)]
+struct SyncedSnapshot(std::sync::Mutex<Option<serde_json::Map<String, serde_json::Value>>>);
+
+impl Clone for SyncedSnapshot {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(self.get()))
+    }
+}
+
+impl SyncedSnapshot {
+    fn get(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.0.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn set(&self, snapshot: serde_json::Map<String, serde_json::Value>) {
+        if let Ok(mut g) = self.0.lock() {
+            *g = Some(snapshot);
+        }
+    }
 }
 
 impl Default for WorkspacePrefs {
@@ -222,6 +247,7 @@ impl Default for WorkspacePrefs {
             home_sort_desc: true,
             open_tabs: Vec::new(),
             active_tab: 0,
+            synced: SyncedSnapshot::default(),
         }
     }
 }
@@ -273,21 +299,89 @@ pub fn load_prefs() -> WorkspacePrefs {
     prefs
         .recent_emojis
         .retain(|g| crate::markdown::emoji::is_renderable_glyph(g));
+    if let Some(snapshot) = prefs_object(&prefs) {
+        prefs.synced.set(snapshot);
+    }
     prefs
 }
 
+/// 保存设置。每个窗口各持一份设置，以前整份写盘，后写的窗口会把别的窗口改过的设置冲掉；
+/// 现在只把这份设置自上次同步以来改过的顶层项合并进磁盘上的最新内容，其余项保留磁盘上的值。
 pub fn save_prefs(prefs: &WorkspacePrefs) {
     let Some(path) = data_dir().map(|d| d.join("settings.json")) else {
         return;
     };
-    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+    let on_disk = fs::read_to_string(&path).ok();
+    let merged = merge_changed_prefs(prefs, on_disk.as_deref());
+    if let Ok(json) = serde_json::to_string_pretty(&serde_json::Value::Object(merged.clone())) {
         let _ = fileio::write_atomic(&path, json.as_bytes());
+        prefs.synced.set(merged);
     }
+}
+
+fn prefs_object(prefs: &WorkspacePrefs) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match serde_json::to_value(prefs) {
+        Ok(serde_json::Value::Object(map)) => Some(map),
+        _ => None,
+    }
+}
+
+/// 以磁盘上的设置为底，覆盖上这份设置自上次同步以来改过的顶层项（没同步过就整份覆盖）
+fn merge_changed_prefs(
+    prefs: &WorkspacePrefs,
+    on_disk: Option<&str>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let current = prefs_object(prefs).unwrap_or_default();
+    let disk = on_disk
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| match v {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        });
+    let (Some(mut merged), Some(base)) = (disk, prefs.synced.get()) else {
+        return current;
+    };
+    for (key, value) in current {
+        if base.get(&key) != Some(&value) {
+            merged.insert(key, value);
+        }
+    }
+    merged
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 两个窗口各持一份设置：各自改不同的项、先后保存，谁也不冲掉谁的修改
+    #[test]
+    fn saving_merges_only_changed_fields_over_disk_state() {
+        let initial = serde_json::to_string(&WorkspacePrefs::default()).unwrap();
+        let load = |raw: &str| {
+            let prefs: WorkspacePrefs = serde_json::from_str(raw).unwrap();
+            prefs.synced.set(prefs_object(&prefs).unwrap());
+            prefs
+        };
+        let mut window_a = load(&initial);
+        let mut window_b = load(&initial);
+
+        window_a.focus_mode = true;
+        let disk_after_a = merge_changed_prefs(&window_a, Some(&initial));
+        window_a.synced.set(disk_after_a.clone());
+        let disk_after_a = serde_json::to_string(&disk_after_a).unwrap();
+
+        window_b.sidebar_width = 300.0;
+        let disk_after_b = merge_changed_prefs(&window_b, Some(&disk_after_a));
+        let reloaded: WorkspacePrefs =
+            serde_json::from_value(serde_json::Value::Object(disk_after_b)).unwrap();
+        assert!(reloaded.focus_mode, "window B must not revert window A's change");
+        assert_eq!(reloaded.sidebar_width, 300.0);
+
+        // 没同步过（磁盘文件缺失/损坏）就整份写出
+        let fresh = WorkspacePrefs { typewriter_mode: true, ..Default::default() };
+        let written = merge_changed_prefs(&fresh, None);
+        assert_eq!(written.get("typewriter_mode"), Some(&serde_json::Value::Bool(true)));
+    }
 
     #[test]
     fn recent_files_deduplicates_and_caps() {

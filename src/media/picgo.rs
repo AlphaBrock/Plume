@@ -239,6 +239,10 @@ fn parse_picgo_cli_output(output: &str) -> Vec<String> {
     urls
 }
 
+/// 命令行上传最长等多久。PicGo 没在运行时 `PicGo.exe upload` 可能直接拉起图形界面、永不退出，
+/// 不设上限会一直占住后台线程，图片永远停在占位状态。
+const CLI_UPLOAD_TIMEOUT: Duration = Duration::from_secs(90);
+
 fn upload_via_cli(exe: &Path, image_paths: &[PathBuf]) -> Result<Vec<String>, String> {
     let mut cmd = Command::new(exe);
     cmd.arg("upload");
@@ -251,12 +255,8 @@ fn upload_via_cli(exe: &Path, image_paths: &[PathBuf]) -> Result<Vec<String>, St
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to launch PicGo ({}): {e}", exe.display()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{stdout}\n{stderr}");
+    let (status, combined) = run_with_timeout(cmd, CLI_UPLOAD_TIMEOUT)
+        .map_err(|e| format!("Failed to run PicGo ({}): {e}", exe.display()))?;
     let urls = parse_picgo_cli_output(&combined);
     if !urls.is_empty() {
         return Ok(urls);
@@ -264,13 +264,66 @@ fn upload_via_cli(exe: &Path, image_paths: &[PathBuf]) -> Result<Vec<String>, St
     let detail = combined.trim();
     if detail.is_empty() {
         Err(format!(
-            "PicGo exited with {} without returning an image URL (please enable PicGo Server on port {DEFAULT_PICGO_PORT})",
-            output.status
+            "PicGo exited with {status} without returning an image URL (please enable PicGo Server on port {DEFAULT_PICGO_PORT})"
         ))
     } else {
         let snippet: String = detail.chars().take(240).collect();
         Err(snippet)
     }
+}
+
+/// 运行子进程并收集 stdout + stderr，超过 `timeout` 还没退出就结束它并报超时。
+/// 两路输出各用一个线程读，避免子进程写满管道缓冲区后卡住；子进程退出后最多再等 2 秒收尾，
+/// 因为它拉起的辅助进程（Electron）可能继承了管道、迟迟不关。
+fn run_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> std::io::Result<(std::process::ExitStatus, String)> {
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "no result after {}s; is PicGo running with its server enabled?",
+                    timeout.as_secs()
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let grace = Duration::from_secs(2);
+    let stdout = out.recv_timeout(grace).unwrap_or_default();
+    let stderr = err.recv_timeout(grace).unwrap_or_default();
+    Ok((
+        status,
+        [String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)].join("\n"),
+    ))
 }
 
 /// 使用 PicGo (app) 上传一张或多张本地图片，返回对应的远程 URL 列表。
@@ -471,6 +524,24 @@ pub fn resolve_copy_target_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn cli_runner_collects_output_and_kills_hung_processes() {
+        let mut quick = Command::new("cmd");
+        quick.args(["/C", "echo [PicGo SUCCESS]: && echo https://img.example/a.png"]);
+        let (status, out) = run_with_timeout(quick, Duration::from_secs(20)).unwrap();
+        assert!(status.success());
+        assert_eq!(parse_picgo_cli_output(&out), ["https://img.example/a.png"]);
+
+        // 模拟 PicGo 拉起图形界面后不退出：到点结束进程并报超时，而不是一直等下去
+        let mut hung = Command::new("powershell");
+        hung.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
+        let started = std::time::Instant::now();
+        let err = run_with_timeout(hung, Duration::from_millis(800)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
 
     #[test]
     fn parses_picgo_http_json_and_cli_output() {

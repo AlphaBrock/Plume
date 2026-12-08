@@ -490,17 +490,36 @@ impl MarkdownWorkspace {
                     this.source_synced_key = None;
                     this.source_sync_seq = this.source_sync_seq.wrapping_add(1);
                     let seq = this.source_sync_seq;
-                    // 350ms 防抖同步到大纲/统计，不再逐键深拷贝整文档撤销快照
+                    // 350ms 防抖同步到大纲/统计，不再逐键深拷贝整文档撤销快照。
+                    // 整篇重新解析放到后台线程（1MB 约 0.3s，以前在 UI 线程上每次停顿都卡这么久），
+                    // 解析完回到 UI 线程时若期间又有输入（序号变了）、已切回所见即所得，
+                    // 或文档本身换了/改了（切标签、磁盘重载等，看文档缓存键），就丢弃这次结果。
                     cx.spawn(async move |weak, cx| {
                         cx.background_executor()
                             .timer(Duration::from_millis(350))
                             .await;
+                        let Ok(Some((raw, path, doc_key))) = weak.update(cx, |this, cx| {
+                            (this.source_sync_seq == seq && this.mode != EditorViewMode::Wysiwyg).then(|| {
+                                (
+                                    this.source_editor.read(cx).value().to_string(),
+                                    this.doc.file_path.clone(),
+                                    this.doc_cache_key(),
+                                )
+                            })
+                        }) else {
+                            return;
+                        };
+                        let rebuilt = cx
+                            .background_executor()
+                            .spawn(async move { RichDoc::from_markdown(&raw, path) })
+                            .await;
                         let _ = weak.update(cx, |this, cx| {
-                            if this.source_sync_seq != seq || this.mode == EditorViewMode::Wysiwyg {
+                            if this.source_sync_seq != seq
+                                || this.mode == EditorViewMode::Wysiwyg
+                                || this.doc_cache_key() != doc_key
+                            {
                                 return;
                             }
-                            let raw = this.source_editor.read(cx).value().to_string();
-                            let rebuilt = RichDoc::from_markdown(&raw, this.doc.file_path.clone());
                             this.doc.adopt_content(rebuilt);
                             this.refresh_search(cx);
                             cx.notify();
@@ -720,6 +739,7 @@ impl MarkdownWorkspace {
             cached_display_numbers: RefCell::default(),
             cached_footnote_refs: RefCell::default(),
             cached_block_index: RefCell::default(),
+            pending_upload_cleanup: RefCell::default(),
             last_math_preview: RefCell::default(),
             last_mermaid_preview: RefCell::default(),
             last_recovery_rev: None,

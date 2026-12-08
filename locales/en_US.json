@@ -462,6 +462,7 @@
   "picgo_uploading_notice": "Uploading image via PicGo…",
   "picgo_upload_success_notice": "Image uploaded via PicGo and inserted",
   "picgo_upload_failed_notice": "PicGo upload failed (fell back to local): {error}",
+  "picgo_upload_placeholder_missing_notice": "Image uploaded via PicGo, but its placeholder is no longer in the document; the local file was kept: {path}",
   "settings_group_indent": "Default Indent",
   "settings_default_indent": "Indent width",
   "settings_default_indent_desc": "Spaces used for list nesting, quotes, and code block Tab indent",

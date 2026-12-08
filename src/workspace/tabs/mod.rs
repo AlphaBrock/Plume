@@ -102,6 +102,11 @@ impl DocTab {
     pub(super) fn is_lazy(&self) -> bool {
         self.pending_path.is_some()
     }
+
+    /// 延迟加载（未加载或已休眠）标签要从磁盘读的文件
+    pub(in crate::workspace) fn lazy_path(&self) -> Option<&Path> {
+        self.pending_path.as_deref()
+    }
 }
 
 /// 等“是否保存”问完之后要关的东西
@@ -579,6 +584,7 @@ impl MarkdownWorkspace {
             self.reset_doc_view_state();
             self.scroll_handle.set_offset(Point::default());
             self.reclaim_closed_doc_media(true, window);
+            self.flush_upload_cleanup(false, cx);
             self.after_doc_swapped(true, window, cx);
             self.show_home = true;
             cx.notify();
@@ -589,12 +595,14 @@ impl MarkdownWorkspace {
             let next = ix.min(self.tabs.len() - 1);
             self.load_tab(next, true, window, cx);
             self.reclaim_closed_doc_media(false, window);
+            self.flush_upload_cleanup(false, cx);
         } else {
             self.tabs.remove(ix);
             if ix < self.active_tab {
                 self.active_tab -= 1;
             }
             self.reclaim_closed_doc_media(false, window);
+            self.flush_upload_cleanup(false, cx);
             self.save_session();
             cx.notify();
         }
@@ -852,6 +860,7 @@ impl MarkdownWorkspace {
                         let _ = weak.update(cx, |this, cx| this.prompt_unsaved(PendingClose::Window, window, cx));
                     });
                 } else {
+                    self.flush_upload_cleanup(true, cx);
                     self.save_session();
                     window.remove_window();
                 }
@@ -866,6 +875,7 @@ impl MarkdownWorkspace {
             return true;
         }
         let Some(ix) = (0..self.tabs.len()).find(|&ix| self.tab_doc(ix).dirty) else {
+            self.flush_upload_cleanup(true, cx);
             self.save_session();
             return true;
         };

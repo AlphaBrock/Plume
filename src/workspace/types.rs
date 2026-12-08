@@ -649,6 +649,15 @@ pub(super) struct PlanKey {
     pub(super) hidden_sig: u64,
 }
 
+/// 已上传图床、等待删除的本地临时图片（见 `flush_upload_cleanup`）
+pub(super) struct UploadCleanup {
+    /// 插入这张图的标签
+    pub(super) tab_id: u64,
+    pub(super) path: PathBuf,
+    /// 文档里占位用的本地路径（还被引用就不删）
+    pub(super) url: String,
+}
+
 /// 一组跨块 `<details> ... </details>`：开、闭块的下标，开块 ID，默认是否展开，闭块是否只有 `</details>`
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct DetailsSpan {

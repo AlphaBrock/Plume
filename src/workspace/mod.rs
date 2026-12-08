@@ -346,6 +346,8 @@ pub struct MarkdownWorkspace {
     cached_display_numbers: RefCell<Option<((u64, u64), Arc<HashMap<usize, u32>>)>>,
     cached_footnote_refs: RefCell<Option<((u64, u64), FootnoteRefIndex)>>,
     cached_block_index: DocCache<Rc<DocBlockIndex>>,
+    /// 已上传图床、等关标签或退出时再删的本地临时图片
+    pending_upload_cleanup: RefCell<Vec<UploadCleanup>>,
     /// 公式块与 Mermaid 块最近一次画成功的图：编辑源码时新图出来之前先显示它，块不会一跳一跳
     last_math_preview: RefCell<HashMap<u64, Arc<mermaid_engine::MathImage>>>,
     last_mermaid_preview: RefCell<HashMap<u64, mermaid_engine::MermaidDiagram>>,

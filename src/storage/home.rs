@@ -319,7 +319,7 @@ pub fn scan_home(dir: Option<&Path>, recent_paths: &[String]) -> HomeSnapshot {
 /// 格式化相对修改时间（如 `刚刚`、`12 分钟前`、`3 小时前`、`5 天前`）。
 pub fn format_relative_time(modified_secs: u64, chinese: bool) -> String {
     if modified_secs == 0 {
-        return if chinese { "—".into() } else { "—".into() };
+        return "—".into();
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -538,7 +538,12 @@ impl MarkdownWorkspace {
                 }
                 "a" => {
                     if let Some((start_leaf, start_off, end_leaf, end_off)) =
-                        select_all_target(&self.doc, self.cursor_leaf, self.anchor_leaf)
+                        select_all_target(
+                            &self.doc,
+                            self.cursor_leaf,
+                            self.anchor_leaf,
+                            (self.cursor_anchor, self.cursor_head.index),
+                        )
                     {
                         self.place_caret(start_leaf, Caret::new(start_off), false);
                         if start_leaf != end_leaf || start_off != end_off {
@@ -643,21 +648,27 @@ impl MarkdownWorkspace {
 /// 计算 WYSIWYG 模式 `Ctrl+A` 的全选起止范围：
 /// - 光标位于代码块、公式块或源码 HTML 块内（且当前非跨块选区）时，仅全选该块内部文本（与 Typora 一致，空块也安全留守块内）；
 /// - 其余普通正文块或已有跨块选区时，全选整篇文档。
+/// `selection` 是同一叶子内的 `(锚点偏移, 光标偏移)`。代码/公式/HTML 块里第一次 Ctrl+A 只选块内全文，
+/// 块内已经全选时再按一次扩大到整篇文档（同 Typora）；空块里始终留在块内。
 fn select_all_target(
     doc: &RichDoc,
     cursor_leaf: Option<LeafAddr>,
     anchor_leaf: Option<LeafAddr>,
+    selection: (usize, usize),
 ) -> Option<(LeafAddr, usize, LeafAddr, usize)> {
     let is_cross = anchor_leaf.is_some_and(|a| Some(a) != cursor_leaf);
-    if !is_cross {
-        if let Some(addr @ LeafAddr::Block(idx)) = cursor_leaf {
-            if matches!(
-                doc.blocks.get(idx),
-                Some(RichBlock::CodeBlock { .. } | RichBlock::MathBlock { .. } | RichBlock::HtmlBlock { .. })
-            ) {
-                let len = doc.leaf_rendered_text(addr).len();
-                return Some((addr, 0, addr, len));
-            }
+    if !is_cross
+        && let Some(addr @ LeafAddr::Block(idx)) = cursor_leaf
+        && matches!(
+            doc.blocks.get(idx),
+            Some(RichBlock::CodeBlock { .. } | RichBlock::MathBlock { .. } | RichBlock::HtmlBlock { .. })
+        )
+    {
+        let len = doc.leaf_rendered_text(addr).len();
+        let (a, b) = selection;
+        let whole_block_selected = len > 0 && a.min(b) == 0 && a.max(b) >= len;
+        if !whole_block_selected {
+            return Some((addr, 0, addr, len));
         }
     }
     let leaves = doc.ordered_leaves();
@@ -687,7 +698,7 @@ mod tests {
 
         // 光标在代码块内：Ctrl+A 仅全选代码块正文
         assert_eq!(
-            select_all_target(&doc, Some(code_addr), None),
+            select_all_target(&doc, Some(code_addr), None, (0, 0)),
             Some((code_addr, 0, code_addr, code_len))
         );
 
@@ -697,7 +708,7 @@ mod tests {
         let last = leaves.last().unwrap().1;
         let last_len = doc.leaf_rendered_text(last).len();
         assert_eq!(
-            select_all_target(&doc, Some(first), None),
+            select_all_target(&doc, Some(first), None, (0, 0)),
             Some((first, 0, last, last_len))
         );
 
@@ -710,8 +721,21 @@ mod tests {
             .expect("empty code block present");
         let empty_addr = LeafAddr::Block(empty_idx);
         assert_eq!(
-            select_all_target(&empty_doc, Some(empty_addr), None),
+            select_all_target(&empty_doc, Some(empty_addr), None, (0, 0)),
             Some((empty_addr, 0, empty_addr, 0))
+        );
+
+        // 代码块内已全选（正选或反选）时再按 Ctrl+A：扩大到整篇文档
+        for selection in [(0, code_len), (code_len, 0)] {
+            assert_eq!(
+                select_all_target(&doc, Some(code_addr), None, selection),
+                Some((first, 0, last, last_len))
+            );
+        }
+        // 只选了一部分：仍先全选代码块
+        assert_eq!(
+            select_all_target(&doc, Some(code_addr), None, (1, code_len)),
+            Some((code_addr, 0, code_addr, code_len))
         );
     }
 }

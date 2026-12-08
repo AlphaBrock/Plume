@@ -458,15 +458,9 @@ fn semantic_name(scope: Scope) -> Option<&'static str> {
         || is("meta.mapping.key")
     {
         "property"
-    } else if is("variable.other.readwrite")
-        && (scope.ends_with(".shell") || scope.ends_with(".bash"))
-    {
-        "type"
-    } else if is("variable.other.normal")
-        && (scope.ends_with(".shell") || scope.ends_with(".bash"))
-    {
-        "type"
-    } else if is("punctuation.definition.variable")
+    } else if (is("variable.other.readwrite")
+        || is("variable.other.normal")
+        || is("punctuation.definition.variable"))
         && (scope.ends_with(".shell") || scope.ends_with(".bash"))
     {
         "type"

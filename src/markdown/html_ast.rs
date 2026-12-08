@@ -1551,7 +1551,7 @@ fn lower_block_element(
                 .get("max")
                 .and_then(|v| v.trim().parse::<f32>().ok())
                 .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(if el.tag == "progress" { 1.0 } else { 1.0 });
+                .unwrap_or(1.0);
             let min = el
                 .attrs
                 .get("min")

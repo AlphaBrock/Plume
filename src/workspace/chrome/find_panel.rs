@@ -99,8 +99,8 @@ impl MarkdownWorkspace {
                 self.current_hit = 0;
             }
         } else {
-            let trimmed = query.trim();
-            if trimmed.is_empty() {
+            // 查询词原样使用（不去首尾空白），才能搜带首尾空格的内容
+            if query.is_empty() {
                 self.source_editor.update(cx, |ed, cx| {
                     if ed.search_session().is_active() {
                         ed.close_search(cx);
@@ -111,7 +111,7 @@ impl MarkdownWorkspace {
                 return;
             }
             let (ranges, active_ix) = self.source_editor.update(cx, |ed, cx| {
-                ed.set_search_query(trimmed, true, cx);
+                ed.set_search_query(&query, true, cx);
                 let session = ed.search_session();
                 (
                     session.matcher.matched_ranges(),
@@ -441,7 +441,7 @@ impl MarkdownWorkspace {
 
 /// 源码模式大小写不敏感查找：按字符折叠并保留原文精确 UTF-8 字节范围，兼容 `İ` / `ẞ` 等变长大小写字符。
 fn search_source_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
-    let q = query.trim().to_lowercase();
+    let q = query.to_lowercase();
     if q.is_empty() {
         return Vec::new();
     }

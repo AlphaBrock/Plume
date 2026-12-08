@@ -759,3 +759,13 @@ fn released_inline_views_rebuild_on_demand_and_keep_window() {
     doc.push_undo();
     assert_eq!(doc.release_inline_views(|_| false), 7);
 }
+
+#[test]
+fn search_keeps_leading_and_trailing_spaces_in_the_query() {
+    let doc = RichDoc::from_markdown("ab c\n\nab\n\nx ab c y\n", None);
+    assert_eq!(doc.search("ab").len(), 3);
+    // 带空格的查询只命中真的带空格的位置
+    assert_eq!(doc.search("ab ").len(), 2);
+    assert_eq!(doc.search(" ab ").len(), 1);
+    assert!(doc.search("").is_empty());
+}
