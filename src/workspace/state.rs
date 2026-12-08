@@ -131,13 +131,8 @@ impl MarkdownWorkspace {
         self.prefs.font_size.clamp(11.0, 28.0)
     }
 
-    pub(super) fn editor_zoom(&self) -> f32 {
-        self.editor_zoom
-            .clamp(ops::scroll::EDITOR_ZOOM_MIN, ops::scroll::EDITOR_ZOOM_MAX)
-    }
-
     pub(super) fn font_size(&self) -> f32 {
-        self.base_font_size() * self.editor_zoom()
+        self.base_font_size() * self.zoom.factor()
     }
 
     pub(super) fn asset_base_dir(&self) -> Option<PathBuf> {
@@ -405,8 +400,7 @@ impl MarkdownWorkspace {
         self.cancel_smooth_scroll();
         if open {
             self.stop_inline_video();
-            self.zoom_hud_visible = false;
-            self.zoom_hud_hovered = false;
+            self.zoom.hide_hud();
         }
         if self.show_home != open {
             self.view_anim_epoch = self.view_anim_epoch.wrapping_add(1);

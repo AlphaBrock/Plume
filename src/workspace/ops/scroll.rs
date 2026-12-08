@@ -490,7 +490,7 @@ impl MarkdownWorkspace {
                         -EDITOR_ZOOM_STEP
                     }
                 } else {
-                    self.accumulate_zoom_delta(pt.y * 0.12, EDITOR_ZOOM_FINE_STEP)
+                    self.zoom.accumulate(pt.y * 0.12, EDITOR_ZOOM_FINE_STEP)
                 }
             }
             ScrollDelta::Pixels(pt) => {
@@ -498,7 +498,7 @@ impl MarkdownWorkspace {
                 if py.abs() < 1e-3 {
                     0.0
                 } else {
-                    self.accumulate_zoom_delta(py / 480.0, EDITOR_ZOOM_FINE_STEP)
+                    self.zoom.accumulate(py / 480.0, EDITOR_ZOOM_FINE_STEP)
                 }
             }
         };
@@ -520,26 +520,20 @@ impl MarkdownWorkspace {
     ) {
         match event.phase {
             TouchPhase::Started => {
-                self.pinch_zoom_accum = 0.0;
+                self.zoom.reset_accum();
             }
             TouchPhase::Moved => {
                 if event.delta.is_finite() && event.delta.abs() > 1e-5 {
-                    let step = self.accumulate_zoom_delta(event.delta, EDITOR_ZOOM_FINE_STEP);
+                    let step = self.zoom.accumulate(event.delta, EDITOR_ZOOM_FINE_STEP);
                     if step.abs() >= 0.01 {
                         self.apply_editor_zoom_delta(step, EDITOR_ZOOM_FINE_STEP, cx);
                     }
                 }
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
-                self.pinch_zoom_accum = 0.0;
+                self.zoom.reset_accum();
             }
         }
-    }
-
-    fn accumulate_zoom_delta(&mut self, raw_delta: f32, quantum: f32) -> f32 {
-        let (step, rem) = extract_zoom_steps(self.pinch_zoom_accum, raw_delta, quantum);
-        self.pinch_zoom_accum = rem;
-        step
     }
 
     /// 应用编辑器等比缩放增量：同步按比例缩放虚拟化高度缓存与滚动位置，避免多帧跳动与磁盘阻塞。
@@ -549,13 +543,13 @@ impl MarkdownWorkspace {
         quantum: f32,
         cx: &mut Context<Self>,
     ) {
-        let next = step_zoom(self.editor_zoom(), delta, quantum);
+        let next = step_zoom(self.zoom.factor(), delta, quantum);
         self.set_editor_zoom(next, Duration::from_millis(2600), cx);
     }
 
     /// 重置编辑器缩放至默认 `100%`（不影响设置中心的基准正文字号）。
     pub(in crate::workspace) fn reset_editor_zoom(&mut self, cx: &mut Context<Self>) {
-        self.pinch_zoom_accum = 0.0;
+        self.zoom.reset_accum();
         self.set_editor_zoom(EDITOR_ZOOM_DEFAULT, Duration::from_millis(1200), cx);
     }
 
@@ -569,12 +563,7 @@ impl MarkdownWorkspace {
         auto_hide_delay: Duration,
         cx: &mut Context<Self>,
     ) {
-        let old_z = self.editor_zoom();
-        let new_z = clamp_zoom(next_zoom);
-        if (new_z - old_z).abs() >= 0.005 {
-            let ratio = new_z / old_z;
-            self.editor_zoom = new_z;
-
+        if let Some(ratio) = self.zoom.set_factor(next_zoom) {
             {
                 let mut cache = self.measured.borrow_mut();
                 for m in cache.blocks.values_mut() {
@@ -607,21 +596,16 @@ impl MarkdownWorkspace {
     }
 
     fn show_zoom_hud(&mut self, auto_hide_delay: Duration, cx: &mut Context<Self>) {
-        if !self.zoom_hud_visible {
-            self.zoom_hud_visible = true;
-            self.zoom_hud_anim_epoch = self.zoom_hud_anim_epoch.wrapping_add(1);
-        }
+        self.zoom.show_hud();
         self.schedule_zoom_hud_hide(auto_hide_delay, cx);
     }
 
     fn schedule_zoom_hud_hide(&mut self, delay: Duration, cx: &mut Context<Self>) {
-        self.zoom_hud_timer_epoch = self.zoom_hud_timer_epoch.wrapping_add(1);
-        let epoch = self.zoom_hud_timer_epoch;
+        let epoch = self.zoom.next_hide_timer();
         cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(delay).await;
             let _ = weak.update(cx, |this, cx| {
-                if this.zoom_hud_timer_epoch == epoch && !this.zoom_hud_hovered {
-                    this.zoom_hud_visible = false;
+                if this.zoom.hide_if_timer_current(epoch) {
                     cx.notify();
                 }
             });
@@ -630,8 +614,8 @@ impl MarkdownWorkspace {
     }
 
     fn on_zoom_hud_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        self.zoom_hud_hovered = hovered;
-        if !hovered && self.zoom_hud_visible {
+        self.zoom.hud_hovered = hovered;
+        if !hovered && self.zoom.hud_visible {
             self.schedule_zoom_hud_hide(Duration::from_millis(1400), cx);
         }
     }
@@ -642,11 +626,11 @@ impl MarkdownWorkspace {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.zoom_hud_visible {
+        if !self.zoom.hud_visible {
             return None;
         }
         let locale = Self::locale(cx);
-        let zoom = self.editor_zoom();
+        let zoom = self.zoom.factor();
         let pct = zoom_percent(zoom);
         let at_min = zoom <= EDITOR_ZOOM_MIN + 0.005;
         let at_max = zoom >= EDITOR_ZOOM_MAX - 0.005;
@@ -724,7 +708,7 @@ impl MarkdownWorkspace {
                 .right(right_offset)
                 .child(motion::animate_popover(
                     bar,
-                    ("zoom-hud-anim", self.zoom_hud_anim_epoch),
+                    ("zoom-hud-anim", self.zoom.hud_anim_epoch),
                     -6.0,
                 ))
                 .into_any_element(),

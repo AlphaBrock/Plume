@@ -26,7 +26,7 @@ impl MarkdownWorkspace {
         let ws_for_links = cx.entity().downgrade();
         self.video_viewport_bounds.borrow_mut().clear();
         let cur_block = self.current_block_index();
-        let zoom = self.editor_zoom();
+        let zoom = self.zoom.factor();
         let base_font = self.base_font_size();
         let font_size = base_font * zoom;
         let line_height = plugins_md::body_line_height(base_font) * zoom;

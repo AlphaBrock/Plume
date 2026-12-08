@@ -16,6 +16,7 @@ mod init;
 mod ops;
 mod overlays;
 mod state;
+mod substates;
 mod tabs;
 mod types;
 
@@ -24,6 +25,7 @@ use chrome::menu::{
     tool_icon_btn, tool_tip, toolbar_input_box,
 };
 use ops::{block_drag, table_ui};
+use substates::ZoomState;
 use tabs::{DocTab, PendingClose};
 use types::*;
 use std::cell::{Cell, RefCell};
@@ -477,15 +479,8 @@ pub struct MarkdownWorkspace {
     /// 输入 `:keyword` 触发的行内 Emoji 自动补全浮层
     emoji_autocomplete: Option<EmojiAutocompleteState>,
     emoji_ac_anim_epoch: u64,
-    /// 编辑器实时等比缩放倍率（默认 `1.0` = 100%，范围 `0.50..=2.00`，独立于设置里的基准字号）
-    editor_zoom: f32,
-    /// 触控板双指缩放累积增量（平滑步进缩放倍率）
-    pinch_zoom_accum: f32,
-    /// 右上角编辑器缩放浮条（显示当前百分比与 − / + / Reset）
-    zoom_hud_visible: bool,
-    zoom_hud_hovered: bool,
-    zoom_hud_anim_epoch: u64,
-    zoom_hud_timer_epoch: u64,
+    /// 编辑器等比缩放倍率、捏合累积量与右上角缩放浮条
+    zoom: ZoomState,
     /// 侧边栏、右侧快捷键抽屉与格式工具栏平滑开合动效器与拖拽状态。
     sidebar_tween: motion::Tween,
     sidebar_resizing: bool,

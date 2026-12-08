@@ -1,0 +1,6 @@
+//! `MarkdownWorkspace` 拆出的子状态：每组字段一个结构体，纯逻辑方法只拿 `&mut` 子状态，
+//! 不依赖 GPUI 就能单测。GPUI 实体（输入框、编辑器）仍留在工作区上。
+
+mod zoom;
+
+pub(in crate::workspace) use zoom::ZoomState;
