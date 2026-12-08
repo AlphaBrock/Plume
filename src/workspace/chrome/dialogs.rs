@@ -582,11 +582,9 @@ impl MarkdownWorkspace {
             }
             OverlayKind::Find => {
                 let empty = self.find_input.read(cx).value().is_empty();
-                let close = self.find_open && empty;
+                let close = self.find.open && empty;
                 if close {
-                    self.find_open = false;
-                    self.search_hits.clear();
-                    self.current_hit = 0;
+                    self.find.close();
                     self.source_editor.update(cx, |ed, cx| {
                         if ed.search_session().is_active() {
                             ed.close_search(cx);

@@ -361,8 +361,7 @@ impl MarkdownWorkspace {
         self.selected_image = None;
         self.last_recovery_rev = None;
         self.input_undo = None;
-        self.search_hits.clear();
-        self.current_hit = 0;
+        self.find.clear_hits();
         self.outline_followed.set(None);
         self.outline_scroll_anim.set(None);
         self.outline_prefer_cursor.set(false);

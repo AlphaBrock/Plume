@@ -10,13 +10,11 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         let active_source_hit = if focus_editor && self.mode != EditorViewMode::Wysiwyg {
-            self.search_hits.get(self.current_hit).map(|h| h.byte_range.start)
+            self.find.current_hit().map(|h| h.byte_range.start)
         } else {
             None
         };
-        self.find_open = false;
-        self.search_hits.clear();
-        self.current_hit = 0;
+        self.find.close();
         self.source_editor.update(cx, |ed, cx| {
             ed.close_search(cx);
         });
@@ -39,7 +37,7 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn toggle_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find_open && !self.find_replace_tab {
+        if self.find.open && !self.find.replace_tab {
             self.close_find_panel(true, window, cx);
         } else if !self.just_dismissed(OverlayKind::Find) {
             self.open_find_panel(false, window, cx);
@@ -47,11 +45,7 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn open_find_panel(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.find_open {
-            self.find_anim_epoch = self.find_anim_epoch.wrapping_add(1);
-        }
-        self.find_open = true;
-        self.find_replace_tab = replace;
+        self.find.open_tab(replace);
         self.slash_menu = None;
         self.fence_menu = None;
         self.block_menu = None;
@@ -70,16 +64,15 @@ impl MarkdownWorkspace {
             s.select_all(window, cx);
         });
         self.refresh_search(cx);
-        if self.mode != EditorViewMode::Wysiwyg && !self.search_hits.is_empty() {
+        if self.mode != EditorViewMode::Wysiwyg && !self.find.hits.is_empty() {
             self.jump_to_current_hit(window, cx);
         }
         cx.notify();
     }
 
     pub(in crate::workspace) fn refresh_search(&mut self, cx: &mut Context<Self>) {
-        if !self.find_open {
-            self.search_hits.clear();
-            self.current_hit = 0;
+        if !self.find.open {
+            self.find.clear_hits();
             self.source_editor.update(cx, |ed, cx| {
                 if ed.search_session().is_active() {
                     ed.close_search(cx);
@@ -94,10 +87,7 @@ impl MarkdownWorkspace {
                     ed.close_search(cx);
                 }
             });
-            self.search_hits = self.doc.search(&query);
-            if self.current_hit >= self.search_hits.len() {
-                self.current_hit = 0;
-            }
+            self.find.set_hits(self.doc.search(&query));
         } else {
             // 查询词原样使用（不去首尾空白），才能搜带首尾空格的内容
             if query.is_empty() {
@@ -106,8 +96,7 @@ impl MarkdownWorkspace {
                         ed.close_search(cx);
                     }
                 });
-                self.search_hits.clear();
-                self.current_hit = 0;
+                self.find.clear_hits();
                 return;
             }
             let (ranges, active_ix) = self.source_editor.update(cx, |ed, cx| {
@@ -118,7 +107,7 @@ impl MarkdownWorkspace {
                     session.matcher.current_match_index(),
                 )
             });
-            self.search_hits = ranges
+            self.find.hits = ranges
                 .iter()
                 .cloned()
                 .map(|byte_range| SearchHit {
@@ -128,17 +117,13 @@ impl MarkdownWorkspace {
                     byte_range,
                 })
                 .collect();
-            self.current_hit = if self.search_hits.is_empty() {
-                0
-            } else {
-                active_ix.min(self.search_hits.len() - 1)
-            };
+            self.find.set_current_clamped(active_ix);
         }
     }
 
     pub(in crate::workspace) fn jump_to_current_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode != EditorViewMode::Wysiwyg {
-            if self.search_hits.is_empty() {
+            if self.find.hits.is_empty() {
                 return;
             }
             // 不调用 set_cursor_position（会抢走查找框焦点），通过原生搜索步进回环将当前匹配项平滑滚入视口
@@ -147,10 +132,10 @@ impl MarkdownWorkspace {
                 let _ = ed.next_search_match(cx);
                 ed.search_session().matcher.current_match_index()
             });
-            self.current_hit = active_ix.min(self.search_hits.len().saturating_sub(1));
+            self.find.set_current_clamped(active_ix);
             return;
         }
-        let Some(hit) = self.search_hits.get(self.current_hit).cloned() else {
+        let Some(hit) = self.find.current_hit().cloned() else {
             return;
         };
         self.editing_html_id = match self.doc.blocks.get(hit.addr.block_index()) {
@@ -170,7 +155,7 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn step_search(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_hits.is_empty() {
+        if self.find.hits.is_empty() {
             return;
         }
         if self.mode != EditorViewMode::Wysiwyg {
@@ -182,19 +167,11 @@ impl MarkdownWorkspace {
                 }
                 ed.search_session().matcher.current_match_index()
             });
-            self.current_hit = active_ix.min(self.search_hits.len().saturating_sub(1));
+            self.find.set_current_clamped(active_ix);
             cx.notify();
             return;
         }
-        if forward {
-            self.current_hit = (self.current_hit + 1) % self.search_hits.len();
-        } else {
-            self.current_hit = if self.current_hit == 0 {
-                self.search_hits.len() - 1
-            } else {
-                self.current_hit - 1
-            };
-        }
+        self.find.step(forward);
         self.jump_to_current_hit(window, cx);
         cx.notify();
     }
@@ -254,17 +231,17 @@ impl MarkdownWorkspace {
 
     /// 右上角浮动「查找 / 替换」卡片（不挤压正文布局）。
     pub(in crate::workspace) fn render_find_overlay(&self, pal: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.find_open {
+        if !self.find.open {
             return None;
         }
         let locale = Self::locale(cx);
-        let has_hits = !self.search_hits.is_empty();
+        let has_hits = !self.find.hits.is_empty();
         let count_text = if has_hits {
-            format!("{} / {}", self.current_hit + 1, self.search_hits.len())
+            format!("{} / {}", self.find.current + 1, self.find.hits.len())
         } else {
             "0 / 0".to_string()
         };
-        let replace = self.find_replace_tab;
+        let replace = self.find.replace_tab;
 
         let header = h_flex()
             .w_full()
@@ -281,7 +258,7 @@ impl MarkdownWorkspace {
                     .selected_index(usize::from(replace))
                     .on_click(cx.listener(|this, ix: &usize, window, cx| {
                         let is_replace = *ix == 1;
-                        this.find_replace_tab = is_replace;
+                        this.find.replace_tab = is_replace;
                         if is_replace {
                             this.replace_input.update(cx, |s, cx| s.focus(window, cx));
                         } else {
@@ -431,7 +408,7 @@ impl MarkdownWorkspace {
                         .overflow_hidden()
                         .child(header)
                         .child(body),
-                    ("find-pop-anim", self.find_anim_epoch),
+                    ("find-pop-anim", self.find.anim_epoch),
                     -8.0,
                 ))
                 .into_any_element(),

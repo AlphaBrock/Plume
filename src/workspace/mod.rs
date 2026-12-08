@@ -25,7 +25,7 @@ use chrome::menu::{
     tool_icon_btn, tool_tip, toolbar_input_box,
 };
 use ops::{block_drag, table_ui};
-use substates::ZoomState;
+use substates::{FindState, ZoomState};
 use tabs::{DocTab, PendingClose};
 use types::*;
 use std::cell::{Cell, RefCell};
@@ -462,13 +462,10 @@ pub struct MarkdownWorkspace {
     /// 行内视频播放器上次同步的 (block_id, rect, visible)，帧间未变时跳过冗余 HWND 同步。
     last_video_sync: Rc<Cell<Option<VideoSyncState>>>,
 
-    find_open: bool,
-    /// 查找浮层是否停留在「替换」标签页。
-    find_replace_tab: bool,
+    /// 查找 / 替换面板开合、匹配列表与当前匹配
+    find: FindState,
     find_input: Entity<InputState>,
     replace_input: Entity<InputState>,
-    search_hits: Vec<SearchHit>,
-    current_hit: usize,
 
     /// 左侧块级操作菜单（2×6 转换网格 + 动作 + 在下方添加子菜单）。
     block_menu: Option<BlockMenuState>,
@@ -493,7 +490,6 @@ pub struct MarkdownWorkspace {
     view_anim_epoch: u64,
     sidebar_tab_anim_epoch: u64,
     home_tab_anim_epoch: u64,
-    find_anim_epoch: u64,
     slash_anim_epoch: u64,
     block_menu_anim_epoch: u64,
     emoji_anim_epoch: u64,
@@ -807,7 +803,7 @@ impl Render for MarkdownWorkspace {
                 this.open_find_panel(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
-                if this.find_open {
+                if this.find.open {
                     this.close_find_panel(true, window, cx);
                 } else {
                     cx.propagate();

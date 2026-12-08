@@ -219,11 +219,11 @@ impl MarkdownWorkspace {
                         .w(px(32.))
                         .h(px(30.))
                         .p_0()
-                        .selected(self.find_open)
+                        .selected(self.find.open)
                         .tooltip(locale.text("tip_find"))
                         .child(top_icon(
                             "icons/search.svg",
-                            if self.find_open { pal.accent } else { pal.text },
+                            if self.find.open { pal.accent } else { pal.text },
                         ))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_find_bar(window, cx);

@@ -664,8 +664,8 @@ impl MarkdownWorkspace {
 
         // 构造选区、IME 组合态与查找高亮 decorations
         let mut decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>> = HashMap::new();
-        for (hit_idx, hit) in self.search_hits.iter().enumerate() {
-            let color = if hit_idx == self.current_hit {
+        for (hit_idx, hit) in self.find.hits.iter().enumerate() {
+            let color = if hit_idx == self.find.current {
                 pal.active_match_bg
             } else {
                 pal.match_bg

@@ -670,7 +670,7 @@ impl MarkdownWorkspace {
                                 cx.stop_propagation();
                             }
                         }
-                        "escape" if !this.find_open => {
+                        "escape" if !this.find.open => {
                             this.focus_active_editor(window, cx);
                             cx.stop_propagation();
                         }

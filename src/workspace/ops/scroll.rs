@@ -635,7 +635,7 @@ impl MarkdownWorkspace {
         let at_min = zoom <= EDITOR_ZOOM_MIN + 0.005;
         let at_max = zoom >= EDITOR_ZOOM_MAX - 0.005;
         let at_default = (zoom - EDITOR_ZOOM_DEFAULT).abs() < 0.005;
-        let right_offset = if self.find_open { px(416.) } else { px(18.) };
+        let right_offset = if self.find.open { px(416.) } else { px(18.) };
 
         let bar = theme::floating_panel(cx)
             .id("editor-zoom-hud")

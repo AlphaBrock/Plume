@@ -283,7 +283,7 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
-                if self.find_open {
+                if self.find.open {
                     self.close_find_panel(true, window, cx);
                     cx.stop_propagation();
                     return;

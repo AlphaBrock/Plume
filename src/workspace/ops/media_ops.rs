@@ -583,7 +583,7 @@ impl MarkdownWorkspace {
             || self.fence_menu.is_some()
             || self.editing_code_lang_id.is_some()
             || self.table_resize_block_id.is_some()
-            || self.find_open
+            || self.find.open
             || self.app_menu.is_some()
     }
 
