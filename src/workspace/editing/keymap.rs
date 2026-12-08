@@ -537,12 +537,14 @@ impl MarkdownWorkspace {
                     return;
                 }
                 "a" => {
-                    // 全选整篇文档
-                    let leaves = self.doc.ordered_leaves();
-                    if let (Some(&(_, first)), Some(&(_, last))) = (leaves.first(), leaves.last()) {
-                        let len = self.doc.leaf_rendered_text(last).len();
-                        self.place_caret(first, Caret::new(0), false);
-                        self.place_caret(last, Caret::new(len), true);
+                    if let Some((start_leaf, start_off, end_leaf, end_off)) =
+                        select_all_target(&self.doc, self.cursor_leaf, self.anchor_leaf)
+                    {
+                        self.place_caret(start_leaf, Caret::new(start_off), false);
+                        if start_leaf != end_leaf || start_off != end_off {
+                            self.place_caret(end_leaf, Caret::new(end_off), true);
+                        }
+                        cx.stop_propagation();
                         cx.notify();
                     }
                     return;
@@ -636,5 +638,80 @@ impl MarkdownWorkspace {
             _ => {}
         }
     }
+}
 
+/// 计算 WYSIWYG 模式 `Ctrl+A` 的全选起止范围：
+/// - 光标位于代码块、公式块或源码 HTML 块内（且当前非跨块选区）时，仅全选该块内部文本（与 Typora 一致，空块也安全留守块内）；
+/// - 其余普通正文块或已有跨块选区时，全选整篇文档。
+fn select_all_target(
+    doc: &RichDoc,
+    cursor_leaf: Option<LeafAddr>,
+    anchor_leaf: Option<LeafAddr>,
+) -> Option<(LeafAddr, usize, LeafAddr, usize)> {
+    let is_cross = anchor_leaf.is_some_and(|a| Some(a) != cursor_leaf);
+    if !is_cross {
+        if let Some(addr @ LeafAddr::Block(idx)) = cursor_leaf {
+            if matches!(
+                doc.blocks.get(idx),
+                Some(RichBlock::CodeBlock { .. } | RichBlock::MathBlock { .. } | RichBlock::HtmlBlock { .. })
+            ) {
+                let len = doc.leaf_rendered_text(addr).len();
+                return Some((addr, 0, addr, len));
+            }
+        }
+    }
+    let leaves = doc.ordered_leaves();
+    let (&(_, first), &(_, last)) = (leaves.first()?, leaves.last()?);
+    let len = doc.leaf_rendered_text(last).len();
+    Some((first, 0, last, len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_a_selects_only_code_block_when_caret_is_inside_code_block() {
+        let doc = RichDoc::from_markdown(
+            "Intro paragraph\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\nOutro paragraph\n",
+            None,
+        );
+        let code_idx = doc
+            .blocks
+            .iter()
+            .position(|b| matches!(b, RichBlock::CodeBlock { .. }))
+            .expect("code block present");
+        let code_addr = LeafAddr::Block(code_idx);
+        let code_len = doc.leaf_rendered_text(code_addr).len();
+        assert!(code_len > 0);
+
+        // 光标在代码块内：Ctrl+A 仅全选代码块正文
+        assert_eq!(
+            select_all_target(&doc, Some(code_addr), None),
+            Some((code_addr, 0, code_addr, code_len))
+        );
+
+        // 光标在普通段落内：Ctrl+A 全选整篇文档
+        let leaves = doc.ordered_leaves();
+        let first = leaves.first().unwrap().1;
+        let last = leaves.last().unwrap().1;
+        let last_len = doc.leaf_rendered_text(last).len();
+        assert_eq!(
+            select_all_target(&doc, Some(first), None),
+            Some((first, 0, last, last_len))
+        );
+
+        // 空代码块内同样留守块内，不误选整篇文档
+        let empty_doc = RichDoc::from_markdown("Before\n\n```\n```\n\nAfter\n", None);
+        let empty_idx = empty_doc
+            .blocks
+            .iter()
+            .position(|b| matches!(b, RichBlock::CodeBlock { .. }))
+            .expect("empty code block present");
+        let empty_addr = LeafAddr::Block(empty_idx);
+        assert_eq!(
+            select_all_target(&empty_doc, Some(empty_addr), None),
+            Some((empty_addr, 0, empty_addr, 0))
+        );
+    }
 }
