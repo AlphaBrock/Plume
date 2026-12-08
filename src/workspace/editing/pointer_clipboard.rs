@@ -108,29 +108,9 @@ impl MarkdownWorkspace {
             // 仅在移至脚注右侧（输入光标区）点击或方向键进入时展开 `[^label]` 输入态。
             self.selected_image = None;
             self.dragging = false;
-            let already_pinned = self.footnote_popover.as_ref().is_some_and(|p| {
-                p.pinned && p.leaf_key == fn_leaf_key && p.range == fn_range
-            });
-            if already_pinned {
-                self.dismiss_footnote_popover();
-            } else {
-                let is_same = self.footnote_popover.as_ref().is_some_and(|p| {
-                    p.leaf_key == fn_leaf_key && p.range == fn_range
-                });
-                self.footnote_popover_close_seq =
-                    self.footnote_popover_close_seq.wrapping_add(1);
-                if !is_same {
-                    self.footnote_popover_epoch =
-                        self.footnote_popover_epoch.wrapping_add(1);
-                }
-                self.footnote_popover = Some(FootnotePopoverState {
-                    leaf_key: fn_leaf_key,
-                    addr: fn_addr,
-                    range: fn_range,
-                    label: fn_label,
-                    pinned: true,
-                });
-            }
+            // 同一胶囊已固定就收起，否则固定显示它的浮层
+            self.footnote
+                .click_pill(fn_leaf_key, fn_addr, fn_range, fn_label);
             cx.notify();
             return;
         }

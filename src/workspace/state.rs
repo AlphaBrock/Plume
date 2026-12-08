@@ -154,8 +154,7 @@ impl MarkdownWorkspace {
             || self.table_resize_block_id.is_some()
             || self.table_resize_hover.is_some()
             || self.editing_code_lang_id.is_some()
-            || self.footnote_popover.is_some()
-            || self.hovered_footnote_pill;
+            || self.footnote.is_active();
         self.slash_menu = None;
         self.fence_menu = None;
         self.block_menu = None;
@@ -165,10 +164,7 @@ impl MarkdownWorkspace {
         self.table_resize_block_id = None;
         self.table_resize_hover = None;
         self.editing_code_lang_id = None;
-        self.footnote_popover = None;
-        self.footnote_popover_hovered = false;
-        self.footnote_popover_close_seq = self.footnote_popover_close_seq.wrapping_add(1);
-        self.hovered_footnote_pill = false;
+        self.footnote.dismiss();
         had
     }
 

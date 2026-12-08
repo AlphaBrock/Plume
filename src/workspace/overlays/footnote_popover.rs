@@ -28,16 +28,13 @@ struct ResolvedFootnoteTarget {
 impl MarkdownWorkspace {
     /// 鼠标正悬停在折叠态脚注胶囊上时返回手型指针（拇指），离开胶囊（含移至脚注右侧）立即交回输入光标。
     pub(in crate::workspace) fn footnote_hover_cursor(&self) -> Option<CursorStyle> {
-        self.hovered_footnote_pill
+        self.footnote.pill_hovered
             .then_some(CursorStyle::PointingHand)
     }
 
     /// 立即收起悬停/固定态脚注浮层并使挂起的关闭定时器失效。
     pub(in crate::workspace) fn dismiss_footnote_popover(&mut self) {
-        self.footnote_popover = None;
-        self.footnote_popover_hovered = false;
-        self.hovered_footnote_pill = false;
-        self.footnote_popover_close_seq = self.footnote_popover_close_seq.wrapping_add(1);
+        self.footnote.dismiss();
     }
 
     /// 像素级命中测试：判断窗口坐标 `pos` 是否落在某个折叠态脚注胶囊的可点击/悬停区域内。
@@ -100,50 +97,23 @@ impl MarkdownWorkspace {
             || self.command_palette.is_some();
 
         if blocked {
-            if self.hovered_footnote_pill {
-                self.hovered_footnote_pill = false;
+            if self.footnote.pill_hovered {
+                self.footnote.pill_hovered = false;
                 cx.notify();
             }
             return;
         }
 
         if let Some((leaf_key, addr, range, label)) = self.footnote_atom_hit_at(pos) {
-            let mut changed = false;
-            if !self.hovered_footnote_pill {
-                self.hovered_footnote_pill = true;
-                changed = true;
-            }
-            // 取消任何挂起的延迟关闭
-            self.footnote_popover_close_seq = self.footnote_popover_close_seq.wrapping_add(1);
-
-            let same_target = self.footnote_popover.as_ref().is_some_and(|p| {
-                p.leaf_key == leaf_key && p.range == range && p.label == label
-            });
-            if !same_target {
-                let keep_pinned = false;
-                self.footnote_popover_epoch = self.footnote_popover_epoch.wrapping_add(1);
-                self.footnote_popover = Some(FootnotePopoverState {
-                    leaf_key,
-                    addr,
-                    range,
-                    label,
-                    pinned: keep_pinned,
-                });
-                changed = true;
-            }
-            if changed {
+            // 记为悬停并取消任何挂起的延迟关闭，换了目标就弹出新的悬停浮层
+            if self.footnote.hover_pill(leaf_key, addr, range, label) {
                 cx.notify();
             }
         } else {
-            let was_hovered = self.hovered_footnote_pill;
+            let was_hovered = self.footnote.pill_hovered;
             if was_hovered {
-                self.hovered_footnote_pill = false;
-                if self
-                    .footnote_popover
-                    .as_ref()
-                    .is_some_and(|p| !p.pinned)
-                    && !self.footnote_popover_hovered
-                {
+                self.footnote.pill_hovered = false;
+                if self.footnote.unpinned_and_unhovered() {
                     self.schedule_footnote_popover_close(window, cx);
                 }
                 cx.notify();
@@ -158,16 +128,11 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
-        if self.hovered_footnote_pill {
-            self.hovered_footnote_pill = false;
+        if self.footnote.pill_hovered {
+            self.footnote.pill_hovered = false;
             changed = true;
         }
-        if self
-            .footnote_popover
-            .as_ref()
-            .is_some_and(|p| !p.pinned)
-            && !self.footnote_popover_hovered
-        {
+        if self.footnote.unpinned_and_unhovered() {
             self.schedule_footnote_popover_close(window, cx);
         }
         if changed {
@@ -176,19 +141,11 @@ impl MarkdownWorkspace {
     }
 
     fn schedule_footnote_popover_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.footnote_popover_close_seq = self.footnote_popover_close_seq.wrapping_add(1);
-        let seq = self.footnote_popover_close_seq;
+        let seq = self.footnote.bump_close_seq();
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(HOVER_CLOSE_DELAY).await;
             let _ = this.update(cx, |this, cx| {
-                if this.footnote_popover_close_seq != seq {
-                    return;
-                }
-                if this.hovered_footnote_pill || this.footnote_popover_hovered {
-                    return;
-                }
-                if this.footnote_popover.as_ref().is_some_and(|p| !p.pinned) {
-                    this.footnote_popover = None;
+                if this.footnote.close_timer_fired(seq) {
                     cx.notify();
                 }
             });
@@ -216,7 +173,7 @@ impl MarkdownWorkspace {
         let geoms = self.geometries.borrow();
 
         // 1. 悬停 / 点击固定的折叠态脚注胶囊
-        if let Some(pop) = self.footnote_popover.as_ref()
+        if let Some(pop) = self.footnote.popover.as_ref()
             && let Some(geom) = geoms.get(&pop.leaf_key)
         {
             let left_pt = geom.position_for_caret(Caret::new(pop.range.start));
@@ -234,7 +191,7 @@ impl MarkdownWorkspace {
             return Some(ResolvedFootnoteTarget {
                 label: pop.label.clone(),
                 trigger_bounds,
-                anim_key: self.footnote_popover_epoch,
+                anim_key: self.footnote.epoch,
                 is_hover_or_pin: true,
             });
         }
@@ -550,13 +507,12 @@ impl MarkdownWorkspace {
             ])
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_hover(cx.listener(move |this, hovering: &bool, window, cx| {
-                this.footnote_popover_hovered = *hovering;
+                this.footnote.popover_hovered = *hovering;
                 if *hovering {
-                    this.footnote_popover_close_seq =
-                        this.footnote_popover_close_seq.wrapping_add(1);
+                    this.footnote.bump_close_seq();
                 } else if is_hover_or_pin
-                    && !this.hovered_footnote_pill
-                    && this.footnote_popover.as_ref().is_some_and(|p| !p.pinned)
+                    && !this.footnote.pill_hovered
+                    && this.footnote.popover.as_ref().is_some_and(|p| !p.pinned)
                 {
                     this.schedule_footnote_popover_close(window, cx);
                 }
