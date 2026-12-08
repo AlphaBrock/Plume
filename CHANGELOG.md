@@ -4,6 +4,30 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.4.3] - 2026-12-08
+
+### Added
+
+- **PicGo Image Upload & Image Settings Page**: Added a dedicated Settings -> Image page with insert actions, image syntax preferences, and PicGo (app) upload with connection verification; inserted images show an optimistic local placeholder that is seamlessly replaced by the uploaded URL.
+- **Expanded Editor Settings & Proportional Zoom**: Added indent width and alignment, auto-pairing of brackets and Markdown markers, emoji autocomplete, active-block Markdown markers, copy/cut behaviors, a Windows CRLF default line ending, and typewriter centering; added proportional editor zoom via `Ctrl+Wheel` and trackpad pinch with a floating top-right HUD (+/- / Reset).
+- **Source Mode Position Sync & Unified Find**: Caret and viewport positions are now preserved in both directions when toggling WYSIWYG and Source mode; Source mode uses the floating WYSIWYG Find/Replace panel with native match highlights and gains a six-level H1–H6 visual hierarchy with richer Markdown inline/block and fenced-code syntax highlighting.
+- **Nested Code Blocks in Lists**: Typing ```` ```lang ```` + `Enter` (or picking a language from the fence menu) inside ordered, bullet, or task list items now creates a code block nested under the item while keeping ordered-list numbering.
+
+### Improved & Performance
+
+- **No More Large-Document Hangs**: Footnote definitions are indexed once per document (a 1 MB footnote-heavy file opens in ~6 s instead of >90 s); markdown-rs 1.0.0 is vendored under `vendor/markdown-1.0.0` with an indexed `EditMap`, so GFM table-heavy documents parse in linear time (5 MB: 113 s -> 2.5 s, identical AST); offscreen blocks are measured in small batches nearest the viewport first, and scrolling cost no longer grows with document size (5 MB: a saturated core -> 34–66% CPU).
+- **Far Lower Parse & Steady-State Memory**: Block structure is parsed without inline constructs and documents over 512 KB are parsed in ~256 KB chunks (5 MB parse peak 1.44 GB -> 64 MB); inline views more than a few screens from the viewport are released every 2 seconds; documents of 256 KB+ are parsed one at a time; and `[TOC]` cards with 200+ entries are virtualized. End to end, a 5 MB document is ready in 1.18 s instead of 1.52 s and settles at 152 MB instead of 271 MB private memory, and opening ten 1 MB files peaks at 361 MB instead of 811 MB.
+- **Smooth Typing in Large Source Documents**: Above 256 KB, edits shift existing highlights while restyling and re-parsing run in the background (with fenced-code highlights cached per block), and typing no longer recomputes stats and outline on every key; on a 5 MB document the UI-thread p99 stays at 4 ms while typing, and switching to WYSIWYG right after takes ~12 ms instead of a ~1.3 s synchronous parse.
+- **Footnote Popover & Developer Tooling**: Footnote pills show a pointer cursor and an arrow-pointed hover popover; added an end-to-end benchmark harness (`scripts/benchmark.ps1`, report in `docs/BENCHMARK.md`) with `PLUME_BENCH_LOG` startup milestones, complexity scaling regression tests, and a manually triggered CI workflow running clippy (`-D warnings`) and the test suite.
+
+### Fixed
+
+- Fixed update checks failing with GitHub API HTTP 403 rate limits on shared proxy/NAT IPs: releases are now resolved through github.com web endpoints first with a proper `Plume/<version>` User-Agent, falling back to api.github.com only when needed.
+- Fixed PicGo uploads hanging when the CLI launches the GUI or fills its output pipe; the placeholder is replaced only while it is still in the document, and cached clipboard images are kept until no open document or undo history can reference them.
+- Fixed multiple windows overwriting each other's settings: each window now merges only the keys it changed into the latest settings file on disk.
+- Fixed `Ctrl+A` in code, math, and HTML blocks: the first press selects the block and a second press selects the whole document.
+- Fixed Find trimming leading and trailing spaces from the search query.
+
 ## [0.4.2] - 2026-12-06
 
 ### Added
