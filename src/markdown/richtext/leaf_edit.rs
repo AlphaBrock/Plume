@@ -1,6 +1,17 @@
 //! 叶子定位、单叶子替换与输入合并、跨块选区/删除/格式化与段落块级快捷触发。
 
-use super::*;
+use std::ops::Range;
+
+use crate::markdown::blocks::Ctn;
+use crate::markdown::richtext::{
+    DocPos, HARD_BREAK, InlineFormat, RichDoc, TYPING_GROUP_PAUSE, TypingGroup,
+};
+use crate::markdown::richtext::block::{
+    LeafAddr, RichBlock, encode_block_leaf_key, encode_table_cell_key,
+};
+use crate::markdown::richtext::rich_text::RichText;
+use crate::markdown::richtext::text_util::clamp_str_boundary;
+use crate::markdown::style::AlertKind;
 
 impl RichDoc {
     /// 列出所有可编辑叶子的 `(leaf_key, LeafAddr)`，按视觉阅读顺序排列。

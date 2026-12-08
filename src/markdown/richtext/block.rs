@@ -1,6 +1,16 @@
 //! 块级节点 `RichBlock`、`LeafAddr` 与稳定 `leaf_key` 编解码、块级序列化及 `editor_host` 节点映射。
 
-use super::*;
+use gpui_kit::base::text::editor_host::{BlockNode, CodeBlock, ColumnAlign, Span, Table};
+use gpui_kit::SharedString;
+
+use crate::markdown::richtext::InlineContext;
+use crate::markdown::richtext::rich_text::RichText;
+use crate::markdown::richtext::text_util::{
+    code_lang, escape_heading_end, escape_line_start, extract_video_src, list_item_markdown,
+    quote_lines,
+};
+use crate::markdown::style::AlertKind;
+use crate::markdown::TableAlign;
 
 /// 128 位确定性内容哈希（两路独立 64 位流），块指纹与 `RichText` 源码哈希共用。
 pub(super) struct Hasher128 {

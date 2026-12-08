@@ -4,7 +4,7 @@
 //! - 直接映射到 `gpui_kit::base::text::editor_host::BlockNode`（带稳定 `leaf_key`）用于统一渲染、命中测试与光标定位
 //! - 支持实时块级与行内快捷触发、UTF-16 偏移换算（Windows 中文输入法 IME）与 100 步撤销重做
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,23 +15,11 @@ fn next_global_block_id() -> u64 {
     NEXT_BLOCK_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-use gpui_kit::base::text::editor_host::{
-    BlockNode, CodeBlock, ColumnAlign, ImageNode, InlineNode, LinkMark, Paragraph, Span, Table,
-    TextMark,
-};
-use gpui_kit::component::text::MarkdownNode;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use crate::markdown::inline::{self, ATOM_LEN, Atom, Elem, InlineView, Kind, Style, build_shared as build_inline, link_dest};
-use gpui_kit::{AbsoluteLength, DefiniteLength, SharedString, SharedUri, px};
-
+use crate::markdown::blocks::Ctn;
+use crate::markdown::inline::{Kind, Style};
 use crate::storage::fileio::FileFormat;
-use crate::markdown::blocks::{Ctn, parse_blocks};
-use crate::markdown::{
-    Block, DocStats, OutlineItem, TableAlign, is_thematic_break, leading_spaces, list_content_column,
-    parse_atx_heading, parse_fence_open,
-};
-use crate::markdown::style::{AlertKind, parse_alert_blockquote_source_with_emoji};
 
 const MAX_UNDO_STEPS: usize = 200;
 /// 连续输入停顿超过这么久，下一段输入单独算一步撤销
@@ -119,16 +107,12 @@ mod text_util;
 #[cfg(test)]
 mod tests;
 
-pub use block::{LeafAddr, RichBlock, encode_block_leaf_key, encode_table_cell_key};
+pub use block::{LeafAddr, RichBlock};
 pub use rich_text::RichText;
 pub use text_util::{
-    clamp_str_boundary, code_lang, extract_video_src, is_image_extension, is_video_extension,
+    clamp_str_boundary, code_lang, is_image_extension, is_video_extension,
     next_word_in_str, ordered_marker, prev_word_in_str, utf16_to_utf8_in, utf8_to_utf16_in,
     word_range_in,
-};
-use text_util::{
-    block_stats, escape_heading_end, escape_line_start, escape_link_text, html_attr_escape,
-    list_item_markdown, quote_lines, set_html_attr, with_prefix,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

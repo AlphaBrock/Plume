@@ -1,4 +1,9 @@
 use super::*;
+use super::text_util::extract_video_src;
+use crate::markdown::TableAlign;
+use crate::markdown::inline::Atom;
+use crate::markdown::style::AlertKind;
+use gpui_kit::base::text::editor_host::BlockNode;
 
 #[test]
 fn parses_html_img_and_markdown_img_in_tables() {

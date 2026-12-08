@@ -1,6 +1,19 @@
 //! 行内富文本 `RichText` 包装：基于 `crate::markdown::inline` 的解析缓存、光标露出与 `editor_host` 节点转换。
 
-use super::*;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
+
+use gpui_kit::{AbsoluteLength, DefiniteLength, SharedString, SharedUri, px};
+use gpui_kit::base::text::editor_host::{ImageNode, InlineNode, LinkMark, Paragraph, TextMark};
+use gpui_kit::component::text::MarkdownNode;
+
+use crate::markdown::inline::build_shared as build_inline;
+use crate::markdown::inline::{self, ATOM_LEN, Atom, Elem, InlineView, Kind, Style, link_dest};
+use crate::markdown::richtext::{InlineContext, InlineFormat};
+use crate::markdown::richtext::text_util::{
+    clamp_str_boundary, escape_link_text, next_word_in_str, prev_word_in_str, set_html_attr,
+    word_range_in,
+};
 
 /// 行内内容：以 Markdown 源码为准，显示时用 markdown-rs 解析。
 /// 光标所在的元素露出语法符号；外部用的偏移都是“显示偏移”，和 `LeafGeometry` 的字节索引一一对应。

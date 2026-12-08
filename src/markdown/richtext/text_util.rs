@@ -1,6 +1,11 @@
 //! 文本偏移换算、词边界、HTML 属性改写与 Markdown 序列化辅助工具。
 
-use super::*;
+use std::ops::Range;
+
+use crate::markdown::blocks::Ctn;
+use crate::markdown::{is_thematic_break, leading_spaces, parse_atx_heading, parse_fence_open};
+use crate::markdown::richtext::block::RichBlock;
+use crate::markdown::richtext::rich_text::RichText;
 
 /// 显示文本里的字边界、词边界、UTF-16 换算（输入法用）
 /// 一块的（字数，非空白字符数）：中日韩每字算一个词，连续字母数字算一个词。

@@ -1,6 +1,15 @@
 //! 块级插入、类型转换、列表缩进/切换、块移动/复制/删除与多行 Markdown 粘贴。
 
-use super::*;
+use std::collections::HashMap;
+use std::ops::Range;
+
+use crate::markdown::blocks::Ctn;
+use crate::markdown::richtext::block::{LeafAddr, RichBlock};
+use crate::markdown::richtext::rich_text::RichText;
+use crate::markdown::richtext::RichDoc;
+use crate::markdown::richtext::text_util::html_attr_escape;
+use crate::markdown::style::AlertKind;
+use crate::markdown::TableAlign;
 
 /// 记录某段有序列表在结构变更前的起始编号与书写风格（供变更后自动重编号）
 #[derive(Clone, Copy, Debug)]

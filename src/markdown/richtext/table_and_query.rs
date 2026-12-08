@@ -1,7 +1,16 @@
 //! 表格行列/尺寸/对齐编辑，以及大纲、统计、搜索替换、`editor_host` 节点与有序列表编号查询。
 
-use super::*;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+
+use gpui_kit::base::text::editor_host::BlockNode;
+
+use crate::markdown::blocks::Ctn;
+use crate::markdown::{DocStats, OutlineItem, TableAlign};
+use crate::markdown::richtext::block::{LeafAddr, RichBlock};
+use crate::markdown::richtext::rich_text::RichText;
+use crate::markdown::richtext::{RichDoc, SearchHit};
+use crate::markdown::richtext::text_util::block_stats;
 
 /// 仅当文本中每个字符转为小写后的 UTF-8 字节总长均与原字符一致时，小写串字节偏移才严格等于原串字节偏移。
 fn lowercase_preserves_byte_offsets(text: &str) -> bool {

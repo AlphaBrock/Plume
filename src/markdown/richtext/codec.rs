@@ -1,6 +1,21 @@
 //! 文档解析（`from_markdown`）、往返保真序列化（`emit` / `to_markdown`）、引用定义同步、露出状态与撤销重做栈。
 
-use super::*;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::markdown::{Block, leading_spaces, list_content_column};
+use crate::markdown::blocks::{Ctn, parse_blocks};
+use crate::markdown::richtext::{
+    BlockOrigin, CursorSnapshot, MAX_UNDO_STEPS, ReplacedContent, RichDoc, SourceMap, UndoSnapshot,
+    next_global_block_id,
+};
+use crate::markdown::richtext::block::{LeafAddr, RichBlock};
+use crate::markdown::richtext::rich_text::RichText;
+use crate::markdown::richtext::text_util::{clamp_str_boundary, with_prefix};
+use crate::markdown::style::parse_alert_blockquote_source_with_emoji;
+use crate::storage::fileio::FileFormat;
 
 /// 新写出的嵌套列表每层缩进的空格数
 pub(super) const LIST_INDENT: usize = 4;
