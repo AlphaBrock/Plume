@@ -468,13 +468,18 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
-    /// 同步输入 ```` ``` ```` 后的语言下拉匹配状态（仅普通段落行首 ```` ``` ```` 触发）。
+    /// 同步输入 ```` ``` ```` 后的语言下拉匹配状态（普通段落或列表项行首 ```` ``` ```` 触发）。
     pub(in crate::workspace) fn sync_fence_menu(&mut self, addr: LeafAddr, caret: usize) {
         let LeafAddr::Block(idx) = addr else {
             self.fence_menu = None;
             return;
         };
-        if !matches!(self.doc.blocks.get(idx), Some(RichBlock::Paragraph { .. })) {
+        if !self
+            .doc
+            .blocks
+            .get(idx)
+            .is_some_and(|b| matches!(b, RichBlock::Paragraph { .. }) || b.is_list_item())
+        {
             self.fence_menu = None;
             return;
         }
@@ -529,12 +534,8 @@ impl MarkdownWorkspace {
         self.doc.push_undo();
         let id = self.doc.blocks[idx].id();
         let is_mmd = lang_token.eq_ignore_ascii_case("mermaid");
-        self.doc.blocks[idx] = RichBlock::CodeBlock {
-            id,
-            lang: lang_token,
-            code: String::new(),
-        };
-        self.doc.dirty = true;
+        // 段落原地变代码块；列表项里的挂到同层上一项下面
+        self.doc.fence_into_code_block(idx, lang_token);
         if is_mmd {
             self.editing_mermaid_id = Some(id);
             self.with_sync_suppressed(|this| {

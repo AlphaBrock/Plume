@@ -565,6 +565,64 @@ impl RichDoc {
         Some(LeafAddr::Block(next))
     }
 
+    /// 段落或列表项里写了 ```` ```lang ```` 要插代码块时，把这一块原地换成空代码块（不记撤销，调用方负责）。
+    ///
+    /// 列表项里输入时，代码块挂到同一层的上一项下面（成为那一项的续行子块，保存为缩进的围栏代码），
+    /// 而不是留下一个只装着代码的空项；前面没有可挂的同层项（列表第一项）时，换成列表外同一层容器里的代码块。
+    /// 有序列表随后重排编号。不是段落/列表项时返回 false。
+    pub fn fence_into_code_block(&mut self, index: usize, lang: String) -> bool {
+        let Some(block) = self.blocks.get(index) else {
+            return false;
+        };
+        let list_level = block.list_indent();
+        if list_level.is_none() && !matches!(block, RichBlock::Paragraph { .. }) {
+            return false;
+        }
+        let id = block.id();
+        let meta = list_level.map(|_| self.ordered_run_meta());
+        let scope = self.nest_of(index).to_vec();
+        let attach = list_level.filter(|&level| self.has_list_item_above(index, &scope, level));
+        self.blocks[index] = RichBlock::CodeBlock {
+            id,
+            lang,
+            code: String::new(),
+        };
+        if let Some(level) = attach {
+            let mut path = scope;
+            path.push(Ctn::Item(level));
+            self.nest.insert(id, path);
+        }
+        if let Some(meta) = meta {
+            self.restore_ordered_runs(&meta);
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// `index` 上方是否有同一层（容器路径 `scope`、缩进 `level`）的列表项可以挂续行子块：
+    /// 往上跳过更深的子项和已经挂在别的项下的内容，碰到同层项为是，碰到别的块为否。
+    fn has_list_item_above(&self, index: usize, scope: &[Ctn], level: u8) -> bool {
+        for k in (0..index).rev() {
+            let path = self.nest_of(k);
+            if path.len() > scope.len() && path.starts_with(scope) {
+                // 某个项的续行内容：挂在同层项下就说明同层项就在上面
+                if path[scope.len()] == Ctn::Item(level) {
+                    return true;
+                }
+                continue;
+            }
+            if path != scope {
+                return false;
+            }
+            match self.blocks[k].list_indent() {
+                Some(l) if l == level => return true,
+                Some(l) if l > level => continue,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// 回车拆块：
     /// - H1–H6 标题在最左侧（`left_rt` 为空）按回车时，原行变为不带标题样式的普通空段落，
     ///   标题样式与内容整体下移到新行，光标落在新行（标题行）开头。

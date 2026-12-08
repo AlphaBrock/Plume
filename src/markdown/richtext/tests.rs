@@ -769,3 +769,57 @@ fn search_keeps_leading_and_trailing_spaces_in_the_query() {
     assert_eq!(doc.search(" ab ").len(), 1);
     assert!(doc.search("").is_empty());
 }
+
+
+/// 列表项里写 ```lang 回车：代码块挂到同层上一项下，保存再读回来结构不变
+#[test]
+fn fence_in_list_item_becomes_code_block_under_previous_item() {
+    fn convert(src: &str, idx: usize, lang: &str, code: &str) -> (RichDoc, String) {
+        let mut doc = RichDoc::from_markdown(src, None);
+        assert!(doc.fence_into_code_block(idx, lang.to_string()), "{src:?}");
+        if let RichBlock::CodeBlock { code: c, .. } = &mut doc.blocks[idx] {
+            *c = code.to_string();
+        }
+        let md = doc.to_markdown();
+        (doc, md)
+    }
+    let shape = |doc: &RichDoc| -> Vec<String> {
+        (0..doc.blocks.len())
+            .map(|i| {
+                let kind = match &doc.blocks[i] {
+                    RichBlock::CodeBlock { lang, code, .. } => format!("code({lang}:{code})"),
+                    RichBlock::OrderedListItem { indent, number, content, .. } => {
+                        format!("ol{indent}#{number}({})", content.rendered_text())
+                    }
+                    RichBlock::BulletListItem { indent, content, .. } => {
+                        format!("ul{indent}({})", content.rendered_text())
+                    }
+                    RichBlock::Paragraph { content, .. } => format!("p({})", content.rendered_text()),
+                    other => format!("{other:?}"),
+                };
+                format!("{kind}{:?}", doc.nest_of(i))
+            })
+            .collect()
+    };
+
+    // 有序列表：第二项换成挂在第一项下的代码块，第三项编号顺延成 2
+    // 编辑器里那一项的文字就是 ```rust（这里用占位文字起手：真写进 Markdown 的话未闭合围栏会吞掉后面的项）
+    let (doc, md) = convert("1. a\n2. x\n3. c\n", 1, "rust", "let x = 1;");
+    assert_eq!(shape(&doc), ["ol0#1(a)[]", "code(rust:let x = 1;)[Item(0)]", "ol0#2(c)[]"]);
+    assert_eq!(shape(&RichDoc::from_markdown(&md, None)), shape(&doc), "{md:?}");
+
+    // 无序子列表：挂到同层的 b 下
+    let (doc, md) = convert("- a\n  - b\n  - x\n- d\n", 2, "", "y");
+    assert_eq!(shape(&RichDoc::from_markdown(&md, None)), shape(&doc), "{md:?}");
+    assert!(matches!(doc.blocks[2], RichBlock::CodeBlock { .. }));
+    assert_eq!(doc.nest_of(2), [Ctn::Item(1)]);
+
+    // 列表第一项前面没有可挂的项：变成列表外的代码块
+    let (doc, md) = convert("- x\n- b\n", 0, "", "z");
+    assert!(doc.nest_of(0).is_empty());
+    assert_eq!(shape(&RichDoc::from_markdown(&md, None)), shape(&doc), "{md:?}");
+
+    // 普通段落照旧原地变代码块
+    let (doc, _) = convert("text\n\nfoo\n", 1, "py", "");
+    assert!(matches!(doc.blocks[1], RichBlock::CodeBlock { .. }));
+}

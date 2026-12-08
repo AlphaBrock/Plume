@@ -145,34 +145,38 @@ impl MarkdownWorkspace {
                     cx.notify();
                     return;
                 }
-                if let Some(lang) = trimmed.strip_prefix("```")
-                    && !lang.contains('`')
-                {
-                    self.doc.push_undo();
-                    let id = self.doc.blocks[idx].id();
-                    let lang_s = lang.trim().to_string();
-                    let is_mmd = lang_s.eq_ignore_ascii_case("mermaid");
-                    self.doc.blocks[idx] = RichBlock::CodeBlock {
-                        id,
-                        lang: lang_s,
-                        code: String::new(),
-                    };
-                    self.doc.dirty = true;
-                    if is_mmd {
-                        self.editing_mermaid_id = Some(id);
-                        self.with_sync_suppressed(|this| {
-                            this.mermaid_input.update(cx, |s, cx| {
-                                s.set_value("", window, cx);
-                                s.focus(window, cx);
-                            });
+            }
+            // 段落或列表项里 ```lang 回车：插代码块（列表项里挂到同层上一项下面）
+            let fence_lang = self
+                .doc
+                .blocks
+                .get(idx)
+                .filter(|b| matches!(b, RichBlock::Paragraph { .. }) || b.is_list_item())
+                .and_then(RichBlock::rich_text)
+                .and_then(|rt| {
+                    let plain = rt.rendered_text();
+                    let lang = plain.trim().strip_prefix("```")?;
+                    (!lang.contains('`')).then(|| lang.trim().to_string())
+                });
+            if let Some(lang_s) = fence_lang {
+                self.doc.push_undo();
+                let id = self.doc.blocks[idx].id();
+                let is_mmd = lang_s.eq_ignore_ascii_case("mermaid");
+                self.doc.fence_into_code_block(idx, lang_s);
+                if is_mmd {
+                    self.editing_mermaid_id = Some(id);
+                    self.with_sync_suppressed(|this| {
+                        this.mermaid_input.update(cx, |s, cx| {
+                            s.set_value("", window, cx);
+                            s.focus(window, cx);
                         });
-                    } else {
-                        self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
-                    }
-                    self.schedule_caret_reveal(window, cx);
-                    cx.notify();
-                    return;
+                    });
+                } else {
+                    self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
                 }
+                self.schedule_caret_reveal(window, cx);
+                cx.notify();
+                return;
             }
         }
 
