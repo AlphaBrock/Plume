@@ -345,11 +345,147 @@ fn strip_outer(line: &str, n: usize) -> String {
     strip_cont_line(line, n).to_string()
 }
 
-/// 解析整篇（已统一为 LF）
+/// 只切块用的解析选项：在 [`block_options`] 基础上关掉纯行内构造。
+///
+/// 压平成叶子块只用到行内内容首尾子节点的源码位置（行内内容由编辑器另外按叶子解析），
+/// 而 CommonMark/GFM 的块结构先于行内确定、不受行内构造影响，所以关掉它们切出的块完全一样；
+/// 省掉的是整篇文档的行内事件与语法树（5MB 文档解析峰值原先约 1.4GB）。
+/// 仍保留：字符转义/实体（代码块信息串等“字符串”内容要解码）、任务列表勾选框（列表项要用）。
+pub fn block_structure_options() -> ParseOptions {
+    let mut opts = block_options();
+    let c = &mut opts.constructs;
+    c.attention = false;
+    c.autolink = false;
+    c.code_text = false;
+    c.gfm_autolink_literal = false;
+    c.gfm_label_start_footnote = false;
+    c.gfm_strikethrough = false;
+    c.hard_break_escape = false;
+    c.hard_break_trailing = false;
+    c.html_text = false;
+    c.label_start_image = false;
+    c.label_start_link = false;
+    c.label_end = false;
+    c.math_text = false;
+    opts
+}
+
+/// 超过这么大的文档分段解析（见 [`parse_blocks`]）
+const PARSE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// 解析整篇（已统一为 LF）。
+///
+/// markdown-rs 一次解析的事件与语法树大约是原文的 150 倍，5MB 文档一次解析峰值近 1GB，
+/// 所以长文档在“空行后顶格的 ATX 标题”处切成约 256KB 的段分别解析再拼起来：
+/// 标题不能续接任何前面的结构，空行后顶格的行也会结束列表、引用、脚注定义与缩进代码，
+/// 唯一能跨过去的是没闭合的围栏代码、`$$` 公式和 `<pre>`/注释等 HTML 块——它们会一直吞到段尾，
+/// 所以段里最后一个顶层节点只要越过段末的空行，就放弃这个切点、并到下一个切点再解析。
+/// YAML/TOML 前言里可能有 `# 注释` 和空行，前言结束前不切。
 pub fn parse_blocks(src: &str) -> Vec<Parsed> {
-    let Ok(root) = to_mdast(src, &block_options()) else {
-        return Vec::new();
+    parse_blocks_chunked(src, PARSE_CHUNK_BYTES)
+}
+
+pub(crate) fn parse_blocks_chunked(src: &str, chunk_bytes: usize) -> Vec<Parsed> {
+    if src.len() <= chunk_bytes.saturating_mul(2) {
+        return parse_blocks_with(src, &block_structure_options());
+    }
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(src.match_indices('\n').map(|(i, _)| i + 1))
+        .filter(|&i| i < src.len())
+        .collect();
+    let line = |k: usize| {
+        let end = line_starts.get(k + 1).map_or(src.len(), |&n| n - 1);
+        &src[line_starts[k]..end]
     };
+    let first_allowed = frontmatter_end_line(src, &line_starts, &line);
+    let candidates: Vec<usize> = (first_allowed.max(1)..line_starts.len())
+        .filter(|&k| is_atx_heading_line(line(k)) && line(k - 1).trim().is_empty())
+        .collect();
+
+    let mut opts = block_structure_options();
+    let mut out = Vec::new();
+    let mut start_line = 0usize;
+    let mut next = 0usize;
+    loop {
+        let start_off = line_starts[start_line];
+        // 下一个至少隔开 min_len 的切点。被拒（段尾有没闭合的结构）就把 min_len 翻倍再找更远的切点，
+        // 这样哪怕前面有个永不闭合的围栏，重复解析的总量也只是几何级数（与全文同阶），不会退化成平方
+        let mut min_len = chunk_bytes;
+        let mut accepted = None;
+        while let Some(&l) = candidates.get(next) {
+            next += 1;
+            if line_starts[l] < start_off + min_len {
+                continue;
+            }
+            let chunk = &src[start_off..line_starts[l]];
+            let Ok(root) = to_mdast(chunk, &opts) else { break };
+            // 切点前一行是空行，段尾至少是“最后一行内容的换行 + 空行”；节点范围可以含自己那行的换行，
+            // 再往后就是吞进了空行（没闭合的围栏代码等会一直吞到段尾）
+            let trimmed = chunk.trim_end().len();
+            let content_end = chunk[trimmed..].find('\n').map_or(chunk.len(), |i| trimmed + i + 1);
+            let swallows_gap = root
+                .children()
+                .into_iter()
+                .flatten()
+                .any(|n| span(n).is_some_and(|r| r.end > content_end));
+            if !swallows_gap {
+                accepted = Some((l, root));
+                break;
+            }
+            min_len = min_len.saturating_mul(2);
+        }
+        match accepted {
+            Some((l, root)) => {
+                append_walked(&mut out, &src[start_off..line_starts[l]], &root, start_line);
+                start_line = l;
+            }
+            None => {
+                let rest = &src[start_off..];
+                if let Ok(root) = to_mdast(rest, &opts) {
+                    append_walked(&mut out, rest, &root, start_line);
+                }
+                return out;
+            }
+        }
+        // 前言只可能在全文开头
+        opts.constructs.frontmatter = false;
+    }
+}
+
+/// 顶格的 ATX 标题行：1~6 个 `#` 后接空白或行尾
+fn is_atx_heading_line(line: &str) -> bool {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes) && matches!(line.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
+}
+
+/// 开头是 `---`/`+++` 前言时，第一个可切的行号（闭合行之后）；没有前言为 0
+fn frontmatter_end_line<'s>(src: &str, line_starts: &[usize], line: &impl Fn(usize) -> &'s str) -> usize {
+    let fence = match line(0).trim_end() {
+        "---" if src.starts_with("---") => "---",
+        "+++" if src.starts_with("+++") => "+++",
+        _ => return 0,
+    };
+    (1..line_starts.len())
+        .find(|&k| line(k).trim_end() == fence)
+        .map_or(0, |k| k + 1)
+}
+
+/// 把一段的解析结果压平，行号挪回全文坐标后接上
+fn append_walked(out: &mut Vec<Parsed>, chunk: &str, root: &Node, line_offset: usize) {
+    for mut p in walk_root(chunk, root) {
+        p.lines = p.lines.start + line_offset..p.lines.end + line_offset;
+        out.push(p);
+    }
+}
+
+pub(crate) fn parse_blocks_with(src: &str, opts: &ParseOptions) -> Vec<Parsed> {
+    match to_mdast(src, opts) {
+        Ok(root) => walk_root(src, &root),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn walk_root(src: &str, root: &Node) -> Vec<Parsed> {
     let mut w = Walker {
         src,
         lines: src.split('\n').collect(),
@@ -440,5 +576,50 @@ mod tests {
         let p = parse_blocks("3) x\n4) y\n");
         assert!(matches!(&p[0].block, Block::OrderedListItem { number: 3, .. }));
         assert!(matches!(&p[1].block, Block::OrderedListItem { number: 4, .. }));
+    }
+
+    fn debug_blocks(parsed: &[Parsed]) -> Vec<String> {
+        parsed.iter().map(|p| format!("{p:?}")).collect()
+    }
+
+    /// 分段解析（这里故意用极小的段，几乎每个标题都是候选切点）必须与整篇一次解析逐块一致，
+    /// 包括围栏代码 / `$$` / `<pre>` / 注释里夹着“空行 + 顶格 # 行”、前言里的 `# 注释`、列表与引用跨标题等情况。
+    #[test]
+    fn chunked_parse_matches_whole_document_parse() {
+        let doc = concat!(
+            "---\ntitle: x\n\n# yaml comment\n---\n\n",
+            "# A\n\npara *em* [link](u) `code`\n\n",
+            "```bash\necho hi\n\n# not a heading\n\n## still code\n```\n\n",
+            "# B\n\n$$\nx\n\n# tex comment\n$$\n\n",
+            "# C\n\n<pre>\nline\n\n# inside pre\n</pre>\n\n",
+            "# D\n\n<!--\ncomment\n\n# inside comment\n-->\n\n",
+            "# E\n\n1. one\n1. two\n\n# F\n\n1. three\n\n",
+            "> quote\n> more\n\n# G\n\n- [x] task\n  continued\n\n",
+            "[^1]: note\n    indented continuation\n\n# H\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n",
+            "~~~\nunclosed tilde fence\n\n# swallowed\n\n# also swallowed\n",
+        );
+        let whole = debug_blocks(&parse_blocks_with(doc, &block_structure_options()));
+        for chunk in [1, 8, 32, 64, 128] {
+            let chunked = debug_blocks(&parse_blocks_chunked(doc, chunk));
+            assert_eq!(chunked, whole, "chunk size {chunk}");
+        }
+        // 只切块的选项与完整行内解析切出的块一致
+        let full = debug_blocks(&parse_blocks_with(doc, &block_options()));
+        assert_eq!(whole, full);
+    }
+
+    /// 开头就有个永不闭合的围栏时每个切点都会被拒：结果仍与整篇一致，且重复解析按几何级数增长
+    /// （按旧的逐个切点重试，这里要解析约 2000 次越来越长的前缀）
+    #[test]
+    fn chunked_parse_with_unclosed_fence_stays_linear_and_correct() {
+        let mut doc = String::from("```\nnever closed\n\n");
+        for i in 0..2000 {
+            doc.push_str(&format!("# heading {i}\n\nbody {i}\n\n"));
+        }
+        let whole = debug_blocks(&parse_blocks_with(&doc, &block_structure_options()));
+        let started = std::time::Instant::now();
+        let chunked = debug_blocks(&parse_blocks_chunked(&doc, 64));
+        assert_eq!(chunked, whole);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 }

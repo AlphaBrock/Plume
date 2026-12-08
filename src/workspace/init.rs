@@ -610,6 +610,7 @@ impl MarkdownWorkspace {
                             platform::compact_process_heap();
                         }
                         ws.autosave_recovery(cx);
+                        ws.release_offscreen_inline_views();
                     })
                     .is_err()
                 {

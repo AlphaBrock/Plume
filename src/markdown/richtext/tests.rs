@@ -736,3 +736,26 @@ fn footnote_ref_index_matches_per_label_scan() {
     assert_eq!(index.get("a").map(Vec::len), Some(2));
     assert!(!index.contains_key("missing"));
 }
+
+#[test]
+fn released_inline_views_rebuild_on_demand_and_keep_window() {
+    let mut doc = RichDoc::from_markdown("# T\n\nA **b** c\n\n| x | *y* |\n| --- | --- |\n| 1 | 2 |\n\nTail [l](u)\n", None);
+    let before: Vec<String> = doc
+        .ordered_leaves()
+        .iter()
+        .map(|(_, addr)| doc.leaf_rich_text(*addr).unwrap().rendered_text())
+        .collect();
+    // 保留第 0 块，其余（段落、表格 4 格、尾段）都已建过解析结果
+    assert_eq!(doc.release_inline_views(|i| i == 0), 6);
+    assert_eq!(doc.release_inline_views(|_| false), 1);
+    assert_eq!(doc.release_inline_views(|_| false), 0);
+    let after: Vec<String> = doc
+        .ordered_leaves()
+        .iter()
+        .map(|(_, addr)| doc.leaf_rich_text(*addr).unwrap().rendered_text())
+        .collect();
+    assert_eq!(before, after);
+    // 记撤销快照（快照副本不带解析结果）不影响正文的解析缓存
+    doc.push_undo();
+    assert_eq!(doc.release_inline_views(|_| false), 7);
+}

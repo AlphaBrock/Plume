@@ -134,6 +134,12 @@ impl RichText {
         self.touch();
     }
 
+    /// 丢掉缓存的行内解析结果（用到时再按源码重建），返回原来是否有缓存。
+    /// 离屏块的解析结果占内存不小（每段约 2KB），只在可见附近保留。
+    pub(crate) fn release_view(&mut self) -> bool {
+        self.view.take().is_some()
+    }
+
     /// 只由源码决定的派生信息（按源码变化失效的缓存）
     pub(crate) fn facts(&self) -> &TextFacts {
         self.facts.get_or_init(|| TextFacts::compute(&self.src))

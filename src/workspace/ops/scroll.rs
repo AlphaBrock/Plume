@@ -434,6 +434,45 @@ impl MarkdownWorkspace {
             .or_else(|| heading_indices.first().copied())
     }
 
+    /// 释放离视口较远的块缓存的行内解析结果（每 2 秒由后台计时器调用）。
+    ///
+    /// 解析结果在块渲染或首测时建起，之后一直挂在文本上：大文档后台测完高度后等于整篇都解析过一遍
+    /// （5MB 文档约 150MB）。只保留视口上下几屏、光标与选区锚点附近的，其余用到时再按源码重建
+    /// （约 20µs/段）。释放得多时顺带让系统堆归还空闲页。
+    pub(in crate::workspace) fn release_offscreen_inline_views(&mut self) {
+        const MIN_BLOCKS: usize = 300;
+        let total = self.doc.blocks.len();
+        if total < MIN_BLOCKS {
+            return;
+        }
+        let window = if self.mode == EditorViewMode::Wysiwyg {
+            let tops = self.block_tops.borrow();
+            if tops.len() != total + 1 {
+                return;
+            }
+            let view_h = f32::from(self.scroll_handle.bounds().size.height).max(600.0);
+            let scroll_top = -f32::from(self.scroll_handle.offset().y);
+            let (lo, hi) = (scroll_top - view_h * 3.0, scroll_top + view_h * 4.0);
+            let start = tops[1..].partition_point(|&bottom| bottom < lo);
+            let end = tops[..total].partition_point(|&top| top <= hi);
+            start..end
+        } else {
+            0..0
+        };
+        let cur = self.current_block_index();
+        let anchor = self.anchor_leaf.map(LeafAddr::block_index);
+        let released = self.doc.release_inline_views(|i| {
+            window.contains(&i)
+                || i.abs_diff(cur) <= 2
+                || anchor.is_some_and(|a| i.abs_diff(a) <= 2)
+        });
+        #[cfg(windows)]
+        if released >= 2000 {
+            platform::compact_process_heap();
+        }
+        let _ = released;
+    }
+
     /// Ctrl + 滚轮等比缩放编辑器内容（在捕获阶段调用，不触发页面滚动）。
     pub(in crate::workspace) fn handle_editor_ctrl_wheel(
         &mut self,

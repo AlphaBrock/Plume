@@ -5,6 +5,13 @@ use super::*;
 /// 新写出的嵌套列表每层缩进的空格数
 pub(super) const LIST_INDENT: usize = 4;
 
+/// 撤销快照里的块副本：不带行内解析缓存，免得快照一直攥着整篇文档的解析结果（撤销恢复后用到时再建）
+fn snapshot_block(block: &RichBlock) -> Arc<RichBlock> {
+    let mut copy = block.clone();
+    copy.release_inline_views();
+    Arc::new(copy)
+}
+
 impl RichDoc {
     pub fn alloc_id(&mut self) -> u64 {
         next_global_block_id()
@@ -762,10 +769,10 @@ impl RichDoc {
                             return Arc::clone(prev_arc);
                         }
                     }
-                    Arc::new(cur.clone())
+                    snapshot_block(cur)
                 })
                 .collect(),
-            None => self.blocks.iter().cloned().map(Arc::new).collect(),
+            None => self.blocks.iter().map(snapshot_block).collect(),
         };
         let nest = match reference {
             Some(prev) if *prev.nest == self.nest => Arc::clone(&prev.nest),

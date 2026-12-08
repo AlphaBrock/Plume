@@ -170,6 +170,16 @@ impl RichDoc {
         out
     }
 
+    /// 丢掉 `keep` 以外各块缓存的行内解析结果（不算修改，不动版本号），返回丢掉了几份
+    pub fn release_inline_views(&mut self, keep: impl Fn(usize) -> bool) -> usize {
+        self.blocks
+            .iter_mut()
+            .enumerate()
+            .filter(|(idx, _)| !keep(*idx))
+            .map(|(_, b)| b.release_inline_views())
+            .sum()
+    }
+
     /// 一次遍历建出全文脚注引用索引：ASCII 小写标签 → 引用它的叶子（文档顺序，每个叶子只记一次）。
     /// 与逐个标签全文扫描的结果一致，但只扫一遍全文。
     pub fn footnote_ref_index(&self) -> HashMap<String, Vec<LeafAddr>> {

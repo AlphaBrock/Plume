@@ -470,6 +470,20 @@ impl RichBlock {
         }
     }
 
+    /// 丢掉块内各段文本缓存的行内解析结果（用到时再按源码重建），返回丢掉了几份
+    pub(crate) fn release_inline_views(&mut self) -> usize {
+        match self {
+            Self::Table { headers, rows, .. } => headers
+                .iter_mut()
+                .chain(rows.iter_mut().flatten())
+                .map(|cell| usize::from(cell.release_view()))
+                .sum(),
+            other => other
+                .rich_text_mut()
+                .map_or(0, |rt| usize::from(rt.release_view())),
+        }
+    }
+
     /// 单独生成这一块的 Markdown（复制块时用）；列表项按每级两个空格缩进。
     pub fn to_markdown(&self) -> String {
         let leading = self.list_indent().map_or(0, |level| usize::from(level) * super::codec::LIST_INDENT);
