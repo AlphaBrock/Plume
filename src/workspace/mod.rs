@@ -24,65 +24,48 @@ use chrome::menu;
 use ops::{block_drag, table_ui};
 use substates::{
     DocViewCache, FindState, FootnoteHoverState, HomeSettingsState, OverlayState, SourceModeState,
-    ZoomState, memo,
+    ZoomState,
 };
 use tabs::{DocTab, PendingClose};
-use types::*;
+use types::{
+    EditorViewMode, FORMAT_BAR_HEIGHT, OverlayKind, ResizeAnchor, SidebarTab, UploadCleanup,
+    ViewportAnchor,
+};
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui_kit::base::text::editor_host::Caret;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::command::{CommandItem, CommandState};
+use gpui_kit::component::command::CommandState;
 use gpui_kit::component::input::{
-    Editor, EditorState, Escape as InputEscape, GutterStyle, InputEvent, InputState,
-    Replace as InputReplace, Search as InputSearch, TextareaState,
+    Editor, EditorState, Escape as InputEscape, GutterStyle, InputState, Replace as InputReplace,
+    Search as InputSearch, TextareaState,
 };
 use gpui_kit::component::notification::Notification;
-
 use gpui_kit::component::tree::TreeState;
-use gpui_kit::component::{ActiveTheme, Icon, TitleBar, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{TitleBar, WindowExt, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, ExternalPaths,
-    FocusHandle, Focusable, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseMoveEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent, ScrollHandle,
-    Styled, Subscription, UniformListScrollHandle, WeakEntity, Window, WindowAppearance,
-    WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, size, transparent_black,
+    AnyElement, App, Bounds, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, Focusable,
+    Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
+    ParentElement, PinchEvent, Pixels, Render, ScrollEvent, ScrollHandle, Styled, Subscription,
+    UniformListScrollHandle, WeakEntity, Window, WindowBounds, WindowOptions, canvas, div, point,
+    prelude::*, px, size, transparent_black,
 };
 
 use crate::Shell;
-use crate::markdown::{
-    blocks::Ctn,
-    emoji,
-    richtext::{
-        LeafAddr, RichBlock, RichDoc, RichText, utf8_to_utf16_in, utf16_to_utf8_in,
-    },
-    style::AlertKind,
-};
-use crate::media::{
-    image_cache,
-    mermaid_engine,
-    video_player,
-};
+use crate::markdown::richtext::{LeafAddr, RichDoc};
+use crate::media::{image_cache, mermaid_engine};
 use crate::platform;
 use crate::storage::{
-    self, RecoveryData, WorkspacePrefs,
-    fileio::{self, FileFormat},
-    fs_watch::WorkspaceWatcher,
-    home,
-    sidebar::{self, FileEntry, scan_tree_nodes, tree_nodes_to_items},
+    self, RecoveryData, WorkspacePrefs, fileio::FileFormat, fs_watch::WorkspaceWatcher,
+    sidebar::FileEntry,
 };
-use crate::ui::{
-    i18n::Locale,
-    motion,
-    theme,
-};
+use crate::ui::{i18n::Locale, motion, theme};
 
 pub struct ActiveWorkspace(pub Option<WeakEntity<MarkdownWorkspace>>);
 impl Global for ActiveWorkspace {}

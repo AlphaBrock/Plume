@@ -1,6 +1,20 @@
 //! 工作区内部枚举、浮层状态结构、斜杠菜单目录表与通用度量/格式化辅助函数。
 
-use super::*;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui_kit::component::button::Button;
+use gpui_kit::component::command::CommandItem;
+use gpui_kit::component::Icon;
+use gpui_kit::{Pixels, Point, Styled, px};
+
+use crate::markdown::blocks::Ctn;
+use crate::markdown::richtext::{
+    LeafAddr, RichBlock, RichDoc, RichText, utf16_to_utf8_in, utf8_to_utf16_in,
+};
+use crate::markdown::style::AlertKind;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarTab {

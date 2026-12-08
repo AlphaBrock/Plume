@@ -1,6 +1,36 @@
 //! 工作区初始化：构建输入框与订阅、恢复上次会话与崩溃恢复数据、启动后台刷新与温和光标闪烁。
 
-use super::*;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::command::CommandState;
+use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
+use gpui_kit::component::tree::TreeState;
+use gpui_kit::{Context, ScrollHandle, UniformListScrollHandle, Window};
+use gpui_kit::prelude::*;
+
+use crate::markdown::emoji;
+use crate::markdown::richtext::{LeafAddr, RichBlock, RichDoc, RichText};
+use crate::media::image_cache;
+use crate::Shell;
+#[cfg(windows)]
+use crate::platform;
+use crate::storage::fs_watch::WorkspaceWatcher;
+use crate::storage::{self, fileio};
+use crate::storage::sidebar::{self, FileEntry};
+use crate::ui::{motion, theme};
+use crate::workspace::chrome::menu;
+use crate::workspace::{MarkdownWorkspace, recovered_doc};
+use crate::workspace::substates::{
+    DocViewCache, FindState, FootnoteHoverState, HomeSettingsState, OverlayState, SourceModeState,
+    ZoomState,
+};
+use crate::workspace::tabs::{self, DocTab};
+use crate::workspace::types::{EditorViewMode, FORMAT_BAR_HEIGHT, HomeTab, SidebarTab};
 
 impl MarkdownWorkspace {
     pub(super) fn new(

@@ -5,7 +5,27 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::*;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use gpui_kit::{App, Context, ParentElement, Pixels, Point, Styled, Window, WindowBounds, point, px};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::{ActiveTheme, WindowExt, h_flex};
+use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::notification::Notification;
+
+use crate::markdown::richtext::{LeafAddr, RichBlock, RichDoc};
+use crate::media::{image_cache, mermaid_engine, video_player};
+use crate::platform;
+use crate::storage::fileio::{self, FileFormat};
+use crate::storage::{self, RecoveryData, sidebar};
+use crate::ui::i18n::Locale;
+use crate::workspace::{MarkdownWorkspace, content_hash, recovered_doc};
+use crate::workspace::types::{
+    EditorViewMode, MeasureCache, SettingsPage, SidebarTab, action_button,
+};
 
 /// 后台非活动且无未保存改动的已加载文件标签上限：超出时将最久未访问的干净标签退回延迟加载态，释放其 AST 与排版测量缓存。
 const MAX_LOADED_BG_TABS: usize = 8;

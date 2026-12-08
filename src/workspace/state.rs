@@ -1,6 +1,26 @@
 //! 工作区状态协调、恢复持久化、瞬态浮层关闭、剪贴板轻提示与文档派生缓存。
 
-use super::*;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::{App, ClipboardItem, Context, Window, WindowAppearance};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::WindowExt;
+use gpui_kit::prelude::*;
+
+use crate::markdown::richtext::{RichBlock, RichDoc};
+use crate::{Shell, platform};
+use crate::storage::{self, RecoveryData, home};
+use crate::storage::sidebar::{self, scan_tree_nodes, tree_nodes_to_items};
+use crate::ui::i18n::Locale;
+use crate::ui::theme;
+use crate::workspace::{FootnoteRefIndex, MarkdownWorkspace, content_hash, editor_view, tabs};
+use crate::workspace::substates::memo;
+use crate::workspace::types::{
+    DocBlockIndex, EditorViewMode, FORMAT_BAR_HEIGHT, HomeTab, SettingsPage, SidebarTab,
+};
 
 impl MarkdownWorkspace {
     /// 系统切换深浅色时：跟随系统外观更新深浅主题，并推迟重设 MicaAlt 的 DWM 深浅框架。
