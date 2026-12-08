@@ -1855,6 +1855,67 @@ mod virtual_tests {
         assert_eq!(cache.plan.as_ref().map(|m| m.tops.clone()), tops_before);
     }
 
+    /// 复杂度回归：首次规划（打开文档）随块数线性增长，滚动帧不能退化成每帧重扫全文再叠加别的开销。
+    /// 默认忽略，`cargo test --release -- --ignored scaling_ --test-threads=1` 单独跑。
+    #[test]
+    #[ignore]
+    fn scaling_plan_virtual_blocks_cold_open_and_scroll() {
+        use crate::tests::scaling_tests::{assert_scales_linearly, best_of};
+        let make = |sections: usize| {
+            let mut md = String::new();
+            for i in 0..sections {
+                md.push_str(&format!("## H{i}\n\nParagraph {i} **b** [l](u).\n\n- item {i}\n\n"));
+            }
+            RichDoc::from_markdown(&md, None)
+        };
+        let env = (1000, 15.5f32.to_bits(), false, 1.0f32.to_bits());
+        let plan = |doc: &RichDoc, cache: &mut MeasureCache, top: f32| {
+            let _ = plan_virtual_blocks(doc, cache, env, top, 800.0, true, 25.0, &[], &[], FIRST_MEASURE_PER_FRAME);
+        };
+        let cold = |doc: &RichDoc| {
+            best_of(3, || {
+                let mut cache = MeasureCache::default();
+                plan(doc, &mut cache, 0.0);
+            })
+        };
+        // 滚动帧：每块都已有实测高度（打开一会儿之后的常态），规划缓存命中，只剩二分定位可见窗口
+        let scroll = |doc: &RichDoc| {
+            let mut cache = MeasureCache::default();
+            plan(doc, &mut cache, 0.0);
+            for i in 0..doc.blocks.len() {
+                let key = MeasureKey {
+                    block_fp: doc.blocks[i].content_fingerprint(),
+                    nest: doc.nest_of(i).to_vec(),
+                    edges: quote_edges(doc, i),
+                    state: [false; 8],
+                    is_collapsible_raw: false,
+                    epoch: 0,
+                    defs_rev: 0,
+                };
+                let env_gen = cache.env_gen;
+                cache.blocks.insert_at(i, doc.blocks[i].id(), Measured { key, env_gen, height: 24.0 });
+            }
+            plan(doc, &mut cache, 0.0);
+            best_of(3, || {
+                for f in 0..200usize {
+                    plan(doc, &mut cache, (f * 7919 % 50_000) as f32);
+                }
+            })
+        };
+        let small = make(5_000);
+        let large = make(20_000);
+        let cold_large = cold(&large);
+        assert_scales_linearly("plan_virtual_blocks cold open", cold(&small), cold_large);
+        // 纯滚动帧走规划缓存：只剩二分定位和拷一份结果，应比整篇重新规划便宜得多。
+        // 跟同一台机器上的冷规划比，不卡绝对时间；每帧退回整篇重算时两者会差不多。
+        let per_frame = scroll(&large) / 200;
+        eprintln!("plan_virtual_blocks at 20k sections: cold={cold_large:?} scroll frame={per_frame:?}");
+        assert!(
+            per_frame * 20 < cold_large,
+            "scroll frame {per_frame:?} is not much cheaper than a cold plan {cold_large:?}: the plan memo is not being reused"
+        );
+    }
+
     #[test]
     fn multiblock_details_hides_inner_table_and_closer_when_collapsed_and_reveals_when_open() {
         let md = "# Demo\n\n<details>\n<summary>完整基准测试数据</summary>\n\n| A | B |\n| :--- | ---: |\n| x | 1 |\n\n</details>\n\nAfter.\n";

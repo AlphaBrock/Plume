@@ -3,3 +3,4 @@
 mod editing_tests;
 mod perf_tests;
 mod roundtrip_tests;
+pub(crate) mod scaling_tests;

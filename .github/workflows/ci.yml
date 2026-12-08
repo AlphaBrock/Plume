@@ -1,0 +1,65 @@
+name: CI
+
+# 测试与 clippy 门禁：暂时只在 Actions 页面手动触发（Run workflow），推送和 PR 不自动跑
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Test & Clippy (Windows-x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Rust Toolchain
+        shell: pwsh
+        run: |
+          # 工具链版本跟随 rust-toolchain.toml；其 profile = minimal 不带 clippy，这里单独补装
+          rustup show active-toolchain
+          rustup component add clippy
+          rustc -vV
+          cargo --version
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve Windows SDK fxc.exe
+        shell: pwsh
+        run: |
+          # 与 release.yml 相同：gpui Release 编译需要 fxc.exe 预编译 HLSL 着色器
+          $fxc = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+            Where-Object { (Split-Path (Split-Path $_.DirectoryName -Parent) -Leaf) -match '^\d+(\.\d+)+$' } |
+            Sort-Object { [version](Split-Path (Split-Path $_.DirectoryName -Parent) -Leaf) } -Descending |
+            Select-Object -First 1
+
+          if ($fxc) {
+            "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+            Write-Host "Resolved GPUI_FXC_PATH=$($fxc.FullName)"
+          } else {
+            Write-Warning "fxc.exe not found under Windows Kits\10\bin\*\x64; falling back to build.rs auto-detection"
+          }
+
+      - name: Clippy
+        shell: pwsh
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Tests
+        shell: pwsh
+        run: cargo test --locked --release
+
+      - name: Scaling regression tests
+        shell: pwsh
+        # 大文档打开/排版路径的复杂度回归测试（只比较 N 与 4N 的耗时比例，不卡绝对毫秒数）；单线程跑，互不抢核
+        run: cargo test --locked --release -- --ignored scaling_ --test-threads=1
