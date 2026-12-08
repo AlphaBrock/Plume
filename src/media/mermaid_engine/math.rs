@@ -8,7 +8,10 @@ use std::sync::{Arc, OnceLock};
 use gpui_kit::{App, Hsla, Rgba};
 
 use crate::media::image_cache::{self, fnv1a_64, rasterize_path_svg_bytes};
-use super::*;
+use crate::media::mermaid_engine::{
+    ENGINE, EngineState, MATH_ENGINE_VERSION, MATH_SCALE, MAX_MATH_RASTERS, MAX_MATH_RASTER_BYTES,
+    MathImage, MathStatus, MathSvg, RasterKey,
+};
 
 pub fn math_cache_key(tex: &str, display: bool) -> u64 {
     fnv1a_64(&[

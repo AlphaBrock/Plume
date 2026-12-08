@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::AsyncApp;
 
 use crate::media::image_cache;
-use super::*;
+use crate::media::mermaid_engine::{ENGINE, INBOX, INBOX_WAKE, RenderJob, webview2_disabled};
 
 /// 离线光栅化驱动页：只含下面的 `plumeRasterSvg` 脚本。
 pub(super) fn build_svg_driver_html() -> String {

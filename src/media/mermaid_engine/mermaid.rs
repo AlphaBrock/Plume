@@ -11,7 +11,9 @@ use gpui_kit::App;
 
 use crate::media::image_cache::{self, CachedImage, fnv1a_64, rasterize_svg_bytes};
 use crate::platform;
-use super::*;
+use crate::media::mermaid_engine::{
+    MAX_DIAGRAM_WIDTH, MERMAID_ENGINE_VERSION, MermaidDiagram, MermaidStatus,
+};
 
 /// 内存里最多留多少张图、多少像素字节（按 BGRA 计，GPU 纹理另占约同等大小）。
 const MAX_MEMORY_DIAGRAMS: usize = 64;
