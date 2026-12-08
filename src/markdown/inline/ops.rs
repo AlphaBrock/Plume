@@ -1,6 +1,8 @@
 //! 行内源码的切分、合并、删除、切片、包裹与去格式化操作。
 
-use super::*;
+use std::ops::Range;
+
+use crate::markdown::inline::{Elem, InlineView, Kind, build};
 
 /// 把 `at` 移出原子元素、移出符号内部，落在“元素之外”或“内容之内”。
 fn normalize_split(view: &InlineView, mut at: usize) -> usize {

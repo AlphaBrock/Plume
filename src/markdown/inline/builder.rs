@@ -1,6 +1,15 @@
 //! 将 `mdast` 行内子树编译为 `InlineView` 的遍历构建器。
 
-use super::*;
+use std::collections::HashMap;
+use std::ops::Range;
+
+use markdown::mdast::Node;
+
+use crate::markdown::inline::{
+    ATOM_CHAR, ATOM_LEN, Atom, Elem, InlineView, Kind, Seg, Style, html_attr, is_br, is_close_tag,
+    open_tag, pos,
+};
+use crate::markdown::inline::scan::{Piece, align, find_patterns};
 
 pub(super) struct Builder<'a> {
     pub(super) src: &'a str,

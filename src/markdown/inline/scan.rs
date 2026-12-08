@@ -1,6 +1,8 @@
 //! 行内源码对齐（`align`）与自定义行内扩展语法扫描（高亮、上标、表情短码）。
 
-use super::*;
+use std::ops::Range;
+
+use crate::markdown::inline::Kind;
 
 /// 文本节点里源码和显示的对应片段
 #[derive(Clone, Debug)]

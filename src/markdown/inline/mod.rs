@@ -416,7 +416,6 @@ mod tests;
 pub use ops::{delete, link_dest, merge, slice, split, unwrap_kind, wrap_range};
 pub(crate) use scan::find_patterns;
 use builder::Builder;
-use scan::{Piece, align};
 
 /// 解析行内源码。`defs` 是文档里的链接定义和脚注定义原文，`reveal` 是光标的源码偏移。
 /// 软换行 `\n` 无论是否聚焦均按换行渲染（与 Typora 所见即所得排版一致），避免单击进入编辑时重排跳动。
