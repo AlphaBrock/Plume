@@ -1,6 +1,24 @@
 //! 编辑器平滑滚动、光标可见性保持与侧栏大纲自动跟随逻辑。
 
-use super::super::*;
+use std::time::Duration;
+
+use gpui_kit::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    PinchEvent, Point, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, TouchPhase,
+    Window, div, point, px,
+};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Disableable, Sizable};
+use gpui_kit::component::input::Position;
+
+use crate::markdown::richtext::LeafAddr;
+#[cfg(windows)]
+use crate::platform;
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{EditorViewMode, lucide_icon};
 
 impl MarkdownWorkspace {
     // ---- 精准滚动定位、真实打字机居中与大纲 Scroll-Spy ----

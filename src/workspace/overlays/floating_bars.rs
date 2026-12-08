@@ -1,6 +1,24 @@
 //! 表格浮动工具条（含行列网格调整器）与文本选区快捷格式化浮动条。
 
-use super::super::*;
+use gpui_kit::{
+    Anchor, AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, StatefulInteractiveElement, Styled, anchored, deferred, div, point, px, rgb, rgba,
+};
+use gpui_kit::component::{ActiveTheme, Icon, Selectable, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::separator::Separator;
+
+use crate::markdown::richtext::{InlineFormat, LeafAddr, RichBlock};
+use crate::markdown::TableAlign;
+use crate::ui::{motion, theme};
+use crate::workspace::chrome::menu::{
+    floating_toolbar, menu_key, tool_cell, tool_divider, tool_icon, tool_icon_btn,
+};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{EditorViewMode, lucide_icon};
 
 impl MarkdownWorkspace {
     /// 渲染浮动在当前表格左上角上方的工具条（绝不插入文档流，点击表格时页面零抖动）。

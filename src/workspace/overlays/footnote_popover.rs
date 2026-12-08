@@ -6,7 +6,24 @@
 use gpui_kit::base::{Align, Placement, Positioner, ResolvedPosition};
 use gpui_kit::{Animation, AnimationExt as _, CursorStyle, PathBuilder, canvas};
 
-use super::super::*;
+use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui_kit::{
+    AnyElement, Bounds, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Point, StatefulInteractiveElement, Styled, Window, deferred, div, point,
+    px, rgb, rgba, size,
+};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
+
+use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::EditorViewMode;
 
 /// 指示箭头三角形高度（底边宽 2×depth = 13px，视觉清晰且克制）
 const ARROW_DEPTH: f32 = 6.5;

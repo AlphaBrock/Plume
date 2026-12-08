@@ -20,10 +20,7 @@ mod substates;
 mod tabs;
 mod types;
 
-use chrome::menu::{
-    self, MenuEntry, floating_toolbar, menu_key, tool_cell, tool_divider, tool_icon, tool_icon_btn,
-    tool_tip,
-};
+use chrome::menu;
 use ops::{block_drag, table_ui};
 use substates::{
     DocViewCache, FindState, FootnoteHoverState, HomeSettingsState, OverlayState, SourceModeState,
@@ -44,45 +41,33 @@ use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::command::{CommandItem, CommandState};
 use gpui_kit::component::input::{
-    Editor, EditorState, Escape as InputEscape, GutterStyle, Input, InputEvent, InputState,
-    Position, Replace as InputReplace, Search as InputSearch, TextareaState,
+    Editor, EditorState, Escape as InputEscape, GutterStyle, InputEvent, InputState,
+    Replace as InputReplace, Search as InputSearch, TextareaState,
 };
-use gpui_kit::component::notification::{Notification, NotificationType};
-use gpui_kit::component::popover::Popover;
-use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::separator::Separator;
-use gpui_kit::component::tag::Tag;
+use gpui_kit::component::notification::Notification;
 
 use gpui_kit::component::tree::TreeState;
-use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Selectable, Sizable, TitleBar, WindowExt, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme, Icon, TitleBar, WindowExt, h_flex, v_flex};
 use gpui_kit::{
-    Anchor, AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, Global, Hsla, ImageSource, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions,
-    PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, TouchPhase, UniformListScrollHandle,
-    WeakEntity, Window, WindowAppearance, WindowBounds, WindowOptions, anchored, canvas, deferred,
-    div, img, point, prelude::*, px, rgb, rgba, size, transparent_black,
+    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, ExternalPaths,
+    FocusHandle, Focusable, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseMoveEvent, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent, ScrollHandle,
+    Styled, Subscription, UniformListScrollHandle, WeakEntity, Window, WindowAppearance,
+    WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, size, transparent_black,
 };
 
 use crate::Shell;
-use crate::export::html as export;
 use crate::markdown::{
-    TableAlign,
     blocks::Ctn,
-    emoji, lang,
+    emoji,
     richtext::{
-        IMAGE_ATOM_LEN, InlineFormat, LeafAddr, RichBlock,
-        RichDoc, RichText, clamp_str_boundary,
-        utf8_to_utf16_in, utf16_to_utf8_in,
+        LeafAddr, RichBlock, RichDoc, RichText, utf8_to_utf16_in, utf16_to_utf8_in,
     },
-    style::{self as plugins_md, AlertKind},
+    style::AlertKind,
 };
 use crate::media::{
     image_cache,
-    mermaid_engine::{self},
+    mermaid_engine,
     video_player,
 };
 use crate::platform;
@@ -90,13 +75,13 @@ use crate::storage::{
     self, RecoveryData, WorkspacePrefs,
     fileio::{self, FileFormat},
     fs_watch::WorkspaceWatcher,
-    home::{self},
-    sidebar::{self, FileEntry, TreeNode, scan_tree_nodes, tree_nodes_to_items},
+    home,
+    sidebar::{self, FileEntry, scan_tree_nodes, tree_nodes_to_items},
 };
 use crate::ui::{
     i18n::Locale,
     motion,
-    theme::{self, Palette},
+    theme,
 };
 
 pub struct ActiveWorkspace(pub Option<WeakEntity<MarkdownWorkspace>>);

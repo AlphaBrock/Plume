@@ -1,6 +1,20 @@
 //! Emoji 表情符号选择器浮层（支持双语搜索、最近使用、随机抽选与分类导航）。
 
-use super::super::*;
+use gpui_kit::{
+    Anchor, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, anchored, deferred, div, px,
+};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Icon, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::*;
+
+use crate::markdown::emoji;
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{EmojiTarget, OverlayKind};
 
 impl MarkdownWorkspace {
     /// Emoji 表情符号选择器（顶部搜索框 + 随机按钮 + 最近 & 7 大分类网格 + 底部 8 图标分类栏）。

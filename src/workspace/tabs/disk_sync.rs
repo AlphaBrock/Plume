@@ -3,7 +3,19 @@
 //! - 外部修改已打开文档：若标签无未保存改动（`!dirty`）且内容确有变化，静默自动重载并轻提示；
 //!   若存在未保存改动则保留用户输入，仅提示磁盘已有更新
 
-use super::*;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::WindowExt;
+use gpui_kit::{Context, Styled, Window};
+use gpui_kit::prelude::*;
+
+use crate::markdown::richtext::RichDoc;
+use crate::storage::{self, fileio};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::tabs::{DiskStamp, file_disk_stamp, same_path};
+use crate::workspace::types::{EditorViewMode, action_button, lucide_icon};
 
 struct ExternalConflictNotice;
 

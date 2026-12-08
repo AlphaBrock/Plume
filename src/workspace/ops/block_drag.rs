@@ -9,7 +9,21 @@
 //! 位移都只挪画的位置不改排版（量块高度时扣掉），弹簧每帧在渲染开始时走一步。
 //! 只调换块的先后顺序，不改变块本身是不是在引用/列表里（和 Alt+↑/↓ 一样）。
 
-use super::super::*;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+use gpui_kit::{
+    AnyElement, Bounds, Context, Hsla, IntoElement, MouseButton, MouseMoveEvent, Pixels, Point,
+    Styled, Window, div, point, px, rgb, size,
+};
+use gpui_kit::base::text::editor_host::Caret;
+
+use crate::markdown::blocks::Ctn;
+use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::ui::theme::Palette;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{BlockMenuState, EditorViewMode, OverlayKind, flow_margins};
 use gpui_kit::{BoxShadow, CursorStyle};
 
 /// 按下后挪动超过这个距离才算开始拖

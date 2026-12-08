@@ -1,6 +1,20 @@
 //! 输入 `:keyword` 触发的行内 Emoji 自动补全浮层（受设置中心「开启 Emoji 自动补全」开关控制）。
 
-use super::super::*;
+use gpui_kit::{
+    Anchor, AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px,
+};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::*;
+
+use crate::markdown::emoji;
+use crate::markdown::richtext::{LeafAddr, clamp_str_boundary};
+use crate::storage;
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::EmojiAutocompleteState;
 
 const MAX_EMOJI_SUGGESTIONS: usize = 8;
 

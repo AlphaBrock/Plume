@@ -1,6 +1,19 @@
 //! 顶部多文档标签栏视图、拖拽排序预览与标签右键/列表下拉菜单。
 
-use super::super::*;
+use gpui_kit::{
+    Anchor, App, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, transparent_black,
+};
+use gpui_kit::component::{Icon, WindowExt, h_flex};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::prelude::*;
+
+use crate::platform;
+use crate::storage::sidebar;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::chrome::menu::{MenuEntry, menu_key, tool_cell, tool_tip};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{PANEL_HEADER_BTN_SIZE, PANEL_HEADER_HEIGHT};
 
 /// 拖动标签时跟着鼠标走的小卡片
 pub(in crate::workspace) struct DraggedTab {

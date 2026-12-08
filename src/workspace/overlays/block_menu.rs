@@ -1,6 +1,25 @@
 //! 左侧块级操作菜单（2×6 类型转换网格、复制/移动/删除与在下方添加子菜单）。
 
-use super::super::*;
+use gpui_kit::{
+    Anchor, AnyElement, ClipboardItem, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, anchored, deferred, div, px,
+    rgb,
+};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::prelude::*;
+
+use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::markdown::style::AlertKind;
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{
+    BlockMenuSub, InsertEdge, OverlayKind, SLASH_COMMON_INDICES, SLASH_GRID_COLS,
+    SLASH_GRID_INDICES, SLASH_SPECS, SlashKind,
+};
 
 impl MarkdownWorkspace {
     /// 渲染左侧块级操作菜单（顶部 2×6 块类型快切网格 + 移动/缩进 + 剪切/复制/副本/删除 + 「在下方添加 >」联级插块面板）。

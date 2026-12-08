@@ -2,7 +2,24 @@
 //! 操作完重新扫描目录树（沿用原来的展开状态）并定位到新的条目；涉及当前打开的文档时同步它的路径。
 
 
-use super::super::*;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gpui_kit::{App, Context, ParentElement, Styled, Window, div, px};
+use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::{Icon, WindowExt, h_flex, v_flex};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::prelude::*;
+
+use crate::{platform, storage};
+use crate::storage::sidebar::{self, scan_tree_nodes};
+use crate::ui::i18n::Locale;
+use crate::ui::theme;
+use crate::workspace::chrome::menu::MenuEntry;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{SidebarTab, action_button};
 
 impl MarkdownWorkspace {
     /// 重新扫描当前工作区，完成后在目录树里定位到 `reveal`（如果给了）。

@@ -4,7 +4,29 @@
 use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::{ScrollDelta, ScrollEvent};
 
-use super::super::*;
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::{
+    AnyElement, Context, FocusHandle, FontWeight, ImageSource, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, div, img, point, px,
+};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{Icon, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::prelude::*;
+
+use crate::markdown::style as plugins_md;
+use crate::media::image_cache;
+use crate::Shell;
+use crate::ui::i18n::Locale;
+use crate::ui::theme;
+use crate::workspace::chrome::menu::{
+    floating_toolbar, tool_cell, tool_divider, tool_icon_btn, tool_tip,
+};
+use crate::workspace::MarkdownWorkspace;
 
 const LIGHTBOX_MIN_ZOOM: f32 = 0.2;
 const LIGHTBOX_MAX_ZOOM: f32 = 5.0;

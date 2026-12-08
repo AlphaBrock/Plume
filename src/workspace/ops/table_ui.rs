@@ -6,7 +6,21 @@
 //!
 //! 合并单元格、单元格底色、列宽拖动这些 GFM 存不下，不做。
 
-use super::super::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui_kit::{
+    App, Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Window,
+    point, px, rgb, rgba, size,
+};
+use gpui_kit::base::text::editor_host::Caret;
+
+use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::ui::theme::Palette;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::EditorViewMode;
 use crate::ui::wysiwyg::{SurfaceOverlay, TableEdges, table_edges};
 use gpui_kit::{CursorStyle, fill};
 

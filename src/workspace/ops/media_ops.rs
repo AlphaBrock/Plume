@@ -1,6 +1,19 @@
 //! 本地图片/视频选择与缓存、外部文件拖放处理及行内 WebView2 视频播放器位置同步。
 
-use super::super::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{App, Bounds, Context, ExternalPaths, PathPromptOptions, Window, point, px};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::WindowExt;
+use gpui_kit::prelude::*;
+
+use crate::markdown::richtext::{IMAGE_ATOM_LEN, LeafAddr, RichBlock, RichText};
+use crate::media::{image_cache, video_player};
+use crate::storage::{self, sidebar};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{EditorViewMode, UploadCleanup};
 
 impl MarkdownWorkspace {
     // ---- 异步无卡死文件操作（GPUI 原生异步对话框 + 后台线程读写） ----

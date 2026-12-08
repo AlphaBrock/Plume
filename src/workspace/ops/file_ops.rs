@@ -1,6 +1,26 @@
 //! 异步文件/目录读写、拖拽与粘贴媒体缓存、行内视频覆盖层与文档查找替换。
 
-use super::super::*;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{
+    App, Context, IntoElement, ParentElement, PathPromptOptions, Styled, Window, div, px,
+};
+use gpui_kit::component::{ActiveTheme, WindowExt};
+use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::prelude::*;
+
+use crate::export::html as export;
+use crate::markdown::richtext::RichDoc;
+use crate::{Shell, platform};
+use crate::storage::{self, fileio};
+use crate::storage::sidebar::{self, FileEntry, TreeNode, scan_tree_nodes, tree_nodes_to_items};
+use crate::workspace::{MarkdownWorkspace, content_hash, recovered_doc};
+use crate::workspace::tabs::{self, PendingClose};
+use crate::workspace::types::{
+    EditorViewMode, HomeTab, SidebarTab, action_button, ensure_extension, lucide_icon,
+};
 
 struct PdfExportProgressNotice;
 struct DocxExportProgressNotice;

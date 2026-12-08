@@ -1,6 +1,27 @@
 //! `/` 斜杠快速插入浮层、高亮块/表格尺寸共享子菜单与 ```` ``` ```` 代码围栏语言补全浮层。
 
-use super::super::*;
+use gpui_kit::{
+    Anchor, AnyElement, Context, FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, anchored, deferred, div, img,
+    point, px, rgb, transparent_black,
+};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::prelude::*;
+
+use crate::markdown::lang;
+use crate::markdown::style::AlertKind;
+use crate::ui::i18n::Locale;
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{
+    InsertEdge, OverlayKind, SLASH_COMMON_INDICES, SLASH_GRID_COLS, SLASH_GRID_INDICES, SLASH_SPECS,
+    SlashKind, SlashSub,
+};
 
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn slash_label(locale: Locale, kind: SlashKind) -> &'static str {
