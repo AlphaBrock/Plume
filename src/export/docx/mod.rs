@@ -24,6 +24,7 @@ use self::zip_writer::ZipWriter;
 
 fn parse_options() -> markdown::ParseOptions {
     let mut options = markdown::ParseOptions::gfm();
+    options.gfm_strikethrough_single_tilde = false;
     options.constructs.math_text = true;
     options.constructs.math_flow = true;
     options.constructs.frontmatter = true;
@@ -502,5 +503,15 @@ mod tests {
         // 截断的 MathML 输入不得在 math_omml 解析中 panic
         let _ = math_omml::mathml_to_omml_inner("<math><mi");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn strikethrough_requires_double_tilde_in_docx() {
+        let md = "同城（~1 ms）放大 20~60 倍，真正 ~~删除~~。\n";
+        let bytes = render_docx("Strike", md, None).unwrap();
+        let files = unzip_and_verify(&bytes);
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        assert!(doc.contains("同城（~1 ms）放大 20~60 倍"), "single tilde text altered: {doc}");
+        assert_eq!(doc.matches("<w:strike/>").count(), 1, "only double tilde should strike: {doc}");
     }
 }

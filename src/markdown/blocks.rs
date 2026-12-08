@@ -29,6 +29,7 @@ pub struct Parsed {
 
 pub fn block_options() -> ParseOptions {
     let mut opts = ParseOptions::gfm();
+    opts.gfm_strikethrough_single_tilde = false;
     opts.constructs.math_flow = true;
     opts.constructs.math_text = true;
     opts.constructs.frontmatter = true;

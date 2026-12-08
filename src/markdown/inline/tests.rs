@@ -279,3 +279,15 @@ fn shared_defs_index_follows_arc_identity_and_content_changes() {
     // 引用了不存在的脚注：保持原样文本
     assert_eq!(build_shared("x[^zz]", &first, None).display, "x[^zz]");
 }
+
+#[test]
+fn strikethrough_requires_double_tilde() {
+    let single = build("它在同城（~1 ms）下被低延迟掩盖，放大 20~60 倍", "", None);
+    assert_eq!(single.display, "它在同城（~1 ms）下被低延迟掩盖，放大 20~60 倍");
+    assert!(single.runs.iter().all(|(_, s)| !s.strike));
+    assert!(single.elems.iter().all(|e| e.kind != Kind::Delete));
+
+    let double = build("真正 ~~删除线~~ 文本", "", None);
+    assert_eq!(double.display, "真正 删除线 文本");
+    assert!(double.runs.iter().any(|(r, s)| &double.display[r.clone()] == "删除线" && s.strike));
+}

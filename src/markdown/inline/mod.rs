@@ -153,6 +153,8 @@ pub struct InlineView {
 /// 只解析行内：关掉会把段落变成别的块的构造，保留定义（引用式链接、脚注靠它解析）
 fn inline_options() -> ParseOptions {
     let mut opts = ParseOptions::gfm();
+    // 严格要求双波浪线 `~~text~~` 才渲染为删除线，避免正文中的 `~1 ms`、`20~60` 被误判为删除线
+    opts.gfm_strikethrough_single_tilde = false;
     let c = &mut opts.constructs;
     c.heading_atx = false;
     c.heading_setext = false;

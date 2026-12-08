@@ -37,6 +37,7 @@ const MAX_INLINE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 fn parse_options() -> markdown::ParseOptions {
     let mut options = markdown::ParseOptions::gfm();
+    options.gfm_strikethrough_single_tilde = false;
     options.constructs.math_text = true;
     options.constructs.math_flow = true;
     options.constructs.frontmatter = true;
@@ -1145,7 +1146,7 @@ mod tests {
 
     #[test]
     fn html_export_matches_editor_syntax() {
-        let md = "---\ntitle: x\n---\n\n# 标题 一\n\n[TOC]\n\n## 第二节\n\n==高亮== x^2^ :smile: ~删~ 脚注[^1]\n\n`==不动==`\n\n```\n==代码里也不动==\n```\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\n[^1]: 说明\n";
+        let md = "---\ntitle: x\n---\n\n# 标题 一\n\n[TOC]\n\n## 第二节\n\n==高亮== x^2^ :smile: ~~删~~ 同城（~1 ms）放大 20~60 倍 脚注[^1]\n\n`==不动==`\n\n```\n==代码里也不动==\n```\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\n[^1]: 说明\n";
         let body = markdown_to_html_body(md, false);
         assert!(!body.contains("title: x"), "frontmatter is not rendered");
         assert!(body.contains("<h1 id=\"标题-一\">"));
@@ -1154,6 +1155,7 @@ mod tests {
         assert!(body.contains("x<sup>2</sup>"));
         assert!(body.contains("😄"));
         assert!(body.contains("<del>删</del>"));
+        assert!(body.contains("同城（~1 ms）放大 20~60 倍"));
         assert!(body.contains("<code>==不动==</code>"));
         assert!(body.contains("==代码里也不动=="));
         assert!(body.contains("<figure class=\"mermaid\"><svg"));
