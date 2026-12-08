@@ -22,6 +22,11 @@ use crate::workspace::types::{
     EditorViewMode, HomeTab, SidebarTab, action_button, ensure_extension, lucide_icon,
 };
 
+/// 不小于这个字节数的文档按顺序逐篇解析（见 [`LARGE_PARSE_GATE`]）
+pub(in crate::workspace) const LARGE_PARSE_BYTES: usize = 256 * 1024;
+/// 大文档解析闸门：同一时刻只有一篇大文档在后台解析，小文档不受限
+static LARGE_PARSE_GATE: futures::lock::Mutex<()> = futures::lock::Mutex::new(());
+
 struct PdfExportProgressNotice;
 struct DocxExportProgressNotice;
 
@@ -256,7 +261,13 @@ impl MarkdownWorkspace {
                     let (content, format) = fileio::read(&path)?;
                     let recovery = storage::load_recovery_for(Some(&path.to_string_lossy()));
                     let recovered_at = recovery.as_ref().map(|r| r.saved_at.clone());
-                    // 在后台线程完成 Markdown AST 解析，避免大文档打开瞬间阻塞 UI 线程
+                    // 在后台线程完成 Markdown AST 解析，避免大文档打开瞬间阻塞 UI 线程；
+                    // 大文档一次只解析一篇：每 MB 解析时临时要多占约 70 MB，一次拖入多篇时并行解析会叠出很高的峰值
+                    let gate = if content.len() >= LARGE_PARSE_BYTES {
+                        Some(LARGE_PARSE_GATE.lock().await)
+                    } else {
+                        None
+                    };
                     let doc = match recovery {
                         Some(recovery) => recovered_doc(recovery),
                         None => {
@@ -265,6 +276,7 @@ impl MarkdownWorkspace {
                             doc
                         }
                     };
+                    drop(gate);
                     let new_root = sidebar::root_for_opened_file_opts(
                         &path,
                         current_root.as_deref(),

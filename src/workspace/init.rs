@@ -45,7 +45,24 @@ impl MarkdownWorkspace {
         let mut opened_directly = initial_file.is_some();
 
         let mut recovered_untitled_id: Option<String> = None;
-        let mut doc = if let Some(path) = initial_file {
+        // 大文档不在这里同步解析：首帧前在 UI 线程解析 5 MB 要 1 秒多。先用空白文档出窗口，
+        // 创建完由 `workspace::open` 交给后台解析后替换这个空白标签。有未保存的恢复内容、
+        // 或它本来就在上次会话的标签里（要占回原来的位置）时仍按原样同步打开
+        let pending_initial_open = initial_file
+            .as_ref()
+            .filter(|path| {
+                std::fs::metadata(path).is_ok_and(|m| {
+                    m.len() >= crate::workspace::ops::file_ops::LARGE_PARSE_BYTES as u64
+                }) && storage::load_recovery_for(Some(&path.to_string_lossy())).is_none()
+                    && !prefs
+                        .open_tabs
+                        .iter()
+                        .any(|s| sidebar::same_path(Path::new(s), path))
+            })
+            .cloned();
+        let mut doc = if pending_initial_open.is_some() {
+            RichDoc::from_markdown("", None)
+        } else if let Some(path) = initial_file {
             match fileio::read(&path) {
                 Ok((text, format)) => {
                     prefs.record_recent(&path.to_string_lossy());
@@ -793,6 +810,7 @@ impl MarkdownWorkspace {
             view_anim_epoch: 1,
             sidebar_tab_anim_epoch: 1,
             status_notice,
+            pending_initial_open,
             last_recovery_hash: None,
             input_undo: None,
             suppress_sync: false,

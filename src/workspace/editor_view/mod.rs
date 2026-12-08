@@ -412,7 +412,14 @@ impl MarkdownWorkspace {
             {
                 self.render_mermaid_card(block_id, code, pal, dark, locale, window.scale_factor(), cx)
             } else if let RichBlock::Toc { .. } = block {
-                self.render_toc_card(block_id, pal, locale, cx)
+                // 目录卡片只画视口上下各一屏内的条目（相对卡片顶部的区间）；不虚拟化时整张画出
+                let toc_window = virtual_on.then(|| {
+                    (
+                        scroll_top - effective_view_h - tops[idx],
+                        scroll_top + 2.0 * effective_view_h - tops[idx],
+                    )
+                });
+                self.render_toc_card(block_id, toc_window, line_height, pal, locale, cx)
             } else {
                 let Some(node) = maybe_node else {
                     continue;

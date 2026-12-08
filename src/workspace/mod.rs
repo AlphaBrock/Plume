@@ -157,6 +157,11 @@ pub fn open(
         platform::set_window_icon(window);
         platform::set_dark_frame(window, dark);
         let entity = cx.new(|cx| MarkdownWorkspace::new(first_file, initial_dir, window, cx));
+        // 大文档不在创建窗口时同步解析：先出空白标签，再走后台解析替换进来
+        let deferred_first = entity.update(cx, |this, _| this.pending_initial_open.take());
+        if let Some(path) = deferred_first {
+            entity.update(cx, |this, cx| this.open_file_from_path(path, window, cx));
+        }
         if let Some((snap, token)) = handoff {
             let upgraded_to = snap.to_version.clone();
             entity.update(cx, |this, cx| {
@@ -385,6 +390,8 @@ pub struct MarkdownWorkspace {
     sidebar_tab_anim_epoch: u64,
 
     status_notice: Option<String>,
+    /// 命令行直接打开的大文档：窗口先以空白标签出现，创建后交给后台解析再替换进来（见 `MarkdownWorkspace::new`）
+    pending_initial_open: Option<PathBuf>,
     /// 上次写入恢复数据时内容的哈希，没变就不重复写
     last_recovery_hash: Option<u64>,
     /// Mermaid 源码、图片地址等输入框连续修改时只记一步撤销：(输入目标, 记录后的撤销深度)

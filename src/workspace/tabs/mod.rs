@@ -1438,6 +1438,9 @@ fn collect_doc_media_refs(
                     if cell.src().contains('$') {
                         *any_mermaid_or_math = true;
                     }
+                    if !cell.facts().has_async {
+                        continue;
+                    }
                     for url in cell.image_urls() {
                         record_url(&url);
                     }
@@ -1447,6 +1450,11 @@ fn collect_doc_media_refs(
                 if let Some(rt) = other.rich_text() {
                     if rt.src().contains('$') {
                         *any_mermaid_or_math = true;
+                    }
+                    // 源码里根本没有图片写法（`![` / `<img`）的段落不做行内解析：
+                    // image_urls 会为每段建出并常驻完整的行内视图，5 MB 文档在 UI 线程上要花近 1 秒
+                    if !rt.facts().has_async {
+                        continue;
                     }
                     for url in rt.image_urls() {
                         record_url(&url);
@@ -1532,6 +1540,28 @@ pub(in crate::workspace) fn doc_title(doc: &RichDoc, locale: Locale) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_refs_skip_inline_parse_for_text_without_images() {
+        let mut doc = RichDoc::from_markdown(
+            "Plain paragraph with **bold** text.
+
+See ![logo](img/logo.png) here.
+",
+            Some(PathBuf::from("C:/sample/doc.md")),
+        );
+        let (mut keep, mut math, mut video, mut code) = (HashSet::new(), false, false, false);
+        collect_doc_media_refs(&doc, Some(Path::new("C:/sample")), &mut keep, &mut math, &mut video, &mut code);
+        assert_eq!(keep.len(), 1, "the image paragraph is still collected");
+        let mut views: Vec<bool> = doc
+            .blocks
+            .iter_mut()
+            .filter_map(|b| b.rich_text_mut().map(crate::markdown::richtext::RichText::release_view))
+            .collect();
+        views.sort();
+        // 只有含图片的那段建了行内视图，纯文本段没有被解析
+        assert_eq!(views, vec![false, true]);
+    }
 
     #[test]
     fn hibernate_tabs_demotes_oldest_clean_file_tabs_and_preserves_state() {
