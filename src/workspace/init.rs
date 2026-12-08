@@ -446,7 +446,7 @@ impl MarkdownWorkspace {
                     return;
                 }
                 if matches!(event, InputEvent::Change) {
-                    let prev_len = this.source_prev_len.get();
+                    let prev_len = this.source.prev_len.get();
                     // 只读 Rope 的长度和光标前两个字节：大文档逐键复制全文要好几毫秒，
                     // 只有单键输入恰好构成 `</` 时才复制光标前的文本去找未闭合标签
                     let (cur_len, close_tag) = {
@@ -480,36 +480,30 @@ impl MarkdownWorkspace {
                         }
                         (len, close_tag)
                     };
-                    this.source_prev_len.set(cur_len);
+                    this.source.prev_len.set(cur_len);
                     if let Some(expected) = close_tag {
                         this.suppress_sync = true;
                         this.source_editor.update(cx, |ed, cx| {
                             ed.insert(expected.clone(), window, cx);
                         });
                         this.suppress_sync = false;
-                        this.source_prev_len.set(cur_len + expected.len());
+                        this.source.prev_len.set(cur_len + expected.len());
                     }
 
                     // 文档本身要等后台解析采用后才变，这里不递增文档版本：
                     // 否则统计、大纲、块索引等按版本缓存的派生数据会逐键对着旧文档白算一遍
                     this.doc.dirty = true;
-                    if !this.source_edited_since_sync {
-                        this.source_unsynced_since = Some(Instant::now());
-                    }
-                    this.source_edited_since_sync = true;
-                    this.source_synced_key = None;
-                    this.source_sync_seq = this.source_sync_seq.wrapping_add(1);
-                    let seq = this.source_sync_seq;
-                    // 停顿 350ms 同步到大纲/统计；一直在打字时按 `source_parse_due` 定时强制解析一次，
+                    let seq = this.source.note_edit(Instant::now());
+                    // 停顿 350ms 同步到大纲/统计；一直在打字时按 `SourceModeState::parse_due` 定时强制解析一次，
                     // 整篇重新解析在后台线程做，见 `start_source_parse`。
                     cx.spawn(async move |weak, cx| {
                         cx.background_executor()
                             .timer(Duration::from_millis(350))
                             .await;
                         let _ = weak.update(cx, |this, cx| {
-                            if this.source_sync_seq == seq {
+                            if this.source.sync_seq == seq {
                                 this.start_source_parse(false, cx);
-                            } else if this.source_parse_due() {
+                            } else if this.source.parse_due(Instant::now()) {
                                 this.start_source_parse(true, cx);
                             }
                         });
@@ -608,10 +602,10 @@ impl MarkdownWorkspace {
                     .update_in(cx, |ws, window, cx| {
                         if ws.mode != EditorViewMode::Wysiwyg
                             && ws
-                                .source_mode_entered_at
+                                .source.mode_entered_at
                                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(6))
                         {
-                            ws.source_mode_entered_at = None;
+                            ws.source.mode_entered_at = None;
                             image_cache::release_all_gpu_textures();
                             image_cache::drain_dropped_images(window);
                             #[cfg(windows)]
@@ -734,12 +728,7 @@ impl MarkdownWorkspace {
             last_recovery_rev: None,
             home_snapshot_dirty: false,
             last_activation_rescan: Cell::new(None),
-            source_sync_seq: 0,
-            source_parse_running: false,
-            source_parse_pending: None,
-            source_parse_last: Duration::ZERO,
-            source_unsynced_since: None,
-            source_prev_len: Cell::new(0),
+            source: SourceModeState::default(),
             slash_menu: None,
             fence_menu: None,
             fence_scroll: ScrollHandle::new(),
@@ -785,9 +774,6 @@ impl MarkdownWorkspace {
             image_url_input,
             image_alt_input,
             source_editor,
-            source_synced_key: None,
-            source_edited_since_sync: false,
-            source_mode_entered_at: None,
             command_state,
             command_palette: None,
             command_palette_epoch: 1,

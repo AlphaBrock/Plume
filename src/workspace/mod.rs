@@ -25,7 +25,7 @@ use chrome::menu::{
     tool_icon_btn, tool_tip, toolbar_input_box,
 };
 use ops::{block_drag, table_ui};
-use substates::{FindState, ZoomState};
+use substates::{FindState, SourceModeState, ZoomState};
 use tabs::{DocTab, PendingClose};
 use types::*;
 use std::cell::{Cell, RefCell};
@@ -363,18 +363,8 @@ pub struct MarkdownWorkspace {
     home_snapshot_dirty: bool,
     /// 窗口切回时的工作区重扫防抖时间戳
     last_activation_rescan: Cell<Option<Instant>>,
-    /// 源码模式输入防抖序列号（避免逐键全量重解析与推送整文档撤销快照）
-    source_sync_seq: u64,
-    /// 源码模式后台整篇解析正在跑（同一时间只跑一个）
-    source_parse_running: bool,
-    /// 后台解析期间赶上一次输入停顿（记下当时的输入序号）：跑完若之后没再输入，立刻用最新源码补一次
-    source_parse_pending: Option<u64>,
-    /// 上一次后台整篇解析的耗时（持续打字时强制解析的间隔按它放大）
-    source_parse_last: Duration,
-    /// 源码里第一笔尚未同步进文档的编辑时间（或上次采用过期结果的时间）
-    source_unsynced_since: Option<Instant>,
-    /// 源码模式上次文档字节长度（用于精确识别单键输入 `</` 触发 HTML 闭合标签自动补全）
-    source_prev_len: Cell<usize>,
+    /// 源码模式的同步与后台解析调度状态（源码编辑器实体见 `source_editor`）
+    source: SourceModeState,
     /// `/` 斜杠命令面板状态。
     slash_menu: Option<SlashMenuState>,
     /// ```` ``` ```` 围栏代码块语言下拉自动补全状态与滚动句柄。
@@ -446,12 +436,6 @@ pub struct MarkdownWorkspace {
 
     /// 源码模式 `EditorState`。
     source_editor: Entity<EditorState>,
-    /// 源码编辑器已同步的 `(tab_id, doc.revision)`；未改文档反复切源码时跳过冗余 `set_value`
-    source_synced_key: Option<(u64, u64)>,
-    /// 自上次同步入源码模式后用户是否实际编辑过源码；未编辑时切回 WYSIWYG 跳过整篇重解析
-    source_edited_since_sync: bool,
-    /// 进入源码模式的时间戳：停留超过 6 秒后延迟释放 WYSIWYG 图片 GPU 纹理，既保短时秒切又不常驻显存/系统内存
-    source_mode_entered_at: Option<Instant>,
 
     /// `Ctrl+P` 命令面板状态与编辑器居中浮层快照。
     command_state: Entity<CommandState>,

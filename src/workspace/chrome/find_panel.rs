@@ -210,13 +210,13 @@ impl MarkdownWorkspace {
                 self.doc.replace_from_markdown(&replaced);
                 self.doc.dirty = true;
                 self.doc.bump_revision();
-                self.source_prev_len.set(replaced.len());
+                self.source.prev_len.set(replaced.len());
                 self.with_sync_suppressed(|this| {
                     this.source_editor
                         .update(cx, |s, cx| s.set_value(replaced, window, cx));
                 });
-                self.source_synced_key = Some(self.doc_cache_key());
-                self.source_edited_since_sync = false;
+                self.source.synced_key = Some(self.doc_cache_key());
+                self.source.edited_since_sync = false;
                 self.clamp_cursor_after_doc_change();
                 self.refresh_search(cx);
             }

@@ -666,7 +666,7 @@ impl MarkdownWorkspace {
             self.ime_marked_range = None;
             self.sync_source_editor_with_markdown(md, true, window, cx);
             self.mode = next;
-            self.source_mode_entered_at = Some(Instant::now());
+            self.source.mode_entered_at = Some(Instant::now());
             self.scroll_source_editor_to_target(
                 target_line,
                 target_col,
@@ -677,14 +677,14 @@ impl MarkdownWorkspace {
             );
         } else if !was_wysiwyg && next == EditorViewMode::Wysiwyg {
             let src_line = self.source_editor.read(cx).cursor_position().line as usize;
-            if self.source_edited_since_sync {
+            if self.source.edited_since_sync {
                 let raw = self.source_editor.read(cx).text().to_string();
                 let was_dirty = self.doc.dirty;
                 let rebuilt = RichDoc::from_markdown(&raw, self.doc.file_path.clone());
                 self.doc.adopt_content(rebuilt);
                 self.doc.dirty = was_dirty;
-                self.source_edited_since_sync = false;
-                self.source_synced_key = Some(self.doc_cache_key());
+                self.source.edited_since_sync = false;
+                self.source.synced_key = Some(self.doc_cache_key());
             }
             // 后台解析可能已把源码采用进文档（此时上面跳过），所见即所得的几何缓存一律作废
             self.geometries.borrow_mut().clear();
@@ -692,7 +692,7 @@ impl MarkdownWorkspace {
             let target_addr = LeafAddr::Block(target_block);
             self.place_caret(target_addr, Caret::new(0), false);
             self.mode = next;
-            self.source_mode_entered_at = None;
+            self.source.mode_entered_at = None;
             window.focus(&self.focus_handle, cx);
             self.scroll_to_leaf(target_addr, window, cx);
         } else {

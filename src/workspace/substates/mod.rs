@@ -2,7 +2,9 @@
 //! 不依赖 GPUI 就能单测。GPUI 实体（输入框、编辑器）仍留在工作区上。
 
 mod find;
+mod source_mode;
 mod zoom;
 
 pub(in crate::workspace) use find::FindState;
+pub(in crate::workspace) use source_mode::SourceModeState;
 pub(in crate::workspace) use zoom::ZoomState;

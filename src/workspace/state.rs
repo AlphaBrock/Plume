@@ -197,13 +197,13 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         let key = self.doc_cache_key();
-        if self.source_synced_key == Some(key) && !self.source_edited_since_sync {
+        if self.source.synced_key == Some(key) && !self.source.edited_since_sync {
             if focus {
                 self.source_editor.update(cx, |s, cx| s.focus(window, cx));
             }
             return;
         }
-        self.source_prev_len.set(md.len());
+        self.source.prev_len.set(md.len());
         self.with_sync_suppressed(|this| {
             this.source_editor.update(cx, |s, cx| {
                 s.set_value(md, window, cx);
@@ -212,8 +212,8 @@ impl MarkdownWorkspace {
                 }
             });
         });
-        self.source_synced_key = Some(key);
-        self.source_edited_since_sync = false;
+        self.source.synced_key = Some(key);
+        self.source.edited_since_sync = false;
     }
 
     /// 将当前文档内容同步到源码编辑器（不触发反向脏标记）。
@@ -224,7 +224,7 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         let key = self.doc_cache_key();
-        if self.source_synced_key == Some(key) && !self.source_edited_since_sync {
+        if self.source.synced_key == Some(key) && !self.source.edited_since_sync {
             if focus {
                 self.source_editor.update(cx, |s, cx| s.focus(window, cx));
             }
