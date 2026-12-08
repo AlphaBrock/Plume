@@ -25,7 +25,9 @@ use chrome::menu::{
     tool_icon_btn, tool_tip, toolbar_input_box,
 };
 use ops::{block_drag, table_ui};
-use substates::{FindState, FootnoteHoverState, HomeSettingsState, SourceModeState, ZoomState};
+use substates::{
+    FindState, FootnoteHoverState, HomeSettingsState, OverlayState, SourceModeState, ZoomState,
+};
 use tabs::{DocTab, PendingClose};
 use types::*;
 use std::cell::{Cell, RefCell};
@@ -349,11 +351,8 @@ pub struct MarkdownWorkspace {
     last_activation_rescan: Cell<Option<Instant>>,
     /// 源码模式的同步与后台解析调度状态（源码编辑器实体见 `source_editor`）
     source: SourceModeState,
-    /// `/` 斜杠命令面板状态。
-    slash_menu: Option<SlashMenuState>,
-    /// ```` ``` ```` 围栏代码块语言下拉自动补全状态与滚动句柄。
-    fence_menu: Option<FenceMenuState>,
-    fence_scroll: ScrollHandle,
+    /// 斜杠菜单、围栏语言补全、块菜单、Emoji 选择器/补全与命令面板浮层及其动画版本号
+    overlay: OverlayState,
     /// 目录树后台扫描代数（防并发旧扫描覆盖新目录切换）。
     tree_scan_gen: u64,
     /// 表格自由调整行列尺寸浮层状态。
@@ -416,10 +415,8 @@ pub struct MarkdownWorkspace {
     /// 源码模式 `EditorState`。
     source_editor: Entity<EditorState>,
 
-    /// `Ctrl+P` 命令面板状态与编辑器居中浮层快照。
+    /// `Ctrl+P` 命令面板状态（浮层快照见 `overlay.command_palette`）。
     command_state: Entity<CommandState>,
-    command_palette: Option<CommandPaletteOverlay>,
-    command_palette_epoch: u64,
     /// 命令面板焦点陷阱句柄（搭配 `gpui-kit` `FocusTrapElement` 防止 Tab 逃逸到背后控件）。
     cmd_palette_focus: FocusHandle,
     /// 行内视频播放器上次同步的 (block_id, rect, visible)，帧间未变时跳过冗余 HWND 同步。
@@ -430,15 +427,8 @@ pub struct MarkdownWorkspace {
     find_input: Entity<InputState>,
     replace_input: Entity<InputState>,
 
-    /// 左侧块级操作菜单（2×6 转换网格 + 动作 + 在下方添加子菜单）。
-    block_menu: Option<BlockMenuState>,
-    /// 表情符号选择器（用于 `/` 插入表情或点击高亮块图标更换表情）。
-    emoji_picker: Option<EmojiPickerState>,
+    /// 表情符号选择器的搜索框
     emoji_search_input: Entity<InputState>,
-    emoji_seed: u64,
-    /// 输入 `:keyword` 触发的行内 Emoji 自动补全浮层
-    emoji_autocomplete: Option<EmojiAutocompleteState>,
-    emoji_ac_anim_epoch: u64,
     /// 编辑器等比缩放倍率、捏合累积量与右上角缩放浮条
     zoom: ZoomState,
     /// 侧边栏、右侧快捷键抽屉与格式工具栏平滑开合动效器与拖拽状态。
@@ -452,9 +442,6 @@ pub struct MarkdownWorkspace {
     /// 各浮层与视图切换的动效版本计数（仅在打开/切换时递增，避免输入时重复播动画）。
     view_anim_epoch: u64,
     sidebar_tab_anim_epoch: u64,
-    slash_anim_epoch: u64,
-    block_menu_anim_epoch: u64,
-    emoji_anim_epoch: u64,
 
     status_notice: Option<String>,
     /// 上次写入恢复数据时内容的哈希，没变就不重复写
@@ -583,7 +570,7 @@ impl Render for MarkdownWorkspace {
                         let mut handled = false;
                         let _ = ws_scroll.update(cx, |this, cx| {
                             if !this.show_home
-                                && this.command_palette.is_none()
+                                && this.overlay.command_palette.is_none()
                                 && this.app_menu.is_none()
                             {
                                 this.handle_editor_ctrl_wheel(event, cx);
@@ -606,7 +593,7 @@ impl Render for MarkdownWorkspace {
                         let mut handled = false;
                         let _ = ws_pinch.update(cx, |this, cx| {
                             if !this.show_home
-                                && this.command_palette.is_none()
+                                && this.overlay.command_palette.is_none()
                                 && this.app_menu.is_none()
                             {
                                 this.handle_editor_pinch(event, cx);

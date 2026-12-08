@@ -9,7 +9,7 @@ impl MarkdownWorkspace {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let picker = self.emoji_picker.as_ref()?;
+        let picker = self.overlay.emoji_picker.as_ref()?;
         let emoji_target = picker.target;
         let locale = Self::locale(cx);
         let query = self.emoji_search_input.read(cx).value().trim().to_string();
@@ -181,7 +181,7 @@ impl MarkdownWorkspace {
                     .selected(is_active)
                     .tooltip(tip)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = &mut this.emoji_picker {
+                        if let Some(p) = &mut this.overlay.emoji_picker {
                             p.category_idx = tab_idx;
                             cx.notify();
                         }
@@ -243,8 +243,7 @@ impl MarkdownWorkspace {
                             .rounded(px(8.))
                             .tooltip(shuffle_tip)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.emoji_seed = this.emoji_seed.wrapping_add(7);
-                                let em = emoji::random_emoji(this.emoji_seed);
+                                let em = emoji::random_emoji(this.overlay.next_emoji_seed(7));
                                 this.apply_picked_emoji(em, false, window, cx);
                             }))
                             .child(
@@ -288,7 +287,7 @@ impl MarkdownWorkspace {
                         panel.on_mouse_down_out(cx.listener(move |this, _, window, cx| {
                             this.dismiss_on_outside(OverlayKind::Emoji(emoji_target), window, cx)
                         })),
-                        ("emoji-pop-anim", self.emoji_anim_epoch),
+                        ("emoji-pop-anim", self.overlay.emoji_anim_epoch),
                         6.0,
                     )),
             )

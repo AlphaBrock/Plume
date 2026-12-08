@@ -143,7 +143,7 @@ impl MarkdownWorkspace {
                 .child(div().truncate().child(locale.text("slash_callout_emoji"))),
         );
 
-        motion::animate_popover(panel, ("callout-sub-anim", self.slash_anim_epoch ^ self.block_menu_anim_epoch), 4.0)
+        motion::animate_popover(panel, ("callout-sub-anim", self.overlay.submenu_anim_key()), 4.0)
             .into_any_element()
     }
 
@@ -183,13 +183,13 @@ impl MarkdownWorkspace {
                         .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                             if *hovering {
                                 if adjacent_block.is_some() {
-                                    if let Some(bm) = &mut this.block_menu
+                                    if let Some(bm) = &mut this.overlay.block_menu
                                         && bm.table_hover != Some((c, r))
                                     {
                                         bm.table_hover = Some((c, r));
                                         cx.notify();
                                     }
-                                } else if let Some(sm) = &mut this.slash_menu
+                                } else if let Some(sm) = &mut this.overlay.slash_menu
                                     && sm.table_hover != Some((c, r))
                                 {
                                     sm.table_hover = Some((c, r));
@@ -274,13 +274,13 @@ impl MarkdownWorkspace {
                     })),
             );
 
-        motion::animate_popover(panel, ("tbl-sub-anim", self.slash_anim_epoch ^ self.block_menu_anim_epoch), 4.0)
+        motion::animate_popover(panel, ("tbl-sub-anim", self.overlay.submenu_anim_key()), 4.0)
             .into_any_element()
     }
 
     /// 渲染 `/` 斜杠快速插入浮层（2×6 基础图标网格 + 完整彩色常用列表 + 表格尺寸网格 & 高亮块统一子菜单）。
     pub(in crate::workspace) fn render_slash_overlay(&self, pal: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let slash = self.slash_menu.as_ref()?;
+        let slash = self.overlay.slash_menu.as_ref()?;
         let key = self.doc.leaf_key_for(slash.addr)?;
         let (pos, lh) = {
             let geoms = self.geometries.borrow();
@@ -357,7 +357,7 @@ impl MarkdownWorkspace {
                             })
                             .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
                                 if *hovering
-                                    && let Some(sm) = &mut this.slash_menu
+                                    && let Some(sm) = &mut this.overlay.slash_menu
                                     && sm.sub.is_some()
                                 {
                                     sm.sub = None;
@@ -415,7 +415,7 @@ impl MarkdownWorkspace {
                         .hover(move |s| s.bg(pal.hover_bg))
                         .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                             if *hovering
-                                && let Some(sm) = &mut this.slash_menu
+                                && let Some(sm) = &mut this.overlay.slash_menu
                                 && sm.sub != sub_kind
                             {
                                 sm.sub = sub_kind;
@@ -425,7 +425,7 @@ impl MarkdownWorkspace {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if kind == SlashKind::CalloutMenu {
-                                if let Some(sm) = &mut this.slash_menu {
+                                if let Some(sm) = &mut this.overlay.slash_menu {
                                     sm.sub = Some(SlashSub::Callout);
                                     cx.notify();
                                 }
@@ -534,7 +534,7 @@ impl MarkdownWorkspace {
                         wrapper.on_mouse_down_out(cx.listener(|this, _, window, cx| {
                             this.dismiss_on_outside(OverlayKind::Slash, window, cx)
                         })),
-                        ("slash-pop-anim", self.slash_anim_epoch),
+                        ("slash-pop-anim", self.overlay.slash_anim_epoch),
                         6.0,
                     )),
             )
@@ -546,7 +546,7 @@ impl MarkdownWorkspace {
 
     /// 渲染 ```` ``` ```` 围栏语言下拉自动补全浮层（展示全部匹配语言及其原版彩色语言图标，支持键盘上下滚动选择）。
     pub(in crate::workspace) fn render_fence_overlay(&self, pal: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let fence = self.fence_menu.as_ref()?;
+        let fence = self.overlay.fence_menu.as_ref()?;
         let key = self.doc.leaf_key_for(fence.addr)?;
         let (pos, lh) = {
             let geoms = self.geometries.borrow();
@@ -561,7 +561,7 @@ impl MarkdownWorkspace {
 
         let mut list = v_flex()
             .id("fence-lang-list")
-            .track_scroll(&self.fence_scroll)
+            .track_scroll(&self.overlay.fence_scroll)
             .w(px(244.))
             .max_h(px(300.))
             .p(px(6.))

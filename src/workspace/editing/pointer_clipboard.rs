@@ -11,11 +11,11 @@ impl MarkdownWorkspace {
     ) {
         window.focus(&self.focus_handle, cx);
         self.cancel_smooth_scroll();
-        self.slash_menu = None;
-        self.fence_menu = None;
-        self.block_menu = None;
-        self.emoji_picker = None;
-        self.emoji_autocomplete = None;
+        self.overlay.slash_menu = None;
+        self.overlay.fence_menu = None;
+        self.overlay.block_menu = None;
+        self.overlay.emoji_picker = None;
+        self.overlay.emoji_autocomplete = None;
         self.table_resize_block_id = None;
         self.table_resize_hover = None;
         self.editing_code_lang_id = None;
@@ -591,7 +591,7 @@ impl MarkdownWorkspace {
         let Some(addr) = self.cursor_leaf else {
             return;
         };
-        self.slash_menu = None;
+        self.overlay.slash_menu = None;
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let range = self.selected_byte_range();
 

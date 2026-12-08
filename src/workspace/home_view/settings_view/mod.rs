@@ -645,7 +645,7 @@ impl MarkdownWorkspace {
                         .on_change(cx.listener(|this, checked: &bool, _, cx| {
                             this.prefs.emoji_autocomplete = *checked;
                             if !*checked {
-                                this.emoji_autocomplete = None;
+                                this.overlay.emoji_autocomplete = None;
                             }
                             storage::save_prefs(&this.prefs);
                             cx.notify();

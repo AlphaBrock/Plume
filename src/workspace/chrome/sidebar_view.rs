@@ -633,7 +633,7 @@ impl MarkdownWorkspace {
                 // 仅当文件树本身获得焦点时响应 F2（重命名）、Delete（移到系统回收站）、Enter（打开文件/展开目录）与 Esc（回编辑区）
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if window.has_active_dialog(cx)
-                        || this.command_palette.is_some()
+                        || this.overlay.command_palette.is_some()
                         || this.app_menu.is_some()
                     {
                         return;

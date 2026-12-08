@@ -6,7 +6,7 @@ impl MarkdownWorkspace {
     /// 渲染浮动在当前表格左上角上方的工具条（绝不插入文档流，点击表格时页面零抖动）。
     /// 只在选中了单元格（点行列把手或跨格拖选）时出现，作用在选区上；平时在格子里打字不挡住表格上方的内容。
     pub(in crate::workspace) fn render_table_floating_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.mode != EditorViewMode::Wysiwyg || self.slash_menu.is_some() {
+        if self.mode != EditorViewMode::Wysiwyg || self.overlay.slash_menu.is_some() {
             return None;
         }
         let cur_idx = self.current_block_index();
@@ -328,7 +328,7 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn render_selection_floating_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.mode != EditorViewMode::Wysiwyg
             || self.dragging
-            || self.slash_menu.is_some()
+            || self.overlay.slash_menu.is_some()
             || self.selected_image.is_some()
         {
             return None;

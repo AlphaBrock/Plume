@@ -65,7 +65,7 @@ impl MarkdownWorkspace {
         self.sync_doc_cursor();
         let pos = self.doc.delete_across(start, end);
         self.selected_image = None;
-        self.slash_menu = None;
+        self.overlay.slash_menu = None;
         self.place_caret(pos.leaf, Caret::new(pos.offset), false);
         true
     }
@@ -471,7 +471,7 @@ impl MarkdownWorkspace {
     /// 同步输入 ```` ``` ```` 后的语言下拉匹配状态（普通段落或列表项行首 ```` ``` ```` 触发）。
     pub(in crate::workspace) fn sync_fence_menu(&mut self, addr: LeafAddr, caret: usize) {
         let LeafAddr::Block(idx) = addr else {
-            self.fence_menu = None;
+            self.overlay.fence_menu = None;
             return;
         };
         if !self
@@ -480,35 +480,35 @@ impl MarkdownWorkspace {
             .get(idx)
             .is_some_and(|b| matches!(b, RichBlock::Paragraph { .. }) || b.is_list_item())
         {
-            self.fence_menu = None;
+            self.overlay.fence_menu = None;
             return;
         }
         let text = self.doc.leaf_rendered_text(addr);
         let end = clamp_str_boundary(&text, caret);
         let prefix = &text[..end];
         let Some(after_ticks) = prefix.strip_prefix("```") else {
-            self.fence_menu = None;
+            self.overlay.fence_menu = None;
             return;
         };
         if after_ticks.contains('`') || after_ticks.contains('\n') || after_ticks.len() > 24 {
-            self.fence_menu = None;
+            self.overlay.fence_menu = None;
             return;
         }
         let query = after_ticks.trim().to_string();
         let query_changed = self
-            .fence_menu
+            .overlay.fence_menu
             .as_ref()
             .is_none_or(|f| f.addr != addr || f.query != query);
         let count = lang::filter_languages(&query).len();
         let selected = self
-            .fence_menu
+            .overlay.fence_menu
             .as_ref()
             .filter(|f| f.addr == addr && f.query == query)
             .map_or(0, |f| if count == 0 { 0 } else { f.selected.min(count - 1) });
         if query_changed {
-            self.fence_scroll.scroll_to_item(0);
+            self.overlay.fence_scroll.scroll_to_item(0);
         }
-        self.fence_menu = Some(FenceMenuState {
+        self.overlay.fence_menu = Some(FenceMenuState {
             addr,
             query,
             selected,
@@ -521,7 +521,7 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(fence) = self.fence_menu.take() else {
+        let Some(fence) = self.overlay.fence_menu.take() else {
             return;
         };
         let LeafAddr::Block(idx) = fence.addr else {

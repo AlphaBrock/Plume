@@ -420,8 +420,8 @@ impl MarkdownWorkspace {
             // 每个聚焦的空段落行（及空白文档首行）显示内联占位提示：「输入 / 快速插入内容」
             if is_empty_para
                 && (is_cursor_in_this || is_blank_doc)
-                && self.slash_menu.is_none()
-                && self.fence_menu.is_none()
+                && self.overlay.slash_menu.is_none()
+                && self.overlay.fence_menu.is_none()
                 && self.ime_marked_range.is_none()
             {
                 rendered = div()

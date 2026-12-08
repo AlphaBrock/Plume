@@ -242,7 +242,7 @@ impl MarkdownWorkspace {
                 _ => 0.0,
             };
             let is_block_menu_open = self
-                .block_menu
+                .overlay.block_menu
                 .as_ref()
                 .is_some_and(|m| m.block_id == block_id);
             let always_show_handle = is_cursor_in_this || is_block_menu_open;
@@ -275,11 +275,10 @@ impl MarkdownWorkspace {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let addr = LeafAddr::Block(idx);
                                         this.place_caret(addr, Caret::new(0), false);
-                                        this.block_menu = None;
-                                        this.emoji_picker = None;
-                                        this.slash_anim_epoch =
-                                            this.slash_anim_epoch.wrapping_add(1);
-                                        this.slash_menu = Some(SlashMenuState {
+                                        this.overlay.block_menu = None;
+                                        this.overlay.emoji_picker = None;
+                                        this.overlay.bump_slash_anim();
+                                        this.overlay.slash_menu = Some(SlashMenuState {
                                             addr,
                                             trigger_offset: None,
                                             query: String::new(),

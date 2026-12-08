@@ -145,21 +145,13 @@ impl MarkdownWorkspace {
 
     /// 收起所有锚定在文档块或光标位置的瞬态浮层，返回是否有浮层被关闭。
     pub(super) fn close_anchored_overlays(&mut self) -> bool {
-        let had = self.slash_menu.is_some()
-            || self.fence_menu.is_some()
-            || self.block_menu.is_some()
-            || self.emoji_picker.is_some()
-            || self.emoji_autocomplete.is_some()
+        let had_menus = self.overlay.close_menus();
+        let had = had_menus
             || self.app_menu.is_some()
             || self.table_resize_block_id.is_some()
             || self.table_resize_hover.is_some()
             || self.editing_code_lang_id.is_some()
             || self.footnote.is_active();
-        self.slash_menu = None;
-        self.fence_menu = None;
-        self.block_menu = None;
-        self.emoji_picker = None;
-        self.emoji_autocomplete = None;
         self.app_menu = None;
         self.table_resize_block_id = None;
         self.table_resize_hover = None;
@@ -170,7 +162,7 @@ impl MarkdownWorkspace {
 
     /// 收起全部瞬态浮层（含居中命令面板），返回是否有浮层被关闭。
     pub(super) fn close_transient_overlays(&mut self) -> bool {
-        let had_cmd = self.command_palette.take().is_some();
+        let had_cmd = self.overlay.command_palette.take().is_some();
         self.close_anchored_overlays() || had_cmd
     }
 

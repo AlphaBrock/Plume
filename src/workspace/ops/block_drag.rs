@@ -460,7 +460,7 @@ impl MarkdownWorkspace {
             let top = self.block_tops.borrow().get(idx).copied().unwrap_or(0.0);
             drag.grab = f32::from(drag.origin.y) - self.content_origin_y() - top;
             drag.started = true;
-            self.block_menu = None;
+            self.overlay.block_menu = None;
             self.dragging = false;
             self.table_ui.hover = None;
             self.block_drag = Some(drag);
@@ -570,17 +570,17 @@ impl MarkdownWorkspace {
 
 /// 点块手柄：打开/收起这个块的菜单
     fn toggle_block_menu(&mut self, block_id: u64, at: Point<Pixels>) {
-        let already = self.block_menu.as_ref().is_some_and(|m| m.block_id == block_id);
+        let already = self.overlay.block_menu.as_ref().is_some_and(|m| m.block_id == block_id);
         if already {
-            self.block_menu = None;
+            self.overlay.block_menu = None;
         } else if self.just_dismissed(OverlayKind::Block(block_id)) {
             // 同一次点击已经把这个块的菜单收起了，当作关闭
         } else if let Some(block_idx) = self.doc.blocks.iter().position(|b| b.id() == block_id) {
-            self.slash_menu = None;
-            self.fence_menu = None;
-            self.emoji_picker = None;
-            self.block_menu_anim_epoch = self.block_menu_anim_epoch.wrapping_add(1);
-            self.block_menu = Some(BlockMenuState {
+            self.overlay.slash_menu = None;
+            self.overlay.fence_menu = None;
+            self.overlay.emoji_picker = None;
+            self.overlay.bump_block_menu_anim();
+            self.overlay.block_menu = Some(BlockMenuState {
                 block_idx,
                 block_id,
                 anchor: point(at.x - px(10.), at.y + px(14.)),

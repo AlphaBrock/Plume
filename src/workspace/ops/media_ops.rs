@@ -576,11 +576,11 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn has_blocking_overlay_state(&self) -> bool {
         self.show_home
             || self.mode != EditorViewMode::Wysiwyg
-            || self.command_palette.is_some()
-            || self.slash_menu.is_some()
-            || self.block_menu.is_some()
-            || self.emoji_picker.is_some()
-            || self.fence_menu.is_some()
+            || self.overlay.command_palette.is_some()
+            || self.overlay.slash_menu.is_some()
+            || self.overlay.block_menu.is_some()
+            || self.overlay.emoji_picker.is_some()
+            || self.overlay.fence_menu.is_some()
             || self.editing_code_lang_id.is_some()
             || self.table_resize_block_id.is_some()
             || self.find.open

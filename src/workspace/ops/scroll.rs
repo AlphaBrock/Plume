@@ -311,7 +311,7 @@ impl MarkdownWorkspace {
         if target_idx >= self.doc.blocks.len() {
             return;
         }
-        self.slash_menu = None;
+        self.overlay.slash_menu = None;
         if self.mode != EditorViewMode::Wysiwyg {
             let line = self.doc.block_start_line(target_idx) as u32;
             self.source_editor.update(cx, |ed, cx| {

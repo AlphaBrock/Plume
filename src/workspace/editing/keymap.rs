@@ -40,7 +40,7 @@ impl MarkdownWorkspace {
         let shift = event.keystroke.modifiers.shift;
         let alt = event.keystroke.modifiers.alt;
 
-        if self.command_palette.is_some() {
+        if self.overlay.command_palette.is_some() {
             if key == "escape" || (ctrl && key == "p") {
                 self.close_command_palette(true, window, cx);
                 cx.stop_propagation();
@@ -48,9 +48,9 @@ impl MarkdownWorkspace {
             return;
         }
 
-        if key == "escape" && (self.emoji_picker.is_some() || self.block_menu.is_some()) {
-            self.emoji_picker = None;
-            self.block_menu = None;
+        if key == "escape" && (self.overlay.emoji_picker.is_some() || self.overlay.block_menu.is_some()) {
+            self.overlay.emoji_picker = None;
+            self.overlay.block_menu = None;
             window.focus(&self.focus_handle, cx);
             cx.stop_propagation();
             cx.notify();
@@ -65,17 +65,17 @@ impl MarkdownWorkspace {
         }
 
         // `:keyword` Emoji 自动补全菜单打开时优先接管上下方向键、回车、Tab 与 Esc
-        if self.emoji_autocomplete.is_some() {
+        if self.overlay.emoji_autocomplete.is_some() {
             let matches = self.emoji_autocomplete_matches();
             match key {
                 "escape" => {
-                    self.emoji_autocomplete = None;
+                    self.overlay.emoji_autocomplete = None;
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "up" if !matches.is_empty() => {
-                    if let Some(ac) = &mut self.emoji_autocomplete {
+                    if let Some(ac) = &mut self.overlay.emoji_autocomplete {
                         ac.selected = if ac.selected == 0 {
                             matches.len() - 1
                         } else {
@@ -87,7 +87,7 @@ impl MarkdownWorkspace {
                     return;
                 }
                 "down" if !matches.is_empty() => {
-                    if let Some(ac) = &mut self.emoji_autocomplete {
+                    if let Some(ac) = &mut self.overlay.emoji_autocomplete {
                         ac.selected = (ac.selected + 1) % matches.len();
                     }
                     cx.stop_propagation();
@@ -96,7 +96,7 @@ impl MarkdownWorkspace {
                 }
                 "enter" | "tab" if !matches.is_empty() => {
                     let sel = self
-                        .emoji_autocomplete
+                        .overlay.emoji_autocomplete
                         .as_ref()
                         .map_or(0, |ac| ac.selected.min(matches.len() - 1));
                     let glyph = matches[sel].as_str().to_string();
@@ -109,18 +109,18 @@ impl MarkdownWorkspace {
         }
 
         // ``` 围栏语言自动补全菜单打开时优先接管上下方向键、回车、Tab 与 Esc
-        if let Some(fence) = &self.fence_menu {
+        if let Some(fence) = &self.overlay.fence_menu {
             let matches = lang::filter_languages(&fence.query);
             match key {
                 "escape" => {
-                    self.fence_menu = None;
+                    self.overlay.fence_menu = None;
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "up" if !matches.is_empty() => {
                     let mut next_sel = 0;
-                    if let Some(f) = &mut self.fence_menu {
+                    if let Some(f) = &mut self.overlay.fence_menu {
                         f.selected = if f.selected == 0 {
                             matches.len() - 1
                         } else {
@@ -128,18 +128,18 @@ impl MarkdownWorkspace {
                         };
                         next_sel = f.selected;
                     }
-                    self.fence_scroll.scroll_to_item(next_sel);
+                    self.overlay.fence_scroll.scroll_to_item(next_sel);
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "down" if !matches.is_empty() => {
                     let mut next_sel = 0;
-                    if let Some(f) = &mut self.fence_menu {
+                    if let Some(f) = &mut self.overlay.fence_menu {
                         f.selected = (f.selected + 1) % matches.len();
                         next_sel = f.selected;
                     }
-                    self.fence_scroll.scroll_to_item(next_sel);
+                    self.overlay.fence_scroll.scroll_to_item(next_sel);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -147,12 +147,12 @@ impl MarkdownWorkspace {
                 "enter" | "tab" => {
                     let chosen = if !matches.is_empty() {
                         let sel = self
-                            .fence_menu
+                            .overlay.fence_menu
                             .as_ref()
                             .map_or(0, |f| f.selected.min(matches.len() - 1));
                         matches[sel].token.to_string()
                     } else {
-                        self.fence_menu
+                        self.overlay.fence_menu
                             .as_ref()
                             .map(|f| f.query.clone())
                             .unwrap_or_default()
@@ -166,11 +166,11 @@ impl MarkdownWorkspace {
         }
 
         // `/` 斜杠菜单打开时优先接管方向键（支持顶部 6 列基础网格 2D 导航）、回车与 Esc
-        if self.slash_menu.is_some() {
+        if self.overlay.slash_menu.is_some() {
             let locale = Self::locale(cx);
             let matches = self.filtered_slash_indices(locale);
             let is_grid_mode = self
-                .slash_menu
+                .overlay.slash_menu
                 .as_ref()
                 .is_some_and(|s| s.query.trim().is_empty());
             let grid_len = if is_grid_mode {
@@ -180,13 +180,13 @@ impl MarkdownWorkspace {
             };
             match key {
                 "escape" => {
-                    self.slash_menu = None;
+                    self.overlay.slash_menu = None;
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "left" if is_grid_mode && !matches.is_empty() => {
-                    if let Some(s) = &mut self.slash_menu
+                    if let Some(s) = &mut self.overlay.slash_menu
                         && s.selected < grid_len
                     {
                         s.selected = if s.selected == 0 {
@@ -200,7 +200,7 @@ impl MarkdownWorkspace {
                     }
                 }
                 "right" if is_grid_mode && !matches.is_empty() => {
-                    if let Some(s) = &mut self.slash_menu
+                    if let Some(s) = &mut self.overlay.slash_menu
                         && s.selected < grid_len
                     {
                         s.selected = (s.selected + 1) % grid_len;
@@ -210,7 +210,7 @@ impl MarkdownWorkspace {
                     }
                 }
                 "up" if !matches.is_empty() => {
-                    if let Some(s) = &mut self.slash_menu {
+                    if let Some(s) = &mut self.overlay.slash_menu {
                         if is_grid_mode && s.selected < grid_len {
                             if s.selected >= SLASH_GRID_COLS {
                                 s.selected -= SLASH_GRID_COLS;
@@ -232,7 +232,7 @@ impl MarkdownWorkspace {
                     return;
                 }
                 "down" if !matches.is_empty() => {
-                    if let Some(s) = &mut self.slash_menu {
+                    if let Some(s) = &mut self.overlay.slash_menu {
                         if is_grid_mode && s.selected < grid_len {
                             if s.selected + SLASH_GRID_COLS < grid_len {
                                 s.selected += SLASH_GRID_COLS;
@@ -250,7 +250,7 @@ impl MarkdownWorkspace {
                     return;
                 }
                 "enter" | "tab" if !matches.is_empty() => {
-                    let sel = self.slash_menu.as_ref().map_or(0, |s| s.selected);
+                    let sel = self.overlay.slash_menu.as_ref().map_or(0, |s| s.selected);
                     if let Some(&spec_idx) = matches.get(sel) {
                         self.execute_slash_kind(SLASH_SPECS[spec_idx].kind, window, cx);
                     }

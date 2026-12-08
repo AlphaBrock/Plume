@@ -89,12 +89,12 @@ impl MarkdownWorkspace {
     ) {
         let blocked = self.mode != EditorViewMode::Wysiwyg
             || self.show_home
-            || self.slash_menu.is_some()
-            || self.fence_menu.is_some()
-            || self.block_menu.is_some()
-            || self.emoji_picker.is_some()
+            || self.overlay.slash_menu.is_some()
+            || self.overlay.fence_menu.is_some()
+            || self.overlay.block_menu.is_some()
+            || self.overlay.emoji_picker.is_some()
             || self.app_menu.is_some()
-            || self.command_palette.is_some();
+            || self.overlay.command_palette.is_some();
 
         if blocked {
             if self.footnote.pill_hovered {
@@ -160,12 +160,12 @@ impl MarkdownWorkspace {
         if self.mode != EditorViewMode::Wysiwyg
             || self.show_home
             || self.dragging
-            || self.slash_menu.is_some()
-            || self.fence_menu.is_some()
-            || self.block_menu.is_some()
-            || self.emoji_picker.is_some()
+            || self.overlay.slash_menu.is_some()
+            || self.overlay.fence_menu.is_some()
+            || self.overlay.block_menu.is_some()
+            || self.overlay.emoji_picker.is_some()
             || self.app_menu.is_some()
-            || self.command_palette.is_some()
+            || self.overlay.command_palette.is_some()
         {
             return None;
         }

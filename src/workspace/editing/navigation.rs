@@ -310,9 +310,9 @@ impl MarkdownWorkspace {
             return;
         }
 
-        self.slash_menu = None;
-        self.fence_menu = None;
-        self.emoji_autocomplete = None;
+        self.overlay.slash_menu = None;
+        self.overlay.fence_menu = None;
+        self.overlay.emoji_autocomplete = None;
         let LeafAddr::Block(idx) = addr else {
             return;
         };
@@ -530,8 +530,8 @@ impl MarkdownWorkspace {
                 self.place_caret(prev_addr, Caret::new(prev_len), shift);
             }
         }
-        self.slash_menu = None;
-        self.fence_menu = None;
+        self.overlay.slash_menu = None;
+        self.overlay.fence_menu = None;
         self.ensure_caret_visible();
         cx.notify();
     }

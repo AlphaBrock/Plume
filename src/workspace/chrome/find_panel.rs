@@ -46,10 +46,10 @@ impl MarkdownWorkspace {
 
     pub(in crate::workspace) fn open_find_panel(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.find.open_tab(replace);
-        self.slash_menu = None;
-        self.fence_menu = None;
-        self.block_menu = None;
-        self.emoji_picker = None;
+        self.overlay.slash_menu = None;
+        self.overlay.fence_menu = None;
+        self.overlay.block_menu = None;
+        self.overlay.emoji_picker = None;
         // 源码模式下若用户已选中单行短词，自动预填到查找框，与主流编辑器体验一致
         if self.mode != EditorViewMode::Wysiwyg {
             let selected = self.source_editor.read(cx).selected_text().to_string();

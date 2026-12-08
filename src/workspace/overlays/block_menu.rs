@@ -9,7 +9,7 @@ impl MarkdownWorkspace {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let bm = self.block_menu.as_ref()?;
+        let bm = self.overlay.block_menu.as_ref()?;
         let block = self.doc.blocks.get(bm.block_idx)?;
         if block.id() != bm.block_id {
             return None;
@@ -117,7 +117,7 @@ impl MarkdownWorkspace {
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.block_menu = None;
+                                this.overlay.block_menu = None;
                                 match kind {
                                     SlashKind::Paragraph => this.doc.set_heading_level(idx, 0),
                                     SlashKind::Heading(lv) => this.doc.set_heading_level(idx, lv),
@@ -177,7 +177,7 @@ impl MarkdownWorkspace {
                 .hover(move |s| s.bg(hov_bg))
                 .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
                     if *hovering
-                        && let Some(m) = &mut this.block_menu
+                        && let Some(m) = &mut this.overlay.block_menu
                         && m.sub.is_some()
                     {
                         m.sub = None;
@@ -205,7 +205,7 @@ impl MarkdownWorkspace {
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.block_menu = None;
+                    this.overlay.block_menu = None;
                     if let Some(n) = this.doc.move_block_up(idx) {
                         this.place_caret(LeafAddr::Block(n), Caret::new(0), false);
                         window.focus(&this.focus_handle, cx);
@@ -222,7 +222,7 @@ impl MarkdownWorkspace {
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.block_menu = None;
+                    this.overlay.block_menu = None;
                     if let Some(n) = this.doc.move_block_down(idx) {
                         this.place_caret(LeafAddr::Block(n), Caret::new(0), false);
                         window.focus(&this.focus_handle, cx);
@@ -241,7 +241,7 @@ impl MarkdownWorkspace {
                         cx,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.block_menu = None;
+                        this.overlay.block_menu = None;
                         this.doc.indent_list_item(idx, 1);
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
@@ -256,7 +256,7 @@ impl MarkdownWorkspace {
                         cx,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.block_menu = None;
+                        this.overlay.block_menu = None;
                         this.doc.indent_list_item(idx, -1);
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
@@ -274,7 +274,7 @@ impl MarkdownWorkspace {
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.block_menu = None;
+                    this.overlay.block_menu = None;
                     if let Some(b) = this.doc.blocks.get(idx) {
                         cx.write_to_clipboard(ClipboardItem::new_string(b.to_markdown()));
                     }
@@ -294,7 +294,7 @@ impl MarkdownWorkspace {
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.block_menu = None;
+                    this.overlay.block_menu = None;
                     if let Some(b) = this.doc.blocks.get(idx) {
                         Self::copy_with_notice(b.to_markdown(), window, cx);
                     }
@@ -311,7 +311,7 @@ impl MarkdownWorkspace {
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.block_menu = None;
+                    this.overlay.block_menu = None;
                     if let Some(n) = this.doc.duplicate_block(idx) {
                         this.place_caret(LeafAddr::Block(n), Caret::new(0), false);
                         window.focus(&this.focus_handle, cx);
@@ -328,7 +328,7 @@ impl MarkdownWorkspace {
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.block_menu = None;
+                    this.overlay.block_menu = None;
                     let next = this.doc.delete_block(idx);
                     this.place_caret(LeafAddr::Block(next), Caret::new(0), false);
                     this.clamp_cursor_after_doc_change();
@@ -355,7 +355,7 @@ impl MarkdownWorkspace {
                     .hover(move |s| s.bg(pal.hover_bg))
                     .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
                         if *hovering
-                            && let Some(m) = &mut this.block_menu
+                            && let Some(m) = &mut this.overlay.block_menu
                             && m.sub.is_none_or(|s| s.edge() != InsertEdge::Above)
                         {
                             m.sub = Some(BlockMenuSub::Add(InsertEdge::Above));
@@ -364,7 +364,7 @@ impl MarkdownWorkspace {
                     }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(m) = &mut this.block_menu {
+                        if let Some(m) = &mut this.overlay.block_menu {
                             m.sub = Some(BlockMenuSub::Add(InsertEdge::Above));
                             cx.notify();
                         }
@@ -406,7 +406,7 @@ impl MarkdownWorkspace {
                     .hover(move |s| s.bg(pal.hover_bg))
                     .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
                         if *hovering
-                            && let Some(m) = &mut this.block_menu
+                            && let Some(m) = &mut this.overlay.block_menu
                             && m.sub.is_none_or(|s| s.edge() != InsertEdge::Below)
                         {
                             m.sub = Some(BlockMenuSub::Add(InsertEdge::Below));
@@ -415,7 +415,7 @@ impl MarkdownWorkspace {
                     }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(m) = &mut this.block_menu {
+                        if let Some(m) = &mut this.overlay.block_menu {
                             m.sub = Some(BlockMenuSub::Add(InsertEdge::Below));
                             cx.notify();
                         }
@@ -549,7 +549,7 @@ impl MarkdownWorkspace {
                         .hover(move |s| s.bg(pal.hover_bg))
                         .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                             if *hovering
-                                && let Some(m) = &mut this.block_menu
+                                && let Some(m) = &mut this.overlay.block_menu
                                 && m.sub != Some(next_sub)
                             {
                                 m.sub = Some(next_sub);
@@ -559,7 +559,7 @@ impl MarkdownWorkspace {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if kind == SlashKind::CalloutMenu {
-                                if let Some(m) = &mut this.block_menu {
+                                if let Some(m) = &mut this.overlay.block_menu {
                                     m.sub = Some(BlockMenuSub::AddCallout(edge));
                                     cx.notify();
                                 }
@@ -596,7 +596,7 @@ impl MarkdownWorkspace {
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(list.overflow_y_scrollbar());
-            motion::animate_popover(panel, ("bm-sub-anim", self.block_menu_anim_epoch), 4.0)
+            motion::animate_popover(panel, ("bm-sub-anim", self.overlay.block_menu_anim_epoch), 4.0)
                 .into_any_element()
         });
 
@@ -627,7 +627,7 @@ impl MarkdownWorkspace {
                         wrapper.on_mouse_down_out(cx.listener(move |this, _, window, cx| {
                             this.dismiss_on_outside(OverlayKind::Block(menu_block_id), window, cx)
                         })),
-                        ("blk-menu-anim", self.block_menu_anim_epoch),
+                        ("blk-menu-anim", self.overlay.block_menu_anim_epoch),
                         6.0,
                     )),
             )

@@ -5,10 +5,10 @@ use super::super::*;
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
-        self.slash_menu = None;
-        self.fence_menu = None;
-        self.block_menu = None;
-        self.emoji_picker = None;
+        self.overlay.slash_menu = None;
+        self.overlay.fence_menu = None;
+        self.overlay.block_menu = None;
+        self.overlay.emoji_picker = None;
         self.command_state
             .update(cx, |s, cx| s.set_query("", window, cx));
 
@@ -255,11 +255,11 @@ impl MarkdownWorkspace {
                 .collect(),
         );
 
-        self.command_palette_epoch = self.command_palette_epoch.wrapping_add(1);
-        self.command_palette = Some(CommandPaletteOverlay {
+        let anim_epoch = self.overlay.next_command_palette_epoch();
+        self.overlay.command_palette = Some(CommandPaletteOverlay {
             group_specs,
             action_matrix,
-            anim_epoch: self.command_palette_epoch,
+            anim_epoch,
         });
         let cmd = self.command_state.clone();
         window.defer(cx, move |window, cx| {
@@ -274,7 +274,7 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.command_palette.take().is_none() {
+        if self.overlay.command_palette.take().is_none() {
             return;
         }
         if restore_focus {
@@ -291,7 +291,7 @@ impl MarkdownWorkspace {
         sidebar_outer_w: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let overlay = self.command_palette.as_ref()?;
+        let overlay = self.overlay.command_palette.as_ref()?;
         let locale = Self::locale(cx);
         let dark = theme::is_dark(cx);
         let is_zh = locale == Locale::Chinese;

@@ -159,7 +159,7 @@ impl MarkdownWorkspace {
     // ---- `/` 斜杠快速插入菜单（6 列基础网格与彩色常用列表） ----
 
     pub(in crate::workspace) fn filtered_slash_indices(&self, locale: Locale) -> Vec<usize> {
-        let Some(slash) = &self.slash_menu else {
+        let Some(slash) = &self.overlay.slash_menu else {
             return Vec::new();
         };
         let q = slash.query.trim().to_lowercase();
@@ -197,14 +197,14 @@ impl MarkdownWorkspace {
 
     pub(in crate::workspace) fn sync_slash_query_after_edit(&mut self, addr: LeafAddr, caret: usize, cx: &App) {
         let Some((slash_addr, trigger)) = self
-            .slash_menu
+            .overlay.slash_menu
             .as_ref()
             .map(|s| (s.addr, s.trigger_offset))
         else {
             return;
         };
         if slash_addr != addr {
-            self.slash_menu = None;
+            self.overlay.slash_menu = None;
             return;
         }
         let Some(trigger) = trigger else {
@@ -216,25 +216,25 @@ impl MarkdownWorkspace {
         } else if text.get(trigger..).is_some_and(|s| s.starts_with('／')) {
             '／'.len_utf8()
         } else {
-            self.slash_menu = None;
+            self.overlay.slash_menu = None;
             return;
         };
         if caret < trigger + slash_len {
-            self.slash_menu = None;
+            self.overlay.slash_menu = None;
             return;
         }
         let end = clamp_str_boundary(&text, caret);
         let q = &text[trigger + slash_len..end];
         if q.contains('\n') || q.len() > 24 || (q.contains(' ') && q.len() > 1) {
-            self.slash_menu = None;
+            self.overlay.slash_menu = None;
             return;
         }
-        if let Some(slash) = self.slash_menu.as_mut() {
+        if let Some(slash) = self.overlay.slash_menu.as_mut() {
             slash.query = q.to_string();
             slash.sub = None;
         }
         let count = self.filtered_slash_indices(Self::locale(cx)).len();
-        if let Some(slash) = self.slash_menu.as_mut() {
+        if let Some(slash) = self.overlay.slash_menu.as_mut() {
             if count == 0 {
                 slash.selected = 0;
             } else {
@@ -320,7 +320,7 @@ impl MarkdownWorkspace {
         let Some(idx) = self.doc.blocks.iter().position(|b| b.id() == block_id) else {
             return;
         };
-        self.block_menu = None;
+        self.overlay.block_menu = None;
         let next = self.doc.delete_block(idx);
         self.place_caret(LeafAddr::Block(next), Caret::new(0), false);
         self.clamp_cursor_after_doc_change();
@@ -397,12 +397,12 @@ impl MarkdownWorkspace {
             return;
         }
         self.close_anchored_overlays();
-        self.emoji_anim_epoch = self.emoji_anim_epoch.wrapping_add(1);
+        self.overlay.bump_emoji_anim();
         self.with_sync_suppressed(|this| {
             this.emoji_search_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         });
-        self.emoji_picker = Some(EmojiPickerState {
+        self.overlay.emoji_picker = Some(EmojiPickerState {
             target,
             category_idx: 0,
             anchor,
@@ -419,7 +419,7 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(picker) = self.emoji_picker.take() else {
+        let Some(picker) = self.overlay.emoji_picker.take() else {
             return;
         };
         if record {
@@ -451,8 +451,7 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn insert_custom_emoji_callout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.emoji_seed = self.emoji_seed.wrapping_add(1);
-        let em = emoji::random_emoji(self.emoji_seed).to_string();
+        let em = emoji::random_emoji(self.overlay.next_emoji_seed(1)).to_string();
         self.insert_alert_with_emoji(AlertKind::Tip, Some(em), true, window, cx);
     }
 
@@ -467,7 +466,7 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let slash = self.slash_menu.take();
+        let slash = self.overlay.slash_menu.take();
         let caret_anchor = self
             .cursor_leaf
             .and_then(|a| self.doc.leaf_key_for(a))
@@ -509,8 +508,7 @@ impl MarkdownWorkspace {
                 return;
             }
             SlashKind::AlertEmoji => {
-                self.emoji_seed = self.emoji_seed.wrapping_add(1);
-                let em = emoji::random_emoji(self.emoji_seed).to_string();
+                let em = emoji::random_emoji(self.overlay.next_emoji_seed(1)).to_string();
                 self.insert_alert_with_emoji(AlertKind::Tip, Some(em), true, window, cx);
                 return;
             }
@@ -596,7 +594,7 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.block_menu = None;
+        self.overlay.block_menu = None;
         let clamped = anchor_idx.min(self.doc.blocks.len().saturating_sub(1));
         match edge {
             InsertEdge::Above => {

@@ -9,17 +9,17 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn sync_emoji_autocomplete(&mut self, addr: LeafAddr, caret: usize) {
         if !self.prefs.emoji_autocomplete
             || self.doc.leaf_rich_text(addr).is_none()
-            || self.slash_menu.is_some()
-            || self.fence_menu.is_some()
+            || self.overlay.slash_menu.is_some()
+            || self.overlay.fence_menu.is_some()
         {
-            self.emoji_autocomplete = None;
+            self.overlay.emoji_autocomplete = None;
             return;
         }
         let text = self.doc.leaf_rendered_text(addr);
         let end = clamp_str_boundary(&text, caret);
         let before = &text[..end];
         let Some(colon) = before.rfind(':') else {
-            self.emoji_autocomplete = None;
+            self.overlay.emoji_autocomplete = None;
             return;
         };
         // 冒号必须在行首或空白/标点之后，避免网址 `https://` 或时间 `12:30` 误触发
@@ -30,7 +30,7 @@ impl MarkdownWorkspace {
                 .next_back()
                 .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '（' | '【' | '「' | '，' | '。'));
         if !valid_boundary {
-            self.emoji_autocomplete = None;
+            self.overlay.emoji_autocomplete = None;
             return;
         }
         let query = &before[colon + 1..];
@@ -38,25 +38,25 @@ impl MarkdownWorkspace {
             || query.chars().count() > 24
             || query.chars().any(|c| c.is_whitespace() || c == ':' || c == '/')
         {
-            self.emoji_autocomplete = None;
+            self.overlay.emoji_autocomplete = None;
             return;
         }
         let matches = emoji::search(query);
         if matches.is_empty() {
-            self.emoji_autocomplete = None;
+            self.overlay.emoji_autocomplete = None;
             return;
         }
         let count = matches.len().min(MAX_EMOJI_SUGGESTIONS);
-        let was_none = self.emoji_autocomplete.is_none();
+        let was_none = self.overlay.emoji_autocomplete.is_none();
         let selected = self
-            .emoji_autocomplete
+            .overlay.emoji_autocomplete
             .as_ref()
             .filter(|st| st.addr == addr && st.trigger_offset == colon)
             .map_or(0, |st| st.selected.min(count.saturating_sub(1)));
         if was_none {
-            self.emoji_ac_anim_epoch = self.emoji_ac_anim_epoch.wrapping_add(1);
+            self.overlay.bump_emoji_ac_anim();
         }
-        self.emoji_autocomplete = Some(EmojiAutocompleteState {
+        self.overlay.emoji_autocomplete = Some(EmojiAutocompleteState {
             addr,
             trigger_offset: colon,
             query: query.to_string(),
@@ -67,7 +67,7 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn emoji_autocomplete_matches(
         &self,
     ) -> Vec<&'static emojis::Emoji> {
-        let Some(ac) = self.emoji_autocomplete.as_ref() else {
+        let Some(ac) = self.overlay.emoji_autocomplete.as_ref() else {
             return Vec::new();
         };
         emoji::search(&ac.query)
@@ -83,7 +83,7 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ac) = self.emoji_autocomplete.take() else {
+        let Some(ac) = self.overlay.emoji_autocomplete.take() else {
             return;
         };
         let end = self.cursor_head.index;
@@ -104,7 +104,7 @@ impl MarkdownWorkspace {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let ac = self.emoji_autocomplete.as_ref()?;
+        let ac = self.overlay.emoji_autocomplete.as_ref()?;
         let items = self.emoji_autocomplete_matches();
         if items.is_empty() {
             return None;
@@ -173,7 +173,7 @@ impl MarkdownWorkspace {
                     .snap_to_window_with_margin(px(12.))
                     .child(motion::animate_popover(
                         card,
-                        ("emoji-ac-anim", self.emoji_ac_anim_epoch),
+                        ("emoji-ac-anim", self.overlay.emoji_ac_anim_epoch),
                         3.0,
                     )),
             )

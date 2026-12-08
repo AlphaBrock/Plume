@@ -561,10 +561,10 @@ impl MarkdownWorkspace {
     /// 在浮层外按下鼠标（左右键都算）时收起它。搜索框里已经输了内容就留着，结果还要看。
     pub(in crate::workspace) fn dismiss_on_outside(&mut self, kind: OverlayKind, window: &mut Window, cx: &mut Context<Self>) {
         let closed = match kind {
-            OverlayKind::Slash => self.slash_menu.take().is_some(),
-            OverlayKind::Fence => self.fence_menu.take().is_some(),
-            OverlayKind::Block(_) => self.block_menu.take().is_some(),
-            OverlayKind::Emoji(_) => self.emoji_picker.take().is_some(),
+            OverlayKind::Slash => self.overlay.slash_menu.take().is_some(),
+            OverlayKind::Fence => self.overlay.fence_menu.take().is_some(),
+            OverlayKind::Block(_) => self.overlay.block_menu.take().is_some(),
+            OverlayKind::Emoji(_) => self.overlay.emoji_picker.take().is_some(),
             OverlayKind::HomeSearch => {
                 let empty = self.home_search_input.read(cx).value().is_empty();
                 let close = self.home.search_open && empty;

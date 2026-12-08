@@ -188,8 +188,8 @@ impl EntityInputHandler for MarkdownWorkspace {
 
         // 触发 `/`（兼容中文输入法全角 `／`）斜杠快速插入菜单或 ```` ``` ```` 围栏代码块语言匹配菜单
         if transformed {
-            self.slash_menu = None;
-            self.fence_menu = None;
+            self.overlay.slash_menu = None;
+            self.overlay.fence_menu = None;
         } else if (text == "/" || text == "／") && self.doc.leaf_rich_text(addr).is_some() {
             let rendered = self.doc.leaf_rendered_text(addr);
             let at_start_or_space = insert_pos == 0
@@ -198,11 +198,11 @@ impl EntityInputHandler for MarkdownWorkspace {
                     .next_back()
                     .is_some_and(char::is_whitespace);
             if at_start_or_space {
-                self.fence_menu = None;
-                self.block_menu = None;
-                self.emoji_picker = None;
-                self.slash_anim_epoch = self.slash_anim_epoch.wrapping_add(1);
-                self.slash_menu = Some(SlashMenuState {
+                self.overlay.fence_menu = None;
+                self.overlay.block_menu = None;
+                self.overlay.emoji_picker = None;
+                self.overlay.bump_slash_anim();
+                self.overlay.slash_menu = Some(SlashMenuState {
                     addr,
                     trigger_offset: Some(insert_pos),
                     query: String::new(),
@@ -211,7 +211,7 @@ impl EntityInputHandler for MarkdownWorkspace {
                     table_hover: None,
                 });
             }
-        } else if self.slash_menu.is_some() {
+        } else if self.overlay.slash_menu.is_some() {
             self.sync_slash_query_after_edit(addr, caret, cx);
         } else {
             self.sync_fence_menu(addr, caret);

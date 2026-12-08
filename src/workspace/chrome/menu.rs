@@ -206,10 +206,10 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         // 菜单和其它自绘浮层同时只开一个
-        self.slash_menu = None;
-        self.fence_menu = None;
-        self.block_menu = None;
-        self.emoji_picker = None;
+        self.overlay.slash_menu = None;
+        self.overlay.fence_menu = None;
+        self.overlay.block_menu = None;
+        self.overlay.emoji_picker = None;
         self.app_menu_epoch = self.app_menu_epoch.wrapping_add(1);
         self.menu_geometry.borrow_mut().sub_rows.clear();
         self.app_menu = Some(AppMenuState {

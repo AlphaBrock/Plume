@@ -831,7 +831,7 @@ impl MarkdownWorkspace {
             return;
         }
         self.pending_close = Some(pending);
-        self.command_palette = None;
+        self.overlay.command_palette = None;
         let locale = Self::locale(cx);
         let doc_title = self.document_title(locale);
         let save_weak = cx.entity().downgrade();
