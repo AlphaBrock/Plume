@@ -1,9 +1,17 @@
-use super::*;
-use super::text_util::extract_video_src;
-use crate::markdown::TableAlign;
-use crate::markdown::inline::Atom;
-use crate::markdown::style::AlertKind;
+use std::collections::HashMap;
+
 use gpui_kit::base::text::editor_host::BlockNode;
+
+use crate::markdown::TableAlign;
+use crate::markdown::blocks::Ctn;
+use crate::markdown::inline::Atom;
+use crate::markdown::richtext::block::{LeafAddr, RichBlock};
+use crate::markdown::richtext::rich_text::RichText;
+use crate::markdown::richtext::text_util::{
+    extract_video_src, next_word_in_str, prev_word_in_str, utf8_to_utf16_in, utf16_to_utf8_in,
+};
+use crate::markdown::richtext::{IMAGE_ATOM_LEN, InlineFormat, RichDoc};
+use crate::markdown::style::AlertKind;
 
 #[test]
 fn parses_html_img_and_markdown_img_in_tables() {

@@ -1,4 +1,7 @@
-use super::*;
+use crate::markdown::inline::{
+    ATOM_CHAR, ATOM_LEN, Atom, InlineView, Kind, build, build_shared, relevant_defs,
+};
+use crate::markdown::inline::ops::{delete, merge, slice, split, unwrap_kind, wrap_range};
 
 fn disp(src: &str) -> String {
     build(src, "", None).display
