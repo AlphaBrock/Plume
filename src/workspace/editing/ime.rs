@@ -306,7 +306,7 @@ impl EntityInputHandler for MarkdownWorkspace {
         let rendered = self.doc.leaf_rendered_text(addr);
         let helper = TextUnits::new(rendered);
         let byte_idx = helper.utf16_to_utf8(range_utf16.start);
-        let geoms = self.geometries.borrow();
+        let geoms = self.view_cache.geometries.borrow();
         let geom = geoms.get(&key)?;
         let pos = geom.position_for_index(byte_idx);
         let h = geom.line_height().max(px(18.0));
@@ -321,7 +321,7 @@ impl EntityInputHandler for MarkdownWorkspace {
     ) -> Option<usize> {
         let addr = self.cursor_leaf?;
         let key = self.doc.leaf_key_for(addr)?;
-        let geoms = self.geometries.borrow();
+        let geoms = self.view_cache.geometries.borrow();
         let geom = geoms.get(&key)?;
         let byte_idx = geom.index_for_position(point);
         let rendered = self.doc.leaf_rendered_text(addr);

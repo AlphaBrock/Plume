@@ -279,7 +279,7 @@ impl MarkdownWorkspace {
                             window.focus(&this.focus_handle, cx);
                         }
                     }
-                    let mut cache = this.measured.borrow_mut();
+                    let mut cache = this.view_cache.measured.borrow_mut();
                     for k in idx..=close_idx {
                         if let Some(b) = this.doc.blocks.get(k) {
                             cache.blocks.remove(&b.id());
@@ -409,7 +409,7 @@ impl MarkdownWorkspace {
                         this.place_caret(LeafAddr::Block(open_idx), Caret::new(0), false);
                         window.focus(&this.focus_handle, cx);
                     }
-                    let mut cache = this.measured.borrow_mut();
+                    let mut cache = this.view_cache.measured.borrow_mut();
                     for k in open_idx..=idx {
                         if let Some(b) = this.doc.blocks.get(k) {
                             cache.blocks.remove(&b.id());
@@ -703,7 +703,7 @@ impl MarkdownWorkspace {
                                         cx.stop_propagation();
                                         let next = !is_open;
                                         this.html_details_open.insert((block_id, details_idx), next);
-                                        this.measured.borrow_mut().blocks.remove(&block_id);
+                                        this.view_cache.measured.borrow_mut().blocks.remove(&block_id);
                                         cx.notify();
                                     }),
                                 )

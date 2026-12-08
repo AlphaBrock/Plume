@@ -26,7 +26,8 @@ use chrome::menu::{
 };
 use ops::{block_drag, table_ui};
 use substates::{
-    FindState, FootnoteHoverState, HomeSettingsState, OverlayState, SourceModeState, ZoomState,
+    DocViewCache, FindState, FootnoteHoverState, HomeSettingsState, OverlayState, SourceModeState,
+    ZoomState, memo,
 };
 use tabs::{DocTab, PendingClose};
 use types::*;
@@ -110,7 +111,7 @@ use crate::ui::{
     i18n::Locale,
     motion,
     theme::{self, Palette},
-    wysiwyg::{LeafGeometries, WysiwygSurface, hit_test_leaves},
+    wysiwyg::{WysiwygSurface, hit_test_leaves},
 };
 
 pub struct ActiveWorkspace(pub Option<WeakEntity<MarkdownWorkspace>>);
@@ -283,9 +284,6 @@ pub fn open(
 /// 全文脚注引用索引：ASCII 小写标签 → 引用它的叶子（文档顺序）。
 type FootnoteRefIndex = Arc<HashMap<String, Vec<LeafAddr>>>;
 
-/// 按 `(标签页, 文档版本)` 缓存的文档派生数据
-type DocCache<T> = RefCell<Option<((u64, u64), T)>>;
-
 /// 行内视频播放器同步状态：(block_id, rect, visible)
 type VideoSyncState = (u64, (i32, i32, i32, i32), bool);
 
@@ -321,24 +319,14 @@ pub struct MarkdownWorkspace {
     dragging: bool,
     caret_blink_on: bool,
     caret_blink_epoch: u64,
-    geometries: LeafGeometries,
-    /// 虚拟化：各块量到的外高（含上下外边距）和量的时候的状态
-    measured: Rc<RefCell<MeasureCache>>,
-    /// 上一帧各块顶部在滚动内容里的位置（最后一项是文档末尾），给跳转和大纲跟随用
-    block_tops: RefCell<Vec<f32>>,
+    /// 叶子排版几何、虚拟化块高与块顶，以及按 `(标签页, 文档版本)` 缓存的统计、大纲等派生数据
+    view_cache: DocViewCache,
     /// 排版列里正文（块手柄区右边）的左边缘，窗口坐标；表格浮动条按它对齐，不受单元格对齐方式影响
     content_left: Rc<Cell<f32>>,
     /// 排版列里正文的右边缘（窗口坐标），拖块时插入线画到这里
     content_right: Rc<Cell<f32>>,
     /// 光标块还没排版、先按块的位置滚过去了；下一帧排版好再精确对齐一次
     reveal_after_render: Cell<bool>,
-    /// 字数统计按块 128 位内容指纹缓存及按 `(tab_id, revision)` 命中的 O(1) 文档级快照缓存
-    stats_cache: RefCell<HashMap<u128, (usize, usize)>>,
-    cached_stats: RefCell<Option<((u64, u64), crate::markdown::DocStats)>>,
-    cached_outline: DocCache<Arc<Vec<crate::markdown::OutlineItem>>>,
-    cached_display_numbers: DocCache<Arc<HashMap<usize, u32>>>,
-    cached_footnote_refs: RefCell<Option<((u64, u64), FootnoteRefIndex)>>,
-    cached_block_index: DocCache<Rc<DocBlockIndex>>,
     /// 已上传图床、等关标签或退出时再删的本地临时图片
     pending_upload_cleanup: RefCell<Vec<UploadCleanup>>,
     /// 公式块与 Mermaid 块最近一次画成功的图：编辑源码时新图出来之前先显示它，块不会一跳一跳

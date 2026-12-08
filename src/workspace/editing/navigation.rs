@@ -539,7 +539,7 @@ impl MarkdownWorkspace {
     /// 光标所在显示行（自动换行后的那一行）的行首或行尾；还没排版时返回 None。
     pub(in crate::workspace) fn visual_line_edge(&self, addr: LeafAddr, end: bool) -> Option<Caret> {
         let key = self.doc.leaf_key_for(addr)?;
-        let geoms = self.geometries.borrow();
+        let geoms = self.view_cache.geometries.borrow();
         let geom = geoms.get(&key)?;
         let pos = geom.position_for_caret(self.cursor_head);
         let b = geom.bounds();
@@ -561,7 +561,7 @@ impl MarkdownWorkspace {
         let Some(key) = self.doc.leaf_key_for(addr) else {
             return;
         };
-        let geoms = self.geometries.borrow();
+        let geoms = self.view_cache.geometries.borrow();
         if let Some(geom) = geoms.get(&key) {
             let cur_pos = geom.position_for_caret(self.cursor_head);
             let lh = geom.line_height().max(px(18.0));

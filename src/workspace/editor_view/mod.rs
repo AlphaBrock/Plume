@@ -196,11 +196,11 @@ impl MarkdownWorkspace {
             resize_anchor_block.map(|i| i + 1),
         ];
         let (mut render_flags, tops, unmeasured_left) = {
-            let mut cache = self.measured.borrow_mut();
+            let mut cache = self.view_cache.measured.borrow_mut();
             let mut virtual_scroll_top = scroll_top;
             if let Some(ra) = *self.pending_resize_anchor.borrow() {
                 let target_idx = ra.anchor.block_idx.min(total.saturating_sub(1));
-                let prev_tops = self.block_tops.borrow();
+                let prev_tops = self.view_cache.block_tops.borrow();
                 if let Some(&est_top) = prev_tops.get(target_idx) {
                     let desired = desired_resize_offset(
                         ra.anchor.offset_from_top,
@@ -230,8 +230,8 @@ impl MarkdownWorkspace {
         if unmeasured_left {
             window.request_animation_frame();
         }
-        let current_env_gen = self.measured.borrow().env_gen;
-        self.block_tops.borrow_mut().clone_from(&tops);
+        let current_env_gen = self.view_cache.measured.borrow().env_gen;
+        self.view_cache.block_tops.borrow_mut().clone_from(&tops);
         // 拖着的块会滑到落点那里当空位，哪怕原位置已经滚出视口也要画（被 `<details>` 折叠隐藏的块除外）
         let drag_span = self.block_drag_span();
         for i in drag_span.clone().into_iter().flatten() {
@@ -286,7 +286,7 @@ impl MarkdownWorkspace {
             if metas.len() > items.len() {
                 planned.pop();
                 if let Some(Some((idx, id, key, ..))) = metas.pop() {
-                    self.measured.borrow_mut().blocks.insert_at(
+                    self.view_cache.measured.borrow_mut().blocks.insert_at(
                         idx,
                         id,
                         Measured {
@@ -744,7 +744,7 @@ impl MarkdownWorkspace {
         let resize_scroll = self.scroll_handle.clone();
         let viewport_anchor_sink = self.viewport_anchor.clone();
         let resize_anchor_sink = self.pending_resize_anchor.clone();
-        let geoms_for_anchor = self.geometries.clone();
+        let geoms_for_anchor = self.view_cache.geometries.clone();
         let active_cursor_info = self.cursor_leaf.and_then(|addr| {
             let key = self.doc.leaf_key_for(addr)?;
             Some((addr, key, self.cursor_head.index))
@@ -767,7 +767,7 @@ impl MarkdownWorkspace {
         let wide_for_anchor = self.prefs.wide_paper;
         let col_max_w_for_anchor = col_max_w_f32;
         let scale_bits_for_anchor = scale_bits;
-        let measured_sink = self.measured.clone();
+        let measured_sink = self.view_cache.measured.clone();
         let collapsed_heights_sink = self.collapsed_block_heights.clone();
 
         let pad_bottom = if self.prefs.typewriter_mode {
@@ -1025,7 +1025,7 @@ impl MarkdownWorkspace {
             cx.entity(),
             self.focus_handle.clone(),
             decorations,
-            self.geometries.clone(),
+            self.view_cache.geometries.clone(),
             caret_for_paint,
             pal.accent,
             focused

@@ -290,7 +290,7 @@ impl MarkdownWorkspace {
         self.sync_source_into_doc(cx);
         let ix = self.active_tab;
         let doc = std::mem::replace(&mut self.doc, placeholder_doc());
-        let measured = std::mem::take(&mut *self.measured.borrow_mut());
+        let measured = std::mem::take(&mut *self.view_cache.measured.borrow_mut());
         let tab = &mut self.tabs[ix];
         tab.doc = doc;
         tab.cursor_leaf = self.cursor_leaf;
@@ -314,22 +314,11 @@ impl MarkdownWorkspace {
         self.ime_marked_range = None;
         self.dragging = false;
         self.close_anchored_overlays();
-        self.geometries.borrow_mut().clear();
+        self.view_cache.clear_doc();
         self.source.synced_key = None;
         self.source.edited_since_sync = false;
-        self.block_tops.borrow_mut().clear();
         self.last_math_preview.borrow_mut().clear();
         self.last_mermaid_preview.borrow_mut().clear();
-        {
-            let mut stats = self.stats_cache.borrow_mut();
-            stats.clear();
-            stats.shrink_to_fit();
-        }
-        self.cached_outline.borrow_mut().take();
-        self.cached_stats.borrow_mut().take();
-        self.cached_display_numbers.borrow_mut().take();
-        self.cached_footnote_refs.borrow_mut().take();
-        self.cached_block_index.borrow_mut().take();
         self.pending_scroll_leaf = None;
         self.cancel_smooth_scroll();
         self.stop_inline_video();
@@ -403,7 +392,7 @@ impl MarkdownWorkspace {
         self.doc = doc;
         self.doc
             .set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
-        *self.measured.borrow_mut() = measured;
+        *self.view_cache.measured.borrow_mut() = measured;
         self.collapsed_code_blocks = collapsed;
         self.cursor_leaf = cursor_leaf;
         self.anchor_leaf = anchor_leaf;
@@ -507,7 +496,7 @@ impl MarkdownWorkspace {
             self.doc = doc;
         self.doc
             .set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
-            self.measured.borrow_mut().blocks.clear();
+            self.view_cache.measured.borrow_mut().blocks.clear();
             self.collapsed_code_blocks.clear();
             self.last_recovery_hash = None;
             self.cursor_leaf = Some(LeafAddr::Block(0));
@@ -621,7 +610,7 @@ impl MarkdownWorkspace {
             self.tabs[0] = DocTab::new(id, placeholder_doc(), false);
             self.doc = placeholder_doc();
             self.active_disk_stamp = None;
-            self.measured.borrow_mut().blocks.clear();
+            self.view_cache.measured.borrow_mut().blocks.clear();
             self.collapsed_code_blocks.clear();
             self.last_recovery_hash = None;
             self.cursor_leaf = Some(LeafAddr::Block(0));

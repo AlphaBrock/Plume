@@ -39,7 +39,7 @@ impl MarkdownWorkspace {
         let min_y = self.visible_block_min_y(cur_idx)?;
         let table_top_left = self.table_top_left(block_id);
         let anchor_pos = {
-            let geoms = self.geometries.borrow();
+            let geoms = self.view_cache.geometries.borrow();
             let geom = geoms.get(&first_key)?;
             let b = geom.bounds();
             // 停在列把手和插入点上面，不挡住它们
@@ -312,7 +312,7 @@ impl MarkdownWorkspace {
         if viewport.size.height < px(1.) {
             return Some(px(48.));
         }
-        let tops = self.block_tops.borrow();
+        let tops = self.view_cache.block_tops.borrow();
         if let Some(&top) = tops.get(idx) {
             let origin = f32::from(viewport.top()) + f32::from(self.scroll_handle.offset().y);
             let block_top = origin + top;
@@ -358,7 +358,7 @@ impl MarkdownWorkspace {
             (self.doc.leaf_key_for(addr)?, sel.start, is_table_header)
         };
         let (pos, line_h) = {
-            let geoms = self.geometries.borrow();
+            let geoms = self.view_cache.geometries.borrow();
             let geom = geoms.get(&key)?;
             (geom.position_for_index(index), geom.line_height().max(px(20.)))
         };

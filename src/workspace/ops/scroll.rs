@@ -13,7 +13,7 @@ impl MarkdownWorkspace {
         if viewport.size.height <= px(1.0) {
             return false;
         }
-        let geoms = self.geometries.borrow();
+        let geoms = self.view_cache.geometries.borrow();
         let Some(geom) = geoms.get(&leaf_key) else {
             // 块不在画的范围里（虚拟化）：先按记下的块位置滚过去，下一帧排版好再精确对齐
             self.scroll_to_block_top(addr, false);
@@ -32,7 +32,7 @@ impl MarkdownWorkspace {
     /// 超出底部时也只按最小距离滚入视口，不强制顶对齐。返回是否真的滚动了。
     pub(in crate::workspace) fn scroll_to_block_top(&self, addr: LeafAddr, only_if_hidden: bool) -> bool {
         let idx = addr.block_index();
-        let tops = self.block_tops.borrow();
+        let tops = self.view_cache.block_tops.borrow();
         let (Some(&top), Some(&bottom)) = (tops.get(idx), tops.get(idx + 1)) else {
             return false;
         };
@@ -74,7 +74,7 @@ impl MarkdownWorkspace {
         if viewport.size.height <= px(1.0) {
             return false;
         }
-        let geoms = self.geometries.borrow();
+        let geoms = self.view_cache.geometries.borrow();
         let Some(geom) = geoms.get(&leaf_key) else {
             // 光标块还没排版（刚插入或跳到视口外）：先按块位置滚入视口，待本轮渲染排版后再精确对齐
             if self.scroll_to_block_top(addr, true) {
@@ -176,7 +176,7 @@ impl MarkdownWorkspace {
 
         // 优先使用已排版的精确几何位置
         if let Some(leaf_key) = self.doc.leaf_key_for(addr) {
-            let geoms = self.geometries.borrow();
+            let geoms = self.view_cache.geometries.borrow();
             if let Some(geom) = geoms.get(&leaf_key) {
                 let target_top = viewport.top() + px(32.0);
                 let delta = f32::from(geom.bounds().top() - target_top);
@@ -188,7 +188,7 @@ impl MarkdownWorkspace {
 
         // 未渲染（虚拟化）的块：按记下的块位置估算目标，滚入视口排版后再平滑微调对齐
         let idx = addr.block_index();
-        let tops = self.block_tops.borrow();
+        let tops = self.view_cache.block_tops.borrow();
         let top = *tops.get(idx)?;
         if !top.is_finite() {
             return None;
@@ -225,7 +225,7 @@ impl MarkdownWorkspace {
         let has_exact_geom = self
             .doc
             .leaf_key_for(addr)
-            .is_some_and(|k| self.geometries.borrow().contains_key(&k));
+            .is_some_and(|k| self.view_cache.geometries.borrow().contains_key(&k));
         if (target_y - current_y).abs() < 1.0 {
             self.cancel_smooth_scroll();
             if !has_exact_geom {
@@ -268,7 +268,7 @@ impl MarkdownWorkspace {
         }
         // 目标块一旦渲染排版出精确位置，无感微调目标值避免虚拟化高度偏差
         let exact_y = self.doc.leaf_key_for(target_addr).and_then(|leaf_key| {
-            let geoms = self.geometries.borrow();
+            let geoms = self.view_cache.geometries.borrow();
             geoms.get(&leaf_key).and_then(|geom| {
                 let viewport = self.scroll_handle.bounds();
                 let target_top = viewport.top() + px(32.0);
@@ -413,7 +413,7 @@ impl MarkdownWorkspace {
         if self.mode == EditorViewMode::Wysiwyg {
             let viewport = self.scroll_handle.bounds();
             let view_h = f32::from(viewport.size.height);
-            let tops = self.block_tops.borrow();
+            let tops = self.view_cache.block_tops.borrow();
             if view_h > 1.0 && tops.len() > 1 {
                 let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
                 return resolve_active_outline_heading(
@@ -445,7 +445,7 @@ impl MarkdownWorkspace {
             return;
         }
         let window = if self.mode == EditorViewMode::Wysiwyg {
-            let tops = self.block_tops.borrow();
+            let tops = self.view_cache.block_tops.borrow();
             if tops.len() != total + 1 {
                 return;
             }
@@ -564,18 +564,7 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(ratio) = self.zoom.set_factor(next_zoom) {
-            {
-                let mut cache = self.measured.borrow_mut();
-                for m in cache.blocks.values_mut() {
-                    m.height *= ratio;
-                }
-            }
-            {
-                let mut tops = self.block_tops.borrow_mut();
-                for t in tops.iter_mut() {
-                    *t *= ratio;
-                }
-            }
+            self.view_cache.scale_heights(ratio);
             if self.mode == EditorViewMode::Wysiwyg {
                 let cur_off = self.scroll_handle.offset();
                 let cur_scroll_top = -f32::from(cur_off.y);

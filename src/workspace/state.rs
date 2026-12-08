@@ -480,73 +480,43 @@ impl MarkdownWorkspace {
     }
 
     pub(super) fn doc_stats(&self) -> crate::markdown::DocStats {
-        let key = self.doc_cache_key();
-        if let Some((k, stats)) = *self.cached_stats.borrow()
-            && k == key
-        {
-            return stats;
-        }
-        let stats = self.doc.stats_with(&mut self.stats_cache.borrow_mut());
-        *self.cached_stats.borrow_mut() = Some((key, stats));
-        stats
+        memo(&self.view_cache.stats, self.doc_cache_key(), || {
+            self.doc.stats_with(&mut self.view_cache.stats_cache.borrow_mut())
+        })
     }
 
     pub(super) fn doc_outline(&self) -> Arc<Vec<crate::markdown::OutlineItem>> {
-        let key = self.doc_cache_key();
-        if let Some((k, ref items)) = *self.cached_outline.borrow()
-            && k == key
-        {
-            return items.clone();
-        }
-        let items = Arc::new(self.doc.outline());
-        *self.cached_outline.borrow_mut() = Some((key, items.clone()));
-        items
+        memo(&self.view_cache.outline, self.doc_cache_key(), || {
+            Arc::new(self.doc.outline())
+        })
     }
 
     /// 标题块下标与跨块 `<details>` 分组，按 `(标签页, 文档版本)` 缓存。
     pub(super) fn doc_block_index(&self) -> Rc<DocBlockIndex> {
-        let key = self.doc_cache_key();
-        if let Some((k, ref index)) = *self.cached_block_index.borrow()
-            && k == key
-        {
-            return index.clone();
-        }
-        let index = Rc::new(DocBlockIndex {
-            headings: self
-                .doc
-                .blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, b)| matches!(b, RichBlock::Heading { .. }).then_some(idx))
-                .collect(),
-            details_spans: editor_view::multiblock_details_spans(&self.doc),
-        });
-        *self.cached_block_index.borrow_mut() = Some((key, index.clone()));
-        index
+        memo(&self.view_cache.block_index, self.doc_cache_key(), || {
+            Rc::new(DocBlockIndex {
+                headings: self
+                    .doc
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, b)| matches!(b, RichBlock::Heading { .. }).then_some(idx))
+                    .collect(),
+                details_spans: editor_view::multiblock_details_spans(&self.doc),
+            })
+        })
     }
 
     /// 全文脚注引用位置索引（小写标签 → 引用所在叶子，按文档顺序），按 `(标签页, 文档版本)` 缓存。
     pub(super) fn doc_footnote_refs(&self) -> FootnoteRefIndex {
-        let key = self.doc_cache_key();
-        if let Some((k, ref refs)) = *self.cached_footnote_refs.borrow()
-            && k == key
-        {
-            return refs.clone();
-        }
-        let refs = Arc::new(self.doc.footnote_ref_index());
-        *self.cached_footnote_refs.borrow_mut() = Some((key, refs.clone()));
-        refs
+        memo(&self.view_cache.footnote_refs, self.doc_cache_key(), || {
+            Arc::new(self.doc.footnote_ref_index())
+        })
     }
 
     pub(super) fn doc_display_numbers(&self) -> Arc<HashMap<usize, u32>> {
-        let key = self.doc_cache_key();
-        if let Some((k, ref nums)) = *self.cached_display_numbers.borrow()
-            && k == key
-        {
-            return nums.clone();
-        }
-        let nums = Arc::new(self.doc.display_numbers());
-        *self.cached_display_numbers.borrow_mut() = Some((key, nums.clone()));
-        nums
+        memo(&self.view_cache.display_numbers, self.doc_cache_key(), || {
+            Arc::new(self.doc.display_numbers())
+        })
     }
 }

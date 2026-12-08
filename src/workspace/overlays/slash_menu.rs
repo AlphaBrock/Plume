@@ -283,7 +283,7 @@ impl MarkdownWorkspace {
         let slash = self.overlay.slash_menu.as_ref()?;
         let key = self.doc.leaf_key_for(slash.addr)?;
         let (pos, lh) = {
-            let geoms = self.geometries.borrow();
+            let geoms = self.view_cache.geometries.borrow();
             let geom = geoms.get(&key)?;
             let offset = slash.trigger_offset.unwrap_or(0);
             (geom.position_for_index(offset), geom.line_height().max(px(20.)))
@@ -549,7 +549,7 @@ impl MarkdownWorkspace {
         let fence = self.overlay.fence_menu.as_ref()?;
         let key = self.doc.leaf_key_for(fence.addr)?;
         let (pos, lh) = {
-            let geoms = self.geometries.borrow();
+            let geoms = self.view_cache.geometries.borrow();
             let geom = geoms.get(&key)?;
             let offset = self.cursor_head.index;
             (geom.position_for_index(offset), geom.line_height().max(px(20.)))

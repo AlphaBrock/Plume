@@ -208,7 +208,7 @@ impl MarkdownWorkspace {
                     if ix == self.active_tab {
                         let prev_scroll = self.scroll_handle.offset();
                         self.doc = reloaded;
-                        self.measured.borrow_mut().blocks.clear();
+                        self.view_cache.measured.borrow_mut().blocks.clear();
                         self.collapsed_code_blocks.clear();
                         self.reset_doc_view_state();
                         self.clamp_cursor_after_doc_change();
@@ -331,7 +331,7 @@ impl MarkdownWorkspace {
                     let prev_scroll = this.scroll_handle.offset();
                     this.discard_recovery();
                     this.doc = reloaded;
-                    this.measured.borrow_mut().blocks.clear();
+                    this.view_cache.measured.borrow_mut().blocks.clear();
                     this.collapsed_code_blocks.clear();
                     this.reset_doc_view_state();
                     this.clamp_cursor_after_doc_change();

@@ -46,7 +46,7 @@ impl MarkdownWorkspace {
         if self.mode != EditorViewMode::Wysiwyg || self.show_home {
             return None;
         }
-        let geoms = self.geometries.borrow();
+        let geoms = self.view_cache.geometries.borrow();
         for (&leaf_key, geom) in geoms.iter() {
             if !geom.bounds().contains(&pos) {
                 continue;
@@ -170,7 +170,7 @@ impl MarkdownWorkspace {
             return None;
         }
 
-        let geoms = self.geometries.borrow();
+        let geoms = self.view_cache.geometries.borrow();
 
         // 1. 悬停 / 点击固定的折叠态脚注胶囊
         if let Some(pop) = self.footnote.popover.as_ref()

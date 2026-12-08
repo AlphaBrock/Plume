@@ -264,7 +264,7 @@ impl MarkdownWorkspace {
         let prev_origin = self
             .cursor_leaf
             .and_then(|a| self.doc.leaf_key_for(a))
-            .and_then(|k| self.geometries.borrow().get(&k).map(|g| g.bounds().origin));
+            .and_then(|k| self.view_cache.geometries.borrow().get(&k).map(|g| g.bounds().origin));
         let idx = self.current_block_index();
         let sample = Self::locale(cx).text("alert_sample").to_string();
         let next = self.doc.insert_alert_with_emoji(idx, kind, emoji, &sample);
@@ -471,7 +471,7 @@ impl MarkdownWorkspace {
             .cursor_leaf
             .and_then(|a| self.doc.leaf_key_for(a))
             .and_then(|k| {
-                let geoms = self.geometries.borrow();
+                let geoms = self.view_cache.geometries.borrow();
                 let g = geoms.get(&k)?;
                 let p = g.position_for_index(self.cursor_head.index);
                 Some(point(p.x, p.y + g.line_height().max(px(20.)) + px(4.)))

@@ -193,6 +193,7 @@ impl MarkdownWorkspace {
         };
 
         let old_h = self
+            .view_cache
             .measured
             .borrow()
             .blocks
@@ -218,14 +219,14 @@ impl MarkdownWorkspace {
         // 先将实测缓存回填为收起态高度：
         // 1. 离屏块立即同步缩短滚动条总高；
         // 2. 在屏/虚拟窗口内的块下一帧 planned_tops 与实际高度对齐，避免二次抖动。
-        if let Some(entry) = self.measured.borrow_mut().blocks.get_mut(&old_id) {
+        if let Some(entry) = self.view_cache.measured.borrow_mut().blocks.get_mut(&old_id) {
             entry.height = collapsed_h;
             entry.key.state[0] = false;
         }
 
         let cur_off = self.scroll_handle.offset();
         let scroll_top = -f32::from(cur_off.y);
-        let old_top = self.block_tops.borrow().get(old_idx).copied().unwrap_or(0.0);
+        let old_top = self.view_cache.block_top(old_idx);
         let is_above_target = next_block_idx.is_some_and(|ni| old_idx < ni);
         let is_above_viewport = old_top + old_h <= scroll_top + 4.0;
         if let Some(next_scroll_top) = super::editor_view::compensated_scroll_top_on_collapse(
@@ -565,7 +566,7 @@ impl MarkdownWorkspace {
         if view_h > 10.0 {
             if let Some(addr) = self.cursor_leaf
                 && let Some(key) = self.doc.leaf_key_for(addr)
-                && let Some(geom) = self.geometries.borrow().get(&key)
+                && let Some(geom) = self.view_cache.geometries.borrow().get(&key)
             {
                 let caret_y = f32::from(geom.position_for_caret(self.cursor_head).y);
                 let lh = f32::from(geom.line_height()).max(18.0);
@@ -579,7 +580,7 @@ impl MarkdownWorkspace {
             }
 
             let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
-            let tops = self.block_tops.borrow();
+            let tops = self.view_cache.block_tops.borrow();
             if tops.len() > 1 {
                 let first_vis = tops
                     .iter()
@@ -687,7 +688,7 @@ impl MarkdownWorkspace {
                 self.source.synced_key = Some(self.doc_cache_key());
             }
             // 后台解析可能已把源码采用进文档（此时上面跳过），所见即所得的几何缓存一律作废
-            self.geometries.borrow_mut().clear();
+            self.view_cache.geometries.borrow_mut().clear();
             let target_block = self.doc.block_index_for_source_line(src_line);
             let target_addr = LeafAddr::Block(target_block);
             self.place_caret(target_addr, Caret::new(0), false);

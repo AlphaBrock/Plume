@@ -221,7 +221,7 @@ impl MarkdownWorkspace {
 
     /// 卡片相对块原位置挪了多少（x, y）
     fn card_offset(&self, drag: &BlockDrag, start: usize) -> (f32, f32) {
-        let top = self.block_tops.borrow().get(start).copied().unwrap_or(0.0);
+        let top = self.view_cache.block_top(start);
         let dy = f32::from(drag.pointer.y) - drag.grab - self.content_origin_y() - top;
         (f32::from(drag.pointer.x - drag.origin.x), dy)
     }
@@ -255,7 +255,7 @@ impl MarkdownWorkspace {
 
     /// 一组块正文的总高度（不含首块上边距、末块下边距；单个一二级标题不含下面的分隔线）
     fn span_body_height(&self, span: &Range<usize>) -> f32 {
-        let tops = self.block_tops.borrow();
+        let tops = self.view_cache.block_tops.borrow();
         let (Some(a), Some(b)) = (tops.get(span.start), tops.get(span.end)) else {
             return 0.0;
         };
@@ -268,7 +268,7 @@ impl MarkdownWorkspace {
     /// 落点：把拖走的块从文档里拿掉以后，离卡片顶边最近的那条块间缝。
     /// 缝的位置不随当前落点变化，所以不会在两个落点之间来回跳。
     fn block_drop_at(&self, pointer_y: f32, grab: f32, span: &Range<usize>) -> Option<usize> {
-        let tops = self.block_tops.borrow();
+        let tops = self.view_cache.block_tops.borrow();
         let n = self.doc.blocks.len();
         if tops.len() < n + 1 || span.end > n {
             return None;
@@ -285,7 +285,7 @@ impl MarkdownWorkspace {
     /// 落在 `drop` 时：中间每块该往哪挪（滑开一个拖走块的高度），以及拖走的块整体挪多少
     fn shift_targets(&self, span: &Range<usize>, drop: Option<usize>) -> (HashMap<u64, f32>, f32) {
         let mut out = HashMap::new();
-        let tops = self.block_tops.borrow();
+        let tops = self.view_cache.block_tops.borrow();
         let (Some(d), true) = (drop, tops.len() > self.doc.blocks.len()) else {
             return (out, 0.0);
         };
@@ -319,7 +319,7 @@ impl MarkdownWorkspace {
         drag.drop = drop;
         self.block_drag = Some(drag);
         let (targets, moved) = self.shift_targets(&span, drop);
-        let body_top = self.block_tops.borrow().get(span.start).copied().unwrap_or(0.0) + flow_margins(&self.doc, span.start).0;
+        let body_top = self.view_cache.block_top(span.start) + flow_margins(&self.doc, span.start).0;
         // 列表项落下后会换到新邻居的层级：空位先按新层级的缩进画出来
         let level_delta = drop.map_or(0, |to| self.doc.drop_level_delta(&span, to));
         let slot_indent = (self.block_indent(span.start) + f32::from(level_delta) * self.list_marker_col()).max(0.0);
@@ -457,7 +457,7 @@ impl MarkdownWorkspace {
                 return true;
             };
             let span = self.doc.drag_span(idx);
-            let top = self.block_tops.borrow().get(idx).copied().unwrap_or(0.0);
+            let top = self.view_cache.block_top(idx);
             drag.grab = f32::from(drag.origin.y) - self.content_origin_y() - top;
             drag.started = true;
             self.overlay.block_menu = None;
@@ -549,7 +549,7 @@ impl MarkdownWorkspace {
         {
             let span = self.doc.drag_span(idx);
             let (dx, dy) = self.card_offset(&drag, idx);
-            let body_top = self.block_tops.borrow().get(idx).copied().unwrap_or(0.0) + flow_margins(&self.doc, idx).0;
+            let body_top = self.view_cache.block_top(idx) + flow_margins(&self.doc, idx).0;
             let mut m = self.block_motion.borrow_mut();
             for s in m.shifts.values_mut() {
                 s.target = [0.0; 2];

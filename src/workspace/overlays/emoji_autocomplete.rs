@@ -111,7 +111,7 @@ impl MarkdownWorkspace {
         }
         let key = self.doc.leaf_key_for(ac.addr)?;
         let (pos, line_h) = {
-            let geoms = self.geometries.borrow();
+            let geoms = self.view_cache.geometries.borrow();
             let geom = geoms.get(&key)?;
             (
                 geom.position_for_index(ac.trigger_offset),

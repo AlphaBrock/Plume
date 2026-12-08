@@ -30,7 +30,7 @@ impl MarkdownWorkspace {
             cx.notify();
         }
         let ordered = self.doc.ordered_leaves();
-        let geoms = self.geometries.borrow();
+        let geoms = self.view_cache.geometries.borrow();
 
         // 点击文档最底部空白区且末块非空段落时，自动在末尾追加可编辑空段落
         // （虚拟化后视口里不一定画到了文档末尾：最后一个叶子有排版才算）
@@ -216,7 +216,7 @@ impl MarkdownWorkspace {
             _ => TableAlign::None,
         };
         let hit = hit_test_leaves(
-            &self.geometries.borrow(),
+            &self.view_cache.geometries.borrow(),
             &ordered,
             table_align,
             event.position,
