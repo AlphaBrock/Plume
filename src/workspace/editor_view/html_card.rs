@@ -13,7 +13,25 @@ use gpui_kit::{
     StyledText, UnderlineStyle,
 };
 
-use super::super::*;
+use std::path::PathBuf;
+
+use gpui_kit::{
+    AnyElement, Context, FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, div, img, px, rgb, rgba,
+    transparent_black,
+};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::{Icon, WindowExt, h_flex, v_flex};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::prelude::*;
+
+use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::markdown::style as plugins_md;
+use crate::platform;
+use crate::storage::sidebar;
+use crate::ui::i18n::Locale;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::MarkdownWorkspace;
 use crate::markdown::html_ast::{
     self, HtmlAlign, HtmlBlock, HtmlDim, HtmlImg, HtmlInline, HtmlMediaKind, HtmlTableCell,
     HtmlTextStyle,

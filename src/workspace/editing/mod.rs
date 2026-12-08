@@ -6,7 +6,18 @@ pub(crate) mod keymap;
 mod navigation;
 mod pointer_clipboard;
 
-use super::*;
+use std::ops::Range;
+use std::time::Instant;
+
+use gpui_kit::{Context, Window, point, px};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::input::Position;
+
+use crate::markdown::lang;
+use crate::markdown::richtext::{DocPos, LeafAddr, RichBlock, RichDoc, clamp_str_boundary};
+use crate::markdown::style as plugins_md;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{EditorViewMode, FenceMenuState, TableEdit, estimate_block_height};
 
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn reset_caret_blink(&mut self) {

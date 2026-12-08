@@ -1,6 +1,21 @@
 //! 块级外框装饰：列表悬挂标记、任务复选框、引用竖线容器，以及左侧悬停块级操作手柄。
 
-use super::super::*;
+use std::collections::HashMap;
+
+use gpui_kit::{
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, div, px, rgb,
+};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::{Icon, h_flex};
+use gpui_kit::prelude::*;
+
+use crate::markdown::blocks::Ctn;
+use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::ui::i18n::Locale;
+use crate::ui::theme::Palette;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{SlashMenuState, lucide_icon};
 
 impl MarkdownWorkspace {
     #[allow(clippy::too_many_arguments)]

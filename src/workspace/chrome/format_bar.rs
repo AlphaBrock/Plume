@@ -1,8 +1,8 @@
 //! WYSIWYG 编辑器居中浮动格式工具栏（`Toolbar` / `ToolbarGroup` + 段落/行内/块级/插入分组）。
 
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, div, px,
+    Anchor, AnyElement, Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, px,
 };
 use gpui_kit::component::{Icon, Sizable, h_flex};
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};

@@ -1,6 +1,34 @@
 //! 块级交互控件：高亮提示块（Alert）、代码块头与语言选择浮层、源码块头，以及超链接/图片行内属性条。
 
-use super::super::*;
+use std::ops::Range;
+
+use gpui_kit::{
+    Anchor, AnyElement, ClipboardItem, Context, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, StatefulInteractiveElement, Styled, div, point, px,
+    rgb,
+};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::{Icon, Selectable, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::*;
+
+use crate::markdown::lang;
+use crate::markdown::richtext::{LeafAddr, RichBlock, clamp_str_boundary};
+use crate::media::image_cache;
+use crate::ui::i18n::Locale;
+use crate::ui::motion;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::chrome::menu::{
+    floating_toolbar, menu_key, tool_cell, tool_divider, tool_icon, tool_icon_btn, tool_tip,
+    toolbar_input_box,
+};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::EmojiTarget;
 use gpui_kit::{SharedString, TextAlign, TextRun};
 
 /// 折叠后代码块那一行的高度

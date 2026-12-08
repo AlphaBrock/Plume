@@ -1,6 +1,18 @@
 //! 块级插入命令、斜杠 `/` 菜单过滤与执行、自定义 Emoji 选择器联动。
 
-use super::super::*;
+use gpui_kit::{App, Context, Focusable, Pixels, Point, Window, point, px};
+use gpui_kit::base::text::editor_host::Caret;
+
+use crate::markdown::emoji;
+use crate::markdown::richtext::{LeafAddr, RichBlock, RichText, clamp_str_boundary};
+use crate::markdown::style::AlertKind;
+use crate::storage;
+use crate::ui::i18n::Locale;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{
+    EditorViewMode, EmojiPickerState, EmojiTarget, InsertEdge, OverlayKind, SLASH_COMMON_INDICES,
+    SLASH_GRID_INDICES, SLASH_SPECS, SlashKind, mermaid_template_source,
+};
 
 impl MarkdownWorkspace {
     /// 插入新块后将光标定位到 `addr` 开头并恢复编辑器焦点；

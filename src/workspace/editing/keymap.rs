@@ -1,6 +1,16 @@
 //! 全局与 WYSIWYG 模式快捷键分发（`on_key_down`）。
 
-use super::super::*;
+use gpui_kit::{App, ClipboardEntry, Context, KeyDownEvent, Keystroke, Window};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::WindowExt;
+
+use crate::markdown::lang;
+use crate::markdown::richtext::{InlineFormat, LeafAddr, RichBlock, RichDoc};
+use crate::storage;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{
+    EditorViewMode, SLASH_GRID_COLS, SLASH_GRID_INDICES, SLASH_SPECS, SettingsPage,
+};
 
 gpui_kit::actions!(plume, [EditorTab, EditorShiftTab]);
 

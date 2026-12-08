@@ -1,6 +1,14 @@
 //! 回车/退格/删除分块、水平与垂直光标移动、Tab 缩进与撤销重做同步。
 
-use super::super::*;
+use gpui_kit::{Context, Point, Window, px};
+use gpui_kit::base::text::editor_host::Caret;
+
+use crate::markdown::blocks::Ctn;
+use crate::markdown::richtext::{
+    LeafAddr, RichBlock, RichText, clamp_str_boundary, next_word_in_str, prev_word_in_str,
+};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{EditorViewMode, HARD_BREAK_STR};
 
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn handle_wysiwyg_enter(

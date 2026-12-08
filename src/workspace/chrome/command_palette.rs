@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
-    MouseButton, ParentElement, Styled, Window, div, px, rgba,
+    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
+    ParentElement, Styled, Window, div, px, rgba,
 };
 use gpui_kit::component::{ActiveTheme, FocusTrapElement, IndexPath, h_flex};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem};

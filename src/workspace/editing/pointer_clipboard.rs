@@ -1,6 +1,26 @@
 //! 鼠标点选/拖拽选区、行内格式切换、图片与文本复制/剪切/智能粘贴。
 
-use super::super::*;
+use std::sync::Arc;
+
+use gpui_kit::{
+    ClipboardEntry, ClipboardItem, Context, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Window, px,
+};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::WindowExt;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::prelude::*;
+
+use crate::markdown::richtext::{
+    HARD_BREAK, IMAGE_ATOM_CHAR, IMAGE_ATOM_LEN, InlineFormat, LeafAddr, RichBlock, RichText,
+    clamp_str_boundary, word_range_in,
+};
+use crate::markdown::TableAlign;
+use crate::media::image_cache;
+use crate::{platform, storage};
+use crate::ui::wysiwyg::hit_test_leaves;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::EditorViewMode;
 
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn on_wysiwyg_mouse_down(

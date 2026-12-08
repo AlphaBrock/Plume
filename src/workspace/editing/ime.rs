@@ -1,6 +1,15 @@
 //! Windows 中文输入法（IME）`EntityInputHandler` 实现：UTF-16 偏移映射与候选取词框定位。
 
-use super::super::*;
+use std::ops::Range;
+
+use gpui_kit::{
+    Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window, px, size,
+};
+use gpui_kit::base::text::editor_host::{Caret, CaretAffinity};
+
+use crate::markdown::richtext::{LeafAddr, RichBlock, clamp_str_boundary};
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::{EditorViewMode, SlashMenuState, TextUnits};
 
 impl EntityInputHandler for MarkdownWorkspace {
     fn text_for_range(

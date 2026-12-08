@@ -1,6 +1,30 @@
 //! 媒体与富块卡片渲染：Mermaid 图表卡片、行内视频卡片、`[TOC]` 目录块与公式块。
 
-use super::super::*;
+use std::path::PathBuf;
+
+use gpui_kit::{
+    Anchor, AnyElement, ClipboardItem, Context, FontWeight, Hsla, ImageSource, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled,
+    Window, div, img, px, rgb, rgba, transparent_black,
+};
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::{
+    ActiveTheme, ElementExt, Icon, Selectable, Sizable, WindowExt, h_flex, v_flex,
+};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::Textarea;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::prelude::*;
+
+use crate::markdown::lang;
+use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::media::{image_cache, video_player};
+use crate::media::mermaid_engine::{self, MathStatus, MermaidStatus};
+use crate::ui::i18n::Locale;
+use crate::ui::theme::{self, Palette};
+use crate::workspace::chrome::menu::menu_key;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::lucide_icon;
 
 impl MarkdownWorkspace {
     #[allow(clippy::too_many_arguments)]

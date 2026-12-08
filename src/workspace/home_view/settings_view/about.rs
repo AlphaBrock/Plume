@@ -24,9 +24,7 @@ use crate::workspace::home_view::settings_view::{
 };
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{UpdateCheckState, action_button, lucide_icon};
-use crate::platform::updater::{
-    ReleaseCheckOutcome, ReleaseUpdateInfo, check_github_release_update,
-};
+use crate::platform::updater::{ReleaseCheckOutcome, ReleaseUpdateInfo, check_github_release_update};
 #[cfg(test)]
 use crate::platform::updater::parse_github_release;
 

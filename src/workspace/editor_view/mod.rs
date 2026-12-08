@@ -5,7 +5,35 @@ mod block_controls;
 mod html_card;
 mod media_cards;
 
-use super::*;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use gpui_kit::{
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, deferred,
+    div, point, px, rgba, transparent_black,
+};
+use gpui_kit::base::text::editor_host::{Caret, FlowPosition, RenderContext};
+use gpui_kit::component::{ElementExt, h_flex, v_flex};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::prelude::*;
+
+use crate::markdown::blocks::Ctn;
+use crate::markdown::richtext::{LeafAddr, RichBlock, RichDoc, RichText};
+use crate::markdown::style as plugins_md;
+use crate::media::{image_cache, mermaid_engine};
+use crate::Shell;
+use crate::ui::i18n::Locale;
+use crate::ui::theme::{self, Palette};
+use crate::ui::wysiwyg::WysiwygSurface;
+use crate::workspace::chrome::menu::self;
+use crate::workspace::{MarkdownWorkspace, ops};
+use crate::workspace::types::{
+    DetailsSpan, MeasureCache, MeasureKey, Measured, PlanKey, PlanMemo, ResizeAnchor,
+    ViewportAnchor, block_has_async_content, estimate_block_height, flow_margins, quote_edges,
+    virtualization_disabled,
+};
 
 /// 画出来的块：(块下标, 块 ID, 量高度用的状态, 上外边距, 下外边距, 拖动让位的偏移)；占位为 None
 type MeasureMeta = Option<(usize, u64, MeasureKey, f32, f32, f32)>;
