@@ -423,16 +423,28 @@ pub(crate) fn parse_blocks_chunked(src: &str, chunk_bytes: usize) -> Vec<Parsed>
             // 再往后就是吞进了空行（没闭合的围栏代码等会一直吞到段尾）
             let trimmed = chunk.trim_end().len();
             let content_end = chunk[trimmed..].find('\n').map_or(chunk.len(), |i| trimmed + i + 1);
-            let swallows_gap = root
+            let swallower = root
                 .children()
                 .into_iter()
                 .flatten()
-                .any(|n| span(n).is_some_and(|r| r.end > content_end));
-            if !swallows_gap {
+                .find(|n| span(n).is_some_and(|r| r.end > content_end));
+            let Some(swallower) = swallower else {
                 accepted = Some((l, root));
                 break;
+            };
+            // 吞掉段尾的是顶层围栏代码 / `$$` 公式时，直接按文本找它的闭合行，不再一轮轮翻倍重解析：
+            // 找不到就是一直到文末都是这一块，剩下的整段一次解析；找到了就跳到闭合行之后的切点。
+            // 切点照样要过上面的检查，扫错了也只是慢一点，不会切错
+            let opener = span(swallower).map(|r| start_off + r.start);
+            match opener.and_then(|at| fence_close_line(src, &line_starts, at)) {
+                Some(FenceClose::Never) => break,
+                Some(FenceClose::At(close_line)) => {
+                    while candidates.get(next).is_some_and(|&c| c <= close_line) {
+                        next += 1;
+                    }
+                }
+                None => min_len = min_len.saturating_mul(2),
             }
-            min_len = min_len.saturating_mul(2);
         }
         match accepted {
             Some((l, root)) => {
@@ -450,6 +462,54 @@ pub(crate) fn parse_blocks_chunked(src: &str, chunk_bytes: usize) -> Vec<Parsed>
         // 前言只可能在全文开头
         opts.constructs.frontmatter = false;
     }
+}
+
+enum FenceClose {
+    /// 闭合行的行号
+    At(usize),
+    /// 到文末都没闭合
+    Never,
+}
+
+/// `at`（全文字节偏移）开始的那一行若是顶层围栏代码（```` ``` ```` / `~~~`）或 `$$` 公式的开头，
+/// 按 CommonMark 规则往后找闭合行：缩进不超过 3 个空格、同一种字符且不短于开头、后面只有空白。
+/// 不是这两种开头（列表、引用、HTML 块等）返回 None，交给通用的翻倍重试。
+fn fence_close_line(src: &str, line_starts: &[usize], at: usize) -> Option<FenceClose> {
+    let first = line_starts.partition_point(|&s| s <= at).checked_sub(1)?;
+    let line = |k: usize| {
+        let end = line_starts.get(k + 1).map_or(src.len(), |&n| n - 1);
+        src[line_starts[k]..end].strip_suffix('\r').unwrap_or(&src[line_starts[k]..end])
+    };
+    let open = unindent_fence(line(first))?;
+    let ch = *open.as_bytes().first()?;
+    if !matches!(ch, b'`' | b'~' | b'$') {
+        return None;
+    }
+    let run = open.bytes().take_while(|&b| b == ch).count();
+    if run < if ch == b'$' { 2 } else { 3 } {
+        return None;
+    }
+    // 反引号围栏的信息串里不能再有反引号，否则这行根本不是围栏
+    if ch == b'`' && open[run..].contains('`') {
+        return None;
+    }
+    let closes = |s: &str| {
+        unindent_fence(s).is_some_and(|t| {
+            let n = t.bytes().take_while(|&b| b == ch).count();
+            n >= run && t[n..].trim().is_empty()
+        })
+    };
+    Some(
+        (first + 1..line_starts.len())
+            .find(|&k| closes(line(k)))
+            .map_or(FenceClose::Never, FenceClose::At),
+    )
+}
+
+/// 去掉不超过 3 个空格的缩进；缩进更多（缩进代码 / 不算围栏）返回 None
+fn unindent_fence(s: &str) -> Option<&str> {
+    let spaces = s.len() - s.trim_start_matches(' ').len();
+    (spaces <= 3).then(|| &s[spaces..])
 }
 
 /// 顶格的 ATX 标题行：1~6 个 `#` 后接空白或行尾
@@ -621,5 +681,32 @@ mod tests {
         let chunked = debug_blocks(&parse_blocks_chunked(&doc, 64));
         assert_eq!(chunked, whole);
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn chunked_parse_skips_to_fence_closers_and_matches_whole_parse() {
+        let mut doc = String::new();
+        for i in 0..300 {
+            doc.push_str(&format!("# s{i}\n\npara {i}\n\n"));
+            if i % 40 == 5 {
+                // 代码里也有“空行 + 顶格标题”，切在这里就切错了
+                doc.push_str("````md\n# not a heading\n\n# still code\n\n```\nnested\n```\n\n````\n\n");
+            }
+            if i % 70 == 9 {
+                doc.push_str("$$\n# tex comment\n\nx\n$$\n\n");
+            }
+            if i % 90 == 3 {
+                // 闭合行缩进 4 格不算闭合：要一直吞到下一个真闭合行
+                doc.push_str("```\ncode\n\n    ```\n\n# inside\n\n```\n\n");
+            }
+        }
+        doc.push_str("~~~\nnever closed\n\n# inside forever\n\n");
+        for i in 0..50 {
+            doc.push_str(&format!("# tail {i}\n\nbody\n\n"));
+        }
+        let whole = debug_blocks(&parse_blocks_with(&doc, &block_structure_options()));
+        for chunk in [48, 64, 200, 1024] {
+            assert_eq!(debug_blocks(&parse_blocks_chunked(&doc, chunk)), whole, "chunk {chunk}");
+        }
     }
 }
