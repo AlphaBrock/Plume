@@ -877,7 +877,7 @@ mod fetch;
 
 pub use decode::{
     decode_base64_str, decode_image_bytes, decode_png_with_logical_size, encode_base64,
-    encode_rgba_to_png, needs_browser_svg_raster, rasterize_path_svg_bytes, rasterize_svg_bytes,
+    encode_rgba_to_png, rasterize_path_svg_bytes, rasterize_svg_bytes,
 };
 pub use fetch::{
     ImageLookup, cached_image_is_full, get_cached_image, is_image_loading_or_reloading,

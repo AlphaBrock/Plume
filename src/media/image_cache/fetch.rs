@@ -5,12 +5,18 @@ use std::sync::Arc;
 
 use gpui_kit::{ImageSource, SharedUri};
 
-use crate::platform;
-use super::*;
-use super::decode::{
+use crate::media::image_cache::decode::{
     decode_data_uri, decode_data_uri_max, decode_image_bytes_max, error_placeholder_image,
-    loading_placeholder_image,
+    loading_placeholder_image, needs_browser_svg_raster,
 };
+use crate::media::image_cache::{
+    CacheEntry, CachedImage, MAX_DECODE_WIDTH, SYNC_DATA_URI_MAX_BYTES, cache_key_for,
+    disk_cache_path, display_decode_width, is_remote_uri, normalize_uri, notify_ui_refresh,
+    queue_browser_svg_upgrade, read_svg_browser_cache, resolve_local_image_path,
+    run_bounded_image_job, store, write_disk_cache,
+};
+#[cfg(windows)]
+use crate::platform;
 
 /// 预写入缓存（例如粘贴剪贴板图片后立即可见，零闪烁）。
 pub fn seed_cached_image(raw_uri: &str, base_dir: Option<&Path>, img: CachedImage) {
@@ -405,7 +411,13 @@ pub fn resolve_image_source(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+    use crate::media::image_cache::decode::{
+        decode_image_bytes, encode_rgba_to_png, rasterize_path_svg_bytes, rasterize_svg_bytes,
+    };
+    use crate::media::image_cache::{ImageStore, percent_decode_utf8, set_display_column};
 
     #[test]
     fn percent_decode_handles_utf8_chinese_and_spaces() {

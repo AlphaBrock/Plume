@@ -8,7 +8,11 @@ use image::{Frame, RgbaImage};
 use resvg::usvg;
 use tiny_skia::{Pixmap, Transform};
 
-use super::*;
+use crate::media::image_cache::{
+    CachedImage, MAX_DECODE_HEIGHT, MAX_DECODE_PIXELS, MAX_DECODE_WIDTH, percent_decode_utf8,
+    system_fontdb,
+};
+use crate::platform;
 
 pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let img = RgbaImage::from_raw(width, height, rgba.to_vec())
