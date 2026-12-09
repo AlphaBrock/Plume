@@ -166,7 +166,7 @@ impl MarkdownWorkspace {
                 ),
                 settings_row(
                     locale.text("settings_img_dot_slash").to_string(),
-                    Some(locale.text("settings_img_dot_slash_desc").to_string()),
+                    None,
                     Switch::new("set-img-dot-slash")
                         .small()
                         .disabled(!self.prefs.image_prefer_relative)

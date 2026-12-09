@@ -397,13 +397,13 @@ impl MarkdownWorkspace {
                 vec![
                     settings_row(
                         locale.text("menu_theme").to_string(),
-                        Some(locale.text("settings_theme_desc").to_string()),
+                        None,
                         theme_control,
                         pal,
                     ),
                     settings_row(
                         locale.text("menu_language").to_string(),
-                        Some(locale.text("settings_language_desc").to_string()),
+                        None,
                         lang_control,
                         pal,
                     ),
@@ -490,8 +490,9 @@ impl MarkdownWorkspace {
             )
             .into_any_element();
 
-        let typography_group = settings_group(
-            locale.text("settings_group_typography"),
+        // ---- 显示：字号、页宽、格式工具栏、块源码 ----
+        let display_group = settings_group(
+            locale.text("settings_group_display"),
             vec![
                 settings_row(
                     locale.text("reader_font_size").to_string(),
@@ -525,12 +526,158 @@ impl MarkdownWorkspace {
                         .into_any_element(),
                     pal,
                 ),
+                settings_row(
+                    locale.text("settings_show_block_source").to_string(),
+                    Some(locale.text("settings_show_block_source_desc").to_string()),
+                    Switch::new("set-show-block-source")
+                        .small()
+                        .checked(self.prefs.show_block_markdown_source)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.prefs.show_block_markdown_source = *checked;
+                            storage::save_prefs(&this.prefs);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    pal,
+                ),
             ],
             pal,
             card_shadow,
         );
 
-        // ---- 默认缩进（2 / 4 空格 + 对齐缩进 + 实时预览） ----
+        // ---- 编辑：成对符号、Emoji 补全、复制行为 ----
+        let editing_group = settings_group(
+            locale.text("settings_group_editing"),
+            vec![
+                settings_row(
+                    locale.text("settings_pair_brackets").to_string(),
+                    Some(locale.text("settings_pair_brackets_desc").to_string()),
+                    Switch::new("set-pair-brackets")
+                        .small()
+                        .checked(self.prefs.auto_pair_brackets)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.prefs.auto_pair_brackets = *checked;
+                            storage::save_prefs(&this.prefs);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    pal,
+                ),
+                settings_row(
+                    locale.text("settings_pair_markdown").to_string(),
+                    Some(locale.text("settings_pair_markdown_desc").to_string()),
+                    Switch::new("set-pair-markdown")
+                        .small()
+                        .checked(self.prefs.auto_pair_markdown)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.prefs.auto_pair_markdown = *checked;
+                            storage::save_prefs(&this.prefs);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    pal,
+                ),
+                settings_row(
+                    locale.text("settings_emoji_autocomplete").to_string(),
+                    Some(locale.text("settings_emoji_autocomplete_desc").to_string()),
+                    Switch::new("set-emoji-ac")
+                        .small()
+                        .checked(self.prefs.emoji_autocomplete)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.prefs.emoji_autocomplete = *checked;
+                            if !*checked {
+                                this.overlay.emoji_autocomplete = None;
+                            }
+                            storage::save_prefs(&this.prefs);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    pal,
+                ),
+                settings_row(
+                    locale.text("settings_copy_markdown").to_string(),
+                    Some(locale.text("settings_copy_markdown_desc").to_string()),
+                    Switch::new("set-copy-md")
+                        .small()
+                        .checked(self.prefs.copy_markdown_by_default)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.prefs.copy_markdown_by_default = *checked;
+                            storage::save_prefs(&this.prefs);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    pal,
+                ),
+                settings_row(
+                    locale.text("settings_copy_line_no_sel").to_string(),
+                    Some(locale.text("settings_copy_line_no_sel_desc").to_string()),
+                    Switch::new("set-copy-line")
+                        .small()
+                        .checked(self.prefs.copy_cut_line_without_selection)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.prefs.copy_cut_line_without_selection = *checked;
+                            storage::save_prefs(&this.prefs);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    pal,
+                ),
+            ],
+            pal,
+            card_shadow,
+        );
+
+        // ---- 源码格式：新文件换行符、默认缩进（2 / 4 空格 + 对齐缩进 + 实时预览） ----
+        let eol_cur = self.prefs.default_line_ending;
+        let eol_pill = |id: &'static str, label: &'static str, active: bool, target: storage::DefaultLineEnding, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .h(px(28.))
+                .px(px(11.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                .text_color(if active { pal.text } else { pal.text_muted })
+                .when(active, |d| {
+                    d.bg(pal.card_surface)
+                        .border_1()
+                        .border_color(pal.border)
+                })
+                .when(!active, |d| d.hover(move |s| s.text_color(pal.text)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.prefs.default_line_ending != target {
+                        this.prefs.default_line_ending = target;
+                        storage::save_prefs(&this.prefs);
+                        cx.notify();
+                    }
+                }))
+                .child(label)
+        };
+        let eol_control = h_flex()
+            .p(px(3.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .bg(pal.muted_surface)
+            .child(eol_pill(
+                "set-eol-lf",
+                "LF (Unix)",
+                eol_cur == storage::DefaultLineEnding::Lf,
+                storage::DefaultLineEnding::Lf,
+                cx,
+            ))
+            .child(eol_pill(
+                "set-eol-crlf",
+                "CRLF (Windows)",
+                eol_cur == storage::DefaultLineEnding::Crlf,
+                storage::DefaultLineEnding::Crlf,
+                cx,
+            ))
+            .into_any_element();
+
         let indent_val = if self.prefs.default_indent == 4 { 4 } else { 2 };
         let indent_label = if indent_val == 4 { "4" } else { "2" };
         let indent_key = menu_key("settings-dd-indent", 0);
@@ -594,9 +741,15 @@ impl MarkdownWorkspace {
             )
             .into_any_element();
 
-        let indent_group = settings_group(
-            locale.text("settings_group_indent"),
+        let source_group = settings_group(
+            locale.text("settings_group_source_format"),
             vec![
+                settings_row(
+                    locale.text("settings_default_eol").to_string(),
+                    None,
+                    eol_control,
+                    pal,
+                ),
                 settings_row(
                     locale.text("settings_default_indent").to_string(),
                     Some(locale.text("settings_default_indent_desc").to_string()),
@@ -620,167 +773,6 @@ impl MarkdownWorkspace {
                     pal,
                 ),
                 indent_preview_row,
-            ],
-            pal,
-            card_shadow,
-        );
-
-        // ---- 使用成对的符号 & 自动补全 ----
-        let pairing_group = settings_group(
-            locale.text("settings_group_pairing"),
-            vec![
-                settings_row(
-                    locale.text("settings_pair_brackets").to_string(),
-                    Some(locale.text("settings_pair_brackets_desc").to_string()),
-                    Switch::new("set-pair-brackets")
-                        .small()
-                        .checked(self.prefs.auto_pair_brackets)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            this.prefs.auto_pair_brackets = *checked;
-                            storage::save_prefs(&this.prefs);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    pal,
-                ),
-                settings_row(
-                    locale.text("settings_pair_markdown").to_string(),
-                    Some(locale.text("settings_pair_markdown_desc").to_string()),
-                    Switch::new("set-pair-markdown")
-                        .small()
-                        .checked(self.prefs.auto_pair_markdown)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            this.prefs.auto_pair_markdown = *checked;
-                            storage::save_prefs(&this.prefs);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    pal,
-                ),
-                settings_row(
-                    locale.text("settings_emoji_autocomplete").to_string(),
-                    Some(locale.text("settings_emoji_autocomplete_desc").to_string()),
-                    Switch::new("set-emoji-ac")
-                        .small()
-                        .checked(self.prefs.emoji_autocomplete)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            this.prefs.emoji_autocomplete = *checked;
-                            if !*checked {
-                                this.overlay.emoji_autocomplete = None;
-                            }
-                            storage::save_prefs(&this.prefs);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    pal,
-                ),
-            ],
-            pal,
-            card_shadow,
-        );
-
-        // ---- 即时渲染、默认复制行为与默认换行符 ----
-        let eol_cur = self.prefs.default_line_ending;
-        let eol_pill = |id: &'static str, label: &'static str, active: bool, target: storage::DefaultLineEnding, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .h(px(28.))
-                .px(px(11.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_size(px(12.5))
-                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                .text_color(if active { pal.text } else { pal.text_muted })
-                .when(active, |d| {
-                    d.bg(pal.card_surface)
-                        .border_1()
-                        .border_color(pal.border)
-                })
-                .when(!active, |d| d.hover(move |s| s.text_color(pal.text)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.prefs.default_line_ending != target {
-                        this.prefs.default_line_ending = target;
-                        storage::save_prefs(&this.prefs);
-                        cx.notify();
-                    }
-                }))
-                .child(label)
-        };
-        let eol_control = h_flex()
-            .p(px(3.))
-            .gap(px(2.))
-            .rounded(px(8.))
-            .bg(pal.muted_surface)
-            .child(eol_pill(
-                "set-eol-lf",
-                "LF (Unix)",
-                eol_cur == storage::DefaultLineEnding::Lf,
-                storage::DefaultLineEnding::Lf,
-                cx,
-            ))
-            .child(eol_pill(
-                "set-eol-crlf",
-                "CRLF (Windows)",
-                eol_cur == storage::DefaultLineEnding::Crlf,
-                storage::DefaultLineEnding::Crlf,
-                cx,
-            ))
-            .into_any_element();
-
-        let behavior_group = settings_group(
-            locale.text("settings_group_editing_behavior"),
-            vec![
-                settings_row(
-                    locale.text("settings_show_block_source").to_string(),
-                    Some(locale.text("settings_show_block_source_desc").to_string()),
-                    Switch::new("set-show-block-source")
-                        .small()
-                        .checked(self.prefs.show_block_markdown_source)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            this.prefs.show_block_markdown_source = *checked;
-                            storage::save_prefs(&this.prefs);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    pal,
-                ),
-                settings_row(
-                    locale.text("settings_copy_markdown").to_string(),
-                    Some(locale.text("settings_copy_markdown_desc").to_string()),
-                    Switch::new("set-copy-md")
-                        .small()
-                        .checked(self.prefs.copy_markdown_by_default)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            this.prefs.copy_markdown_by_default = *checked;
-                            storage::save_prefs(&this.prefs);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    pal,
-                ),
-                settings_row(
-                    locale.text("settings_copy_line_no_sel").to_string(),
-                    Some(locale.text("settings_copy_line_no_sel_desc").to_string()),
-                    Switch::new("set-copy-line")
-                        .small()
-                        .checked(self.prefs.copy_cut_line_without_selection)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            this.prefs.copy_cut_line_without_selection = *checked;
-                            storage::save_prefs(&this.prefs);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    pal,
-                ),
-                settings_row(
-                    locale.text("settings_default_eol").to_string(),
-                    Some(locale.text("settings_default_eol_desc").to_string()),
-                    eol_control,
-                    pal,
-                ),
             ],
             pal,
             card_shadow,
@@ -856,10 +848,9 @@ impl MarkdownWorkspace {
         v_flex()
             .w_full()
             .gap(px(20.))
-            .child(typography_group)
-            .child(indent_group)
-            .child(pairing_group)
-            .child(behavior_group)
+            .child(display_group)
+            .child(editing_group)
+            .child(source_group)
             .child(writing_group)
             .into_any_element()
     }
