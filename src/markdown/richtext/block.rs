@@ -450,6 +450,11 @@ impl RichBlock {
         )
     }
 
+    /// 不可在正文流中直接文本编辑的卡片型代码块（Mermaid 图表与 Excalidraw 白板）。
+    pub fn is_card_block(&self) -> bool {
+        self.is_mermaid() || self.is_whiteboard()
+    }
+
     /// 若当前块为 `<video ...>` HTML 块或独立 `<video ...></video>` 段落，返回解析出的视频源地址。
     /// （CommonMark 规范中单行 `<video ...></video>` 会归为段落内联 HTML，多行 `<video>\n<source ...>\n</video>` 归为 HTML 块，两者均完整兼容）
     /// 采用零分配前缀/后缀检查，避免每帧虚拟化遍历对全文档所有段落分配小写副本。
@@ -806,7 +811,7 @@ impl RichBlock {
                 content.to_gpui_paragraph_with_images(key, false, *checked, image_base_dir, zoom),
             )),
             Self::CodeBlock { lang, code, .. } => {
-                if self.is_mermaid() || self.is_whiteboard() {
+                if self.is_card_block() {
                     // Mermaid 与白板由工作区渲染为实时卡片与交互编辑器
                     return None;
                 }

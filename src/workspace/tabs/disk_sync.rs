@@ -218,6 +218,13 @@ impl MarkdownWorkspace {
                         continue;
                     }
                     if ix == self.active_tab {
+                        // 正在编辑白板时先同步写回；若写回导致文档变脏则放弃静默覆盖，保护用户画作
+                        if self.whiteboard_editor.is_some() {
+                            self.close_whiteboard_editor_if_open(window, cx);
+                            if self.doc.dirty {
+                                continue;
+                            }
+                        }
                         let prev_scroll = self.scroll_handle.offset();
                         self.doc = reloaded;
                         self.view_cache.measured.borrow_mut().blocks.clear();
@@ -312,6 +319,9 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if tab_id == self.active_tab_id() {
+            self.close_whiteboard_editor_if_open(window, cx);
+        }
         cx.spawn_in(window, async move |this, cx| {
             let loaded = cx
                 .background_spawn(async move {

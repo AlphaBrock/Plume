@@ -149,7 +149,7 @@ impl MarkdownWorkspace {
     ) -> AnyElement {
             // 代码块卡片：浅灰单底无横线 + 左上折叠「代码块」+ 右上语言选择与复制 + 聚焦/悬停蓝边
             if let RichBlock::CodeBlock { lang, code, .. } = block
-                && !block.is_mermaid()
+                && !block.is_card_block()
             {
                 let code_copy = code.clone();
                 let current_lang = crate::markdown::richtext::code_lang(lang).to_string();
@@ -677,7 +677,8 @@ impl MarkdownWorkspace {
         );
         let url_for_zoom = img_url_val.clone();
         let alt_for_zoom = img_alt_val.clone();
-        let is_wb_svg = crate::whiteboard::codec::svg_embed::is_excalidraw_svg_uri(&img_url_val);
+        let is_wb_svg = image_cache::cached_image_has_embedded_scene(&img_url_val, base_dir_img.as_deref())
+            || crate::whiteboard::codec::svg_embed::is_excalidraw_svg_uri(&img_url_val);
         let url_for_wb = img_url_val.clone();
         let alt_for_wb = img_alt_val.clone();
         let url_for_copy = img_url_val.clone();
@@ -757,8 +758,7 @@ impl MarkdownWorkspace {
                             .label(locale.text("wb_edit"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_excalidraw_svg_image_editor(
-                                    img_addr,
-                                    img_piece_idx,
+                                    block_id,
                                     alt_for_wb.clone(),
                                     url_for_wb.clone(),
                                     window,
@@ -894,7 +894,7 @@ impl MarkdownWorkspace {
             let RichBlock::CodeBlock { id, code, .. } = block else {
                 continue;
             };
-            if block.is_mermaid() || self.collapsed_code_blocks.contains(id) {
+            if block.is_card_block() || self.collapsed_code_blocks.contains(id) {
                 continue;
             }
             let Some(key) = self.doc.leaf_key_for(LeafAddr::Block(idx)) else {

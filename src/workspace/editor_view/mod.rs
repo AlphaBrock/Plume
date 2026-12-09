@@ -435,8 +435,7 @@ impl MarkdownWorkspace {
                     continue;
                 };
                 let is_folded_code = matches!(block, RichBlock::CodeBlock { .. })
-                    && !block.is_mermaid()
-                    && !block.is_whiteboard()
+                    && !block.is_card_block()
                     && self.collapsed_code_blocks.contains(&block_id);
                 if is_folded_code {
                     div().into_any_element()

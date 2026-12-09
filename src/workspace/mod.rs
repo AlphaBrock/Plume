@@ -303,7 +303,7 @@ pub struct MarkdownWorkspace {
     /// 图片查看器（覆盖编辑区的浮层），没打开为 None
     image_viewer: Option<overlays::image_lightbox::ImageViewer>,
     /// 沉浸式白板编辑器会话浮层（打开时按需实例化，关闭即彻底释放位图与显存）
-    whiteboard_editor: Option<Entity<crate::whiteboard::session::WhiteboardSession>>,
+    whiteboard_editor: Option<ops::whiteboard_ops::ActiveWhiteboard>,
     /// 查看器收起后还要补画的帧数（让显存及时归还）
     image_viewer_flush_frames: u8,
     /// 上一帧量到的工作区根节点、编辑卡片、编辑区（侧栏收起时编辑卡片能占的区域）在窗口里的位置，
@@ -819,7 +819,10 @@ impl Render for MarkdownWorkspace {
             )
             .child(measure_bounds(self.workspace_root_bounds.clone()))
             .children(image_viewer)
-            .when_some(self.whiteboard_editor.clone(), |d, wb| d.child(wb))
+            .when_some(
+                self.whiteboard_editor.as_ref().map(|a| a.session.clone()),
+                |d, wb| d.child(wb),
+            )
             .when_some(command_palette_overlay, |d, ov| d.child(ov))
             .children(app_menu_overlay)
     }

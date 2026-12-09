@@ -800,6 +800,125 @@ impl RichDoc {
         )
     }
 
+    /// 在文档末尾追加一个白板代码块并记入单条撤销记录，返回其下标。
+    pub fn append_whiteboard_block(&mut self, code: String) -> usize {
+        self.push_undo();
+        let id = self.alloc_id();
+        self.blocks.push(RichBlock::CodeBlock {
+            id,
+            lang: "excalidraw".into(),
+            code,
+        });
+        self.dirty = true;
+        self.bump_revision();
+        self.blocks.len() - 1
+    }
+
+    /// 按块 ID 在其后插入白板代码块；若 `after_block_id` 缺失或已不存在，追加到文末并返回 `(下标, 是否触发兜底)`。
+    pub fn insert_whiteboard_block_after_id(
+        &mut self,
+        after_block_id: Option<u64>,
+        code: String,
+    ) -> (usize, bool) {
+        if let Some(target_id) = after_block_id {
+            if let Some(pos) = self.blocks.iter().position(|b| b.id() == target_id) {
+                return (self.insert_whiteboard_block(pos, code), false);
+            }
+            return (self.append_whiteboard_block(code), true);
+        }
+        (self.append_whiteboard_block(code), false)
+    }
+
+    /// 确保第 `index` 块之后存在一个可编辑段落（用于插入不可文本编辑的白板卡片后安全落光标）。
+    /// 不额外增加撤销栈条目，返回该后续段落下标。
+    pub fn ensure_paragraph_after(&mut self, index: usize) -> usize {
+        let next = index + 1;
+        if let Some(block) = self.blocks.get(next)
+            && !block.is_card_block()
+            && block.rich_text().is_some()
+        {
+            return next;
+        }
+        let id = self.alloc_id();
+        let insert_at = next.min(self.blocks.len());
+        self.blocks.insert(
+            insert_at,
+            RichBlock::Paragraph {
+                id,
+                content: RichText::default(),
+            },
+        );
+        self.bump_revision();
+        insert_at
+    }
+
+    /// 一次性插入图片段落（单条撤销记录），`after_block_id` 不存在时兜底追加到文末并返回 `(下标, 是否兜底)`。
+    pub fn insert_image_paragraph_after_id(
+        &mut self,
+        after_block_id: Option<u64>,
+        alt: &str,
+        url: &str,
+    ) -> (usize, bool) {
+        let md = format!("![{alt}]({url})");
+        let block = RichBlock::Paragraph {
+            id: self.alloc_id(),
+            content: RichText::from_markdown(&md),
+        };
+        if let Some(target_id) = after_block_id {
+            if let Some(pos) = self.blocks.iter().position(|b| b.id() == target_id) {
+                return (self.insert_block_at_or_after(pos, block), false);
+            }
+            self.push_undo();
+            self.blocks.push(block);
+            self.dirty = true;
+            self.bump_revision();
+            return (self.blocks.len() - 1, true);
+        }
+        self.push_undo();
+        self.blocks.push(block);
+        self.dirty = true;
+        self.bump_revision();
+        (self.blocks.len() - 1, false)
+    }
+
+    /// 按「块 ID + 原 URL」精确定位图片并更新其 URL（不依赖易漂移的序号）；
+    /// 返回是否成功就地更新。
+    pub fn update_image_url_by_block_and_url(
+        &mut self,
+        block_id: u64,
+        old_url: &str,
+        new_alt: Option<&str>,
+        new_url: &str,
+    ) -> bool {
+        let Some(pos) = self.blocks.iter().position(|b| b.id() == block_id) else {
+            return false;
+        };
+        let Some(rt) = self.blocks[pos].rich_text() else {
+            return false;
+        };
+        let mut found: Option<(usize, String)> = None;
+        for ordinal in 0.. {
+            let Some((alt, url)) = rt.image_by_piece(ordinal) else {
+                break;
+            };
+            if url == old_url {
+                found = Some((ordinal, alt.to_string()));
+                break;
+            }
+        }
+        let Some((ordinal, existing_alt)) = found else {
+            return false;
+        };
+        let final_alt = new_alt.unwrap_or(&existing_alt).to_string();
+        self.push_undo();
+        if let Some(rt) = self.blocks[pos].rich_text_mut() {
+            rt.update_image(ordinal, final_alt, new_url.to_string());
+        }
+        self.dirty = true;
+        self.bump_revision();
+        true
+    }
+
     /// 一次性更新指定代码块内容并记入单条撤销记录（用于白板会话完成写回）。
     pub fn update_code_block_by_id(&mut self, target_id: u64, new_code: String) -> bool {
         let Some(pos) = self
@@ -812,7 +931,7 @@ impl RichDoc {
         if let RichBlock::CodeBlock { code, .. } = &self.blocks[pos]
             && *code == new_code
         {
-            return false;
+            return true;
         }
         self.push_undo();
         if let RichBlock::CodeBlock { code, .. } = &mut self.blocks[pos] {

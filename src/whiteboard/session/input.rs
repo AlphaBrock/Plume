@@ -27,6 +27,7 @@ impl WhiteboardSession {
     // ---- 指针、滚轮与手势事件 ----
 
     pub(super) fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
         self.export_menu_open = false;
         window.focus(&self.focus, cx);
         let button = match event.button {

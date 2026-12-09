@@ -28,13 +28,14 @@ use tiny_skia::Pixmap;
 use crate::Shell;
 use crate::media::image_cache;
 use crate::ui::theme;
+use crate::whiteboard::codec::file::{self, SceneExtras};
 use crate::whiteboard::core::model::{Color, Element, Handle, Kind, SELECTION_PADDING, Vec2, vec2};
 use crate::whiteboard::core::text_edit;
 use crate::whiteboard::interaction::editor::{Editor, Hover, Modifiers, Tool};
 use crate::whiteboard::interaction::find;
 use crate::whiteboard::render::cursor::ToolCursor;
 use crate::whiteboard::render::{Renderer, View, measure};
-use crate::whiteboard::{elements_fingerprint, platform};
+use crate::whiteboard::platform;
 
 const LASER_LIFE: Duration = Duration::from_millis(1200);
 const LASER_TICK: Duration = Duration::from_millis(16);
@@ -71,11 +72,20 @@ const DEFAULT_FILL: Color = Color(0xa5, 0xd8, 0xff);
 pub struct SessionOutcome {
     /// 若用户修改了内容且确认保存，返回最终元素列表；否则为 `None`。
     pub saved_elements: Option<Vec<Element>>,
+    /// 往返保留的未知元素、关联文件与 appState。
+    pub extras: SceneExtras,
     /// 用户在属性面板点了「前往设置」去下载手写字体。
     pub open_font_settings: bool,
 }
 
-type FinishCallback = Box<dyn FnOnce(SessionOutcome, &mut Window, &mut gpui_kit::App)>;
+type RequestCloseCallback = Box<dyn FnOnce(&mut Window, &mut gpui_kit::App)>;
+
+fn save_output_hash(elements: &[Element], extras: &SceneExtras) -> u64 {
+    let serialized = file::save_compact_with_extras(elements, extras, measure);
+    let mut hasher = DefaultHasher::new();
+    serialized.hash(&mut hasher);
+    hasher.finish()
+}
 
 struct LaserPoint {
     at: Vec2,
@@ -144,7 +154,11 @@ pub struct WhiteboardSession {
     /// 上一帧完整画面哈希：静止重绘时直接复用 `shown`，零像素拷贝零 GPU 上传
     last_frame_key: u64,
     shown: Option<Arc<RenderImage>>,
-    initial_fingerprint: u64,
+    extras: SceneExtras,
+    initial_save_hash: u64,
+    outcome_taken: bool,
+    open_font_settings: bool,
+    discarded: bool,
     initial_fit_done: bool,
     notice: Option<SharedString>,
     notice_serial: u64,
@@ -159,7 +173,7 @@ pub struct WhiteboardSession {
     find_input: Entity<InputState>,
     export_menu_open: bool,
     default_dir: PathBuf,
-    on_finish: Option<FinishCallback>,
+    on_request_close: Option<RequestCloseCallback>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -184,18 +198,21 @@ impl Focusable for WhiteboardSession {
 impl WhiteboardSession {
     pub fn new(
         initial_elements: Vec<Element>,
+        extras: SceneExtras,
         default_dir: PathBuf,
-        on_finish: FinishCallback,
+        on_request_close: RequestCloseCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         platform::set_whiteboard_active(true);
         let mut editor = Editor::new(measure, random_seed());
         editor.today = platform::today();
-        let initial_fingerprint = elements_fingerprint(&initial_elements);
         if !initial_elements.is_empty() {
             editor.restore(initial_elements);
         }
+        // 在 editor.restore() 规范化之后按实际保存字符串算哈希，确保打开不改直接关闭判定为未修改，
+        // 且覆盖 frame / start_bind / end_bind / passthrough / appState 全部持久化字段
+        let initial_save_hash = save_output_hash(&editor.elements, &extras);
         let locale = cx.global::<Shell>().locale;
         let find_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.text("wb_find_placeholder"))
@@ -240,7 +257,11 @@ impl WhiteboardSession {
             scratch: Vec::new(),
             last_frame_key: 0,
             shown: None,
-            initial_fingerprint,
+            extras,
+            initial_save_hash,
+            outcome_taken: false,
+            open_font_settings: false,
+            discarded: false,
             initial_fit_done: false,
             notice: None,
             notice_serial: 0,
@@ -255,38 +276,48 @@ impl WhiteboardSession {
             find_input,
             export_menu_open: false,
             default_dir,
-            on_finish: Some(on_finish),
+            on_request_close: Some(on_request_close),
             _subscriptions: vec![sub],
         }
     }
 
-    /// 供工作区在切换标签/关窗前主动结束会话并拿到最终元素。
-    pub fn finish_and_take_elements(&mut self) -> Option<Vec<Element>> {
+    /// 是否有相对打开时的未保存修改（基于实际序列化输出哈希判断）。
+    pub fn has_changes(&mut self) -> bool {
         self.editor.commit_text();
-        let fp = elements_fingerprint(&self.editor.elements);
-        if fp != self.initial_fingerprint {
-            Some(self.editor.elements.clone())
-        } else {
-            None
-        }
+        save_output_hash(&self.editor.elements, &self.extras) != self.initial_save_hash
     }
 
-    fn finish_session(&mut self, open_font_settings: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// 同步收尾入口：取出最终结果（幂等，只产出一次），供工作区立即写回文档后再释放会话。
+    pub fn take_outcome(&mut self) -> Option<SessionOutcome> {
+        if self.outcome_taken {
+            return None;
+        }
+        self.outcome_taken = true;
+        self.on_request_close = None;
         self.editor.commit_text();
-        let fp = elements_fingerprint(&self.editor.elements);
-        let saved_elements = (fp != self.initial_fingerprint).then(|| self.editor.elements.clone());
         platform::set_whiteboard_active(false);
-        if let Some(cb) = self.on_finish.take() {
-            cx.defer_in(window, move |_, window, cx| {
-                cb(
-                    SessionOutcome {
-                        saved_elements,
-                        open_font_settings,
-                    },
-                    window,
-                    cx,
-                );
-            });
+        let saved_elements = if self.discarded {
+            None
+        } else {
+            let current_hash = save_output_hash(&self.editor.elements, &self.extras);
+            (current_hash != self.initial_save_hash).then(|| self.editor.elements.clone())
+        };
+        Some(SessionOutcome {
+            saved_elements,
+            extras: std::mem::take(&mut self.extras),
+            open_font_settings: self.open_font_settings,
+        })
+    }
+
+    pub(super) fn finish_session(
+        &mut self,
+        open_font_settings: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_font_settings = open_font_settings;
+        if let Some(req) = self.on_request_close.take() {
+            cx.defer_in(window, move |_, window, cx| req(window, cx));
         }
     }
 
@@ -308,7 +339,7 @@ impl WhiteboardSession {
 
     fn caret_shown(&self) -> bool {
         platform::caret_blink().is_none_or(|period| {
-            (self.caret_since.elapsed().as_millis() / period.as_millis().max(1)) % 2 == 0
+            (self.caret_since.elapsed().as_millis() / period.as_millis().max(1)).is_multiple_of(2)
         })
     }
 
@@ -695,11 +726,13 @@ impl Render for WhiteboardSession {
             .top_0()
             .left_0()
             .size_full()
+            .occlude()
             .bg(if dark { rgb(0x121212) } else { rgb(0xffffff) })
             .track_focus(&self.focus)
             .cursor(self.cursor())
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))

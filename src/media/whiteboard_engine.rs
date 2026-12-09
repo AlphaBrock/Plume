@@ -309,6 +309,7 @@ fn rasterize_board(
         height: px_h,
         logical_width: disp_w,
         logical_height: disp_h,
+        has_embedded_scene: false,
     });
     let diagram = WhiteboardDiagram {
         cached,

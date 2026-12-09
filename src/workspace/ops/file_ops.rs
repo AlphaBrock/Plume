@@ -250,6 +250,7 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_whiteboard_editor_if_open(window, cx);
         if self.focus_open_tab(&path, preview, window, cx) {
             if !from_tree {
                 self.ensure_sidebar_tree_for_active_doc(cx);

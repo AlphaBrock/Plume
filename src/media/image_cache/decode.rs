@@ -91,6 +91,7 @@ pub fn decode_png_with_logical_size(
         height: h,
         logical_width: logical_width.max(1.0),
         logical_height: logical_height.max(1.0),
+        has_embedded_scene: false,
     })
 }
 
@@ -137,6 +138,7 @@ fn rasterize_svg_with_options(
     let img_buf = RgbaImage::from_raw(px_w, px_h, bgra)
         .ok_or_else(|| "RenderImage failed".to_string())?;
     let render_image = Arc::new(RenderImage::new(vec![Frame::new(img_buf)]));
+    let has_embedded_scene = crate::whiteboard::codec::svg_embed::has_embedded_scene(svg_bytes);
     Ok((
         CachedImage {
             render_image,
@@ -144,6 +146,7 @@ fn rasterize_svg_with_options(
             height: px_h,
             logical_width: logical_w,
             logical_height: logical_h,
+            has_embedded_scene,
         },
         logical_w,
         logical_h,
@@ -289,6 +292,7 @@ pub(super) fn decode_image_bytes_max(
         height: h,
         logical_width: logical_w as f32,
         logical_height: logical_h as f32,
+        has_embedded_scene: false,
     })
 }
 
@@ -424,7 +428,14 @@ pub(super) fn decode_image_bytes_viewer(bytes: &[u8], hint: Option<&str>) -> Opt
         let (w, h) = (rgba_img.width(), rgba_img.height());
         let render_image = rgba_vec_to_render_image(rgba_img.into_raw(), w, h)
             .ok_or_else(|| "RenderImage failed".to_string())?;
-        Ok(CachedImage { render_image, width: w, height: h, logical_width: src_w as f32, logical_height: src_h as f32 })
+        Ok(CachedImage {
+            render_image,
+            width: w,
+            height: h,
+            logical_width: src_w as f32,
+            logical_height: src_h as f32,
+            has_embedded_scene: false,
+        })
     })())
 }
 

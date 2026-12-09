@@ -555,6 +555,8 @@
   "wb_image_copied": "Whiteboard image copied to clipboard",
   "wb_image_failed": "Cannot read image. PNG, JPEG, WebP and SVG are supported",
   "wb_open_failed": "Cannot read file. Expected .excalidraw or .excalidraw.svg",
+  "wb_parse_failed": "Unable to parse whiteboard data",
+  "wb_target_missing": "Original position no longer exists; inserted at the end of the document",
   "wb_saved_file": "Whiteboard exported",
   "wb_find_placeholder": "Find text on canvas",
   "wb_find_none": "No results",

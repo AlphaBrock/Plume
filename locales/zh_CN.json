@@ -555,6 +555,8 @@
   "wb_image_copied": "白板图片已复制到剪贴板",
   "wb_image_failed": "读不了这张图片，支持 PNG、JPEG、WebP 和 SVG",
   "wb_open_failed": "无法读取该白板文件，请确认是 .excalidraw 或 .excalidraw.svg",
+  "wb_parse_failed": "白板数据无法解析",
+  "wb_target_missing": "原位置已不存在，已插入到文末",
   "wb_saved_file": "白板已导出保存",
   "wb_find_placeholder": "查找画布文字",
   "wb_find_none": "无结果",

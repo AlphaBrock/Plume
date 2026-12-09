@@ -404,6 +404,9 @@ impl MarkdownWorkspace {
     }
 
     pub(super) fn toggle_home_page(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if open {
+            self.close_whiteboard_editor_if_open(window, cx);
+        }
         self.close_transient_overlays();
         self.cancel_smooth_scroll();
         if open {
@@ -436,6 +439,7 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_whiteboard_editor_if_open(window, cx);
         self.close_transient_overlays();
         self.cancel_smooth_scroll();
         self.home.search_open = false;

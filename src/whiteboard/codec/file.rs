@@ -42,11 +42,21 @@ const DATE: &str = "date";
 const FRAME_FILL_MARK: &str = "logeaseFill";
 const LABEL_SUFFIX: &str = "-label";
 
+/// 往返保留的不认识元素、其引用的原始 files 条目及原始 appState，避免打开再保存时丢数据。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SceneExtras {
+    pub passthrough: Vec<Value>,
+    pub passthrough_files: Map<String, Value>,
+    pub app_state: Option<Value>,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Loaded {
     pub elements: Vec<Element>,
     /// 嵌入网页等不支持的元素个数
     pub skipped: usize,
+    /// 原样透传的未知元素、关联文件与 appState
+    pub extras: SceneExtras,
 }
 
 fn kind_name(kind: Kind) -> &'static str {
@@ -508,23 +518,49 @@ fn document(kind: &str, elements: &[Element], measure: Measure) -> Value {
     json!({ "type": kind, "elements": values, "files": files })
 }
 
-fn build_file_value(elements: &[Element], measure: Measure) -> Value {
+fn build_file_value(elements: &[Element], extras: &SceneExtras, measure: Measure) -> Value {
     let mut value = document(FILE_TYPE, elements, measure);
     let fields = value.as_object_mut().expect("document is an object");
+    if !extras.passthrough.is_empty()
+        && let Some(arr) = fields.get_mut("elements").and_then(Value::as_array_mut)
+    {
+        arr.extend(extras.passthrough.iter().cloned());
+    }
+    if !extras.passthrough_files.is_empty()
+        && let Some(files_map) = fields.get_mut("files").and_then(Value::as_object_mut)
+    {
+        for (id, entry) in &extras.passthrough_files {
+            files_map.entry(id.clone()).or_insert_with(|| entry.clone());
+        }
+    }
     fields.insert("version".into(), json!(FORMAT_VERSION));
     fields.insert("source".into(), json!(SOURCE));
-    fields.insert("appState".into(), json!({ "viewBackgroundColor": "#ffffff", "gridSize": null }));
+    fields.insert(
+        "appState".into(),
+        extras
+            .app_state
+            .clone()
+            .unwrap_or_else(|| json!({ "viewBackgroundColor": "#ffffff", "gridSize": null })),
+    );
     value
 }
 
 pub fn save(elements: &[Element], measure: Measure) -> String {
-    serde_json::to_string_pretty(&build_file_value(elements, measure))
+    save_with_extras(elements, &SceneExtras::default(), measure)
+}
+
+pub fn save_with_extras(elements: &[Element], extras: &SceneExtras, measure: Measure) -> String {
+    serde_json::to_string_pretty(&build_file_value(elements, extras, measure))
         .expect("values built here always serialize")
 }
 
 /// 紧凑单行 Excalidraw v2 JSON（用于 Markdown `excalidraw` 围栏块与 `.excalidraw.svg` 内嵌元数据）。
 pub fn save_compact(elements: &[Element], measure: Measure) -> String {
-    serde_json::to_string(&build_file_value(elements, measure))
+    save_compact_with_extras(elements, &SceneExtras::default(), measure)
+}
+
+pub fn save_compact_with_extras(elements: &[Element], extras: &SceneExtras, measure: Measure) -> String {
+    serde_json::to_string(&build_file_value(elements, extras, measure))
         .expect("values built here always serialize")
 }
 
@@ -534,9 +570,38 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
         return None;
     }
     let items = value.get("elements")?.as_array()?;
-    let live = items.iter().filter(|item| item.get("isDeleted").and_then(Value::as_bool) != Some(true)).count();
+    let raw_files = value.get("files").and_then(Value::as_object);
+    let live = items
+        .iter()
+        .filter(|item| item.get("isDeleted").and_then(Value::as_bool) != Some(true))
+        .count();
     let files = pictures_from(&value);
-    let mut parsed: Vec<Parsed> = items.iter().filter_map(|item| element_from(item, &files)).collect();
+    let mut parsed: Vec<Parsed> = Vec::new();
+    let mut passthrough: Vec<Value> = Vec::new();
+    let mut passthrough_files: Map<String, Value> = Map::new();
+    for item in items {
+        if item.get("isDeleted").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(p) = element_from(item, &files) {
+            parsed.push(p);
+        } else if let Some(obj) = item.as_object() {
+            // 未知元素类型（如 embeddable / iframe / 未来扩展元素）原样保留，避免往返丢数据
+            let unknown_kind = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .is_none_or(|t| kind_from(t).is_none());
+            if unknown_kind {
+                if let Some(fid) = obj.get("fileId").and_then(Value::as_str)
+                    && let Some(raw_entry) = raw_files.and_then(|m| m.get(fid))
+                {
+                    passthrough_files.insert(fid.to_string(), raw_entry.clone());
+                }
+                passthrough.push(item.clone());
+            }
+        }
+    }
+    let app_state = value.get("appState").cloned();
 
     // 绑在形状和连线上的文字合并进去
     let mut merged = 0;
@@ -599,6 +664,11 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
     Some(Loaded {
         skipped: live - elements.len() - merged,
         elements,
+        extras: SceneExtras {
+            passthrough,
+            passthrough_files,
+            app_state,
+        },
     })
 }
 
@@ -924,5 +994,25 @@ mod tests {
         let loaded = load(content).unwrap();
         assert_eq!(loaded.skipped, 1);
         assert_eq!(loaded.elements[0].points, vec![vec2(0., 0.), vec2(7., 8.)]);
+    }
+
+    #[test]
+    fn unknown_elements_files_and_app_state_survive_round_trip() {
+        let content = r##"{"type":"excalidraw","version":2,"elements":[
+            {"id":"known","type":"rectangle","x":0,"y":0,"width":80,"height":40},
+            {"id":"emb","type":"embeddable","x":10,"y":20,"width":200,"height":150,"link":"https://example.com","fileId":"f-emb"}
+        ],"files":{"f-emb":{"id":"f-emb","mimeType":"application/octet-stream","dataURL":"data:text/plain;base64,aGk="}},"appState":{"viewBackgroundColor":"#fefce8","gridSize":20,"customKey":42}}"##;
+        let loaded = load(content).unwrap();
+        assert_eq!(loaded.elements.len(), 1);
+        assert_eq!(loaded.extras.passthrough.len(), 1);
+        assert!(loaded.extras.passthrough_files.contains_key("f-emb"));
+        let saved = save_compact_with_extras(&loaded.elements, &loaded.extras, measure);
+        let reparsed: Value = serde_json::from_str(&saved).unwrap();
+        let elems = reparsed["elements"].as_array().unwrap();
+        assert!(elems.iter().any(|e| e["id"] == "emb" && e["type"] == "embeddable" && e["link"] == "https://example.com"));
+        assert_eq!(reparsed["files"]["f-emb"]["dataURL"], "data:text/plain;base64,aGk=");
+        assert_eq!(reparsed["appState"]["viewBackgroundColor"], "#fefce8");
+        assert_eq!(reparsed["appState"]["gridSize"], 20);
+        assert_eq!(reparsed["appState"]["customKey"], 42);
     }
 }

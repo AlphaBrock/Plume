@@ -231,7 +231,7 @@ mod tests {
         assert_eq!(number(12.), "12");
         assert_eq!(number(0.5), "0.5");
         assert_eq!(number(-0.001), "0");
-        assert_eq!(number(3.14159), "3.14");
+        assert_eq!(number(std::f32::consts::PI), "3.14");
     }
 
     #[test]

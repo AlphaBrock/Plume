@@ -235,6 +235,22 @@ impl MarkdownWorkspace {
         if ix == self.active_tab { &self.doc } else { &self.tabs[ix].doc }
     }
 
+    pub(in crate::workspace) fn active_tab_id(&self) -> u64 {
+        self.tabs.get(self.active_tab).map_or(0, |t| t.id)
+    }
+
+    /// 按稳定 `tab_id` 获取对应标签的可变文档引用（活动标签返回 `self.doc`，非活动且已加载标签返回 `tabs[ix].doc`）。
+    pub(in crate::workspace) fn tab_doc_mut_by_id(&mut self, tab_id: u64) -> Option<(bool, &mut RichDoc)> {
+        let ix = self.tabs.iter().position(|t| t.id == tab_id)?;
+        if ix == self.active_tab {
+            Some((true, &mut self.doc))
+        } else if !self.tabs[ix].is_lazy() {
+            Some((false, &mut self.tabs[ix].doc))
+        } else {
+            None
+        }
+    }
+
     pub(in crate::workspace) fn find_tab_by_path(&self, path: &Path) -> Option<usize> {
         (0..self.tabs.len()).find(|&ix| {
             self.tab_doc(ix)
@@ -567,6 +583,9 @@ impl MarkdownWorkspace {
 
     /// 关闭标签：有未保存的修改先问
     pub(in crate::workspace) fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix == self.active_tab {
+            self.close_whiteboard_editor_if_open(window, cx);
+        }
         if ix >= self.tabs.len() {
             return;
         }
@@ -581,6 +600,9 @@ impl MarkdownWorkspace {
 
     pub(in crate::workspace) fn close_tab_by_id(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.tabs.iter().position(|t| t.id == id) {
+            if ix == self.active_tab {
+                self.close_whiteboard_editor_if_open(window, cx);
+            }
             self.remove_tab(ix, window, cx);
         }
     }
@@ -626,6 +648,9 @@ impl MarkdownWorkspace {
 
     /// 直接移除标签（不问是否保存）。最后一个标签关掉后留一个空白文档并回到主页
     fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix == self.active_tab {
+            self.close_whiteboard_editor_if_open(window, cx);
+        }
         if let Some(path) = self.tab_doc(ix).file_path.clone() {
             self.record_closed_tab(path);
         }
@@ -940,6 +965,8 @@ impl MarkdownWorkspace {
         if self.hot_handoff_exiting {
             return true;
         }
+        // 关窗前先将未关闭的白板会话写回文档，使后续未保存确认框能完整接住修改
+        self.close_whiteboard_editor_if_open(window, cx);
         let Some(ix) = (0..self.tabs.len()).find(|&ix| self.tab_doc(ix).dirty) else {
             self.flush_upload_cleanup(true, cx);
             self.save_session();

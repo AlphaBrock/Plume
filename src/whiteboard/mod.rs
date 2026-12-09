@@ -59,7 +59,48 @@ mod integration_tests {
         let md = format!("# Title\n\n```excalidraw\n{json}\n```\n");
         let doc = RichDoc::from_markdown(&md, None);
         assert!(doc.blocks.iter().any(|b| b.is_whiteboard()));
+        // 白板块不出现在可编辑文本叶子列表中
+        let wb_idx = doc.blocks.iter().position(|b| b.is_whiteboard()).unwrap();
+        assert!(
+            doc.ordered_leaves()
+                .iter()
+                .all(|(_, addr)| addr.block_index() != wb_idx)
+        );
         assert_eq!(doc.to_markdown(), md);
+    }
+
+    #[test]
+    fn save_hash_ignores_noop_restore_but_detects_binding_and_frame_changes() {
+        use crate::whiteboard::core::model::Bind;
+        use crate::whiteboard::interaction::editor::Editor;
+        let mut rect = model::tests::element(Kind::Rectangle, 0., 0., 100., 50.);
+        rect.id = "r1".into();
+        let mut arrow = model::tests::element(Kind::Arrow, 100., 25., 80., 0.);
+        arrow.id = "a1".into();
+        let mut frame = model::tests::element(Kind::Frame, -10., -10., 250., 120.);
+        frame.id = "f1".into();
+
+        let mut ed = Editor::new(render::measure, 7);
+        ed.restore(vec![frame.clone(), rect.clone(), arrow.clone()]);
+        let extras = codec::file::SceneExtras::default();
+        let h0 = codec::file::save_compact_with_extras(&ed.elements, &extras, render::measure);
+        // 打开不做修改直接序列化应完全一致
+        let h1 = codec::file::save_compact_with_extras(&ed.elements, &extras, render::measure);
+        assert_eq!(h0, h1);
+
+        // 只改 frame 归属必须触发变化（restore 会自动将 frame 内的 rect 绑定到 f1，此处改为解除绑定）
+        assert_eq!(ed.elements[1].frame.as_deref(), Some("f1"));
+        ed.elements[1].frame = None;
+        let h2 = codec::file::save_compact_with_extras(&ed.elements, &extras, render::measure);
+        assert_ne!(h0, h2);
+
+        // 只改连线绑定必须触发变化
+        ed.elements[2].start_bind = Some(Bind {
+            id: "r1".into(),
+            ratio: model::vec2(1., 0.5),
+        });
+        let h3 = codec::file::save_compact_with_extras(&ed.elements, &extras, render::measure);
+        assert_ne!(h2, h3);
     }
 
     #[test]

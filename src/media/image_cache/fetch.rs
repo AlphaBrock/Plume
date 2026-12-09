@@ -40,6 +40,11 @@ pub fn get_cached_image(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<Ca
     None
 }
 
+/// 判断已解码缓存图是否为内嵌了 Excalidraw 白板场景数据的 SVG（按内容检测，PicGo 重命名后依然有效）。
+pub fn cached_image_has_embedded_scene(raw_uri: &str, base_dir: Option<&Path>) -> bool {
+    get_cached_image(raw_uri, base_dir).is_some_and(|img| img.has_embedded_scene)
+}
+
 /// 判断图片当前是否正处于首次加载或重新加载中（供工具条按钮显示加载状态并防止重复触发）。
 pub fn is_image_loading_or_reloading(raw_uri: &str, base_dir: Option<&Path>) -> bool {
     let norm = normalize_uri(raw_uri);
@@ -557,6 +562,7 @@ mod tests {
             height: h,
             logical_width: w as f32,
             logical_height: h as f32,
+            has_embedded_scene: false,
         })
     }
 
