@@ -410,7 +410,10 @@ impl MarkdownWorkspace {
             let mut rendered = if let RichBlock::CodeBlock { code, .. } = block
                 && block.is_mermaid()
             {
-                self.render_mermaid_card(block_id, code, pal, dark, locale, window.scale_factor(), cx)
+                // 量到实际宽度之前先按正文列估一个：列宽减左右手柄区、卡片边框和内边距
+                let est_w = (if view_w > 1.0 { view_w.min(col_max_w_f32) } else { col_max_w_f32 })
+                    - 14.0 - 56.0 - 46.0 - 30.0;
+                self.render_mermaid_card(block_id, code, pal, dark, locale, window.scale_factor(), est_w, cx)
             } else if let RichBlock::Toc { .. } = block {
                 // 目录卡片只画视口上下各一屏内的条目（相对卡片顶部的区间）；不虚拟化时整张画出
                 let toc_window = virtual_on.then(|| {

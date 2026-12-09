@@ -339,6 +339,9 @@ impl MarkdownWorkspace {
         self.source.edited_since_sync = false;
         self.last_math_preview.borrow_mut().clear();
         self.last_mermaid_preview.borrow_mut().clear();
+        self.mermaid_avail_w.borrow_mut().clear();
+        self.mermaid_view.borrow_mut().clear();
+        self.mermaid_pan.set(None);
         self.pending_scroll_leaf = None;
         self.cancel_smooth_scroll();
         self.stop_inline_video();

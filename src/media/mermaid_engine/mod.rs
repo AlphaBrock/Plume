@@ -12,7 +12,7 @@ use crate::media::image_cache::{self, CachedImage};
 use crate::storage;
 
 /// Mermaid 渲染结果的缓存键版本（换渲染库或主题时改它）。
-const MERMAID_ENGINE_VERSION: &str = "mermaid-svg-0.7-v1";
+const MERMAID_ENGINE_VERSION: &str = "mermaid-svg-0.7-v2";
 /// 公式排版结果的缓存键版本（换排版库或字体时改它）。
 const MATH_ENGINE_VERSION: &str = "mathra-1.12-v1";
 /// 排好的公式 SVG（换字号、颜色时重画用）；现排只要约 0.1ms，不必多留
@@ -29,6 +29,12 @@ pub struct MermaidDiagram {
     pub cached: Arc<CachedImage>,
     pub width: f32,
     pub height: f32,
+    /// SVG 原始宽度（未缩放）
+    pub natural_width: f32,
+    /// SVG 原始高度（未缩放）
+    pub natural_height: f32,
+    /// 编辑区原生绘制的文字（坐标已换算成显示尺寸）；空则文字已画在位图里（复制、导出或不支持的图）
+    pub labels: Arc<[DiagramLabel]>,
 }
 
 pub enum MermaidStatus {
@@ -38,12 +44,17 @@ pub enum MermaidStatus {
     Error(String),
 }
 
+mod labels;
 mod math;
 mod mermaid;
 mod worker;
 
+pub use labels::{DiagramLabel, LabelAnchor};
+
 pub use math::{math_mathml_for_export, math_svg_for_export, render_math};
-pub use mermaid::{get_cached_mermaid_image, mermaid_svg_for_export, render_mermaid};
+pub use mermaid::{
+    diagram_width, get_cached_mermaid_image, mermaid_svg_for_export, render_mermaid, zoom_range,
+};
 #[cfg(test)]
 pub use mermaid::render_mermaid_sync;
 pub use worker::drain_svg_raster_queue;

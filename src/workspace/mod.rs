@@ -298,6 +298,12 @@ pub struct MarkdownWorkspace {
     /// 公式块与 Mermaid 块最近一次画成功的图：编辑源码时新图出来之前先显示它，块不会一跳一跳
     last_math_preview: RefCell<HashMap<u64, Arc<mermaid_engine::MathImage>>>,
     last_mermaid_preview: RefCell<HashMap<u64, mermaid_engine::MermaidDiagram>>,
+    /// 各 Mermaid 卡片里图表实际可用的宽度（上一帧量出来的）：按它光栅化，图不会再被 GPU 缩放
+    mermaid_avail_w: Rc<RefCell<HashMap<u64, f32>>>,
+    /// 各 Mermaid 卡片的画布状态（缩放、视口中心、上一帧几何）；没有记录 = 显示全图
+    mermaid_view: Rc<RefCell<HashMap<u64, types::MermaidView>>>,
+    /// 正在拖动平移的 Mermaid 图
+    mermaid_pan: Rc<Cell<types::MermaidPan>>,
 
     /// 上一次已写盘的文档版本（WYSIWYG 模式下 O(1) 跳过重复序列化）
     last_recovery_rev: Option<u64>,
