@@ -892,6 +892,7 @@ impl MarkdownWorkspace {
                             match crate::whiteboard::platform::remove_hand_font() {
                                 Ok(()) => {
                                     crate::media::whiteboard_engine::clear_memory_caches();
+                                    this.last_whiteboard_preview.borrow_mut().clear();
                                     this.home.wb_font_error = None;
                                     this.home.wb_font_download_failed = false;
                                     window.push_notification(
@@ -958,25 +959,28 @@ impl MarkdownWorkspace {
         } else {
             locale.text("settings_wb_storage_desc_inline")
         };
-        let whiteboard_group = settings_group(
-            locale.text("settings_wb_section"),
-            vec![
-                settings_row(
+        let whiteboard_group = v_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(settings_group(
+                locale.text("settings_wb_section"),
+                vec![settings_row(
                     locale.text("settings_wb_hand_font").to_string(),
                     Some(wb_font_desc),
                     wb_font_controls,
                     pal,
-                ),
-                settings_row(
-                    locale.text("settings_wb_storage_hint").to_string(),
-                    Some(wb_storage_desc.to_string()),
-                    div().into_any_element(),
-                    pal,
-                ),
-            ],
-            pal,
-            card_shadow,
-        );
+                )],
+                pal,
+                card_shadow,
+            ))
+            .child(
+                div()
+                    .px(px(4.))
+                    .text_size(px(12.))
+                    .text_color(pal.text_muted)
+                    .child(wb_storage_desc),
+            )
+            .into_any_element();
 
         v_flex()
             .w_full()
@@ -1042,6 +1046,7 @@ impl MarkdownWorkspace {
                         this.home.wb_font_error = None;
                         this.home.wb_font_download_failed = false;
                         crate::media::whiteboard_engine::clear_memory_caches();
+                        this.last_whiteboard_preview.borrow_mut().clear();
                         window.push_notification(
                             Notification::success(
                                 Self::locale(cx).text("settings_wb_hand_font_installed_notice"),
@@ -1090,6 +1095,7 @@ impl MarkdownWorkspace {
                         this.home.wb_font_error = None;
                         this.home.wb_font_download_failed = false;
                         crate::media::whiteboard_engine::clear_memory_caches();
+                        this.last_whiteboard_preview.borrow_mut().clear();
                         window.push_notification(
                             Notification::success(
                                 Self::locale(cx).text("settings_wb_hand_font_installed_notice"),

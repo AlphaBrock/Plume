@@ -5,6 +5,8 @@
 //! - 每次替换图层与 `Drop` 时均通过 `image_cache::queue_drop_image` 释放 GPU 纹理；
 //! - `Drop` 时关闭 `WHITEBOARD_ACTIVE` 门控，退出后普通 Markdown 编辑零拦截开销。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 mod input;
 mod ui;
@@ -16,11 +18,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::dialog::{DialogDescription, DialogFooter, DialogTitle};
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme, Sizable, WindowExt, v_flex};
 use gpui_kit::{
     Bounds, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    Focusable, MouseButton, Pixels, Point as GpuiPoint, Render, RenderImage, SharedString,
-    Subscription, UTF16Selection, Window, canvas, div, point, prelude::*, px, rgb, size,
+    Focusable, FontWeight, Hsla, MouseButton, Pixels, Point as GpuiPoint, Render, RenderImage,
+    Rgba, ScrollHandle, SharedString, Subscription, UTF16Selection, Window, canvas, div, point,
+    prelude::*, px, rgba, size,
 };
 use image::{Frame, RgbaImage};
 use tiny_skia::Pixmap;
@@ -37,8 +43,18 @@ use crate::whiteboard::core::text_edit;
 use crate::whiteboard::interaction::editor::{Editor, Hover, Modifiers, Tool};
 use crate::whiteboard::interaction::find;
 use crate::whiteboard::render::cursor::ToolCursor;
+use crate::whiteboard::render::glyphs::{self, Glyph};
 use crate::whiteboard::render::{Camera, Renderer, View, footprint, measure};
 use crate::whiteboard::platform;
+
+pub(super) fn hsla_to_color(c: Hsla) -> Color {
+    let rgba = Rgba::from(c);
+    Color(
+        (rgba.r.clamp(0., 1.) * 255.).round() as u8,
+        (rgba.g.clamp(0., 1.) * 255.).round() as u8,
+        (rgba.b.clamp(0., 1.) * 255.).round() as u8,
+    )
+}
 
 const LASER_LIFE: Duration = Duration::from_millis(1200);
 const LASER_TICK: Duration = Duration::from_millis(16);
@@ -204,6 +220,8 @@ pub struct WhiteboardSession {
     over_text: bool,
     find: FindState,
     find_input: Entity<InputState>,
+    props_scroll: ScrollHandle,
+    glyph_cache: RefCell<HashMap<(Glyph, u32, Color), Arc<RenderImage>>>,
     export_menu_open: bool,
     default_dir: PathBuf,
     on_request_close: Option<RequestCloseCallback>,
@@ -217,6 +235,9 @@ impl Drop for WhiteboardSession {
             image_cache::queue_drop_image(img);
         }
         if let Some((_, _, img)) = self.overlay_layer.take() {
+            image_cache::queue_drop_image(img);
+        }
+        for (_, img) in self.glyph_cache.borrow_mut().drain() {
             image_cache::queue_drop_image(img);
         }
     }
@@ -305,6 +326,8 @@ impl WhiteboardSession {
             over_text: false,
             find: FindState::default(),
             find_input,
+            props_scroll: ScrollHandle::new(),
+            glyph_cache: RefCell::new(HashMap::new()),
             export_menu_open: false,
             default_dir,
             on_request_close: Some(on_request_close),
@@ -313,10 +336,109 @@ impl WhiteboardSession {
     }
 
     /// 是否有相对打开时的未保存修改（基于实际序列化输出哈希判断）。
-    #[allow(dead_code)] // 将于阶段 4.3 放弃修改确认框接入
     pub fn has_changes(&mut self) -> bool {
         self.editor.commit_text();
         save_output_hash(&self.editor.elements, &self.extras) != self.initial_save_hash
+    }
+
+    /// 获取或渲染缓存的属性面板矢量小图标（按 `(Glyph, scale_pct, ink)` 缓存，关闭会话时统一回收 GPU 纹理）。
+    pub(super) fn glyph_image(&self, glyph: Glyph, scale: f32, ink: Color) -> Option<Arc<RenderImage>> {
+        let scale_q = (scale.clamp(1.0, 4.0) * 100.0).round() as u32;
+        let key = (glyph, scale_q, ink);
+        if let Some(hit) = self.glyph_cache.borrow().get(&key) {
+            return Some(hit.clone());
+        }
+        let img = glyphs::render_image(glyph, scale_q as f32 / 100.0, ink)?;
+        self.glyph_cache.borrow_mut().insert(key, img.clone());
+        Some(img)
+    }
+
+    /// 右上角 X 按钮「放弃修改」：无修改直接关闭；有修改时弹确认弹窗，确认后置 `discarded = true` 丢弃改动关闭。
+    pub(super) fn request_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_changes() {
+            self.discarded = true;
+            self.finish_session(false, window, cx);
+            return;
+        }
+        let locale = cx.global::<Shell>().locale;
+        let title = locale.text("wb_discard").to_string();
+        let desc = locale.text("wb_discard_confirm");
+        let cancel_label = locale.text("cancel");
+        let discard_label = locale.text("wb_discard");
+        let weak = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _window, cx| {
+            let dark = theme::is_dark(cx);
+            let border_c = rgba(if dark { 0xffffff1a } else { 0x0f172a14 });
+            let weak_ok = weak.clone();
+            let title = title.clone();
+            let footer = DialogFooter::new()
+                .font(theme::ui_font())
+                .w_full()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .px(px(24.))
+                .pt(px(20.))
+                .pb(px(24.))
+                .child(
+                    Button::new("wb-discard-cancel")
+                        .outline()
+                        .small()
+                        .label(cancel_label)
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                )
+                .child(
+                    Button::new("wb-discard-ok")
+                        .danger()
+                        .small()
+                        .label(discard_label)
+                        .on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            let _ = weak_ok.update(cx, |this, cx| {
+                                this.discarded = true;
+                                this.finish_session(false, window, cx);
+                            });
+                        }),
+                );
+            alert
+                .close_button(false)
+                .keyboard(true)
+                .centered()
+                .width(px(420.))
+                .p_0()
+                .gap_0()
+                .rounded(px(12.))
+                .bg(cx.theme().popover)
+                .border_color(border_c)
+                .overflow_hidden()
+                .content(move |content, _, cx| {
+                    let pal = theme::palette(cx);
+                    content.child(
+                        v_flex()
+                            .font(theme::ui_font())
+                            .w_full()
+                            .gap(px(8.))
+                            .px(px(24.))
+                            .pt(px(24.))
+                            .child(
+                                DialogTitle::new()
+                                    .text_size(px(16.))
+                                    .line_height(px(24.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(title.clone()),
+                            )
+                            .child(
+                                DialogDescription::new()
+                                    .text_size(px(13.5))
+                                    .line_height(px(21.))
+                                    .text_color(pal.text_muted)
+                                    .child(desc),
+                            ),
+                    )
+                })
+                .footer(footer)
+        });
     }
 
     /// 同步收尾入口：取出最终结果（幂等，只产出一次），供工作区立即写回文档后再释放会话。
@@ -463,6 +585,7 @@ impl WhiteboardSession {
         scale: f32,
         dark: bool,
         accent: Color,
+        canvas_bg: Color,
     ) -> Option<FrameLayers> {
         self.origin = vec2(f32::from(bounds.origin.x), f32::from(bounds.origin.y));
         self.size = vec2(f32::from(bounds.size.width), f32::from(bounds.size.height));
@@ -495,7 +618,7 @@ impl WhiteboardSession {
 
         // 1. 底图层：仅包含非活动元素，拖动/选框/光标闪烁/激光笔均不触发底图重绘与上传
         let mut base_hasher = DefaultHasher::new();
-        (width, height, dark, scale.to_bits(), font_epoch).hash(&mut base_hasher);
+        (width, height, dark, canvas_bg, scale.to_bits(), font_epoch).hash(&mut base_hasher);
         for value in [view.camera.scroll.x, view.camera.scroll.y, view.camera.zoom] {
             value.to_bits().hash(&mut base_hasher);
         }
@@ -510,7 +633,7 @@ impl WhiteboardSession {
             img.clone()
         } else {
             let mut pixmap = Pixmap::new(width, height)?;
-            view.clear(&mut pixmap);
+            view.clear_color(&mut pixmap, canvas_bg);
             for element in editor.elements.iter().filter(|el| !editor.active(&el.id)) {
                 self.renderer.draw(&mut pixmap, element, &view, 1.);
             }
@@ -901,7 +1024,8 @@ impl Render for WhiteboardSession {
         let locale = cx.global::<Shell>().locale;
         let dark = theme::is_dark(cx);
         let pal = theme::palette(cx);
-        let accent = Color(0x00, 0x6c, 0xca);
+        let accent = hsla_to_color(pal.accent);
+        let canvas_bg = hsla_to_color(pal.paper_bg);
         let scale = window.scale_factor();
         let entity = cx.entity();
         let focus = self.focus.clone();
@@ -910,7 +1034,9 @@ impl Render for WhiteboardSession {
 
         let entity_pre = entity.clone();
         let surface = canvas(
-            move |bounds, _, cx| entity_pre.update(cx, |this, _| this.frame(bounds, scale, dark, accent)),
+            move |bounds, _, cx| {
+                entity_pre.update(cx, |this, _| this.frame(bounds, scale, dark, accent, canvas_bg))
+            },
             move |bounds, layers, window, cx| {
                 if let Some(layers) = layers {
                     let _ = window.paint_image(
@@ -981,7 +1107,7 @@ impl Render for WhiteboardSession {
                 )
         });
 
-        let props = self.render_properties_panel(pal, locale, cx);
+        let props = self.render_properties_panel(pal, locale, scale, cx);
 
         div()
             .id("whiteboard-session-overlay")
@@ -990,7 +1116,7 @@ impl Render for WhiteboardSession {
             .left_0()
             .size_full()
             .occlude()
-            .bg(if dark { rgb(0x121212) } else { rgb(0xffffff) })
+            .bg(pal.paper_bg)
             .track_focus(&self.focus)
             .cursor(self.cursor())
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
@@ -1007,10 +1133,10 @@ impl Render for WhiteboardSession {
             .child(surface)
             .children(empty_hint)
             .child(self.render_top_toolbar(pal, locale, cx))
+            .children(props)
             .when(self.export_menu_open, |d| {
                 d.child(self.render_export_menu(pal, locale, cx))
             })
-            .children(props)
             .when(self.find.open, |d| d.child(self.render_find_bar(pal, locale, cx)))
             .child(self.render_bottom_zoom_bar(pal, locale, cx))
             .children(notice_banner)

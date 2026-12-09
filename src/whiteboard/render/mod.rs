@@ -2,7 +2,6 @@
 
 pub mod canvas;
 pub mod cursor;
-#[allow(dead_code)] // 将于阶段 4.3 接入属性面板图标
 pub mod glyphs;
 pub mod picture;
 pub mod rough;

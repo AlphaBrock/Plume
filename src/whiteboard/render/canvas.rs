@@ -189,6 +189,12 @@ impl View {
         target.fill(tiny_skia::Color::from_rgba8(color.0, color.1, color.2, 255));
     }
 
+    /// 用指定的主题纸面色清空底图（按 `self.bgra` 自动排布通道，不做二次深色反相）。
+    pub fn clear_color(&self, target: &mut Pixmap, color: Color) {
+        let c = if self.bgra { Color(color.2, color.1, color.0) } else { color };
+        target.fill(tiny_skia::Color::from_rgba8(c.0, c.1, c.2, 255));
+    }
+
     /// 位图范围对应的画布区域，用来跳过看不见的元素。
     fn visible(&self, target: &Pixmap) -> Rect {
         let factor = self.factor();

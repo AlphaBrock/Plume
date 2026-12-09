@@ -356,6 +356,8 @@ impl MarkdownWorkspace {
         self.last_math_preview.borrow_mut().clear();
         self.last_mermaid_preview.borrow_mut().clear();
         self.mermaid_avail_w.borrow_mut().clear();
+        self.last_whiteboard_preview.borrow_mut().clear();
+        self.whiteboard_avail_w.borrow_mut().clear();
         self.whiteboard_src_keys.borrow_mut().clear();
         self.mermaid_view.borrow_mut().clear();
         self.mermaid_pan.set(None);

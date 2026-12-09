@@ -5,7 +5,8 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, Hsla, MouseButton, div, prelude::*, px, rgb, transparent_black,
+    AnyElement, Context, Hsla, ImageSource, MouseButton, div, img, prelude::*, px, rgb,
+    transparent_black,
 };
 
 use crate::ui::i18n::Locale;
@@ -13,8 +14,9 @@ use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{ArrowKind, FillStyle, Font, Head, Kind, StrokeStyle};
 use crate::whiteboard::interaction::editor::{Editor, MAX_ZOOM, MIN_ZOOM, Order, Tool};
 use crate::whiteboard::platform;
+use crate::whiteboard::render::glyphs::Glyph;
 
-use super::{BACKGROUNDS, BUTTON_ZOOM, DEFAULT_FILL, STROKES, WhiteboardSession};
+use super::{BACKGROUNDS, BUTTON_ZOOM, DEFAULT_FILL, STROKES, WhiteboardSession, hsla_to_color};
 
 impl WhiteboardSession {
     // ---- 界面子组件 ----
@@ -38,12 +40,15 @@ impl WhiteboardSession {
             (Tool::Laser, "icons/mouse-pointer-click.svg", locale.text("wb_laser")),
         ];
 
+        let compact = self.size.x < 980.;
+        let tool_sz = px(if compact { 28. } else { 31. });
+        let tool_icon_sz = px(if compact { 14.5 } else { 15.5 });
         let mut tool_bar = theme::floating_panel(cx)
-            .px(px(6.))
+            .px(px(if compact { 4. } else { 6. }))
             .py(px(4.))
             .flex()
             .items_center()
-            .gap(px(2.))
+            .gap(px(if compact { 1. } else { 2. }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         for (ix, (tool, icon_path, tip)) in tools.iter().copied().enumerate() {
@@ -54,8 +59,8 @@ impl WhiteboardSession {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(32.))
-                    .rounded(px(8.))
+                    .size(tool_sz)
+                    .rounded(px(7.))
                     .cursor_pointer()
                     .bg(if active { pal.accent.opacity(0.16) } else { transparent_black() })
                     .text_color(if active { pal.accent } else { pal.text })
@@ -70,7 +75,7 @@ impl WhiteboardSession {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.act(window, cx, |ed| ed.set_tool(tool));
                     }))
-                    .child(Icon::default().path(icon_path).size(px(16.))),
+                    .child(Icon::default().path(icon_path).size(tool_icon_sz)),
             );
         }
         // 插入图片按钮
@@ -81,14 +86,14 @@ impl WhiteboardSession {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(32.))
-                .rounded(px(8.))
+                .size(tool_sz)
+                .rounded(px(7.))
                 .cursor_pointer()
                 .text_color(pal.text)
                 .hover(move |s| s.bg(pal.hover_bg))
                 .tooltip(move |w, cx| Tooltip::new(img_tip).build(w, cx))
                 .on_click(cx.listener(|this, _, window, cx| this.pick_insert_image(window, cx)))
-                .child(Icon::default().path("icons/image.svg").size(px(16.))),
+                .child(Icon::default().path("icons/image.svg").size(tool_icon_sz)),
         );
 
         let left_bar = theme::floating_panel(cx)
@@ -171,6 +176,10 @@ impl WhiteboardSession {
                     })
                     .text_color(pal.text)
                     .hover(move |s| s.bg(pal.hover_bg))
+                    .tooltip({
+                        let tip = locale.text("wb_more");
+                        move |w, cx| Tooltip::new(tip).build(w, cx)
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.export_menu_open = !this.export_menu_open;
                         cx.notify();
@@ -197,6 +206,10 @@ impl WhiteboardSession {
                     .bg(if self.find.open { pal.active_bg } else { transparent_black() })
                     .text_color(pal.text)
                     .hover(move |s| s.bg(pal.hover_bg))
+                    .tooltip({
+                        let tip = locale.text("wb_find");
+                        move |w, cx| Tooltip::new(tip).build(w, cx)
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.find.open = !this.find.open;
                         if this.find.open {
@@ -220,8 +233,12 @@ impl WhiteboardSession {
                     .cursor_pointer()
                     .text_color(pal.text_muted)
                     .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
+                    .tooltip({
+                        let tip = locale.text("wb_discard");
+                        move |w, cx| Tooltip::new(tip).build(w, cx)
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.finish_session(false, window, cx);
+                        this.request_discard(window, cx);
                     }))
                     .child(Icon::default().path("icons/x.svg").size(px(16.))),
             );
@@ -311,13 +328,21 @@ impl WhiteboardSession {
             .into_any_element()
     }
 
-    pub(super) fn render_properties_panel(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_properties_panel(
+        &self,
+        pal: Palette,
+        locale: Locale,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let show = !self.editor.selected.is_empty()
             || matches!(self.editor.tool, Tool::Create(_) | Tool::Bucket);
         if !show {
             return None;
         }
         let style = self.editor.shown_style();
+        let ink_normal = hsla_to_color(pal.text);
+        let ink_active = hsla_to_color(pal.accent);
         let section_label = |text: &'static str| {
             div()
                 .text_size(px(11.))
@@ -341,18 +366,40 @@ impl WhiteboardSession {
                 .hover(move |s| s.bg(if active { pal.accent.opacity(0.24) } else { pal.hover_bg }))
                 .child(label)
         };
+        let glyph_chip = |id: (&'static str, usize), glyph: Glyph, active: bool, tip: Option<&'static str>| {
+            let ink = if active { ink_active } else { ink_normal };
+            let glyph_img = self.glyph_image(glyph, scale, ink);
+            div()
+                .id(id)
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .bg(if active { pal.accent.opacity(0.16) } else { pal.hover_bg.opacity(0.6) })
+                .hover(move |s| s.bg(if active { pal.accent.opacity(0.24) } else { pal.hover_bg }))
+                .when_some(tip, |d, t| d.tooltip(move |w, cx| Tooltip::new(t).build(w, cx)))
+                .when_some(glyph_img, |d, g| {
+                    d.child(img(ImageSource::Render(g)).size(px(18.)))
+                })
+        };
 
+        let panel_max_h = (self.size.y - 136.).clamp(180., 560.);
         let mut panel = theme::floating_panel(cx)
+            .id("wb-props-panel")
             .absolute()
             .top(px(64.))
             .left(px(12.))
-            .w(px(224.))
-            .max_h(px(560.))
-            .overflow_hidden()
+            .w(px(228.))
+            .max_h(px(panel_max_h))
+            .overflow_y_scroll()
+            .track_scroll(&self.props_scroll)
             .p(px(10.))
             .flex()
             .flex_col()
             .gap(px(10.))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         // 描边色
@@ -377,6 +424,7 @@ impl WhiteboardSession {
         panel = panel.child(v_flex().child(section_label(locale.text("wb_stroke"))).child(stroke_row));
 
         // 背景色
+        let checker_img = self.glyph_image(Glyph::Checker, scale, ink_normal);
         let mut bg_row = h_flex().gap(px(6.)).items_center();
         for (i, bg) in BACKGROUNDS.into_iter().enumerate() {
             let active = if self.editor.tool == Tool::Bucket {
@@ -388,11 +436,13 @@ impl WhiteboardSession {
                 Some(c) => Hsla::from(rgb(((c.0 as u32) << 16) | ((c.1 as u32) << 8) | c.2 as u32)),
                 None => transparent_black(),
             };
+            let checker_for_none = if bg.is_none() { checker_img.clone() } else { None };
             bg_row = bg_row.child(
                 div()
                     .id(("wb-bg", i))
                     .size(px(22.))
                     .rounded(px(6.))
+                    .overflow_hidden()
                     .cursor_pointer()
                     .bg(swatch_bg)
                     .border_2()
@@ -400,8 +450,8 @@ impl WhiteboardSession {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(bg.is_none(), |d| {
-                        d.text_size(px(10.)).text_color(pal.text_dimmed).child("∅")
+                    .when_some(checker_for_none, |d, g| {
+                        d.child(img(ImageSource::Render(g)).size_full())
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.act(window, cx, |ed| {
@@ -429,49 +479,51 @@ impl WhiteboardSession {
             } else {
                 style.fill == f
             };
-            fill_row = fill_row.child(chip(("wb-fill", i), label, active).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.act(window, cx, |ed| {
-                        if ed.tool == Tool::Bucket {
-                            ed.bucket.1 = f;
-                        } else {
-                            ed.set_style(|s| {
-                                s.fill = f;
-                                if s.background.is_none() {
-                                    s.background = Some(DEFAULT_FILL);
-                                }
-                            });
-                        }
-                    });
-                },
-            )));
+            fill_row = fill_row.child(
+                glyph_chip(("wb-fill", i), Glyph::Fill(f), active, Some(label)).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.act(window, cx, |ed| {
+                            if ed.tool == Tool::Bucket {
+                                ed.bucket.1 = f;
+                            } else {
+                                ed.set_style(|s| {
+                                    s.fill = f;
+                                    if s.background.is_none() {
+                                        s.background = Some(DEFAULT_FILL);
+                                    }
+                                });
+                            }
+                        });
+                    }),
+                ),
+            );
         }
         panel = panel.child(v_flex().child(section_label(locale.text("wb_fill"))).child(fill_row));
 
         // 线条粗细 & 线型
-        let widths = [(1.5f32, "1"), (2.5f32, "2"), (4.0f32, "4")];
+        let widths = [(1.5f32, 0u8), (2.5f32, 1u8), (4.0f32, 2u8)];
         let mut width_row = h_flex().gap(px(4.));
-        for (i, (w, label)) in widths.into_iter().enumerate() {
+        for (i, (w, level)) in widths.into_iter().enumerate() {
             let active = (style.stroke_width - w).abs() < 0.2;
-            width_row = width_row.child(chip(("wb-w", i), label, active).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.act(window, cx, |ed| ed.set_style(|s| s.stroke_width = w));
-                },
-            )));
+            width_row = width_row.child(
+                glyph_chip(("wb-w", i), Glyph::Width(level), active, None).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.act(window, cx, |ed| ed.set_style(|s| s.stroke_width = w));
+                    },
+                )),
+            );
         }
-        let styles = [
-            (StrokeStyle::Solid, "—"),
-            (StrokeStyle::Dashed, "- -"),
-            (StrokeStyle::Dotted, "···"),
-        ];
+        let styles = [StrokeStyle::Solid, StrokeStyle::Dashed, StrokeStyle::Dotted];
         let mut ss_row = h_flex().gap(px(4.));
-        for (i, (st, label)) in styles.into_iter().enumerate() {
+        for (i, st) in styles.into_iter().enumerate() {
             let active = style.stroke_style == st;
-            ss_row = ss_row.child(chip(("wb-ss", i), label, active).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.act(window, cx, |ed| ed.set_style(|s| s.stroke_style = st));
-                },
-            )));
+            ss_row = ss_row.child(
+                glyph_chip(("wb-ss", i), Glyph::Line(st), active, None).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.act(window, cx, |ed| ed.set_style(|s| s.stroke_style = st));
+                    },
+                )),
+            );
         }
         panel = panel.child(
             h_flex()
@@ -481,23 +533,25 @@ impl WhiteboardSession {
         );
 
         // 风格 & 边角
-        let roughs = [(0u8, "0"), (1u8, "1"), (2u8, "2")];
         let mut r_row = h_flex().gap(px(4.));
-        for (i, (r, label)) in roughs.into_iter().enumerate() {
-            r_row = r_row.child(chip(("wb-r", i), label, style.roughness == r).on_click(
-                cx.listener(move |this, _, window, cx| {
-                    this.act(window, cx, |ed| ed.set_style(|s| s.roughness = r));
-                }),
-            ));
+        for (i, r) in [0u8, 1, 2].into_iter().enumerate() {
+            r_row = r_row.child(
+                glyph_chip(("wb-r", i), Glyph::Rough(r), style.roughness == r, None).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.act(window, cx, |ed| ed.set_style(|s| s.roughness = r));
+                    }),
+                ),
+            );
         }
-        let edges = [(false, "◻"), (true, "▢")];
         let mut e_row = h_flex().gap(px(4.));
-        for (i, (rd, label)) in edges.into_iter().enumerate() {
-            e_row = e_row.child(chip(("wb-rd", i), label, style.round == rd).on_click(
-                cx.listener(move |this, _, window, cx| {
-                    this.act(window, cx, |ed| ed.set_style(|s| s.round = rd));
-                }),
-            ));
+        for (i, rd) in [false, true].into_iter().enumerate() {
+            e_row = e_row.child(
+                glyph_chip(("wb-rd", i), Glyph::Edge(rd), style.round == rd, None).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.act(window, cx, |ed| ed.set_style(|s| s.round = rd));
+                    }),
+                ),
+            );
         }
         panel = panel.child(
             h_flex()
@@ -510,29 +564,35 @@ impl WhiteboardSession {
         let linear_active = matches!(self.editor.tool, Tool::Create(Kind::Arrow | Kind::Line))
             || self.editor.selected_elements().any(|e| e.kind.is_linear());
         if linear_active {
-            let kinds = [
-                (ArrowKind::Straight, "╱"),
-                (ArrowKind::Curve, "∿"),
-                (ArrowKind::Elbow, "┐"),
-            ];
             let mut a_row = h_flex().gap(px(4.));
-            for (i, (ak, label)) in kinds.into_iter().enumerate() {
-                a_row = a_row.child(chip(("wb-ak", i), label, style.arrow == ak).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.act(window, cx, |ed| ed.set_arrow(ak));
-                    }),
-                ));
+            for (i, ak) in [ArrowKind::Straight, ArrowKind::Curve, ArrowKind::Elbow]
+                .into_iter()
+                .enumerate()
+            {
+                a_row = a_row.child(
+                    glyph_chip(("wb-ak", i), Glyph::Arrow(ak), style.arrow == ak, None).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.act(window, cx, |ed| ed.set_arrow(ak));
+                        }),
+                    ),
+                );
             }
             // 快速切换终点箭头
             let has_head = self.editor.heads.1.is_some();
-            a_row = a_row.child(chip(("wb-hd", 0), "→", has_head).on_click(cx.listener(
-                move |this, _, window, cx| {
+            a_row = a_row.child(
+                glyph_chip(
+                    ("wb-hd", 0),
+                    Glyph::Head(Some(Head::Arrow), false),
+                    has_head,
+                    None,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.act(window, cx, |ed| {
                         let next = if ed.heads.1.is_some() { None } else { Some(Head::Arrow) };
-                        ed.set_head(false, next);
+                        ed.set_head(true, next);
                     });
-                },
-            )));
+                })),
+            );
             panel = panel.child(v_flex().child(section_label(locale.text("wb_arrow_type"))).child(a_row));
         }
 
@@ -628,12 +688,26 @@ impl WhiteboardSession {
                     .child(Icon::default().path(icon).size(px(14.)))
             };
             act_row = act_row
-                .child(act_btn("wb-a-back", "icons/arrow-down-to-line.svg", locale.text("wb_layers")).on_click(
-                    cx.listener(|this, _, window, cx| this.act(window, cx, |ed| ed.reorder(Order::Back))),
-                ))
-                .child(act_btn("wb-a-front", "icons/arrow-up-to-line.svg", locale.text("wb_layers")).on_click(
-                    cx.listener(|this, _, window, cx| this.act(window, cx, |ed| ed.reorder(Order::Front))),
-                ))
+                .child(
+                    act_btn(
+                        "wb-a-back",
+                        "icons/arrow-down-to-line.svg",
+                        locale.text("wb_send_to_back"),
+                    )
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.act(window, cx, |ed| ed.reorder(Order::Back))),
+                    ),
+                )
+                .child(
+                    act_btn(
+                        "wb-a-front",
+                        "icons/arrow-up-to-line.svg",
+                        locale.text("wb_bring_to_front"),
+                    )
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.act(window, cx, |ed| ed.reorder(Order::Front))),
+                    ),
+                )
                 .child(act_btn("wb-a-dup", "icons/copy-plus.svg", locale.text("wb_duplicate")).on_click(
                     cx.listener(|this, _, window, cx| this.act(window, cx, Editor::duplicate_selected)),
                 ))
@@ -677,6 +751,10 @@ impl WhiteboardSession {
                     .cursor_pointer()
                     .text_color(pal.text)
                     .hover(move |s| s.bg(pal.hover_bg))
+                    .tooltip({
+                        let tip = locale.text("wb_zoom_out");
+                        move |w, cx| Tooltip::new(tip).build(w, cx)
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         let center = this.center();
                         this.act(window, cx, |ed| {
@@ -721,6 +799,10 @@ impl WhiteboardSession {
                     .cursor_pointer()
                     .text_color(pal.text)
                     .hover(move |s| s.bg(pal.hover_bg))
+                    .tooltip({
+                        let tip = locale.text("wb_zoom_in");
+                        move |w, cx| Tooltip::new(tip).build(w, cx)
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         let center = this.center();
                         this.act(window, cx, |ed| {
@@ -788,6 +870,10 @@ impl WhiteboardSession {
                     .cursor_pointer()
                     .text_color(pal.text_muted)
                     .hover(move |s| s.bg(pal.hover_bg))
+                    .tooltip({
+                        let tip = locale.text("wb_close_find");
+                        move |w, cx| Tooltip::new(tip).build(w, cx)
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.find.open = false;
                         window.focus(&this.focus, cx);

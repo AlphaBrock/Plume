@@ -28,6 +28,111 @@ use crate::workspace::chrome::menu::menu_key;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{MermaidView, lucide_icon};
 
+/// 供 Mermaid 与白板阅读态卡片共用的统一卡片骨架（圆角、底色、边框、36px 标题栏、悬停边框与单击拦截）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn diagram_card_shell(
+    id: (&'static str, u64),
+    pal: Palette,
+    accent_border: bool,
+    brand_icon: AnyElement,
+    title: impl Into<gpui_kit::SharedString>,
+    rendering_hint: Option<&'static str>,
+    actions_row: AnyElement,
+    extra_top: Option<AnyElement>,
+    body: AnyElement,
+) -> AnyElement {
+    let title: gpui_kit::SharedString = title.into();
+    v_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .rounded(px(crate::workspace::editor_view::block_controls::CODE_RADIUS))
+        .bg(pal.code_bg)
+        .border_1()
+        .border_color(if accent_border {
+            pal.accent.opacity(0.70)
+        } else {
+            pal.code_border
+        })
+        .when(!accent_border, |d| {
+            d.hover(move |s| s.border_color(pal.text_dimmed.opacity(0.35)))
+        })
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(36.))
+                .items_center()
+                .justify_between()
+                .px(px(12.))
+                .bg(pal.code_header_bg)
+                .border_b_1()
+                .border_color(pal.subtle_border)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(brand_icon)
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text_muted)
+                                .child(title),
+                        )
+                        .when_some(rendering_hint, |d, hint| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.text_dimmed)
+                                    .child("·"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.text_dimmed)
+                                    .child(hint),
+                            )
+                        }),
+                )
+                .child(actions_row),
+        )
+        .children(extra_top)
+        .child(body)
+        .into_any_element()
+}
+
+/// 卡片标题栏右侧纯图标操作按钮（26×26 圆角按钮 + tooltip）。
+pub(super) fn diagram_icon_btn(
+    id: (&'static str, u64),
+    icon: &'static str,
+    enabled: bool,
+    tip: &'static str,
+    pal: Palette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded(px(6.))
+        .text_color(if enabled {
+            pal.text_muted
+        } else {
+            pal.text_dimmed.opacity(0.45)
+        })
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+                })
+        })
+        .child(Icon::default().path(icon).size(px(14.)))
+}
+
 impl MarkdownWorkspace {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_mermaid_card(
@@ -413,141 +518,93 @@ impl MarkdownWorkspace {
                 .into_any_element(),
         };
 
-        let mut card = v_flex()
-            .id(("mmd-card", block_id))
-            .w_full()
-            .min_w_0()
-            .rounded(px(crate::workspace::editor_view::block_controls::CODE_RADIUS))
-            .bg(pal.code_bg)
-            .border_1()
-            .border_color(if is_editing {
-                pal.accent.opacity(0.70)
-            } else {
-                pal.code_border
-            })
-            .when(!is_editing, |d| {
-                d.hover(move |s| s.border_color(pal.text_dimmed.opacity(0.35)))
-            })
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let actions_row = h_flex()
+            .items_center()
+            .gap(px(2.))
+            .children(zoom_controls)
+            .child(template_btn)
+            .child(copy_img_btn)
+            .child(copy_src_btn)
             .child(
-                h_flex()
-                    .w_full()
-                    .h(px(36.))
-                    .items_center()
-                    .justify_between()
-                    .px(px(12.))
-                    .bg(pal.code_header_bg)
-                    .border_b_1()
-                    .border_color(pal.subtle_border)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .child(brand_icon)
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.text_muted)
-                                    .child("Mermaid"),
-                            )
-                            .when(is_rendering, |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(pal.text_dimmed)
-                                        .child("·"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(pal.text_dimmed)
-                                        .child(locale.text("mermaid_rendering")),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .children(zoom_controls)
-                            .child(template_btn)
-                            .child(copy_img_btn)
-                            .child(copy_src_btn)
-                            .child(
-                                div()
-                                    .w(px(1.))
-                                    .h(px(13.))
-                                    .mx(px(4.))
-                                    .bg(pal.subtle_border),
-                            )
-                            .child(edit_btn),
-                    ),
-            );
+                div()
+                    .w(px(1.))
+                    .h(px(13.))
+                    .mx(px(4.))
+                    .bg(pal.subtle_border),
+            )
+            .child(edit_btn)
+            .into_any_element();
 
         // 编辑源码时：源码编辑区置顶紧贴标题栏，下方同步实时渲染图表（与 HTML / 公式块编辑体验一致）
-        if is_editing {
-            card = card.child(
+        let extra_top = is_editing.then(|| {
+            div()
+                .w_full()
+                .p(px(10.))
+                .border_b_1()
+                .border_color(pal.subtle_border)
+                .font(theme::mono_font())
+                .child(Textarea::new(&self.mermaid_input))
+                .into_any_element()
+        });
+
+        let body = div()
+            .id(("mmd-body", block_id))
+            .w_full()
+            .px(px(14.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count >= 2 && this.editing_mermaid_id != Some(block_id) {
+                        this.editing_mermaid_id = Some(block_id);
+                        this.with_sync_suppressed(|this| {
+                            this.mermaid_input.update(cx, |s, cx| {
+                                s.set_value(code_for_dbl.clone(), window, cx);
+                                s.focus(window, cx);
+                            });
+                        });
+                        cx.notify();
+                    }
+                }),
+            )
+            .child({
+                // 量出图表实际可用的宽度：和估算差了就记下并重画，按真实宽度光栅化
+                let avail_sink = self.mermaid_avail_w.clone();
+                let view = cx.entity().downgrade();
                 div()
                     .w_full()
-                    .p(px(10.))
-                    .border_b_1()
-                    .border_color(pal.subtle_border)
-                    .font(theme::mono_font())
-                    .child(Textarea::new(&self.mermaid_input)),
-            );
-        }
-
-        card = card.child(
-            div()
-                .id(("mmd-body", block_id))
-                .w_full()
-                .px(px(14.))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        if ev.click_count >= 2 && this.editing_mermaid_id != Some(block_id) {
-                            this.editing_mermaid_id = Some(block_id);
-                            this.with_sync_suppressed(|this| {
-                                this.mermaid_input.update(cx, |s, cx| {
-                                    s.set_value(code_for_dbl.clone(), window, cx);
-                                    s.focus(window, cx);
-                                });
-                            });
-                            cx.notify();
+                    .on_children_prepainted(move |bounds, _window, cx| {
+                        let Some(b) = bounds.first() else { return };
+                        let w = f32::from(b.size.width);
+                        if w < 1.0 {
+                            return;
                         }
-                    }),
-                )
-                .child({
-                    // 量出图表实际可用的宽度：和估算差了就记下并重画，按真实宽度光栅化
-                    let avail_sink = self.mermaid_avail_w.clone();
-                    let view = cx.entity().downgrade();
-                    div()
-                        .w_full()
-                        .on_children_prepainted(move |bounds, _window, cx| {
-                            let Some(b) = bounds.first() else { return };
-                            let w = f32::from(b.size.width);
-                            if w < 1.0 {
-                                return;
-                            }
-                            let changed = avail_sink
-                                .borrow_mut()
-                                .insert(block_id, w)
-                                .is_none_or(|old| (old - w).abs() > 0.5);
-                            if changed && (w - avail_w).abs() > 0.5 {
-                                let view = view.clone();
-                                cx.defer(move |cx| {
-                                    let _ = view.update(cx, |_, cx| cx.notify());
-                                });
-                            }
-                        })
-                        .child(div().w_full().child(diagram_el))
-                }),
-        );
+                        let changed = avail_sink
+                            .borrow_mut()
+                            .insert(block_id, w)
+                            .is_none_or(|old| (old - w).abs() > 0.5);
+                        if changed && (w - avail_w).abs() > 0.5 {
+                            let view = view.clone();
+                            cx.defer(move |cx| {
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    })
+                    .child(div().w_full().child(diagram_el))
+            })
+            .into_any_element();
 
-        card.into_any_element()
+        diagram_card_shell(
+            ("mmd-card", block_id),
+            pal,
+            is_editing,
+            brand_icon,
+            "Mermaid",
+            is_rendering.then(|| locale.text("mermaid_rendering")),
+            actions_row,
+            extra_top,
+            body,
+        )
     }
 
     /// 画布上层：记下视口在窗口里的位置，画平移位置指示，并在窗口层面接住

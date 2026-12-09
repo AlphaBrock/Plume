@@ -752,19 +752,22 @@ impl MarkdownWorkspace {
                 .child(tool_divider(pal))
                 .when(is_wb_svg, |bar| {
                     bar.child(
-                        Button::new(("btn-img-wb-edit", block_id))
-                            .primary()
-                            .xsmall()
-                            .label(locale.text("wb_edit"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_excalidraw_svg_image_editor(
-                                    block_id,
-                                    alt_for_wb.clone(),
-                                    url_for_wb.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })),
+                        tool_icon_btn(
+                            ("btn-img-wb-edit", block_id),
+                            pal,
+                            false,
+                            "icons/pen-tool.svg",
+                            locale.text("wb_edit"),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_excalidraw_svg_image_editor(
+                                block_id,
+                                alt_for_wb.clone(),
+                                url_for_wb.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
                     )
                 })
                 .child(

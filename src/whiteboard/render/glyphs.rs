@@ -1,6 +1,10 @@
 //! 属性面板上选项的小图标：填充、粗细、线型、线条风格、边角、箭头。
 //! 每个图标画在 20×20 的格子里，按屏幕缩放比例直接画成位图，放大了也不糊。
 
+use std::sync::Arc;
+
+use gpui_kit::RenderImage;
+use image::{Frame, RgbaImage};
 use tiny_skia::{FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform};
 
 use crate::whiteboard::core::model::{ArrowKind, Color, FillStyle, Head, StrokeStyle, vec2};
@@ -192,8 +196,10 @@ pub fn render(glyph: Glyph, scale: f32, ink: Color) -> Option<Pixmap> {
             shaft.line_to(44., HEAD_BOX / 2.);
             pixmap.stroke_path(&shaft.finish()?, &solid, &stroke(width, LineCap::Round), transform, None);
             let marks = head.map_or(Vec::new(), |head| head_marks(head, vec2(44., HEAD_BOX / 2.), vec2(1., 0.), 40.));
-            let mut clear = Paint::default();
-            clear.blend_mode = tiny_skia::BlendMode::Clear;
+            let clear = Paint {
+                blend_mode: tiny_skia::BlendMode::Clear,
+                ..Default::default()
+            };
             let outline = stroke(width, LineCap::Round);
             for mark in marks {
                 let (path, filled) = match mark {
@@ -272,6 +278,19 @@ pub fn render(glyph: Glyph, scale: f32, ink: Color) -> Option<Pixmap> {
         }
     }
     Some(pixmap)
+}
+
+/// 渲染为 GPUI 可直接显示的非预乘 BGRA `RenderImage`（供属性面板图标缓存复用）。
+pub fn render_image(glyph: Glyph, scale: f32, ink: Color) -> Option<Arc<RenderImage>> {
+    let pixmap = render(glyph, scale, ink)?;
+    let (w, h) = (pixmap.width(), pixmap.height());
+    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in pixmap.pixels() {
+        let c = px.demultiply();
+        bgra.extend_from_slice(&[c.blue(), c.green(), c.red(), c.alpha()]);
+    }
+    let buf = RgbaImage::from_raw(w, h, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(buf)])))
 }
 
 #[cfg(test)]

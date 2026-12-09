@@ -300,6 +300,9 @@ pub struct MarkdownWorkspace {
     last_mermaid_preview: RefCell<HashMap<u64, mermaid_engine::MermaidDiagram>>,
     /// 各 Mermaid 卡片里图表实际可用的宽度（上一帧量出来的）：按它光栅化，图不会再被 GPU 缩放
     mermaid_avail_w: Rc<RefCell<HashMap<u64, f32>>>,
+    /// 白板阅读态卡片最近一次成图与实测可用宽度（重绘不跳高、按实测宽度清晰光栅化）
+    last_whiteboard_preview: RefCell<HashMap<u64, crate::media::whiteboard_engine::WhiteboardDiagram>>,
+    whiteboard_avail_w: Rc<RefCell<HashMap<u64, f32>>>,
     /// 白板阅读态卡片的源码哈希缓存：`block_id -> (doc.revision, dark, font_epoch, src_key)`，避免滚动时每帧重算 JSON 哈希
     whiteboard_src_keys: RefCell<HashMap<u64, (u64, bool, u64, u64)>>,
     /// 图片查看器（覆盖编辑区的浮层），没打开为 None
@@ -513,7 +516,6 @@ impl Render for MarkdownWorkspace {
                     .bg(pal.paper_bg)
                     .border_1()
                     .border_color(pal.panel_border)
-                    .when(!self.prefs.focus_mode, |d| d.child(self.render_tab_bar(pal, cx)))
                     .child(div().flex_1().w_full().h_full().min_w_0().min_h_0())
                     .child(measure_bounds(self.editor_panel_bounds.clone()))
             } else {
@@ -731,6 +733,30 @@ impl Render for MarkdownWorkspace {
 
         self.sync_inline_video_overlay(window, cx);
 
+        let whiteboard_overlay = self.whiteboard_editor.as_ref().map(|active| {
+            let root = self.workspace_root_bounds.get();
+            let area = self.editor_area_bounds.get();
+            let has_area = area.size.width > px(1.) && area.size.height > px(1.);
+            let layer = div()
+                .id("whiteboard-session-layer")
+                .absolute()
+                .rounded(px(theme::PANEL_RADIUS))
+                .border_1()
+                .border_color(pal.panel_border)
+                .overflow_hidden()
+                .occlude()
+                .child(active.session.clone());
+            if has_area {
+                layer
+                    .left(area.origin.x - root.origin.x)
+                    .top(area.origin.y - root.origin.y)
+                    .w(area.size.width)
+                    .h(area.size.height)
+            } else {
+                layer.inset_0()
+            }
+        });
+
         v_flex()
             .id("workspace-drop-zone")
             .relative()
@@ -843,10 +869,7 @@ impl Render for MarkdownWorkspace {
             )
             .child(measure_bounds(self.workspace_root_bounds.clone()))
             .children(image_viewer)
-            .when_some(
-                self.whiteboard_editor.as_ref().map(|a| a.session.clone()),
-                |d, wb| d.child(wb),
-            )
+            .children(whiteboard_overlay)
             .when_some(command_palette_overlay, |d, ov| d.child(ov))
             .children(app_menu_overlay)
     }
