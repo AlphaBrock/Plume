@@ -5,7 +5,7 @@ use gpui_kit::{
     ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::separator::Separator;
@@ -20,6 +20,27 @@ use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{EditorViewMode, PaletteAction, lucide_icon};
 
+/// Popover 会把触发按钮标成打开态，Button 打开态画选中底色；顶栏图标按钮不要这层底色，故忽略打开态。
+struct PlainTrigger(Button);
+
+impl Selectable for PlainTrigger {
+    fn selected(self, _: bool) -> Self {
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        false
+    }
+}
+
+impl IntoElement for PlainTrigger {
+    type Element = <Button as IntoElement>::Element;
+
+    fn into_element(self) -> Self::Element {
+        self.0.into_element()
+    }
+}
+
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn render_more_popover(
         &self,
@@ -33,7 +54,7 @@ impl MarkdownWorkspace {
             .anchor(Anchor::TopRight)
             .appearance(false)
             .p_0()
-            .trigger(
+            .trigger(PlainTrigger(
                 Button::new("btn-more")
                     .ghost()
                     .w(px(32.))
@@ -41,7 +62,7 @@ impl MarkdownWorkspace {
                     .p_0()
                     .tooltip(locale.text("tip_more"))
                     .child(Icon::default().path("icons/ellipsis.svg").size(px(17.5)).flex_shrink_0().text_color(pal.text)),
-            )
+            ))
             .content(move |state, _, cx| {
                 let (in_home, is_source, font_size, wide, focus, typewriter, format_bar) = weak_more
                     .read_with(cx, |ws, _| {

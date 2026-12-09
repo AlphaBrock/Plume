@@ -4,7 +4,7 @@ use gpui_kit::{
     Anchor, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px, transparent_black,
 };
-use gpui_kit::component::{ActiveTheme, GlobalState, Icon, Selectable, Sizable, h_flex};
+use gpui_kit::component::{ActiveTheme, GlobalState, Icon, Sizable, h_flex};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::tag::Tag;
@@ -210,7 +210,6 @@ impl MarkdownWorkspace {
                         .w(px(32.))
                         .h(px(30.))
                         .p_0()
-                        .selected(home_search_active)
                         .tooltip(locale.text("tip_home_search"))
                         .child(top_icon(
                             "icons/search.svg",
@@ -232,7 +231,6 @@ impl MarkdownWorkspace {
                         .w(px(32.))
                         .h(px(30.))
                         .p_0()
-                        .selected(self.find.open)
                         .tooltip(locale.text("tip_find"))
                         .child(top_icon(
                             "icons/search.svg",

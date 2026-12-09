@@ -415,6 +415,8 @@ impl MarkdownWorkspace {
                 .top(px(12.))
                 .right(px(20.))
                 .w(px(384.))
+                // 面板盖在编辑区上方：空白处显式用默认箭头，否则会沿用下层编辑区的输入光标
+                .cursor_default()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                     this.dismiss_on_outside(OverlayKind::Find, window, cx)
