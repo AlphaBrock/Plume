@@ -291,6 +291,16 @@ impl MarkdownWorkspace {
                             }))
                         }),
                 )
+                .child(
+                    // 显式的“显示全图”按钮（点百分比也能复位，但不好发现）
+                    icon_btn("mmd-zoom-reset", "icons/scan.svg", can_out, fit_tip).when(can_out, |d| {
+                        d.on_click(cx.listener(move |this, _, _, cx| {
+                            if this.zoom_mermaid(block_id, None, None, max_factor) {
+                                cx.notify();
+                            }
+                        }))
+                    }),
+                )
                 .child(div().w(px(1.)).h(px(13.)).mx(px(4.)).bg(pal.subtle_border))
         });
 

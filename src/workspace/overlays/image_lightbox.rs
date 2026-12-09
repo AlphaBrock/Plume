@@ -116,6 +116,13 @@ fn lb_icon_btn(
         .child(Icon::default().path(icon).size(px(16.)))
 }
 
+/// 图片里有没有（明显）透明的像素；BGRA，每像素第 4 字节是 alpha
+fn has_transparency(image: &gpui_kit::RenderImage) -> bool {
+    image
+        .as_bytes(0)
+        .is_some_and(|bytes| bytes.as_chunks::<4>().0.iter().any(|p| p[3] < 250))
+}
+
 /// 把图片画进圆角矩形 `frame` 里：GPUI 只能按矩形裁剪，图片放大盖到画布圆角时会露出直角。
 /// 这里中间一段整块画，靠近上下边缘的几行按圆角弧线逐设备像素收窄裁剪区，拼出圆角。
 fn paint_image_in_rounded_rect(
@@ -189,6 +196,8 @@ struct ImageLightboxView {
     /// 画布圆角（工作区每帧同步：铺满编辑区时与编辑卡片一致，全屏时为 0）。
     /// GPUI 只按矩形裁剪子元素，圆角得画在画布底色和标题栏渐变自己身上
     corner_radius: f32,
+    /// 当前显示的图是否带透明像素（按图片指针缓存）：透明图（如 SVG）不画阴影，否则阴影会透出来成一片灰底
+    transparency: Option<(usize, bool)>,
     load_gen: u64,
 }
 
@@ -527,12 +536,22 @@ impl Render for ImageLightboxView {
             let top = (sh - dh) / 2.0 + f32::from(self.pan.y);
             let radius = self.corner_radius;
             let image = cached.render_image.clone();
+            let key = Arc::as_ptr(&image) as usize;
+            let transparent = match self.transparency {
+                Some((k, t)) if k == key => t,
+                _ => {
+                    let t = has_transparency(&image);
+                    self.transparency = Some((key, t));
+                    t
+                }
+            };
             div()
                 .absolute()
                 .inset_0()
                 // 阴影单独一层（不画图），图片在上面的画布里按画布圆角裁剪着画；
                 // 图片超出画布时不画阴影（阴影是直角的，会从画布圆角外露出来）
-                .when(left >= 0.0 && top >= 0.0 && left + dw <= sw && top + dh <= sh, |d| d.child(
+                // 带透明的图也不画（阴影会从透明处透出来）
+                .when(!transparent && left >= 0.0 && top >= 0.0 && left + dw <= sw && top + dh <= sh, |d| d.child(
                     div()
                         .absolute()
                         .left(px(left))
@@ -946,6 +965,7 @@ impl MarkdownWorkspace {
             stage: Rc::new(Cell::new(Bounds::default())),
             fullscreen: false,
             corner_radius: theme::PANEL_RADIUS,
+            transparency: None,
             load_gen: 0,
         });
         view.update(cx, |this, cx| this.start_full_load(window, cx));
