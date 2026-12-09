@@ -462,7 +462,6 @@
   "settings_picgo_verify_ok": "测试上传成功",
   "settings_picgo_verify_fail": "测试上传失败",
   "settings_picgo_download": "下载 PicGo",
-  "settings_picgo_docs": "说明",
   "picgo_uploading_notice": "正在通过 PicGo 上传图片…",
   "picgo_upload_success_notice": "图片已通过 PicGo 上传并插入",
   "picgo_upload_failed_notice": "PicGo 上传失败（已回退到本地插入）：{error}",

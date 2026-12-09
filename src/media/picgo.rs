@@ -14,9 +14,6 @@ use crate::storage::ImageInsertAction;
 
 /// PicGo 官方发布页（供「下载 PicGo (app)」按钮打开）
 pub const PICGO_DOWNLOAD_URL: &str = "https://github.com/Molunerfinn/PicGo/releases";
-/// Typora PicGo 上传说明文档（供「说明 / 了解更多」链接打开）
-pub const PICGO_DOCS_URL: &str =
-    "https://support.typoraio.cn/Upload-Image/#picgoapp-chinese-language-only";
 
 const DEFAULT_PICGO_PORT: u16 = 36677;
 

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    Anchor, AnyElement, BoxShadow, Context, FontWeight, InteractiveElement, IntoElement,
+    Anchor, AnyElement, BoxShadow, Context, FontWeight, IntoElement,
     ParentElement, PathPromptOptions, StatefulInteractiveElement, Styled, div, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -92,12 +92,12 @@ impl MarkdownWorkspace {
             let custom_ctrl = h_flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().w(px(240.)).child(Input::new(&self.image_custom_path_input).small()))
+                .child(div().w(px(240.)).child(Input::new(&self.image_custom_path_input).h(px(34.))))
                 .child(
                     Button::new("set-img-custom-browse")
                         .outline()
-                        .small()
                         .compact()
+                        .size(px(34.))
                         .icon(lucide_icon("icons/folder-open.svg"))
                         .tooltip(locale.text("settings_browse_folder"))
                         .on_click(cx.listener(|_this, _, window, cx| {
@@ -227,12 +227,12 @@ impl MarkdownWorkspace {
         let picgo_path_ctrl = h_flex()
             .items_center()
             .gap(px(8.))
-            .child(div().w(px(270.)).child(Input::new(&self.picgo_path_input).small()))
+            .child(div().w(px(270.)).child(Input::new(&self.picgo_path_input).h(px(34.))))
             .child(
                 Button::new("set-picgo-browse")
                     .outline()
-                    .small()
                     .compact()
+                    .size(px(34.))
                     .icon(lucide_icon("icons/folder-open.svg"))
                     .tooltip(locale.text("settings_picgo_browse"))
                     .on_click(cx.listener(|_this, _, window, cx| {
@@ -335,41 +335,13 @@ impl MarkdownWorkspace {
                     })),
             )
             .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        action_button("set-picgo-download")
-                            .outline()
-                            .icon(lucide_icon("icons/download.svg"))
-                            .label(locale.text("settings_picgo_download"))
-                            .on_click(|_, _, cx| {
-                                cx.open_url(crate::media::picgo::PICGO_DOWNLOAD_URL);
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .id("set-picgo-docs")
-                            .h(px(34.))
-                            .px(px(8.))
-                            .items_center()
-                            .gap(px(4.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .text_color(pal.accent)
-                            .hover(move |s| s.bg(pal.hover_bg))
-                            .on_click(|_, _, cx| {
-                                cx.open_url(crate::media::picgo::PICGO_DOCS_URL);
-                            })
-                            .child(locale.text("settings_picgo_docs"))
-                            .child(
-                                Icon::default()
-                                    .path("icons/external-link.svg")
-                                    .size(px(12.5))
-                                    .text_color(pal.accent),
-                            ),
-                    ),
+                action_button("set-picgo-download")
+                    .outline()
+                    .icon(lucide_icon("icons/download.svg"))
+                    .label(locale.text("settings_picgo_download"))
+                    .on_click(|_, _, cx| {
+                        cx.open_url(crate::media::picgo::PICGO_DOWNLOAD_URL);
+                    }),
             )
             .into_any_element();
 

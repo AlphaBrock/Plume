@@ -462,7 +462,6 @@
   "settings_picgo_verify_ok": "Upload test succeeded",
   "settings_picgo_verify_fail": "Upload test failed",
   "settings_picgo_download": "Download PicGo",
-  "settings_picgo_docs": "Docs",
   "picgo_uploading_notice": "Uploading image via PicGo…",
   "picgo_upload_success_notice": "Image uploaded via PicGo and inserted",
   "picgo_upload_failed_notice": "PicGo upload failed (fell back to local): {error}",
