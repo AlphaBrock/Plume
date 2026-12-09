@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use gpui_kit::{ScrollHandle, point, px};
 
 use crate::storage::home::HomeSnapshot;
+use crate::whiteboard::WbError;
 use crate::workspace::types::{HomeTab, PicGoVerifyState, SettingsPage, UpdateCheckState};
 
 pub(in crate::workspace) struct HomeSettingsState {
@@ -37,7 +38,8 @@ pub(in crate::workspace) struct HomeSettingsState {
     /// 白板手写字体（小赖字体）下载状态、进度百分比与最近错误
     pub(in crate::workspace) wb_font_downloading: bool,
     pub(in crate::workspace) wb_font_download_pct: u8,
-    pub(in crate::workspace) wb_font_error: Option<String>,
+    pub(in crate::workspace) wb_font_error: Option<WbError>,
+    pub(in crate::workspace) wb_font_download_failed: bool,
 }
 
 impl HomeSettingsState {
@@ -63,6 +65,7 @@ impl HomeSettingsState {
             wb_font_downloading: false,
             wb_font_download_pct: 0,
             wb_font_error: None,
+            wb_font_download_failed: false,
         }
     }
 

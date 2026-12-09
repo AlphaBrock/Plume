@@ -10,6 +10,7 @@ use gpui_kit::{
 
 use crate::Shell;
 use crate::ui::theme;
+use crate::whiteboard::WbError;
 use crate::whiteboard::codec::{export, file, svg_embed};
 use crate::whiteboard::core::model::{Element, Kind, Vec2, vec2};
 use crate::whiteboard::core::text_edit;
@@ -529,7 +530,7 @@ impl WhiteboardSession {
         };
         match platform::copy_png(&pixmap) {
             Ok(()) => self.notify_user(locale.text("wb_image_copied"), cx),
-            Err(err) => self.notify_user(err, cx),
+            Err(err) => self.notify_user(err.display(locale), cx),
         }
     }
 
@@ -542,31 +543,32 @@ impl WhiteboardSession {
             let Ok(Ok(Some(raw_path))) = dialog.await else {
                 return;
             };
-            let res: Result<(), String> = cx
+            let res: Result<(), WbError> = cx
                 .background_spawn(async move {
                     match ext {
                         "png" => {
                             let refs: Vec<&Element> = elements.iter().collect();
                             let mut renderer = Renderer::default();
                             let pixmap = crate::whiteboard::render::export(&mut renderer, &refs, 2.0, true)
-                                .ok_or_else(|| "画布为空".to_string())?;
-                            export::write_png(&raw_path, &pixmap)
+                                .ok_or(WbError::EmptyCanvas)?;
+                            export::write_png(&raw_path, &pixmap).map_err(WbError::Io)
                         }
                         "excalidraw.svg" => {
                             let outline = platform::is_hand_font_installed();
                             let svg_str = svg_embed::export_excalidraw_svg(&elements, measure, true, outline)
-                                .ok_or_else(|| "画布为空".to_string())?;
+                                .ok_or(WbError::EmptyCanvas)?;
                             let path = if raw_path.to_string_lossy().to_ascii_lowercase().ends_with(".svg") {
                                 raw_path
                             } else {
                                 export::with_extension(&raw_path, "excalidraw.svg")
                             };
-                            std::fs::write(path, svg_str).map_err(|e| e.to_string())
+                            std::fs::write(path, svg_str)?;
+                            Ok(())
                         }
                         _ => {
                             let json = file::save(&elements, measure);
-                            std::fs::write(export::with_extension(&raw_path, "excalidraw"), json)
-                                .map_err(|e| e.to_string())
+                            std::fs::write(export::with_extension(&raw_path, "excalidraw"), json)?;
+                            Ok(())
                         }
                     }
                 })
@@ -575,7 +577,7 @@ impl WhiteboardSession {
                 let locale = cx.global::<Shell>().locale;
                 match res {
                     Ok(()) => this.notify_user(locale.text("wb_saved_file"), cx),
-                    Err(e) => this.notify_user(e, cx),
+                    Err(e) => this.notify_user(e.display(locale), cx),
                 }
             });
         })

@@ -632,16 +632,21 @@ fn render_body_and_headings(
             ))
         },
     );
-    // 白板（Excalidraw）：导出为内嵌矢量 SVG，独立 HTML / PDF 离线清晰可读
+    // 白板（Excalidraw）：导出为内嵌矢量 SVG，独立 HTML / PDF 离线清晰可读；有效空白板静默吞掉不泄露 JSON
     for lang_cls in ["language-excalidraw", "language-whiteboard"] {
         let open = format!("<pre><code class=\"{lang_cls}\">");
         body = replace_wrapped(&body, &open, "</code></pre>", |src| {
-            let svg = crate::whiteboard::export_svg_for_document(&unescape_html(src), true)?;
-            diagram += 1;
-            Some(format!(
-                "<figure class=\"mermaid\">{}</figure>",
-                unique_svg_ids(&svg, diagram)
-            ))
+            match crate::whiteboard::export_svg_for_document(&unescape_html(src), true) {
+                crate::whiteboard::DocumentSvgExport::Svg(svg) => {
+                    diagram += 1;
+                    Some(format!(
+                        "<figure class=\"mermaid\">{}</figure>",
+                        unique_svg_ids(&svg, diagram)
+                    ))
+                }
+                crate::whiteboard::DocumentSvgExport::Empty => Some(String::new()),
+                crate::whiteboard::DocumentSvgExport::Invalid => None,
+            }
         });
     }
 

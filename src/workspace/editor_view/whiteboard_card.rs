@@ -93,7 +93,7 @@ impl MarkdownWorkspace {
                 .px(px(14.))
                 .text_size(px(12.5))
                 .text_color(cx.theme().danger)
-                .child(format!("Whiteboard: {err}"))
+                .child(locale.format("wb_card_error", "reason", &err.display(locale)))
                 .into_any_element(),
         };
 

@@ -445,6 +445,15 @@ impl RichText {
         Some((e.alt.as_deref().unwrap_or(""), e.url.as_deref().unwrap_or("")))
     }
 
+    /// 段落是否仅包含地址为 `url` 的这一张图片（图片前后至多有空白）。
+    pub fn is_standalone_image(&self, url: &str) -> bool {
+        let imgs = self.images();
+        imgs.len() == 1
+            && imgs[0].url.as_deref() == Some(url)
+            && self.src[..imgs[0].src.start].trim().is_empty()
+            && self.src[imgs[0].src.end..].trim().is_empty()
+    }
+
     /// 改图片的替代文字和地址：`<img>` 只改这两个属性，引用式图片地址没变时只改替代文字
     pub fn update_image(&mut self, ordinal: usize, alt: String, url: String) {
         let Some(e) = self.images().into_iter().nth(ordinal).cloned() else {

@@ -936,7 +936,7 @@ pub fn inside_polygon(point: Vec2, polygon: &[Vec2]) -> bool {
     inside
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Handle {
     /// 横向和纵向各自拖哪条边：-1 左或上，1 右或下，0 不动
     Resize(i8, i8),

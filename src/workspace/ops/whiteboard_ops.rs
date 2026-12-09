@@ -14,6 +14,7 @@ use gpui_kit::{AppContext as _, Context, Entity, Window};
 use crate::markdown::richtext::{LeafAddr, RichBlock, RichDoc};
 use crate::media::{image_cache, picgo, whiteboard_engine};
 use crate::storage::ImageInsertAction;
+use crate::whiteboard::WbError;
 use crate::whiteboard::codec::file::{self, SceneExtras};
 use crate::whiteboard::codec::svg_embed;
 use crate::whiteboard::core::model::Element;
@@ -128,9 +129,14 @@ pub(in crate::workspace) fn apply_write_to_doc(
                 (idx, true)
             }
         }
-        (WhiteboardTarget::Image { block_id, .. }, WhiteboardWrite::InlineJson(json)) => {
-            doc.insert_whiteboard_block_after_id(Some(*block_id), json)
-        }
+        (
+            WhiteboardTarget::Image {
+                block_id,
+                url: old_url,
+                ..
+            },
+            WhiteboardWrite::InlineJson(json),
+        ) => doc.replace_standalone_image_with_whiteboard(*block_id, old_url, json),
     }
 }
 
@@ -309,30 +315,30 @@ impl MarkdownWorkspace {
         let uri_clone = uri.clone();
         let locale = Self::locale(cx);
         cx.spawn_in(window, async move |this, cx| {
-            let loaded: Result<file::Loaded, String> = cx
+            let loaded: Result<file::Loaded, WbError> = cx
                 .background_spawn(async move {
                     let bytes = if let Some(path) = local_path.as_ref() {
-                        std::fs::read(path).map_err(|e| e.to_string())?
+                        std::fs::read(path)?
                     } else if image_cache::is_remote_uri(&uri_clone) {
                         #[cfg(windows)]
                         {
                             let (status, _, body) = crate::platform::fetch_url_bytes(&uri_clone, "GET")
-                                .map_err(|e| e.to_string())?;
+                                .map_err(|e| WbError::Network(e.to_string()))?;
                             if !(200..300).contains(&status) {
-                                return Err(format!("HTTP {status}"));
+                                return Err(WbError::HttpStatus(status));
                             }
                             body
                         }
                         #[cfg(not(windows))]
                         {
-                            return Err("remote fetch unsupported".to_string());
+                            return Err(WbError::UnsupportedPlatform);
                         }
                     } else {
-                        return Err("找不到白板 SVG 文件".to_string());
+                        return Err(WbError::FileNotFound);
                     };
                     let scene = svg_embed::extract_scene_json(&bytes)
-                        .ok_or_else(|| "该 SVG 不包含可编辑的 Excalidraw 白板数据".to_string())?;
-                    file::load(&scene).ok_or_else(|| "白板场景数据解析失败".to_string())
+                        .ok_or(WbError::NoEmbeddedScene)?;
+                    file::load(&scene).ok_or(WbError::InvalidData)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match loaded {
@@ -384,9 +390,7 @@ impl MarkdownWorkspace {
                                     cx,
                                 );
                                 window.push_notification(
-                                    Notification::info(
-                                        Self::locale(cx).text("settings_wb_storage_desc_inline"),
-                                    ),
+                                    Notification::info(Self::locale(cx).text("wb_remote_saved_inline")),
                                     cx,
                                 );
                             }
@@ -395,7 +399,11 @@ impl MarkdownWorkspace {
                 }
                 Err(err) => {
                     window.push_notification(
-                        Notification::warning(format!("{}: {err}", locale.text("wb_open_failed"))),
+                        Notification::warning(format!(
+                            "{}: {}",
+                            locale.text("wb_open_failed"),
+                            err.display(locale)
+                        )),
                         cx,
                     );
                 }
@@ -462,7 +470,8 @@ impl MarkdownWorkspace {
                             cx,
                         );
                     }
-                    Err(reason) => {
+                    Err(err) => {
+                        let reason = err.display(locale);
                         let msg = locale.format("wb_upload_fallback", "reason", &reason);
                         window.push_notification(Notification::warning(msg), cx);
                     }
@@ -624,7 +633,7 @@ impl MarkdownWorkspace {
                             cx,
                         );
                     }
-                    Err(reason) => {
+                    Err(err) => {
                         // 自动降级模式 B：写入内联代码块，绝不丢失用户画作
                         this.apply_whiteboard_result(
                             target,
@@ -632,6 +641,7 @@ impl MarkdownWorkspace {
                             window,
                             cx,
                         );
+                        let reason = err.display(locale);
                         let msg = locale.format("wb_upload_fallback", "reason", &reason);
                         window.push_notification(Notification::warning(msg), cx);
                     }
@@ -651,14 +661,15 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         cx.spawn_in(window, async move |this, cx| {
-            let res: Result<(), String> = cx
+            let res: Result<(), WbError> = cx
                 .background_spawn(async move {
                     let outline = wb_platform::is_hand_font_installed();
                     let svg_str = svg_embed::export_excalidraw_svg_with_extras(
                         &elements, &extras, measure, true, outline,
                     )
-                    .ok_or_else(|| "画布为空".to_string())?;
-                    std::fs::write(&path, svg_str).map_err(|e| e.to_string())
+                    .ok_or(WbError::EmptyCanvas)?;
+                    std::fs::write(&path, svg_str)?;
+                    Ok(())
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -669,7 +680,8 @@ impl MarkdownWorkspace {
                         cx.notify();
                     }
                     Err(err) => {
-                        window.push_notification(Notification::warning(err), cx);
+                        let msg = err.display(Self::locale(cx));
+                        window.push_notification(Notification::warning(msg), cx);
                     }
                 }
             });
@@ -714,13 +726,14 @@ impl MarkdownWorkspace {
                             cx,
                         );
                     }
-                    Err(reason) => {
+                    Err(err) => {
                         this.apply_whiteboard_result(
                             target,
                             WhiteboardWrite::InlineJson(compact_fallback),
                             window,
                             cx,
                         );
+                        let reason = err.display(locale);
                         let msg = locale.format("wb_upload_fallback", "reason", &reason);
                         window.push_notification(Notification::warning(msg), cx);
                     }
@@ -746,7 +759,7 @@ impl MarkdownWorkspace {
                 window.push_notification(Notification::success(locale.text("wb_image_copied")), cx);
             }
             Err(err) => {
-                window.push_notification(Notification::warning(err), cx);
+                window.push_notification(Notification::warning(err.display(locale)), cx);
             }
         }
     }
@@ -757,22 +770,19 @@ fn upload_elements_as_excalidraw_svg(
     picgo_path: &str,
     elements: &[Element],
     extras: &SceneExtras,
-) -> Result<(String, Option<image_cache::CachedImage>), String> {
+) -> Result<(String, Option<image_cache::CachedImage>), WbError> {
     let outline = wb_platform::is_hand_font_installed();
     let svg_str =
         svg_embed::export_excalidraw_svg_with_extras(elements, extras, measure, true, outline)
-            .ok_or_else(|| "画布为空".to_string())?;
+            .ok_or(WbError::EmptyCanvas)?;
     let tmp_dir = std::env::temp_dir().join("plume-whiteboard-upload");
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&tmp_dir)?;
     let tmp_file = tmp_dir.join(format!("wb-{}.excalidraw.svg", wb_platform::timestamp()));
-    std::fs::write(&tmp_file, svg_str.as_bytes()).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp_file, svg_str.as_bytes())?;
     let upload_res = picgo::upload_images(picgo_path, std::slice::from_ref(&tmp_file));
     let _ = std::fs::remove_file(&tmp_file);
-    let urls = upload_res?;
-    let url = urls
-        .into_iter()
-        .next()
-        .ok_or_else(|| "PicGo 未返回图片 URL".to_string())?;
+    let urls = upload_res.map_err(WbError::PicGoFailed)?;
+    let url = urls.into_iter().next().ok_or(WbError::PicGoNoUrl)?;
     let pre_cached = image_cache::rasterize_svg_bytes(svg_str.as_bytes(), 960.0, 2.0)
         .ok()
         .map(|(cached, _, _)| cached);
@@ -837,5 +847,73 @@ mod tests {
         assert!(!active_doc.dirty);
         assert!(matches!(&bg_doc.blocks[1], RichBlock::CodeBlock { code, .. } if *code == json));
         let _ = &mut active_doc;
+    }
+
+    #[test]
+    fn picgo_image_paragraph_insert_undoes_in_a_single_step() {
+        let initial_md = "# Title\n\nBody paragraph\n";
+        let mut doc = RichDoc::from_markdown(initial_md, None);
+        let after_id = doc.blocks[1].id();
+        let target = WhiteboardTarget::NewAfter {
+            tab_id: 1,
+            after_block_id: Some(after_id),
+        };
+        let (_, fallback) = apply_write_to_doc(
+            &mut doc,
+            &target,
+            WhiteboardWrite::ImageLink {
+                alt: "Whiteboard".into(),
+                url: "https://cdn.example.com/wb.excalidraw.svg".into(),
+            },
+        );
+        assert!(!fallback);
+        assert!(doc.to_markdown().contains("https://cdn.example.com/wb.excalidraw.svg"));
+        assert!(doc.undo().is_some());
+        assert_eq!(doc.to_markdown(), initial_md);
+    }
+
+    #[test]
+    fn remote_image_fallback_replaces_standalone_paragraph_or_inserts_after_mixed_paragraph() {
+        let json = crate::whiteboard::empty_board_json();
+
+        // 独立图片段落：整块替换为内联白板块，不残留旧图链接
+        let mut standalone = RichDoc::from_markdown(
+            "# Doc\n\n![wb](https://cdn.example.com/wb.excalidraw.svg)\n",
+            None,
+        );
+        let img_block_id = standalone.blocks[1].id();
+        let target = WhiteboardTarget::Image {
+            tab_id: 1,
+            block_id: img_block_id,
+            url: "https://cdn.example.com/wb.excalidraw.svg".into(),
+        };
+        let (idx, fallback) =
+            apply_write_to_doc(&mut standalone, &target, WhiteboardWrite::InlineJson(json.clone()));
+        assert!(!fallback);
+        assert_eq!(idx, 1);
+        assert_eq!(standalone.blocks.len(), 2);
+        assert!(!standalone.to_markdown().contains("cdn.example.com"));
+        assert!(standalone.blocks[1].is_whiteboard());
+        assert!(standalone.undo().is_some());
+        assert!(standalone.to_markdown().contains("cdn.example.com"));
+
+        // 含其它文字的段落：保留原段落，把白板块插到后面
+        let mut mixed = RichDoc::from_markdown(
+            "See diagram: ![wb](https://cdn.example.com/wb.excalidraw.svg)\n",
+            None,
+        );
+        let mixed_id = mixed.blocks[0].id();
+        let target2 = WhiteboardTarget::Image {
+            tab_id: 1,
+            block_id: mixed_id,
+            url: "https://cdn.example.com/wb.excalidraw.svg".into(),
+        };
+        let (idx2, fallback2) =
+            apply_write_to_doc(&mut mixed, &target2, WhiteboardWrite::InlineJson(json));
+        assert!(!fallback2);
+        assert_eq!(idx2, 1);
+        assert_eq!(mixed.blocks.len(), 2);
+        assert!(mixed.to_markdown().contains("See diagram:"));
+        assert!(mixed.blocks[1].is_whiteboard());
     }
 }

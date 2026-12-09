@@ -959,6 +959,39 @@ impl RichDoc {
         true
     }
 
+    /// 远程白板图片回落为内联块时调用：
+    /// - 若目标块是普通段落且仅包含 `old_url` 这一张图片（两侧至多有空白），则整块替换为内联白板块（1 步撤销）；
+    /// - 若段落里还有其他文字或图片，则把内联白板块插到它后面；
+    /// - 若目标块已不存在，兜底追加到文末并返回 `fallback = true`。
+    pub fn replace_standalone_image_with_whiteboard(
+        &mut self,
+        block_id: u64,
+        old_url: &str,
+        code: String,
+    ) -> (usize, bool) {
+        let Some(pos) = self.blocks.iter().position(|b| b.id() == block_id) else {
+            return (self.append_whiteboard_block(code), true);
+        };
+        let standalone = match &self.blocks[pos] {
+            RichBlock::Paragraph { content, .. } => content.is_standalone_image(old_url),
+            _ => false,
+        };
+        if standalone {
+            self.push_undo();
+            let new_id = self.alloc_id();
+            self.blocks[pos] = RichBlock::CodeBlock {
+                id: new_id,
+                lang: "excalidraw".into(),
+                code,
+            };
+            self.dirty = true;
+            self.bump_revision();
+            (pos, false)
+        } else {
+            (self.insert_whiteboard_block(pos, code), false)
+        }
+    }
+
     pub fn set_heading_level(&mut self, index: usize, level: u8) {
         let Some(block) = self.blocks.get(index).cloned() else {
             return;

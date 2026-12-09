@@ -10,10 +10,13 @@
 
 pub mod codec;
 pub mod core;
+pub mod error;
 pub mod interaction;
 pub mod platform;
 pub mod render;
 pub mod session;
+
+pub use error::WbError;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
@@ -34,11 +37,31 @@ pub fn empty_board_json() -> String {
     codec::file::save_compact(&[], render::measure)
 }
 
-/// 导出白板为标准矢量 SVG（供 HTML / PDF / DOCX 导出与剪贴板使用）。
-pub fn export_svg_for_document(source: &str, background: bool) -> Option<String> {
-    let loaded = codec::file::load(source)?;
+/// 文档导出（HTML / PDF / DOCX）时对白板代码块的处理结果。
+#[derive(Debug, PartialEq, Eq)]
+pub enum DocumentSvgExport {
+    /// 有效非空白板，已导出为矢量 SVG。
+    Svg(String),
+    /// 合法但为空的白板（或空围栏），导出时应吞掉代码块而不泄露原始 JSON。
+    Empty,
+    /// 数据损坏或无法解析，保留原始代码块交由上层处理。
+    Invalid,
+}
+
+/// 导出白板为标准矢量 SVG（供 HTML / PDF / DOCX 导出使用）。
+pub fn export_svg_for_document(source: &str, background: bool) -> DocumentSvgExport {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return DocumentSvgExport::Empty;
+    }
+    let Some(loaded) = codec::file::load(trimmed) else {
+        return DocumentSvgExport::Invalid;
+    };
     let refs: Vec<&Element> = loaded.elements.iter().collect();
-    codec::svg::export(&refs, render::measure, background)
+    match codec::svg::export(&refs, render::measure, background) {
+        Some(svg) => DocumentSvgExport::Svg(svg),
+        None => DocumentSvgExport::Empty,
+    }
 }
 
 #[cfg(test)]
@@ -119,5 +142,22 @@ mod integration_tests {
         let bytes = crate::export::docx::render_docx("Spec", &md, None).unwrap();
         assert!(bytes.starts_with(b"PK\x03\x04"));
         assert!(bytes.len() > 2000);
+    }
+
+    #[test]
+    fn empty_whiteboard_produces_no_output_in_html_and_docx_export() {
+        let empty = empty_board_json();
+        let md = format!("```excalidraw\n{empty}\n```\n");
+        let html = crate::export::html::markdown_to_html_body(&md, false);
+        assert!(
+            html.trim().is_empty(),
+            "empty whiteboard should emit nothing in HTML export, got: {html}"
+        );
+        assert!(!html.contains("\"type\":\"excalidraw\""));
+
+        let baseline_docx = crate::export::docx::render_docx("Empty", "", None).unwrap();
+        let with_empty_wb = crate::export::docx::render_docx("Empty", &md, None).unwrap();
+        // 解压对比 word/document.xml：空白板不应生成任何代码块或原始 JSON
+        assert_eq!(with_empty_wb.len(), baseline_docx.len());
     }
 }

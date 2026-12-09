@@ -485,15 +485,36 @@ impl WhiteboardSession {
             }
         }
         editor.lasso().map_or(0, |l| l.len()).hash(&mut frame_hasher);
-        editor.snap.is_some().hash(&mut frame_hasher);
+        if let Some(snap) = &editor.snap {
+            true.hash(&mut frame_hasher);
+            snap.target.hash(&mut frame_hasher);
+            if let Some(p) = snap.point {
+                (p.x.to_bits(), p.y.to_bits()).hash(&mut frame_hasher);
+            }
+            if let Some((a, b)) = snap.guide {
+                (a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits())
+                    .hash(&mut frame_hasher);
+            }
+        } else {
+            false.hash(&mut frame_hasher);
+        }
         self.caret_key.hash(&mut frame_hasher);
         caret_shown.hash(&mut frame_hasher);
         self.laser.len().hash(&mut frame_hasher);
         marks.len().hash(&mut frame_hasher);
+        self.find.open.hash(&mut frame_hasher);
         if self.find.open {
+            self.find.query.hash(&mut frame_hasher);
             self.find.current.hash(&mut frame_hasher);
         }
-        matches!(self.hover, Hover::Handle(..)).hash(&mut frame_hasher);
+        match self.hover {
+            Hover::Nothing => 0u8.hash(&mut frame_hasher),
+            Hover::Element => 1u8.hash(&mut frame_hasher),
+            Hover::Handle(handle, _) => {
+                2u8.hash(&mut frame_hasher);
+                handle.hash(&mut frame_hasher);
+            }
+        }
         let frame_key = frame_hasher.finish();
         if self.laser.is_empty()
             && self.last_frame_key == frame_key

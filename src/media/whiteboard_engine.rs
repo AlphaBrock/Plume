@@ -15,7 +15,7 @@ use tiny_skia::Pixmap;
 use crate::media::image_cache::{self, CachedImage, fnv1a_64};
 use crate::whiteboard::codec::file;
 use crate::whiteboard::core::model;
-use crate::whiteboard::{self, render};
+use crate::whiteboard::{self, WbError, render};
 
 const WHITEBOARD_ENGINE_VERSION: &str = "plume-wb-v1";
 const MAX_MEMORY_BOARDS: usize = 32;
@@ -42,7 +42,7 @@ pub enum WhiteboardStatus {
     Empty,
     Ready(WhiteboardDiagram),
     Rendering,
-    Error(String),
+    Error(WbError),
 }
 
 fn quantize_scale(scale: f32) -> f32 {
@@ -85,7 +85,7 @@ enum Entry {
     Pending,
     Empty,
     Ready(WhiteboardDiagram),
-    Failed(String),
+    Failed(WbError),
 }
 
 impl Entry {
@@ -102,7 +102,7 @@ enum Natural {
     Pending,
     Empty,
     Ready(f32),
-    Failed(String),
+    Failed(WbError),
 }
 
 #[derive(Default)]
@@ -271,12 +271,12 @@ fn rasterize_board(
     dark: bool,
     scale: f32,
     avail_w: f32,
-) -> Result<Option<(WhiteboardDiagram, f32)>, String> {
+) -> Result<Option<(WhiteboardDiagram, f32)>, WbError> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let loaded = file::load(trimmed).ok_or_else(|| "无效的 Excalidraw 白板数据".to_string())?;
+    let loaded = file::load(trimmed).ok_or(WbError::InvalidData)?;
     let refs: Vec<&model::Element> = loaded.elements.iter().collect();
     let Some(area) = render::export_area(&refs) else {
         return Ok(None);
@@ -293,15 +293,14 @@ fn rasterize_board(
     // 局部 Renderer 用完即弃，阅读态不常驻任何形状/字形/图片缓存
     let mut renderer = render::Renderer::default();
     let pixmap = render::export_bgra(&mut renderer, &refs, render_scale, true, dark)
-        .ok_or_else(|| "白板光栅化失败".to_string())?;
+        .ok_or(WbError::RasterizeFailed)?;
     drop(renderer);
 
     let px_w = pixmap.width();
     let px_h = pixmap.height();
     let disp_w = (px_w as f32 / scale).max(1.0);
     let disp_h = (px_h as f32 / scale).max(1.0);
-    let img = RgbaImage::from_raw(px_w, px_h, pixmap.take())
-        .ok_or_else(|| "白板 RenderImage 构建失败".to_string())?;
+    let img = RgbaImage::from_raw(px_w, px_h, pixmap.take()).ok_or(WbError::RasterizeFailed)?;
     let render_image = Arc::new(RenderImage::new(vec![Frame::new(img)]));
     let cached = Arc::new(CachedImage {
         render_image,
@@ -320,12 +319,11 @@ fn rasterize_board(
 }
 
 /// 同步生成用于剪贴板复制的 2× 高清 RGBA 位图（仅在用户点击「复制图片」时调用）。
-pub fn render_pixmap_for_copy(source: &str, dark: bool) -> Result<Pixmap, String> {
-    let loaded = file::load(source.trim()).ok_or_else(|| "无效的白板数据".to_string())?;
+pub fn render_pixmap_for_copy(source: &str, dark: bool) -> Result<Pixmap, WbError> {
+    let loaded = file::load(source.trim()).ok_or(WbError::InvalidData)?;
     let refs: Vec<&model::Element> = loaded.elements.iter().collect();
     let mut renderer = render::Renderer::default();
-    render::export_toned(&mut renderer, &refs, 2.0, true, dark)
-        .ok_or_else(|| "画布为空".to_string())
+    render::export_toned(&mut renderer, &refs, 2.0, true, dark).ok_or(WbError::EmptyCanvas)
 }
 
 enum Lookup {

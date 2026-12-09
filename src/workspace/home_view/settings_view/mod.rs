@@ -850,13 +850,19 @@ impl MarkdownWorkspace {
             .map(|b| format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)))
             .unwrap_or_else(|| "—".to_string());
         let wb_font_desc = if let Some(err) = &self.home.wb_font_error {
-            err.clone()
+            let reason = err.display(locale);
+            if self.home.wb_font_download_failed {
+                locale.format("settings_wb_hand_font_download_failed", "reason", &reason)
+            } else {
+                reason
+            }
         } else if wb_installed {
             locale.format("settings_wb_hand_font_installed", "size", &wb_size_text)
         } else {
             locale.text("settings_wb_hand_font_missing").to_string()
         };
         let wb_downloading = self.home.wb_font_downloading;
+        let wb_download_failed = self.home.wb_font_download_failed;
         let wb_dl_label = if wb_downloading {
             locale.format("settings_wb_hand_font_downloading", "pct", &self.home.wb_font_download_pct)
         } else {
@@ -887,6 +893,7 @@ impl MarkdownWorkspace {
                                 Ok(()) => {
                                     crate::media::whiteboard_engine::clear_memory_caches();
                                     this.home.wb_font_error = None;
+                                    this.home.wb_font_download_failed = false;
                                     window.push_notification(
                                         Notification::success(
                                             Self::locale(cx).text("settings_wb_hand_font_removed_notice"),
@@ -896,6 +903,7 @@ impl MarkdownWorkspace {
                                 }
                                 Err(err) => {
                                     this.home.wb_font_error = Some(err);
+                                    this.home.wb_font_download_failed = false;
                                 }
                             }
                             cx.notify();
@@ -903,27 +911,33 @@ impl MarkdownWorkspace {
                 )
                 .into_any_element()
         } else {
+            let dl_btn = action_button("set-wb-font-download")
+                .disabled(wb_downloading)
+                .label(wb_dl_label)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.start_download_whiteboard_hand_font(window, cx);
+                }));
+            let dl_btn = if wb_download_failed {
+                dl_btn.outline()
+            } else {
+                dl_btn.primary()
+            };
+            let import_btn = action_button("set-wb-font-import")
+                .disabled(wb_downloading)
+                .label(locale.text("settings_wb_hand_font_import"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.import_local_whiteboard_hand_font(window, cx);
+                }));
+            let import_btn = if wb_download_failed {
+                import_btn.primary()
+            } else {
+                import_btn.outline()
+            };
             h_flex()
                 .items_center()
                 .gap(px(8.))
-                .child(
-                    action_button("set-wb-font-download")
-                        .primary()
-                        .disabled(wb_downloading)
-                        .label(wb_dl_label)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_download_whiteboard_hand_font(window, cx);
-                        })),
-                )
-                .child(
-                    action_button("set-wb-font-import")
-                        .outline()
-                        .disabled(wb_downloading)
-                        .label(locale.text("settings_wb_hand_font_import"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.import_local_whiteboard_hand_font(window, cx);
-                        })),
-                )
+                .child(dl_btn)
+                .child(import_btn)
                 .into_any_element()
         };
         let wb_storage_desc = if self.is_picgo_upload_enabled() {
@@ -969,6 +983,7 @@ impl MarkdownWorkspace {
         self.home.wb_font_downloading = true;
         self.home.wb_font_download_pct = 0;
         self.home.wb_font_error = None;
+        self.home.wb_font_download_failed = false;
         cx.notify();
 
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<u8>();
@@ -1008,6 +1023,7 @@ impl MarkdownWorkspace {
                     Ok(_) => {
                         this.home.wb_font_download_pct = 100;
                         this.home.wb_font_error = None;
+                        this.home.wb_font_download_failed = false;
                         crate::media::whiteboard_engine::clear_memory_caches();
                         window.push_notification(
                             Notification::success(
@@ -1018,6 +1034,7 @@ impl MarkdownWorkspace {
                     }
                     Err(err) => {
                         this.home.wb_font_error = Some(err);
+                        this.home.wb_font_download_failed = true;
                     }
                 }
                 cx.notify();
@@ -1050,6 +1067,7 @@ impl MarkdownWorkspace {
                 match res {
                     Ok(_) => {
                         this.home.wb_font_error = None;
+                        this.home.wb_font_download_failed = false;
                         crate::media::whiteboard_engine::clear_memory_caches();
                         window.push_notification(
                             Notification::success(
@@ -1060,6 +1078,7 @@ impl MarkdownWorkspace {
                     }
                     Err(err) => {
                         this.home.wb_font_error = Some(err);
+                        this.home.wb_font_download_failed = false;
                     }
                 }
                 cx.notify();

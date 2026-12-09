@@ -14,6 +14,7 @@ use tiny_skia::Pixmap;
 
 use super::codec::export::encode_png;
 use super::core::model::Font;
+use super::error::WbError;
 use super::interaction::touch::TouchGesture;
 use super::render::TextMask;
 use super::render::cursor::ToolCursor;
@@ -25,12 +26,11 @@ pub const HAND_FONT_FILENAME: &str = "Xiaolai-Regular.ttf";
 pub const HAND_FONT_FALLBACK: &str = "KaiTi";
 pub const TEXT_FONT: &str = "Microsoft YaHei";
 
-/// 小赖手写体官方开源发布源（OFL 1.1），供设置中心一键下载
+/// 小赖手写体官方固定版本 Release 下载源（OFL 1.1），配对 SHA-256 完整性校验
 pub const HAND_FONT_DOWNLOAD_URL: &str =
-    "https://raw.githubusercontent.com/lxgw/kose-font/master/Xiaolai-Regular.ttf";
-/// 备用镜像源（国内网络友好）
-pub const HAND_FONT_FALLBACK_URL: &str =
-    "https://cdn.jsdelivr.net/gh/lxgw/kose-font@master/Xiaolai-Regular.ttf";
+    "https://github.com/lxgw/kose-font/releases/download/v3.126/Xiaolai-Regular.ttf";
+pub const HAND_FONT_SHA256: &str =
+    "e2f68daf0e72777a8cf58bc83de1b98634b251e537ddbfca24b0ae50d1802da2";
 pub const HAND_FONT_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// 字体加载状态版本号：安装/移除手写体后递增，自动淘汰线程局部 `HFONT` 缓存与白板预览缓存
@@ -86,82 +86,84 @@ pub fn hand_font_file_size() -> Option<u64> {
     std::fs::metadata(hand_font_installed_path()?).ok().map(|m| m.len())
 }
 
-/// 导入本地 `.ttf`/`.otf` 文件到 `%APPDATA%/Plume/fonts/Xiaolai-Regular.ttf` 并立即热加载。
-pub fn install_hand_font_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
+fn install_hand_font_inner(bytes: &[u8], verify_sha256: bool) -> Result<PathBuf, WbError> {
     if bytes.len() < 1024 || bytes.len() > HAND_FONT_MAX_BYTES {
-        return Err("字体文件大小异常".to_string());
+        return Err(WbError::FontSizeInvalid);
     }
     // 检查 TrueType / OpenType 魔数（00 01 00 00, OTTO, true, ttcf）
     let magic = &bytes[..4];
     let valid_magic =
         magic == [0x00, 0x01, 0x00, 0x00] || magic == b"OTTO" || magic == b"true" || magic == b"ttcf";
     if !valid_magic {
-        return Err("不是有效的 TrueType / OpenType 字体文件".to_string());
+        return Err(WbError::FontFormatInvalid);
     }
-    let dir = hand_font_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if verify_sha256 {
+        let actual = crate::platform::updater::sha256_hex(bytes);
+        if !actual.eq_ignore_ascii_case(HAND_FONT_SHA256) {
+            return Err(WbError::FontChecksumMismatch);
+        }
+    }
+    let dir = hand_font_dir().ok_or(WbError::DataDirUnavailable)?;
+    std::fs::create_dir_all(&dir)?;
     let target = dir.join(HAND_FONT_FILENAME);
     let tmp = dir.join(format!("{HAND_FONT_FILENAME}.{}.part", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, bytes)?;
     // 替换前先从当前进程卸载旧映射，避免 Windows 拒绝覆盖正在映射的字体文件
     unload_hand_font_in_process();
     if let Err(err) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(err.to_string());
+        return Err(WbError::Io(err.to_string()));
     }
     let _ = ensure_hand_font_loaded();
     HAND_FONT_EPOCH.fetch_add(1, Ordering::Relaxed);
     Ok(target)
 }
 
-/// 校验并导入本地字体文件。
-pub fn install_hand_font_from_path(src: &Path) -> Result<PathBuf, String> {
-    let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
-    install_hand_font_from_bytes(&bytes)
+/// 校验 SHA-256 并安装下载的手写字体字节流到 `%APPDATA%/Plume/fonts/Xiaolai-Regular.ttf`。
+pub fn install_hand_font_from_bytes(bytes: &[u8]) -> Result<PathBuf, WbError> {
+    install_hand_font_inner(bytes, true)
+}
+
+/// 校验格式并导入用户手动选择的本地字体文件。
+pub fn install_hand_font_from_path(src: &Path) -> Result<PathBuf, WbError> {
+    let bytes = std::fs::read(src)?;
+    install_hand_font_inner(&bytes, false)
 }
 
 /// 移除已安装的手写字体文件以释放磁盘与映射。
-pub fn remove_hand_font() -> Result<(), String> {
+pub fn remove_hand_font() -> Result<(), WbError> {
     unload_hand_font_in_process();
     if let Some(primary) = hand_font_primary_path()
         && primary.is_file()
     {
-        std::fs::remove_file(&primary).map_err(|e| e.to_string())?;
+        std::fs::remove_file(&primary)?;
     }
     HAND_FONT_EPOCH.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
-/// 流式下载手写字体并带进度回调，自动尝试备用镜像。
+/// 从官方 GitHub Release 流式下载手写字体并执行 SHA-256 校验。
 pub fn download_hand_font_with_progress(
     mut on_progress: impl FnMut(u64, Option<u64>),
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, WbError> {
     #[cfg(windows)]
     {
-        let mut last_err = String::new();
-        for url in [HAND_FONT_FALLBACK_URL, HAND_FONT_DOWNLOAD_URL] {
-            match crate::platform::download_url_bytes_with_progress(
-                url,
-                HAND_FONT_MAX_BYTES,
-                &mut on_progress,
-            ) {
-                Ok((status, bytes)) if (200..300).contains(&status) => {
-                    return install_hand_font_from_bytes(&bytes);
-                }
-                Ok((status, _)) => {
-                    last_err = format!("HTTP {status}");
-                }
-                Err(err) => {
-                    last_err = err.to_string();
-                }
+        match crate::platform::download_url_bytes_with_progress(
+            HAND_FONT_DOWNLOAD_URL,
+            HAND_FONT_MAX_BYTES,
+            &mut on_progress,
+        ) {
+            Ok((status, bytes)) if (200..300).contains(&status) => {
+                install_hand_font_from_bytes(&bytes)
             }
+            Ok((status, _)) => Err(WbError::HttpStatus(status)),
+            Err(err) => Err(WbError::FontDownloadFailed(err.to_string())),
         }
-        Err(format!("下载手写字体失败：{last_err}"))
     }
     #[cfg(not(windows))]
     {
         let _ = on_progress;
-        Err("当前平台暂不支持自动下载".to_string())
+        Err(WbError::UnsupportedPlatform)
     }
 }
 
@@ -225,8 +227,8 @@ pub fn timestamp() -> String {
     crate::platform::timestamp_slug()
 }
 
-pub fn copy_png(pixmap: &Pixmap) -> Result<(), String> {
-    let png = encode_png(pixmap).map_err(|e| e.to_string())?;
+pub fn copy_png(pixmap: &Pixmap) -> Result<(), WbError> {
+    let png = encode_png(pixmap).map_err(|e| WbError::ClipboardFailed(e.to_string()))?;
     let mut rgba = Vec::with_capacity(pixmap.data().len());
     for px in pixmap.pixels() {
         let c = px.demultiply();
@@ -235,12 +237,12 @@ pub fn copy_png(pixmap: &Pixmap) -> Result<(), String> {
     #[cfg(windows)]
     {
         crate::platform::write_image_to_clipboard(&png, &rgba, pixmap.width(), pixmap.height())
-            .map_err(|e| e.to_string())
+            .map_err(|e| WbError::ClipboardFailed(e.to_string()))
     }
     #[cfg(not(windows))]
     {
         let _ = (png, rgba);
-        Err("clipboard image copy unsupported".to_string())
+        Err(WbError::UnsupportedPlatform)
     }
 }
 
@@ -834,5 +836,21 @@ mod win {
                 unsafe { SetCursor(Some(HCURSOR(handle as *mut c_void))) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_hand_font_from_bytes_rejects_sha256_mismatch() {
+        // 构造带合法 TrueType 魔数且长度足够的假字体，必须因 SHA-256 不匹配被拒绝
+        let mut fake_ttf = vec![0u8; 4096];
+        fake_ttf[..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        assert_eq!(
+            install_hand_font_from_bytes(&fake_ttf),
+            Err(WbError::FontChecksumMismatch)
+        );
     }
 }
