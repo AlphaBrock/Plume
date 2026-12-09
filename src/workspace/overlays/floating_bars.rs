@@ -1,9 +1,10 @@
-//! 表格浮动工具条（含行列网格调整器）与文本选区快捷格式化浮动条。
+//! 表格浮动工具条（含行列网格调整器）、表格内图片属性浮动条与文本选区快捷格式化浮动条。
 
 use gpui_kit::{
     Anchor, AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
     Pixels, StatefulInteractiveElement, Styled, anchored, deferred, div, point, px, rgb, rgba,
 };
+use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{ActiveTheme, Icon, Selectable, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
@@ -24,7 +25,8 @@ impl MarkdownWorkspace {
     /// 渲染浮动在当前表格左上角上方的工具条（绝不插入文档流，点击表格时页面零抖动）。
     /// 只在选中了单元格（点行列把手或跨格拖选）时出现，作用在选区上；平时在格子里打字不挡住表格上方的内容。
     pub(in crate::workspace) fn render_table_floating_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.mode != EditorViewMode::Wysiwyg || self.overlay.slash_menu.is_some() {
+        // 看图查看器是普通图层，延迟浮层会画在它上面，打开时一律收起
+        if self.mode != EditorViewMode::Wysiwyg || self.overlay.slash_menu.is_some() || self.image_viewer.is_some() {
             return None;
         }
         let cur_idx = self.current_block_index();
@@ -348,6 +350,7 @@ impl MarkdownWorkspace {
             || self.dragging
             || self.overlay.slash_menu.is_some()
             || self.selected_image.is_some()
+            || self.image_viewer.is_some()
         {
             return None;
         }
@@ -445,4 +448,63 @@ impl MarkdownWorkspace {
         )
     }
 
+    /// 表格单元格里选中图片时，属性工具条浮在那张图片正下方（不插入文档流）。
+    /// 图片底边超出编辑区时贴着编辑区底部显示，保证一眼就能看到；图片整个滚出编辑区或打开看图查看器时不画。
+    pub(in crate::workspace) fn render_table_image_floating_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        const BAR_W: f32 = 660.;
+        const BAR_H: f32 = 40.;
+        const GAP: f32 = 6.;
+        if self.mode != EditorViewMode::Wysiwyg || self.overlay.slash_menu.is_some() || self.image_viewer.is_some() {
+            return None;
+        }
+        let (img_addr, img_piece_idx) = self.selected_image?;
+        if !matches!(img_addr, LeafAddr::TableCell { .. }) {
+            return None;
+        }
+        let block_id = self.doc.blocks.get(img_addr.block_index())?.id();
+        let range = self.doc.leaf_rich_text(img_addr)?.image_display_range(img_piece_idx)?;
+        let key = self.doc.leaf_key_for(img_addr)?;
+        let (img_left, img_top, img_bottom) = {
+            let geoms = self.view_cache.geometries.borrow();
+            let geom = geoms.get(&key)?;
+            // 图片原子的插入点落在“底边减一行高”处，底边即再加一行高
+            let pos = geom.position_for_caret(Caret::new(range.start));
+            let bottom = pos.y + geom.line_height();
+            (pos.x, geom.bounds().top().min(pos.y), bottom)
+        };
+
+        let viewport = self.scroll_handle.bounds();
+        let (x, y, bar_w) = if viewport.size.height > px(1.) {
+            if img_bottom < viewport.top() || img_top > viewport.bottom() {
+                return None;
+            }
+            let bar_w = px(BAR_W).min(viewport.size.width - px(2. * GAP)).max(px(240.));
+            let max_y = viewport.bottom() - px(BAR_H + GAP);
+            let min_y = viewport.top() + px(44.);
+            let y = (img_bottom + px(GAP)).min(max_y).max(min_y);
+            let max_x = (viewport.right() - bar_w - px(GAP)).max(viewport.left());
+            let x = img_left.min(max_x).max(viewport.left() + px(GAP));
+            (x, y, bar_w)
+        } else {
+            (img_left, img_bottom + px(GAP), px(BAR_W))
+        };
+
+        let pal = theme::palette(cx);
+        let locale = Self::locale(cx);
+        let bar = self
+            .image_props_toolbar(img_addr, img_piece_idx, block_id, pal, locale, cx)
+            .w(bar_w);
+
+        Some(
+            deferred(
+                anchored()
+                    .position(point(x, y))
+                    .anchor(Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(10.))
+                    .child(bar),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
 }

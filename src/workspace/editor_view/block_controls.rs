@@ -639,158 +639,173 @@ impl MarkdownWorkspace {
                 }
             }
 
-            // 选中图片时展示与格式栏同一套风格的属性工具条（支持编辑 alt/url、放大查看、复制图片像素、复制 Markdown 与带反馈重新加载）
+            // 选中图片时在块下方展示属性工具条；表格单元格里的图片改由浮动栏贴着图片显示
+            // （见 `render_table_image_floating_bar`），否则表格一长工具条就被挤到屏幕外
             if let Some((img_addr, img_piece_idx)) = self.selected_image
                 && img_addr.block_index() == idx
+                && matches!(img_addr, LeafAddr::Block(_))
             {
-                let (img_alt_val, img_url_val) = self
-                    .doc
-                    .leaf_rich_text(img_addr)
-                    .and_then(|rt| rt.image_by_piece(img_piece_idx))
-                    .map(|(a, u)| (a.to_string(), u.to_string()))
-                    .unwrap_or_default();
-                let base_dir_img = self.asset_base_dir();
-                let is_reloading = image_cache::is_image_loading_or_reloading(
-                    &img_url_val,
-                    base_dir_img.as_deref(),
-                );
-                let url_for_zoom = img_url_val.clone();
-                let alt_for_zoom = img_alt_val.clone();
-                let url_for_copy = img_url_val.clone();
-                let url_for_reload = img_url_val.clone();
-                let md_for_copy = format!("![{img_alt_val}]({img_url_val})");
-
-                let reload_btn: AnyElement = if is_reloading {
-                    tool_tip(
-                        div()
-                            .id(("btn-img-reload", block_id))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .w(px(32.))
-                            .h(px(30.))
-                            .rounded(px(7.))
-                            .bg(pal.muted_surface)
-                            .border_1()
-                            .border_color(pal.subtle_border)
-                            .cursor_default()
-                            .child(
-                                gpui_kit::component::spinner::Spinner::new()
-                                    .icon(Icon::default().path("icons/refresh-cw.svg"))
-                                    .with_size(gpui_kit::component::Size::Size(px(16.)))
-                                    .color(pal.text)
-                                    .ease(gpui_kit::linear),
-                            ),
-                        locale.text("image_reloading"),
-                    )
-                    .into_any_element()
-                } else {
-                    tool_icon_btn(
-                        ("btn-img-reload", block_id),
-                        pal,
-                        false,
-                        "icons/refresh-cw.svg",
-                        locale.text("image_reload"),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.reload_image_with_feedback(url_for_reload.clone(), window, cx);
-                    }))
-                    .into_any_element()
-                };
-
                 item_box = item_box.child(
-                    floating_toolbar(cx, true)
-                        .mt(px(6.))
-                        .flex_wrap()
-                        .gap(px(4.))
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .h(px(30.))
-                                .items_center()
-                                .gap(px(5.))
-                                .pl(px(7.))
-                                .pr(px(3.))
-                                .text_size(px(13.))
-                                .text_color(pal.text_muted)
-                                .child(tool_icon("icons/image.svg"))
-                                .child(locale.text("image_label")),
-                        )
-                        .child(tool_divider(pal))
-                        .child(
-                            toolbar_input_box(pal, &self.image_alt_input, None).w(px(138.)),
-                        )
-                        .child(
-                            toolbar_input_box(pal, &self.image_url_input, Some("icons/link.svg"))
-                                .flex_1()
-                                .min_w(px(180.)),
-                        )
-                        .child(tool_divider(pal))
-                        .child(
-                            tool_icon_btn(
-                                ("btn-img-zoom", block_id),
-                                pal,
-                                false,
-                                "icons/maximize-2.svg",
-                                locale.text("image_zoom"),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_image_lightbox(
-                                    url_for_zoom.clone(),
-                                    alt_for_zoom.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                        )
-                        .child(
-                            tool_icon_btn(
-                                ("btn-img-copy", block_id),
-                                pal,
-                                false,
-                                "icons/copy.svg",
-                                locale.text("copy_image"),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.copy_image_to_clipboard(
-                                    url_for_copy.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                        )
-                        .child(
-                            tool_icon_btn(
-                                ("btn-img-copy-md", block_id),
-                                pal,
-                                false,
-                                "icons/code-xml.svg",
-                                locale.text("copy_markdown"),
-                            )
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                Self::copy_with_notice(md_for_copy.clone(), window, cx);
-                            })),
-                        )
-                        .child(reload_btn)
-                        .child(
-                            tool_icon_btn(
-                                "btn-img-close",
-                                pal,
-                                false,
-                                "icons/x.svg",
-                                locale.text("tab_close"),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.selected_image = None;
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            })),
-                        ),
+                    self.image_props_toolbar(img_addr, img_piece_idx, block_id, pal, locale, cx)
+                        .mt(px(6.)),
                 );
             }
 
         item_box
+    }
+
+    /// 图片属性工具条：与格式栏同一套风格，支持编辑 alt/url、放大查看、复制图片像素、复制 Markdown 与带反馈重新加载
+    pub(in crate::workspace) fn image_props_toolbar(
+        &self,
+        img_addr: LeafAddr,
+        img_piece_idx: usize,
+        block_id: u64,
+        pal: Palette,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let (img_alt_val, img_url_val) = self
+            .doc
+            .leaf_rich_text(img_addr)
+            .and_then(|rt| rt.image_by_piece(img_piece_idx))
+            .map(|(a, u)| (a.to_string(), u.to_string()))
+            .unwrap_or_default();
+        let base_dir_img = self.asset_base_dir();
+        let is_reloading = image_cache::is_image_loading_or_reloading(
+            &img_url_val,
+            base_dir_img.as_deref(),
+        );
+        let url_for_zoom = img_url_val.clone();
+        let alt_for_zoom = img_alt_val.clone();
+        let url_for_copy = img_url_val.clone();
+        let url_for_reload = img_url_val.clone();
+        let md_for_copy = format!("![{img_alt_val}]({img_url_val})");
+
+        let reload_btn: AnyElement = if is_reloading {
+            tool_tip(
+                div()
+                    .id(("btn-img-reload", block_id))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(px(32.))
+                    .h(px(30.))
+                    .rounded(px(7.))
+                    .bg(pal.muted_surface)
+                    .border_1()
+                    .border_color(pal.subtle_border)
+                    .cursor_default()
+                    .child(
+                        gpui_kit::component::spinner::Spinner::new()
+                            .icon(Icon::default().path("icons/refresh-cw.svg"))
+                            .with_size(gpui_kit::component::Size::Size(px(16.)))
+                            .color(pal.text)
+                            .ease(gpui_kit::linear),
+                    ),
+                locale.text("image_reloading"),
+            )
+            .into_any_element()
+        } else {
+            tool_icon_btn(
+                ("btn-img-reload", block_id),
+                pal,
+                false,
+                "icons/refresh-cw.svg",
+                locale.text("image_reload"),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.reload_image_with_feedback(url_for_reload.clone(), window, cx);
+            }))
+            .into_any_element()
+        };
+
+            floating_toolbar(cx, true)
+                .flex_wrap()
+                .gap(px(4.))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .h(px(30.))
+                        .items_center()
+                        .gap(px(5.))
+                        .pl(px(7.))
+                        .pr(px(3.))
+                        .text_size(px(13.))
+                        .text_color(pal.text_muted)
+                        .child(tool_icon("icons/image.svg"))
+                        .child(locale.text("image_label")),
+                )
+                .child(tool_divider(pal))
+                .child(
+                    toolbar_input_box(pal, &self.image_alt_input, None).w(px(138.)),
+                )
+                .child(
+                    toolbar_input_box(pal, &self.image_url_input, Some("icons/link.svg"))
+                        .flex_1()
+                        .min_w(px(180.)),
+                )
+                .child(tool_divider(pal))
+                .child(
+                    tool_icon_btn(
+                        ("btn-img-zoom", block_id),
+                        pal,
+                        false,
+                        "icons/maximize-2.svg",
+                        locale.text("image_zoom"),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_image_lightbox(
+                            url_for_zoom.clone(),
+                            alt_for_zoom.clone(),
+                            window,
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    tool_icon_btn(
+                        ("btn-img-copy", block_id),
+                        pal,
+                        false,
+                        "icons/copy.svg",
+                        locale.text("copy_image"),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.copy_image_to_clipboard(
+                            url_for_copy.clone(),
+                            window,
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    tool_icon_btn(
+                        ("btn-img-copy-md", block_id),
+                        pal,
+                        false,
+                        "icons/code-xml.svg",
+                        locale.text("copy_markdown"),
+                    )
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        Self::copy_with_notice(md_for_copy.clone(), window, cx);
+                    })),
+                )
+                .child(reload_btn)
+                .child(
+                    tool_icon_btn(
+                        "btn-img-close",
+                        pal,
+                        false,
+                        "icons/x.svg",
+                        locale.text("tab_close"),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.selected_image = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    })),
+                )
     }
 }
 

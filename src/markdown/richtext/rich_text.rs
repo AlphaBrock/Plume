@@ -430,6 +430,16 @@ impl RichText {
         None
     }
 
+    /// 第 `ordinal` 张图片在显示文本中的字节范围（与 `image_at` 同一套计数，供浮动栏按几何定位）。
+    pub fn image_display_range(&self, ordinal: usize) -> Option<Range<usize>> {
+        self.view()
+            .atoms
+            .iter()
+            .filter(|(_, atom)| matches!(atom, Atom::Image { .. }))
+            .nth(ordinal)
+            .map(|(at, _)| *at..*at + ATOM_LEN)
+    }
+
     pub fn image_by_piece(&self, ordinal: usize) -> Option<(&str, &str)> {
         let e = self.images().into_iter().nth(ordinal)?;
         Some((e.alt.as_deref().unwrap_or(""), e.url.as_deref().unwrap_or("")))

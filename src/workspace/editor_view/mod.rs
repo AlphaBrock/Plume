@@ -1096,6 +1096,7 @@ impl MarkdownWorkspace {
 
         let selection_bar = self.render_selection_floating_bar(cx);
         let table_bar = self.render_table_floating_bar(cx);
+        let table_image_bar = self.render_table_image_floating_bar(cx);
         let footnote_popover = self.render_footnote_popover(pal, cx);
         let slash_overlay = self.render_slash_overlay(pal, cx);
         let fence_overlay = self.render_fence_overlay(pal, cx);
@@ -1165,6 +1166,7 @@ impl MarkdownWorkspace {
             .child(scroll_area)
             .when_some(selection_bar, |d, bar| d.child(bar))
             .when_some(table_bar, |d, bar| d.child(bar))
+            .when_some(table_image_bar, |d, bar| d.child(bar))
             .when_some(footnote_popover, |d, pop| d.child(pop))
             .when_some(slash_overlay, |d, ov| d.child(ov))
             .when_some(fence_overlay, |d, ov| d.child(ov))

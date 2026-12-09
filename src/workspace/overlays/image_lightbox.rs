@@ -39,7 +39,7 @@ fn lb_color(hex_rgba: u32) -> Hsla {
     Hsla::from(rgba(hex_rgba))
 }
 
-/// 看图画布配色：跟随应用主题，浅色主题用浅灰画布、深色主题用近黑画布（都比文档底色深一档 / 浅一档，让图片浮起来）
+/// 看图画布配色：跟随应用主题，画布与标题栏渐隐底沿用编辑器纸面底色，查看器像是编辑区本身展开
 #[derive(Clone, Copy)]
 struct LbColors {
     canvas: Hsla,
@@ -58,16 +58,16 @@ struct LbColors {
 }
 
 impl LbColors {
-    fn for_theme(dark: bool) -> Self {
+    fn for_theme(dark: bool, paper: Hsla) -> Self {
         if dark {
             Self {
-                canvas: lb_color(0x121215ff),
+                canvas: paper,
                 fg: lb_color(0xffffffeb),
                 fg_muted: lb_color(0xffffffb3),
                 fg_dim: lb_color(0xffffff80),
                 hover: lb_color(0xffffff1f),
                 active: lb_color(0xffffff2e),
-                header_fade: lb_color(0x0c0c0fcc),
+                header_fade: paper.opacity(0.9),
                 bar_bg: lb_color(0x1c1c21eb),
                 bar_border: lb_color(0xffffff14),
                 divider: lb_color(0xffffff24),
@@ -76,13 +76,13 @@ impl LbColors {
             }
         } else {
             Self {
-                canvas: lb_color(0xf3f4f6ff),
+                canvas: paper,
                 fg: lb_color(0x18181bf2),
                 fg_muted: lb_color(0x3f3f46d9),
                 fg_dim: lb_color(0x71717aff),
                 hover: lb_color(0x0000000f),
                 active: lb_color(0x0000001a),
-                header_fade: lb_color(0xf3f4f6e6),
+                header_fade: paper.opacity(0.9),
                 bar_bg: lb_color(0xfffffff2),
                 bar_border: lb_color(0x00000014),
                 divider: lb_color(0x0000001a),
@@ -414,7 +414,7 @@ impl ImageLightboxView {
 impl Render for ImageLightboxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = cx.try_global::<Shell>().map_or(Locale::English, |s| s.locale);
-        let c = LbColors::for_theme(cx.theme().mode.is_dark());
+        let c = LbColors::for_theme(cx.theme().mode.is_dark(), theme::palette(cx).paper_bg);
         let viewport = window.viewport_size();
         let current_img = self.current_image();
 
