@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4" alt="支持 Windows 10 和 11">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="使用 Rust 和 GPUI 构建">
   <img src="https://img.shields.io/badge/installer-~14%20MB-2ea043" alt="安装包约 14 MB">
-  <img src="https://img.shields.io/badge/version-v0.4.3-6e7781" alt="版本 0.4.3">
+  <img src="https://img.shields.io/badge/version-v0.4.4-6e7781" alt="版本 0.4.4">
 </p>
 
 <p align="center">
@@ -79,7 +79,7 @@
 - [x] 带原生目录的多格式导出：HTML 侧边栏、PDF `/Outlines`、Word `.docx`（OMML）
 - [x] 高负载防卡顿：多标签延迟恢复、零额外 `stat` 目录扫描、全异步后台 I/O
 - [x] Windows 安装/卸载程序、右键菜单与文件关联、单实例 IPC 与方案 A 热更新
-- [ ] 图片资源上传图床
+- [x] 图片资源上传图床
 - [ ] 自定义 CSS 主题与排版预设
 - [ ] 增量/差分热更新演进（方案 C）
 - [ ] 跨平台支持（macOS / Linux）
@@ -88,7 +88,7 @@
 
 | 平台 | 安装包 | 系统要求 |
 | :--- | :--- | :--- |
-| **Windows**（x64 安装程序） | [Plume-Setup-0.4.3-x64.exe](https://github.com/AlphaBrock/Plume/releases/latest) | Windows 10 / 11 或 Windows Server 2016+ |
+| **Windows**（x64 安装程序） | [Plume-Setup-0.4.4-x64.exe](https://github.com/AlphaBrock/Plume/releases/latest) | Windows 10 / 11 或 Windows Server 2016+ |
 | **Windows**（热更新单文件） | [Plume.exe + SHA-256](https://github.com/AlphaBrock/Plume/releases/latest) | 供应用内无感热更新自动下载校验 |
 
 - 运行安装程序即可安装，支持可选注册资源管理器右键菜单（「使用 Plume 打开」）与 `.md` 文件关联；卸载不会删除你的 Markdown 文档。
@@ -173,6 +173,7 @@ Plume/
 
 ## 近期更新
 
+- **0.4.4**（12 月 9 日）：Mermaid 图表清晰渲染并支持缩放与平移、标签改用原生文字，新增沉浸式全屏图片查看器，重新分组并精简设置页，表格内图片工具栏浮动到所选图片下方，删除线仅识别 GFM 双波浪号，`~1 ms`、`20~60` 不再被误划线。
 - **0.4.3**（12 月 8 日）：新增 PicGo 图床上传与图片设置页，扩充编辑器设置并支持 `Ctrl+滚轮`/双指捏合等比缩放，源码模式双向同步光标与滚动位置并统一查找面板，支持列表内嵌套代码块，彻底解决大文档卡死（内置线性复杂度 markdown-rs、分块解析、`[TOC]` 虚拟化、源码输入移出 UI 线程）并将 5 MB 文档解析峰值从 1.44 GB 降至 64 MB，检查更新不再受 GitHub API 403 限流影响。
 - **0.4.2**（12 月 6 日）：切换为纯 Rust 离线 `mermaid-svg` 与 `mathra` 引擎并通过 `memmap-fonts` 使 Mermaid 渲染提速约 120 倍，重构图片加载体验与原生大图灯箱，对齐 Typora 列表与子内容编辑体验，深度回收 GPU/堆内存与 6 秒可释放 `syntect`，加固重命名/删除/热更新场景崩溃恢复，将版本说明升级为设置内嵌子页，并新增基于 `vX.Y.Z` 标签的 GitHub Actions 自动发版流。
 - **0.4.1**（12 月 4 日）：全面覆盖 HTML 块与行内 CSS 配色（`<font>`、`<span style>`、`<dl>`、`<progress>`、`<meter>`、`<ruby>`、内联 `<svg>`）、双模式 `</` HTML 闭合标签自动补全、跨块 `<details>` 折叠渲染、外部修改即时热加载与冲突一键重载、相对路径文件与 `#标题` 锚点跳转、`<sub>` 长说明自动换行、侧边栏/快捷键抽屉去闪烁优化、版本说明弹窗重构以及 UTF-8 字符边界切片安全修复。

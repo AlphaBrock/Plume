@@ -4,6 +4,25 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.4.4] - 2026-12-09
+
+### Added
+
+- **Crisp, Zoomable Mermaid Diagrams**: Diagrams are rasterized at the exact card width (one texture pixel per screen pixel) with labels drawn as native GPUI text; the whole diagram is shown by default and can be zoomed with header buttons, `Ctrl+Wheel`, or trackpad pinch anchored at the pointer, then panned inside the card by hand-cursor drag, two-finger swipe, or wheel (chaining to the document at the edges), with a "show whole diagram" fit button. Zoom is capped at 2x natural size, 8 MB per raster, and 3200 px per side, and re-rasterizing is debounced during window resizes so memory stays flat.
+- **Immersive Image Viewer with Full Screen**: Replaced the image dialog with an animated overlay that expands to cover the whole editor area (including the sidebar), plus a full-screen mode (header button, `F` / `F11`); zoom with `Ctrl+Wheel`, wheel, pinch, buttons, or keys anchored at the pointer, double-click to toggle fit / actual size, and drag or swipe to pan. The viewer loads the original image (capped at 4096 px / 12 MP) and releases its texture as soon as it closes.
+
+### Improved
+
+- **Reorganized Settings Pages**: Editor settings are regrouped from five groups into four (Display, Editing, Source Format, Focus Writing) with the most-used first; every page has shorter titles and one-line descriptions in both languages, and path inputs and browse buttons now match the 34 px dropdown height. No setting was removed.
+
+### Fixed
+
+- Fixed single tildes (such as `~1 ms` or `20~60`) being rendered as strikethrough in the editor and in HTML / Word (`.docx`) exports: strikethrough now requires GFM double tildes (`~~text~~`).
+- Fixed the image property bar in tables landing far below the clicked image (often off screen): it now floats right under the selected image, clamped to the editor viewport, and image toolbars no longer paint over the image viewer.
+- Fixed transparent images (such as SVGs) showing a grey drop-shadow backdrop in the image viewer.
+- Fixed the mouse pointer staying a text cursor over the Find / Replace tabs and the empty parts of the Find panel.
+- Removed the highlight background from the top bar Search and More buttons while their panel or menu is open; the Search icon still turns blue while Find is open.
+
 ## [0.4.3] - 2026-12-08
 
 ### Added

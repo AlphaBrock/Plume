@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="Built with Rust and GPUI">
   <img src="https://img.shields.io/badge/installer-~14%20MB-2ea043" alt="Installer size about 14 MB">
-  <img src="https://img.shields.io/badge/version-v0.4.3-6e7781" alt="Version 0.4.3">
+  <img src="https://img.shields.io/badge/version-v0.4.4-6e7781" alt="Version 0.4.4">
 </p>
 
 <p align="center">
@@ -79,7 +79,7 @@ Switch between multiple local workspaces from the Home dashboard (grid/list view
 - [x] Multi-format export with native outlines: HTML sidebar, PDF `/Outlines`, Word `.docx` (OMML)
 - [x] High-load optimizations: lazy tab restore, zero-extra-`stat` tree scan, off-UI-thread I/O
 - [x] Windows installer/uninstaller, Explorer integration, single-instance IPC, and Scheme A hot updates
-- [ ] Uploading image assets to an image hosting service
+- [x] Uploading image assets to an image hosting service
 - [ ] Custom CSS themes and typography presets
 - [ ] Incremental/delta hot-update evolution (Scheme C)
 - [ ] Cross-platform support (macOS / Linux)
@@ -88,7 +88,7 @@ Switch between multiple local workspaces from the Home dashboard (grid/list view
 
 | Platform | Package | Requirements |
 | :--- | :--- | :--- |
-| **Windows** (x64 Installer) | [Plume-Setup-0.4.3-x64.exe](https://github.com/AlphaBrock/Plume/releases/latest) | Windows 10 / 11 or Windows Server 2016+ |
+| **Windows** (x64 Installer) | [Plume-Setup-0.4.4-x64.exe](https://github.com/AlphaBrock/Plume/releases/latest) | Windows 10 / 11 or Windows Server 2016+ |
 | **Windows** (Hot-update Binary) | [Plume.exe + SHA-256](https://github.com/AlphaBrock/Plume/releases/latest) | Used automatically by in-app hot updates |
 
 - Run the installer to set up Plume with optional Explorer context menu (**Open with Plume**) and `.md` file associations; uninstalling never touches your Markdown files.
@@ -173,6 +173,7 @@ Plume/
 
 ## Recent updates
 
+- **0.4.4** (Dec 9): Crisp Mermaid diagrams with a zoomable, pannable canvas and native text labels, an immersive full-screen image viewer, regrouped and trimmed Settings pages, a floating image toolbar in tables, and GFM double-tilde-only strikethrough so `~1 ms` or `20~60` no longer get struck through.
 - **0.4.3** (Dec 8): PicGo image upload and Image settings page, expanded editor settings with proportional `Ctrl+Wheel`/pinch zoom, Source-mode caret/scroll sync and unified Find panel, nested code blocks in list items, large-document fixes (linear-time vendored markdown-rs, chunked parsing, virtualized `[TOC]`, off-UI-thread source typing) cutting the 5 MB parse peak from 1.44 GB to 64 MB, and update checks that avoid GitHub API 403 rate limits.
 - **0.4.2** (Dec 6): Pure-Rust offline `mermaid-svg` and `mathra` engines with ~120x faster Mermaid rendering (`memmap-fonts`), overhauled image loading UX and native lightbox viewer, Typora-style list/sub-content editing, deep GPU/heap memory reclamation and 6s releasable `syntect`, crash-recovery tracking across rename/delete/hot-update, inline Settings Release Notes sub-view, and `vX.Y.Z` GitHub Actions release automation.
 - **0.4.1** (Dec 4): Full HTML block & inline CSS color coverage (`<font>`, `<span style>`, `<dl>`, `<progress>`, `<meter>`, `<ruby>`, inline `<svg>`), `</` HTML closing-tag autocomplete in WYSIWYG and source modes, multi-block `<details>` collapsing, instant external hot-reload with conflict Reload button, unified relative file & `#heading` links, wrapping `<sub>` captions, reduced sidebar/drawer toggle flicker, refactored Release Notes modal, and UTF-8 slicing safety fixes.
