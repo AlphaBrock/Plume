@@ -95,6 +95,15 @@ impl CachedImage {
         (self.width as f32) + 0.5 < self.logical_width
     }
 
+    /// 能否确定这张就是原图尺寸：光栅图解码时没碰到编辑区的宽、高、像素上限，且像素没少解
+    /// （SVG 按 2× 光栅，像素多于逻辑尺寸，也算够用）。看图弹窗据此决定要不要另解原图。
+    pub fn is_original_size(&self) -> bool {
+        let below_caps = self.logical_width < MAX_DECODE_WIDTH as f32 - 0.5
+            && self.logical_height < MAX_DECODE_HEIGHT as f32 - 0.5
+            && (self.logical_width as u64) * (self.logical_height as u64) < MAX_DECODE_PIXELS;
+        !self.is_display_reduced() && (below_caps || self.width as f32 > self.logical_width + 0.5)
+    }
+
     /// 按需将当前图像编码为标准 PNG（仅在复制/粘贴转存时调用）。
     pub fn to_png(&self) -> Result<Vec<u8>, String> {
         let rgba = self.to_rgba()?;
@@ -881,5 +890,5 @@ pub use decode::{
 };
 pub use fetch::{
     ImageLookup, cached_image_is_full, get_cached_image, is_image_loading_or_reloading,
-    load_image_full, lookup_image_or_load, reload_image, resolve_image_source, seed_cached_image,
+    load_image_full, load_image_original, lookup_image_or_load, reload_image, resolve_image_source, seed_cached_image,
 };

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use gpui_kit::{ImageSource, SharedUri};
 
 use crate::media::image_cache::decode::{
-    decode_data_uri, decode_data_uri_max, decode_image_bytes_max, error_placeholder_image,
-    loading_placeholder_image, needs_browser_svg_raster,
+    DecodePermit, data_uri_bytes, decode_data_uri, decode_data_uri_max, decode_image_bytes_max,
+    decode_image_bytes_viewer, error_placeholder_image, loading_placeholder_image, needs_browser_svg_raster,
 };
 use crate::media::image_cache::{
     CacheEntry, CachedImage, MAX_DECODE_WIDTH, SYNC_DATA_URI_MAX_BYTES, cache_key_for,
@@ -218,6 +218,59 @@ pub fn load_image_full(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc<Cac
     load_image_blocking(raw_uri, base_dir)
 }
 
+/// 看图弹窗用的原图：光栅图按原像素尺寸重新解码（超大图收在 4096px / 1200 万像素内），不写回缓存，
+/// 用完由调用方释放；和缓存里那张一样大时直接共用缓存的那张。SVG 沿用 [`load_image_full`]。
+/// 可能读盘或联网，请在后台线程调用。
+pub fn load_image_original(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc<CachedImage>, String> {
+    let norm = normalize_uri(raw_uri);
+    let (bytes, hint) = if norm.starts_with("data:") {
+        let (bytes, mime) = data_uri_bytes(&norm)?;
+        (bytes, Some(mime))
+    } else if is_remote_uri(&norm) {
+        (read_remote_bytes(&norm)?, Some(norm.clone()))
+    } else if let Some(path) = resolve_local_image_path(&norm, base_dir) {
+        (std::fs::read(&path).map_err(|e| e.to_string())?, path.to_str().map(str::to_string))
+    } else {
+        return Err("image not found".to_string());
+    };
+    let decoded = {
+        let _permit = DecodePermit::acquire();
+        decode_image_bytes_viewer(&bytes, hint.as_deref())
+    };
+    drop(bytes);
+    let Some(decoded) = decoded else {
+        return load_image_full(raw_uri, base_dir);
+    };
+    let img = decoded?;
+    if let Some(hit) = get_cached_image(raw_uri, base_dir)
+        && hit.width == img.width
+        && hit.height == img.height
+    {
+        return Ok(hit);
+    }
+    Ok(Arc::new(img))
+}
+
+/// 远程图片字节：先读磁盘缓存，没有再下载并写盘
+fn read_remote_bytes(url: &str) -> Result<Vec<u8>, String> {
+    if let Some(disk_path) = disk_cache_path(url)
+        && let Ok(bytes) = std::fs::read(&disk_path)
+    {
+        return Ok(bytes);
+    }
+    #[cfg(windows)]
+    {
+        let (status, _, bytes) = platform::fetch_url_bytes(url, "GET").map_err(|e| e.to_string())?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status} for {url}"));
+        }
+        write_disk_cache(url, &bytes);
+        Ok(bytes)
+    }
+    #[cfg(not(windows))]
+    Err("remote image fetch requires Windows WinHTTP".to_string())
+}
+
 /// 缓存里的图是否只够屏幕显示（复制前据此决定能否直接用，避免主线程读盘）。
 pub fn cached_image_is_full(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<CachedImage>> {
     get_cached_image(raw_uri, base_dir).filter(|img| !img.is_display_reduced())
@@ -232,7 +285,7 @@ fn decode_bytes_with_svg_upgrade(
     max_width: u32,
 ) -> Result<(CachedImage, Option<Vec<u8>>), String> {
     // 只在后台线程调用（工作线程池、复制/导出的后台任务）：限制同时解码数，下载与读盘不受限
-    let _permit = super::decode::DecodePermit::acquire();
+    let _permit = DecodePermit::acquire();
     if needs_browser_svg_raster(bytes, hint) {
         if let Some(hit) = read_svg_browser_cache(bytes) {
             return Ok((hit, None));
@@ -339,7 +392,7 @@ pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLook
                 return;
             }
             let res = {
-                let _permit = super::decode::DecodePermit::acquire();
+                let _permit = DecodePermit::acquire();
                 decode_data_uri_max(&uri_owned, display_decode_width())
             };
             let mut inserted = false;

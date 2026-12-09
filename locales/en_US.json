@@ -232,6 +232,8 @@
   "image_zoom_fit": "Fit to Window (0)",
   "image_zoom_actual": "Actual Size (1)",
   "image_zoom_reset": "Click to fit window (0)",
+  "image_fullscreen": "Full Screen (F)",
+  "image_exit_fullscreen": "Exit Full Screen (Esc)",
   "image_alt_placeholder": "Alt text",
   "image_url_placeholder": "https://example.com/photo.png",
   "image_dialog_title": "Insert Image from URL",

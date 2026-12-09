@@ -300,6 +300,15 @@ pub struct MarkdownWorkspace {
     last_mermaid_preview: RefCell<HashMap<u64, mermaid_engine::MermaidDiagram>>,
     /// 各 Mermaid 卡片里图表实际可用的宽度（上一帧量出来的）：按它光栅化，图不会再被 GPU 缩放
     mermaid_avail_w: Rc<RefCell<HashMap<u64, f32>>>,
+    /// 图片查看器（覆盖编辑区的浮层），没打开为 None
+    image_viewer: Option<overlays::image_lightbox::ImageViewer>,
+    /// 查看器收起后还要补画的帧数（让显存及时归还）
+    image_viewer_flush_frames: u8,
+    /// 上一帧量到的工作区根节点、编辑卡片、编辑区（侧栏收起时编辑卡片能占的区域）在窗口里的位置，
+    /// 图片查看器的展开 / 收起动画以它们为起止
+    workspace_root_bounds: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
+    editor_panel_bounds: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
+    editor_area_bounds: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     /// 各 Mermaid 卡片的画布状态（缩放、视口中心、上一帧几何）；没有记录 = 显示全图
     mermaid_view: Rc<RefCell<HashMap<u64, types::MermaidView>>>,
     /// 正在拖动平移的 Mermaid 图
@@ -453,6 +462,8 @@ impl Render for MarkdownWorkspace {
         if self.show_home {
             image_cache::release_all_gpu_textures();
         }
+        // 查看器先算：收起动画结束时它会把原图纹理排进释放队列，紧接着这里就能放掉
+        let image_viewer = self.render_image_viewer(window, cx);
         image_cache::drain_dropped_images(window);
         self.sync_placeholders(window, cx);
         if self.doc.dirty
@@ -532,6 +543,7 @@ impl Render for MarkdownWorkspace {
                         let mut handled = false;
                         let _ = ws_scroll.update(cx, |this, cx| {
                             if !this.show_home
+                                && this.image_viewer.is_none()
                                 && this.overlay.command_palette.is_none()
                                 && this.app_menu.is_none()
                             {
@@ -555,6 +567,7 @@ impl Render for MarkdownWorkspace {
                         let mut handled = false;
                         let _ = ws_pinch.update(cx, |this, cx| {
                             if !this.show_home
+                                && this.image_viewer.is_none()
                                 && this.overlay.command_palette.is_none()
                                 && this.app_menu.is_none()
                             {
@@ -620,7 +633,8 @@ impl Render for MarkdownWorkspace {
                 })
                 .child(main_area)
                 .child(self.render_status_bar(pal, cx))
-                .when_some(find_overlay, |d, ov| d.child(ov));
+                .when_some(find_overlay, |d, ov| d.child(ov))
+                .child(measure_bounds(self.editor_panel_bounds.clone()));
 
             // 侧边栏固定占 0 号槽位（收起时宽 0px），确保右侧 `editor_column` 永远保持稳定子节点索引，
             // 避免展开/隐藏瞬间切换 sibling index 导致 GPUI 重建编辑区子元素状态而闪烁。
@@ -679,11 +693,13 @@ impl Render for MarkdownWorkspace {
                 });
 
             h_flex()
+                .relative()
                 .size_full()
                 .min_w_0()
                 .min_h_0()
                 .child(sidebar_slot)
                 .child(editor_column)
+                .child(measure_bounds(self.editor_area_bounds.clone()))
                 .into_any_element()
         };
 
@@ -698,7 +714,7 @@ impl Render for MarkdownWorkspace {
             .on_action(cx.listener(|this, _: &editing::keymap::EditorTab, window, cx| this.on_editor_tab(false, window, cx)))
             .on_action(cx.listener(|this, _: &editing::keymap::EditorShiftTab, window, cx| this.on_editor_tab(true, window, cx)))
             .on_action(cx.listener(|this, _: &InputSearch, window, cx| {
-                if window.has_active_dialog(cx) {
+                if window.has_active_dialog(cx) || this.image_viewer.is_some() {
                     return;
                 }
                 if this.show_home && !this.home.settings_open {
@@ -708,7 +724,7 @@ impl Render for MarkdownWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &InputReplace, window, cx| {
-                if window.has_active_dialog(cx) || this.show_home {
+                if window.has_active_dialog(cx) || this.show_home || this.image_viewer.is_some() {
                     return;
                 }
                 this.open_find_panel(true, window, cx);
@@ -792,7 +808,18 @@ impl Render for MarkdownWorkspace {
                             .when_some(shortcuts_drawer, |d, drawer| d.child(drawer)),
                     ),
             )
+            .child(measure_bounds(self.workspace_root_bounds.clone()))
+            .children(image_viewer)
             .when_some(command_palette_overlay, |d, ov| d.child(ov))
             .children(app_menu_overlay)
     }
+}
+
+/// 铺满父元素、不参与交互的测量层：每帧把父元素在窗口里的位置记下来（父元素需为 relative）
+fn measure_bounds(slot: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>) -> impl IntoElement {
+    gpui_kit::canvas(move |bounds, _, _| slot.set(bounds), |_, _, _, _| {})
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
 }

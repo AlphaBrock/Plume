@@ -355,6 +355,12 @@ pub(super) fn decode_data_uri(uri: &str) -> Result<CachedImage, String> {
 }
 
 pub(super) fn decode_data_uri_max(uri: &str, max_width: u32) -> Result<CachedImage, String> {
+    let (bytes, mime) = data_uri_bytes(uri)?;
+    decode_image_bytes_max(&bytes, Some(&mime), max_width)
+}
+
+/// 取出 data: URI 里的图片字节与 MIME 类型
+pub(super) fn data_uri_bytes(uri: &str) -> Result<(Vec<u8>, String), String> {
     let rest = uri.strip_prefix("data:").ok_or("not a data URI")?;
     let (meta, payload) = rest.split_once(',').ok_or("malformed data URI")?;
     let is_base64 = meta
@@ -366,7 +372,60 @@ pub(super) fn decode_data_uri_max(uri: &str, max_width: u32) -> Result<CachedIma
     } else {
         percent_decode_utf8(payload).into_bytes()
     };
-    decode_image_bytes_max(&bytes, Some(mime), max_width)
+    Ok((bytes, mime.to_string()))
+}
+
+/// 看图弹窗用的原图长边上限与像素上限：一般截图、照片按原尺寸解码；超大图缩到 4096px / 1200 万像素以内
+/// （约 46MB，弹窗关闭即释放），不让一张图吃掉上百 MB。
+pub(super) const VIEWER_MAX_SIDE: u32 = 4096;
+pub(super) const VIEWER_MAX_PIXELS: u64 = 12_000_000;
+
+/// 按看图弹窗的上限计算解码尺寸，`None` 表示按原尺寸解码
+pub(super) fn viewer_decode_dims(width: u32, height: u32) -> Option<(u32, u32)> {
+    let mut scale = 1.0f64;
+    let long = width.max(height);
+    if long > VIEWER_MAX_SIDE {
+        scale = f64::from(VIEWER_MAX_SIDE) / f64::from(long);
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > VIEWER_MAX_PIXELS {
+        scale = scale.min((VIEWER_MAX_PIXELS as f64 / pixels as f64).sqrt());
+    }
+    if scale >= 1.0 {
+        return None;
+    }
+    Some((((f64::from(width) * scale).round() as u32).max(1), ((f64::from(height) * scale).round() as u32).max(1)))
+}
+
+/// 看图弹窗用的光栅图解码：不受编辑区 1600px 上限约束，逻辑尺寸即原图像素尺寸（超过上限时像素缩小、逻辑尺寸不变）。
+/// SVG 返回 `None`，由调用方沿用编辑区的矢量光栅结果。
+pub(super) fn decode_image_bytes_viewer(bytes: &[u8], hint: Option<&str>) -> Option<Result<CachedImage, String>> {
+    if bytes.is_empty() {
+        return Some(Err("empty image data".to_string()));
+    }
+    if looks_like_svg(bytes, hint) {
+        return None;
+    }
+    Some((|| {
+        let mut reader = image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16_384);
+        limits.max_image_height = Some(16_384);
+        limits.max_alloc = Some(192 * 1024 * 1024);
+        reader.limits(limits);
+        let mut dyn_img = reader.decode().map_err(|e| e.to_string())?;
+        let (src_w, src_h) = (dyn_img.width(), dyn_img.height());
+        if let Some((tw, th)) = viewer_decode_dims(src_w, src_h) {
+            dyn_img = dyn_img.thumbnail_exact(tw, th);
+        }
+        let rgba_img = dyn_img.into_rgba8();
+        let (w, h) = (rgba_img.width(), rgba_img.height());
+        let render_image = rgba_vec_to_render_image(rgba_img.into_raw(), w, h)
+            .ok_or_else(|| "RenderImage failed".to_string())?;
+        Ok(CachedImage { render_image, width: w, height: h, logical_width: src_w as f32, logical_height: src_h as f32 })
+    })())
 }
 
 fn render_badge_svg(svg: &str, w: u32, h: u32) -> Arc<RenderImage> {

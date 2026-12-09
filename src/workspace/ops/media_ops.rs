@@ -588,6 +588,7 @@ impl MarkdownWorkspace {
 
     pub(in crate::workspace) fn has_blocking_overlay_state(&self) -> bool {
         self.show_home
+            || self.image_viewer.is_some()
             || self.mode != EditorViewMode::Wysiwyg
             || self.overlay.command_palette.is_some()
             || self.overlay.slash_menu.is_some()

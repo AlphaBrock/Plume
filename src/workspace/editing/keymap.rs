@@ -42,7 +42,8 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
+        // 图片查看器打开时它就是模态的：没被它处理的按键不落到文档上
+        if window.has_active_dialog(cx) || self.image_viewer.is_some() {
             return;
         }
         let key = event.keystroke.key.as_str();
