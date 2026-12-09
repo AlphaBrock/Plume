@@ -677,6 +677,9 @@ impl MarkdownWorkspace {
         );
         let url_for_zoom = img_url_val.clone();
         let alt_for_zoom = img_alt_val.clone();
+        let is_wb_svg = crate::whiteboard::codec::svg_embed::is_excalidraw_svg_uri(&img_url_val);
+        let url_for_wb = img_url_val.clone();
+        let alt_for_wb = img_alt_val.clone();
         let url_for_copy = img_url_val.clone();
         let url_for_reload = img_url_val.clone();
         let md_for_copy = format!("![{img_alt_val}]({img_url_val})");
@@ -746,6 +749,24 @@ impl MarkdownWorkspace {
                         .min_w(px(180.)),
                 )
                 .child(tool_divider(pal))
+                .when(is_wb_svg, |bar| {
+                    bar.child(
+                        Button::new(("btn-img-wb-edit", block_id))
+                            .primary()
+                            .xsmall()
+                            .label(locale.text("wb_edit"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_excalidraw_svg_image_editor(
+                                    img_addr,
+                                    img_piece_idx,
+                                    alt_for_wb.clone(),
+                                    url_for_wb.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
                 .child(
                     tool_icon_btn(
                         ("btn-img-zoom", block_id),

@@ -302,6 +302,8 @@ pub struct MarkdownWorkspace {
     mermaid_avail_w: Rc<RefCell<HashMap<u64, f32>>>,
     /// 图片查看器（覆盖编辑区的浮层），没打开为 None
     image_viewer: Option<overlays::image_lightbox::ImageViewer>,
+    /// 沉浸式白板编辑器会话浮层（打开时按需实例化，关闭即彻底释放位图与显存）
+    whiteboard_editor: Option<Entity<crate::whiteboard::session::WhiteboardSession>>,
     /// 查看器收起后还要补画的帧数（让显存及时归还）
     image_viewer_flush_frames: u8,
     /// 上一帧量到的工作区根节点、编辑卡片、编辑区（侧栏收起时编辑卡片能占的区域）在窗口里的位置，
@@ -714,7 +716,10 @@ impl Render for MarkdownWorkspace {
             .on_action(cx.listener(|this, _: &editing::keymap::EditorTab, window, cx| this.on_editor_tab(false, window, cx)))
             .on_action(cx.listener(|this, _: &editing::keymap::EditorShiftTab, window, cx| this.on_editor_tab(true, window, cx)))
             .on_action(cx.listener(|this, _: &InputSearch, window, cx| {
-                if window.has_active_dialog(cx) || this.image_viewer.is_some() {
+                if window.has_active_dialog(cx)
+                    || this.image_viewer.is_some()
+                    || this.whiteboard_editor.is_some()
+                {
                     return;
                 }
                 if this.show_home && !this.home.settings_open {
@@ -724,7 +729,11 @@ impl Render for MarkdownWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &InputReplace, window, cx| {
-                if window.has_active_dialog(cx) || this.show_home || this.image_viewer.is_some() {
+                if window.has_active_dialog(cx)
+                    || this.show_home
+                    || this.image_viewer.is_some()
+                    || this.whiteboard_editor.is_some()
+                {
                     return;
                 }
                 this.open_find_panel(true, window, cx);
@@ -810,6 +819,7 @@ impl Render for MarkdownWorkspace {
             )
             .child(measure_bounds(self.workspace_root_bounds.clone()))
             .children(image_viewer)
+            .when_some(self.whiteboard_editor.clone(), |d, wb| d.child(wb))
             .when_some(command_palette_overlay, |d, ov| d.child(ov))
             .children(app_menu_overlay)
     }

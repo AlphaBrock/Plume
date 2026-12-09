@@ -632,6 +632,18 @@ fn render_body_and_headings(
             ))
         },
     );
+    // 白板（Excalidraw）：导出为内嵌矢量 SVG，独立 HTML / PDF 离线清晰可读
+    for lang_cls in ["language-excalidraw", "language-whiteboard"] {
+        let open = format!("<pre><code class=\"{lang_cls}\">");
+        body = replace_wrapped(&body, &open, "</code></pre>", |src| {
+            let svg = crate::whiteboard::export_svg_for_document(&unescape_html(src), true)?;
+            diagram += 1;
+            Some(format!(
+                "<figure class=\"mermaid\">{}</figure>",
+                unique_svg_ids(&svg, diagram)
+            ))
+        });
+    }
 
     // 其余带语言标识的代码块：用与编辑器同一套语法高亮着色
     body = highlight_code_blocks(&body, dark);

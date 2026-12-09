@@ -105,6 +105,7 @@ pub(super) enum SlashKind {
     Emoji,
     CodeBlock,
     Mermaid,
+    Whiteboard,
     MathBlock,
     InlineMath,
     Table,
@@ -346,13 +347,20 @@ pub(super) const SLASH_SPECS: &[SlashSpec] = &[
         color: 0x0ea5e9,
         keywords: &["video", "movie", "mp4", "webm", "media", "shipin", "sp", "视频", "本地视频"],
     },
+    // 32：手绘白板（Excalidraw）
+    SlashSpec {
+        kind: SlashKind::Whiteboard,
+        icon: "icons/pen-tool.svg",
+        color: 0x006cca,
+        keywords: &["whiteboard", "excalidraw", "draw", "sketch", "canvas", "baiban", "bb", "huaban", "白板", "画板", "手绘"],
+    },
 ];
 
 /// 空查询时顶部 6 列「基础」图标网格（2 行 × 6 列 = 12 项，整齐紧凑）
 pub(super) const SLASH_GRID_INDICES: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 pub(super) const SLASH_GRID_COLS: usize = 6;
 /// 空查询时下方「常用」彩色列表（表格、高亮块子菜单、表情符号、图片、视频等常用 Markdown 元素）
-pub(super) const SLASH_COMMON_INDICES: &[usize] = &[12, 13, 14, 15, 16, 31, 10, 17, 18, 19, 20, 21, 22, 23, 24];
+pub(super) const SLASH_COMMON_INDICES: &[usize] = &[12, 13, 14, 15, 16, 31, 10, 32, 17, 18, 19, 20, 21, 22, 23, 24];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SlashSub {
@@ -785,7 +793,7 @@ pub(super) fn block_has_async_content(block: &RichBlock) -> bool {
     let text_async = |rt: &RichText| rt.facts().has_async;
     match block {
         RichBlock::MathBlock { .. } => true,
-        RichBlock::CodeBlock { .. } => block.is_mermaid(),
+        RichBlock::CodeBlock { .. } => block.is_mermaid() || block.is_whiteboard(),
         RichBlock::HtmlBlock { html, .. } => {
             contains_ascii_ci(html, "<img")
                 || contains_ascii_ci(html, "<picture")
@@ -807,6 +815,7 @@ pub(super) fn estimate_block_height(block: &RichBlock, line_height: f32) -> f32 
     let has_img = |rt: &RichText| rt.facts().has_image_hint;
     match block {
         RichBlock::CodeBlock { .. } if block.is_mermaid() => 320.0,
+        RichBlock::CodeBlock { .. } if block.is_whiteboard() => 300.0,
         RichBlock::CodeBlock { code, .. } => 58.0 + code.lines().count().max(1) as f32 * 20.0,
         RichBlock::Table { headers, rows, .. } => {
             let mut h = 20.0 + if headers.iter().any(has_img) { 200.0 } else { 41.0 };
@@ -881,7 +890,7 @@ pub(super) fn block_margins(block: &RichBlock) -> (f32, f32) {
         return (8.0, 10.0);
     }
     match block {
-        RichBlock::CodeBlock { .. } if block.is_mermaid() => (8.0, 8.0),
+        RichBlock::CodeBlock { .. } if block.is_mermaid() || block.is_whiteboard() => (8.0, 8.0),
         RichBlock::Toc { .. } => (6.0, 10.0),
         RichBlock::Heading { level: 1, .. } => (22.0, 10.0),
         RichBlock::Heading { level: 2, .. } => (20.0, 8.0),

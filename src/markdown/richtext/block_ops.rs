@@ -788,6 +788,58 @@ impl RichDoc {
         )
     }
 
+    pub fn insert_whiteboard_block(&mut self, index: usize, code: String) -> usize {
+        let id = self.alloc_id();
+        self.insert_block_at_or_after(
+            index,
+            RichBlock::CodeBlock {
+                id,
+                lang: "excalidraw".into(),
+                code,
+            },
+        )
+    }
+
+    /// 一次性更新指定代码块内容并记入单条撤销记录（用于白板会话完成写回）。
+    pub fn update_code_block_by_id(&mut self, target_id: u64, new_code: String) -> bool {
+        let Some(pos) = self
+            .blocks
+            .iter()
+            .position(|b| matches!(b, RichBlock::CodeBlock { id, .. } if *id == target_id))
+        else {
+            return false;
+        };
+        if let RichBlock::CodeBlock { code, .. } = &self.blocks[pos]
+            && *code == new_code
+        {
+            return false;
+        }
+        self.push_undo();
+        if let RichBlock::CodeBlock { code, .. } = &mut self.blocks[pos] {
+            *code = new_code;
+        }
+        self.dirty = true;
+        self.bump_revision();
+        true
+    }
+
+    /// 将指定白板代码块替换为图片段落（例如一键上传 PicGo 转为 `![白板](https://.../xxx.excalidraw.svg)`）。
+    pub fn replace_block_with_image_paragraph(&mut self, target_id: u64, alt: &str, url: &str) -> bool {
+        let Some(pos) = self.blocks.iter().position(|b| b.id() == target_id) else {
+            return false;
+        };
+        let md = format!("![{alt}]({url})");
+        self.push_undo();
+        let new_id = self.alloc_id();
+        self.blocks[pos] = RichBlock::Paragraph {
+            id: new_id,
+            content: RichText::from_markdown(&md),
+        };
+        self.dirty = true;
+        self.bump_revision();
+        true
+    }
+
     pub fn set_heading_level(&mut self, index: usize, level: u8) {
         let Some(block) = self.blocks.get(index).cloned() else {
             return;

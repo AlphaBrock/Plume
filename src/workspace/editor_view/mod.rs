@@ -4,6 +4,7 @@ mod block_chrome;
 mod block_controls;
 mod html_card;
 mod media_cards;
+mod whiteboard_card;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -414,6 +415,12 @@ impl MarkdownWorkspace {
                 let est_w = (if view_w > 1.0 { view_w.min(col_max_w_f32) } else { col_max_w_f32 })
                     - 14.0 - 56.0 - 46.0 - 30.0;
                 self.render_mermaid_card(block_id, code, pal, dark, locale, window.scale_factor(), est_w, cx)
+            } else if let RichBlock::CodeBlock { code, .. } = block
+                && block.is_whiteboard()
+            {
+                let est_w = (if view_w > 1.0 { view_w.min(col_max_w_f32) } else { col_max_w_f32 })
+                    - 14.0 - 56.0 - 46.0 - 30.0;
+                self.render_whiteboard_card(block_id, code, pal, dark, locale, window.scale_factor(), est_w, cx)
             } else if let RichBlock::Toc { .. } = block {
                 // 目录卡片只画视口上下各一屏内的条目（相对卡片顶部的区间）；不虚拟化时整张画出
                 let toc_window = virtual_on.then(|| {
@@ -429,6 +436,7 @@ impl MarkdownWorkspace {
                 };
                 let is_folded_code = matches!(block, RichBlock::CodeBlock { .. })
                     && !block.is_mermaid()
+                    && !block.is_whiteboard()
                     && self.collapsed_code_blocks.contains(&block_id);
                 if is_folded_code {
                     div().into_any_element()

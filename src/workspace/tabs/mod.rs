@@ -472,6 +472,7 @@ impl MarkdownWorkspace {
     }
 
     fn switch_tab_with_focus(&mut self, ix: usize, focus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_whiteboard_editor_if_open(window, cx);
         if ix >= self.tabs.len() {
             return;
         }
@@ -677,12 +678,14 @@ impl MarkdownWorkspace {
         if clear_all {
             image_cache::clear_memory_cache();
             mermaid_engine::clear_memory_caches();
+            crate::media::whiteboard_engine::clear_memory_caches();
             video_player::clear_memory_cache();
             crate::markdown::highlight::clear_cache();
             crate::markdown::highlight::release_engine();
         } else {
             let mut keep_keys = HashSet::new();
             let mut any_mermaid_or_math = false;
+            let mut any_whiteboard = false;
             let mut any_video = false;
             let mut any_code_highlight = self.mode != EditorViewMode::Wysiwyg;
             for ix in 0..self.tabs.len() {
@@ -700,6 +703,7 @@ impl MarkdownWorkspace {
                     base_dir,
                     &mut keep_keys,
                     &mut any_mermaid_or_math,
+                    &mut any_whiteboard,
                     &mut any_video,
                     &mut any_code_highlight,
                 );
@@ -707,6 +711,9 @@ impl MarkdownWorkspace {
             image_cache::prune_memory_cache_keeping(&keep_keys);
             if !any_mermaid_or_math {
                 mermaid_engine::clear_memory_caches();
+            }
+            if !any_whiteboard {
+                crate::media::whiteboard_engine::clear_memory_caches();
             }
             if !any_video {
                 video_player::clear_memory_cache();
@@ -1406,6 +1413,7 @@ fn collect_doc_media_refs(
     base_dir: Option<&Path>,
     keep_keys: &mut HashSet<String>,
     any_mermaid_or_math: &mut bool,
+    any_whiteboard: &mut bool,
     any_video: &mut bool,
     any_code_highlight: &mut bool,
 ) {
@@ -1421,6 +1429,9 @@ fn collect_doc_media_refs(
         match block {
             RichBlock::CodeBlock { lang, .. } if lang.trim().eq_ignore_ascii_case("mermaid") => {
                 *any_mermaid_or_math = true;
+            }
+            RichBlock::CodeBlock { .. } if block.is_whiteboard() => {
+                *any_whiteboard = true;
             }
             RichBlock::CodeBlock { .. }
             | RichBlock::Frontmatter { .. }
@@ -1554,7 +1565,8 @@ See ![logo](img/logo.png) here.
             Some(PathBuf::from("C:/sample/doc.md")),
         );
         let (mut keep, mut math, mut video, mut code) = (HashSet::new(), false, false, false);
-        collect_doc_media_refs(&doc, Some(Path::new("C:/sample")), &mut keep, &mut math, &mut video, &mut code);
+        let mut wb = false;
+        collect_doc_media_refs(&doc, Some(Path::new("C:/sample")), &mut keep, &mut math, &mut wb, &mut video, &mut code);
         assert_eq!(keep.len(), 1, "the image paragraph is still collected");
         let mut views: Vec<bool> = doc
             .blocks

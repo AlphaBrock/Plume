@@ -6,3 +6,4 @@ pub(in crate::workspace) mod media_ops;
 pub(in crate::workspace) mod scroll;
 pub(in crate::workspace) mod table_ui;
 pub(in crate::workspace) mod tree_ops;
+pub(in crate::workspace) mod whiteboard_ops;

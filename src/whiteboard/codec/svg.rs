@@ -1,0 +1,304 @@
+//! 导出 SVG。路径和画面用的是同一份（rough.rs），图片嵌在文件里。
+//! 文字先写成 <text>，存文件前再由 outlined 换成路径，这样没装手写体的电脑上看到的也是手写体。
+
+use std::fmt::Write;
+
+use tiny_skia::{Path, PathSegment};
+
+use crate::whiteboard::core::layout::{self, Measure};
+use crate::whiteboard::core::model::{Color, Element, Font, Kind, vec2};
+use crate::whiteboard::render::picture;
+use crate::whiteboard::platform;
+use crate::whiteboard::render::{CANVAS_BACKGROUND, export_area};
+use crate::whiteboard::render::rough::{self, Op};
+
+/// 笔画的圆头圆角和画面一致
+const STROKE_ATTRIBUTES: &str = r#"fill="none" stroke-linecap="round" stroke-linejoin="round""#;
+/// 便签上的日期比正文淡，和画面一致
+const DATE_OPACITY: &str = "0.55";
+
+/// 手写体在前，没有它时退回界面字体。
+/// 连线文字遮罩比线和文字合起来的范围再大一圈，线的粗细和箭头不会被切掉
+const LABEL_MASK_MARGIN: f32 = 40.;
+
+fn family(font: Font) -> String {
+    match font {
+        Font::Hand => format!("{}, {}", platform::HAND_FONT, platform::UI_FONT),
+        Font::Normal => platform::UI_FONT.to_string(),
+    }
+}
+
+fn number(value: f32) -> String {
+    // 两位小数足够，文件能小不少
+    let text = format!("{value:.2}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() || text == "-0" { "0".into() } else { text.into() }
+}
+
+pub fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+fn path_data(path: &Path) -> String {
+    let mut data = String::new();
+    for segment in path.segments() {
+        let _ = match segment {
+            PathSegment::MoveTo(point) => write!(data, "M{} {}", number(point.x), number(point.y)),
+            PathSegment::LineTo(point) => write!(data, "L{} {}", number(point.x), number(point.y)),
+            PathSegment::QuadTo(control, point) => {
+                write!(data, "Q{} {} {} {}", number(control.x), number(control.y), number(point.x), number(point.y))
+            }
+            PathSegment::CubicTo(first, second, point) => write!(
+                data,
+                "C{} {} {} {} {} {}",
+                number(first.x),
+                number(first.y),
+                number(second.x),
+                number(second.y),
+                number(point.x),
+                number(point.y)
+            ),
+            PathSegment::Close => write!(data, "Z"),
+        };
+    }
+    data
+}
+
+fn element_markup(element: &Element, measure: Measure, output: &mut String) {
+    let bounds = element.bounds();
+    let pivot = bounds.center() - vec2(element.x, element.y);
+    let mut transform = format!("translate({} {})", number(element.x), number(element.y));
+    if element.angle != 0. {
+        let _ = write!(transform, " rotate({} {} {})", number(element.angle.to_degrees()), number(pivot.x), number(pivot.y));
+    }
+    let _ = write!(output, r#"<g transform="{transform}""#);
+    if element.style.opacity < 100 {
+        let _ = write!(output, r#" opacity="{}""#, number(element.style.opacity as f32 / 100.));
+    }
+    output.push('>');
+    // 连线上写了字：线在字那里断开，用遮罩把那一块挖掉
+    let labelled = element.kind.is_linear() && !element.text.is_empty();
+    if labelled {
+        let area = layout::label_box(element, &layout::layout(element, measure), measure);
+        let around = bounds.union(area).expanded(LABEL_MASK_MARGIN);
+        let local = |x: f32, y: f32| (number(x - element.x), number(y - element.y));
+        let ((ax, ay), (lx, ly)) = (local(around.x, around.y), local(area.x, area.y));
+        let id = escape(&element.id);
+        let _ = write!(
+            output,
+            r#"<mask id="label-{id}" maskUnits="userSpaceOnUse"><rect x="{ax}" y="{ay}" width="{}" height="{}" fill="white"/><rect x="{lx}" y="{ly}" width="{}" height="{}" fill="black"/></mask><g mask="url(#label-{id})">"#,
+            number(around.w),
+            number(around.h),
+            number(area.w),
+            number(area.h)
+        );
+    }
+    for op in rough::ops(element) {
+        let _ = match op {
+            Op::Fill { path, color, alpha } => {
+                let opacity = if alpha < 1. { format!(r#" fill-opacity="{}""#, number(alpha)) } else { String::new() };
+                write!(output, r#"<path d="{}" fill="{}"{opacity}/>"#, path_data(&path), color.hex())
+            }
+            Op::Stroke { path, color, width, dash } => {
+                let dash = dash.map_or(String::new(), |(on, off)| {
+                    format!(r#" stroke-dasharray="{} {}""#, number(on), number(off))
+                });
+                write!(
+                    output,
+                    r#"<path d="{}" stroke="{}" stroke-width="{}"{dash} {STROKE_ATTRIBUTES}/>"#,
+                    path_data(&path),
+                    color.hex(),
+                    number(width)
+                )
+            }
+        };
+    }
+    if labelled {
+        output.push_str("</g>");
+    }
+    if let (Kind::Image, Some(picture)) = (element.kind, &element.picture) {
+        let _ = write!(
+            output,
+            r#"<image width="{}" height="{}" preserveAspectRatio="none" href="{}"/>"#,
+            number(element.width),
+            number(element.height),
+            picture::data_url(picture)
+        );
+    }
+    // 评论的内容在卡片里，卡片不进导出的图
+    if !element.text.is_empty() && !matches!(element.kind, Kind::Image | Kind::Comment) {
+        let layout = layout::layout(element, measure);
+        let _ = write!(
+            output,
+            r#"<text font-family="{}, sans-serif" font-size="{}" fill="{}" dominant-baseline="central" xml:space="preserve">"#,
+            family(layout.font),
+            number(layout.font_size),
+            layout.color.hex()
+        );
+        for line in &layout.lines {
+            let content = element.text[line.range.clone()].trim_end();
+            if content.is_empty() {
+                continue;
+            }
+            let _ = write!(
+                output,
+                r#"<tspan x="{}" y="{}">{}</tspan>"#,
+                number(line.origin.x),
+                number(line.origin.y + layout.line_height / 2.),
+                escape(content)
+            );
+        }
+        output.push_str("</text>");
+    }
+    if let (Kind::Sticky, Some(origin)) = (element.kind, layout::date_origin(element, measure)) {
+        let font = element.style.font;
+        let height = measure(&element.date, layout::DATE_SIZE, font).1;
+        let _ = write!(
+            output,
+            r#"<text font-family="{}, sans-serif" font-size="{}" fill="{}" fill-opacity="{DATE_OPACITY}" dominant-baseline="central" x="{}" y="{}">{}</text>"#,
+            family(font),
+            number(layout::DATE_SIZE),
+            element.style.stroke.hex(),
+            number(origin.x),
+            number(origin.y + height / 2.),
+            escape(&element.date)
+        );
+    }
+    output.push_str("</g>");
+}
+
+/// 把 SVG 里的文字换成路径。手写体只在这个程序里有，不换的话别的电脑上会显示成系统字体。
+/// 解析不了时原样返回。
+pub fn outlined(svg: &str) -> String {
+    match picture::parse_svg(svg.as_bytes()) {
+        Some(tree) => tree.to_string(&resvg::usvg::WriteOptions::default()),
+        None => svg.to_string(),
+    }
+}
+
+/// 画布为空时返回 None。background 为 false 时没有底色。
+pub fn export(elements: &[&Element], measure: Measure, background: bool) -> Option<String> {
+    let area = export_area(elements)?;
+    let mut output = String::new();
+    let _ = write!(
+        output,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="{} {} {} {}">"#,
+        number(area.w),
+        number(area.h),
+        number(area.x),
+        number(area.y),
+        number(area.w),
+        number(area.h)
+    );
+    if background {
+        let Color(r, g, b) = CANVAS_BACKGROUND;
+        let _ = write!(
+            output,
+            r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{}"/>"#,
+            number(area.x),
+            number(area.y),
+            number(area.w),
+            number(area.h),
+            Color(r, g, b).hex()
+        );
+    }
+    for element in elements {
+        element_markup(element, measure, &mut output);
+    }
+    output.push_str("</svg>");
+    Some(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::whiteboard::core::layout::tests::measure;
+    use crate::whiteboard::core::model::tests::element;
+    use crate::whiteboard::core::model::{FillStyle, StrokeStyle};
+
+    #[test]
+    fn numbers_are_short() {
+        assert_eq!(number(12.), "12");
+        assert_eq!(number(0.5), "0.5");
+        assert_eq!(number(-0.001), "0");
+        assert_eq!(number(3.14159), "3.14");
+    }
+
+    #[test]
+    fn empty_board_has_nothing_to_export() {
+        assert!(export(&[], measure, true).is_none());
+    }
+
+    #[test]
+    fn shapes_become_paths_inside_the_view_box() {
+        let mut rect = element(Kind::Rectangle, 100., 50., 80., 40.);
+        rect.style.roughness = 0;
+        rect.style.round = false;
+        rect.style.background = Some(Color(0xa5, 0xd8, 0xff));
+        rect.style.fill = FillStyle::Solid;
+        rect.style.stroke_style = StrokeStyle::Dashed;
+        rect.style.opacity = 50;
+        rect.angle = std::f32::consts::FRAC_PI_2;
+        let svg = export(&[&rect], measure, true).unwrap();
+        assert!(svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg" width="76" height="116""#), "{svg}");
+        assert!(svg.contains(r##"fill="#ffffff""##));
+        assert!(svg.contains(r#"transform="translate(100 50) rotate(90 40 20)" opacity="0.5""#), "{svg}");
+        assert!(svg.contains(r##"fill="#a5d8ff""##) && svg.contains("stroke-dasharray"));
+        // 结果是合法的 SVG，能重新读回来
+        assert_eq!(picture::svg_size(svg.as_bytes()), Some((76., 116.)));
+        assert!(!export(&[&rect], measure, false).unwrap().contains("<rect"));
+    }
+
+    #[test]
+    fn text_is_escaped_and_split_into_lines() {
+        let mut text = element(Kind::Text, 0., 0., 100., 50.);
+        text.text = "a < b\n第二行 & \"引号\"".into();
+        let svg = export(&[&text], measure, false).unwrap();
+        assert!(svg.contains(">a &lt; b</tspan>"), "{svg}");
+        assert!(svg.contains("第二行 &amp; &quot;引号&quot;</tspan>"));
+        assert_eq!(svg.matches("<tspan").count(), 2);
+        assert!(picture::parse_svg(svg.as_bytes()).is_some());
+    }
+
+    #[test]
+    fn sticky_date_is_written_and_comments_keep_their_text_out() {
+        let mut note = element(Kind::Sticky, 0., 0., 200., 200.);
+        note.date = "2026-11-11".into();
+        let svg = export(&[&note], measure, false).unwrap();
+        assert!(svg.contains(">2026-11-11</text>"), "{svg}");
+        let mut comment = element(Kind::Comment, 0., 0., 28., 28.);
+        comment.text = "只给看画布的人".into();
+        assert!(!export(&[&comment], measure, false).unwrap().contains("<text"));
+    }
+
+    #[test]
+    fn outlined_text_no_longer_needs_the_font() {
+        let mut text = element(Kind::Text, 0., 0., 100., 50.);
+        text.text = "手写 Abc".into();
+        let svg = export(&[&text], measure, true).unwrap();
+        let outlined = outlined(&svg);
+        assert!(svg.contains("<text") && !outlined.contains("<text"), "{outlined}");
+        assert!(outlined.contains("<path"));
+        assert_eq!(picture::svg_size(outlined.as_bytes()), picture::svg_size(svg.as_bytes()));
+        // 不是 SVG 的内容原样返回
+        assert_eq!(super::outlined("not svg"), "not svg");
+    }
+
+    #[test]
+    fn pictures_are_embedded() {
+        let mut image = element(Kind::Image, 0., 0., 40., 20.);
+        image.picture = picture::from_data_url("p", "data:image/svg+xml;base64,PHN2Zy8+");
+        let svg = export(&[&image], measure, false).unwrap();
+        assert!(svg.contains(r#"href="data:image/svg+xml;base64,PHN2Zy8+""#));
+    }
+}

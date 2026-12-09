@@ -9,6 +9,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod whiteboard;
 mod workspace;
 
 use std::borrow::Cow;

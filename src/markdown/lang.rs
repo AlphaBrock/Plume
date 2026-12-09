@@ -62,6 +62,7 @@ pub const LANGS: &[LangSpec] = &[
     lang_entry!("scss", "scss", "SC", 0xcf649a, &["sass", "less"]),
     lang_entry!("markdown", "markdown", "MD", 0x475569, &["md"]),
     lang_entry!("mermaid", "mermaid", "MM", 0xec4899, &["mmd", "diagram", "flowchart"]),
+    lang_entry!("excalidraw", "excalidraw", "WB", 0x006cca, &["whiteboard", "draw", "sketch"]),
     lang_entry!("dockerfile", "dockerfile", "DK", 0x0db7ed, &["docker"]),
     lang_entry!("makefile", "makefile", "MK", 0x64748b, &["make", "mk"]),
     lang_entry!("cmake", "cmake", "CM", 0x064f8c, &[]),

@@ -34,6 +34,10 @@ pub(in crate::workspace) struct HomeSettingsState {
     /// 图像设置页的 PicGo 验证状态与请求版本号（迟到的验证结果凭它丢弃）
     pub(in crate::workspace) picgo_verify_state: PicGoVerifyState,
     pub(in crate::workspace) picgo_verify_epoch: u64,
+    /// 白板手写字体（小赖字体）下载状态、进度百分比与最近错误
+    pub(in crate::workspace) wb_font_downloading: bool,
+    pub(in crate::workspace) wb_font_download_pct: u8,
+    pub(in crate::workspace) wb_font_error: Option<String>,
 }
 
 impl HomeSettingsState {
@@ -56,6 +60,9 @@ impl HomeSettingsState {
             update_check: UpdateCheckState::Idle,
             picgo_verify_state: PicGoVerifyState::Idle,
             picgo_verify_epoch: 0,
+            wb_font_downloading: false,
+            wb_font_download_pct: 0,
+            wb_font_error: None,
         }
     }
 

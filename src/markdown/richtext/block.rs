@@ -441,6 +441,15 @@ impl RichBlock {
         matches!(self, Self::CodeBlock { lang, .. } if code_lang(lang).eq_ignore_ascii_case("mermaid"))
     }
 
+    pub fn is_whiteboard(&self) -> bool {
+        matches!(
+            self,
+            Self::CodeBlock { lang, .. }
+                if code_lang(lang).eq_ignore_ascii_case("excalidraw")
+                    || code_lang(lang).eq_ignore_ascii_case("whiteboard")
+        )
+    }
+
     /// 若当前块为 `<video ...>` HTML 块或独立 `<video ...></video>` 段落，返回解析出的视频源地址。
     /// （CommonMark 规范中单行 `<video ...></video>` 会归为段落内联 HTML，多行 `<video>\n<source ...>\n</video>` 归为 HTML 块，两者均完整兼容）
     /// 采用零分配前缀/后缀检查，避免每帧虚拟化遍历对全文档所有段落分配小写副本。
@@ -797,8 +806,8 @@ impl RichBlock {
                 content.to_gpui_paragraph_with_images(key, false, *checked, image_base_dir, zoom),
             )),
             Self::CodeBlock { lang, code, .. } => {
-                if self.is_mermaid() {
-                    // Mermaid 由工作区渲染为实时矢量图表 + 可折叠源码抽屉
+                if self.is_mermaid() || self.is_whiteboard() {
+                    // Mermaid 与白板由工作区渲染为实时卡片与交互编辑器
                     return None;
                 }
                 // 信息串 `rust title="x"` 只拿第一个词做语言

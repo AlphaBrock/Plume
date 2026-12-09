@@ -517,6 +517,7 @@ impl MarkdownWorkspace {
         let mut dirs = Vec::new();
         let mut images = Vec::new();
         let mut videos = Vec::new();
+        let mut whiteboards = Vec::new();
         let mut md_files = Vec::new();
         for p in paths.paths() {
             if p.is_dir() {
@@ -533,7 +534,9 @@ impl MarkdownWorkspace {
             let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
-            if crate::markdown::richtext::is_image_extension(ext) {
+            if ext.eq_ignore_ascii_case("excalidraw") {
+                whiteboards.push(p.clone());
+            } else if crate::markdown::richtext::is_image_extension(ext) {
                 images.push(p.clone());
             } else if crate::markdown::richtext::is_video_extension(ext) {
                 videos.push(p.clone());
@@ -542,6 +545,11 @@ impl MarkdownWorkspace {
         let locale = Self::locale(cx);
         if let Some(dir) = dirs.into_iter().next() {
             self.switch_workspace(dir, cx);
+        }
+        if !self.show_home && !whiteboards.is_empty() {
+            for p in whiteboards {
+                self.import_excalidraw_file_into_doc(p, window, cx);
+            }
         }
         if !self.show_home && (!images.is_empty() || !videos.is_empty()) {
             let img_count = images.len();
