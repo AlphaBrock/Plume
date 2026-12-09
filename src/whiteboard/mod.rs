@@ -6,8 +6,6 @@
 //! - `platform.rs`：Windows GDI 测量池、按需外置手写字体加载与门控 `WndProc`
 //! - `session/`：会话级沉浸式 GPUI 编辑器浮层（打开创建，关闭彻底释放）
 
-#![allow(dead_code)]
-
 pub mod codec;
 pub mod core;
 pub mod error;
@@ -18,19 +16,7 @@ pub mod session;
 
 pub use error::WbError;
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::Hasher;
-
 use core::model::Element;
-
-/// 计算白板全部元素的内容指纹（用于判断保存前后是否实际修改、缓存键等）。
-pub fn elements_fingerprint(elements: &[Element]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for element in elements {
-        element.hash_all(&mut hasher);
-    }
-    hasher.finish()
-}
 
 /// 空画布的标准紧凑 Excalidraw v2 JSON。
 pub fn empty_board_json() -> String {
@@ -159,5 +145,38 @@ mod integration_tests {
         let with_empty_wb = crate::export::docx::render_docx("Empty", &md, None).unwrap();
         // 解压对比 word/document.xml：空白板不应生成任何代码块或原始 JSON
         assert_eq!(with_empty_wb.len(), baseline_docx.len());
+    }
+
+    #[test]
+    fn embedded_scene_svg_inverts_for_dark_mode_display_only() {
+        let rect = model::tests::element(Kind::Rectangle, 10., 10., 120., 60.);
+        let svg_str = codec::svg_embed::export_excalidraw_svg(
+            std::slice::from_ref(&rect),
+            render::measure,
+            true,
+            false,
+        )
+        .unwrap();
+        crate::media::image_cache::set_dark_mode(false);
+        let (light_img, _, _) =
+            crate::media::image_cache::rasterize_svg_bytes_for_display(svg_str.as_bytes(), 400.0, 1.0)
+                .unwrap();
+        assert!(light_img.has_embedded_scene);
+        let light_corner = &light_img.render_image.as_bytes(0).unwrap()[..4];
+        assert!(light_corner[0] > 240 && light_corner[1] > 240 && light_corner[2] > 240);
+
+        crate::media::image_cache::set_dark_mode(true);
+        let (dark_img, _, _) =
+            crate::media::image_cache::rasterize_svg_bytes_for_display(svg_str.as_bytes(), 400.0, 1.0)
+                .unwrap();
+        let dark_corner = &dark_img.render_image.as_bytes(0).unwrap()[..4];
+        assert!(dark_corner[0] < 32 && dark_corner[1] < 32 && dark_corner[2] < 32);
+
+        // 导出用的 rasterize_svg_bytes 不受深色模式影响
+        let (export_img, _, _) =
+            crate::media::image_cache::rasterize_svg_bytes(svg_str.as_bytes(), 400.0, 1.0).unwrap();
+        let export_corner = &export_img.render_image.as_bytes(0).unwrap()[..4];
+        assert!(export_corner[0] > 240 && export_corner[1] > 240 && export_corner[2] > 240);
+        crate::media::image_cache::set_dark_mode(false);
     }
 }

@@ -2,11 +2,10 @@
 //! 复用 Plume 的 `image_cache::system_fontdb()`（共享只读 mmap），不维护第二份系统字体库；
 //! 贴入超大位图时按最长边 1600px 温和瘦身，防止内联 Markdown 或 `.excalidraw.svg` 过度膨胀。
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::sync::Arc;
 
+use image::codecs::jpeg::JpegEncoder;
 use resvg::usvg;
 use tiny_skia::{Pixmap, Transform};
 
@@ -18,11 +17,12 @@ const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 
 /// 再大的图片不收：整张图要存进白板数据里
 const MAX_BYTES: usize = 20 * 1024 * 1024;
-/// 贴入白板的位图若超过此边长且体积较大，等比缩放到此边长以控制跨设备分享体积
+/// 贴入白板的位图长边统一限制在 1600px 以内，控制跨设备分享体积与解码峰值内存
 const EMBED_MAX_EDGE: u32 = 1600;
-const EMBED_SHRINK_THRESHOLD: usize = 256 * 1024;
+const EMBED_JPEG_QUALITY: u8 = 85;
 
 /// 把一个图片文件的内容变成画布上能用的图片，连同它本来的宽高。认 PNG、JPEG、WebP 和 SVG。
+/// 位图超过 1600px 时等比缩放（保留透明通道为 PNG，不透明按更小格式编码），并按内容 SHA-256 哈希去重。
 pub fn from_bytes(data: Vec<u8>) -> Option<(Picture, (f32, f32))> {
     if data.is_empty() || data.len() > MAX_BYTES {
         return None;
@@ -37,12 +37,9 @@ pub fn from_bytes(data: Vec<u8>) -> Option<(Picture, (f32, f32))> {
     } else {
         SVG_MIME
     };
-    let mut hasher = DefaultHasher::new();
-    data.hash(&mut hasher);
-    let first = hasher.finish();
-    data.len().hash(&mut hasher);
+    let digest = crate::platform::updater::sha256_hex(&data);
     let picture = Picture {
-        id: format!("{first:016x}{:016x}", hasher.finish()),
+        id: digest[..32].to_string(),
         mime: mime.into(),
         data: Arc::new(data),
     };
@@ -51,9 +48,6 @@ pub fn from_bytes(data: Vec<u8>) -> Option<(Picture, (f32, f32))> {
 }
 
 fn maybe_shrink_raster(data: Vec<u8>) -> Vec<u8> {
-    if data.len() <= EMBED_SHRINK_THRESHOLD {
-        return data;
-    }
     let is_raster = data.starts_with(b"\x89PNG")
         || data.starts_with(&[0xff, 0xd8])
         || (data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP");
@@ -73,16 +67,35 @@ fn maybe_shrink_raster(data: Vec<u8>) -> Vec<u8> {
         return data;
     };
     let resized = img.resize(EMBED_MAX_EDGE, EMBED_MAX_EDGE, image::imageops::FilterType::Triangle);
-    let mut out = Vec::new();
-    let format = if data.starts_with(&[0xff, 0xd8]) {
-        image::ImageFormat::Jpeg
-    } else {
-        image::ImageFormat::Png
-    };
-    if resized.write_to(&mut Cursor::new(&mut out), format).is_ok() && out.len() < data.len() {
-        out
-    } else {
-        data
+    let has_transparency = resized.color().has_alpha()
+        && resized.to_rgba8().pixels().any(|p| p[3] < 255);
+    if has_transparency {
+        let mut png = Vec::new();
+        if resized.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).is_ok() {
+            return png;
+        }
+        return data;
+    }
+    let rgb = resized.to_rgb8();
+    let mut jpg = Vec::new();
+    let jpg_ok = JpegEncoder::new_with_quality(&mut jpg, EMBED_JPEG_QUALITY)
+        .encode_image(&rgb)
+        .is_ok();
+    let mut png = Vec::new();
+    let png_ok = resized
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .is_ok();
+    match (jpg_ok, png_ok) {
+        (true, true) => {
+            if jpg.len() <= png.len() {
+                jpg
+            } else {
+                png
+            }
+        }
+        (true, false) => jpg,
+        (false, true) => png,
+        (false, false) => data,
     }
 }
 
@@ -151,7 +164,13 @@ pub fn rasterize(picture: &Picture, width: u32, height: u32) -> Option<Pixmap> {
     }
     let decoded = image::load_from_memory(&picture.data).ok()?.into_rgba8();
     let mut pixmap = Pixmap::new(decoded.width().max(1), decoded.height().max(1))?;
-    for (target, source) in pixmap.data_mut().chunks_exact_mut(4).zip(decoded.chunks_exact(4)) {
+    for (target, source) in pixmap
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(decoded.as_chunks::<4>().0)
+    {
         let alpha = source[3] as u32;
         let scaled = |value: u8| (value as u32 * alpha / 255) as u8;
         target.copy_from_slice(&[scaled(source[0]), scaled(source[1]), scaled(source[2]), source[3]]);
@@ -220,4 +239,23 @@ pub fn from_data_url(id: &str, url: &str) -> Option<Picture> {
         mime: mime.to_string(),
         data: Arc::new(decode_base64(body)?),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_transparent_png_resizes_to_1600_preserving_png_and_deduplicates() {
+        let mut rgba = image::RgbaImage::from_pixel(2000, 1000, image::Rgba([20, 120, 220, 128]));
+        rgba.put_pixel(0, 0, image::Rgba([255, 0, 0, 0]));
+        let mut raw = Vec::new();
+        rgba.write_to(&mut Cursor::new(&mut raw), image::ImageFormat::Png)
+            .unwrap();
+        let (p1, (w, h)) = from_bytes(raw.clone()).unwrap();
+        let (p2, _) = from_bytes(raw).unwrap();
+        assert_eq!(p1.mime, "image/png");
+        assert!((w - 1600.).abs() < 1. && (h - 800.).abs() < 1.);
+        assert_eq!(p1.id, p2.id);
+    }
 }

@@ -112,6 +112,7 @@ impl MarkdownWorkspace {
         image_cache::begin_render_frame();
         // 光栅图按当前缩放后的正文列最大宽 × 屏幕缩放解码，放大时图片依然锐利清晰
         image_cache::set_display_column(col_max_w_f32, window.scale_factor());
+        image_cache::set_dark_mode(dark);
         mermaid_engine::drain_svg_raster_queue(cx);
         let total = self.doc.blocks.len();
         // 识别跨块 `<details><summary>...</summary> ... </details>` 折叠组（不改底层 RichDoc，100% 无损往返）

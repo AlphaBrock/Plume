@@ -300,6 +300,8 @@ pub struct MarkdownWorkspace {
     last_mermaid_preview: RefCell<HashMap<u64, mermaid_engine::MermaidDiagram>>,
     /// 各 Mermaid 卡片里图表实际可用的宽度（上一帧量出来的）：按它光栅化，图不会再被 GPU 缩放
     mermaid_avail_w: Rc<RefCell<HashMap<u64, f32>>>,
+    /// 白板阅读态卡片的源码哈希缓存：`block_id -> (doc.revision, dark, font_epoch, src_key)`，避免滚动时每帧重算 JSON 哈希
+    whiteboard_src_keys: RefCell<HashMap<u64, (u64, bool, u64, u64)>>,
     /// 图片查看器（覆盖编辑区的浮层），没打开为 None
     image_viewer: Option<overlays::image_lightbox::ImageViewer>,
     /// 沉浸式白板编辑器会话浮层（打开时按需实例化，关闭即彻底释放位图与显存）
@@ -496,147 +498,169 @@ impl Render for MarkdownWorkspace {
         let workspace_body: AnyElement = if self.show_home {
             self.render_home_page(pal, window, cx)
         } else {
-            let main_area: AnyElement = match self.mode {
-                EditorViewMode::SourceCode => div()
+            let wb_open = self.whiteboard_editor.is_some();
+            // 白板编辑浮层打开时跳过正文/源码块树与查找/缩放捕获层渲染，保留同尺寸占位与滚动/测量节点
+            let editor_column = if wb_open {
+                v_flex()
+                    .id("editor-drop-zone")
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .rounded(px(theme::PANEL_RADIUS))
+                    .bg(pal.paper_bg)
+                    .border_1()
+                    .border_color(pal.panel_border)
+                    .when(!self.prefs.focus_mode, |d| d.child(self.render_tab_bar(pal, cx)))
+                    .child(div().flex_1().w_full().h_full().min_w_0().min_h_0())
+                    .child(measure_bounds(self.editor_panel_bounds.clone()))
+            } else {
+                let main_area: AnyElement = match self.mode {
+                    EditorViewMode::SourceCode => div()
+                        .flex_1()
+                        .w_full()
+                        .h_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .pt(px(14.))
+                        .px(px(16.))
+                        .child(
+                            Editor::new(&self.source_editor)
+                                .appearance(false)
+                                .bordered(false)
+                                .font(theme::mono_font())
+                                .text_size(px(self.font_size()))
+                                .line_height(gpui_kit::relative(1.65))
+                                .gutter_style(
+                                    GutterStyle::default()
+                                        .with_gap(px(18.))
+                                        .with_line_number_color(pal.text_dimmed.opacity(0.75))
+                                        .with_active_line_number_color(pal.text),
+                                )
+                                .size_full(),
+                        )
+                        .into_any_element(),
+
+                    EditorViewMode::Wysiwyg => self.render_wysiwyg_document(pal, window, cx),
+                };
+
+                // 在捕获阶段拦截编辑器区域内的 Ctrl+滚轮 与 触控板双指捏合缩放，
+                // 兼顾 WYSIWYG 与源码两种模式，且缩放时阻止文档跟着上下滚动。
+                let zoom_ws = cx.entity().downgrade();
+                let zoom_capture_layer = canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let ws_scroll = zoom_ws.clone();
+                        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture
+                                || !(event.modifiers.control || event.modifiers.platform)
+                                || !bounds.contains(&event.position)
+                            {
+                                return;
+                            }
+                            if window.has_active_dialog(cx) {
+                                return;
+                            }
+                            let mut handled = false;
+                            let _ = ws_scroll.update(cx, |this, cx| {
+                                if !this.show_home
+                                    && this.image_viewer.is_none()
+                                    && this.whiteboard_editor.is_none()
+                                    && this.overlay.command_palette.is_none()
+                                    && this.app_menu.is_none()
+                                {
+                                    this.handle_editor_ctrl_wheel(event, cx);
+                                    handled = true;
+                                }
+                            });
+                            if handled {
+                                cx.stop_propagation();
+                            }
+                        });
+
+                        let ws_pinch = zoom_ws.clone();
+                        window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
+                                return;
+                            }
+                            if window.has_active_dialog(cx) {
+                                return;
+                            }
+                            let mut handled = false;
+                            let _ = ws_pinch.update(cx, |this, cx| {
+                                if !this.show_home
+                                    && this.image_viewer.is_none()
+                                    && this.whiteboard_editor.is_none()
+                                    && this.overlay.command_palette.is_none()
+                                    && this.app_menu.is_none()
+                                {
+                                    this.handle_editor_pinch(event, cx);
+                                    handled = true;
+                                }
+                            });
+                            if handled {
+                                cx.stop_propagation();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0();
+
+                let zoom_hud = self.render_editor_zoom_hud(pal, cx);
+                let main_area = div()
+                    .relative()
                     .flex_1()
                     .w_full()
                     .h_full()
                     .min_w_0()
                     .min_h_0()
-                    .pt(px(14.))
-                    .px(px(16.))
-                    .child(
-                        Editor::new(&self.source_editor)
-                            .appearance(false)
-                            .bordered(false)
-                            .font(theme::mono_font())
-                            .text_size(px(self.font_size()))
-                            .line_height(gpui_kit::relative(1.65))
-                            .gutter_style(
-                                GutterStyle::default()
-                                    .with_gap(px(18.))
-                                    .with_line_number_color(pal.text_dimmed.opacity(0.75))
-                                    .with_active_line_number_color(pal.text),
-                            )
-                            .size_full(),
-                    )
-                    .into_any_element(),
+                    .flex()
+                    .flex_col()
+                    .child(main_area)
+                    .child(zoom_capture_layer)
+                    .when_some(zoom_hud, |d, hud| d.child(hud));
 
-                EditorViewMode::Wysiwyg => self.render_wysiwyg_document(pal, window, cx),
+                let fmt_h = self.format_bar_tween.value().max(0.0);
+                let show_format_bar =
+                    self.mode == EditorViewMode::Wysiwyg && !self.prefs.focus_mode && fmt_h > 0.5;
+                let find_overlay = self.render_find_overlay(pal, cx);
+
+                // 编辑主面板使用实心不透明纸面（不使用 MicaAlt），同时原生支持拖拽图片与视频文件自动缓存渲染
+                v_flex()
+                    .id("editor-drop-zone")
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .rounded(px(theme::PANEL_RADIUS))
+                    .bg(pal.paper_bg)
+                    .border_1()
+                    .border_color(pal.panel_border)
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_2().border_color(pal.accent)
+                    })
+                    // 标签栏在编辑器卡片顶部，全高标签 + 底部强调指示条 + 1px 分隔线（专注模式下收起）
+                    .when(!self.prefs.focus_mode, |d| d.child(self.render_tab_bar(pal, cx)))
+                    .when(show_format_bar, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .h(px(fmt_h))
+                                .overflow_hidden()
+                                .opacity((fmt_h / FORMAT_BAR_HEIGHT).clamp(0.0, 1.0))
+                                .child(self.render_format_bar(pal, cx)),
+                        )
+                    })
+                    .child(main_area)
+                    .child(self.render_status_bar(pal, cx))
+                    .when_some(find_overlay, |d, ov| d.child(ov))
+                    .child(measure_bounds(self.editor_panel_bounds.clone()))
             };
-
-            // 在捕获阶段拦截编辑器区域内的 Ctrl+滚轮 与 触控板双指捏合缩放，
-            // 兼顾 WYSIWYG 与源码两种模式，且缩放时阻止文档跟着上下滚动。
-            let zoom_ws = cx.entity().downgrade();
-            let zoom_capture_layer = canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _| {
-                    let ws_scroll = zoom_ws.clone();
-                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Capture
-                            || !(event.modifiers.control || event.modifiers.platform)
-                            || !bounds.contains(&event.position)
-                        {
-                            return;
-                        }
-                        if window.has_active_dialog(cx) {
-                            return;
-                        }
-                        let mut handled = false;
-                        let _ = ws_scroll.update(cx, |this, cx| {
-                            if !this.show_home
-                                && this.image_viewer.is_none()
-                                && this.overlay.command_palette.is_none()
-                                && this.app_menu.is_none()
-                            {
-                                this.handle_editor_ctrl_wheel(event, cx);
-                                handled = true;
-                            }
-                        });
-                        if handled {
-                            cx.stop_propagation();
-                        }
-                    });
-
-                    let ws_pinch = zoom_ws.clone();
-                    window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
-                            return;
-                        }
-                        if window.has_active_dialog(cx) {
-                            return;
-                        }
-                        let mut handled = false;
-                        let _ = ws_pinch.update(cx, |this, cx| {
-                            if !this.show_home
-                                && this.image_viewer.is_none()
-                                && this.overlay.command_palette.is_none()
-                                && this.app_menu.is_none()
-                            {
-                                this.handle_editor_pinch(event, cx);
-                                handled = true;
-                            }
-                        });
-                        if handled {
-                            cx.stop_propagation();
-                        }
-                    });
-                },
-            )
-            .absolute()
-            .inset_0();
-
-            let zoom_hud = self.render_editor_zoom_hud(pal, cx);
-            let main_area = div()
-                .relative()
-                .flex_1()
-                .w_full()
-                .h_full()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(main_area)
-                .child(zoom_capture_layer)
-                .when_some(zoom_hud, |d, hud| d.child(hud));
-
-            let fmt_h = self.format_bar_tween.value().max(0.0);
-            let show_format_bar =
-                self.mode == EditorViewMode::Wysiwyg && !self.prefs.focus_mode && fmt_h > 0.5;
-            let find_overlay = self.render_find_overlay(pal, cx);
-
-            // 编辑主面板使用实心不透明纸面（不使用 MicaAlt），同时原生支持拖拽图片与视频文件自动缓存渲染
-            let editor_column = v_flex()
-                .id("editor-drop-zone")
-                .relative()
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .rounded(px(theme::PANEL_RADIUS))
-                .bg(pal.paper_bg)
-                .border_1()
-                .border_color(pal.panel_border)
-                .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                    style.border_2().border_color(pal.accent)
-                })
-                // 标签栏在编辑器卡片顶部，全高标签 + 底部强调指示条 + 1px 分隔线（专注模式下收起）
-                .when(!self.prefs.focus_mode, |d| d.child(self.render_tab_bar(pal, cx)))
-                .when(show_format_bar, |d| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .h(px(fmt_h))
-                            .overflow_hidden()
-                            .opacity((fmt_h / FORMAT_BAR_HEIGHT).clamp(0.0, 1.0))
-                            .child(self.render_format_bar(pal, cx)),
-                    )
-                })
-                .child(main_area)
-                .child(self.render_status_bar(pal, cx))
-                .when_some(find_overlay, |d, ov| d.child(ov))
-                .child(measure_bounds(self.editor_panel_bounds.clone()));
 
             // 侧边栏固定占 0 号槽位（收起时宽 0px），确保右侧 `editor_column` 永远保持稳定子节点索引，
             // 避免展开/隐藏瞬间切换 sibling index 导致 GPUI 重建编辑区子元素状态而闪烁。

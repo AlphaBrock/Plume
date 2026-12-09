@@ -15,7 +15,7 @@ use tiny_skia::Pixmap;
 use crate::media::image_cache::{self, CachedImage, fnv1a_64};
 use crate::whiteboard::codec::file;
 use crate::whiteboard::core::model;
-use crate::whiteboard::{self, WbError, render};
+use crate::whiteboard::{WbError, render};
 
 const WHITEBOARD_ENGINE_VERSION: &str = "plume-wb-v1";
 const MAX_MEMORY_BOARDS: usize = 32;
@@ -50,12 +50,13 @@ fn quantize_scale(scale: f32) -> f32 {
     ((s.clamp(1.0, 3.0) * 4.0).round() / 4.0).max(1.0)
 }
 
-fn source_key(source: &str, dark: bool, font_epoch: u64) -> u64 {
+/// 计算白板源码内容键（结合深色主题与手写字体版本号），供调用方按 `(block_id, doc.revision)` 缓存以跳过每帧重复哈希。
+pub fn compute_source_key(source: &str, dark: bool, font_epoch: u64) -> u64 {
     fnv1a_64(&[
         WHITEBOARD_ENGINE_VERSION.as_bytes(),
         &[u8::from(dark)],
         &font_epoch.to_le_bytes(),
-        source.as_bytes(),
+        source.trim().as_bytes(),
     ])
 }
 
@@ -155,6 +156,9 @@ impl BoardCache {
     }
 
     fn remove_entry(&mut self, key: u64) {
+        if let Some(pos) = self.order.iter().position(|k| *k == key) {
+            self.order.remove(pos);
+        }
         self.variants.remove(&key);
         if let Some(prev) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.byte_size());
@@ -340,8 +344,9 @@ enum Lookup {
     },
 }
 
-/// 编辑区渲染白板卡片时调用：命中缓存零开销返回，未命中投递后台线程池光栅化并在完成后刷新界面。
-pub fn render_whiteboard(
+/// 编辑区渲染白板卡片时调用：复用调用方缓存的 `src_key`，命中缓存零开销返回，未命中投递后台线程池光栅化并在完成后刷新界面。
+pub fn render_whiteboard_with_key(
+    src_key: u64,
     source: &str,
     dark: bool,
     scale: f32,
@@ -353,8 +358,6 @@ pub fn render_whiteboard(
         return WhiteboardStatus::Empty;
     }
     let scale = quantize_scale(scale);
-    let font_epoch = whiteboard::platform::hand_font_epoch();
-    let src_key = source_key(trimmed, dark, font_epoch);
     let group: VariantGroup = (src_key, scale.to_bits());
     let now = Instant::now();
 
@@ -518,4 +521,22 @@ fn schedule_wake(delay: Duration, cx: &mut App) {
         image_cache::notify_ui_refresh();
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_entry_also_removes_key_from_lru_order() {
+        let mut c = BoardCache::default();
+        c.entries.insert(1, Entry::Empty);
+        c.order.push_back(1);
+        c.entries.insert(2, Entry::Empty);
+        c.order.push_back(2);
+        c.remove_entry(1);
+        assert!(!c.entries.contains_key(&1));
+        assert!(!c.order.contains(&1));
+        assert_eq!(c.order.len(), 1);
+    }
 }

@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedReceiver;
@@ -35,6 +36,10 @@ pub const HAND_FONT_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// 字体加载状态版本号：安装/移除手写体后递增，自动淘汰线程局部 `HFONT` 缓存与白板预览缓存
 static HAND_FONT_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// 手写字体安装状态原子缓存：安装、移除、导入时刷新，彻底消除每帧文件系统 `stat`
+static HAND_FONT_CACHE_INIT: AtomicBool = AtomicBool::new(false);
+static HAND_FONT_INSTALLED: AtomicBool = AtomicBool::new(false);
+static HAND_FONT_PATH_CACHE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 /// 白板编辑器是否处于活跃状态：为 false 时 WndProc 直接透传，普通 Markdown 编辑零拦截开销
 static WHITEBOARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -60,8 +65,7 @@ pub fn hand_font_primary_path() -> Option<PathBuf> {
     Some(hand_font_dir()?.join(HAND_FONT_FILENAME))
 }
 
-/// 探测已存在的手写字体路径：先查用户数据目录，再查程序同级 `assets/fonts/`
-pub fn hand_font_installed_path() -> Option<PathBuf> {
+fn probe_hand_font_path_from_disk() -> Option<PathBuf> {
     if let Some(primary) = hand_font_primary_path()
         && primary.is_file()
     {
@@ -78,8 +82,53 @@ pub fn hand_font_installed_path() -> Option<PathBuf> {
     None
 }
 
+fn hand_font_path_cache() -> &'static Mutex<Option<PathBuf>> {
+    HAND_FONT_PATH_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 主动刷新手写字体安装状态缓存（安装、导入、移除后调用）。
+pub fn refresh_hand_font_cache() -> Option<PathBuf> {
+    let probed = probe_hand_font_path_from_disk();
+    HAND_FONT_INSTALLED.store(probed.is_some(), Ordering::Release);
+    if let Ok(mut slot) = hand_font_path_cache().lock() {
+        *slot = probed.clone();
+    }
+    HAND_FONT_CACHE_INIT.store(true, Ordering::Release);
+    probed
+}
+
+/// 探测已存在的手写字体路径（读取内存缓存，首次调用时查盘一次）。
+pub fn hand_font_installed_path() -> Option<PathBuf> {
+    if !HAND_FONT_CACHE_INIT.load(Ordering::Acquire) {
+        return refresh_hand_font_cache();
+    }
+    hand_font_path_cache()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+}
+
+/// O(1) 原子读取手写字体是否已安装，零文件系统 `stat` 开销。
 pub fn is_hand_font_installed() -> bool {
-    hand_font_installed_path().is_some()
+    if !HAND_FONT_CACHE_INIT.load(Ordering::Acquire) {
+        refresh_hand_font_cache();
+    }
+    HAND_FONT_INSTALLED.load(Ordering::Acquire)
+}
+
+fn cleanup_font_part_files() {
+    let Some(dir) = hand_font_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".part") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub fn hand_font_file_size() -> Option<u64> {
@@ -107,13 +156,17 @@ fn install_hand_font_inner(bytes: &[u8], verify_sha256: bool) -> Result<PathBuf,
     std::fs::create_dir_all(&dir)?;
     let target = dir.join(HAND_FONT_FILENAME);
     let tmp = dir.join(format!("{HAND_FONT_FILENAME}.{}.part", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
+    if let Err(err) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(WbError::Io(err.to_string()));
+    }
     // 替换前先从当前进程卸载旧映射，避免 Windows 拒绝覆盖正在映射的字体文件
     unload_hand_font_in_process();
     if let Err(err) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(WbError::Io(err.to_string()));
     }
+    refresh_hand_font_cache();
     let _ = ensure_hand_font_loaded();
     HAND_FONT_EPOCH.fetch_add(1, Ordering::Relaxed);
     Ok(target)
@@ -138,31 +191,52 @@ pub fn remove_hand_font() -> Result<(), WbError> {
     {
         std::fs::remove_file(&primary)?;
     }
+    refresh_hand_font_cache();
     HAND_FONT_EPOCH.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
-/// 从官方 GitHub Release 流式下载手写字体并执行 SHA-256 校验。
+/// 从官方 GitHub Release 流式下载手写字体并执行 SHA-256 校验，支持取消并在取消/失败时清理 `.part` 临时文件。
 pub fn download_hand_font_with_progress(
+    cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, WbError> {
     #[cfg(windows)]
     {
-        match crate::platform::download_url_bytes_with_progress(
+        let res = match crate::platform::download_url_bytes_cancellable(
             HAND_FONT_DOWNLOAD_URL,
             HAND_FONT_MAX_BYTES,
+            Some(&cancel),
             &mut on_progress,
         ) {
             Ok((status, bytes)) if (200..300).contains(&status) => {
-                install_hand_font_from_bytes(&bytes)
+                if cancel.load(Ordering::Relaxed) {
+                    Err(WbError::FontDownloadCancelled)
+                } else {
+                    install_hand_font_from_bytes(&bytes)
+                }
             }
             Ok((status, _)) => Err(WbError::HttpStatus(status)),
-            Err(err) => Err(WbError::FontDownloadFailed(err.to_string())),
+            Err(err) => {
+                if cancel.load(Ordering::Relaxed)
+                    || err
+                        .to_string()
+                        .contains(crate::platform::DOWNLOAD_CANCELLED_ERR)
+                {
+                    Err(WbError::FontDownloadCancelled)
+                } else {
+                    Err(WbError::FontDownloadFailed(err.to_string()))
+                }
+            }
+        };
+        if res.is_err() {
+            cleanup_font_part_files();
         }
+        res
     }
     #[cfg(not(windows))]
     {
-        let _ = on_progress;
+        let _ = (cancel, on_progress);
         Err(WbError::UnsupportedPlatform)
     }
 }

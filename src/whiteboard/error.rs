@@ -20,6 +20,8 @@ pub enum WbError {
     FontChecksumMismatch,
     DataDirUnavailable,
     FontDownloadFailed(String),
+    FontDownloadCancelled,
+    #[allow(dead_code)] // 仅在非 Windows 平台分支构造
     UnsupportedPlatform,
     Io(String),
 }
@@ -42,6 +44,7 @@ impl WbError {
             Self::FontChecksumMismatch => locale.text("wb_err_font_checksum_mismatch").to_string(),
             Self::DataDirUnavailable => locale.text("wb_err_data_dir_unavailable").to_string(),
             Self::FontDownloadFailed(detail) => locale.format("wb_err_font_download_failed", "detail", detail),
+            Self::FontDownloadCancelled => locale.text("wb_err_font_download_cancelled").to_string(),
             Self::UnsupportedPlatform => locale.text("wb_err_unsupported_platform").to_string(),
             Self::Io(detail) => locale.format("wb_err_io", "detail", detail),
         }

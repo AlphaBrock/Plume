@@ -717,13 +717,19 @@ pub fn fetch_url_bytes(url: &str, method: &str) -> anyhow::Result<(u16, Option<S
     fetch_url_bytes_with_headers(url, method, &[])
 }
 
+pub const DOWNLOAD_CANCELLED_ERR: &str = "download cancelled";
+
 fn download_with_winhttp_once(
     url: &str,
     access_type: WINHTTP_ACCESS_TYPE,
     force_legacy_tls12: bool,
     max_bytes: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> anyhow::Result<(u16, Vec<u8>)> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        bail!("{DOWNLOAD_CANCELLED_ERR}");
+    }
     let (is_https, host, port, path_and_query) = crack_url(url)?;
     let ua = HSTRING::from(concat!(
         "Plume/",
@@ -858,6 +864,9 @@ fn download_with_winhttp_once(
     );
     on_progress(0, total_len);
     loop {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            bail!("{DOWNLOAD_CANCELLED_ERR}");
+        }
         let mut available: u32 = 0;
         unsafe { WinHttpQueryDataAvailable(req.0, &mut available) }
             .with_context(|| format!("WinHttpQueryDataAvailable failed for {url}"))?;
@@ -890,24 +899,29 @@ fn download_with_winhttp_once(
     Ok((status_code as u16, body))
 }
 
-/// 流式下载远程二进制资产（支持大文件上限与实时进度回调，用于方案 A 热更新）。
-pub fn download_url_bytes_with_progress(
+/// 流式下载远程二进制资产（支持大文件上限、取消标记与实时进度回调）。
+pub fn download_url_bytes_cancellable(
     url: &str,
     max_bytes: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> anyhow::Result<(u16, Vec<u8>)> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     let first = download_with_winhttp_once(
         url,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         false,
         max_bytes,
+        cancel,
         &mut on_progress,
     );
-    if first.is_ok() {
+    if first.is_ok() || is_cancelled() {
         return first;
     }
     if let Err(err) = &first
-        && (err.to_string().contains("exceeds ") || err.to_string().contains("empty URL"))
+        && (err.to_string().contains("exceeds ")
+            || err.to_string().contains("empty URL")
+            || err.to_string().contains(DOWNLOAD_CANCELLED_ERR))
     {
         return first;
     }
@@ -916,9 +930,13 @@ pub fn download_url_bytes_with_progress(
         WINHTTP_ACCESS_TYPE_NO_PROXY,
         false,
         max_bytes,
+        cancel,
         &mut on_progress,
     ) {
         return Ok(ok);
+    }
+    if is_cancelled() {
+        bail!("{DOWNLOAD_CANCELLED_ERR}");
     }
     let is_https = url
         .trim()
@@ -930,21 +948,35 @@ pub fn download_url_bytes_with_progress(
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             true,
             max_bytes,
+            cancel,
             &mut on_progress,
         ) {
             return Ok(ok);
+        }
+        if is_cancelled() {
+            bail!("{DOWNLOAD_CANCELLED_ERR}");
         }
         if let Ok(ok) = download_with_winhttp_once(
             url,
             WINHTTP_ACCESS_TYPE_NO_PROXY,
             true,
             max_bytes,
+            cancel,
             &mut on_progress,
         ) {
             return Ok(ok);
         }
     }
     first
+}
+
+/// 流式下载远程二进制资产（支持大文件上限与实时进度回调，用于方案 A 热更新）。
+pub fn download_url_bytes_with_progress(
+    url: &str,
+    max_bytes: usize,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> anyhow::Result<(u16, Vec<u8>)> {
+    download_url_bytes_cancellable(url, max_bytes, None, on_progress)
 }
 
 pub struct WinHttpClient {

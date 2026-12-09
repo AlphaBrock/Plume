@@ -1,8 +1,8 @@
 //! 会话级沉浸式白板编辑浮层（仅在用户打开编辑时实例化，关闭即彻底释放全部位图与显存）：
 //! - 挂载在 `MarkdownWorkspace` 顶层，不新建 OS 窗口与第二套 SwapChain，节省 25~50 MB 显存；
 //! - 独立 GPUI `Entity` 实现 `EntityInputHandler`（中文 IME 候选框紧随画布光标）；
-//! - 帧哈希短路 + 可复用像素缓冲区消除静止帧/每帧整屏 15 MB 堆分配；
-//! - 每次替换帧与 `Drop` 时均通过 `image_cache::queue_drop_image` 释放 GPU 纹理；
+//! - 双层合成（静态底图层 + 紧贴脏矩形的活动透明层）：拖动元素/选区/闪烁光标/激光笔时底图零重绘、零上传；
+//! - 每次替换图层与 `Drop` 时均通过 `image_cache::queue_drop_image` 释放 GPU 纹理；
 //! - `Drop` 时关闭 `WHITEBOARD_ACTIVE` 门控，退出后普通 Markdown 编辑零拦截开销。
 
 use std::collections::hash_map::DefaultHasher;
@@ -20,7 +20,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     Bounds, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, MouseButton, Pixels, Point as GpuiPoint, Render, RenderImage, SharedString,
-    Subscription, UTF16Selection, Window, canvas, div, prelude::*, px, rgb,
+    Subscription, UTF16Selection, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 use image::{Frame, RgbaImage};
 use tiny_skia::Pixmap;
@@ -29,12 +29,15 @@ use crate::Shell;
 use crate::media::image_cache;
 use crate::ui::theme;
 use crate::whiteboard::codec::file::{self, SceneExtras};
-use crate::whiteboard::core::model::{Color, Element, Handle, Kind, SELECTION_PADDING, Vec2, vec2};
+use crate::whiteboard::core::model::{
+    Color, Element, Handle, Kind, Rect, SELECTION_PADDING, Vec2, handles_beside, vec2,
+};
+use crate::whiteboard::core::layout;
 use crate::whiteboard::core::text_edit;
 use crate::whiteboard::interaction::editor::{Editor, Hover, Modifiers, Tool};
 use crate::whiteboard::interaction::find;
 use crate::whiteboard::render::cursor::ToolCursor;
-use crate::whiteboard::render::{Renderer, View, measure};
+use crate::whiteboard::render::{Camera, Renderer, View, footprint, measure};
 use crate::whiteboard::platform;
 
 const LASER_LIFE: Duration = Duration::from_millis(1200);
@@ -139,6 +142,39 @@ impl FindState {
     }
 }
 
+struct FrameLayers {
+    base: Arc<RenderImage>,
+    overlay: Option<(Bounds<Pixels>, Arc<RenderImage>)>,
+}
+
+fn expand_rect(slot: &mut Option<Rect>, r: Rect) {
+    *slot = Some(match *slot {
+        Some(existing) => existing.union(r),
+        None => r,
+    });
+}
+
+fn scene_rect_to_screen(r: Rect, cam: Camera) -> Rect {
+    let tl = cam.to_screen(vec2(r.x, r.y));
+    let br = cam.to_screen(vec2(r.x + r.w, r.y + r.h));
+    Rect {
+        x: tl.x.min(br.x),
+        y: tl.y.min(br.y),
+        w: (br.x - tl.x).abs(),
+        h: (br.y - tl.y).abs(),
+    }
+}
+
+fn scene_pt_to_screen_rect(p: Vec2, cam: Camera, pad_px: f32) -> Rect {
+    let s = cam.to_screen(p);
+    Rect {
+        x: s.x - pad_px,
+        y: s.y - pad_px,
+        w: pad_px * 2.,
+        h: pad_px * 2.,
+    }
+}
+
 pub struct WhiteboardSession {
     editor: Editor,
     renderer: Renderer,
@@ -147,13 +183,10 @@ pub struct WhiteboardSession {
     size: Vec2,
     mouse: Vec2,
     hover: Hover,
-    /// 未处于活动状态的元素合图底图
-    base: Option<(u64, Pixmap)>,
-    /// 复用叠加帧缓冲，避免每帧 malloc 10~15 MB
-    scratch: Vec<u8>,
-    /// 上一帧完整画面哈希：静止重绘时直接复用 `shown`，零像素拷贝零 GPU 上传
-    last_frame_key: u64,
-    shown: Option<Arc<RenderImage>>,
+    /// 底图层（静态非活动元素），仅当底图元素或镜头变化时重画并上传 GPU
+    base_layer: Option<(u64, Arc<RenderImage>)>,
+    /// 活动/浮层（拖拽元素、选框、手柄、套索、吸附、查找高亮、文字选区/光标、激光笔），仅覆盖紧贴脏矩形
+    overlay_layer: Option<(u64, Bounds<Pixels>, Arc<RenderImage>)>,
     extras: SceneExtras,
     initial_save_hash: u64,
     outcome_taken: bool,
@@ -180,12 +213,12 @@ pub struct WhiteboardSession {
 impl Drop for WhiteboardSession {
     fn drop(&mut self) {
         platform::set_whiteboard_active(false);
-        if let Some(img) = self.shown.take() {
+        if let Some((_, img)) = self.base_layer.take() {
             image_cache::queue_drop_image(img);
         }
-        self.base = None;
-        self.scratch.clear();
-        self.scratch.shrink_to_fit();
+        if let Some((_, _, img)) = self.overlay_layer.take() {
+            image_cache::queue_drop_image(img);
+        }
     }
 }
 
@@ -253,10 +286,8 @@ impl WhiteboardSession {
             size: vec2(1000., 680.),
             mouse: Vec2::default(),
             hover: Hover::Nothing,
-            base: None,
-            scratch: Vec::new(),
-            last_frame_key: 0,
-            shown: None,
+            base_layer: None,
+            overlay_layer: None,
             extras,
             initial_save_hash,
             outcome_taken: false,
@@ -282,6 +313,7 @@ impl WhiteboardSession {
     }
 
     /// 是否有相对打开时的未保存修改（基于实际序列化输出哈希判断）。
+    #[allow(dead_code)] // 将于阶段 4.3 放弃修改确认框接入
     pub fn has_changes(&mut self) -> bool {
         self.editor.commit_text();
         save_output_hash(&self.editor.elements, &self.extras) != self.initial_save_hash
@@ -423,7 +455,7 @@ impl WhiteboardSession {
         out
     }
 
-    // ---- 绘制与帧复用 ----
+    // ---- 双层合成绘制（底图层 + 脏矩形活动层） ----
 
     fn frame(
         &mut self,
@@ -431,7 +463,7 @@ impl WhiteboardSession {
         scale: f32,
         dark: bool,
         accent: Color,
-    ) -> Option<Arc<RenderImage>> {
+    ) -> Option<FrameLayers> {
         self.origin = vec2(f32::from(bounds.origin.x), f32::from(bounds.origin.y));
         self.size = vec2(f32::from(bounds.size.width), f32::from(bounds.size.height));
         if !self.initial_fit_done && self.size.x > 64. && self.size.y > 64. {
@@ -460,6 +492,8 @@ impl WhiteboardSession {
             bgra: true,
         };
         let font_epoch = platform::hand_font_epoch();
+
+        // 1. 底图层：仅包含非活动元素，拖动/选框/光标闪烁/激光笔均不触发底图重绘与上传
         let mut base_hasher = DefaultHasher::new();
         (width, height, dark, scale.to_bits(), font_epoch).hash(&mut base_hasher);
         for value in [view.camera.scroll.x, view.camera.scroll.y, view.camera.zoom] {
@@ -470,157 +504,348 @@ impl WhiteboardSession {
         }
         let base_key = base_hasher.finish();
 
-        // 计算整帧哈希：静止状态直接复用上一帧 `shown`，零像素拷贝与零 GPU 上传
-        let mut frame_hasher = DefaultHasher::new();
-        base_key.hash(&mut frame_hasher);
-        for element in editor.elements.iter().filter(|el| editor.active(&el.id)) {
-            element.hash_all(&mut frame_hasher);
-        }
-        editor.selected.hash(&mut frame_hasher);
-        editor.erasing().hash(&mut frame_hasher);
-        editor.marquee().is_some().hash(&mut frame_hasher);
-        if let Some(m) = editor.marquee() {
-            for v in [m.x, m.y, m.w, m.h] {
-                v.to_bits().hash(&mut frame_hasher);
-            }
-        }
-        editor.lasso().map_or(0, |l| l.len()).hash(&mut frame_hasher);
-        if let Some(snap) = &editor.snap {
-            true.hash(&mut frame_hasher);
-            snap.target.hash(&mut frame_hasher);
-            if let Some(p) = snap.point {
-                (p.x.to_bits(), p.y.to_bits()).hash(&mut frame_hasher);
-            }
-            if let Some((a, b)) = snap.guide {
-                (a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits())
-                    .hash(&mut frame_hasher);
-            }
-        } else {
-            false.hash(&mut frame_hasher);
-        }
-        self.caret_key.hash(&mut frame_hasher);
-        caret_shown.hash(&mut frame_hasher);
-        self.laser.len().hash(&mut frame_hasher);
-        marks.len().hash(&mut frame_hasher);
-        self.find.open.hash(&mut frame_hasher);
-        if self.find.open {
-            self.find.query.hash(&mut frame_hasher);
-            self.find.current.hash(&mut frame_hasher);
-        }
-        match self.hover {
-            Hover::Nothing => 0u8.hash(&mut frame_hasher),
-            Hover::Element => 1u8.hash(&mut frame_hasher),
-            Hover::Handle(handle, _) => {
-                2u8.hash(&mut frame_hasher);
-                handle.hash(&mut frame_hasher);
-            }
-        }
-        let frame_key = frame_hasher.finish();
-        if self.laser.is_empty()
-            && self.last_frame_key == frame_key
-            && let Some(existing) = &self.shown
+        let base_image = if let Some((cached, img)) = &self.base_layer
+            && *cached == base_key
         {
-            return Some(existing.clone());
-        }
-
-        if self.base.as_ref().is_none_or(|(cached, _)| *cached != base_key) {
+            img.clone()
+        } else {
             let mut pixmap = Pixmap::new(width, height)?;
             view.clear(&mut pixmap);
             for element in editor.elements.iter().filter(|el| !editor.active(&el.id)) {
                 self.renderer.draw(&mut pixmap, element, &view, 1.);
             }
             self.renderer.trim(&editor.elements);
-            self.base = Some((base_key, pixmap));
+            let img = RgbaImage::from_raw(width, height, pixmap.take())?;
+            let img = Arc::new(RenderImage::new(vec![Frame::new(img)]));
+            if let Some((_, old)) = self.base_layer.replace((base_key, img.clone())) {
+                image_cache::queue_drop_image(old);
+            }
+            img
+        };
+
+        // 2. 活动层：收集本帧需叠加绘制的动态内容并计算紧贴脏矩形
+        let has_active = editor.elements.iter().any(|el| editor.active(&el.id));
+        let show_selection = editor.selects() && editor.editing.is_none() && !editor.selected.is_empty();
+        let text_sel = editor.text_selection();
+        let caret = editor.caret().filter(|_| caret_shown);
+        let has_overlay = has_active
+            || !marks.is_empty()
+            || show_selection
+            || editor.marquee().is_some()
+            || editor.lasso().is_some()
+            || editor.snap.is_some()
+            || text_sel.is_some()
+            || caret.is_some()
+            || !self.laser.is_empty();
+
+        if !has_overlay {
+            if let Some((_, _, old)) = self.overlay_layer.take() {
+                image_cache::queue_drop_image(old);
+            }
+            return Some(FrameLayers {
+                base: base_image,
+                overlay: None,
+            });
         }
 
-        let base_data = self.base.as_ref()?.1.data();
-        let expected_len = base_data.len();
-        if self.scratch.len() != expected_len {
-            self.scratch.resize(expected_len, 0);
+        let mut ov_hasher = DefaultHasher::new();
+        (
+            width,
+            height,
+            dark,
+            scale.to_bits(),
+            font_epoch,
+            accent,
+            f32::from(bounds.origin.x).to_bits(),
+            f32::from(bounds.origin.y).to_bits(),
+        )
+            .hash(&mut ov_hasher);
+        for value in [view.camera.scroll.x, view.camera.scroll.y, view.camera.zoom] {
+            value.to_bits().hash(&mut ov_hasher);
         }
-        self.scratch.copy_from_slice(base_data);
-        let mut frame = Pixmap::from_vec(std::mem::take(&mut self.scratch), tiny_skia::IntSize::from_wh(width, height)?)?;
+        for element in editor.elements.iter().filter(|el| editor.active(&el.id)) {
+            element.hash_all(&mut ov_hasher);
+        }
+        editor.selected.hash(&mut ov_hasher);
+        editor.erasing().hash(&mut ov_hasher);
+        editor.marquee().is_some().hash(&mut ov_hasher);
+        if let Some(m) = editor.marquee() {
+            for v in [m.x, m.y, m.w, m.h] {
+                v.to_bits().hash(&mut ov_hasher);
+            }
+        }
+        if let Some(lasso) = editor.lasso() {
+            lasso.len().hash(&mut ov_hasher);
+            for pt in lasso {
+                (pt.x.to_bits(), pt.y.to_bits()).hash(&mut ov_hasher);
+            }
+        } else {
+            0usize.hash(&mut ov_hasher);
+        }
+        if let Some(snap) = &editor.snap {
+            true.hash(&mut ov_hasher);
+            snap.target.hash(&mut ov_hasher);
+            if let Some(p) = snap.point {
+                (p.x.to_bits(), p.y.to_bits()).hash(&mut ov_hasher);
+            }
+            if let Some((a, b)) = snap.guide {
+                (a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()).hash(&mut ov_hasher);
+            }
+        } else {
+            false.hash(&mut ov_hasher);
+        }
+        self.caret_key.hash(&mut ov_hasher);
+        caret_shown.hash(&mut ov_hasher);
+        self.laser.len().hash(&mut ov_hasher);
+        marks.len().hash(&mut ov_hasher);
+        self.find.open.hash(&mut ov_hasher);
+        if self.find.open {
+            self.find.query.hash(&mut ov_hasher);
+            self.find.current.hash(&mut ov_hasher);
+        }
+        match self.hover {
+            Hover::Nothing => 0u8.hash(&mut ov_hasher),
+            Hover::Element => 1u8.hash(&mut ov_hasher),
+            Hover::Handle(handle, _) => {
+                2u8.hash(&mut ov_hasher);
+                handle.hash(&mut ov_hasher);
+            }
+        }
+        let ov_key = ov_hasher.finish();
 
+        if self.laser.is_empty()
+            && let Some((cached, ov_bounds, img)) = &self.overlay_layer
+            && *cached == ov_key
+        {
+            return Some(FrameLayers {
+                base: base_image,
+                overlay: Some((*ov_bounds, img.clone())),
+            });
+        }
+
+        // 计算覆盖全部活动内容的屏幕逻辑脏矩形（预留足够外边距覆盖手柄/描边/光晕/箭头）
+        let cam = view.camera;
+        let mut dirty: Option<Rect> = None;
+        for (id, quads, _) in &marks {
+            if let Some(el) = editor.element(id) {
+                expand_rect(&mut dirty, scene_rect_to_screen(footprint(el), cam).expanded(8.));
+            }
+            for quad in quads {
+                for corner in quad {
+                    expand_rect(&mut dirty, scene_pt_to_screen_rect(*corner, cam, 8.));
+                }
+            }
+        }
+        for element in editor.elements.iter().filter(|el| editor.active(&el.id)) {
+            expand_rect(&mut dirty, scene_rect_to_screen(footprint(element), cam).expanded(24.));
+        }
+        let mut single_sel = false;
+        let mut loose_sel: Vec<&Element> = Vec::new();
+        let mut group_sel: Vec<Rect> = Vec::new();
+        if show_selection {
+            single_sel = editor.selected.len() == 1;
+            let (loose, groups) = editor.selection_outlines();
+            for element in &loose {
+                expand_rect(
+                    &mut dirty,
+                    scene_rect_to_screen(element.aabb(), cam).expanded(SELECTION_PADDING + 18.),
+                );
+                if single_sel {
+                    let label = (element.kind.is_linear() && !element.text.is_empty()).then(|| {
+                        layout::label_box(element, &layout::layout(element, measure), measure)
+                    });
+                    for (_, pos) in handles_beside(element, cam.zoom, label) {
+                        expand_rect(&mut dirty, scene_pt_to_screen_rect(pos, cam, 18.));
+                    }
+                }
+            }
+            for area in &groups {
+                expand_rect(
+                    &mut dirty,
+                    scene_rect_to_screen(*area, cam).expanded(SELECTION_PADDING + 10.),
+                );
+            }
+            if !single_sel
+                && let Some(area) = editor.selection_frame()
+            {
+                expand_rect(
+                    &mut dirty,
+                    scene_rect_to_screen(area, cam).expanded(SELECTION_PADDING + 10.),
+                );
+            }
+            loose_sel = loose;
+            group_sel = groups;
+        }
+        if let Some(area) = editor.marquee() {
+            expand_rect(&mut dirty, scene_rect_to_screen(area, cam).expanded(6.));
+        }
+        if let Some(outline) = editor.lasso() {
+            for pt in outline {
+                expand_rect(&mut dirty, scene_pt_to_screen_rect(*pt, cam, 8.));
+            }
+        }
+        if let Some(snap) = &editor.snap {
+            if let Some(target) = snap.target.as_deref().and_then(|id| editor.element(id)) {
+                expand_rect(&mut dirty, scene_rect_to_screen(target.aabb(), cam).expanded(18.));
+            }
+            if let Some(pt) = snap.point {
+                expand_rect(&mut dirty, scene_pt_to_screen_rect(pt, cam, 14.));
+            }
+            if let Some((from, to)) = snap.guide {
+                expand_rect(&mut dirty, scene_pt_to_screen_rect(from, cam, 6.));
+                expand_rect(&mut dirty, scene_pt_to_screen_rect(to, cam, 6.));
+            }
+        }
+        if let Some((_, quads)) = &text_sel {
+            for quad in quads {
+                for corner in quad {
+                    expand_rect(&mut dirty, scene_pt_to_screen_rect(*corner, cam, 8.));
+                }
+            }
+        }
+        if let Some((top, bottom, _)) = caret {
+            expand_rect(&mut dirty, scene_pt_to_screen_rect(top, cam, 8.));
+            expand_rect(&mut dirty, scene_pt_to_screen_rect(bottom, cam, 8.));
+        }
+        for pt in &self.laser {
+            expand_rect(&mut dirty, scene_pt_to_screen_rect(pt.at, cam, 14.));
+        }
+
+        let Some(dirty) = dirty else {
+            if let Some((_, _, old)) = self.overlay_layer.take() {
+                image_cache::queue_drop_image(old);
+            }
+            return Some(FrameLayers {
+                base: base_image,
+                overlay: None,
+            });
+        };
+
+        let px_x0 = (dirty.x * scale).floor().clamp(0., width as f32) as u32;
+        let px_y0 = (dirty.y * scale).floor().clamp(0., height as f32) as u32;
+        let px_x1 = ((dirty.x + dirty.w) * scale).ceil().clamp(0., width as f32) as u32;
+        let px_y1 = ((dirty.y + dirty.h) * scale).ceil().clamp(0., height as f32) as u32;
+        if px_x1 <= px_x0 || px_y1 <= px_y0 {
+            if let Some((_, _, old)) = self.overlay_layer.take() {
+                image_cache::queue_drop_image(old);
+            }
+            return Some(FrameLayers {
+                base: base_image,
+                overlay: None,
+            });
+        }
+
+        let ov_w = px_x1 - px_x0;
+        let ov_h = px_y1 - px_y0;
+        let off_x = px_x0 as f32 / scale;
+        let off_y = px_y0 as f32 / scale;
+        let ov_bounds = Bounds::new(
+            point(bounds.origin.x + px(off_x), bounds.origin.y + px(off_y)),
+            size(px(ov_w as f32 / scale), px(ov_h as f32 / scale)),
+        );
+        let ov_view = View {
+            camera: Camera {
+                scroll: cam.scroll - vec2(off_x, off_y) * (1. / cam.zoom),
+                zoom: cam.zoom,
+            },
+            scale,
+            dark,
+            bgra: true,
+        };
+
+        let mut ov = Pixmap::new(ov_w, ov_h)?;
         for (id, quads, current) in &marks {
             if let Some(element) = editor.element(id) {
-                self.renderer.draw_highlights(&mut frame, element, quads, &view, *current);
+                self.renderer
+                    .draw_highlights(&mut ov, element, quads, &ov_view, *current);
             }
         }
         let erasing = editor.erasing();
         for element in editor.elements.iter().filter(|el| editor.active(&el.id)) {
             let fade = if erasing.contains(&element.id) { ERASE_FADE } else { 1. };
-            self.renderer.draw(&mut frame, element, &view, fade);
+            self.renderer.draw(&mut ov, element, &ov_view, fade);
         }
-        if editor.selects() && editor.editing.is_none() {
-            let selected: Vec<&Element> = editor.selected_elements().collect();
-            let single = selected.len() == 1;
+        if show_selection {
             let hovered = match self.hover {
                 Hover::Handle(handle, _) => Some(handle),
                 _ => None,
             };
-            let (loose, groups) = editor.selection_outlines();
-            for element in &loose {
+            for element in &loose_sel {
                 self.renderer
-                    .draw_selection(&mut frame, element, &view, accent, single, hovered);
+                    .draw_selection(&mut ov, element, &ov_view, accent, single_sel, hovered);
             }
-            if loose.len() + groups.len() > 1 {
-                for area in groups {
+            if loose_sel.len() + group_sel.len() > 1 {
+                for area in &group_sel {
                     self.renderer.draw_frame(
-                        &mut frame,
-                        area.expanded(SELECTION_PADDING / view.camera.zoom),
-                        &view,
+                        &mut ov,
+                        area.expanded(SELECTION_PADDING / ov_view.camera.zoom),
+                        &ov_view,
                         accent,
                         false,
                     );
                 }
             }
-            if let (false, Some(area)) = (single, editor.selection_frame()) {
-                let area = area.expanded(SELECTION_PADDING / view.camera.zoom);
-                self.renderer.draw_frame(&mut frame, area, &view, accent, false);
+            if let (false, Some(area)) = (single_sel, editor.selection_frame()) {
+                let area = area.expanded(SELECTION_PADDING / ov_view.camera.zoom);
+                self.renderer.draw_frame(&mut ov, area, &ov_view, accent, false);
             }
         }
         if let Some(area) = editor.marquee() {
-            self.renderer.draw_frame(&mut frame, area, &view, accent, true);
+            self.renderer.draw_frame(&mut ov, area, &ov_view, accent, true);
         }
         if let Some(outline) = editor.lasso() {
-            self.renderer.draw_lasso(&mut frame, outline, &view, accent);
+            self.renderer.draw_lasso(&mut ov, outline, &ov_view, accent);
         }
         if let Some(snap) = &editor.snap {
             if let Some(target) = snap.target.as_deref().and_then(|id| editor.element(id)) {
-                self.renderer.draw_anchors(&mut frame, target, snap.point, &view, accent);
+                self.renderer
+                    .draw_anchors(&mut ov, target, snap.point, &ov_view, accent);
             }
             if let Some((from, to)) = snap.guide {
-                self.renderer.draw_guide(&mut frame, from, to, &view, accent);
+                self.renderer.draw_guide(&mut ov, from, to, &ov_view, accent);
             }
         }
-        if let Some((element, quads)) = editor.text_selection() {
-            self.renderer.draw_text_selection(&mut frame, element, &quads, &view);
+        if let Some((element, quads)) = &text_sel {
+            self.renderer.draw_text_selection(&mut ov, element, quads, &ov_view);
         }
-        if let Some((top, bottom, color)) = editor.caret().filter(|_| caret_shown) {
-            self.renderer.draw_caret(&mut frame, top, bottom, &view, color);
+        if let Some((top, bottom, color)) = caret {
+            self.renderer.draw_caret(&mut ov, top, bottom, &ov_view, color);
         }
         if !self.laser.is_empty() {
             let now = Instant::now();
             let mut stroke: Vec<(Vec2, f32)> = Vec::new();
             for pt in &self.laser {
                 if pt.start {
-                    self.renderer.draw_laser(&mut frame, &stroke, &view);
+                    self.renderer.draw_laser(&mut ov, &stroke, &ov_view);
                     stroke.clear();
                 }
                 let age = now.duration_since(pt.born).as_secs_f32() / LASER_LIFE.as_secs_f32();
                 stroke.push((pt.at, 1. - age));
             }
-            self.renderer.draw_laser(&mut frame, &stroke, &view);
+            self.renderer.draw_laser(&mut ov, &stroke, &ov_view);
         }
-        let raw_bytes = frame.take();
-        // 下次复用的 scratch 保持相同容量，本帧交由 RenderImage 持有
-        let image = RgbaImage::from_raw(width, height, raw_bytes)?;
-        let image = Arc::new(RenderImage::new(vec![Frame::new(image)]));
-        if let Some(old) = self.shown.replace(image.clone()) {
+
+        // tiny-skia 透明底为预乘 BGRA，GPUI RenderImage 采样期望非预乘 BGRA，原地反预乘确保半透明边缘和框选不发暗
+        let mut raw = ov.take();
+        for pixel in raw.as_chunks_mut::<4>().0 {
+            let a = pixel[3];
+            if a > 0 && a < 255 {
+                let a32 = u32::from(a);
+                pixel[0] = ((u32::from(pixel[0]) * 255 + a32 / 2) / a32).min(255) as u8;
+                pixel[1] = ((u32::from(pixel[1]) * 255 + a32 / 2) / a32).min(255) as u8;
+                pixel[2] = ((u32::from(pixel[2]) * 255 + a32 / 2) / a32).min(255) as u8;
+            }
+        }
+        let ov_img = RgbaImage::from_raw(ov_w, ov_h, raw)?;
+        let ov_img = Arc::new(RenderImage::new(vec![Frame::new(ov_img)]));
+        if let Some((_, _, old)) = self.overlay_layer.replace((ov_key, ov_bounds, ov_img.clone())) {
             image_cache::queue_drop_image(old);
         }
-        self.last_frame_key = frame_key;
-        Some(image)
+
+        Some(FrameLayers {
+            base: base_image,
+            overlay: Some((ov_bounds, ov_img)),
+        })
     }
 
     fn tool_cursor(&self) -> Option<ToolCursor> {
@@ -686,9 +911,26 @@ impl Render for WhiteboardSession {
         let entity_pre = entity.clone();
         let surface = canvas(
             move |bounds, _, cx| entity_pre.update(cx, |this, _| this.frame(bounds, scale, dark, accent)),
-            move |bounds, image, window, cx| {
-                if let Some(image) = image {
-                    let _ = window.paint_image(bounds, bounds, gpui_kit::Corners::default(), image, 0, false);
+            move |bounds, layers, window, cx| {
+                if let Some(layers) = layers {
+                    let _ = window.paint_image(
+                        bounds,
+                        bounds,
+                        gpui_kit::Corners::default(),
+                        layers.base,
+                        0,
+                        false,
+                    );
+                    if let Some((ov_bounds, ov_img)) = layers.overlay {
+                        let _ = window.paint_image(
+                            ov_bounds,
+                            ov_bounds,
+                            gpui_kit::Corners::default(),
+                            ov_img,
+                            0,
+                            false,
+                        );
+                    }
                 }
                 window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
             },

@@ -743,25 +743,46 @@ impl MarkdownWorkspace {
         .detach();
     }
 
-    /// 导出白板预览为剪贴板 PNG+CF_DIB。
+    /// 在后台线程光栅化白板并写入系统剪贴板（PNG + CF_DIB），避免阻塞 UI 渲染线程。
     pub(in crate::workspace) fn copy_whiteboard_block_image(
         &mut self,
-        code: String,
+        block_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(code) = self.doc.blocks.iter().find_map(|b| match b {
+            RichBlock::CodeBlock { id, code, .. } if *id == block_id => Some(code.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
         let dark = crate::ui::theme::is_dark(cx);
-        let locale = Self::locale(cx);
-        match whiteboard_engine::render_pixmap_for_copy(&code, dark)
-            .and_then(|pm| wb_platform::copy_png(&pm))
-        {
-            Ok(()) => {
-                window.push_notification(Notification::success(locale.text("wb_image_copied")), cx);
-            }
-            Err(err) => {
-                window.push_notification(Notification::warning(err.display(locale)), cx);
-            }
-        }
+        cx.spawn_in(window, async move |_, cx| {
+            let res: Result<(), WbError> = cx
+                .background_spawn(async move {
+                    let pm = whiteboard_engine::render_pixmap_for_copy(&code, dark)?;
+                    wb_platform::copy_png(&pm)
+                })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let locale = Self::locale(cx);
+                match res {
+                    Ok(()) => {
+                        window.push_notification(
+                            Notification::success(locale.text("wb_image_copied")),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        window.push_notification(
+                            Notification::warning(err.display(locale)),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -783,7 +804,7 @@ fn upload_elements_as_excalidraw_svg(
     let _ = std::fs::remove_file(&tmp_file);
     let urls = upload_res.map_err(WbError::PicGoFailed)?;
     let url = urls.into_iter().next().ok_or(WbError::PicGoNoUrl)?;
-    let pre_cached = image_cache::rasterize_svg_bytes(svg_str.as_bytes(), 960.0, 2.0)
+    let pre_cached = image_cache::rasterize_svg_bytes_for_display(svg_str.as_bytes(), 960.0, 2.0)
         .ok()
         .map(|(cached, _, _)| cached);
     Ok((url, pre_cached))

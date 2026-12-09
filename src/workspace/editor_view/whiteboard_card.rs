@@ -29,10 +29,26 @@ impl MarkdownWorkspace {
         est_avail_w: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let status = whiteboard_engine::render_whiteboard(code, dark, scale, est_avail_w, cx);
+        let font_epoch = crate::whiteboard::platform::hand_font_epoch();
+        let doc_rev = self.doc.revision;
+        let src_key = {
+            let mut map = self.whiteboard_src_keys.borrow_mut();
+            if let Some(&(rev, cached_dark, cached_epoch, key)) = map.get(&block_id)
+                && rev == doc_rev
+                && cached_dark == dark
+                && cached_epoch == font_epoch
+            {
+                key
+            } else {
+                let key = whiteboard_engine::compute_source_key(code, dark, font_epoch);
+                map.insert(block_id, (doc_rev, dark, font_epoch, key));
+                key
+            }
+        };
+        let status =
+            whiteboard_engine::render_whiteboard_with_key(src_key, code, dark, scale, est_avail_w, cx);
         let has_content = matches!(status, WhiteboardStatus::Ready(_));
         let show_picgo = self.is_picgo_upload_enabled() && has_content;
-        let code_for_copy = code.to_string();
 
         let body: AnyElement = match status {
             WhiteboardStatus::Ready(diagram) => div()
@@ -134,7 +150,7 @@ impl MarkdownWorkspace {
                                 .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
                                 .tooltip(move |w, cx| Tooltip::new(copy_tip).build(w, cx))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.copy_whiteboard_block_image(code_for_copy.clone(), window, cx);
+                                    this.copy_whiteboard_block_image(block_id, window, cx);
                                 }))
                                 .child(Icon::default().path("icons/clipboard-copy.svg").size(px(14.))),
                         )

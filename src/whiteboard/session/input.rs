@@ -521,17 +521,32 @@ impl WhiteboardSession {
 
     pub(super) fn copy_board_image(&mut self, cx: &mut Context<Self>) {
         let locale = cx.global::<Shell>().locale;
-        let dark = theme::is_dark(cx);
-        let refs: Vec<&Element> = self.editor.elements.iter().collect();
-        let mut renderer = Renderer::default();
-        let Some(pixmap) = crate::whiteboard::render::export_toned(&mut renderer, &refs, 2.0, true, dark) else {
+        if self.editor.elements.is_empty() {
             self.notify_user(locale.text("wb_empty_card"), cx);
             return;
-        };
-        match platform::copy_png(&pixmap) {
-            Ok(()) => self.notify_user(locale.text("wb_image_copied"), cx),
-            Err(err) => self.notify_user(err.display(locale), cx),
         }
+        let dark = theme::is_dark(cx);
+        let elements = self.editor.elements.clone();
+        cx.spawn(async move |this, cx| {
+            let res: Result<(), WbError> = cx
+                .background_spawn(async move {
+                    let refs: Vec<&Element> = elements.iter().collect();
+                    let mut renderer = Renderer::default();
+                    let pixmap =
+                        crate::whiteboard::render::export_toned(&mut renderer, &refs, 2.0, true, dark)
+                            .ok_or(WbError::EmptyCanvas)?;
+                    platform::copy_png(&pixmap)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let locale = cx.global::<Shell>().locale;
+                match res {
+                    Ok(()) => this.notify_user(locale.text("wb_image_copied"), cx),
+                    Err(err) => this.notify_user(err.display(locale), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn export_board_file(&mut self, ext: &'static str, window: &mut Window, cx: &mut Context<Self>) {

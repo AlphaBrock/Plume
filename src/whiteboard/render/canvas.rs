@@ -129,6 +129,18 @@ pub struct View {
     pub bgra: bool,
 }
 
+/// Excalidraw 深色模式配色变换：反相 93% 再做 180° 色相旋转，确保深色下白板画布与内嵌 SVG 观感一致。
+#[inline]
+pub fn invert_excalidraw_dark(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let [rf, gf, bf] = [r, g, b].map(|value| 0.93 - 0.86 * value as f32 / 255.);
+    let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
+    (
+        channel(-0.574 * rf + 1.430 * gf + 0.144 * bf),
+        channel(0.426 * rf + 0.430 * gf + 0.144 * bf),
+        channel(0.426 * rf + 1.430 * gf - 0.856 * bf),
+    )
+}
+
 impl View {
     fn factor(&self) -> f32 {
         self.camera.zoom * self.scale
@@ -149,13 +161,8 @@ impl View {
     pub fn color(&self, color: Color) -> Color {
         let mut color = color;
         if self.dark {
-            let [r, g, b] = [color.0, color.1, color.2].map(|value| 0.93 - 0.86 * value as f32 / 255.);
-            let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
-            color = Color(
-                channel(-0.574 * r + 1.430 * g + 0.144 * b),
-                channel(0.426 * r + 0.430 * g + 0.144 * b),
-                channel(0.426 * r + 1.430 * g - 0.856 * b),
-            );
+            let (r, g, b) = invert_excalidraw_dark(color.0, color.1, color.2);
+            color = Color(r, g, b);
         }
         if self.bgra { Color(color.2, color.1, color.0) } else { color }
     }

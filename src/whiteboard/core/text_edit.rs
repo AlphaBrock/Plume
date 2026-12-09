@@ -196,10 +196,12 @@ pub fn paragraph_at(content: &str, offset: usize) -> Range<usize> {
     line_start(content, offset)..line_end(content, offset)
 }
 
+#[cfg(test)]
 pub fn text_start(_: &str, _: usize) -> usize {
     0
 }
 
+#[cfg(test)]
 pub fn text_end(content: &str, _: usize) -> usize {
     content.len()
 }

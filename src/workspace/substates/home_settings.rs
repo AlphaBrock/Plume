@@ -4,6 +4,8 @@
 //! 主页搜索框、PicGo 路径框等输入框是 GPUI 实体，留在工作区上；这里只放纯数据，不依赖 GPUI 就能测。
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use gpui_kit::{ScrollHandle, point, px};
 
@@ -35,9 +37,10 @@ pub(in crate::workspace) struct HomeSettingsState {
     /// 图像设置页的 PicGo 验证状态与请求版本号（迟到的验证结果凭它丢弃）
     pub(in crate::workspace) picgo_verify_state: PicGoVerifyState,
     pub(in crate::workspace) picgo_verify_epoch: u64,
-    /// 白板手写字体（小赖字体）下载状态、进度百分比与最近错误
+    /// 白板手写字体（小赖字体）下载状态、进度百分比、取消令牌与最近错误
     pub(in crate::workspace) wb_font_downloading: bool,
     pub(in crate::workspace) wb_font_download_pct: u8,
+    pub(in crate::workspace) wb_font_cancel: Option<Arc<AtomicBool>>,
     pub(in crate::workspace) wb_font_error: Option<WbError>,
     pub(in crate::workspace) wb_font_download_failed: bool,
 }
@@ -64,6 +67,7 @@ impl HomeSettingsState {
             picgo_verify_epoch: 0,
             wb_font_downloading: false,
             wb_font_download_pct: 0,
+            wb_font_cancel: None,
             wb_font_error: None,
             wb_font_download_failed: false,
         }

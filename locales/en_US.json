@@ -574,6 +574,7 @@
   "wb_err_font_checksum_mismatch": "Font SHA-256 checksum mismatch; installation rejected",
   "wb_err_data_dir_unavailable": "Unable to locate application data directory",
   "wb_err_font_download_failed": "Network error: {detail}",
+  "wb_err_font_download_cancelled": "Download cancelled",
   "wb_err_unsupported_platform": "Not supported on this platform",
   "wb_err_io": "File I/O failed: {detail}",
   "wb_saved_file": "Whiteboard exported",

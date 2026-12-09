@@ -937,7 +937,20 @@ impl MarkdownWorkspace {
                 .items_center()
                 .gap(px(8.))
                 .child(dl_btn)
-                .child(import_btn)
+                .when(wb_downloading, |row| {
+                    row.child(
+                        action_button("set-wb-font-cancel")
+                            .outline()
+                            .label(locale.text("cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(flag) = &this.home.wb_font_cancel {
+                                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(!wb_downloading, |row| row.child(import_btn))
                 .into_any_element()
         };
         let wb_storage_desc = if self.is_picgo_upload_enabled() {
@@ -980,8 +993,10 @@ impl MarkdownWorkspace {
         if self.home.wb_font_downloading {
             return;
         }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.home.wb_font_downloading = true;
         self.home.wb_font_download_pct = 0;
+        self.home.wb_font_cancel = Some(cancel.clone());
         self.home.wb_font_error = None;
         self.home.wb_font_download_failed = false;
         cx.notify();
@@ -1005,6 +1020,7 @@ impl MarkdownWorkspace {
                 .background_spawn(async move {
                     let mut last_pct = 0u8;
                     crate::whiteboard::platform::download_hand_font_with_progress(
+                        cancel,
                         move |done, total| {
                             let pct = total
                                 .filter(|&t| t > 0)
@@ -1019,6 +1035,7 @@ impl MarkdownWorkspace {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.home.wb_font_downloading = false;
+                this.home.wb_font_cancel = None;
                 match res {
                     Ok(_) => {
                         this.home.wb_font_download_pct = 100;
@@ -1031,6 +1048,10 @@ impl MarkdownWorkspace {
                             ),
                             cx,
                         );
+                    }
+                    Err(crate::whiteboard::WbError::FontDownloadCancelled) => {
+                        this.home.wb_font_error = None;
+                        this.home.wb_font_download_failed = false;
                     }
                     Err(err) => {
                         this.home.wb_font_error = Some(err);

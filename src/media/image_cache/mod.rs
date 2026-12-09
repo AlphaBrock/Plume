@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use futures::channel::mpsc::UnboundedSender;
@@ -50,6 +50,47 @@ pub fn set_display_column(column_logical_width: f32, scale_factor: f32) {
     let min_w = (col.ceil() as u32).min(MAX_DECODE_WIDTH);
     let target = ((col * scale).ceil() as u32).clamp(min_w, MAX_DECODE_WIDTH);
     DISPLAY_DECODE_WIDTH.store(target, Ordering::Relaxed);
+}
+
+/// 当前界面是否为深色模式：供内嵌 Excalidraw 白板数据的 SVG 光栅化时决定是否做 Excalidraw 风格反色。
+static DARK_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_dark_mode() -> bool {
+    DARK_MODE.load(Ordering::Relaxed)
+}
+
+/// 切换浅/深色主题时刷新标记，并主动失效已缓存的内嵌白板 SVG 以便按新主题重新光栅化。
+pub fn set_dark_mode(dark: bool) {
+    let prev = DARK_MODE.swap(dark, Ordering::Relaxed);
+    if prev != dark {
+        let mut invalidated = false;
+        if let Ok(mut s) = store().lock() {
+            let to_drop: Vec<String> = s
+                .entries
+                .iter()
+                .filter_map(|(k, st)| {
+                    st.entry
+                        .image()
+                        .filter(|img| img.has_embedded_scene)
+                        .map(|_| k.clone())
+                })
+                .collect();
+            for key in to_drop {
+                if let Some(pos) = s.order.iter().position(|k| k == &key) {
+                    s.evict_at(pos);
+                } else if let Some(removed) = s.entries.remove(&key) {
+                    s.total_bytes = s.total_bytes.saturating_sub(removed.entry.byte_size());
+                    if let Some(img) = removed.entry.image() {
+                        queue_drop_image(img.render_image.clone());
+                    }
+                }
+                invalidated = true;
+            }
+        }
+        if invalidated {
+            notify_ui_refresh();
+        }
+    }
 }
 
 pub(super) fn display_decode_width() -> u32 {
@@ -893,6 +934,7 @@ mod fetch;
 pub use decode::{
     decode_base64_str, decode_image_bytes, decode_png_with_logical_size, encode_base64,
     encode_rgba_to_png, rasterize_path_svg_bytes, rasterize_svg_bytes,
+    rasterize_svg_bytes_for_display,
 };
 pub use fetch::{
     ImageLookup, cached_image_has_embedded_scene, cached_image_is_full, get_cached_image,

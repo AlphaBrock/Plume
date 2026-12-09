@@ -14,6 +14,7 @@ const MARGIN: f32 = 72.;
 /// 比这个还小的缩放字看不清，挪过去时顺便放大一点（最多到 100%）
 const READABLE_ZOOM: f32 = 0.5;
 /// 结果列表里，找到的字前面最多留几个字
+#[cfg(test)]
 const CONTEXT: usize = 10;
 
 /// 有 query 这几个字的元素的 id，按位置从上到下、同一高度从左到右排。query 是空的时候什么也找不到。
@@ -54,6 +55,7 @@ pub fn highlights(element: &Element, query: &str, measure: Measure) -> Vec<[Vec2
 
 /// 结果列表里这个元素的那一行：第一处找到的地方，前面最多留几个字，换行和连续空白合成一个空格。
 /// 第二项是要加粗的那几个字在这一行里的范围；评论找到的是回复时显示那条回复。
+#[cfg(test)]
 pub fn snippet(element: &Element, query: &str) -> (String, Option<Range<usize>>) {
     let query: Vec<char> = query.trim().chars().flat_map(char::to_lowercase).collect();
     let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -133,6 +135,7 @@ pub fn focus(camera: Camera, area: Rect, viewport: Vec2) -> Camera {
 }
 
 /// 两个相机之间的第 t 段（0 到 1）。缩放和画面中心一起变，中间不会先跑偏再回来。
+#[cfg(test)]
 pub fn between(from: Camera, to: Camera, t: f32, viewport: Vec2) -> Camera {
     let center = |camera: Camera| viewport * (0.5 / camera.zoom) - camera.scroll;
     let zoom = from.zoom + (to.zoom - from.zoom) * t;

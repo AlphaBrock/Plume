@@ -751,6 +751,7 @@ impl MarkdownWorkspace {
             last_math_preview: RefCell::default(),
             last_mermaid_preview: RefCell::default(),
             mermaid_avail_w: Rc::default(),
+            whiteboard_src_keys: RefCell::default(),
             image_viewer: None,
             whiteboard_editor: None,
             image_viewer_flush_frames: 0,

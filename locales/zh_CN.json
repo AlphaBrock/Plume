@@ -574,6 +574,7 @@
   "wb_err_font_checksum_mismatch": "字体校验和（SHA-256）不匹配，已拒绝安装",
   "wb_err_data_dir_unavailable": "无法定位应用数据目录",
   "wb_err_font_download_failed": "网络错误：{detail}",
+  "wb_err_font_download_cancelled": "已取消下载",
   "wb_err_unsupported_platform": "当前平台暂不支持此操作",
   "wb_err_io": "文件读写失败：{detail}",
   "wb_saved_file": "白板已导出保存",
