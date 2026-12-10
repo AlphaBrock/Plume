@@ -311,6 +311,42 @@ impl ImageLightboxView {
         }
         image_cache::get_cached_image(&self.url, self.base_dir.as_deref())
     }
+    /// 没有 URL 可读的图：后台调用 `render` 出图，结果归查看器所有（关掉时释放纹理）。
+    fn start_rendered_load<F>(&mut self, render: F, window: &mut Window, cx: &mut Context<Self>)
+    where
+        F: FnOnce() -> Result<image_cache::CachedImage, String> + Send + 'static,
+    {
+        self.release_full_image();
+        self.load_error = None;
+        self.loading_full = true;
+        let load_seq = self.load_gen;
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx.background_spawn(async move { render() }).await;
+            let gone = weak
+                .update(cx, |this, cx| {
+                    if this.load_gen != load_seq {
+                        return Some(res);
+                    }
+                    this.loading_full = false;
+                    match res {
+                        Ok(img) => {
+                            this.full_image = Some(Arc::new(img));
+                            this.owns_full_texture = true;
+                        }
+                        Err(err) => this.load_error = Some(err),
+                    }
+                    cx.notify();
+                    None
+                })
+                .unwrap_or(None);
+            // 查看器已经关了或换了图：这张没人要，交还纹理
+            if let Some(Ok(img)) = gone {
+                image_cache::queue_drop_image(img.render_image.clone());
+            }
+        })
+        .detach();
+    }
+
     fn start_full_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.owns_full_texture {
             if let Some(old) = self.full_image.take() {
@@ -404,7 +440,7 @@ impl ImageLightboxView {
         let _ = self.workspace.update(cx, |ws, cx| {
             if let Some(cached) = img {
                 ws.copy_cached_image_to_clipboard(cached, window, cx);
-            } else {
+            } else if !url.is_empty() {
                 ws.copy_image_to_clipboard(url, window, cx);
             }
         });
@@ -623,14 +659,17 @@ impl Render for ImageLightboxView {
                                 .text_color(c.fg_muted)
                                 .child(err_msg),
                         )
-                        .child(
-                            Button::new("img-lightbox-retry")
-                                .outline()
-                                .small()
-                                .icon(Icon::default().path("icons/refresh-cw.svg").size(px(13.5)))
-                                .label(locale.text("image_reload"))
-                                .on_click(cx.listener(|this, _, window, cx| this.start_full_load(window, cx))),
-                        ),
+                        // 现场画出来的图（白板）没有地址可重读
+                        .when(!self.url.is_empty(), |col| {
+                            col.child(
+                                Button::new("img-lightbox-retry")
+                                    .outline()
+                                    .small()
+                                    .icon(Icon::default().path("icons/refresh-cw.svg").size(px(13.5)))
+                                    .label(locale.text("image_reload"))
+                                    .on_click(cx.listener(|this, _, window, cx| this.start_full_load(window, cx))),
+                            )
+                        }),
                 )
                 .into_any_element()
         };
@@ -893,17 +932,13 @@ impl Render for ImageLightboxView {
     }
 }
 
-/// 打开 / 收起、全屏切换的动画时长
-const VIEWER_OPEN_DURATION: std::time::Duration = std::time::Duration::from_millis(260);
-const VIEWER_FULLSCREEN_DURATION: std::time::Duration = std::time::Duration::from_millis(240);
-
 /// 覆盖编辑区的图片查看浮层及其动画状态
 pub(in crate::workspace) struct ImageViewer {
     view: gpui_kit::Entity<ImageLightboxView>,
     /// 0 = 编辑卡片的位置（打开前 / 收起后），1 = 铺满编辑区（盖住侧栏）
-    open: motion::Tween,
+    open: motion::Spring,
     /// 0 = 编辑区，1 = 全屏
-    full: motion::Tween,
+    full: motion::Spring,
     closing: bool,
     /// 打开时所在的标签：切到别的标签或回到主页就直接收掉
     tab: usize,
@@ -941,6 +976,33 @@ impl MarkdownWorkspace {
         if trimmed.is_empty() {
             return;
         }
+        let view = self.new_lightbox_view(trimmed, alt, cx);
+        view.update(cx, |this, cx| this.start_full_load(window, cx));
+        self.show_lightbox_view(view, window, cx);
+    }
+
+    /// 打开图片查看器看一张现场画出来的图（如白板）：先显示加载中，`render` 在后台出图后交给查看器，
+    /// 纹理归查看器所有，关掉时由它释放。
+    pub(in crate::workspace) fn open_rendered_lightbox<F>(
+        &mut self,
+        title: String,
+        render: F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce() -> Result<image_cache::CachedImage, String> + Send + 'static,
+    {
+        let view = self.new_lightbox_view(String::new(), title, cx);
+        view.update(cx, |this, cx| this.start_rendered_load(render, window, cx));
+        self.show_lightbox_view(view, window, cx);
+    }
+
+    fn new_lightbox_view(
+        &mut self,
+        url: String,
+        alt: String,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Entity<ImageLightboxView> {
         self.close_transient_overlays();
         // 上一个还在收起动画里的直接换掉
         if let Some(old) = self.image_viewer.take() {
@@ -949,10 +1011,10 @@ impl MarkdownWorkspace {
 
         let base_dir = self.asset_base_dir();
         let weak_ws = cx.entity().downgrade();
-        let view = cx.new(|cx| ImageLightboxView {
+        cx.new(|cx| ImageLightboxView {
             workspace: weak_ws,
             base_dir,
-            url: trimmed,
+            url,
             alt,
             focus_handle: cx.focus_handle(),
             full_image: None,
@@ -967,17 +1029,29 @@ impl MarkdownWorkspace {
             corner_radius: theme::PANEL_RADIUS,
             transparency: None,
             load_gen: 0,
-        });
-        view.update(cx, |this, cx| this.start_full_load(window, cx));
+        })
+    }
+
+    fn show_lightbox_view(
+        &mut self,
+        view: gpui_kit::Entity<ImageLightboxView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let fh = view.read(cx).focus_handle.clone();
         window.focus(&fh, cx);
 
-        let mut open = motion::Tween::new(0.0, VIEWER_OPEN_DURATION);
-        open.animate_to(1.0);
+        // 弹簧展开：从编辑卡片弹到编辑区，到位前轻轻冲过头再落回
+        let mut open = motion::Spring::new(0.0, motion::SPRING_ENTER);
+        if cx.reduce_motion() {
+            open.jump(1.0);
+        } else {
+            open.animate_to(1.0);
+        }
         self.image_viewer = Some(ImageViewer {
             view,
             open,
-            full: motion::Tween::new(0.0, VIEWER_FULLSCREEN_DURATION),
+            full: motion::Spring::new(0.0, motion::SPRING_MORPH),
             closing: false,
             tab: self.active_tab,
             entered_os_fullscreen: false,
@@ -992,12 +1066,17 @@ impl MarkdownWorkspace {
             return;
         }
         v.closing = true;
-        v.open.animate_to(0.0);
+        // 收起不回弹：干脆退回卡片
+        if cx.reduce_motion() {
+            v.open.jump(0.0);
+        } else {
+            v.open.animate_to_with(0.0, motion::SPRING_LEAVE);
+        }
         if v.entered_os_fullscreen {
             v.entered_os_fullscreen = false;
             window.toggle_fullscreen();
         }
-        v.full.animate_to(0.0);
+        v.full.animate_to_with(0.0, motion::SPRING_LEAVE);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -1014,13 +1093,13 @@ impl MarkdownWorkspace {
                 window.toggle_fullscreen();
                 v.entered_os_fullscreen = true;
             }
-            v.full.animate_to(1.0);
+            v.full.animate_to_with(1.0, motion::SPRING_MORPH);
         } else {
             if v.entered_os_fullscreen {
                 v.entered_os_fullscreen = false;
                 window.toggle_fullscreen();
             }
-            v.full.animate_to(0.0);
+            v.full.animate_to_with(0.0, motion::SPRING_MORPH);
         }
         v.view.update(cx, |view, cx| {
             view.fullscreen = entering;
@@ -1062,7 +1141,8 @@ impl MarkdownWorkspace {
         let panel = self.editor_panel_bounds.get();
         let area = self.editor_area_bounds.get();
         let screen = Bounds::new(root.origin, window.viewport_size());
-        let (t, f) = (v.open.value().clamp(0.0, 1.0), v.full.value().clamp(0.0, 1.0));
+        // 几何跟着弹簧走（允许轻微冲过头），透明度、圆角另行夹在 0..1
+        let (t, f) = (v.open.value().clamp(0.0, 1.1), v.full.value().clamp(-0.1, 1.1));
         // 起点比编辑卡片略收一点，展开时有轻微的放大感
         let inset = px(10.0 * (1.0 - t));
         let start = Bounds::new(
@@ -1070,7 +1150,7 @@ impl MarkdownWorkspace {
             gpui_kit::size((panel.size.width - inset * 2.0).max(px(1.)), (panel.size.height - inset * 2.0).max(px(1.))),
         );
         let rect = lerp_bounds(lerp_bounds(start, area, t), screen, f);
-        let radius = theme::PANEL_RADIUS * (1.0 - f);
+        let radius = theme::PANEL_RADIUS * (1.0 - f.clamp(0.0, 1.0));
         v.view.update(cx, |view, _| view.corner_radius = radius);
         Some(
             div()

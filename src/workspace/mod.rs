@@ -305,10 +305,16 @@ pub struct MarkdownWorkspace {
     whiteboard_avail_w: Rc<RefCell<HashMap<u64, f32>>>,
     /// 白板阅读态卡片的源码哈希缓存：`block_id -> (doc.revision, dark, font_epoch, src_key)`，避免滚动时每帧重算 JSON 哈希
     whiteboard_src_keys: RefCell<HashMap<u64, (u64, bool, u64, u64)>>,
+    /// 白板图片（`.excalidraw.svg`）里取回的场景，按图片地址缓存
+    wb_image_scenes: RefCell<HashMap<String, editor_view::whiteboard_card::WbImageScene>>,
     /// 图片查看器（覆盖编辑区的浮层），没打开为 None
     image_viewer: Option<overlays::image_lightbox::ImageViewer>,
     /// 沉浸式白板编辑器会话浮层（打开时按需实例化，关闭即彻底释放位图与显存）
     whiteboard_editor: Option<ops::whiteboard_ops::ActiveWhiteboard>,
+    /// 刚收尾、正在淡出的白板编辑层
+    whiteboard_leaving: Option<ops::whiteboard_ops::LeavingWhiteboard>,
+    /// 正在后台上传图床的白板所属标签（`tab_id -> 进行中的上传数`）：这些标签不参与休眠，保证写回时块 ID 仍有效
+    whiteboard_upload_tabs: HashMap<u64, u32>,
     /// 查看器收起后还要补画的帧数（让显存及时归还）
     image_viewer_flush_frames: u8,
     /// 上一帧量到的工作区根节点、编辑卡片、编辑区（侧栏收起时编辑卡片能占的区域）在窗口里的位置，
@@ -346,7 +352,7 @@ pub struct MarkdownWorkspace {
     block_motion: RefCell<block_drag::BlockMotion>,
     /// 大纲/编辑滚动补偿与先快后慢平滑滚动缓动器。
     pending_scroll_leaf: Option<LeafAddr>,
-    scroll_tween: motion::Tween,
+    scroll_tween: motion::Spring,
     scroll_anim_target: Option<LeafAddr>,
     last_anim_scroll_y: Option<f32>,
 
@@ -408,13 +414,13 @@ pub struct MarkdownWorkspace {
     /// 编辑器等比缩放倍率、捏合累积量与右上角缩放浮条
     zoom: ZoomState,
     /// 侧边栏、右侧快捷键抽屉与格式工具栏平滑开合动效器与拖拽状态。
-    sidebar_tween: motion::Tween,
+    sidebar_tween: motion::Spring,
     sidebar_resizing: bool,
     shortcuts_open: bool,
-    shortcuts_tween: motion::Tween,
+    shortcuts_tween: motion::Spring,
     shortcuts_filter_input: Entity<InputState>,
     shortcuts_scroll: ScrollHandle,
-    format_bar_tween: motion::Tween,
+    format_bar_tween: motion::Spring,
     /// 各浮层与视图切换的动效版本计数（仅在打开/切换时递增，避免输入时重复播动画）。
     view_anim_epoch: u64,
     sidebar_tab_anim_epoch: u64,
@@ -501,8 +507,9 @@ impl Render for MarkdownWorkspace {
         let workspace_body: AnyElement = if self.show_home {
             self.render_home_page(pal, window, cx)
         } else {
-            let wb_open = self.whiteboard_editor.is_some();
-            // 白板编辑浮层打开时跳过正文/源码块树与查找/缩放捕获层渲染，保留同尺寸占位与滚动/测量节点
+            // 白板编辑浮层完全展开后跳过正文/源码块树与查找/缩放捕获层渲染，保留同尺寸占位与滚动/测量节点
+            // （进场淡入过程中正文还在底下透出来，不会先闪一块空白）
+            let wb_open = self.whiteboard_editor.as_ref().is_some_and(|a| a.fully_open());
             let editor_column = if wb_open {
                 v_flex()
                     .id("editor-drop-zone")
@@ -733,29 +740,7 @@ impl Render for MarkdownWorkspace {
 
         self.sync_inline_video_overlay(window, cx);
 
-        let whiteboard_overlay = self.whiteboard_editor.as_ref().map(|active| {
-            let root = self.workspace_root_bounds.get();
-            let area = self.editor_area_bounds.get();
-            let has_area = area.size.width > px(1.) && area.size.height > px(1.);
-            let layer = div()
-                .id("whiteboard-session-layer")
-                .absolute()
-                .rounded(px(theme::PANEL_RADIUS))
-                .border_1()
-                .border_color(pal.panel_border)
-                .overflow_hidden()
-                .occlude()
-                .child(active.session.clone());
-            if has_area {
-                layer
-                    .left(area.origin.x - root.origin.x)
-                    .top(area.origin.y - root.origin.y)
-                    .w(area.size.width)
-                    .h(area.size.height)
-            } else {
-                layer.inset_0()
-            }
-        });
+        let whiteboard_overlay = self.render_whiteboard_layers(window, cx);
 
         v_flex()
             .id("workspace-drop-zone")

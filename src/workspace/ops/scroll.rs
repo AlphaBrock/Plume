@@ -220,7 +220,7 @@ impl MarkdownWorkspace {
         Some(-want.clamp(0.0, eff_max))
     }
 
-    /// 先快后慢（cubic-bezier ease-out）平滑滚动到目标块。
+    /// 沿弹簧（不冲过头）平滑滚动到目标块。
     /// 注意：此方法可在点击事件回调中调用，严禁直接调用 `window.request_animation_frame()`
     /// （GPUI 仅在 `Render::render` / prepaint / paint 阶段存在 `current_view()`，事件期调用必 panic）；
     /// 这里仅通过 `cx.notify()` 触发重绘，由 `Render::render` 中的 `tick_smooth_scroll` 安全驱动逐帧动画。
@@ -297,7 +297,7 @@ impl MarkdownWorkspace {
         if let Some(exact) = exact_y
             && (exact - self.scroll_tween.target()).abs() > 3.0
         {
-            self.scroll_tween.retarget_keep_progress(exact);
+            self.scroll_tween.animate_to(exact);
         }
         let still_moving = self.scroll_tween.is_moving();
         let next_y = if still_moving {

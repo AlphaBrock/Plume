@@ -39,7 +39,17 @@ pub fn export_excalidraw_svg_with_extras(
     background: bool,
     outline_text: bool,
 ) -> Option<String> {
-    let refs: Vec<&Element> = elements.iter().collect();
+    // 评论不画进图里（只在编辑器里浮在画布上），也不撑大图的范围；但随场景数据一起保存，再打开时还在。
+    // 只有评论时没有可画的东西，仍按评论的位置定范围出一张空图，评论数据照样存得下
+    let drawn: Vec<&Element> = elements
+        .iter()
+        .filter(|element| element.kind != crate::whiteboard::core::model::Kind::Comment)
+        .collect();
+    let refs: Vec<&Element> = if drawn.is_empty() {
+        elements.iter().collect()
+    } else {
+        drawn
+    };
     let raw_svg = svg::export(&refs, measure, background)?;
     let visual_svg = if outline_text {
         svg::outlined(&raw_svg)
@@ -184,6 +194,44 @@ mod tests {
         let extracted = extract_scene_json(svg_str.as_bytes()).unwrap();
         let loaded = file::load(&extracted).unwrap();
         assert_eq!(loaded.elements, vec![rect]);
+    }
+
+    fn comment(x: f32, y: f32) -> Element {
+        let mut pin = element(Kind::Comment, x, y, 28., 28.);
+        pin.text = "看这里".into();
+        pin
+    }
+
+    /// 读回来时评论的颜色按评论自己的样式补齐，只比它是谁、在哪、写了什么
+    fn summary(elements: &[Element]) -> Vec<(String, Kind, f32, f32, String)> {
+        elements
+            .iter()
+            .map(|e| (e.id.clone(), e.kind, e.x, e.y, e.text.clone()))
+            .collect()
+    }
+
+    fn view_box(svg: &str) -> String {
+        let start = svg.find("viewBox=\"").unwrap() + 9;
+        svg[start..start + svg[start..].find('"').unwrap()].to_string()
+    }
+
+    #[test]
+    fn comments_are_saved_but_do_not_widen_the_picture() {
+        let rect = element(Kind::Rectangle, 10., 20., 120., 60.);
+        let alone = export_excalidraw_svg(std::slice::from_ref(&rect), measure, true, false).unwrap();
+        let with_pin = vec![rect.clone(), comment(900., 700.)];
+        let svg_str = export_excalidraw_svg(&with_pin, measure, true, false).unwrap();
+        assert_eq!(view_box(&svg_str), view_box(&alone));
+        let loaded = file::load(&extract_scene_json(svg_str.as_bytes()).unwrap()).unwrap();
+        assert_eq!(summary(&loaded.elements), summary(&with_pin));
+    }
+
+    #[test]
+    fn a_board_with_only_comments_still_saves_them() {
+        let pins = vec![comment(40., 50.)];
+        let svg_str = export_excalidraw_svg(&pins, measure, true, false).unwrap();
+        let loaded = file::load(&extract_scene_json(svg_str.as_bytes()).unwrap()).unwrap();
+        assert_eq!(summary(&loaded.elements), summary(&pins));
     }
 
     #[test]

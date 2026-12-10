@@ -297,6 +297,11 @@ pub fn today() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// 评论用的本地时间：`2026-11-12 14:02`。
+pub fn now() -> String {
+    crate::platform::local_minute_stamp()
+}
+
 pub fn timestamp() -> String {
     crate::platform::timestamp_slug()
 }

@@ -11,6 +11,17 @@ use crate::markdown::richtext::text_util::html_attr_escape;
 use crate::markdown::style::AlertKind;
 use crate::markdown::TableAlign;
 
+/// 白板图床上传完成后的收尾结果（见 [`RichDoc::finish_whiteboard_upload`]）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhiteboardUploadFinish {
+    /// 内联白板块已整块替换为图片段落
+    Replaced,
+    /// 原图片所在段落保留，仅更新了其 URL，并移除了内联白板块
+    ImageUpdated,
+    /// 内联块已不存在或内容已变，未做任何修改
+    Superseded,
+}
+
 /// 记录某段有序列表在结构变更前的起始编号与书写风格（供变更后自动重编号）
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OrderedRunInfo {
@@ -852,71 +863,13 @@ impl RichDoc {
         insert_at
     }
 
-    /// 一次性插入图片段落（单条撤销记录），`after_block_id` 不存在时兜底追加到文末并返回 `(下标, 是否兜底)`。
-    pub fn insert_image_paragraph_after_id(
-        &mut self,
-        after_block_id: Option<u64>,
-        alt: &str,
-        url: &str,
-    ) -> (usize, bool) {
-        let md = format!("![{alt}]({url})");
-        let block = RichBlock::Paragraph {
-            id: self.alloc_id(),
-            content: RichText::from_markdown(&md),
-        };
-        if let Some(target_id) = after_block_id {
-            if let Some(pos) = self.blocks.iter().position(|b| b.id() == target_id) {
-                return (self.insert_block_at_or_after(pos, block), false);
-            }
-            self.push_undo();
-            self.blocks.push(block);
-            self.dirty = true;
-            self.bump_revision();
-            return (self.blocks.len() - 1, true);
-        }
-        self.push_undo();
-        self.blocks.push(block);
-        self.dirty = true;
-        self.bump_revision();
-        (self.blocks.len() - 1, false)
-    }
-
-    /// 按「块 ID + 原 URL」精确定位图片并更新其 URL（不依赖易漂移的序号）；
-    /// 返回是否成功就地更新。
-    pub fn update_image_url_by_block_and_url(
-        &mut self,
-        block_id: u64,
-        old_url: &str,
-        new_alt: Option<&str>,
-        new_url: &str,
-    ) -> bool {
-        let Some(pos) = self.blocks.iter().position(|b| b.id() == block_id) else {
-            return false;
-        };
-        let Some(rt) = self.blocks[pos].rich_text() else {
-            return false;
-        };
-        let mut found: Option<(usize, String)> = None;
-        for ordinal in 0.. {
-            let Some((alt, url)) = rt.image_by_piece(ordinal) else {
-                break;
-            };
-            if url == old_url {
-                found = Some((ordinal, alt.to_string()));
-                break;
-            }
-        }
-        let Some((ordinal, existing_alt)) = found else {
-            return false;
-        };
-        let final_alt = new_alt.unwrap_or(&existing_alt).to_string();
-        self.push_undo();
-        if let Some(rt) = self.blocks[pos].rich_text_mut() {
-            rt.update_image(ordinal, final_alt, new_url.to_string());
-        }
-        self.dirty = true;
-        self.bump_revision();
-        true
+    /// 按「块 ID + 原 URL」精确定位图片（不依赖易漂移的序号），返回 `(块下标, 图片序号, 原 alt)`。
+    fn find_image_by_block_and_url(&self, block_id: u64, url: &str) -> Option<(usize, usize, String)> {
+        let pos = self.blocks.iter().position(|b| b.id() == block_id)?;
+        let rt = self.blocks[pos].rich_text()?;
+        (0..).map_while(|ordinal| rt.image_by_piece(ordinal).map(|img| (ordinal, img))).find_map(
+            |(ordinal, (alt, img_url))| (img_url == url).then(|| (pos, ordinal, alt.to_string())),
+        )
     }
 
     /// 一次性更新指定代码块内容并记入单条撤销记录（用于白板会话完成写回）。
@@ -942,21 +895,44 @@ impl RichDoc {
         true
     }
 
-    /// 将指定白板代码块替换为图片段落（例如一键上传 PicGo 转为 `![白板](https://.../xxx.excalidraw.svg)`）。
-    pub fn replace_block_with_image_paragraph(&mut self, target_id: u64, alt: &str, url: &str) -> bool {
-        let Some(pos) = self.blocks.iter().position(|b| b.id() == target_id) else {
-            return false;
+    /// 图床上传成功后，把先行写入的内联白板块换成图片链接（单条撤销记录）：
+    /// - 内联块已被删除，或上传期间内容又被改过 → 保持原样，返回 `Superseded`；
+    /// - 指定的原图片（块 ID + 原 URL）仍在（它所在段落还有其它内容）→ 就地更新其 URL 并移除内联块；
+    /// - 否则 → 把内联块整块替换为图片段落。
+    pub fn finish_whiteboard_upload(
+        &mut self,
+        pending_id: u64,
+        expected_code: &str,
+        original_image: Option<(u64, &str)>,
+        alt: &str,
+        url: &str,
+    ) -> WhiteboardUploadFinish {
+        let Some(pending_pos) = self.blocks.iter().position(|b| {
+            matches!(b, RichBlock::CodeBlock { id, code, .. }
+                if *id == pending_id && code.trim() == expected_code.trim())
+        }) else {
+            return WhiteboardUploadFinish::Superseded;
         };
-        let md = format!("![{alt}]({url})");
+        let original = original_image
+            .and_then(|(block_id, old_url)| self.find_image_by_block_and_url(block_id, old_url));
         self.push_undo();
-        let new_id = self.alloc_id();
-        self.blocks[pos] = RichBlock::Paragraph {
-            id: new_id,
-            content: RichText::from_markdown(&md),
+        let finish = if let Some((pos, ordinal, _)) = original {
+            if let Some(rt) = self.blocks[pos].rich_text_mut() {
+                rt.update_image(ordinal, alt.to_string(), url.to_string());
+            }
+            self.blocks.remove(pending_pos);
+            WhiteboardUploadFinish::ImageUpdated
+        } else {
+            let new_id = self.alloc_id();
+            self.blocks[pending_pos] = RichBlock::Paragraph {
+                id: new_id,
+                content: RichText::from_markdown(&format!("![{alt}]({url})")),
+            };
+            WhiteboardUploadFinish::Replaced
         };
         self.dirty = true;
         self.bump_revision();
-        true
+        finish
     }
 
     /// 远程白板图片回落为内联块时调用：

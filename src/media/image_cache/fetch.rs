@@ -256,6 +256,18 @@ pub fn load_image_original(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc
     Ok(Arc::new(img))
 }
 
+/// 图片原始字节：本地文件直接读，远程图先读磁盘缓存、没有再下载（并写盘）。
+/// 有 IO，只在后台线程调用。
+pub fn read_source_bytes(raw_uri: &str, base_dir: Option<&Path>) -> Result<Vec<u8>, String> {
+    let norm = normalize_uri(raw_uri);
+    if is_remote_uri(&norm) {
+        read_remote_bytes(&norm)
+    } else {
+        let path = resolve_local_image_path(&norm, base_dir).ok_or_else(|| "image not found".to_string())?;
+        std::fs::read(path).map_err(|e| e.to_string())
+    }
+}
+
 /// 远程图片字节：先读磁盘缓存，没有再下载并写盘
 fn read_remote_bytes(url: &str) -> Result<Vec<u8>, String> {
     if let Some(disk_path) = disk_cache_path(url)

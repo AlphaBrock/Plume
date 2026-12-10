@@ -31,7 +31,6 @@ pub const STICKY_SIZE: f32 = 200.;
 pub const STICKY_COLOR: Color = Color(0xff, 0xec, 0x99);
 pub const FRAME_COLOR: Color = Color(0x86, 0x8e, 0x96);
 /// 评论标记的边长和默认颜色
-#[cfg(test)]
 pub const COMMENT_SIZE: f32 = 28.;
 pub const COMMENT_COLOR: Color = Color(0xf0, 0x8c, 0x00);
 /// 套索圈选时线条和笔迹最多取多少个点来判断

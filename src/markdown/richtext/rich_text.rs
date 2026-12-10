@@ -445,6 +445,20 @@ impl RichText {
         Some((e.alt.as_deref().unwrap_or(""), e.url.as_deref().unwrap_or("")))
     }
 
+    /// 整段只有一张图片（前后至多空白）时返回 `(替代文字, 地址)`；没有图片的段落零开销返回。
+    pub fn sole_image(&self) -> Option<(&str, &str)> {
+        if !self.facts().has_image_hint {
+            return None;
+        }
+        let imgs = self.images();
+        let [e] = imgs.as_slice() else {
+            return None;
+        };
+        let url = e.url.as_deref().filter(|u| !u.is_empty())?;
+        (self.src[..e.src.start].trim().is_empty() && self.src[e.src.end..].trim().is_empty())
+            .then(|| (e.alt.as_deref().unwrap_or(""), url))
+    }
+
     /// 段落是否仅包含地址为 `url` 的这一张图片（图片前后至多有空白）。
     pub fn is_standalone_image(&self, url: &str) -> bool {
         let imgs = self.images();
@@ -936,10 +950,15 @@ fn atom_node(
             height,
         } => {
             let mut ready_logical_w: Option<f32> = None;
+            // 内嵌白板场景的 SVG（图床/本地 .excalidraw.svg）：按白板卡片同一套尺寸约束显示
+            let mut board_size: Option<(f32, f32)> = None;
             if let Some(base_dir) = image_base_dir {
                 match crate::media::image_cache::lookup_image_or_load(url, base_dir) {
                     crate::media::image_cache::ImageLookup::Ready(cached) => {
                         ready_logical_w = Some(cached.logical_width);
+                        if cached.has_embedded_scene {
+                            board_size = Some((cached.logical_width, cached.logical_height));
+                        }
                     }
                     status => {
                         let loading =
@@ -999,7 +1018,18 @@ fn atom_node(
             }
 
             // 图片尺寸随编辑器缩放倍率等比联动，与正文列宽保持一致观感
-            let img_width = match (width, in_table) {
+            let board_width = match (board_size, width, height, in_table) {
+                (Some((lw, lh)), None, None, false) => {
+                    let fit = (704.0 / lw.max(1.0))
+                        .min(crate::media::whiteboard_engine::BOARD_MAX_VIEW_HEIGHT / lh.max(1.0))
+                        .min(1.0);
+                    Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
+                        (lw * fit * z).round().max(1.0),
+                    ))))
+                }
+                _ => None,
+            };
+            let img_width = board_width.or(match (width, in_table) {
                 (Some(w), true) => Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
                     ((*w as f32).min(340.0) * z).round(),
                 )))),
@@ -1015,7 +1045,7 @@ fn atom_node(
                     )))
                 }),
                 (None, false) => None,
-            };
+            });
             let img_height = height.map(|h| {
                 DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
                     ((h as f32).min(520.0) * z).round(),

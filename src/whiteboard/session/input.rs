@@ -9,7 +9,6 @@ use gpui_kit::{
 };
 
 use crate::Shell;
-use crate::ui::theme;
 use crate::whiteboard::WbError;
 use crate::whiteboard::codec::{export, file, svg_embed};
 use crate::whiteboard::core::model::{Element, Kind, Vec2, vec2};
@@ -29,14 +28,21 @@ impl WhiteboardSession {
 
     pub(super) fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        self.export_menu_open = false;
         window.focus(&self.focus, cx);
+        self.stop_glide();
+        self.close_popovers();
         let button = match event.button {
             MouseButton::Left => PointerButton::Left,
             MouseButton::Middle => PointerButton::Middle,
             _ => PointerButton::Other,
         };
         let position = self.local(event.position);
+        // 评论工具点在画布上是开一个输入框，不是画东西
+        if self.editor.tool == Tool::Create(Kind::Comment) && button == PointerButton::Left && !self.editor.space {
+            self.start_comment(position, window, cx);
+            return;
+        }
+        self.settle_comments(cx);
         if self.editor.tool == Tool::Laser && button == PointerButton::Left && !self.editor.space {
             self.laser_down = true;
             self.laser_point(position, true, cx);
@@ -49,6 +55,9 @@ impl WhiteboardSession {
     pub(super) fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         let position = self.local(event.position);
         self.mouse = position;
+        if self.pin_moved(position, cx) {
+            return;
+        }
         if self.laser_down {
             self.laser_point(position, false, cx);
         }
@@ -69,12 +78,16 @@ impl WhiteboardSession {
     pub(super) fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if event.button == MouseButton::Left {
             self.laser_down = false;
+            if self.pin_up(cx) {
+                return;
+            }
         }
         self.editor.pointer_up();
         self.after(cx);
     }
 
     pub(super) fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.stop_glide();
         let delta = event.delta.pixel_delta(px(WHEEL_LINE));
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
         if event.modifiers.control || event.modifiers.platform {
@@ -84,6 +97,9 @@ impl WhiteboardSession {
                 (self.editor.camera.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM),
                 self.local(event.position),
             );
+        } else if event.modifiers.shift {
+            // Shift+滚轮横着平移
+            self.editor.pan(vec2(dy, 0.));
         } else {
             self.editor.pan(vec2(dx, dy));
         }
@@ -92,6 +108,7 @@ impl WhiteboardSession {
     }
 
     pub(super) fn pinch(&mut self, event: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.stop_glide();
         let zoom = (self.editor.camera.zoom * (1. + event.delta)).clamp(MIN_ZOOM, MAX_ZOOM);
         self.editor.zoom_to(zoom, self.local(event.position));
         cx.stop_propagation();
@@ -101,6 +118,8 @@ impl WhiteboardSession {
     pub(super) fn touch_gesture(&mut self, gesture: TouchGesture, cx: &mut Context<Self>) {
         match gesture {
             TouchGesture::Begin | TouchGesture::End => {
+                self.stop_glide();
+                self.laser_down = false;
                 self.editor.cancel_drag();
                 cx.notify();
             }
@@ -153,235 +172,187 @@ impl WhiteboardSession {
     // ---- 键盘与剪贴板 ----
 
     pub(super) fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let key = keystroke.key.as_str();
+        let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
+        let shift = keystroke.modifiers.shift;
+        // 导出对话框、色板、端点弹层先收起
+        if key == "escape" && (self.export.is_some() || self.picker.is_some() || self.heads_picker.is_some()) {
+            self.close_export();
+            self.close_popovers();
+            window.focus(&self.focus, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        // 导出对话框是模态的：其它按键不落到后面的画布上
+        if self.export.is_some() {
+            cx.stop_propagation();
+            return;
+        }
+        if self.comments.busy() && key == "escape" {
+            self.close_comments(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // 输入框里也能按 Ctrl+F；在查找栏里按 Esc 关掉它
+        if ctrl && key == "f" {
+            self.open_find(window, cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        if self.find.open && key == "escape" && self.find_input_focused(window, cx) {
+            self.close_find(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // 焦点在输入框里时按键是在打字，不是快捷键；Esc 让焦点回到画布
         if !self.focus.is_focused(window) {
-            if event.keystroke.key.as_str() == "escape" {
-                self.find.open = false;
+            if key == "escape" {
                 window.focus(&self.focus, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
             return;
         }
-        let key = event.keystroke.key.as_str();
-        let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
-        let shift = event.keystroke.modifiers.shift;
-
         if self.editor.editing.is_some() {
-            match key {
-                "escape" => {
-                    self.editor.commit_text();
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "enter" if ctrl => {
-                    self.editor.commit_text();
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "enter" => {
-                    self.editor.insert_text("\n");
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "backspace" => {
-                    if ctrl {
-                        self.editor.delete_word_backward();
-                    } else {
-                        self.editor.delete_backward();
-                    }
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "delete" => {
-                    if ctrl {
-                        self.editor.delete_word_forward();
-                    } else {
-                        self.editor.delete_forward();
-                    }
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "left" => {
-                    if ctrl {
-                        self.editor.move_cursor(text_edit::previous_word, shift);
-                    } else {
-                        self.editor.move_horizontal(false, shift);
-                    }
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "right" => {
-                    if ctrl {
-                        self.editor.move_cursor(text_edit::next_word, shift);
-                    } else {
-                        self.editor.move_horizontal(true, shift);
-                    }
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "up" => {
-                    self.editor.move_vertical(false, shift);
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "down" => {
-                    self.editor.move_vertical(true, shift);
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "home" => {
-                    self.editor.move_cursor(text_edit::line_start, shift);
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "end" => {
-                    self.editor.move_cursor(text_edit::line_end, shift);
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "a" if ctrl => {
-                    self.editor.select_all_text();
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "c" | "x" if ctrl => {
-                    if let Some(text) = self.editor.selected_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        if key == "x" {
-                            self.editor.insert_text("");
-                        }
-                    }
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                "v" if ctrl => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.editor.insert_text(&text);
-                    }
-                    cx.stop_propagation();
-                    self.after(cx);
-                    return;
-                }
-                _ => {
-                    cx.stop_propagation();
-                    return;
-                }
-            }
+            self.text_key(key, ctrl, shift, cx);
+            cx.stop_propagation();
+            return;
         }
-
         if key == "space" && !ctrl {
             self.editor.space = true;
             cx.stop_propagation();
             cx.notify();
             return;
         }
-
-        if ctrl {
-            match key {
-                "z" if shift => self.editor.redo(),
-                "z" => self.editor.undo(),
-                "y" => self.editor.redo(),
-                "a" => self.editor.select_all(),
-                "d" => self.editor.duplicate_selected(),
-                "g" if shift => self.editor.ungroup_selected(),
-                "g" => self.editor.group_selected(),
-                "c" => {
-                    if let Some(payload) = self.editor.copy() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(payload));
-                    }
+        let step = if shift { NUDGE_FAST } else { NUDGE };
+        let editor = &mut self.editor;
+        match (ctrl, key) {
+            (true, "z") if shift => editor.redo(),
+            (true, "z") => editor.undo(),
+            (true, "y") => editor.redo(),
+            (true, "a") => editor.select_all(),
+            (true, "d") => editor.duplicate_selected(),
+            (true, "c") => {
+                if let Some(payload) = editor.copy() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(payload));
                 }
-                "x" => {
-                    if let Some(payload) = self.editor.copy() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(payload));
-                        self.editor.delete_selected();
-                    }
-                }
-                "v" => self.paste_from_clipboard(cx),
-                "f" => {
-                    self.find.open = true;
-                    let input = self.find_input.clone();
-                    input.update(cx, |s, cx| s.focus(window, cx));
-                }
-                "0" => self.editor.zoom_to(1.0, self.center()),
-                "=" | "+" => self.editor.zoom_to(
-                    (self.editor.camera.zoom * BUTTON_ZOOM).clamp(MIN_ZOOM, MAX_ZOOM),
-                    self.center(),
-                ),
-                "-" => self.editor.zoom_to(
-                    (self.editor.camera.zoom / BUTTON_ZOOM).clamp(MIN_ZOOM, MAX_ZOOM),
-                    self.center(),
-                ),
-                "[" => self.editor.reorder(Order::Back),
-                "]" => self.editor.reorder(Order::Front),
-                "s" => {
-                    cx.stop_propagation();
-                    self.finish_session(false, window, cx);
-                    return;
-                }
-                _ => return,
             }
-            cx.stop_propagation();
-            self.after(cx);
-            return;
-        }
-
-        match key {
-            "escape" => {
-                if self.export_menu_open {
-                    self.export_menu_open = false;
-                } else if self.find.open {
-                    self.find.open = false;
-                } else if self.editor.is_dragging()
-                    || self.editor.tool != Tool::Select
-                    || !self.editor.selected.is_empty()
-                {
-                    self.editor.escape();
+            (true, "x") => {
+                if let Some(payload) = editor.copy() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(payload));
+                    editor.delete_selected();
+                }
+            }
+            (true, "v") => self.paste_from_clipboard(cx),
+            (true, "s") => {
+                cx.stop_propagation();
+                window.prevent_default();
+                self.finish_session(false, window, cx);
+                return;
+            }
+            (true, "o") => self.import_excalidraw_file(window, cx),
+            (true, "e") if shift => self.open_export(window, cx),
+            (true, "g") if shift => editor.ungroup_selected(),
+            (true, "g") => editor.group_selected(),
+            (true, "0") => editor.zoom_to(1., self.size * 0.5),
+            (true, "=" | "+") => self.zoom_by(BUTTON_ZOOM),
+            (true, "-") => self.zoom_by(1. / BUTTON_ZOOM),
+            (true, "]") => editor.reorder(if shift { Order::Front } else { Order::Forward }),
+            (true, "[") => editor.reorder(if shift { Order::Back } else { Order::Backward }),
+            (true, _) => return,
+            (false, "delete" | "backspace") => editor.delete_selected(),
+            (false, "escape") => {
+                if editor.is_dragging() || editor.tool != Tool::Select || !editor.selected.is_empty() {
+                    editor.escape();
                 } else {
+                    // 什么都没选、没在操作时 Esc 完成并保存，回到文档
                     cx.stop_propagation();
                     self.finish_session(false, window, cx);
                     return;
                 }
             }
-            "delete" | "backspace" => self.editor.delete_selected(),
-            "left" => self.editor.nudge(vec2(if shift { -NUDGE_FAST } else { -NUDGE }, 0.)),
-            "right" => self.editor.nudge(vec2(if shift { NUDGE_FAST } else { NUDGE }, 0.)),
-            "up" => self.editor.nudge(vec2(0., if shift { -NUDGE_FAST } else { -NUDGE })),
-            "down" => self.editor.nudge(vec2(0., if shift { NUDGE_FAST } else { NUDGE })),
-            "[" => self.editor.reorder(Order::Backward),
-            "]" => self.editor.reorder(Order::Forward),
-            "1" if shift => self.editor.fit(self.size),
-            "1" | "v" => self.editor.set_tool(Tool::Select),
-            "h" => self.editor.set_tool(Tool::Hand),
-            "2" | "r" => self.editor.set_tool(Tool::Create(Kind::Rectangle)),
-            "3" | "d" => self.editor.set_tool(Tool::Create(Kind::Diamond)),
-            "4" | "o" => self.editor.set_tool(Tool::Create(Kind::Ellipse)),
-            "5" | "a" => self.editor.set_tool(Tool::Create(Kind::Arrow)),
-            "6" => self.editor.set_tool(Tool::Create(Kind::Line)),
-            "7" | "p" => self.editor.set_tool(Tool::Create(Kind::Draw)),
-            "8" | "t" => self.editor.set_tool(Tool::Create(Kind::Text)),
-            "s" => self.editor.set_tool(Tool::Create(Kind::Sticky)),
-            "f" => self.editor.set_tool(Tool::Create(Kind::Frame)),
-            "0" | "e" => self.editor.set_tool(Tool::Eraser),
-            "l" => self.editor.set_tool(Tool::Lasso),
-            "b" => self.editor.set_tool(Tool::Bucket),
-            "k" => self.editor.set_tool(Tool::Laser),
+            (false, "enter") if editor.placing_line() => editor.finish_line(),
+            (false, "left") => editor.nudge(vec2(-step, 0.)),
+            (false, "right") => editor.nudge(vec2(step, 0.)),
+            (false, "up") => editor.nudge(vec2(0., -step)),
+            (false, "down") => editor.nudge(vec2(0., step)),
+            (false, "1" | "!") if shift => editor.fit(self.size),
+            (false, "v" | "1") => editor.set_tool(Tool::Select),
+            (false, "h") => editor.set_tool(Tool::Hand),
+            (false, "r" | "2") => editor.set_tool(Tool::Create(Kind::Rectangle)),
+            (false, "d" | "3") => editor.set_tool(Tool::Create(Kind::Diamond)),
+            (false, "o" | "4") => editor.set_tool(Tool::Create(Kind::Ellipse)),
+            (false, "a" | "5") => editor.set_tool(Tool::Create(Kind::Arrow)),
+            (false, "l" | "6") => editor.set_tool(Tool::Create(Kind::Line)),
+            (false, "p" | "7") => editor.set_tool(Tool::Create(Kind::Draw)),
+            (false, "t" | "8") => editor.set_tool(Tool::Create(Kind::Text)),
+            (false, "n" | "9") => editor.set_tool(Tool::Create(Kind::Sticky)),
+            (false, "f") => editor.set_tool(Tool::Create(Kind::Frame)),
+            (false, "s") => editor.set_tool(Tool::Lasso),
+            (false, "c") => editor.set_tool(Tool::Create(Kind::Comment)),
+            (false, "b") => editor.set_tool(Tool::Bucket),
+            (false, "k") => editor.set_tool(Tool::Laser),
+            (false, "i") => self.pick_insert_image(window, cx),
+            (false, "e" | "0") => editor.set_tool(Tool::Eraser),
             _ => return,
         }
+        // 快捷键处理过了，不再交给输入法，否则按 T 选文字工具后会多打出一个 t
         cx.stop_propagation();
+        window.prevent_default();
         self.after(cx);
+    }
+
+    /// 正在编辑文字时的按键。
+    fn text_key(&mut self, key: &str, ctrl: bool, shift: bool, cx: &mut Context<Self>) {
+        // 画框名称只有一行
+        let single_line = self.editor.editing_kind() == Some(Kind::Frame);
+        let editor = &mut self.editor;
+        match (ctrl, key) {
+            (false, "escape") | (true, "enter") => editor.commit_text(),
+            (false, "enter") if single_line => editor.commit_text(),
+            (false, "enter") => editor.insert_text("\n"),
+            (false, "backspace") => editor.delete_backward(),
+            (true, "backspace") => editor.delete_word_backward(),
+            (false, "delete") => editor.delete_forward(),
+            (true, "delete") => editor.delete_word_forward(),
+            (false, "left") => editor.move_horizontal(false, shift),
+            (false, "right") => editor.move_horizontal(true, shift),
+            (true, "left") => editor.move_cursor(text_edit::previous_word, shift),
+            (true, "right") => editor.move_cursor(text_edit::next_word, shift),
+            (_, "up") => editor.move_vertical(false, shift),
+            (_, "down") => editor.move_vertical(true, shift),
+            (false, "home") => editor.move_cursor(text_edit::line_start, shift),
+            (false, "end") => editor.move_cursor(text_edit::line_end, shift),
+            (true, "home") => editor.move_cursor(text_edit::text_start, shift),
+            (true, "end") => editor.move_cursor(text_edit::text_end, shift),
+            (true, "a") => editor.select_all_text(),
+            (true, key @ ("c" | "x")) => {
+                let Some(selected) = editor.selected_text() else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                if key == "x" {
+                    editor.delete_backward();
+                }
+            }
+            (true, "v") => {
+                if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    editor.insert_text(&pasted);
+                }
+            }
+            _ => return,
+        }
+        self.after(cx);
+    }
+
+    pub(super) fn zoom_by(&mut self, factor: f32) {
+        self.stop_glide();
+        let center = self.center();
+        let zoom = (self.editor.camera.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.editor.zoom_to(zoom, center);
     }
 
     pub(super) fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -423,18 +394,14 @@ impl WhiteboardSession {
                 if let Ok(text) = String::from_utf8(bytes)
                     && let Some(loaded) = file::load(&text)
                 {
-                    self.editor.replace_all(loaded.elements);
-                    self.editor.fit(self.size);
-                    self.after(cx);
+                    self.load_scene(loaded, cx);
                     return;
                 }
             } else if ext == "svg"
                 && let Some(scene) = svg_embed::extract_scene_json(&bytes)
                 && let Some(loaded) = file::load(&scene)
             {
-                self.editor.replace_all(loaded.elements);
-                self.editor.fit(self.size);
-                self.after(cx);
+                self.load_scene(loaded, cx);
                 return;
             } else if let Some((pic, nat)) = picture::from_bytes(bytes) {
                 self.editor.insert_picture(pic, nat, self.size);
@@ -480,6 +447,18 @@ impl WhiteboardSession {
         .detach();
     }
 
+    /// 打开的场景换掉整块画布；有认不出的元素时告诉用户丢了几个（原版如此）。
+    fn load_scene(&mut self, loaded: file::Loaded, cx: &mut Context<Self>) {
+        let skipped = loaded.skipped;
+        self.editor.replace_all(loaded.elements);
+        self.editor.fit(self.size);
+        self.after(cx);
+        if skipped > 0 {
+            let locale = cx.global::<Shell>().locale;
+            self.notify_user(locale.format("wb_elements_skipped", "count", &skipped), cx);
+        }
+    }
+
     pub(super) fn import_excalidraw_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = cx.global::<Shell>().locale;
         let dialog = cx.prompt_for_paths(PathPromptOptions {
@@ -499,18 +478,16 @@ impl WhiteboardSession {
                 .background_spawn(async move {
                     let bytes = std::fs::read(&path).ok()?;
                     if let Some(scene) = svg_embed::extract_scene_json(&bytes) {
-                        return file::load(&scene).map(|l| l.elements);
+                        return file::load(&scene);
                     }
                     let text = String::from_utf8(bytes).ok()?;
-                    file::load(&text).map(|l| l.elements)
+                    file::load(&text)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let locale = cx.global::<Shell>().locale;
-                if let Some(elements) = loaded {
-                    this.editor.replace_all(elements);
-                    this.editor.fit(this.size);
-                    this.after(cx);
+                if let Some(loaded) = loaded {
+                    this.load_scene(loaded, cx);
                 } else {
                     this.notify_user(locale.text("wb_open_failed"), cx);
                 }
@@ -519,22 +496,23 @@ impl WhiteboardSession {
         .detach();
     }
 
-    pub(super) fn copy_board_image(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn copy_board_image(&mut self, scale: f32, background: bool, cx: &mut Context<Self>) {
         let locale = cx.global::<Shell>().locale;
-        if self.editor.elements.is_empty() {
+        self.editor.commit_text();
+        // 选中了东西时只导出选中的（连同整组），否则导出全部；评论不在图里
+        let elements: Vec<Element> = self.editor.export_set().into_iter().cloned().collect();
+        if elements.is_empty() {
             self.notify_user(locale.text("wb_empty_card"), cx);
             return;
         }
-        let dark = theme::is_dark(cx);
-        let elements = self.editor.elements.clone();
+        // 和导出对话框的预览、PNG 一样按浅色画（原版如此）：贴到别处时颜色不随 Plume 主题变
         cx.spawn(async move |this, cx| {
             let res: Result<(), WbError> = cx
                 .background_spawn(async move {
                     let refs: Vec<&Element> = elements.iter().collect();
                     let mut renderer = Renderer::default();
-                    let pixmap =
-                        crate::whiteboard::render::export_toned(&mut renderer, &refs, 2.0, true, dark)
-                            .ok_or(WbError::EmptyCanvas)?;
+                    let pixmap = crate::whiteboard::render::export(&mut renderer, &refs, scale, background)
+                        .ok_or(WbError::EmptyCanvas)?;
                     platform::copy_png(&pixmap)
                 })
                 .await;
@@ -549,10 +527,23 @@ impl WhiteboardSession {
         .detach();
     }
 
-    pub(super) fn export_board_file(&mut self, ext: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn export_board_file(
+        &mut self,
+        ext: &'static str,
+        scale: f32,
+        background: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let suggested = format!("whiteboard-{}.{ext}", platform::timestamp());
         let start_dir = self.default_dir.clone();
-        let elements = self.editor.elements.clone();
+        self.editor.commit_text();
+        // 图片只导出选中的（没选时全部）；.excalidraw 文件保存整块白板（含评论）
+        let elements: Vec<Element> = if ext == "excalidraw" {
+            self.editor.elements.clone()
+        } else {
+            self.editor.export_set().into_iter().cloned().collect()
+        };
         let dialog = cx.prompt_for_new_path(&start_dir, Some(&suggested));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(raw_path))) = dialog.await else {
@@ -564,13 +555,13 @@ impl WhiteboardSession {
                         "png" => {
                             let refs: Vec<&Element> = elements.iter().collect();
                             let mut renderer = Renderer::default();
-                            let pixmap = crate::whiteboard::render::export(&mut renderer, &refs, 2.0, true)
+                            let pixmap = crate::whiteboard::render::export(&mut renderer, &refs, scale, background)
                                 .ok_or(WbError::EmptyCanvas)?;
                             export::write_png(&raw_path, &pixmap).map_err(WbError::Io)
                         }
                         "excalidraw.svg" => {
                             let outline = platform::is_hand_font_installed();
-                            let svg_str = svg_embed::export_excalidraw_svg(&elements, measure, true, outline)
+                            let svg_str = svg_embed::export_excalidraw_svg(&elements, measure, background, outline)
                                 .ok_or(WbError::EmptyCanvas)?;
                             let path = if raw_path.to_string_lossy().to_ascii_lowercase().ends_with(".svg") {
                                 raw_path

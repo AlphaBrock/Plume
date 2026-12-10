@@ -939,5 +939,5 @@ pub use decode::{
 pub use fetch::{
     ImageLookup, cached_image_has_embedded_scene, cached_image_is_full, get_cached_image,
     is_image_loading_or_reloading, load_image_full, load_image_original, lookup_image_or_load,
-    reload_image, resolve_image_source, seed_cached_image,
+    read_source_bytes, reload_image, resolve_image_source, seed_cached_image,
 };

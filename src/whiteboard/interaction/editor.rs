@@ -6,7 +6,6 @@ use crate::whiteboard::core::elbow;
 use crate::whiteboard::codec::file;
 use crate::whiteboard::core::layout;
 pub use crate::whiteboard::core::layout::Measure;
-#[cfg(test)]
 use crate::whiteboard::core::model::{COMMENT_COLOR, COMMENT_SIZE, Reply};
 use crate::whiteboard::core::model::{
     ArrowKind, Bind, Head, Color, Element, FillStyle, Handle, Kind, Rect, STICKY_COLOR, STICKY_SIZE, Style,
@@ -301,7 +300,6 @@ impl Editor {
     }
 
     /// 选中的元素里有没有编组：能不能拆开、能不能编组。
-    #[cfg(test)]
     pub fn grouping(&self) -> (bool, bool) {
         let selected: Vec<&Element> = self.selected_elements().collect();
         let outer: Vec<Option<&String>> = selected.iter().map(|element| element.groups.last()).collect();
@@ -323,7 +321,6 @@ impl Editor {
 
     /// 导出的范围：选中了元素时只导出选中的（连同画框里的），否则导出整个画布。
     /// 评论是给看画布的人留的话，不进导出的图片。
-    #[cfg(test)]
     pub fn export_set(&self) -> Vec<&Element> {
         let drawn = || self.elements.iter().filter(|element| element.kind != Kind::Comment);
         let ids = self.grouped_ids();
@@ -1426,7 +1423,6 @@ impl Editor {
     }
 
     /// 正在编辑的是哪种元素的文字。
-    #[cfg(test)]
     pub fn editing_kind(&self) -> Option<Kind> {
         self.editing.as_ref().and_then(|edit| self.element(&edit.id)).map(|element| element.kind)
     }
@@ -1697,14 +1693,13 @@ impl Editor {
     }
 
     /// 属性面板针对哪些类型：选中的元素，或者当前要画的类型。
-    #[cfg(test)]
     pub fn styled_kinds(&self) -> Vec<Kind> {
         let mut kinds: Vec<Kind> = self.selected_elements().map(|element| element.kind).collect();
         // 评论没有可调的样式
-        if let (true, Tool::Create(kind)) = (kinds.is_empty(), self.tool) {
-            if kind != Kind::Comment {
-                kinds.push(kind);
-            }
+        if let (true, Tool::Create(kind)) = (kinds.is_empty(), self.tool)
+            && kind != Kind::Comment
+        {
+            kinds.push(kind);
         }
         if let Some(element) = self.editing.as_ref().and_then(|edit| self.element(&edit.id)) {
             kinds.push(element.kind);
@@ -1740,12 +1735,10 @@ impl Editor {
     }
 
     /// 拖滑块、输入色号这类连续的修改：开始后每次 set_style 都不记撤销，结束时算一步。
-    #[cfg(test)]
     pub fn begin_adjusting(&mut self) {
         self.adjusting = true;
     }
 
-    #[cfg(test)]
     pub fn end_adjusting(&mut self) {
         self.adjusting = false;
         if self.editing.is_none() {
@@ -1789,7 +1782,6 @@ impl Editor {
     }
 
     /// 选中的连线两头的样子；没有选中连线时是新箭头的设置。
-    #[cfg(test)]
     pub fn shown_heads(&self) -> (Option<Head>, Option<Head>) {
         self.selected_elements()
             .find(|element| element.kind.is_linear())
@@ -1892,13 +1884,11 @@ impl Editor {
     // ---- 评论 ----
 
     /// 画布上的评论，按添加的先后。
-    #[cfg(test)]
     pub fn comments(&self) -> impl Iterator<Item = &Element> {
         self.elements.iter().filter(|element| element.kind == Kind::Comment)
     }
 
     /// 在 point（画布坐标）留一条评论，标记的尖角指着这里。返回它的 id；内容是空的就不留。
-    #[cfg(test)]
     pub fn add_comment(&mut self, point: Vec2, text: &str, now: &str) -> Option<String> {
         let text = text.trim();
         if text.is_empty() {
@@ -1918,7 +1908,6 @@ impl Editor {
         Some(id)
     }
 
-    #[cfg(test)]
     fn change_comment(&mut self, id: &str, action: impl FnOnce(&mut Element)) {
         self.change(|editor| {
             if let Some(element) = editor.element_mut(id).filter(|element| element.kind == Kind::Comment) {
@@ -1927,7 +1916,6 @@ impl Editor {
         });
     }
 
-    #[cfg(test)]
     pub fn reply_to_comment(&mut self, id: &str, text: &str, now: &str) {
         let text = text.trim();
         if text.is_empty() {
@@ -1942,7 +1930,6 @@ impl Editor {
     }
 
     /// 改写评论里的一条：index 是 0 时改评论本身，1 起是各条回复。改成空的不算数。
-    #[cfg(test)]
     pub fn edit_comment(&mut self, id: &str, index: usize, text: &str) {
         let text = text.trim().to_string();
         if text.is_empty() {
@@ -1959,7 +1946,6 @@ impl Editor {
     }
 
     /// 删掉一条回复，index 从 1 起。
-    #[cfg(test)]
     pub fn delete_reply(&mut self, id: &str, index: usize) {
         self.change_comment(id, |comment| {
             if (1..=comment.replies.len()).contains(&index) {
@@ -1968,18 +1954,15 @@ impl Editor {
         });
     }
 
-    #[cfg(test)]
     pub fn resolve_comment(&mut self, id: &str, resolved: bool) {
         self.change_comment(id, |comment| comment.resolved = resolved);
     }
 
-    #[cfg(test)]
     pub fn delete_comment(&mut self, id: &str) {
         self.change(|editor| editor.elements.retain(|element| element.id != id || element.kind != Kind::Comment));
     }
 
     /// 拖动评论的标记，tip 是尖角的新位置（画布坐标）。拖完要调 drop_comment，整个拖动算一步撤销。
-    #[cfg(test)]
     pub fn drag_comment(&mut self, id: &str, tip: Vec2) {
         self.begin();
         if let Some(comment) = self.element_mut(id).filter(|element| element.kind == Kind::Comment) {
@@ -1987,13 +1970,11 @@ impl Editor {
         }
     }
 
-    #[cfg(test)]
     pub fn drop_comment(&mut self) {
         self.finish();
     }
 
     /// 平移画面，让 point（画布坐标）落在屏幕上的 target。
-    #[cfg(test)]
     pub fn bring_to(&mut self, point: Vec2, target: Vec2) {
         let shown = self.camera.to_screen(point);
         self.pan(target - shown);

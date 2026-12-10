@@ -315,6 +315,19 @@ impl MarkdownWorkspace {
                     )
                 } else {
                     let (type_el, _color_hex): (AnyElement, u32) = match block {
+                        // 白板图片段落显示成白板卡片，手柄也和内联白板一致
+                        RichBlock::Paragraph { content, .. }
+                            if content.sole_image().is_some_and(|(_, url)| {
+                                super::whiteboard_card::is_whiteboard_image(url, self.asset_base_dir().as_deref())
+                            }) =>
+                        (
+                            Icon::default()
+                                .path("icons/pen-tool.svg")
+                                .size(px(12.5))
+                                .text_color(Hsla::from(rgb(0x006cca)))
+                                .into_any_element(),
+                            0x006cca,
+                        ),
                         RichBlock::Paragraph { .. } => (
                             div()
                                 .text_size(px(11.5))

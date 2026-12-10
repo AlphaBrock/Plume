@@ -8,7 +8,11 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+mod comments;
+mod export_ui;
+mod find_ui;
 mod input;
+mod palette;
 mod ui;
 
 use std::hash::{Hash, Hasher};
@@ -20,7 +24,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use futures::StreamExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{DialogDescription, DialogFooter, DialogTitle};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme, Sizable, WindowExt, v_flex};
 use gpui_kit::{
     Bounds, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -41,7 +46,6 @@ use crate::whiteboard::core::model::{
 use crate::whiteboard::core::layout;
 use crate::whiteboard::core::text_edit;
 use crate::whiteboard::interaction::editor::{Editor, Hover, Modifiers, Tool};
-use crate::whiteboard::interaction::find;
 use crate::whiteboard::render::cursor::ToolCursor;
 use crate::whiteboard::render::glyphs::{self, Glyph};
 use crate::whiteboard::render::{Camera, Renderer, View, footprint, measure};
@@ -56,6 +60,8 @@ pub(super) fn hsla_to_color(c: Hsla) -> Color {
     )
 }
 
+/// 编辑层铺在编辑区卡片里（外框 1px 描边）：里面的底色和画布按这个圆角画
+pub(super) const INNER_RADIUS: f32 = theme::PANEL_RADIUS - 1.;
 const LASER_LIFE: Duration = Duration::from_millis(1200);
 const LASER_TICK: Duration = Duration::from_millis(16);
 const LASER_SPACING: f32 = 1.5;
@@ -67,24 +73,7 @@ const NUDGE: f32 = 1.;
 const NUDGE_FAST: f32 = 10.;
 const NOTICE_TIME: Duration = Duration::from_secs(3);
 
-const STROKES: [Color; 6] = [
-    Color(0x1e, 0x1e, 0x1e),
-    Color(0xe0, 0x31, 0x31),
-    Color(0x2f, 0x9e, 0x44),
-    Color(0x19, 0x71, 0xc2),
-    Color(0xf0, 0x8c, 0x00),
-    Color(0x79, 0x50, 0xf2),
-];
-
-const BACKGROUNDS: [Option<Color>; 6] = [
-    None,
-    Some(Color(0xff, 0xc9, 0xc9)),
-    Some(Color(0xb2, 0xf2, 0xbb)),
-    Some(Color(0xa5, 0xd8, 0xff)),
-    Some(Color(0xff, 0xec, 0x99)),
-    Some(Color(0xe5, 0xdb, 0xff)),
-];
-
+/// 选了填充方式但还没有背景色时用的颜色，否则点了看不出变化
 const DEFAULT_FILL: Color = Color(0xa5, 0xd8, 0xff);
 
 /// 白板会话关闭时的回传结果。
@@ -121,41 +110,6 @@ fn random_seed() -> u64 {
 
 fn to_modifiers(m: &gpui_kit::Modifiers) -> Modifiers {
     Modifiers { shift: m.shift }
-}
-
-#[derive(Default)]
-struct FindState {
-    open: bool,
-    query: String,
-    hits: Vec<String>,
-    current: usize,
-}
-
-impl FindState {
-    fn set_query(&mut self, query: String, elements: &[Element]) {
-        self.query = query;
-        self.refresh(elements);
-        self.current = 0;
-    }
-
-    fn refresh(&mut self, elements: &[Element]) {
-        self.hits = find::matches(elements, &self.query);
-        if self.current >= self.hits.len() {
-            self.current = 0;
-        }
-    }
-
-    fn step(&mut self, delta: isize) {
-        if self.hits.is_empty() {
-            return;
-        }
-        let n = self.hits.len() as isize;
-        self.current = (self.current as isize + delta).rem_euclid(n) as usize;
-    }
-
-    fn current_id(&self) -> Option<&str> {
-        self.hits.get(self.current).map(String::as_str)
-    }
 }
 
 struct FrameLayers {
@@ -218,11 +172,23 @@ pub struct WhiteboardSession {
     caret_key: Option<(String, usize, usize, usize)>,
     blinking: bool,
     over_text: bool,
-    find: FindState,
+    find: find_ui::Find,
+    /// 查找跳转时镜头正在平滑移动
+    glide: Option<find_ui::Glide>,
     find_input: Entity<InputState>,
+    comments: comments::Comments,
+    comment_input: Entity<TextareaState>,
     props_scroll: ScrollHandle,
+    /// 打开着的色板（改哪个颜色）；点画布、按 Esc 收起
+    picker: Option<palette::ColorTarget>,
+    /// 打开着的端点弹层：`true` 终点、`false` 起点
+    heads_picker: Option<bool>,
+    opacity_slider: Entity<SliderState>,
+    opacity_input: Entity<InputState>,
+    hex_input: Entity<InputState>,
     glyph_cache: RefCell<HashMap<(Glyph, u32, Color), Arc<RenderImage>>>,
-    export_menu_open: bool,
+    /// 打开着的导出对话框
+    export: Option<export_ui::ExportDialog>,
     default_dir: PathBuf,
     on_request_close: Option<RequestCloseCallback>,
     _subscriptions: Vec<Subscription>,
@@ -236,6 +202,9 @@ impl Drop for WhiteboardSession {
         }
         if let Some((_, _, img)) = self.overlay_layer.take() {
             image_cache::queue_drop_image(img);
+        }
+        if let Some(mut dialog) = self.export.take() {
+            dialog.release();
         }
         for (_, img) in self.glyph_cache.borrow_mut().drain() {
             image_cache::queue_drop_image(img);
@@ -271,20 +240,27 @@ impl WhiteboardSession {
         let find_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.text("wb_find_placeholder"))
         });
-        let sub = cx.subscribe(&find_input, |this, input, ev: &InputEvent, cx| match ev {
-            InputEvent::Change => {
-                let query = input.read(cx).value().to_string();
-                this.find.set_query(query, &this.editor.elements);
-                this.jump_to_find_hit();
-                cx.notify();
-            }
-            InputEvent::PressEnter { secondary, .. } => {
-                this.find.step(if *secondary { -1 } else { 1 });
-                this.jump_to_find_hit();
-                cx.notify();
-            }
-            _ => {}
+        let comment_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
         });
+        let opacity_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(1.)
+                .default_value(editor.shown_style().opacity as f32)
+        });
+        let opacity_input = cx.new(|cx| InputState::new(window, cx));
+        let hex_input = cx.new(|cx| InputState::new(window, cx));
+        let subs = vec![
+            cx.subscribe(&find_input, Self::find_typed),
+            cx.subscribe(&comment_input, Self::comment_typed),
+            cx.subscribe(&opacity_slider, Self::opacity_dragged),
+            cx.subscribe(&opacity_input, Self::opacity_typed),
+            cx.subscribe(&hex_input, Self::hex_typed),
+        ];
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -324,14 +300,22 @@ impl WhiteboardSession {
             caret_key: None,
             blinking: false,
             over_text: false,
-            find: FindState::default(),
+            find: find_ui::Find::default(),
+            glide: None,
             find_input,
+            comments: comments::Comments::default(),
+            comment_input,
             props_scroll: ScrollHandle::new(),
+            picker: None,
+            heads_picker: None,
+            opacity_slider,
+            opacity_input,
+            hex_input,
             glyph_cache: RefCell::new(HashMap::new()),
-            export_menu_open: false,
+            export: None,
             default_dir,
             on_request_close: Some(on_request_close),
-            _subscriptions: vec![sub],
+            _subscriptions: subs,
         }
     }
 
@@ -442,6 +426,11 @@ impl WhiteboardSession {
     }
 
     /// 同步收尾入口：取出最终结果（幂等，只产出一次），供工作区立即写回文档后再释放会话。
+    /// 第一帧画布已经画好（首帧要整张光栅化，较慢）：宿主据此再开始进场动画，免得动画被首帧吞掉
+    pub fn first_frame_ready(&self) -> bool {
+        self.base_layer.is_some()
+    }
+
     pub fn take_outcome(&mut self) -> Option<SessionOutcome> {
         if self.outcome_taken {
             return None;
@@ -470,8 +459,12 @@ impl WhiteboardSession {
         cx: &mut Context<Self>,
     ) {
         self.open_font_settings = open_font_settings;
+        // 写了一半的评论或回复也算内容：收尾前发出去，和点别处落笔一致
+        self.settle_comments(cx);
         if let Some(req) = self.on_request_close.take() {
-            cx.defer_in(window, move |_, window, cx| req(window, cx));
+            // 必须用窗口级 defer：`cx.defer_in` 执行回调时仍借用着本会话实体，
+            // 而工作区收尾要 `session.update(take_outcome)`，重入更新会 panic（Windows 上表现为 0xc0000409 闪退）
+            window.defer(cx, move |window, cx| req(window, cx));
         }
     }
 
@@ -484,9 +477,7 @@ impl WhiteboardSession {
     }
 
     fn after(&mut self, cx: &mut Context<Self>) {
-        if self.find.open {
-            self.find.refresh(&self.editor.elements);
-        }
+        self.refresh_find();
         self.keep_blinking(cx);
         cx.notify();
     }
@@ -529,6 +520,92 @@ impl WhiteboardSession {
         .detach();
     }
 
+    // ---- 面板上的滑块和输入框 ----
+
+    fn opacity_dragged(&mut self, _: Entity<SliderState>, event: &SliderEvent, cx: &mut Context<Self>) {
+        match event {
+            SliderEvent::Change(value) => {
+                let opacity = value.end().round().clamp(0., 100.) as u8;
+                // 拖动过程中的每一步不单独记撤销
+                self.editor.begin_adjusting();
+                self.editor.set_style(|style| style.opacity = opacity);
+                cx.notify();
+            }
+            SliderEvent::Release(_) => {
+                self.editor.end_adjusting();
+                self.after(cx);
+            }
+        }
+    }
+
+    fn opacity_typed(&mut self, input: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>) {
+        match event {
+            InputEvent::Change => {
+                if let Ok(value) = input.read(cx).value().trim().parse::<f32>() {
+                    let opacity = value.round().clamp(0., 100.) as u8;
+                    self.editor.begin_adjusting();
+                    self.editor.set_style(|style| style.opacity = opacity);
+                    cx.notify();
+                }
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                self.editor.end_adjusting();
+                self.after(cx);
+            }
+            InputEvent::Focus => {}
+        }
+    }
+
+    fn hex_typed(&mut self, input: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>) {
+        match event {
+            InputEvent::Change => {
+                let typed = input.read(cx).value();
+                let color = Color::parse(&format!("#{}", typed.trim().trim_start_matches('#')));
+                if let (Some(color), Some(target)) = (color, self.picker) {
+                    self.editor.begin_adjusting();
+                    target.set(&mut self.editor, Some(color));
+                    cx.notify();
+                }
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                self.editor.end_adjusting();
+                self.after(cx);
+            }
+            InputEvent::Focus => {}
+        }
+    }
+
+    /// 选中的元素变了，面板上的滑块和输入框跟着显示它的值。正在输入的框不动。
+    fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let style = self.editor.shown_style();
+        let opacity = style.opacity as f32;
+        if self.opacity_slider.read(cx).value().end() != opacity {
+            self.opacity_slider
+                .update(cx, |slider, cx| slider.set_value(opacity, window, cx));
+        }
+        let show = |input: &Entity<InputState>, text: String, window: &mut Window, cx: &mut Context<Self>| {
+            let focused = input.focus_handle(cx).is_focused(window);
+            if !focused && input.read(cx).value().as_ref() != text.as_str() {
+                input.update(cx, |input, cx| input.set_value(SharedString::from(text), window, cx));
+            }
+        };
+        show(&self.opacity_input, style.opacity.to_string(), window, cx);
+        if let Some(target) = self.picker {
+            let hex = target
+                .get(&self.editor)
+                .map_or(String::new(), |color| color.hex()[1..].to_string());
+            show(&self.hex_input, hex, window, cx);
+        }
+    }
+
+    /// 收起色板与端点弹层（点画布、按 Esc、点工具栏时）。
+    fn close_popovers(&mut self) -> bool {
+        let open = self.picker.is_some() || self.heads_picker.is_some();
+        self.picker = None;
+        self.heads_picker = None;
+        open
+    }
+
     fn act(&mut self, window: &mut Window, cx: &mut Context<Self>, action: impl FnOnce(&mut Editor)) {
         action(&mut self.editor);
         window.focus(&self.focus, cx);
@@ -550,31 +627,6 @@ impl WhiteboardSession {
             });
         })
         .detach();
-    }
-
-    fn jump_to_find_hit(&mut self) {
-        if let Some(id) = self.find.current_id()
-            && let Some(element) = self.editor.element(id)
-            && let Some(area) = find::area(element)
-        {
-            self.editor.camera = find::focus(self.editor.camera, area, self.size);
-        }
-    }
-
-    fn find_marks(&self) -> Vec<(String, Vec<[Vec2; 4]>, bool)> {
-        if !self.find.open || self.find.query.trim().is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for (idx, id) in self.find.hits.iter().enumerate() {
-            if let Some(el) = self.editor.element(id) {
-                let quads = find::highlights(el, &self.find.query, measure);
-                if !quads.is_empty() {
-                    out.push((id.clone(), quads, idx == self.find.current));
-                }
-            }
-        }
-        out
     }
 
     // ---- 双层合成绘制（底图层 + 脏矩形活动层） ----
@@ -690,6 +742,30 @@ impl WhiteboardSession {
             element.hash_all(&mut ov_hasher);
         }
         editor.selected.hash(&mut ov_hasher);
+        // 选中框/手柄与查找高亮都画在活动层：它们所依附元素的几何（方向键微移、撤销、改描边等不经拖拽的修改）
+        // 也必须进入缓存键，否则底图已更新而活动层仍复用旧位置的选中框
+        show_selection.hash(&mut ov_hasher);
+        if show_selection {
+            let (loose, groups) = editor.selection_outlines();
+            for element in &loose {
+                element.hash_all(&mut ov_hasher);
+            }
+            for area in groups.iter().chain(editor.selection_frame().as_ref()) {
+                for v in [area.x, area.y, area.w, area.h] {
+                    v.to_bits().hash(&mut ov_hasher);
+                }
+            }
+        }
+        for (id, quads, current) in &marks {
+            id.hash(&mut ov_hasher);
+            current.hash(&mut ov_hasher);
+            if let Some(el) = editor.element(id) {
+                el.hash_all(&mut ov_hasher);
+            }
+            for corner in quads.iter().flatten() {
+                (corner.x.to_bits(), corner.y.to_bits()).hash(&mut ov_hasher);
+            }
+        }
         editor.erasing().hash(&mut ov_hasher);
         editor.marquee().is_some().hash(&mut ov_hasher);
         if let Some(m) = editor.marquee() {
@@ -1039,10 +1115,11 @@ impl Render for WhiteboardSession {
             },
             move |bounds, layers, window, cx| {
                 if let Some(layers) = layers {
+                    // 外层只按矩形裁剪：底图自己带上编辑区卡片的圆角，四角才不会露出尖角
                     let _ = window.paint_image(
                         bounds,
                         bounds,
-                        gpui_kit::Corners::default(),
+                        gpui_kit::Corners::all(px(INNER_RADIUS)),
                         layers.base,
                         0,
                         false,
@@ -1107,7 +1184,11 @@ impl Render for WhiteboardSession {
                 )
         });
 
-        let props = self.render_properties_panel(pal, locale, scale, cx);
+        self.sync_inputs(window, cx);
+        self.sync_comments(window, cx);
+        let comment_layer = self.render_comment_layer(pal, locale, cx);
+        let props = self.render_style_panel(pal, locale, scale, dark, cx);
+        let popover = self.render_style_popover(pal, locale, scale, dark, cx);
 
         div()
             .id("whiteboard-session-overlay")
@@ -1116,6 +1197,7 @@ impl Render for WhiteboardSession {
             .left_0()
             .size_full()
             .occlude()
+            .rounded(px(INNER_RADIUS))
             .bg(pal.paper_bg)
             .track_focus(&self.focus)
             .cursor(self.cursor())
@@ -1132,13 +1214,15 @@ impl Render for WhiteboardSession {
             .on_drop(cx.listener(Self::on_drop_paths))
             .child(surface)
             .children(empty_hint)
-            .child(self.render_top_toolbar(pal, locale, cx))
+            .children(comment_layer)
+            .child(self.render_top_bars(pal, locale, cx))
+            .child(self.render_comment_button(locale, cx))
             .children(props)
-            .when(self.export_menu_open, |d| {
-                d.child(self.render_export_menu(pal, locale, cx))
-            })
-            .when(self.find.open, |d| d.child(self.render_find_bar(pal, locale, cx)))
-            .child(self.render_bottom_zoom_bar(pal, locale, cx))
+            .children(popover)
+            .children(self.render_find_bar(pal, locale, cx))
+            .children(self.render_comment_list(pal, locale, cx))
+            .child(self.render_view_bar(locale, cx))
+            .children(self.render_export_dialog(pal, locale, cx))
             .children(notice_banner)
     }
 }

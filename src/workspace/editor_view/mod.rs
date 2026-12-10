@@ -4,7 +4,7 @@ mod block_chrome;
 mod block_controls;
 mod html_card;
 mod media_cards;
-mod whiteboard_card;
+pub(super) mod whiteboard_card;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -422,6 +422,17 @@ impl MarkdownWorkspace {
                 let est_w = (if view_w > 1.0 { view_w.min(col_max_w_f32) } else { col_max_w_f32 })
                     - 14.0 - 56.0 - 46.0 - 30.0;
                 self.render_whiteboard_card(block_id, code, pal, dark, locale, window.scale_factor(), est_w, cx)
+            } else if let RichBlock::Paragraph { content, .. } = block
+                && let Some((alt, url)) = content.sole_image()
+                && whiteboard_card::is_whiteboard_image(url, base_dir_for_video.as_deref())
+            {
+                // 上传到图床 / 本地留存的白板图片：和内联白板同一张卡片与画布
+                let est_w = (if view_w > 1.0 { view_w.min(col_max_w_f32) } else { col_max_w_f32 })
+                    - 14.0 - 56.0 - 46.0 - 30.0;
+                self.render_whiteboard_image_card(
+                    block_id, alt, url, base_dir_for_video.as_deref(), pal, dark, locale,
+                    window.scale_factor(), est_w, cx,
+                )
             } else if let RichBlock::Toc { .. } = block {
                 // 目录卡片只画视口上下各一屏内的条目（相对卡片顶部的区间）；不虚拟化时整张画出
                 let toc_window = virtual_on.then(|| {

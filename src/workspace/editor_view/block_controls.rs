@@ -756,7 +756,7 @@ impl MarkdownWorkspace {
                             ("btn-img-wb-edit", block_id),
                             pal,
                             false,
-                            "icons/pen-tool.svg",
+                            "icons/square-pen.svg",
                             locale.text("wb_edit"),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {

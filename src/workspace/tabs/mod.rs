@@ -173,12 +173,18 @@ fn hibernate_tabs(
     active_tab: usize,
     max_loaded_bg: usize,
     file_exists: impl Fn(&Path) -> bool,
+    pinned: impl Fn(u64) -> bool,
 ) -> usize {
     let mut candidates: Vec<(u64, usize)> = tabs
         .iter()
         .enumerate()
         .filter_map(|(ix, tab)| {
-            if ix == active_tab || tab.is_lazy() || tab.doc.dirty || tab.deleted_name.is_some() {
+            if ix == active_tab
+                || tab.is_lazy()
+                || tab.doc.dirty
+                || tab.deleted_name.is_some()
+                || pinned(tab.id)
+            {
                 return None;
             }
             let path = tab.doc.file_path.as_deref()?;
@@ -342,7 +348,10 @@ impl MarkdownWorkspace {
     }
 
     fn hibernate_idle_background_tabs(&mut self) -> usize {
-        hibernate_tabs(&mut self.tabs, self.active_tab, MAX_LOADED_BG_TABS, Path::is_file)
+        let uploads = &self.whiteboard_upload_tabs;
+        hibernate_tabs(&mut self.tabs, self.active_tab, MAX_LOADED_BG_TABS, Path::is_file, |id| {
+            uploads.contains_key(&id)
+        })
     }
 
     /// 换文档时清掉只属于上一个文档的浮层、选中和缓存
@@ -359,6 +368,7 @@ impl MarkdownWorkspace {
         self.last_whiteboard_preview.borrow_mut().clear();
         self.whiteboard_avail_w.borrow_mut().clear();
         self.whiteboard_src_keys.borrow_mut().clear();
+        self.wb_image_scenes.borrow_mut().clear();
         self.mermaid_view.borrow_mut().clear();
         self.mermaid_pan.set(None);
         self.pending_scroll_leaf = None;
@@ -1609,6 +1619,23 @@ See ![logo](img/logo.png) here.
     }
 
     #[test]
+    fn hibernate_tabs_skips_tabs_with_pending_whiteboard_upload() {
+        let make = |id: u64, seq: u64| {
+            let path = PathBuf::from(format!("C:/sample/up-{id}.md"));
+            let mut tab = DocTab::new(id, RichDoc::from_markdown("Body
+", Some(path)), false);
+            tab.last_active_seq = seq;
+            tab
+        };
+        let mut tabs = vec![make(1, 10), make(2, 20), make(3, 30)];
+        // 最旧的标签 1 有进行中的白板上传：改为淘汰次旧的标签 2
+        let evicted = hibernate_tabs(&mut tabs, 2, 0, |_| true, |id| id == 1);
+        assert_eq!(evicted, 1);
+        assert!(!tabs[0].is_lazy(), "tab with pending upload must stay loaded");
+        assert!(tabs[1].is_lazy());
+    }
+
+    #[test]
     fn hibernate_tabs_demotes_oldest_clean_file_tabs_and_preserves_state() {
         let make_file_tab = |id: u64, seq: u64, dirty: bool| {
             let path = PathBuf::from(format!("C:/sample/doc-{id}.md"));
@@ -1631,7 +1658,7 @@ See ![logo](img/logo.png) here.
         ];
 
         // 限制最多保留 1 个干净后台文件标签（共 3 个干净后台文件标签：1、3、4 -> 淘汰 1 与 3）
-        let evicted = hibernate_tabs(&mut tabs, 4, 1, |_| true);
+        let evicted = hibernate_tabs(&mut tabs, 4, 1, |_| true, |_| false);
         assert_eq!(evicted, 2);
 
         assert!(tabs[0].is_lazy(), "oldest clean file tab must hibernate");

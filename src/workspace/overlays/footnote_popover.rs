@@ -4,7 +4,7 @@
 //! - 支持鼠标平滑移入卡片点击「跳转定义 / 编辑 / 创建定义」，单击脚注胶囊可固定展示，点外部/Esc/滚动自动收起
 
 use gpui_kit::base::{Align, Placement, Positioner, ResolvedPosition};
-use gpui_kit::{Animation, AnimationExt as _, CursorStyle, PathBuilder, canvas};
+use gpui_kit::{AnimationExt as _, CursorStyle, PathBuilder, canvas};
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -548,7 +548,7 @@ impl MarkdownWorkspace {
             .child(body_el)
             .with_animation(
                 ("fn-popover-anim", target.anim_key),
-                Animation::new(motion::POPOVER_DURATION).with_easing(motion::ease_out),
+                motion::spring_animation(motion::SPRING_POPOVER),
                 move |el, delta| {
                     let a = delta.clamp(0.0, 1.0);
                     alpha_for_anim.set(a);

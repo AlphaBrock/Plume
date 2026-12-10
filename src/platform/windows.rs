@@ -236,6 +236,15 @@ pub fn local_ymd() -> (u16, u16, u16) {
     (time.wYear, time.wMonth, time.wDay)
 }
 
+/// 本地时间精确到分钟：`2026-11-12 14:02`（白板评论的时间戳格式）。
+pub fn local_minute_stamp() -> String {
+    let time = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute
+    )
+}
+
 pub fn system_locale() -> crate::ui::i18n::Locale {
     let mut buf = [0u16; 85];
     let len = unsafe { GetUserDefaultLocaleName(&mut buf) };

@@ -17,12 +17,17 @@ use crate::whiteboard::codec::file;
 use crate::whiteboard::core::model;
 use crate::whiteboard::{WbError, render};
 
-const WHITEBOARD_ENGINE_VERSION: &str = "plume-wb-v1";
+const WHITEBOARD_ENGINE_VERSION: &str = "plume-wb-v2";
 const MAX_MEMORY_BOARDS: usize = 32;
 const MAX_MEMORY_BOARD_BYTES: usize = 16 * 1024 * 1024;
 const WIDTH_STEP: f32 = 8.0;
 const MIN_BOARD_WIDTH: f32 = 160.0;
 const DEFAULT_BOARD_WIDTH: f32 = 760.0;
+/// 白板在文档里显示的最大高度（逻辑像素）：白板的自然尺寸取决于作画时的缩放倍数，
+/// 不像 Mermaid 那样跟字号走，太高的画面按比例收进这个高度，卡片与图床图片观感一致
+pub const BOARD_MAX_VIEW_HEIGHT: f32 = 480.0;
+/// 高度受限时宽度下限，避免细长白板缩成一条线
+const MIN_HEIGHT_BOUND_WIDTH: f32 = 48.0;
 const MAX_RASTER_SIDE: f32 = 3200.0;
 const MAX_BOARD_PIXELS_BYTES: f32 = 8.0 * 1024.0 * 1024.0;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -68,6 +73,20 @@ fn raster_key(src_key: u64, scale: f32, width: f32) -> u64 {
     ])
 }
 
+/// 白板在卡片里画多宽：先按可用宽度适配（同 Mermaid），再按 [`BOARD_MAX_VIEW_HEIGHT`] 收住高度。
+pub fn fit_board(natural_w: f32, natural_h: f32, avail: f32) -> f32 {
+    let by_width = fit_width(natural_w, avail);
+    if !(natural_w.is_finite() && natural_h.is_finite() && natural_w > 0.0 && natural_h > 0.0) {
+        return by_width;
+    }
+    let by_height = natural_w * BOARD_MAX_VIEW_HEIGHT / natural_h;
+    if by_width <= by_height + 0.5 {
+        by_width
+    } else {
+        ((by_height / WIDTH_STEP).floor() * WIDTH_STEP).max(MIN_HEIGHT_BOUND_WIDTH)
+    }
+}
+
 fn fit_width(natural: f32, avail: f32) -> f32 {
     let avail = if avail.is_finite() {
         avail.max(MIN_BOARD_WIDTH)
@@ -102,7 +121,8 @@ impl Entry {
 enum Natural {
     Pending,
     Empty,
-    Ready(f32),
+    /// 自然尺寸 `(宽, 高)`
+    Ready(f32, f32),
     Failed(WbError),
 }
 
@@ -270,62 +290,120 @@ pub fn clear_memory_caches() {
     }
 }
 
+/// 栅格化好的卡片，连同场景本来的宽高（逻辑像素）。
+type RasterizedBoard = (WhiteboardDiagram, (f32, f32));
+
 fn rasterize_board(
     source: &str,
     dark: bool,
     scale: f32,
     avail_w: f32,
-) -> Result<Option<(WhiteboardDiagram, f32)>, WbError> {
+) -> Result<Option<RasterizedBoard>, WbError> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
     let loaded = file::load(trimmed).ok_or(WbError::InvalidData)?;
-    let refs: Vec<&model::Element> = loaded.elements.iter().collect();
+    let refs = drawn(&loaded);
     let Some(area) = render::export_area(&refs) else {
         return Ok(None);
     };
     let natural_w = area.w.max(1.0);
     let natural_h = area.h.max(1.0);
-    let target_w = fit_width(natural_w, avail_w);
+    let target_w = fit_board(natural_w, natural_h, avail_w);
     let mut render_scale = (target_w / natural_w) * scale;
     // 双重约束：最大单边 3200px 且单张图像素 ≤ 8MB
     let max_by_side = MAX_RASTER_SIDE / natural_w.max(natural_h);
     let max_by_bytes = (MAX_BOARD_PIXELS_BYTES / 4.0 / (natural_w * natural_h)).sqrt();
     render_scale = render_scale.min(max_by_side).min(max_by_bytes).max(0.05);
 
-    // 局部 Renderer 用完即弃，阅读态不常驻任何形状/字形/图片缓存
+    let cached = Arc::new(draw_transparent(&refs, render_scale, scale, dark)?);
+    let diagram = WhiteboardDiagram {
+        width: cached.logical_width,
+        height: cached.logical_height,
+        cached,
+    };
+    Ok(Some((diagram, (natural_w, natural_h))))
+}
+
+/// 按 `render_scale` 把场景画成透明底、非预乘 BGRA 的图；逻辑尺寸 = 像素 / `scale`。
+/// 局部 Renderer 用完即弃，阅读态不常驻任何形状/字形/图片缓存。
+/// 不铺画布底色：卡片自身的画布底色透出来，不会在卡片里浮出一块白底
+fn draw_transparent(
+    refs: &[&model::Element],
+    render_scale: f32,
+    scale: f32,
+    dark: bool,
+) -> Result<CachedImage, WbError> {
     let mut renderer = render::Renderer::default();
-    let pixmap = render::export_bgra(&mut renderer, &refs, render_scale, true, dark)
+    let pixmap = render::export_bgra(&mut renderer, refs, render_scale, false, dark)
         .ok_or(WbError::RasterizeFailed)?;
     drop(renderer);
 
     let px_w = pixmap.width();
     let px_h = pixmap.height();
-    let disp_w = (px_w as f32 / scale).max(1.0);
-    let disp_h = (px_h as f32 / scale).max(1.0);
-    let img = RgbaImage::from_raw(px_w, px_h, pixmap.take()).ok_or(WbError::RasterizeFailed)?;
-    let render_image = Arc::new(RenderImage::new(vec![Frame::new(img)]));
-    let cached = Arc::new(CachedImage {
-        render_image,
+    // tiny-skia 透明底是预乘 BGRA，GPUI 采样期望非预乘：原地反预乘，半透明描边边缘不发暗
+    let mut raw = pixmap.take();
+    for pixel in raw.as_chunks_mut::<4>().0 {
+        let a = pixel[3];
+        if a > 0 && a < 255 {
+            let a32 = u32::from(a);
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * 255 + a32 / 2) / a32).min(255) as u8;
+            }
+        }
+    }
+    let img = RgbaImage::from_raw(px_w, px_h, raw).ok_or(WbError::RasterizeFailed)?;
+    Ok(CachedImage {
+        render_image: Arc::new(RenderImage::new(vec![Frame::new(img)])),
         width: px_w,
         height: px_h,
-        logical_width: disp_w,
-        logical_height: disp_h,
+        logical_width: (px_w as f32 / scale).max(1.0),
+        logical_height: (px_h as f32 / scale).max(1.0),
         has_embedded_scene: false,
-    });
-    let diagram = WhiteboardDiagram {
-        cached,
-        width: disp_w,
-        height: disp_h,
-    };
-    Ok(Some((diagram, natural_w)))
+    })
+}
+
+/// 场景里要画的元素：评论只在编辑器里浮在画布上，不画进预览，也不撑大预览范围
+fn drawn(loaded: &file::Loaded) -> Vec<&model::Element> {
+    loaded
+        .elements
+        .iter()
+        .filter(|element| element.kind != model::Kind::Comment)
+        .collect()
+}
+
+/// 图片查看器用的高清图：按场景本来的大小（100% = 作画时的大小）画 2 倍清晰度，
+/// 受单边 3200px、单张 8MB 的同一套上限约束。调用方拥有返回的纹理，用完自己释放。
+pub fn render_board_for_viewer(source: &str, dark: bool) -> Result<CachedImage, WbError> {
+    let loaded = file::load(source.trim()).ok_or(WbError::InvalidData)?;
+    let refs = drawn(&loaded);
+    let area = render::export_area(&refs).ok_or(WbError::EmptyCanvas)?;
+    let (natural_w, natural_h) = (area.w.max(1.0), area.h.max(1.0));
+    let max_by_side = MAX_RASTER_SIDE / natural_w.max(natural_h);
+    let max_by_bytes = (MAX_BOARD_PIXELS_BYTES / 4.0 / (natural_w * natural_h)).sqrt();
+    let render_scale = 2.0f32.min(max_by_side).min(max_by_bytes).max(0.05);
+    // 逻辑尺寸按实际倍率折回场景原尺寸：受上限约束时图糊一点，但大小不变
+    draw_transparent(&refs, render_scale, render_scale, dark)
+}
+
+/// 从 `.excalidraw.svg` 里取出能完整画出来的场景 JSON：没有内嵌场景、解析失败、为空，
+/// 或含有 Plume 不认识而会被丢掉的元素（别的工具画的）时返回 `None`，调用方照旧按图片显示。
+pub fn scene_from_svg(svg_bytes: &[u8]) -> Option<String> {
+    let json = crate::whiteboard::codec::svg_embed::extract_scene_json(svg_bytes)?;
+    let loaded = file::load(json.trim())?;
+    (loaded.skipped == 0 && !drawn(&loaded).is_empty()).then_some(json)
 }
 
 /// 同步生成用于剪贴板复制的 2× 高清 RGBA 位图（仅在用户点击「复制图片」时调用）。
 pub fn render_pixmap_for_copy(source: &str, dark: bool) -> Result<Pixmap, WbError> {
     let loaded = file::load(source.trim()).ok_or(WbError::InvalidData)?;
-    let refs: Vec<&model::Element> = loaded.elements.iter().collect();
+    // 评论只在编辑器里浮在画布上，不画进预览，也不撑大预览范围
+    let refs: Vec<&model::Element> = loaded
+        .elements
+        .iter()
+        .filter(|element| element.kind != model::Kind::Comment)
+        .collect();
     let mut renderer = render::Renderer::default();
     render::export_toned(&mut renderer, &refs, 2.0, true, dark).ok_or(WbError::EmptyCanvas)
 }
@@ -369,8 +447,8 @@ pub fn render_whiteboard_with_key(
         match nat {
             Some(Natural::Empty) => Lookup::Done(WhiteboardStatus::Empty),
             Some(Natural::Failed(err)) => Lookup::Done(WhiteboardStatus::Error(err)),
-            Some(Natural::Ready(nw)) => {
-                let target_w = fit_width(nw, avail_w);
+            Some(Natural::Ready(nw, nh)) => {
+                let target_w = fit_board(nw, nh, avail_w);
                 let key = raster_key(src_key, scale, target_w);
                 if let Some(entry) = c.entries.get(&key).cloned() {
                     if let Some((_, used)) = c.variants.get_mut(&key) {
@@ -484,10 +562,10 @@ pub fn render_whiteboard_with_key(
                             c.natural.insert(src_key, Natural::Empty);
                             c.complete(key, Entry::Empty);
                         }
-                        Ok(Some((diagram, nw))) => {
-                            c.natural.insert(src_key, Natural::Ready(nw));
-                            // 若首次按估算宽度画出来，且实际 fit_width 与 key 不同，用实际 key 也登记一份免重复画
-                            let exact_w = fit_width(nw, target_w);
+                        Ok(Some((diagram, (nw, nh)))) => {
+                            c.natural.insert(src_key, Natural::Ready(nw, nh));
+                            // 若首次按估算宽度画出来，且实际 fit_board 与 key 不同，用实际 key 也登记一份免重复画
+                            let exact_w = fit_board(nw, nh, target_w);
                             let exact_key = raster_key(src_key, scale, exact_w);
                             if exact_key != key {
                                 c.entries.insert(exact_key, Entry::Pending);
@@ -526,6 +604,19 @@ fn schedule_wake(delay: Duration, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_board_caps_height_without_upscaling() {
+        // 放得下：原尺寸
+        assert_eq!(fit_board(300.0, 200.0, 700.0), 300.0);
+        // 太宽：按可用宽度
+        assert_eq!(fit_board(1600.0, 400.0, 700.0), 696.0);
+        // 太高：按最大高度收，宽度 = 1000 * 480 / 1000
+        let w = fit_board(1000.0, 1000.0, 700.0);
+        assert!(w <= 480.0 && w > 470.0, "{w}");
+        // 细长白板不缩成一条线
+        assert!(fit_board(20.0, 20000.0, 700.0) >= MIN_HEIGHT_BOUND_WIDTH);
+    }
 
     #[test]
     fn remove_entry_also_removes_key_from_lru_order() {
