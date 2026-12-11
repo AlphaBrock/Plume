@@ -15,6 +15,7 @@ mod home_view;
 mod init;
 mod ops;
 mod overlays;
+mod present;
 mod state;
 mod substates;
 mod tabs;
@@ -319,6 +320,8 @@ pub struct MarkdownWorkspace {
     image_viewer_flush_frames: u8,
     /// 沉浸式界面（专注模式等）：开着时只留编辑区，顶栏图标悬停才显示；会话状态，不进偏好
     immersive: Option<chrome::immersive::Immersive>,
+    /// 演示（放映）模式的状态，放映时和 `ImmersiveKind::Present` 同时存在
+    presentation: Option<present::Presentation>,
     /// 顶栏 `…` 菜单是否开着（专注模式下开着菜单时顶栏不隐去）
     more_menu_open: bool,
     /// 上一帧量到的工作区根节点、编辑卡片、编辑区（侧栏收起时编辑卡片能占的区域）在窗口里的位置，
@@ -483,6 +486,7 @@ impl Render for MarkdownWorkspace {
         let image_viewer = self.render_image_viewer(window, cx);
         image_cache::drain_dropped_images(window);
         self.sync_immersive(window, cx);
+        self.sync_presentation(window, cx);
         self.sync_placeholders(window, cx);
         if self.doc.dirty
             && let Some(tab) = self.tabs.get_mut(self.active_tab)
@@ -564,7 +568,9 @@ impl Render for MarkdownWorkspace {
                         )
                         .into_any_element(),
 
-                    EditorViewMode::Wysiwyg => self.render_wysiwyg_document(pal, window, cx),
+                    // 放映时文档画在盖住整个窗口的放映层里，这里留空
+                    EditorViewMode::Wysiwyg if self.presenting() => div().into_any_element(),
+                    EditorViewMode::Wysiwyg => self.render_wysiwyg_document(pal, None, window, cx),
                 };
 
                 // 在捕获阶段拦截编辑器区域内的 Ctrl+滚轮 与 触控板双指捏合缩放，
@@ -587,6 +593,7 @@ impl Render for MarkdownWorkspace {
                             let mut handled = false;
                             let _ = ws_scroll.update(cx, |this, cx| {
                                 if !this.show_home
+                                    && !this.presenting()
                                     && this.image_viewer.is_none()
                                     && this.whiteboard_editor.is_none()
                                     && this.overlay.command_palette.is_none()
@@ -612,6 +619,7 @@ impl Render for MarkdownWorkspace {
                             let mut handled = false;
                             let _ = ws_pinch.update(cx, |this, cx| {
                                 if !this.show_home
+                                    && !this.presenting()
                                     && this.image_viewer.is_none()
                                     && this.whiteboard_editor.is_none()
                                     && this.overlay.command_palette.is_none()
@@ -755,6 +763,7 @@ impl Render for MarkdownWorkspace {
         self.sync_inline_video_overlay(window, cx);
 
         let whiteboard_overlay = self.render_whiteboard_layers(window, cx);
+        let present_layer = self.render_presentation_layer(pal, window, cx);
 
         v_flex()
             .id("workspace-drop-zone")
@@ -766,6 +775,7 @@ impl Render for MarkdownWorkspace {
             .on_action(cx.listener(|this, _: &editing::keymap::EditorShiftTab, window, cx| this.on_editor_tab(true, window, cx)))
             .on_action(cx.listener(|this, _: &InputSearch, window, cx| {
                 if window.has_active_dialog(cx)
+                    || this.presenting()
                     || this.image_viewer.is_some()
                     || this.whiteboard_editor.is_some()
                 {
@@ -779,6 +789,7 @@ impl Render for MarkdownWorkspace {
             }))
             .on_action(cx.listener(|this, _: &InputReplace, window, cx| {
                 if window.has_active_dialog(cx)
+                    || this.presenting()
                     || this.show_home
                     || this.image_viewer.is_some()
                     || this.whiteboard_editor.is_some()
@@ -870,6 +881,8 @@ impl Render for MarkdownWorkspace {
                     ),
             )
             .child(measure_bounds(self.workspace_root_bounds.clone()))
+            // 放映层盖住整个窗口，顶栏仍浮在它上面
+            .children(present_layer)
             // 沉浸模式下顶栏浮在编辑区上方（后画才盖得住），图标悬停才浮现
             .when(chrome_hidden, |d| d.child(self.render_top_bar(pal, window, cx)))
             .children(image_viewer)

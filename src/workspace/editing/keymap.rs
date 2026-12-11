@@ -30,6 +30,10 @@ impl MarkdownWorkspace {
     /// Tab / Shift+Tab：焦点在编辑区时交给编辑区（列表缩进、表格换格、代码块缩进、菜单选中），
     /// 在侧栏输入框等别处时照常切换焦点
     pub(in crate::workspace) fn on_editor_tab(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // 放映时吃掉 Tab：既不改文档，也不让焦点跳出放映层
+        if self.presenting() {
+            return;
+        }
         if !self.focus_handle.is_focused(window) {
             cx.propagate();
             return;
@@ -43,6 +47,11 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // 放映时文档只读：焦点不在放映层（被菜单、命令面板带走后还回编辑区）的按键也交给放映处理
+        if self.presenting() {
+            self.on_present_key(event, window, cx);
+            return;
+        }
         // 图片查看器与白板编辑器打开时均为模态：没被它们处理的按键不落到文档上
         if window.has_active_dialog(cx)
             || self.image_viewer.is_some()
@@ -281,6 +290,12 @@ impl MarkdownWorkspace {
                 self.prefs.focus_mode = !self.prefs.focus_mode;
                 storage::save_prefs(&self.prefs);
                 cx.notify();
+                return;
+            }
+            // F5 从第一页放映，Shift+F5 从当前页放映（放映中的按键由放映层处理，到不了这里）
+            "f5" if !self.show_home && !ctrl && !alt => {
+                self.start_presentation(shift, window, cx);
+                cx.stop_propagation();
                 return;
             }
             "f11" if !self.show_home && !ctrl && !alt => {

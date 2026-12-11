@@ -402,7 +402,8 @@ impl MarkdownWorkspace {
             brand_icon(pal),
             locale.text("wb_title"),
             preview.is_rendering.then(|| locale.text("wb_rendering")),
-            actions_row,
+            // 放映时不要卡片上的操作按钮
+            if self.presenting() { div().into_any_element() } else { actions_row },
             None,
             body,
         )
@@ -604,7 +605,8 @@ impl MarkdownWorkspace {
             brand_icon(pal),
             title,
             is_rendering.then(|| locale.text("wb_rendering")),
-            actions_row,
+            // 放映时不要卡片上的操作按钮
+            if self.presenting() { div().into_any_element() } else { actions_row },
             None,
             body,
         )

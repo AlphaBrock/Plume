@@ -769,6 +769,7 @@ impl MarkdownWorkspace {
             whiteboard_upload_tabs: HashMap::new(),
             image_viewer_flush_frames: 0,
             immersive: None,
+            presentation: None,
             more_menu_open: false,
             workspace_root_bounds: Rc::default(),
             editor_panel_bounds: Rc::default(),

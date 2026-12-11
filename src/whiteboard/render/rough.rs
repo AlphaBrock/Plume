@@ -31,7 +31,7 @@ const HEAD_BAR_OFFSET: f32 = 10.;
 const HEAD_BAR_GAP: f32 = 5.;
 const TRIANGLE_ANGLE: f32 = PI * 25. / 180.;
 /// 笔迹比同样设置的线条粗
-const DRAW_WIDTH_RATIO: f32 = 2.;
+pub const DRAW_WIDTH_RATIO: f32 = 2.;
 const DASH: (f32, f32) = (8., 8.);
 const DOT: (f32, f32) = (1.5, 6.);
 const FRAME_STROKE: f32 = 1.5;

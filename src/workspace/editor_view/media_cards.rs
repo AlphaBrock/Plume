@@ -143,6 +143,8 @@ impl MarkdownWorkspace {
         locale: Locale,
         scale: f32,
         est_avail_w: f32,
+        // 显示放大倍数（放映时 > 1）：按 `可用宽 / grow` 排版、按 `scale * grow` 光栅化，再放大 grow 倍显示，字和线都清楚
+        grow: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_editing = self.editing_mermaid_id == Some(block_id);
@@ -157,7 +159,9 @@ impl MarkdownWorkspace {
         let code_for_dbl = code.to_string();
         let code_for_img_copy = code.to_string();
         let code_for_zoom = code.to_string();
-        let mut mermaid_status = mermaid_engine::render_mermaid(code, dark, scale, avail_w, cx);
+        let grow = grow.max(1.0);
+        let layout_w = avail_w / grow;
+        let mut mermaid_status = mermaid_engine::render_mermaid(code, dark, scale * grow, layout_w, cx);
         let is_rendering = matches!(mermaid_status, MermaidStatus::Rendering);
         let last_good = self.last_mermaid_preview.borrow().get(&block_id).cloned();
         match (&mermaid_status, &last_good) {
@@ -176,11 +180,12 @@ impl MarkdownWorkspace {
         let diagram_el: AnyElement = match mermaid_status {
             MermaidStatus::Ready(diagram) => {
                 let (dw, dh) = (diagram.width, diagram.height);
-                let target = mermaid_engine::diagram_width(diagram.natural_width, avail_w);
+                let target = mermaid_engine::diagram_width(diagram.natural_width, layout_w);
                 // 这张就是当前宽度画的：按它自己的尺寸显示，一个纹理像素对一个屏幕像素。
                 // 卡片宽度变了、新图还在画时，先把这张按目标尺寸等比缩放顶上
                 let current = (dw - target).abs() <= 1.0 / scale.max(1.0) + 0.01;
                 let (w, h) = if current { (dw, dh) } else { (target, dh * target / dw.max(1.0)) };
+                let (w, h) = (w * grow, h * grow);
 
                 let labels = diagram.labels.clone();
                 let mut frame = div()
@@ -463,7 +468,8 @@ impl MarkdownWorkspace {
             brand_icon,
             "Mermaid",
             is_rendering.then(|| locale.text("mermaid_rendering")),
-            actions_row,
+            // 放映时不要卡片上的操作按钮
+            if self.presenting() { div().into_any_element() } else { actions_row },
             extra_top,
             body,
         )

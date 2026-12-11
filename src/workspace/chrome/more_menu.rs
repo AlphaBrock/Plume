@@ -422,6 +422,16 @@ impl MarkdownWorkspace {
                             )
                             .on_click(close_and_run(PaletteAction::ToggleFocusMode)),
                         )
+                        .child(
+                            menu_row(
+                                "more-present",
+                                "icons/presentation.svg",
+                                locale.text("present_start"),
+                                Some(shortcut_hint("f5")),
+                                false,
+                            )
+                            .on_click(close_and_run(PaletteAction::StartPresentation(false))),
+                        )
                     })
                     .when(!in_home, |d| {
                         d.child(

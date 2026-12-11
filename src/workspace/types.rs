@@ -486,6 +486,8 @@ pub(super) enum PaletteAction {
     ToggleShortcuts,
     ToggleFocus,
     ToggleFocusMode,
+    /// 开始放映：`true` 从光标所在页开始
+    StartPresentation(bool),
     OpenScratchBoard,
     ToggleTypewriter,
     SetPageWidth(crate::storage::PageWidth),
