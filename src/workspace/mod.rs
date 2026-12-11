@@ -417,6 +417,8 @@ pub struct MarkdownWorkspace {
     sidebar_tween: motion::Spring,
     sidebar_resizing: bool,
     shortcuts_open: bool,
+    /// 顶栏 `…` 菜单里「页宽设置」子面板是否展开
+    more_page_width_open: bool,
     shortcuts_tween: motion::Spring,
     shortcuts_filter_input: Entity<InputState>,
     shortcuts_scroll: ScrollHandle,

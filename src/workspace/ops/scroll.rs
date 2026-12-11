@@ -15,6 +15,7 @@ use gpui_kit::component::input::Position;
 use crate::markdown::richtext::LeafAddr;
 #[cfg(windows)]
 use crate::platform;
+use crate::storage::PageWidth;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
@@ -752,8 +753,13 @@ pub(in crate::workspace) fn zoom_percent(zoom: f32) -> u32 {
 
 /// 等比计算缩放后的正文列最大宽度：保持固定左侧手柄与两侧留白（116px）不变，
 /// 纯正文有效宽严格按 `zoom` 等比缩放，确保正常视口范围内缩放时不触发断行重排。
-pub(in crate::workspace) fn proportional_col_max_width(wide_paper: bool, zoom: f32) -> f32 {
-    let base_col = if wide_paper { 1100.0 } else { 820.0 };
+/// 全宽不设上限，正文列铺满编辑区（取一个足够大的有限值，避免无穷大进布局）。
+pub(in crate::workspace) fn proportional_col_max_width(page_width: PageWidth, zoom: f32) -> f32 {
+    let base_col = match page_width {
+        PageWidth::Standard => 820.0,
+        PageWidth::Wide => 1100.0,
+        PageWidth::Full => return 100_000.0,
+    };
     let chrome = 116.0; // pl(14) + gutter(46) + pr(56)
     ((base_col - chrome) * zoom + chrome).round()
 }
@@ -891,6 +897,7 @@ mod scroll_tests {
         proportional_col_max_width, proportional_scroll_top, resolve_active_outline_heading,
         step_zoom, zoom_percent,
     };
+    use crate::storage::PageWidth;
 
     #[test]
     fn visible_block_does_not_scroll_when_only_if_hidden() {
@@ -991,9 +998,13 @@ mod scroll_tests {
         assert_eq!(zoom_percent(1.45), 145);
 
         // 正文纯文本宽度严格按 zoom 等比缩放，保持每行字数一致不乱折行
-        assert_eq!(proportional_col_max_width(false, 1.0), 820.0);
-        assert_eq!(proportional_col_max_width(false, 1.5), (704.0f32 * 1.5 + 116.0).round());
-        assert_eq!(proportional_col_max_width(true, 1.0), 1100.0);
+        assert_eq!(proportional_col_max_width(PageWidth::Standard, 1.0), 820.0);
+        assert_eq!(
+            proportional_col_max_width(PageWidth::Standard, 1.5),
+            (704.0f32 * 1.5 + 116.0).round()
+        );
+        assert_eq!(proportional_col_max_width(PageWidth::Wide, 1.0), 1100.0);
+        assert!(proportional_col_max_width(PageWidth::Full, 1.0) > 10_000.0);
 
         // 绕视口 35% 锚点等比缩放滚动位置
         assert_eq!(proportional_scroll_top(0.0, 800.0, 1.2), 0.0);

@@ -59,7 +59,7 @@ impl MarkdownWorkspace {
         let base_font = self.base_font_size();
         let font_size = base_font * zoom;
         let line_height = plugins_md::body_line_height(base_font) * zoom;
-        let col_max_w_f32 = ops::scroll::proportional_col_max_width(self.prefs.wide_paper, zoom);
+        let col_max_w_f32 = ops::scroll::proportional_col_max_width(self.prefs.page_width, zoom);
 
         let base_rcx = RenderContext::from_app(cx);
         let wysiwyg_style =
@@ -168,14 +168,14 @@ impl MarkdownWorkspace {
         let env = (
             effective_col_w,
             font_size.to_bits(),
-            self.prefs.wide_paper,
+            self.prefs.page_width as u8,
             scale_bits,
         );
         let layout_key = (
             effective_col_w,
             view_h.round() as u32,
             font_size.to_bits(),
-            self.prefs.wide_paper,
+            self.prefs.page_width as u8,
             scale_bits,
         );
         let chrome_animating = self.sidebar_tween.is_moving()
@@ -821,7 +821,7 @@ impl MarkdownWorkspace {
             && self.pending_scroll_leaf.is_none();
         let doc_rev_for_anchor = self.doc.revision;
         let font_bits_for_anchor = font_size.to_bits();
-        let wide_for_anchor = self.prefs.wide_paper;
+        let wide_for_anchor = self.prefs.page_width as u8;
         let col_max_w_for_anchor = col_max_w_f32;
         let scale_bits_for_anchor = scale_bits;
         let measured_sink = self.view_cache.measured.clone();
@@ -1348,7 +1348,7 @@ const FIRST_MEASURE_PER_FRAME: usize = 48;
 fn plan_virtual_blocks(
     doc: &RichDoc,
     cache: &mut MeasureCache,
-    env: (u32, u32, bool, u32),
+    env: (u32, u32, u8, u32),
     scroll_top: f32,
     view_h: f32,
     virtual_on: bool,
@@ -1678,7 +1678,7 @@ mod virtual_tests {
         }
         let doc = RichDoc::from_markdown(&md, None);
         let mut cache = MeasureCache::default();
-        let env = (1000, 15.5f32.to_bits(), false, 1.0f32.to_bits());
+        let env = (1000, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
         let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false];
         let pinned = [Some(0), None, Some(1), None, None];
 
@@ -1752,8 +1752,8 @@ mod virtual_tests {
         let mut cache = MeasureCache::default();
         let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false];
         let pinned = [Some(0), None, Some(1), None, None];
-        let env_narrow = (760, 15.5f32.to_bits(), false, 1.0f32.to_bits());
-        let env_wide = (820, 15.5f32.to_bits(), false, 1.0f32.to_bits());
+        let env_narrow = (760, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
+        let env_wide = (820, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
         let _ = plan_virtual_blocks(&doc, &mut cache, env_narrow, 0.0, 700.0, true, 25.0, &pinned, &[], FIRST_MEASURE_PER_FRAME);
         let far_idx = doc.blocks.len() - 1;
         let far_block = &doc.blocks[far_idx];
@@ -1796,7 +1796,7 @@ mod virtual_tests {
         let doc = RichDoc::from_markdown(&md, None);
         let total = doc.blocks.len();
         let mut cache = MeasureCache::default();
-        let env = (800, 15.5f32.to_bits(), false, 1.0f32.to_bits());
+        let env = (800, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
         let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false];
         let pinned = [Some(0), None, Some(1)];
         let budget = 48;
@@ -1858,7 +1858,7 @@ mod virtual_tests {
         }
         let doc = RichDoc::from_markdown(&md, None);
         let total = doc.blocks.len();
-        let env = (800, 15.5f32.to_bits(), false, 1.0f32.to_bits());
+        let env = (800, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
         let key_for = |i: usize| MeasureKey {
             block_fp: doc.blocks[i].content_fingerprint(),
             nest: doc.nest_of(i).to_vec(),
@@ -1927,7 +1927,7 @@ mod virtual_tests {
             }
             RichDoc::from_markdown(&md, None)
         };
-        let env = (1000, 15.5f32.to_bits(), false, 1.0f32.to_bits());
+        let env = (1000, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
         let plan = |doc: &RichDoc, cache: &mut MeasureCache, top: f32| {
             let _ = plan_virtual_blocks(doc, cache, env, top, 800.0, true, 25.0, &[], &[], FIRST_MEASURE_PER_FRAME);
         };
@@ -2000,7 +2000,7 @@ mod virtual_tests {
             .map(|r| matches!(r, DetailsBlockRole::Hidden))
             .collect();
         let mut cache = MeasureCache::default();
-        let env = (820, 15.5f32.to_bits(), false, 1.0f32.to_bits());
+        let env = (820, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
         let (flags, tops, _) =
             plan_virtual_blocks(&doc, &mut cache, env, 0.0, 800.0, true, 25.0, &[Some(0)], &hidden, FIRST_MEASURE_PER_FRAME);
         assert!(flags[1], "details header must render");

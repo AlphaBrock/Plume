@@ -504,7 +504,7 @@ pub(super) enum PaletteAction {
     ToggleShortcuts,
     ToggleFocus,
     ToggleTypewriter,
-    ToggleWidePaper,
+    SetPageWidth(crate::storage::PageWidth),
     InsertCodeBlock,
     InsertMermaid,
     InsertMathBlock,
@@ -568,7 +568,7 @@ pub(super) fn mermaid_template_source(kind: &str) -> &'static str {
 /// 保留旧实测高度作离屏回退，避免缩放/最大化瞬间把全篇退回粗估高度导致滚动条剧烈跳动。
 #[derive(Default)]
 pub(super) struct MeasureCache {
-    pub(super) env: (u32, u32, bool, u32),
+    pub(super) env: (u32, u32, u8, u32),
     pub(super) env_gen: u64,
     pub(super) blocks: MeasuredBlocks,
     /// 上一帧的虚拟化规划（各块高度与累计位置），纯滚动帧直接复用，见 `plan_virtual_blocks`
@@ -737,8 +737,8 @@ pub(super) struct Measured {
 /// 窗口缩放、最大化/还原、界面缩放或排版宽度变化前捕获的阅读/编辑位置锚点。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ViewportAnchor {
-    /// `(view_w, view_h, font_bits, wide_paper, scale_bits)`
-    pub(super) layout_key: (u32, u32, u32, bool, u32),
+    /// `(view_w, view_h, font_bits, page_width, scale_bits)`
+    pub(super) layout_key: (u32, u32, u32, u8, u32),
     pub(super) doc_rev: u64,
     pub(super) block_idx: usize,
     pub(super) leaf_addr: Option<LeafAddr>,

@@ -24,6 +24,7 @@ use crate::{platform, storage};
 use crate::ui::i18n::Locale;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::{MenuEntry, menu_key};
+use crate::workspace::chrome::more_menu::page_width_label;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{SettingsPage, action_button, lucide_icon};
 
@@ -490,6 +491,33 @@ impl MarkdownWorkspace {
             )
             .into_any_element();
 
+        let page_width_key = menu_key("settings-dd-page-width", 0);
+        let page_width_control = self
+            .menu_trigger(
+                page_width_key,
+                settings_dropdown_trigger(
+                    "set-page-width-dropdown",
+                    page_width_label(locale, self.prefs.page_width),
+                    self.app_menu_key() == Some(page_width_key),
+                    pal,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let loc = Self::locale(cx);
+                    let cur = this.prefs.page_width;
+                    let entries = storage::PageWidth::ALL
+                        .into_iter()
+                        .map(|w| {
+                            MenuEntry::item(page_width_label(loc, w), move |this, _, cx| {
+                                this.set_page_width(w, cx);
+                            })
+                            .checked(cur == w)
+                        })
+                        .collect();
+                    this.toggle_trigger_menu(page_width_key, Anchor::TopRight, entries, cx);
+                })),
+            )
+            .into_any_element();
+
         // ---- 显示：字号、页宽、格式工具栏、块源码 ----
         let display_group = settings_group(
             locale.text("settings_group_display"),
@@ -501,17 +529,9 @@ impl MarkdownWorkspace {
                     pal,
                 ),
                 settings_row(
-                    locale.text("reader_wide_paper").to_string(),
-                    Some(locale.text("settings_wide_paper_desc").to_string()),
-                    Switch::new("set-wide-paper")
-                        .small()
-                        .checked(self.prefs.wide_paper)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            this.prefs.wide_paper = *checked;
-                            storage::save_prefs(&this.prefs);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
+                    locale.text("page_width").to_string(),
+                    Some(locale.text("settings_page_width_desc").to_string()),
+                    page_width_control,
                     pal,
                 ),
                 settings_row(

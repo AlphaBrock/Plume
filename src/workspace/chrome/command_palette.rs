@@ -217,10 +217,24 @@ impl MarkdownWorkspace {
             ),
             (
                 CommandItem::new()
-                    .label(locale.text("cmd_toggle_wide"))
-                    .icon(lucide_icon("icons/maximize-2.svg"))
-                    .checked(self.prefs.wide_paper),
-                PaletteAction::ToggleWidePaper,
+                    .label(locale.text("cmd_page_width_standard"))
+                    .icon(lucide_icon("icons/move-horizontal.svg"))
+                    .checked(self.prefs.page_width == storage::PageWidth::Standard),
+                PaletteAction::SetPageWidth(storage::PageWidth::Standard),
+            ),
+            (
+                CommandItem::new()
+                    .label(locale.text("cmd_page_width_wide"))
+                    .icon(lucide_icon("icons/move-horizontal.svg"))
+                    .checked(self.prefs.page_width == storage::PageWidth::Wide),
+                PaletteAction::SetPageWidth(storage::PageWidth::Wide),
+            ),
+            (
+                CommandItem::new()
+                    .label(locale.text("cmd_page_width_full"))
+                    .icon(lucide_icon("icons/move-horizontal.svg"))
+                    .checked(self.prefs.page_width == storage::PageWidth::Full),
+                PaletteAction::SetPageWidth(storage::PageWidth::Full),
             ),
             (
                 CommandItem::new()
@@ -532,11 +546,7 @@ impl MarkdownWorkspace {
                 self.ensure_caret_visible();
                 cx.notify();
             }
-            PaletteAction::ToggleWidePaper => {
-                self.prefs.wide_paper = !self.prefs.wide_paper;
-                storage::save_prefs(&self.prefs);
-                cx.notify();
-            }
+            PaletteAction::SetPageWidth(w) => self.set_page_width(w, cx),
             PaletteAction::InsertCodeBlock => {
                 self.show_home = false;
                 self.insert_code_block(window, cx);
