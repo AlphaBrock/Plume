@@ -15,6 +15,9 @@ use crate::workspace::chrome::menu::{menu_key, tool_cell, tool_tip};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{EditorViewMode, lucide_icon};
 
+/// 顶栏高度
+pub(in crate::workspace) const TOP_BAR_HEIGHT: f32 = 38.0;
+
 impl MarkdownWorkspace {
     // ---- 顶栏界面渲染 ----
 
@@ -153,6 +156,9 @@ impl MarkdownWorkspace {
             });
 
         let more_popover = self.render_more_popover(pal, locale, cx);
+        // 沉浸模式（专注模式等）：图标隐去、鼠标移到顶栏上才浮现，并多一个退出按钮
+        let reveal = self.top_bar_reveal();
+        let exit_button = self.render_immersive_exit_button(pal, cx);
 
         // 主页顶栏右侧「视图与排序」整合浮层（设置页不显示）
         let home_view_popover = (self.show_home && !self.home.settings_open).then(|| {
@@ -190,6 +196,7 @@ impl MarkdownWorkspace {
             .items_center()
             .gap(px(4.))
             .pr(px(8.))
+            .when_some(exit_button, |d, btn| d.child(btn))
             .child(
                 Button::new("btn-top-new")
                     .ghost()
@@ -200,6 +207,22 @@ impl MarkdownWorkspace {
                     .child(top_icon("icons/plus.svg", pal.text))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.new_file_immediate(window, cx);
+                    })),
+            )
+            // 白板草稿：不属于任何文档的独立白板
+            .child(
+                Button::new("btn-top-whiteboard")
+                    .ghost()
+                    .w(px(32.))
+                    .h(px(30.))
+                    .p_0()
+                    .tooltip(locale.text("tip_scratch_board"))
+                    .child(top_icon(
+                        "icons/shapes.svg",
+                        if self.whiteboard_editor.is_some() { pal.accent } else { pal.text },
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_scratch_whiteboard(window, cx);
                     })),
             )
             .when_some(home_view_popover, |d, pop| d.child(pop))
@@ -256,6 +279,7 @@ impl MarkdownWorkspace {
             .flex_shrink_0()
             .h_full()
             .items_center()
+            .opacity(reveal)
             .child(
                 div()
                     .id("win-ctl-min")
@@ -306,17 +330,30 @@ impl MarkdownWorkspace {
                     .child(lucide_icon("icons/window-close.svg").size(px(17.))),
             );
 
+        let floating = self.chrome_hidden();
         h_flex()
             .id("custom-title-bar")
             .flex_shrink_0()
             .w_full()
-            .h(px(38.))
+            .h(px(TOP_BAR_HEIGHT))
             .items_center()
             .justify_between()
             .bg(transparent_black())
+            // 沉浸模式：浮在编辑区顶上，浮现时跟着带出纸面底色和分隔线，图标压在正文上也看得清
+            .when(floating, |d| {
+                d.absolute()
+                    .top_0()
+                    .left_0()
+                    .bg(pal.paper_bg.opacity(0.94 * reveal))
+                    .border_b_1()
+                    .border_color(pal.panel_border.opacity(reveal))
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 // 对齐 gpui-kit TitleBar：Windows 标题栏命中拖拽会吞掉 mouse_up，必须抑制文本选区
                 GlobalState::suppress_text_selection(cx);
+            })
+            .when(self.chrome_hidden(), |d| {
+                d.on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_immersive_top_hover(*hovered, cx)))
             })
             .child(
                 h_flex()
@@ -328,8 +365,8 @@ impl MarkdownWorkspace {
                     .items_center()
                     .justify_between()
                     .window_control_area(WindowControlArea::Drag)
-                    .child(left)
-                    .child(right),
+                    .child(left.opacity(reveal))
+                    .child(right.opacity(reveal)),
             )
             .child(win_controls)
     }

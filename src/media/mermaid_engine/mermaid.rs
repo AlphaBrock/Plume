@@ -29,11 +29,10 @@ const COPY_SCALE: f32 = 2.0;
 /// 比可用宽度宽、要缩小的图按 8px 一档取宽度：拖动窗口时不至于每变一像素就重画一张。
 const WIDTH_STEP: f32 = 8.0;
 const MIN_DIAGRAM_WIDTH: f32 = 160.0;
-/// 放大上限：原尺寸的 2 倍；且一张光栅图不超过 8MB（BGRA，GPU 纹理另占同样大小）、单边不超过 3200 像素，
-/// 超大图放大也不会一下吃掉几十 MB。
-const MAX_ZOOM_OF_NATURAL: f32 = 2.0;
-const MAX_ZOOM_RASTER_BYTES: f32 = 8.0 * 1024.0 * 1024.0;
-const MAX_RASTER_SIDE: f32 = 3200.0;
+/// 图片查看器里的光栅倍率：按原尺寸 2 倍画，放大看也清楚；单边另受 3200px 上限约束，
+/// 一张图的像素不超过 8MB（BGRA，GPU 纹理另占同样大小），超大图宁可糊一点也不一下吃掉几十 MB。
+const VIEWER_SCALE: f32 = 2.0;
+const VIEWER_MAX_RASTER_BYTES: f32 = 8.0 * 1024.0 * 1024.0;
 /// 记多少张图的原始宽度（只有一个数，不占什么内存）；超出时清掉已完成的。
 const MAX_NATURAL_SIZES: usize = 512;
 /// 拖动窗口改宽度时，宽度停稳这么久才按新宽度重画（期间先显示上一张），同一张图同时只画一张。
@@ -73,25 +72,9 @@ fn fit_width(natural: f32, avail: f32) -> f32 {
     }
 }
 
-/// 一张图在卡片里的缩放范围 `(全图宽度, 放大上限宽度)`，都是逻辑像素。
-pub fn zoom_range(natural_w: f32, natural_h: f32, avail: f32, scale: f32) -> (f32, f32) {
-    let fit = fit_width(natural_w, avail);
-    let known = |v: f32| v.is_finite() && v > 0.0 && v < f32::MAX / 2.0;
-    if !known(natural_w) || !known(natural_h) {
-        return (fit, fit);
-    }
-    let scale = quantize_scale(scale);
-    let aspect = natural_h / natural_w;
-    let by_side = (MAX_RASTER_SIDE - 1.0) / scale / aspect.max(1.0);
-    let by_bytes = (MAX_ZOOM_RASTER_BYTES / 4.0 / aspect).sqrt() / scale;
-    let max = (natural_w * MAX_ZOOM_OF_NATURAL).min(by_side).min(by_bytes).floor().max(fit);
-    (fit, max)
-}
-
-/// 按缩放倍数（相对全图，1 = 全图）算出图在编辑区里画多宽。
-pub fn diagram_width(natural_w: f32, natural_h: f32, avail: f32, zoom: f32, scale: f32) -> f32 {
-    let (fit, max) = zoom_range(natural_w, natural_h, avail, scale);
-    if zoom <= 1.0 { fit } else { (fit * zoom).min(max).round() }
+/// 图在编辑区里画多宽（逻辑像素）：卡片里始终显示全图，放大看交给图片查看器。
+pub fn diagram_width(natural_w: f32, avail: f32) -> f32 {
+    fit_width(natural_w, avail)
 }
 
 /// `mermaid-svg` 关掉 responsive 后根元素写的是固定像素宽高（`width="638" height="488"`），直接读出来，免得为量尺寸多解析一遍。
@@ -106,10 +89,6 @@ fn svg_root_attr(svg: &str, name: &str) -> Option<f32> {
 
 fn svg_root_width(svg: &str) -> Option<f32> {
     svg_root_attr(svg, "width")
-}
-
-fn svg_root_size(svg: &str) -> Option<(f32, f32)> {
-    svg_root_width(svg).zip(svg_root_attr(svg, "height"))
 }
 
 #[derive(Clone)]
@@ -132,8 +111,8 @@ impl Entry {
 #[derive(Clone)]
 enum Natural {
     Pending,
-    /// 原始宽、高
-    Ready(f32, f32),
+    /// 原始宽度
+    Ready(f32),
     Failed(String),
 }
 
@@ -252,7 +231,7 @@ impl DiagramCache {
             .any(|(k, (g, _))| *g == group && matches!(self.entries.get(k), Some(Entry::Pending)))
     }
 
-    fn lookup(&mut self, src_key: u64, scale: f32, avail_width: f32, zoom: f32) -> Lookup {
+    fn lookup(&mut self, src_key: u64, scale: f32, avail_width: f32) -> Lookup {
         let natural = match self.natural.get(&src_key) {
             None => {
                 self.natural.insert(src_key, Natural::Pending);
@@ -260,9 +239,9 @@ impl DiagramCache {
             }
             Some(Natural::Pending) => return Lookup::Done(MermaidStatus::Rendering),
             Some(Natural::Failed(err)) => return Lookup::Done(MermaidStatus::Error(err.clone())),
-            Some(Natural::Ready(w, h)) => (*w, *h),
+            Some(Natural::Ready(w)) => *w,
         };
-        let width = diagram_width(natural.0, natural.1, avail_width, zoom, scale);
+        let width = diagram_width(natural, avail_width);
         let key = raster_key(src_key, scale, width);
         let group = (src_key, scale.to_bits());
         let now = Instant::now();
@@ -368,7 +347,6 @@ fn rasterize(svg_text: &str, max_width: f32, scale: f32) -> Result<MermaidDiagra
         width,
         height,
         natural_width: svg_root_width(svg_text).unwrap_or(logical_w),
-        natural_height: svg_root_attr(svg_text, "height").unwrap_or(logical_h),
         labels: Arc::from(Vec::new()),
     })
 }
@@ -413,9 +391,9 @@ pub fn mermaid_svg_for_export(source: &str, dark: bool) -> Option<String> {
     native_svg_text(trimmed, dark).ok()
 }
 
-/// 编辑区渲染入口：`avail_width` 是卡片里图表可用的逻辑宽度，`zoom` 是相对全图的放大倍数（1 = 全图）。内存命中直接返回；未命中登记 `Pending`，
+/// 编辑区渲染入口：`avail_width` 是卡片里图表可用的逻辑宽度。内存命中直接返回；未命中登记 `Pending`，
 /// 在后台线程解析 + 光栅化，完成后唤醒重绘。渲染热路径只做哈希查找，绝不在 UI 线程解析 Mermaid 或调用 `resvg`。
-pub fn render_mermaid(source: &str, dark: bool, scale: f32, avail_width: f32, zoom: f32, cx: &mut App) -> MermaidStatus {
+pub fn render_mermaid(source: &str, dark: bool, scale: f32, avail_width: f32, cx: &mut App) -> MermaidStatus {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return MermaidStatus::Error("empty mermaid diagram".to_string());
@@ -424,7 +402,7 @@ pub fn render_mermaid(source: &str, dark: bool, scale: f32, avail_width: f32, zo
     let src_key = source_key(trimmed, dark);
 
     let lookup = match diagram_cache().lock() {
-        Ok(mut cache) => cache.lookup(src_key, scale, avail_width, zoom),
+        Ok(mut cache) => cache.lookup(src_key, scale, avail_width),
         Err(_) => return MermaidStatus::Error("mermaid cache poisoned".to_string()),
     };
     let raster_job = match lookup {
@@ -448,7 +426,7 @@ pub fn render_mermaid(source: &str, dark: bool, scale: f32, avail_width: f32, zo
         .spawn(async move {
             let svg = native_svg_text(&src_owned, dark);
             let inserted = match raster_job {
-                // 已知原始宽度、只差这个宽度的光栅图（窗口宽度或缩放变了）
+                // 已知原始宽度、只差这个宽度的光栅图（窗口宽度或屏幕缩放变了）
                 Some((key, width)) => {
                     let entry = match svg.and_then(|svg| rasterize_with_labels(&svg, width, scale)) {
                         Ok(d) => Entry::Ready(d),
@@ -460,14 +438,14 @@ pub fn render_mermaid(source: &str, dark: bool, scale: f32, avail_width: f32, zo
                 None => {
                     let (natural, raster) = match svg {
                         Ok(svg) => {
-                            // 读不出原始尺寸时按「放不下、不能放大」处理，宽度固定为可用宽度那一档
-                            let (nw, nh) = svg_root_size(&svg).unwrap_or((f32::MAX, f32::MAX));
-                            let width = diagram_width(nw, nh, avail_width, zoom, scale);
+                            // 读不出原始宽度时按「放不下」处理，宽度固定为可用宽度那一档
+                            let nw = svg_root_width(&svg).unwrap_or(f32::MAX);
+                            let width = diagram_width(nw, avail_width);
                             let entry = match rasterize_with_labels(&svg, width, scale) {
                                 Ok(d) => Entry::Ready(d),
                                 Err(e) => Entry::Failed(e),
                             };
-                            (Natural::Ready(nw, nh), Some((raster_key(src_key, scale, width), entry)))
+                            (Natural::Ready(nw), Some((raster_key(src_key, scale, width), entry)))
                         }
                         Err(e) => (Natural::Failed(e), None),
                     };
@@ -490,6 +468,21 @@ pub fn get_cached_mermaid_image(source: &str, dark: bool) -> Option<Arc<CachedIm
     render_mermaid_sync(source, dark, COPY_SCALE).ok().map(|d| d.cached)
 }
 
+/// 图片查看器用：以 SVG 原尺寸为逻辑尺寸（不像卡片和复制那样压到 760px 宽），按 2 倍光栅化，文字画进位图。
+/// 不进缓存，纹理归查看器所有。
+pub fn render_mermaid_for_viewer(source: &str, dark: bool) -> Result<CachedImage, String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("empty mermaid diagram".to_string());
+    }
+    let svg = native_svg_text(trimmed, dark)?;
+    let scale = match svg_root_width(&svg).zip(svg_root_attr(&svg, "height")) {
+        Some((w, h)) => VIEWER_SCALE.min((VIEWER_MAX_RASTER_BYTES / 4.0 / (w * h)).sqrt()).max(0.05),
+        None => 1.0,
+    };
+    rasterize_svg_bytes(svg.as_bytes(), f32::INFINITY, scale).map(|(img, _, _)| img)
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -498,30 +491,17 @@ mod tests {
     #[test]
     fn diagram_width_fits_the_card_without_gpu_scaling() {
         // 放得下按原尺寸；放不下缩到可用宽度并取 8px 一档
-        // 全图：放得下按原尺寸；放不下缩到可用宽度并取 8px 一档
-        assert_eq!(diagram_width(638.0, 488.0, 674.0, 1.0, 1.25), 638.0);
-        assert_eq!(diagram_width(958.0, 560.0, 674.0, 1.0, 1.25), 672.0);
-        assert_eq!(diagram_width(958.0, 560.0, 90.0, 1.0, 1.25), MIN_DIAGRAM_WIDTH);
-        assert_eq!(diagram_width(f32::MAX, f32::MAX, 674.0, 3.0, 1.25), 672.0);
-        // 放大相对全图；上限是原尺寸 2 倍
-        assert_eq!(diagram_width(958.0, 560.0, 674.0, 1.25, 1.25), 840.0);
-        assert_eq!(diagram_width(638.0, 488.0, 674.0, 10.0, 1.0), 1276.0);
-        // 958×560 在 125% 下放到 2 倍要 9.4MB，超过 8MB 预算，上限收在预算内
-        let big = diagram_width(958.0, 560.0, 674.0, 10.0, 1.25);
-        assert!(big < 1916.0 && big * 1.25 * (big * 560.0 / 958.0) * 1.25 * 4.0 <= MAX_ZOOM_RASTER_BYTES + 1.0, "{big}");
-        // 又高又大的图：全图本身就超出放大预算，不再允许放大
-        assert_eq!(zoom_range(1200.0, 4000.0, 674.0, 2.0), (672.0, 672.0));
-        // 细高的图放大受单边 3200px 限制
-        let (_, tall_max) = zoom_range(300.0, 1500.0, 674.0, 1.0);
-        assert!(tall_max * 5.0 <= MAX_RASTER_SIDE && tall_max > 300.0, "{tall_max}");
-        assert_eq!(svg_root_size(r#"<svg xmlns="x" width="638" height="488">"#), Some((638.0, 488.0)));
+        assert_eq!(diagram_width(638.0, 674.0), 638.0);
+        assert_eq!(diagram_width(958.0, 674.0), 672.0);
+        assert_eq!(diagram_width(958.0, 90.0), MIN_DIAGRAM_WIDTH);
+        assert_eq!(diagram_width(f32::MAX, 674.0), 672.0);
         assert_eq!(svg_root_width(r#"<svg xmlns="x" width="638" height="488">"#), Some(638.0));
         assert_eq!(svg_root_width(r#"<svg width="100%">"#), None);
     }
 
     impl DiagramCache {
         fn lookup1(&mut self, src: u64, avail: f32) -> Lookup {
-            self.lookup(src, 1.0, avail, 1.0)
+            self.lookup(src, 1.0, avail)
         }
     }
 
@@ -530,7 +510,7 @@ mod tests {
         let mut cache = DiagramCache::default();
         let src = 42;
         let group = (src, 1.0f32.to_bits());
-        cache.natural.insert(src, Natural::Ready(900.0, 600.0));
+        cache.natural.insert(src, Natural::Ready(900.0));
         let dummy = || {
             let d = rasterize(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#, 10.0, 1.0).unwrap();
             Entry::Ready(d)

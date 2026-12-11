@@ -322,7 +322,7 @@ impl MarkdownWorkspace {
                             }) =>
                         (
                             Icon::default()
-                                .path("icons/pen-tool.svg")
+                                .path("icons/shapes.svg")
                                 .size(px(12.5))
                                 .text_color(Hsla::from(rgb(0x006cca)))
                                 .into_any_element(),
@@ -380,7 +380,7 @@ impl MarkdownWorkspace {
                         ),
                         RichBlock::CodeBlock { .. } if block.is_whiteboard() => (
                             Icon::default()
-                                .path("icons/pen-tool.svg")
+                                .path("icons/shapes.svg")
                                 .size(px(12.5))
                                 .text_color(Hsla::from(rgb(0x006cca)))
                                 .into_any_element(),

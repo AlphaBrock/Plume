@@ -19,7 +19,7 @@ use crate::ui::theme;
 use crate::workspace::{FootnoteRefIndex, MarkdownWorkspace, content_hash, editor_view, tabs};
 use crate::workspace::substates::memo;
 use crate::workspace::types::{
-    DocBlockIndex, EditorViewMode, FORMAT_BAR_HEIGHT, HomeTab, SettingsPage, SidebarTab,
+    DocBlockIndex, EditorViewMode, HomeTab, SettingsPage, SidebarTab,
 };
 
 impl MarkdownWorkspace {
@@ -296,12 +296,7 @@ impl MarkdownWorkspace {
             return;
         }
         self.prefs.sidebar_open = open;
-        let target = if open {
-            self.prefs.sidebar_width.clamp(210.0, 420.0) + theme::GAP
-        } else {
-            0.0
-        };
-        self.sidebar_tween.animate_to(target);
+        self.sidebar_tween.animate_to(self.sidebar_outer_target());
         storage::save_prefs(&self.prefs);
         cx.notify();
     }
@@ -311,8 +306,7 @@ impl MarkdownWorkspace {
             return;
         }
         self.prefs.format_bar_open = open;
-        self.format_bar_tween
-            .animate_to(if open { FORMAT_BAR_HEIGHT } else { 0.0 });
+        self.format_bar_tween.animate_to(self.format_bar_target());
         storage::save_prefs(&self.prefs);
         cx.notify();
     }

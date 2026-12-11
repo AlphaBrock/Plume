@@ -18,6 +18,7 @@ use crate::ui::i18n::Locale;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::chrome::immersive::ImmersiveKind;
 use crate::workspace::types::{EditorViewMode, PaletteAction, lucide_icon};
 
 /// Popover 会把触发按钮标成打开态，Button 打开态画选中底色；顶栏图标按钮不要这层底色，故忽略打开态。
@@ -65,9 +66,17 @@ impl MarkdownWorkspace {
             .appearance(false)
             .p_0()
             .on_open_change(move |open, _, cx| {
-                if !*open {
-                    let _ = w_open.update(cx, |ws, _| ws.more_page_width_open = false);
-                }
+                let open = *open;
+                let _ = w_open.update(cx, |ws, cx| {
+                    ws.more_menu_open = open;
+                    if !open {
+                        ws.more_page_width_open = false;
+                    }
+                    // 专注模式下菜单开着时顶栏保持显示
+                    if ws.immersive.is_some() {
+                        cx.notify();
+                    }
+                });
             })
             .trigger(PlainTrigger(
                 Button::new("btn-more")
@@ -79,7 +88,7 @@ impl MarkdownWorkspace {
                     .child(Icon::default().path("icons/ellipsis.svg").size(px(17.5)).flex_shrink_0().text_color(pal.text)),
             ))
             .content(move |state, _, cx| {
-                let (in_home, is_source, font_size, page_width, width_open, focus, typewriter, format_bar) =
+                let (in_home, is_source, font_size, page_width, width_open, focus, typewriter, format_bar, focus_mode) =
                     weak_more
                         .read_with(cx, |ws, _| {
                             (
@@ -91,6 +100,7 @@ impl MarkdownWorkspace {
                                 ws.prefs.focus_mode,
                                 ws.prefs.typewriter_mode,
                                 ws.prefs.format_bar_open,
+                                ws.immersive_kind() == Some(ImmersiveKind::Focus),
                             )
                         })
                         .unwrap_or((
@@ -98,6 +108,7 @@ impl MarkdownWorkspace {
                             false,
                             15.5,
                             PageWidth::Standard,
+                            false,
                             false,
                             false,
                             false,
@@ -400,6 +411,18 @@ impl MarkdownWorkspace {
 
                 let _ = state;
                 body = body
+                    .when(!in_home, |d| {
+                        d.child(
+                            menu_row(
+                                "more-focus-mode",
+                                if focus_mode { "icons/minimize-2.svg" } else { "icons/maximize-2.svg" },
+                                if focus_mode { locale.text("focus_mode_exit") } else { locale.text("focus_mode") },
+                                Some(shortcut_hint("f11")),
+                                false,
+                            )
+                            .on_click(close_and_run(PaletteAction::ToggleFocusMode)),
+                        )
+                    })
                     .when(!in_home, |d| {
                         d.child(
                             menu_row(

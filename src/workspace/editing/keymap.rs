@@ -8,6 +8,7 @@ use crate::markdown::lang;
 use crate::markdown::richtext::{InlineFormat, LeafAddr, RichBlock, RichDoc};
 use crate::storage;
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::chrome::immersive::ImmersiveKind;
 use crate::workspace::types::{
     EditorViewMode, SLASH_GRID_COLS, SLASH_GRID_INDICES, SLASH_SPECS, SettingsPage,
 };
@@ -282,6 +283,11 @@ impl MarkdownWorkspace {
                 cx.notify();
                 return;
             }
+            "f11" if !self.show_home && !ctrl && !alt => {
+                self.toggle_immersive(ImmersiveKind::Focus, window, cx);
+                cx.stop_propagation();
+                return;
+            }
             "f9" if !self.show_home => {
                 self.prefs.typewriter_mode = !self.prefs.typewriter_mode;
                 storage::save_prefs(&self.prefs);
@@ -336,6 +342,12 @@ impl MarkdownWorkspace {
                     } else {
                         self.close_settings_page(cx);
                     }
+                    cx.stop_propagation();
+                    return;
+                }
+                // 最后才退出专注模式等沉浸界面：前面的选区、编辑态、浮层都先各自收掉
+                if self.immersive.is_some() {
+                    self.exit_immersive(window, cx);
                     cx.stop_propagation();
                     return;
                 }

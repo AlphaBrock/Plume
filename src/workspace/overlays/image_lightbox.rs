@@ -1119,6 +1119,8 @@ impl MarkdownWorkspace {
             self.image_viewer_flush_frames -= 1;
             window.request_animation_frame();
         }
+        // 专注模式下编辑区铺满窗口，查看器也不要圆角
+        let base_radius = if self.chrome_hidden() { 0.0 } else { theme::PANEL_RADIUS };
         let left_doc = self.show_home || self.image_viewer.as_ref().is_some_and(|v| v.tab != self.active_tab);
         let v = self.image_viewer.as_mut()?;
         if left_doc && v.entered_os_fullscreen {
@@ -1150,7 +1152,7 @@ impl MarkdownWorkspace {
             gpui_kit::size((panel.size.width - inset * 2.0).max(px(1.)), (panel.size.height - inset * 2.0).max(px(1.))),
         );
         let rect = lerp_bounds(lerp_bounds(start, area, t), screen, f);
-        let radius = theme::PANEL_RADIUS * (1.0 - f.clamp(0.0, 1.0));
+        let radius = base_radius * (1.0 - f.clamp(0.0, 1.0));
         v.view.update(cx, |view, _| view.corner_radius = radius);
         Some(
             div()

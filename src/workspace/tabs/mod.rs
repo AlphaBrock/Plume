@@ -369,8 +369,6 @@ impl MarkdownWorkspace {
         self.whiteboard_avail_w.borrow_mut().clear();
         self.whiteboard_src_keys.borrow_mut().clear();
         self.wb_image_scenes.borrow_mut().clear();
-        self.mermaid_view.borrow_mut().clear();
-        self.mermaid_pan.set(None);
         self.pending_scroll_leaf = None;
         self.cancel_smooth_scroll();
         self.stop_inline_video();

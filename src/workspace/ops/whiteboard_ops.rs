@@ -9,9 +9,10 @@ use std::path::PathBuf;
 
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::WindowExt;
+use gpui_kit::prelude::*;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
+    AnyElement, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
     ParentElement,
     Styled, Window, div, px,
 };
@@ -30,6 +31,11 @@ use crate::ui::motion::{SPRING_ENTER, SPRING_LEAVE, Spring};
 use crate::ui::theme;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{EditorViewMode, SettingsPage};
+
+/// 白板草稿存放位置：应用数据目录下的 `whiteboard/scratch.excalidraw`
+fn scratch_board_path() -> Option<PathBuf> {
+    crate::storage::data_dir().map(|dir| dir.join("whiteboard").join("scratch.excalidraw"))
+}
 
 type WhiteboardDoneHandler =
     Box<dyn FnOnce(&mut MarkdownWorkspace, SessionOutcome, &mut Window, &mut Context<MarkdownWorkspace>)>;
@@ -247,6 +253,42 @@ impl MarkdownWorkspace {
                 }
             },
         );
+    }
+
+    /// 白板草稿：不属于任何文档的独立白板，单独画图、记临时草稿用。主页和文档页都能打开（顶栏按钮、命令面板），
+    /// 画作存在应用数据目录里，关掉（包括切走、关窗）时有改动就自动保存，下次打开接着画。
+    pub(in crate::workspace) fn open_scratch_whiteboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.whiteboard_editor.is_some() {
+            return;
+        }
+        let path = scratch_board_path();
+        let saved = path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
+        let (elements, extras) = match saved.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            None => (Vec::new(), SceneExtras::default()),
+            Some(text) => match file::load(text) {
+                Some(loaded) => (loaded.elements, loaded.extras),
+                // 读不出来就不打开，免得空画布保存时把原来的草稿盖掉
+                None => {
+                    window.push_notification(Notification::warning(Self::locale(cx).text("wb_parse_failed")), cx);
+                    return;
+                }
+            },
+        };
+        self.close_transient_overlays();
+        self.open_whiteboard_session_with(elements, extras, window, cx, move |_, outcome, window, cx| {
+            let (Some(elements), Some(path)) = (outcome.saved_elements, path) else {
+                return;
+            };
+            let json = file::save_with_extras(&elements, &outcome.extras, measure);
+            let written = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| crate::storage::fileio::write_atomic(&path, json.as_bytes()));
+            if let Err(err) = written {
+                let msg = format!("{}: {err}", Self::locale(cx).text("wb_scratch_save_failed"));
+                window.push_notification(Notification::error(msg), cx);
+            }
+        });
     }
 
     /// 打开指定内联 ```` ```excalidraw ```` 代码块的交互编辑器。
@@ -661,15 +703,18 @@ impl MarkdownWorkspace {
         // 位移跟着弹簧走（冲过头时略高一点再落回），透明度只在 0..1 之间
         let t = t.clamp(-0.1, 1.1);
         let root = self.workspace_root_bounds.get();
-        let area = self.editor_area_bounds.get();
+        // 文档页铺在编辑区上（侧栏收起时编辑卡片能占的区域）；主页上打开的白板草稿铺满主页内容区
+        let area = if self.show_home { self.body_area_bounds.get() } else { self.editor_area_bounds.get() };
         let has_area = area.size.width > px(1.) && area.size.height > px(1.);
         let slide = px(WB_SLIDE_PX * (1.0 - t));
+        // 专注模式下编辑区铺满窗口、没有圆角边框，编辑层跟着一样
+        let framed = !self.chrome_hidden() || self.show_home;
         let layer = div()
             .id(id)
             .absolute()
-            .rounded(px(theme::PANEL_RADIUS))
-            .border_1()
-            .border_color(pal.panel_border)
+            .when(framed, |d| {
+                d.rounded(px(theme::PANEL_RADIUS)).border_1().border_color(pal.panel_border)
+            })
             .overflow_hidden()
             .occlude()
             .opacity(t.clamp(0.0, 1.0))

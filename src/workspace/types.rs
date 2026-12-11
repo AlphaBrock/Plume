@@ -16,24 +16,6 @@ use crate::markdown::richtext::{
 };
 use crate::markdown::style::AlertKind;
 
-/// 一张 Mermaid 图的画布状态：缩放倍数（相对全图）、视口中心对着图上哪一点（0..1 归一化），
-/// 以及上一帧量出来的几何（视口左上角的窗口坐标、视口宽高、图宽高，逻辑像素）。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct MermaidView {
-    pub zoom: f32,
-    pub cu: f32,
-    pub cv: f32,
-    pub vx: f32,
-    pub vy: f32,
-    pub vw: f32,
-    pub vh: f32,
-    pub w: f32,
-    pub h: f32,
-}
-
-/// 正在拖动平移的 Mermaid 图：(块 id, 上一次鼠标位置)
-pub(super) type MermaidPan = Option<(u64, gpui_kit::Point<gpui_kit::Pixels>)>;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarTab {
     Outline,
@@ -350,7 +332,7 @@ pub(super) const SLASH_SPECS: &[SlashSpec] = &[
     // 32：手绘白板（Excalidraw）
     SlashSpec {
         kind: SlashKind::Whiteboard,
-        icon: "icons/pen-tool.svg",
+        icon: "icons/shapes.svg",
         color: 0x006cca,
         keywords: &["whiteboard", "excalidraw", "draw", "sketch", "canvas", "baiban", "bb", "huaban", "白板", "画板", "手绘"],
     },
@@ -503,6 +485,8 @@ pub(super) enum PaletteAction {
     ToggleSidebar,
     ToggleShortcuts,
     ToggleFocus,
+    ToggleFocusMode,
+    OpenScratchBoard,
     ToggleTypewriter,
     SetPageWidth(crate::storage::PageWidth),
     InsertCodeBlock,

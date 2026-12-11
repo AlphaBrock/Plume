@@ -19,6 +19,7 @@ use crate::ui::i18n::Locale;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::chrome::immersive::ImmersiveKind;
 use crate::workspace::types::{CommandPaletteOverlay, EditorViewMode, PaletteAction, lucide_icon};
 
 impl MarkdownWorkspace {
@@ -207,6 +208,21 @@ impl MarkdownWorkspace {
                     .icon(lucide_icon("icons/eye.svg"))
                     .checked(self.prefs.focus_mode),
                 PaletteAction::ToggleFocus,
+            ),
+            (
+                CommandItem::new()
+                    .label(locale.text("cmd_toggle_focus_mode"))
+                    .icon(lucide_icon("icons/maximize-2.svg"))
+                    .keywords(["focus", "zen", "distraction", "immersive", "zhuanzhu", "专注", "沉浸"])
+                    .checked(self.immersive_kind() == Some(ImmersiveKind::Focus)),
+                PaletteAction::ToggleFocusMode,
+            ),
+            (
+                CommandItem::new()
+                    .label(locale.text("cmd_scratch_board"))
+                    .icon(lucide_icon("icons/shapes.svg"))
+                    .keywords(["whiteboard", "scratch", "draft", "sketch", "draw", "excalidraw", "baiban", "caogao", "白板", "草稿", "画图"]),
+                PaletteAction::OpenScratchBoard,
             ),
             (
                 CommandItem::new()
@@ -540,6 +556,13 @@ impl MarkdownWorkspace {
                 storage::save_prefs(&self.prefs);
                 cx.notify();
             }
+            PaletteAction::OpenScratchBoard => self.open_scratch_whiteboard(window, cx),
+            // 没有打开的文档时进不了专注模式，也就别从主页切走
+            PaletteAction::ToggleFocusMode if !self.tabs.is_empty() => {
+                self.show_home = false;
+                self.toggle_immersive(ImmersiveKind::Focus, window, cx);
+            }
+            PaletteAction::ToggleFocusMode => {}
             PaletteAction::ToggleTypewriter => {
                 self.prefs.typewriter_mode = !self.prefs.typewriter_mode;
                 storage::save_prefs(&self.prefs);

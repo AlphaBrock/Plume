@@ -4,8 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::{
     Anchor, AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, FontStyle, FontWeight, Hsla, ImageSource,
-    DispatchPhase, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PinchEvent, Pixels, ScrollEvent,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
     StatefulInteractiveElement, Styled, TextAlign, TextRun, Window, canvas, div, img, point, px, rgb,
     rgba, transparent_black,
 };
@@ -26,7 +25,7 @@ use crate::ui::i18n::Locale;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::menu_key;
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::types::{MermaidView, lucide_icon};
+use crate::workspace::types::lucide_icon;
 
 /// 供 Mermaid 与白板阅读态卡片共用的统一卡片骨架（圆角、底色、边框、36px 标题栏、悬停边框与单击拦截）。
 #[allow(clippy::too_many_arguments)]
@@ -157,9 +156,8 @@ impl MarkdownWorkspace {
         let code_for_edit = code.to_string();
         let code_for_dbl = code.to_string();
         let code_for_img_copy = code.to_string();
-        let view_state = self.mermaid_view.borrow().get(&block_id).copied();
-        let zoom = view_state.map_or(1.0, |v| v.zoom);
-        let mut mermaid_status = mermaid_engine::render_mermaid(code, dark, scale, avail_w, zoom, cx);
+        let code_for_zoom = code.to_string();
+        let mut mermaid_status = mermaid_engine::render_mermaid(code, dark, scale, avail_w, cx);
         let is_rendering = matches!(mermaid_status, MermaidStatus::Rendering);
         let last_good = self.last_mermaid_preview.borrow().get(&block_id).cloned();
         match (&mermaid_status, &last_good) {
@@ -175,52 +173,19 @@ impl MarkdownWorkspace {
             _ => {}
         }
         let has_diagram = matches!(mermaid_status, MermaidStatus::Ready(_));
-        // (全图宽度, 放大上限宽度, 当前宽度, 原始宽度)
-        let zoom_info = match &mermaid_status {
-            MermaidStatus::Ready(d) => {
-                let (fit, max) = mermaid_engine::zoom_range(d.natural_width, d.natural_height, avail_w, scale);
-                let cur = mermaid_engine::diagram_width(d.natural_width, d.natural_height, avail_w, zoom, scale);
-                Some((fit, max, cur, d.natural_width))
-            }
-            _ => None,
-        };
         let diagram_el: AnyElement = match mermaid_status {
             MermaidStatus::Ready(diagram) => {
                 let (dw, dh) = (diagram.width, diagram.height);
-                let (nw, nh) = (diagram.natural_width, diagram.natural_height);
-                let target = mermaid_engine::diagram_width(nw, nh, avail_w, zoom, scale);
+                let target = mermaid_engine::diagram_width(diagram.natural_width, avail_w);
                 // 这张就是当前宽度画的：按它自己的尺寸显示，一个纹理像素对一个屏幕像素。
-                // 换了缩放或卡片宽度、新图还在画时，先把这张按目标尺寸等比缩放顶上
+                // 卡片宽度变了、新图还在画时，先把这张按目标尺寸等比缩放顶上
                 let current = (dw - target).abs() <= 1.0 / scale.max(1.0) + 0.01;
                 let (w, h) = if current { (dw, dh) } else { (target, dh * target / dw.max(1.0)) };
-                let (fit, max) = mermaid_engine::zoom_range(nw, nh, avail_w, scale);
-                let max_factor = (max / fit.max(1.0)).max(1.0);
-                // 视口：全图时和图一样大；放大后高度停在全图高度（至少 MIN_CANVAS_H、不超过图高），
-                // 卡片不跟着变高，图在视口里平移
-                let vh = if zoom > 1.0 { h.min((h * fit / w.max(1.0)).max(MIN_CANVAS_H)) } else { h };
-                let mut st = view_state.unwrap_or(MermaidView {
-                    zoom: 1.0,
-                    cu: 0.5,
-                    cv: 0.5,
-                    vx: 0.0,
-                    vy: 0.0,
-                    vw: avail_w,
-                    vh,
-                    w,
-                    h,
-                });
-                (st.vw, st.vh, st.w, st.h) = (avail_w, vh, w, h);
-                st.clamp();
-                self.mermaid_view.borrow_mut().insert(block_id, st);
-                let (ox, oy) = st.offset();
-                let pannable = w > avail_w + 0.5 || h > vh + 0.5;
-                let dragging = self.mermaid_pan.get().is_some_and(|(id, _)| id == block_id);
 
                 let labels = diagram.labels.clone();
                 let mut frame = div()
-                    .absolute()
-                    .left(px(ox))
-                    .top(px(oy))
+                    .relative()
+                    .flex_none()
                     .w(px(w))
                     .h(px(h))
                     .child(img(ImageSource::Render(diagram.cached.render_image.clone())).size_full());
@@ -236,54 +201,7 @@ impl MarkdownWorkspace {
                         .size_full(),
                     );
                 }
-                let viewport = div()
-                    .id(("mmd-canvas", block_id))
-                    .relative()
-                    .w_full()
-                    .h(px(vh))
-                    .overflow_hidden()
-                    .when(pannable, |d| {
-                        d.cursor(if dragging {
-                            gpui_kit::CursorStyle::ClosedHand
-                        } else {
-                            gpui_kit::CursorStyle::OpenHand
-                        })
-                        // 按住拖动平移（不拦截：双击进入编辑由外层处理）
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                if ev.click_count == 1 {
-                                    this.mermaid_pan.set(Some((block_id, ev.position)));
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                    })
-                    // 放大后：触控板双指 / 滚轮在图里平移。横向为主的一律留在图里（否则编辑区会把它折算成竖向滚文档）；
-                    // 竖向平移到头了就交给文档继续滚
-                    .when(zoom > 1.0, |d| {
-                        d.on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
-                            if ev.modifiers.control || ev.modifiers.platform {
-                                return;
-                            }
-                            let delta = ev.delta.pixel_delta(window.line_height());
-                            let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
-                            let moved = this
-                                .mermaid_view
-                                .borrow_mut()
-                                .get_mut(&block_id)
-                                .is_some_and(|v| v.pan(dx, dy));
-                            if moved || dx.abs() > dy.abs() {
-                                cx.stop_propagation();
-                            }
-                            if moved {
-                                cx.notify();
-                            }
-                        }))
-                    })
-                    .child(frame)
-                    .child(self.mermaid_canvas_overlay(block_id, max_factor, pannable, pal, cx));
-                div().w_full().py(px(12.)).child(viewport).into_any_element()
+                h_flex().w_full().py(px(12.)).justify_center().overflow_hidden().child(frame).into_any_element()
             }
             MermaidStatus::Rendering => div()
                 .w_full()
@@ -329,84 +247,18 @@ impl MarkdownWorkspace {
             .child(Icon::default().path("icons/chevron-down.svg").size(px(11.)));
         let template_btn = self.menu_trigger(tpl_key, template_btn);
 
-        let zoom_controls = zoom_info.map(|(fit, max, cur, natural)| {
-            let max_factor = (max / fit.max(1.0)).max(1.0);
-            let can_out = zoom > 1.0;
-            let can_in = cur < max - 0.5;
-            let pct = (cur / natural.max(1.0) * 100.0).round() as i32;
-            let icon_btn = |id: &'static str, icon: &'static str, enabled: bool, tip: &'static str| {
-                div()
-                    .id((id, block_id))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(26.))
-                    .rounded(px(6.))
-                    .text_color(if enabled { pal.text_muted } else { pal.text_dimmed.opacity(0.45) })
-                    .when(enabled, |d| {
-                        d.cursor_pointer()
-                            .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
-                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
-                    })
-                    .child(Icon::default().path(icon).size(px(14.)))
-            };
-            let fit_tip = locale.text("mermaid_zoom_fit");
-            h_flex()
-                .items_center()
-                .gap(px(1.))
-                .child(
-                    icon_btn("mmd-zoom-out", "icons/zoom-out.svg", can_out, locale.text("mermaid_zoom_out"))
-                        .when(can_out, |d| {
-                            d.on_click(cx.listener(move |this, _, _, cx| {
-                                if this.zoom_mermaid(block_id, Some(1.0 / ZOOM_STEP), None, max_factor) {
-                                    cx.notify();
-                                }
-                            }))
-                        }),
-                )
-                .child(
-                    div()
-                        .id(("mmd-zoom-fit", block_id))
-                        .h(px(26.))
-                        .min_w(px(42.))
-                        .px(px(4.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .text_size(px(11.5))
-                        .text_color(pal.text_muted)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
-                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(fit_tip).build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.zoom_mermaid(block_id, None, None, max_factor) {
-                                cx.notify();
-                            }
-                        }))
-                        .child(format!("{pct}%")),
-                )
-                .child(
-                    icon_btn("mmd-zoom-in", "icons/zoom-in.svg", can_in, locale.text("mermaid_zoom_in"))
-                        .when(can_in, |d| {
-                            d.on_click(cx.listener(move |this, _, _, cx| {
-                                if this.zoom_mermaid(block_id, Some(ZOOM_STEP), None, max_factor) {
-                                    cx.notify();
-                                }
-                            }))
-                        }),
-                )
-                .child(
-                    // 显式的“显示全图”按钮（点百分比也能复位，但不好发现）
-                    icon_btn("mmd-zoom-reset", "icons/scan.svg", can_out, fit_tip).when(can_out, |d| {
-                        d.on_click(cx.listener(move |this, _, _, cx| {
-                            if this.zoom_mermaid(block_id, None, None, max_factor) {
-                                cx.notify();
-                            }
-                        }))
-                    }),
-                )
-                .child(div().w(px(1.)).h(px(13.)).mx(px(4.)).bg(pal.subtle_border))
+        // 放大查看：和图片、白板一样在查看器里打开（可缩放、平移、全屏），按原尺寸 2 倍现画一张高清图
+        let zoom_btn = diagram_icon_btn(
+            ("mmd-zoom", block_id),
+            "icons/maximize-2.svg",
+            has_diagram,
+            locale.text("image_zoom"),
+            pal,
+        )
+        .when(has_diagram, |btn| {
+            btn.on_click(cx.listener(move |this, _, window, cx| {
+                this.open_mermaid_in_viewer(code_for_zoom.clone(), dark, window, cx);
+            }))
         });
 
         let copy_img_enabled = has_diagram;
@@ -521,7 +373,7 @@ impl MarkdownWorkspace {
         let actions_row = h_flex()
             .items_center()
             .gap(px(2.))
-            .children(zoom_controls)
+            .child(zoom_btn)
             .child(template_btn)
             .child(copy_img_btn)
             .child(copy_src_btn)
@@ -617,142 +469,14 @@ impl MarkdownWorkspace {
         )
     }
 
-    /// 画布上层：记下视口在窗口里的位置，画平移位置指示，并在窗口层面接住
-    /// Ctrl+滚轮 / 触控板捏合（捕获阶段，先于编辑区的整页缩放）和拖动中的鼠标移动、松开（移出图外也跟手）。
-    fn mermaid_canvas_overlay(
-        &self,
-        block_id: u64,
-        max_factor: f32,
-        pannable: bool,
-        pal: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let views = self.mermaid_view.clone();
-        let pan = self.mermaid_pan.clone();
-        let weak = cx.entity().downgrade();
-        let bar_color = pal.text_dimmed.opacity(0.45);
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let Some(st) = views.borrow_mut().get_mut(&block_id).map(|v| {
-                    (v.vx, v.vy) = (f32::from(bounds.left()), f32::from(bounds.top()));
-                    *v
-                }) else {
-                    return;
-                };
-                // 平移位置指示（不拦截鼠标）
-                let (ox, oy) = st.offset();
-                if st.w > st.vw + 0.5 {
-                    let len = (st.vw * st.vw / st.w).max(24.0);
-                    let at = (-ox / (st.w - st.vw)).clamp(0.0, 1.0) * (st.vw - len);
-                    let bar = Bounds::new(
-                        point(bounds.left() + px(at), bounds.bottom() - px(6.)),
-                        gpui_kit::size(px(len), px(4.)),
-                    );
-                    window.paint_quad(gpui_kit::fill(bar, bar_color).corner_radii(px(2.)));
-                }
-                if st.h > st.vh + 0.5 {
-                    let len = (st.vh * st.vh / st.h).max(24.0);
-                    let at = (-oy / (st.h - st.vh)).clamp(0.0, 1.0) * (st.vh - len);
-                    let bar = Bounds::new(
-                        point(bounds.right() - px(6.), bounds.top() + px(at)),
-                        gpui_kit::size(px(4.), px(len)),
-                    );
-                    window.paint_quad(gpui_kit::fill(bar, bar_color).corner_radii(px(2.)));
-                }
-
-                let visible = window.content_mask().bounds.intersect(&bounds);
-                if max_factor > 1.0 {
-                    let (views_w, weak_w) = (views.clone(), weak.clone());
-                    window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Capture
-                            || !(ev.modifiers.control || ev.modifiers.platform)
-                            || !visible.contains(&ev.position)
-                            || window.has_active_dialog(cx)
-                        {
-                            return;
-                        }
-                        cx.stop_propagation();
-                        // 滚轮一格（约 60px）放大 1.25 倍；精确触控板给的是细小增量，缩放连续
-                        let dy = f32::from(ev.delta.pixel_delta(window.line_height()).y);
-                        let factor = ZOOM_STEP.powf(dy / 60.0);
-                        let changed = views_w
-                            .borrow_mut()
-                            .get_mut(&block_id)
-                            .is_some_and(|v| v.zoom_to(v.zoom * factor, Some(ev.position), max_factor));
-                        if changed {
-                            let _ = weak_w.update(cx, |_, cx| cx.notify());
-                        }
-                    });
-                    let (views_p, weak_p) = (views.clone(), weak.clone());
-                    window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Capture
-                            || !visible.contains(&ev.position)
-                            || window.has_active_dialog(cx)
-                        {
-                            return;
-                        }
-                        cx.stop_propagation();
-                        if !ev.delta.is_finite() || ev.delta.abs() < 1e-5 {
-                            return;
-                        }
-                        let factor = (1.0 + ev.delta).max(0.2);
-                        let changed = views_p
-                            .borrow_mut()
-                            .get_mut(&block_id)
-                            .is_some_and(|v| v.zoom_to(v.zoom * factor, Some(ev.position), max_factor));
-                        if changed {
-                            let _ = weak_p.update(cx, |_, cx| cx.notify());
-                        }
-                    });
-                }
-                if pannable || pan.get().is_some_and(|(id, _)| id == block_id) {
-                    let (views_m, weak_m, pan_m) = (views.clone(), weak.clone(), pan.clone());
-                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-                        let Some((id, last)) = pan_m.get() else { return };
-                        if phase != DispatchPhase::Bubble || id != block_id {
-                            return;
-                        }
-                        if ev.pressed_button != Some(MouseButton::Left) {
-                            pan_m.set(None);
-                            let _ = weak_m.update(cx, |_, cx| cx.notify());
-                            return;
-                        }
-                        pan_m.set(Some((id, ev.position)));
-                        let (dx, dy) = (f32::from(ev.position.x - last.x), f32::from(ev.position.y - last.y));
-                        if views_m.borrow_mut().get_mut(&id).is_some_and(|v| v.pan(dx, dy)) {
-                            let _ = weak_m.update(cx, |_, cx| cx.notify());
-                        }
-                    });
-                    let (weak_u, pan_u) = (weak.clone(), pan.clone());
-                    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble && pan_u.get().is_some_and(|(id, _)| id == block_id) {
-                            pan_u.set(None);
-                            let _ = weak_u.update(cx, |_, cx| cx.notify());
-                        }
-                    });
-                }
-            },
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-    }
-
-    /// 缩放一张 Mermaid 图：`factor` 乘到当前倍数上，`None` 回到全图；`anchor` 是保持不动的那一点（窗口坐标），
-    /// 没有就保持视口中心。返回倍数是否变了。
-    fn zoom_mermaid(
-        &self,
-        block_id: u64,
-        factor: Option<f32>,
-        anchor: Option<gpui_kit::Point<Pixels>>,
-        max_factor: f32,
-    ) -> bool {
-        self.mermaid_view
-            .borrow_mut()
-            .get_mut(&block_id)
-            .is_some_and(|v| v.zoom_to(factor.map_or(1.0, |f| v.zoom * f), anchor, max_factor))
+    /// 在图片查看器里放大看 Mermaid 图：后台按原尺寸 2 倍出图，纹理归查看器
+    fn open_mermaid_in_viewer(&mut self, code: String, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_rendered_lightbox(
+            "Mermaid".to_string(),
+            move || mermaid_engine::render_mermaid_for_viewer(&code, dark),
+            window,
+            cx,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1342,71 +1066,6 @@ fn toc_row_window(count: usize, pitch: f32, (from, to): (f32, f32)) -> (usize, u
 /// 顶替 `rows` 个条目的占位高度：占位与相邻条目之间还隔着一个间距，所以少算一个
 fn toc_spacer_height(rows: usize, pitch: f32) -> f32 {
     rows as f32 * pitch - TOC_ROW_GAP
-}
-
-/// 按钮 / 滚轮一格的缩放倍率
-const ZOOM_STEP: f32 = 1.25;
-/// 放大后画布视口的最小高度（逻辑像素）
-const MIN_CANVAS_H: f32 = 240.0;
-
-/// 视口中心在一个方向上能落的范围：图比视口小就居中，否则不让视口越出图的边缘
-fn clamp_center(c: f32, view: f32, content: f32) -> f32 {
-    if content <= view + 0.5 || content <= 0.0 {
-        0.5
-    } else {
-        let half = view / 2.0 / content;
-        c.clamp(half, 1.0 - half)
-    }
-}
-
-impl MermaidView {
-    fn clamp(&mut self) {
-        self.cu = clamp_center(self.cu, self.vw, self.w);
-        self.cv = clamp_center(self.cv, self.vh, self.h);
-    }
-
-    /// 图左上角相对视口的偏移
-    fn offset(&self) -> (f32, f32) {
-        (self.vw / 2.0 - self.cu * self.w, self.vh / 2.0 - self.cv * self.h)
-    }
-
-    /// 图跟着手移动 (dx, dy)；返回是否真的动了（到边就不动）
-    fn pan(&mut self, dx: f32, dy: f32) -> bool {
-        if self.w <= 0.0 || self.h <= 0.0 {
-            return false;
-        }
-        let before = (self.cu, self.cv);
-        self.cu -= dx / self.w;
-        self.cv -= dy / self.h;
-        self.clamp();
-        (self.cu - before.0).abs() * self.w > 0.01 || (self.cv - before.1).abs() * self.h > 0.01
-    }
-
-    /// 缩放到 `next` 倍（夹在 1..=max_factor），`anchor`（窗口坐标）下面的那一点保持不动。
-    /// 新尺寸先按比例估算，下一帧渲染时再用实际尺寸校正。
-    fn zoom_to(&mut self, next: f32, anchor: Option<gpui_kit::Point<Pixels>>, max_factor: f32) -> bool {
-        let next = next.clamp(1.0, max_factor.max(1.0));
-        let next = if next < 1.01 { 1.0 } else { next };
-        if (next - self.zoom).abs() < 1e-3 || self.w <= 0.0 || self.h <= 0.0 {
-            return false;
-        }
-        let ratio = next / self.zoom;
-        let fit_h = self.h / self.zoom;
-        let (w2, h2) = (self.w * ratio, self.h * ratio);
-        let vh2 = if next > 1.0 { h2.min(fit_h.max(MIN_CANVAS_H)) } else { h2 };
-        if next <= 1.0 {
-            (self.cu, self.cv) = (0.5, 0.5);
-        } else if let Some(p) = anchor {
-            let (ox, oy) = self.offset();
-            let (ax, ay) = (f32::from(p.x) - self.vx, f32::from(p.y) - self.vy);
-            let (nu, nv) = ((ax - ox) / self.w, (ay - oy) / self.h);
-            self.cu = (self.vw / 2.0 - (ax - nu * w2)) / w2;
-            self.cv = (vh2 / 2.0 - (ay - nv * h2)) / h2;
-        }
-        (self.w, self.h, self.vh, self.zoom) = (w2, h2, vh2, next);
-        self.clamp();
-        true
-    }
 }
 
 /// 把 Mermaid 图里拆出来的文字用 GPUI 原生绘制（DirectWrite，与正文同一套 hinting 与对比度增强）。

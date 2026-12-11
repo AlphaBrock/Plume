@@ -111,6 +111,31 @@ fn hwnd(window: &Window) -> Option<HWND> {
     window_hwnd(window)
 }
 
+/// 鼠标指针此刻是否落在窗口客户区最上面 `height`（逻辑像素）那一条里，且那里没有被别的窗口挡住。
+/// 直接问系统，不依赖窗口收没收到鼠标事件：Windows 在客户区和标题栏这类非客户区之间切换时会误发「鼠标离开」。
+pub fn cursor_in_top_strip(window: &Window, height: f32) -> bool {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, WindowFromPoint};
+
+    let Some(hwnd) = hwnd(window) else {
+        return false;
+    };
+    let mut screen = POINT::default();
+    let mut rect = RECT::default();
+    unsafe {
+        if GetCursorPos(&mut screen).is_err() || GetAncestor(WindowFromPoint(screen), GA_ROOT) != hwnd {
+            return false;
+        }
+        let mut client = screen;
+        if !ScreenToClient(hwnd, &mut client).as_bool() || GetClientRect(hwnd, &mut rect).is_err() {
+            return false;
+        }
+        let strip = height * window.scale_factor();
+        client.x >= rect.left && client.x < rect.right && client.y >= rect.top && (client.y as f32) < strip
+    }
+}
+
 /// 系统内部版本号；RtlGetVersion 不受程序清单影响，读到的是真实版本。
 fn build_number() -> u32 {
     static BUILD: OnceLock<u32> = OnceLock::new();

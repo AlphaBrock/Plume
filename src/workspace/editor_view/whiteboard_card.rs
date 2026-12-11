@@ -165,7 +165,7 @@ impl MarkdownWorkspace {
                 .gap(px(8.))
                 .child(
                     Icon::default()
-                        .path("icons/pen-tool.svg")
+                        .path("icons/shapes.svg")
                         .size(px(24.))
                         .text_color(pal.text_dimmed),
                 )
