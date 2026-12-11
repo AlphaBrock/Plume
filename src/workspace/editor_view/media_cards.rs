@@ -14,7 +14,7 @@ use gpui_kit::component::{
     ActiveTheme, ElementExt, Icon, Selectable, Sizable, WindowExt, h_flex, v_flex,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::Textarea;
+use gpui_kit::component::input::{Editor, Textarea};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
 
@@ -537,13 +537,23 @@ impl MarkdownWorkspace {
 
         // 编辑源码时：源码编辑区置顶紧贴标题栏，下方同步实时渲染图表（与 HTML / 公式块编辑体验一致）
         let extra_top = is_editing.then(|| {
+            // 代码编辑器不会自增高：按当前行数给出高度，和代码块一样完整显示全部源码、不出现内部滚动；
+            // 按换行数 + 1 计行，末尾回车后的空行也有位置放光标
+            const LINE_H: f32 = 22.;
+            const FRAME_PAD: f32 = 18.;
+            let rows = self.mermaid_input.read(cx).value().matches('\n').count() + 1;
             div()
                 .w_full()
                 .p(px(10.))
                 .border_b_1()
                 .border_color(pal.subtle_border)
-                .font(theme::mono_font())
-                .child(Textarea::new(&self.mermaid_input))
+                .child(
+                    Editor::new(&self.mermaid_input)
+                        .h(px(rows as f32 * LINE_H + FRAME_PAD))
+                        .font(theme::mono_font())
+                        .text_size(px(14.))
+                        .line_height(px(LINE_H)),
+                )
                 .into_any_element()
         });
 

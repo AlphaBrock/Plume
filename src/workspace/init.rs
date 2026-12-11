@@ -171,11 +171,19 @@ impl MarkdownWorkspace {
             ed
         });
 
+        // Mermaid 源码用轻量代码编辑器（无行号 / 折叠 / 缩进参考线 / 内置查找），套用与代码块同源的 Mermaid 高亮；
+        // 高度由卡片按行数给出，和代码块一样随内容自适应
         let mermaid_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 22)
+            let mut ed = EditorState::new(window, cx)
+                .language("mermaid")
+                .line_number(false)
+                .folding(false)
+                .indent_guides(false)
                 .soft_wrap(false)
-                .placeholder("flowchart LR\n  A --> B")
+                .searchable(false)
+                .placeholder("flowchart LR\n  A --> B");
+            ed.set_highlighter_factory(crate::markdown::highlight::input_highlighter_factory(), cx);
+            ed
         });
         let video_source_input = cx.new(|cx| {
             TextareaState::new(window, cx)

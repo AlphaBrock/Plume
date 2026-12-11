@@ -362,7 +362,7 @@ pub struct MarkdownWorkspace {
     editing_html_id: Option<u64>,
     /// 记录 HTML/公式块收起态（WYSIWYG 预览）实测高度，回缩时同步补偿滚动偏移以锁定视口锚点
     collapsed_block_heights: Rc<RefCell<HashMap<u64, f32>>>,
-    mermaid_input: Entity<TextareaState>,
+    mermaid_input: Entity<EditorState>,
     /// 光标正在正文行内编辑脚注引用 `[^label]` 时绑定的目标脚注定义 `(叶子, 定义块ID, 最近同步的标签)`，
     /// 保证在正文连续一次、二次、多次更新引用值时实时同步目标脚注定义。
     editing_footnote_def: Option<(LeafAddr, u64, String)>,

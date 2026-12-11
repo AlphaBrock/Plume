@@ -808,17 +808,23 @@ fn render_html_document(
     for_pdf: bool,
 ) -> String {
     let escaped_title = escape_html(title);
-    let (bg, fg, muted, border, code_bg, code_fg, link, mark_bg, side_bg, active_bg) = if dark {
+    let (bg, fg, muted, border, code_bg, link, mark_bg, side_bg, active_bg) = if dark {
         (
-            "#191a1c", "#e4e6eb", "#9ca3af", "#33363d", "#222428", "#d4d7de", "#60a5fa",
+            "#191a1c", "#e4e6eb", "#9ca3af", "#33363d", "#222428", "#60a5fa",
             "#5b4a12", "#141518", "rgba(96, 165, 250, 0.14)",
         )
     } else {
         (
-            "#ffffff", "#1f2328", "#64748b", "#e4e4e7", "#f8f9fa", "#374151", "#006cca",
+            "#ffffff", "#1f2328", "#64748b", "#e4e4e7", "#f8f9fa", "#006cca",
             "#fff1a8", "#f7f8fa", "rgba(0, 108, 202, 0.09)",
         )
     };
+    // 代码块与编辑器同一套暖色代码底 / 正文色，语法高亮色才有正确对比；行内代码、表头仍用中性 code_bg
+    let pre_bg = format!(
+        "#{:06x}",
+        if dark { highlight::DARK_CODE_BG } else { highlight::LIGHT_CODE_BG }
+    );
+    let pre_fg = format!("#{:06x}", highlight::palette(dark).text);
     let (sidebar_html, sidebar_js) = if for_pdf {
         (String::new(), String::new())
     } else {
@@ -1018,8 +1024,8 @@ fn render_html_document(
     border-radius: 4px;
   }}
   pre {{
-    background: {code_bg};
-    color: {code_fg};
+    background: {pre_bg};
+    color: {pre_fg};
     border: 1px solid {border};
     border-radius: 8px;
     padding: 12px 16px;
@@ -1185,13 +1191,21 @@ mod tests {
         let md = "```rust\nfn main() {\n    let s = \"hi\"; // comment\n}\n```\n\n```bash\nread -r agent_ip\nss -tin \"dst $agent_ip\"\n```\n";
         let body = markdown_to_html_body(md, false);
         assert!(body.contains("<div class=\"code-lang\">rust</div>"));
-        assert!(body.contains("<span style=\"color:#b2565c\">fn</span>"));
-        assert!(body.contains("<span style=\"color:#5f7e43\">main</span>"));
-        assert!(body.contains("<span style=\"color:#89713a\">&quot;hi&quot;</span>"));
-        assert!(body.contains("<span style=\"color:#8d9096;font-style:italic\">// comment</span>"));
+        let p = highlight::LIGHT_PALETTE;
+        let span = |hex: u32, italic: bool, text: &str| {
+            format!(
+                "<span style=\"color:#{hex:06x}{}\">{text}</span>",
+                if italic { ";font-style:italic" } else { "" }
+            )
+        };
+        // 声明词斜体、函数、字符串、注释斜体
+        assert!(body.contains(&span(p.storage, true, "fn")), "{body}");
+        assert!(body.contains(&span(p.function, false, "main")), "{body}");
+        assert!(body.contains(&span(p.string, false, "&quot;hi&quot;")), "{body}");
+        assert!(body.contains(&span(p.comment, true, "// comment")), "{body}");
         assert!(body.contains("<div class=\"code-lang\">bash</div>"));
-        assert!(body.contains("<span style=\"color:#5f7e43\">read</span>"));
-        assert!(body.contains("<span style=\"color:#3878b1\">$agent_ip</span>"));
+        assert!(body.contains(&span(p.function, false, "read")), "{body}");
+        assert!(body.contains(&span(p.parameter, false, "$agent_ip")), "{body}");
     }
 
     #[test]
@@ -1228,7 +1242,7 @@ mod tests {
             assert!(html.contains("alert-warning"));
             assert!(html.contains("alert-caution"));
             assert!(html.contains("<div class=\"code-lang\">rust</div>"));
-            assert!(html.contains("color:#b2565c"));
+            assert!(html.contains(&format!("color:#{:06x}", highlight::LIGHT_PALETTE.keyword)));
             assert!(html.contains("<figure class=\"mermaid\"><svg"));
             assert!(html.contains("@media print"));
         }
