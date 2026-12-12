@@ -61,7 +61,7 @@ const DATE_ALPHA: f32 = 0.55;
 const LASSO_FILL_ALPHA: u8 = 18;
 /// 激光笔：颜色、最粗处的宽度（屏幕像素）、中间那条亮线占的比例
 pub const LASER_COLOR: Color = Color(0xff, 0x3b, 0x30);
-const LASER_WIDTH: f32 = 6.;
+pub const LASER_WIDTH: f32 = 6.;
 /// 相邻两个采样点之间再插几个点，线才圆滑
 const LASER_STEPS: usize = 4;
 /// 线随强度变细的快慢，小于 1 时前面大半段都是粗的，只有尾巴收尖
@@ -446,46 +446,18 @@ impl Renderer {
     /// 激光笔的轨迹：像画笔一样连成一条实心的线，越旧的地方越细，到头收成一个尖。
     /// 每个点带一个 0 到 1 的强度，刚画的是 1。
     pub fn draw_laser(&self, target: &mut Pixmap, trail: &[(Vec2, f32)], view: &View) {
-        let trail: Vec<(Vec2, f32)> = trail.iter().filter(|(_, strength)| *strength > 0.).map(|(point, strength)| (view.device(*point), *strength)).collect();
-        let Some(&(first, strength)) = trail.first() else {
-            return;
-        };
-        // 和画笔一样把采样点磨圆：每个点当控制点，线从相邻两点的中间穿过
-        let mut samples = vec![(first, strength)];
-        for index in 1..trail.len().saturating_sub(1) {
-            let (from, control, to) = (trail[index - 1], trail[index], trail[index + 1]);
-            let (enter, leave) = (from.0.lerp(control.0, 0.5), control.0.lerp(to.0, 0.5));
-            for step in 1..=LASER_STEPS {
-                let t = step as f32 / LASER_STEPS as f32;
-                let point = enter.lerp(control.0, t).lerp(control.0.lerp(leave, t), t);
-                let strength = (from.1 + control.1) / 2. * (1. - t) + (control.1 + to.1) / 2. * t;
-                samples.push((point, strength));
-            }
-        }
-        if let [.., last] = trail.as_slice() {
-            samples.push(*last);
-        }
-        let half = |strength: f32| LASER_WIDTH * view.scale / 2. * strength.clamp(0., 1.).powf(LASER_TAPER);
+        let trail: Vec<(Vec2, f32)> = trail.iter().map(|(point, strength)| (view.device(*point), *strength)).collect();
+        let (dots, joins) = laser_shape(&trail, LASER_WIDTH * view.scale);
         let paint = view.ui_paint(LASER_COLOR, 255);
-        // 每个采样点一个圆，把拐弯的地方和两头补圆
-        let mut dots = PathBuilder::new();
-        for (point, strength) in &samples {
-            dots.push_circle(point.x, point.y, half(*strength).max(0.05));
+        let mut circles = PathBuilder::new();
+        for (center, radius) in &dots {
+            circles.push_circle(center.x, center.y, *radius);
         }
-        if let Some(path) = dots.finish() {
+        if let Some(path) = circles.finish() {
             target.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
         }
-        // 相邻两个圆之间用一个梯形连起来
-        for pair in samples.windows(2) {
-            let ((from, a), (to, b)) = (pair[0], pair[1]);
-            let along = to - from;
-            let length = along.length();
-            if length <= 0. {
-                continue;
-            }
-            let normal = vec2(-along.y, along.x) * (1. / length);
-            let corners = [from + normal * half(a), to + normal * half(b), to - normal * half(b), from - normal * half(a)];
-            if let Some(path) = polygon_path(&corners) {
+        for corners in &joins {
+            if let Some(path) = polygon_path(corners) {
                 target.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
             }
         }
@@ -830,6 +802,44 @@ fn export_with_format(
         renderer.draw(&mut pixmap, element, &view, 1.);
     }
     Some(pixmap)
+}
+
+/// 激光轨迹的形状：`trail` 是一笔的采样点（已换成要画的坐标）和各点的浓淡（1 最新、0 消失），`width` 是最新处的粗细。
+/// 先和画笔一样把采样点磨圆（每个点当控制点，线从相邻两点的中间穿过），越旧越细；
+/// 返回每个采样点一个圆（拐弯处和两头补圆）和相邻两圆之间连起来的梯形。白板画进位图，演示模式交给 GPUI 画矢量
+pub fn laser_shape(trail: &[(Vec2, f32)], width: f32) -> (Vec<(Vec2, f32)>, Vec<[Vec2; 4]>) {
+    let trail: Vec<(Vec2, f32)> = trail.iter().copied().filter(|(_, strength)| *strength > 0.).collect();
+    let Some(&(first, strength)) = trail.first() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut samples = vec![(first, strength)];
+    for index in 1..trail.len().saturating_sub(1) {
+        let (from, control, to) = (trail[index - 1], trail[index], trail[index + 1]);
+        let (enter, leave) = (from.0.lerp(control.0, 0.5), control.0.lerp(to.0, 0.5));
+        for step in 1..=LASER_STEPS {
+            let t = step as f32 / LASER_STEPS as f32;
+            let point = enter.lerp(control.0, t).lerp(control.0.lerp(leave, t), t);
+            let strength = (from.1 + control.1) / 2. * (1. - t) + (control.1 + to.1) / 2. * t;
+            samples.push((point, strength));
+        }
+    }
+    if let [.., last] = trail.as_slice() {
+        samples.push(*last);
+    }
+    let half = |strength: f32| width / 2. * strength.clamp(0., 1.).powf(LASER_TAPER);
+    let dots = samples.iter().map(|(point, strength)| (*point, half(*strength).max(0.05))).collect();
+    let mut joins = Vec::with_capacity(samples.len());
+    for pair in samples.windows(2) {
+        let ((from, a), (to, b)) = (pair[0], pair[1]);
+        let along = to - from;
+        let length = along.length();
+        if length <= 0. {
+            continue;
+        }
+        let normal = vec2(-along.y, along.x) * (1. / length);
+        joins.push([from + normal * half(a), to + normal * half(b), to - normal * half(b), from - normal * half(a)]);
+    }
+    (dots, joins)
 }
 
 #[cfg(test)]

@@ -2,8 +2,8 @@
 //! 顶栏浮在最上面、图标全部隐去，鼠标移到顶栏上才浮现；顶栏多出一个退出按钮（只有图标），Esc 也能退出。
 //!
 //! 只是会话状态，不写进偏好：重启后总是正常界面。侧栏、格式栏的开关偏好也不动，退出时按偏好还原。
-//! 专注模式是第一个用法；以后的演示（幻灯片）模式在 [`ImmersiveKind`] 里加一项、在 [`ImmersiveKind::spec`]
-//! 给出它的配置即可复用同一套外框收起、顶栏浮现、退出按钮与 Esc 处理。
+//! 用法：专注模式（`Focus`）和演示模式（`Present`，放映状态在 `workspace::present`）。新的模式在 [`ImmersiveKind`]
+//! 里加一项、在 [`ImmersiveKind::spec`] 给出配置，即可复用同一套外框收起、顶栏浮现、退出按钮与 Esc 处理。
 
 use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, px};
 use gpui_kit::component::Icon;
@@ -19,6 +19,8 @@ use crate::workspace::chrome::top_bar::TOP_BAR_HEIGHT;
 pub(in crate::workspace) enum ImmersiveKind {
     /// 专注模式：只留编辑区写作
     Focus,
+    /// 演示模式：文档分页全屏放映（`workspace::present`）
+    Present,
 }
 
 /// 一种沉浸模式的配置
@@ -38,6 +40,11 @@ impl ImmersiveKind {
                 os_fullscreen: false,
                 exit_tip: |locale| locale.text("focus_mode_exit_tip"),
                 exit_icon: "icons/minimize-2.svg",
+            },
+            Self::Present => ImmersiveSpec {
+                os_fullscreen: true,
+                exit_tip: |locale| locale.text("present_exit_tip"),
+                exit_icon: "icons/x.svg",
             },
         }
     }
@@ -120,6 +127,9 @@ impl MarkdownWorkspace {
         let Some(state) = self.immersive.take() else { return };
         if state.entered_os_fullscreen && window.is_fullscreen() {
             window.toggle_fullscreen();
+        }
+        if state.kind == ImmersiveKind::Present {
+            self.end_presentation(window, cx);
         }
         self.sidebar_tween.animate_to(self.sidebar_outer_target());
         self.format_bar_tween.animate_to(self.format_bar_target());

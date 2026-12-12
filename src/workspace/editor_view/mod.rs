@@ -30,6 +30,7 @@ use crate::ui::theme::{self, Palette};
 use crate::ui::wysiwyg::WysiwygSurface;
 use crate::workspace::chrome::menu::self;
 use crate::workspace::{MarkdownWorkspace, ops};
+use crate::workspace::present::SlideFrame;
 use crate::workspace::types::{
     DetailsSpan, MeasureCache, MeasureKey, Measured, PlanKey, PlanMemo, ResizeAnchor,
     ViewportAnchor, block_has_async_content, estimate_block_height, flow_margins, quote_edges,
@@ -40,12 +41,16 @@ use crate::workspace::types::{
 type MeasureMeta = Option<(usize, u64, MeasureKey, f32, f32, f32)>;
 
 impl MarkdownWorkspace {
+    /// 画所见即所得文档。`slide` 不为空时画的是放映页（见 `workspace::present`）：只画本页的块，
+    /// 不画光标、选区、块手柄和各种浮层，按放映画布排版，用放映自己的滚动句柄和测量缓存。
     pub(super) fn render_wysiwyg_document(
         &self,
         pal: Palette,
+        slide: Option<&SlideFrame>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let presenting = slide.is_some();
         let locale = Self::locale(cx);
         let dark = cx.global::<Shell>().dark;
         let base_dir = self.asset_base_dir();
@@ -54,16 +59,34 @@ impl MarkdownWorkspace {
         let base_dir_for_links = base_dir.clone();
         let ws_for_links = cx.entity().downgrade();
         self.video_viewport_bounds.borrow_mut().clear();
-        let cur_block = self.current_block_index();
-        let zoom = self.zoom.factor();
+        // 放映时没有光标块：取一个越界下标，所有「光标在这一块」的判断都不成立
+        let cur_block = if presenting { self.doc.blocks.len() } else { self.current_block_index() };
+        let zoom = slide.map_or_else(|| self.zoom.factor(), |s| s.zoom);
         let base_font = self.base_font_size();
         let font_size = base_font * zoom;
         let line_height = plugins_md::body_line_height(base_font) * zoom;
-        let col_max_w_f32 = ops::scroll::proportional_col_max_width(self.prefs.page_width, zoom);
+        let col_max_w_f32 = match slide {
+            Some(s) => s.canvas_w,
+            None => ops::scroll::proportional_col_max_width(self.prefs.page_width, zoom),
+        };
+        // 正文列左右内边距：编辑时左 14、右 56；放映时左右各留页边距（左边还要扣掉 46px 的块手柄区）
+        let (col_pl, col_pr) = match slide {
+            Some(s) => ((s.margin_x - 46.0).max(0.0), s.margin_x),
+            None => (14.0, 56.0),
+        };
+        // 正文列里不放正文的总宽：左右内边距 + 块手柄区
+        let chrome_w = col_pl + 46.0 + col_pr;
+        let measured_rc = slide.map_or_else(|| self.view_cache.measured.clone(), |s| s.measured.clone());
 
         let base_rcx = RenderContext::from_app(cx);
-        let wysiwyg_style =
+        let mut wysiwyg_style =
             plugins_md::wysiwyg_base_text_view_style(base_rcx.style().clone(), font_size, dark);
+        // 代码字号默认取主题的固定等宽字号；放映页放大很多，代码要跟着正文一起放大
+        if presenting {
+            let mut code_block = wysiwyg_style.code_block().clone();
+            code_block.text.font_size = Some(px((font_size * 0.875).round()).into());
+            wysiwyg_style = wysiwyg_style.with_code_block(code_block);
+        }
         let rcx = base_rcx
             .with_style(wysiwyg_style)
             .with_code_block_highlighter(move |block| {
@@ -100,7 +123,7 @@ impl MarkdownWorkspace {
             });
 
         // 检测当前光标是否位于超链接内（渲染无侵入浮动链接操作条）
-        let active_link_info = self.cursor_leaf.and_then(|addr| {
+        let active_link_info = self.cursor_leaf.filter(|_| !presenting).and_then(|addr| {
             let rt = self.doc.leaf_rich_text(addr)?;
             let (range, _text, url) = rt.link_at(self.cursor_head.index)?;
             Some((addr.block_index(), addr, range, url))
@@ -117,30 +140,45 @@ impl MarkdownWorkspace {
         let total = self.doc.blocks.len();
         // 识别跨块 `<details><summary>...</summary> ... </details>` 折叠组（不改底层 RichDoc，100% 无损往返）
         let block_index = self.doc_block_index();
-        let details_roles = details_roles_from_spans(
+        let mut details_roles = details_roles_from_spans(
             &self.doc,
             &block_index.details_spans,
             &self.html_details_open,
             cur_block,
             self.editing_html_id,
         );
+        // 放映时本页以外的块和本页里不上屏的块都按隐藏处理
+        if let Some(s) = slide {
+            for (role, &hide) in details_roles.iter_mut().zip(&s.mask) {
+                if hide {
+                    *role = DetailsBlockRole::Hidden;
+                }
+            }
+        }
         let hidden_blocks: Vec<bool> = details_roles
             .iter()
             .map(|r| matches!(r, DetailsBlockRole::Hidden))
             .collect();
         let viewport = self.scroll_handle.bounds();
-        let view_h = f32::from(viewport.size.height);
+        let (view_w, view_h) = match slide {
+            Some(s) => (s.canvas_w, s.canvas_h),
+            None => (f32::from(viewport.size.width), f32::from(viewport.size.height)),
+        };
         let effective_view_h = if view_h > 1.0 {
             view_h
         } else {
             f32::from(window.viewport_size().height).max(600.0)
         };
-        let scroll_top = -f32::from(self.scroll_handle.offset().y);
-        let virtual_on = effective_view_h > 1.0 && !virtualization_disabled();
+        let scroll_top = if presenting { 0.0 } else { -f32::from(self.scroll_handle.offset().y) };
+        // 放映页的块不多，全部画出来（也就全部实测），不做虚拟化
+        let virtual_on = !presenting && effective_view_h > 1.0 && !virtualization_disabled();
         let epoch = image_cache::refresh_epoch();
         let active_link_block = active_link_info.as_ref().map(|(bi, ..)| *bi);
-        let anchor_block = self.anchor_leaf.map(LeafAddr::block_index);
-        let selected_image_block = self.selected_image.map(|(addr, _)| addr.block_index());
+        let anchor_block = self.anchor_leaf.filter(|_| !presenting).map(LeafAddr::block_index);
+        let selected_image_block = self
+            .selected_image
+            .filter(|_| !presenting)
+            .map(|(addr, _)| addr.block_index());
         let block_state = |idx: usize, id: u64| -> [bool; 8] {
             let is_html = matches!(self.doc.blocks.get(idx), Some(RichBlock::HtmlBlock { .. }));
             [
@@ -158,7 +196,6 @@ impl MarkdownWorkspace {
                 self.prefs.show_block_markdown_source && cur_block == idx,
             ]
         };
-        let view_w = f32::from(viewport.size.width);
         let effective_col_w = if view_w > 1.0 {
             view_w.min(col_max_w_f32).round() as u32
         } else {
@@ -185,7 +222,8 @@ impl MarkdownWorkspace {
         // 检测窗口放大/最大化/还原/拖拽缩窄/界面缩放/宽版切换：锁住变更前的编辑或阅读锚点，
         // 避免缩放后排版换行变化或缓存失效把正在编辑的位置推到底部或视野之外。
         // 仅在有效正文列宽/高度/字号/缩放真正变化且非面板缓动期间触发，避免侧栏开合引起无效重绘闪烁。
-        if !chrome_animating
+        if !presenting
+            && !chrome_animating
             && view_w > 10.0
             && view_h > 10.0
             && self.scroll_anim_target.is_none()
@@ -214,6 +252,7 @@ impl MarkdownWorkspace {
         let resize_anchor_block = self
             .pending_resize_anchor
             .borrow()
+            .filter(|_| !presenting)
             .map(|ra| ra.anchor.block_idx.min(total.saturating_sub(1)));
         let pinned_blocks = [
             Some(cur_block),
@@ -226,9 +265,11 @@ impl MarkdownWorkspace {
             resize_anchor_block.map(|i| i + 1),
         ];
         let (mut render_flags, tops, unmeasured_left) = {
-            let mut cache = self.view_cache.measured.borrow_mut();
+            let mut cache = measured_rc.borrow_mut();
             let mut virtual_scroll_top = scroll_top;
-            if let Some(ra) = *self.pending_resize_anchor.borrow() {
+            if !presenting
+                && let Some(ra) = *self.pending_resize_anchor.borrow()
+            {
                 let target_idx = ra.anchor.block_idx.min(total.saturating_sub(1));
                 let prev_tops = self.view_cache.block_tops.borrow();
                 if let Some(&est_top) = prev_tops.get(target_idx) {
@@ -260,10 +301,13 @@ impl MarkdownWorkspace {
         if unmeasured_left {
             window.request_animation_frame();
         }
-        let current_env_gen = self.view_cache.measured.borrow().env_gen;
-        self.view_cache.block_tops.borrow_mut().clone_from(&tops);
+        let current_env_gen = measured_rc.borrow().env_gen;
+        // 各块位置给跳转和大纲跟随用，放映页的不算
+        if !presenting {
+            self.view_cache.block_tops.borrow_mut().clone_from(&tops);
+        }
         // 拖着的块会滑到落点那里当空位，哪怕原位置已经滚出视口也要画（被 `<details>` 折叠隐藏的块除外）
-        let drag_span = self.block_drag_span();
+        let drag_span = if presenting { None } else { self.block_drag_span() };
         for i in drag_span.clone().into_iter().flatten() {
             if !hidden_blocks.get(i).copied().unwrap_or(false)
                 && let Some(flag) = render_flags.get_mut(i)
@@ -271,8 +315,10 @@ impl MarkdownWorkspace {
                 *flag = true;
             }
         }
-        self.tick_block_motion(window);
-        if self.reveal_after_render.take() {
+        if !presenting {
+            self.tick_block_motion(window);
+        }
+        if !presenting && self.reveal_after_render.take() {
             let entity = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
                 let _ = entity.update(cx, |this, cx| {
@@ -316,7 +362,7 @@ impl MarkdownWorkspace {
             if metas.len() > items.len() {
                 planned.pop();
                 if let Some(Some((idx, id, key, ..))) = metas.pop() {
-                    self.view_cache.measured.borrow_mut().blocks.insert_at(
+                    measured_rc.borrow_mut().blocks.insert_at(
                         idx,
                         id,
                         Measured {
@@ -398,7 +444,7 @@ impl MarkdownWorkspace {
                 mb_px,
                 shift_dy,
             )));
-            let dimmed = self.prefs.focus_mode && cur_block != idx;
+            let dimmed = !presenting && self.prefs.focus_mode && cur_block != idx;
             let is_cursor_in_this = cur_block == idx;
             let is_empty_para =
                 matches!(block, RichBlock::Paragraph { content, .. } if content.is_empty());
@@ -414,13 +460,15 @@ impl MarkdownWorkspace {
             {
                 // 量到实际宽度之前先按正文列估一个：列宽减左右手柄区、卡片边框和内边距
                 let est_w = (if view_w > 1.0 { view_w.min(col_max_w_f32) } else { col_max_w_f32 })
-                    - 14.0 - 56.0 - 46.0 - 30.0;
-                self.render_mermaid_card(block_id, code, pal, dark, locale, window.scale_factor(), est_w, cx)
+                    - chrome_w - 30.0;
+                // 放映时图表跟着正文一起放大
+                let grow = if presenting { zoom.max(1.0) } else { 1.0 };
+                self.render_mermaid_card(block_id, code, pal, dark, locale, window.scale_factor(), est_w, grow, cx)
             } else if let RichBlock::CodeBlock { code, .. } = block
                 && block.is_whiteboard()
             {
                 let est_w = (if view_w > 1.0 { view_w.min(col_max_w_f32) } else { col_max_w_f32 })
-                    - 14.0 - 56.0 - 46.0 - 30.0;
+                    - chrome_w - 30.0;
                 self.render_whiteboard_card(block_id, code, pal, dark, locale, window.scale_factor(), est_w, cx)
             } else if let RichBlock::Paragraph { content, .. } = block
                 && let Some((alt, url)) = content.sole_image()
@@ -428,7 +476,7 @@ impl MarkdownWorkspace {
             {
                 // 上传到图床 / 本地留存的白板图片：和内联白板同一张卡片与画布
                 let est_w = (if view_w > 1.0 { view_w.min(col_max_w_f32) } else { col_max_w_f32 })
-                    - 14.0 - 56.0 - 46.0 - 30.0;
+                    - chrome_w - 30.0;
                 self.render_whiteboard_image_card(
                     block_id, alt, url, base_dir_for_video.as_deref(), pal, dark, locale,
                     window.scale_factor(), est_w, cx,
@@ -475,7 +523,8 @@ impl MarkdownWorkspace {
             };
 
             // 每个聚焦的空段落行（及空白文档首行）显示内联占位提示：「输入 / 快速插入内容」
-            if is_empty_para
+            if !presenting
+                && is_empty_para
                 && (is_cursor_in_this || is_blank_doc)
                 && self.overlay.slash_menu.is_none()
                 && self.overlay.fence_menu.is_none()
@@ -498,6 +547,7 @@ impl MarkdownWorkspace {
                     )
                     .into_any_element();
             } else if let RichBlock::Heading { level, content, .. } = block
+                && !presenting
                 && content.is_empty() && self.ime_marked_range.is_none()
             {
                 rendered = div()
@@ -519,7 +569,7 @@ impl MarkdownWorkspace {
             }
 
             // 即时渲染：在当前聚焦块前显示对应的 Markdown 块级语法标记（标题、引用、列表、任务、提示块）
-            if self.prefs.show_block_markdown_source && is_cursor_in_this {
+            if !presenting && self.prefs.show_block_markdown_source && is_cursor_in_this {
                 let block_md_prefix: Option<(String, Option<Pixels>, bool)> = match block {
                     RichBlock::Heading { level, .. } => Some((
                         "#".repeat((*level).clamp(1, 6) as usize),
@@ -597,15 +647,13 @@ impl MarkdownWorkspace {
             let (mt, mb) = (px(mt_px), px(mb_px));
 
             let heading_divider = matches!(block, RichBlock::Heading { level, .. } if *level <= 2);
-            let card_backdrop = self.block_card_backdrop(idx, block_id, pal, dark);
+            let card_backdrop = if presenting { None } else { self.block_card_backdrop(idx, block_id, pal, dark) };
 
             let block_content_w = ((if view_w > 1.0 {
                 view_w.min(col_max_w_f32)
             } else {
                 col_max_w_f32
-            }) - 14.0
-                - 56.0
-                - 46.0
+            }) - chrome_w
                 - indent_px)
                 .max(240.0);
 
@@ -681,9 +729,13 @@ impl MarkdownWorkspace {
             } else {
                 is_cursor_in_this
             };
-            let (row_group, gutter_handle) = self.render_block_gutter_handle(
-                idx, block, block_id, is_empty_para, handle_active, &numbering, font_size, marker_col, indent_px, pal, cx,
-            );
+            let (row_group, gutter_handle) = if presenting {
+                (gpui_kit::SharedString::default(), None)
+            } else {
+                self.render_block_gutter_handle(
+                    idx, block, block_id, is_empty_para, handle_active, &numbering, font_size, marker_col, indent_px, pal, cx,
+                )
+            };
 
             let mut item_box = div()
                 .id(("blk-row", block_id))
@@ -711,9 +763,11 @@ impl MarkdownWorkspace {
                     rendered
                 });
 
-            item_box = self.attach_block_inline_bars(item_box, idx, block_id, &active_link_info, pal, locale, cx);
-            if let Some(glow) = self.block_glow_overlay(block, dark) {
-                item_box = item_box.child(glow);
+            if !presenting {
+                item_box = self.attach_block_inline_bars(item_box, idx, block_id, &active_link_info, pal, locale, cx);
+                if let Some(glow) = self.block_glow_overlay(block, dark) {
+                    item_box = item_box.child(glow);
+                }
             }
 
             rendered_items.push(on_top(item_box.into_any_element()));
@@ -721,7 +775,8 @@ impl MarkdownWorkspace {
 
         // 构造选区、IME 组合态与查找高亮 decorations
         let mut decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>> = HashMap::new();
-        for (hit_idx, hit) in self.find.hits.iter().enumerate() {
+        let find_hits: &[_] = if presenting { &[] } else { &self.find.hits };
+        for (hit_idx, hit) in find_hits.iter().enumerate() {
             let color = if hit_idx == self.find.current {
                 pal.active_match_bg
             } else {
@@ -739,7 +794,7 @@ impl MarkdownWorkspace {
             rgba(0x3b82f638).into()
         };
         // 跨块选区：每个经过的叶子都高亮选中的部分
-        if let Some((start, end)) = self.cross_selection() {
+        if let Some((start, end)) = self.cross_selection().filter(|_| !presenting) {
             for (key, _, range) in self.doc.selection_spans(start, end) {
                 if !range.is_empty() {
                     decorations.entry(key).or_default().push((range, sel_color));
@@ -747,7 +802,8 @@ impl MarkdownWorkspace {
             }
         }
         let mut caret_for_paint: Option<(u64, Caret)> = None;
-        if let Some(addr) = self.cursor_leaf
+        if !presenting
+            && let Some(addr) = self.cursor_leaf
             && let Some(key) = self.doc.leaf_key_for(addr)
         {
             let sel = self.selected_byte_range();
@@ -791,7 +847,8 @@ impl MarkdownWorkspace {
         // 只在锚点上方有块这一帧高度变了时才修正：占位按设备像素取整，和预计位置会差不到一个设备像素，
         // 这个差和滚动位置无关，滚多少都消不掉，每帧都修就会跟着光标闪烁一点点往上滚
         let has_resize_anchor = self.pending_resize_anchor.borrow().is_some();
-        let anchor_scroll = (virtual_on
+        let anchor_scroll = (!presenting
+            && virtual_on
             && !chrome_animating
             && !has_resize_anchor
             && scroll_top > 0.5
@@ -816,7 +873,8 @@ impl MarkdownWorkspace {
             .borrow()
             .and_then(|a| a.leaf_addr)
             .and_then(|addr| self.doc.leaf_key_for(addr));
-        let resize_anchor_allowed = !chrome_animating
+        let resize_anchor_allowed = !presenting
+            && !chrome_animating
             && self.scroll_anim_target.is_none()
             && self.pending_scroll_leaf.is_none();
         let doc_rev_for_anchor = self.doc.revision;
@@ -824,13 +882,13 @@ impl MarkdownWorkspace {
         let wide_for_anchor = self.prefs.page_width as u8;
         let col_max_w_for_anchor = col_max_w_f32;
         let scale_bits_for_anchor = scale_bits;
-        let measured_sink = self.view_cache.measured.clone();
+        let measured_sink = measured_rc.clone();
         let collapsed_heights_sink = self.collapsed_block_heights.clone();
 
-        let pad_bottom = if self.prefs.typewriter_mode {
-            px(340.)
-        } else {
-            px(96.)
+        let (pad_top, pad_bottom, min_col_h) = match slide {
+            Some(s) => (px(s.margin_y), px(s.margin_bottom), px(0.)),
+            None if self.prefs.typewriter_mode => (px(32.), px(340.), px(620.)),
+            None => (px(32.), px(96.), px(620.)),
         };
         let col_max_w = px(col_max_w_f32);
 
@@ -843,10 +901,10 @@ impl MarkdownWorkspace {
             .w_full()
             .max_w(col_max_w)
             .min_w_0()
-            .min_h(px(620.))
-            .pl(px(14.))
-            .pr(px(56.))
-            .pt(px(32.))
+            .min_h(min_col_h)
+            .pl(px(col_pl))
+            .pr(px(col_pr))
+            .pt(pad_top)
             .pb(pad_bottom)
             .text_size(px(font_size))
             .line_height(px(line_height))
@@ -857,7 +915,9 @@ impl MarkdownWorkspace {
             // 只有最后一个子元素用“盒子高 + 外边距”。
             .on_children_prepainted(move |bounds, window, _cx| {
                 // 每块的外框从左内边距开始，再往右 46px 是块手柄区，之后才是正文
-                if let Some(first) = bounds.first() {
+                if !presenting
+                    && let Some(first) = bounds.first()
+                {
                     content_left.set(f32::from(first.left()) + 46.);
                     content_right.set(f32::from(first.right()));
                 }
@@ -892,12 +952,16 @@ impl MarkdownWorkspace {
                             height,
                         },
                     );
-                    if key.is_collapsible_raw && !key.state[0] {
+                    if !presenting && key.is_collapsible_raw && !key.state[0] {
                         collapsed_heights_sink.borrow_mut().insert(*id, height);
                     }
                     resized[i] = old.is_none_or(|h| (h - height).abs() > 0.01);
                 }
                 drop(cache);
+                // 放映页只要实测高度，下面的滚动锚定都是编辑区的
+                if presenting {
+                    return;
+                }
 
                 // 1. 在 prepaint 阶段立即用本帧真实绘制出的视口尺寸检测窗口放大/最大化/还原/缩放：
                 //    GPUI 的 `scroll_handle.bounds()` 在 `render()` 时仍是上一帧旧值，到 `prepaint` 才更新为新值；
@@ -1075,8 +1139,30 @@ impl MarkdownWorkspace {
             .items_center()
             .child(content_column)
             .into_any_element();
+        // 放映页：记下排出来的内容高度和当时的缩放比，放不下时 `present` 据此缩小字号重排
+        let paper_shell = match slide {
+            Some(s) => {
+                let cell = s.content_h.clone();
+                let fit_bits = s.fit_bits;
+                div()
+                    .w_full()
+                    .flex_none()
+                    .child(paper_shell)
+                    .on_prepaint(move |bounds, window, _| {
+                        let h = f32::from(bounds.size.height);
+                        let (bits, prev) = cell.get();
+                        if bits != fit_bits || (prev - h).abs() > 0.5 {
+                            cell.set((fit_bits, h));
+                            // 正在绘制，`refresh` 不起作用，要排到下一帧
+                            window.request_animation_frame();
+                        }
+                    })
+                    .into_any_element()
+            }
+            None => paper_shell,
+        };
 
-        let focused = self.focus_handle.is_focused(window);
+        let focused = !presenting && self.focus_handle.is_focused(window);
         let surface = WysiwygSurface::new(
             paper_shell,
             cx.entity(),
@@ -1093,9 +1179,9 @@ impl MarkdownWorkspace {
                 && !self.block_motion_busy(),
         )
         .overlay({
-            // 拖动时落点处的浅灰空位，和表格把手画在同一层
-            let table = self.table_chrome_overlay(pal, dark);
-            let slot = self.block_slot_paint(dark);
+            // 拖动时落点处的浅灰空位，和表格把手画在同一层（放映时都不画）
+            let table = if presenting { None } else { self.table_chrome_overlay(pal, dark) };
+            let slot = if presenting { None } else { self.block_slot_paint(dark) };
             // 代码块行号也画在这层：按本帧排好的版对齐每行开头
             let gutter = self.code_line_numbers_overlay(pal);
             (table.is_some() || slot.is_some() || gutter.is_some()).then(|| -> crate::ui::wysiwyg::SurfaceOverlay {
@@ -1112,6 +1198,22 @@ impl MarkdownWorkspace {
                 })
             })
         });
+
+        // 放映页：只要排好的页面，不要浮条、菜单和滚动条，不接编辑区的鼠标处理（放映层上面另有输入层）
+        if let Some(s) = slide {
+            return div()
+                .id("present-scroll")
+                .track_scroll(&s.scroll)
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .map(|d| if s.fits { d.justify_center().overflow_hidden() } else { d.overflow_y_scroll() })
+                .child(surface)
+                .into_any_element();
+        }
 
         let selection_bar = self.render_selection_floating_bar(cx);
         let table_bar = self.render_table_floating_bar(cx);

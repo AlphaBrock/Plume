@@ -2,7 +2,8 @@
 //! - 手写字体外置按需加载（`%APPDATA%/Plume/fonts/Xiaolai-Regular.ttf` 或 `<exe>/assets/fonts/Xiaolai-Regular.ttf`），
 //!   使用 Windows `AddFontResourceExW(..., FR_PRIVATE)` 系统只读共享映射，不打进 exe，未安装时优雅回退系统字体；
 //! - 线程局部复用单个 GDI 内存 `HDC` + 小容量 `HFONT` 池，避免高频 `CreateCompatibleDC` / `CreateFontW`；
-//! - `GWLP_WNDPROC` 子类化由 `WHITEBOARD_ACTIVE` 原子门控，关闭白板编辑会话时零拦截开销。
+//! - `GWLP_WNDPROC` 子类化：触屏手势由 `WHITEBOARD_ACTIVE` 原子门控，关闭白板编辑会话时不拦截；
+//!   工具光标只看有没有设（`TOOL_CURSOR`），白板和演示模式的画笔、激光笔、橡皮擦共用。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -857,7 +858,8 @@ mod win {
             },
             None => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
         };
-        if active {
+        // 工具光标不看白板开没开：演示模式的画笔等也用它，没设时 swap_cross 只读一个原子量
+        {
             match message {
                 WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT => swap_cross(),
                 WM_MOUSEMOVE => swap_cross(),

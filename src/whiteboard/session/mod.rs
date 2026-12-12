@@ -62,9 +62,10 @@ pub(super) fn hsla_to_color(c: Hsla) -> Color {
 
 /// 编辑层铺在编辑区卡片里（外框 1px 描边）：里面的底色和画布按这个圆角画
 pub(super) const INNER_RADIUS: f32 = theme::PANEL_RADIUS - 1.;
-const LASER_LIFE: Duration = Duration::from_millis(1200);
-const LASER_TICK: Duration = Duration::from_millis(16);
-const LASER_SPACING: f32 = 1.5;
+/// 激光笔轨迹留多久、多久刷新一次、相邻采样点至少隔多远（屏幕像素）；演示模式的激光笔也用这一套
+pub(crate) const LASER_LIFE: Duration = Duration::from_millis(1200);
+pub(crate) const LASER_TICK: Duration = Duration::from_millis(16);
+pub(crate) const LASER_SPACING: f32 = 1.5;
 const ERASE_FADE: f32 = 0.25;
 const WHEEL_LINE: f32 = 40.;
 const WHEEL_ZOOM: f32 = 1.1;
@@ -95,10 +96,51 @@ fn save_output_hash(elements: &[Element], extras: &SceneExtras) -> u64 {
     hasher.finish()
 }
 
-struct LaserPoint {
-    at: Vec2,
-    born: Instant,
-    start: bool,
+/// 激光笔轨迹上的一个采样点；`start` 表示新的一笔从这里开始
+pub(crate) struct LaserPoint {
+    pub(crate) at: Vec2,
+    pub(crate) born: Instant,
+    pub(crate) start: bool,
+}
+
+/// 把激光笔轨迹画到位图上：每一笔单独连线，越旧越细，过了 `LASER_LIFE` 的点调用方先删掉
+fn draw_laser_trail(renderer: &Renderer, target: &mut Pixmap, points: &[LaserPoint], view: &View, now: Instant) {
+    for stroke in laser_strokes(points, now) {
+        renderer.draw_laser(target, &stroke, view);
+    }
+}
+
+/// 激光点按笔分开（每次按下开始新的一笔），每个点带上浓淡：刚画的 1，到 `LASER_LIFE` 时淡到 0
+pub(crate) fn laser_strokes(points: &[LaserPoint], now: Instant) -> Vec<Vec<(Vec2, f32)>> {
+    let mut strokes: Vec<Vec<(Vec2, f32)>> = Vec::new();
+    for pt in points {
+        if pt.start || strokes.is_empty() {
+            strokes.push(Vec::new());
+        }
+        let age = now.duration_since(pt.born).as_secs_f32() / LASER_LIFE.as_secs_f32();
+        if let Some(stroke) = strokes.last_mut() {
+            stroke.push((pt.at, 1. - age));
+        }
+    }
+    strokes
+}
+
+/// tiny-skia 画好的透明位图交给 GPUI 显示：tiny-skia 是预乘 BGRA，GPUI `RenderImage` 采样要非预乘 BGRA，
+/// 原地反预乘，半透明边缘才不发暗
+fn overlay_render_image(pixmap: Pixmap) -> Option<Arc<RenderImage>> {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let mut raw = pixmap.take();
+    for pixel in raw.as_chunks_mut::<4>().0 {
+        let a = pixel[3];
+        if a > 0 && a < 255 {
+            let a32 = u32::from(a);
+            pixel[0] = ((u32::from(pixel[0]) * 255 + a32 / 2) / a32).min(255) as u8;
+            pixel[1] = ((u32::from(pixel[1]) * 255 + a32 / 2) / a32).min(255) as u8;
+            pixel[2] = ((u32::from(pixel[2]) * 255 + a32 / 2) / a32).min(255) as u8;
+        }
+    }
+    let img = RgbaImage::from_raw(width, height, raw)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
 }
 
 fn random_seed() -> u64 {
@@ -1011,32 +1053,10 @@ impl WhiteboardSession {
             self.renderer.draw_caret(&mut ov, top, bottom, &ov_view, color);
         }
         if !self.laser.is_empty() {
-            let now = Instant::now();
-            let mut stroke: Vec<(Vec2, f32)> = Vec::new();
-            for pt in &self.laser {
-                if pt.start {
-                    self.renderer.draw_laser(&mut ov, &stroke, &ov_view);
-                    stroke.clear();
-                }
-                let age = now.duration_since(pt.born).as_secs_f32() / LASER_LIFE.as_secs_f32();
-                stroke.push((pt.at, 1. - age));
-            }
-            self.renderer.draw_laser(&mut ov, &stroke, &ov_view);
+            draw_laser_trail(&self.renderer, &mut ov, &self.laser, &ov_view, Instant::now());
         }
 
-        // tiny-skia 透明底为预乘 BGRA，GPUI RenderImage 采样期望非预乘 BGRA，原地反预乘确保半透明边缘和框选不发暗
-        let mut raw = ov.take();
-        for pixel in raw.as_chunks_mut::<4>().0 {
-            let a = pixel[3];
-            if a > 0 && a < 255 {
-                let a32 = u32::from(a);
-                pixel[0] = ((u32::from(pixel[0]) * 255 + a32 / 2) / a32).min(255) as u8;
-                pixel[1] = ((u32::from(pixel[1]) * 255 + a32 / 2) / a32).min(255) as u8;
-                pixel[2] = ((u32::from(pixel[2]) * 255 + a32 / 2) / a32).min(255) as u8;
-            }
-        }
-        let ov_img = RgbaImage::from_raw(ov_w, ov_h, raw)?;
-        let ov_img = Arc::new(RenderImage::new(vec![Frame::new(ov_img)]));
+        let ov_img = overlay_render_image(ov)?;
         if let Some((_, _, old)) = self.overlay_layer.replace((ov_key, ov_bounds, ov_img.clone())) {
             image_cache::queue_drop_image(old);
         }

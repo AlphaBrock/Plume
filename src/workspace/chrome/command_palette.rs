@@ -219,6 +219,20 @@ impl MarkdownWorkspace {
             ),
             (
                 CommandItem::new()
+                    .label(locale.text("cmd_present_from_start"))
+                    .icon(lucide_icon("icons/presentation.svg"))
+                    .keywords(["present", "slides", "slideshow", "ppt", "yanshi", "演示", "放映", "幻灯片"]),
+                PaletteAction::StartPresentation(false),
+            ),
+            (
+                CommandItem::new()
+                    .label(locale.text("cmd_present_from_current"))
+                    .icon(lucide_icon("icons/presentation.svg"))
+                    .keywords(["present", "slides", "slideshow", "ppt", "yanshi", "演示", "放映", "幻灯片"]),
+                PaletteAction::StartPresentation(true),
+            ),
+            (
+                CommandItem::new()
                     .label(locale.text("cmd_scratch_board"))
                     .icon(lucide_icon("icons/shapes.svg"))
                     .keywords(["whiteboard", "scratch", "draft", "sketch", "draw", "excalidraw", "baiban", "caogao", "白板", "草稿", "画图"]),
@@ -563,6 +577,11 @@ impl MarkdownWorkspace {
                 self.toggle_immersive(ImmersiveKind::Focus, window, cx);
             }
             PaletteAction::ToggleFocusMode => {}
+            PaletteAction::StartPresentation(from_current) if !self.tabs.is_empty() => {
+                self.show_home = false;
+                self.start_presentation(from_current, window, cx);
+            }
+            PaletteAction::StartPresentation(_) => {}
             PaletteAction::ToggleTypewriter => {
                 self.prefs.typewriter_mode = !self.prefs.typewriter_mode;
                 storage::save_prefs(&self.prefs);
