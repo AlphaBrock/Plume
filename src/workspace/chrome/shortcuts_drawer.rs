@@ -130,9 +130,14 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
         &[&["Ctrl", "Click"]]
     };
     let zoom_combos: &'static [KeyCombo] = if locale == Locale::Chinese {
-        &[&["Ctrl", "滚轮"], &["双指捏合"]]
+        &[&["Ctrl", "="], &["Ctrl", "-"], &["Ctrl", "滚轮"], &["双指捏合"]]
     } else {
-        &[&["Ctrl", "Scroll"], &["Pinch"]]
+        &[&["Ctrl", "="], &["Ctrl", "-"], &["Ctrl", "Scroll"], &["Pinch"]]
+    };
+    let wb_nudge_combos: &'static [KeyCombo] = if locale == Locale::Chinese {
+        &[&["↑", "↓", "←", "→"], &["Shift", "方向键"]]
+    } else {
+        &[&["↑", "↓", "←", "→"], &["Shift", "Arrows"]]
     };
 
     vec![
@@ -142,9 +147,19 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
             rows: vec![
                 ShortcutRow::key(locale.text("home_new_doc"), &[&["Ctrl", "N"]], "new document xinjian"),
                 ShortcutRow::key(locale.text("ctx_open_file"), &[&["Ctrl", "O"]], "open file dakai"),
-                ShortcutRow::key(locale.text("open_folder"), &[&["Ctrl", "Shift", "O"]], "open folder workspace"),
+                ShortcutRow::key(locale.text("open_folder"), &[&["Ctrl", "Shift", "O"]], "open folder workspace mulu"),
                 ShortcutRow::key(locale.text("btn_save"), &[&["Ctrl", "S"]], "save baocun"),
                 ShortcutRow::key(locale.text("cmd_save_as"), &[&["Ctrl", "Shift", "S"]], "save as lingcunwei"),
+                ShortcutRow::key(
+                    locale.text("sc_toggle_home"),
+                    &[&["Ctrl", "Shift", "H"]],
+                    "home editor zhuye shouye fanhui",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_scratch_board"),
+                    &[&["Ctrl", "Shift", "B"]],
+                    "whiteboard scratch draft excalidraw baiban caogao",
+                ),
                 ShortcutRow::key(locale.text("menu_command_palette"), &[&["Ctrl", "P"]], "command palette minglin"),
                 ShortcutRow::key(locale.text("settings_title"), &[&["Ctrl", ","]], "settings preferences shezhi"),
                 ShortcutRow::key(
@@ -152,15 +167,30 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     &[&["Ctrl", "F"], &["Ctrl", "H"]],
                     "find replace search chazhao tihuan",
                 ),
-                ShortcutRow::key(locale.text("tip_sidebar"), &[&["Ctrl", "\\"]], "sidebar cebeilan"),
+                ShortcutRow::key(locale.text("sc_toggle_sidebar"), &[&["Ctrl", "\\"]], "sidebar cebeilan"),
+                ShortcutRow::key(
+                    locale.text("sc_toggle_format_bar"),
+                    &[&["Ctrl", "Shift", "\\"]],
+                    "format bar toolbar geshi gongjulan",
+                ),
                 ShortcutRow::key(locale.text("sc_toggle_source"), &[&["Ctrl", "/"]], "source wysiwyg yuanma"),
+                ShortcutRow::key(
+                    locale.text("sc_cycle_page_width"),
+                    &[&["Alt", "Shift", "W"]],
+                    "page width standard wide full yekuan",
+                ),
                 ShortcutRow::key(locale.text("focus_mode"), &[&["F11"]], "focus mode zen distraction free zhuanzhu chenjin"),
                 ShortcutRow::key(locale.text("sc_focus_mode"), &[&["F8"]], "focus paragraph duanluo jujiao"),
                 ShortcutRow::key(locale.text("sc_typewriter_mode"), &[&["F9"]], "typewriter daziji"),
                 ShortcutRow::key(
                     locale.text("sc_editor_zoom"),
                     zoom_combos,
-                    "zoom scale font size wheel pinch suofang zihao gunlun",
+                    "zoom scale font size wheel pinch suofang zihao gunlun + -",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_editor_zoom_reset"),
+                    &[&["Ctrl", "Shift", "0"]],
+                    "zoom reset 100 chongzhi suofang",
                 ),
                 ShortcutRow::key(
                     locale.text("menu_shortcuts"),
@@ -171,6 +201,52 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     locale.text("sc_escape"),
                     &[&["Esc"]],
                     "escape close cancel overlay guanbi tuichu",
+                ),
+            ],
+        },
+        ShortcutSection {
+            title: locale.text("sc_group_present"),
+            intro: Some(locale.text("sc_present_intro")),
+            rows: vec![
+                ShortcutRow::key(
+                    locale.text("cmd_present_from_start"),
+                    &[&["F5"]],
+                    "present slides slideshow ppt start yanshi fangying huandengpian",
+                ),
+                ShortcutRow::key(
+                    locale.text("cmd_present_from_current"),
+                    &[&["Shift", "F5"]],
+                    "present slides slideshow ppt current yanshi fangying dangqianye",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_present_next"),
+                    &[&["→"], &["↓"], &["Space"], &["Enter"], &["PgDn"], &["N"]],
+                    "present ppt next slide xiayiye fanye",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_present_prev"),
+                    &[&["←"], &["↑"], &["Shift", "Space"], &["Backspace"], &["PgUp"]],
+                    "present ppt prev previous slide shangyiye fanye",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_present_edges"),
+                    &[&["Home"], &["End"]],
+                    "present ppt first last slide shouye moye",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_present_tools"),
+                    &[&["V"], &["P"], &["K"], &["E"]],
+                    "present ppt pointer pen laser eraser zhizhen huabi jiguangbi xiangpica",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_present_clear_ink"),
+                    &[&["Delete"]],
+                    "present ppt clear ink qingchu biji",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_present_exit"),
+                    &[&["Esc"]],
+                    "present ppt exit stop tuichu yanshi",
                 ),
             ],
         },
@@ -307,9 +383,156 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "heading paragraph h1 h2 h3 biaoti zhengwen",
                 ),
                 ShortcutRow::key(
+                    locale.text("sc_toggle_quote"),
+                    &[&["Ctrl", "Shift", "Q"]],
+                    "blockquote quote yinyong",
+                ),
+                ShortcutRow::key(
+                    locale.text("blk_ordered"),
+                    &[&["Ctrl", "Shift", "7"]],
+                    "ordered numbered list youxuliebiao",
+                ),
+                ShortcutRow::key(
+                    locale.text("blk_bullet"),
+                    &[&["Ctrl", "Shift", "8"]],
+                    "bullet unordered list wuxuliebiao",
+                ),
+                ShortcutRow::key(
+                    locale.text("blk_task"),
+                    &[&["Ctrl", "Shift", "9"]],
+                    "task todo checklist checkbox renwu daiban",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_indent"),
-                    &[&["Tab"], &["Shift", "Tab"]],
+                    &[&["Tab"], &["Shift", "Tab"], &["Ctrl", "]"], &["Ctrl", "["]],
                     "indent outdent list table cell suojin",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_insert_code_block"),
+                    &[&["Ctrl", "Shift", "K"]],
+                    "code block fence daimakuai",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_insert_math_block"),
+                    &[&["Ctrl", "Shift", "M"]],
+                    "math latex formula gongshi",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_insert_image"),
+                    &[&["Ctrl", "Shift", "I"]],
+                    "image photo picture tupian charu",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_insert_mermaid"),
+                    &[&["Ctrl", "Shift", "G"]],
+                    "mermaid diagram flowchart graph tubiao liuchengtu",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_insert_whiteboard"),
+                    &[&["Ctrl", "Shift", "D"]],
+                    "whiteboard draw excalidraw baiban huatu",
+                ),
+            ],
+        },
+        ShortcutSection {
+            title: locale.text("sc_group_whiteboard"),
+            intro: Some(locale.text("sc_whiteboard_intro")),
+            rows: vec![
+                ShortcutRow::key(
+                    locale.text("sc_wb_select_hand"),
+                    &[&["V"], &["H"], &["Space"]],
+                    "whiteboard select hand pan 1 baiban xuanze pingyi",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_shapes"),
+                    &[&["R"], &["D"], &["O"]],
+                    "whiteboard rectangle diamond ellipse 2 3 4 juxing lingxing tuoyuan",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_lines"),
+                    &[&["A"], &["L"], &["P"]],
+                    "whiteboard arrow line draw pen 5 6 7 jiantou zhixian huabi",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_text_sticky"),
+                    &[&["T"], &["N"], &["F"]],
+                    "whiteboard text sticky note frame 8 9 wenzi bianqian huakuang",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_extra_tools"),
+                    &[&["S"], &["B"], &["K"], &["C"], &["E"]],
+                    "whiteboard lasso bucket laser comment eraser 0 taosuo youqitong jiguangbi pinglun xiangpi",
+                ),
+                ShortcutRow::key(
+                    locale.text("wb_image"),
+                    &[&["I"]],
+                    "whiteboard insert image tupian",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_edit"),
+                    &[&["Ctrl", "Z"], &["Ctrl", "Y"], &["Ctrl", "D"], &["Delete"]],
+                    "whiteboard undo redo duplicate delete chexiao chongzuo fuzhi shanchu",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_group"),
+                    &[&["Ctrl", "G"], &["Ctrl", "Shift", "G"]],
+                    "whiteboard group ungroup bianzu quxiaobianzu",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_layers"),
+                    &[&["Ctrl", "]"], &["Ctrl", "["]],
+                    "whiteboard layer order front back shift tuceng zhiding zhidi",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_nudge"),
+                    wb_nudge_combos,
+                    "whiteboard nudge move arrow weitiao yidong",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_zoom"),
+                    &[&["Ctrl", "="], &["Ctrl", "-"], &["Ctrl", "0"], &["Shift", "1"]],
+                    "whiteboard zoom fit reset 100 suofang shiying",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_io"),
+                    &[&["Ctrl", "F"], &["Ctrl", "O"], &["Ctrl", "Shift", "E"]],
+                    "whiteboard find import export excalidraw chazhao daoru daochu",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_save_exit"),
+                    &[&["Ctrl", "S"], &["Esc"]],
+                    "whiteboard save exit close baocun tuichu",
+                ),
+            ],
+        },
+        ShortcutSection {
+            title: locale.text("sc_group_lightbox"),
+            intro: None,
+            rows: vec![
+                ShortcutRow::key(
+                    locale.text("sc_lightbox_zoom"),
+                    &[&["+"], &["-"]],
+                    "image lightbox mermaid zoom in out tupian fangda suoxiao",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_lightbox_fit_actual"),
+                    &[&["0"], &["1"]],
+                    "image lightbox fit window actual size 100 shiying yuanshi",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_lightbox_fullscreen"),
+                    &[&["F"], &["F11"]],
+                    "image lightbox fullscreen quanping",
+                ),
+                ShortcutRow::key(
+                    locale.text("copy_image"),
+                    &[&["Ctrl", "C"]],
+                    "image lightbox copy fuzhi tupian",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_lightbox_exit"),
+                    &[&["Esc"]],
+                    "image lightbox exit close tuichu guanbi",
                 ),
             ],
         },
@@ -497,10 +720,11 @@ impl MarkdownWorkspace {
         let mut shown_sections = 0usize;
 
         for section in sections {
+            let section_matched = !query.is_empty() && section.title.to_lowercase().contains(&query);
             let matched: Vec<ShortcutRow> = section
                 .rows
                 .into_iter()
-                .filter(|row| row.matches(&query))
+                .filter(|row| section_matched || row.matches(&query))
                 .collect();
             if matched.is_empty() {
                 continue;
@@ -715,5 +939,37 @@ impl MarkdownWorkspace {
                 .child(card)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_sections_cover_all_feature_groups_in_both_locales() {
+        for locale in [Locale::Chinese, Locale::English] {
+            let sections = shortcut_sections(locale);
+            assert!(
+                sections.len() >= 9,
+                "expected workspace, present, tabs, explorer, editing, format, whiteboard, lightbox, markdown sections"
+            );
+            for section in &sections {
+                assert!(!section.title.is_empty());
+                assert!(!section.rows.is_empty());
+                for row in &section.rows {
+                    assert!(!row.label.is_empty());
+                    assert!(!row.combos.is_empty());
+                    for combo in row.combos {
+                        assert!(!combo.is_empty());
+                    }
+                }
+            }
+            // 演示模式与白板快捷方式均可通过搜索检索到
+            assert!(sections.iter().any(|s| s.rows.iter().any(|r| r.matches("f5"))));
+            assert!(sections.iter().any(|s| s.rows.iter().any(|r| r.matches("whiteboard"))));
+            assert!(sections.iter().any(|s| s.rows.iter().any(|r| r.matches("alt+shift+w"))));
+            assert!(sections.iter().any(|s| s.rows.iter().any(|r| r.matches("ctrl+shift+b"))));
+        }
     }
 }

@@ -64,6 +64,16 @@ fn settings_group(
     pal: Palette,
     card_shadow: &[BoxShadow],
 ) -> AnyElement {
+    settings_group_with_intro(title, None, rows, pal, card_shadow)
+}
+
+fn settings_group_with_intro(
+    title: &'static str,
+    intro: Option<&'static str>,
+    rows: Vec<AnyElement>,
+    pal: Palette,
+    card_shadow: &[BoxShadow],
+) -> AnyElement {
     let mut card = v_flex()
         .w_full()
         .rounded(px(12.))
@@ -80,7 +90,7 @@ fn settings_group(
         card = card.child(row);
     }
 
-    v_flex()
+    let mut group = v_flex()
         .w_full()
         .gap(px(8.))
         .child(
@@ -90,9 +100,19 @@ fn settings_group(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pal.text_muted)
                 .child(title),
-        )
-        .child(card)
-        .into_any_element()
+        );
+    if let Some(text) = intro {
+        group = group.child(
+            div()
+                .px(px(4.))
+                .mt(px(-4.))
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .text_color(pal.text_dimmed)
+                .child(text),
+        );
+    }
+    group.child(card).into_any_element()
 }
 
 fn standalone_card(
@@ -1181,10 +1201,11 @@ impl MarkdownWorkspace {
         let mut shown_sections = 0usize;
 
         for section in shortcut_sections(locale) {
+            let section_matched = !query.is_empty() && section.title.to_lowercase().contains(&query);
             let matched: Vec<_> = section
                 .rows
                 .into_iter()
-                .filter(|row| row.matches(&query))
+                .filter(|row| section_matched || row.matches(&query))
                 .collect();
             if matched.is_empty() {
                 continue;
@@ -1230,7 +1251,14 @@ impl MarkdownWorkspace {
                 })
                 .collect();
 
-            list = list.child(settings_group(section.title, rows, pal, card_shadow));
+            let intro = section.intro.filter(|_| query.is_empty());
+            list = list.child(settings_group_with_intro(
+                section.title,
+                intro,
+                rows,
+                pal,
+                card_shadow,
+            ));
         }
 
         if shown_sections == 0 {

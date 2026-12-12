@@ -9,6 +9,7 @@ use crate::markdown::richtext::{InlineFormat, LeafAddr, RichBlock, RichDoc};
 use crate::storage;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::chrome::immersive::ImmersiveKind;
+use crate::workspace::ops::scroll::EDITOR_ZOOM_STEP;
 use crate::workspace::types::{
     EditorViewMode, SLASH_GRID_COLS, SLASH_GRID_INDICES, SLASH_SPECS, SettingsPage,
 };
@@ -286,7 +287,7 @@ impl MarkdownWorkspace {
         }
 
         match key {
-            "f8" if !self.show_home => {
+            "f8" if !self.show_home && !ctrl && !alt => {
                 self.prefs.focus_mode = !self.prefs.focus_mode;
                 storage::save_prefs(&self.prefs);
                 cx.notify();
@@ -303,7 +304,7 @@ impl MarkdownWorkspace {
                 cx.stop_propagation();
                 return;
             }
-            "f9" if !self.show_home => {
+            "f9" if !self.show_home && !ctrl && !alt => {
                 self.prefs.typewriter_mode = !self.prefs.typewriter_mode;
                 storage::save_prefs(&self.prefs);
                 self.ensure_caret_visible();
@@ -372,52 +373,69 @@ impl MarkdownWorkspace {
 
         if ctrl {
             match key {
-                "p" => {
+                "p" if !alt => {
                     self.open_command_palette(window, cx);
                     cx.stop_propagation();
                     return;
                 }
-                "," => {
+                "," if !alt => {
                     self.open_settings_page(None, window, cx);
                     cx.stop_propagation();
                     return;
                 }
-                "s" if !self.show_home => {
+                // 切换主页 / 返回编辑（Ctrl+Shift+H）
+                "h" if shift && !alt => {
+                    if self.show_home && self.home.settings_open {
+                        self.close_settings_page(cx);
+                    } else {
+                        let next = !self.show_home;
+                        self.toggle_home_page(next, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                // 打开独立白板草稿（Ctrl+Shift+B，主页和文档页均可用）
+                "b" if shift && !alt => {
+                    self.open_scratch_whiteboard(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "s" if !self.show_home && !alt => {
                     self.save_file(shift, false, window, cx);
                     return;
                 }
-                "o" if shift => {
+                "o" if shift && !alt => {
                     self.open_folder_dialog(window, cx);
                     cx.stop_propagation();
                     return;
                 }
-                "o" => {
+                "o" if !alt => {
                     self.open_file_dialog(window, cx);
                     return;
                 }
-                "n" => {
+                "n" if !shift && !alt => {
                     self.new_file_immediate(window, cx);
                     return;
                 }
                 // 恢复刚关闭的文件标签（Ctrl+Shift+T）
-                "t" if shift => {
+                "t" if shift && !alt => {
                     self.reopen_closed_tab(window, cx);
                     cx.stop_propagation();
                     return;
                 }
                 // 标签：Ctrl+W 关闭，Ctrl+Tab / Ctrl+PageDown 下一个，Ctrl+Shift+Tab / Ctrl+PageUp 上一个
-                "w" if !self.show_home => {
+                "w" if !shift && !alt && !self.show_home => {
                     let ix = self.active_tab;
                     self.close_tab(ix, window, cx);
                     cx.stop_propagation();
                     return;
                 }
-                "tab" => {
+                "tab" if !alt => {
                     self.cycle_tab(!shift, window, cx);
                     cx.stop_propagation();
                     return;
                 }
-                "pagedown" | "pageup" => {
+                "pagedown" | "pageup" if !alt => {
                     self.cycle_tab(key == "pagedown", window, cx);
                     cx.stop_propagation();
                     return;
@@ -428,7 +446,16 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
-                "\\" if !self.show_home => {
+                // 切换浮动格式工具栏（Ctrl+Shift+\，仅所见即所得模式有效）
+                "\\" | "|" if shift && !alt && !self.show_home => {
+                    if self.mode == EditorViewMode::Wysiwyg {
+                        let next = !self.prefs.format_bar_open;
+                        self.set_format_bar_open(next, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "\\" if !shift && !alt && !self.show_home => {
                     let next = !self.prefs.sidebar_open;
                     self.set_sidebar_open(next, cx);
                     cx.stop_propagation();
@@ -441,7 +468,7 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
-                "/" if !self.show_home => {
+                "/" if !shift && !alt && !self.show_home => {
                     let next = if self.mode == EditorViewMode::SourceCode {
                         EditorViewMode::Wysiwyg
                     } else {
@@ -450,40 +477,107 @@ impl MarkdownWorkspace {
                     self.set_mode(next, window, cx);
                     return;
                 }
-                "t" if !self.show_home => {
+                // 编辑器等比缩放：Ctrl+= 放大、Ctrl+- 缩小、Ctrl+Shift+0 重置为 100%（保留 Ctrl+0 设正文）
+                "=" | "+" if !alt && !self.show_home => {
+                    self.apply_editor_zoom_delta(EDITOR_ZOOM_STEP, EDITOR_ZOOM_STEP, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "-" | "_" if !alt && !self.show_home => {
+                    self.apply_editor_zoom_delta(-EDITOR_ZOOM_STEP, EDITOR_ZOOM_STEP, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "0" | ")" if shift && !alt && !self.show_home => {
+                    self.reset_editor_zoom(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "t" if !shift && !alt && !self.show_home => {
                     self.open_table_dialog(window, cx);
                     cx.stop_propagation();
                     return;
                 }
-                "f" if self.show_home && !self.home.settings_open => {
+                "f" if !shift && !alt && self.show_home && !self.home.settings_open => {
                     self.open_home_search(window, cx);
                     cx.stop_propagation();
                     return;
                 }
-                "f" if !self.show_home => {
+                "f" if !shift && !alt && !self.show_home => {
                     self.open_find_panel(false, window, cx);
                     cx.stop_propagation();
                     return;
                 }
-                "h" if !self.show_home => {
+                "h" if !shift && !alt && !self.show_home => {
                     self.open_find_panel(true, window, cx);
                     cx.stop_propagation();
                     return;
                 }
-                "b" if !self.show_home => {
+                "b" if !shift && !alt && !self.show_home => {
                     self.apply_inline_format(InlineFormat::Bold, window, cx);
                     return;
                 }
-                "i" if !self.show_home => {
+                // 插入本地图片（Ctrl+Shift+I）
+                "i" if shift && !alt && !self.show_home => {
+                    self.insert_image_dialog(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "i" if !shift && !alt && !self.show_home => {
                     self.apply_inline_format(InlineFormat::Italic, window, cx);
                     return;
                 }
-                "`" if !self.show_home => {
+                "`" if !shift && !alt && !self.show_home => {
                     self.apply_inline_format(InlineFormat::Code, window, cx);
                     return;
                 }
-                "k" if !self.show_home => {
+                // 插入代码块（Ctrl+Shift+K）
+                "k" if shift && !alt && !self.show_home => {
+                    self.insert_code_block(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "k" if !shift && !alt && !self.show_home => {
                     self.open_link_dialog(window, cx);
+                    return;
+                }
+                // 插入数学公式块（Ctrl+Shift+M）
+                "m" if shift && !alt && !self.show_home => {
+                    self.insert_math_block(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                // 插入 Mermaid 矢量图表（Ctrl+Shift+G）
+                "g" if shift && !alt && !self.show_home => {
+                    self.insert_mermaid(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                // 插入文内白板（Ctrl+Shift+D）
+                "d" if shift && !alt && !self.show_home => {
+                    self.insert_whiteboard(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                // 块级结构切换：引用（Ctrl+Shift+Q）、有序（7）、无序（8）、待办（9）
+                "q" if shift && !alt && !self.show_home => {
+                    self.toggle_block_structure("> ", RichDoc::toggle_blockquote, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "7" | "&" if shift && !alt && !self.show_home => {
+                    self.toggle_block_structure("1. ", RichDoc::toggle_ordered_list, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "8" | "*" if shift && !alt && !self.show_home => {
+                    self.toggle_block_structure("- ", RichDoc::toggle_bullet_list, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "9" | "(" if shift && !alt && !self.show_home => {
+                    self.toggle_block_structure("- [ ] ", RichDoc::toggle_task_list, window, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 _ => {}
@@ -506,9 +600,21 @@ impl MarkdownWorkspace {
             return;
         }
 
-        if alt && shift && key == "5" {
-            self.apply_inline_format(InlineFormat::Strikethrough, window, cx);
-            return;
+        if alt && shift && !ctrl {
+            match key {
+                "5" | "%" => {
+                    self.apply_inline_format(InlineFormat::Strikethrough, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                // 轮换正文页宽：标准 → 较宽 → 全宽
+                "w" => {
+                    self.cycle_page_width(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         // 源码模式下 Ctrl+V 若剪贴板为截图或本地图片/视频文件，自动缓存并插入对应 Markdown / <video> 语法
@@ -643,7 +749,7 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
-                "0" | "1" | "2" | "3" | "4" | "5" | "6" => {
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" if !shift && !alt => {
                     let level = key.parse::<u8>().unwrap_or(0);
                     let idx = self.current_block_index();
                     self.doc.set_heading_level(idx, level);
@@ -681,6 +787,23 @@ impl MarkdownWorkspace {
             "tab" => self.handle_wysiwyg_tab(shift, cx),
             _ => {}
         }
+    }
+
+    fn toggle_block_structure(
+        &mut self,
+        source_prefix: &str,
+        wysiwyg_op: fn(&mut RichDoc, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.insert_source_snippet(source_prefix, window, cx) {
+            return;
+        }
+        let idx = self.current_block_index();
+        wysiwyg_op(&mut self.doc, idx);
+        self.clamp_cursor_after_doc_change();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
     }
 }
 

@@ -828,7 +828,7 @@ impl MarkdownWorkspace {
             sidebar_tween: motion::Spring::new(sidebar_initial_w, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),
             sidebar_resizing: false,
             shortcuts_open: false,
-            more_page_width_open: false,
+            more_submenu: None,
             shortcuts_tween: motion::Spring::new(0.0, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),
             shortcuts_filter_input,
             shortcuts_scroll: ScrollHandle::new(),
