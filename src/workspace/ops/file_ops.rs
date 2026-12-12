@@ -102,7 +102,7 @@ impl MarkdownWorkspace {
             .folder_root
             .as_deref()
             .is_some_and(|old| sidebar::same_path(old, &root));
-        if same_root {
+        if same_root && !self.file_entries.is_empty() {
             let expanded = self.tree_expansion(cx);
             sidebar::apply_tree_expansion(&mut tree_nodes, &expanded);
         }
@@ -110,6 +110,15 @@ impl MarkdownWorkspace {
             let root_str = root.to_string_lossy().into_owned();
             self.prefs.add_workspace(&root_str);
             self.prefs.last_folder = Some(root_str);
+        }
+        if !same_root
+            && self
+                .home
+                .browse_dir
+                .as_deref()
+                .is_none_or(|b| !sidebar::path_within(b, &root))
+        {
+            self.home.browse_dir = Some(root.clone());
         }
         self.folder_root = Some(root);
         self.sync_workspace_watcher();

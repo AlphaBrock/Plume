@@ -13,6 +13,7 @@ use gpui_kit::component::separator::Separator;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::prelude::*;
 
+use crate::storage::sidebar;
 use crate::ui::i18n::Locale;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::{menu_key, tool_tip};
@@ -148,7 +149,7 @@ impl MarkdownWorkspace {
                     && self
                         .home.browse_dir
                         .as_ref()
-                        .is_none_or(|b| b == &ws_path);
+                        .is_none_or(|b| sidebar::same_path(b, &ws_path));
                 let switch_target = ws_path.clone();
                 let ctx_ws_path = ws_path.clone();
                 let ctx_ws_key = ws_str.clone();
@@ -182,6 +183,7 @@ impl MarkdownWorkspace {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
                                 let entries = this.home_workspace_menu(
                                     ctx_ws_path.clone(),
                                     ctx_ws_key.clone(),
@@ -241,14 +243,18 @@ impl MarkdownWorkspace {
                 );
 
                 if is_active_ws {
-                    for (ix, folder) in self.home.snapshot.folders.iter().take(12).enumerate() {
+                    for (ix, folder) in self.home.snapshot.root_folders.iter().enumerate() {
                         let target = folder.path.clone();
                         let ctx_sub = folder.path.clone();
                         let is_cur = self.home.tab == HomeTab::AllDocs
-                            && self.home.browse_dir.as_ref() == Some(&folder.path);
+                            && self
+                                .home
+                                .browse_dir
+                                .as_deref()
+                                .is_some_and(|b| sidebar::path_within(b, &folder.path));
                         workspace_nav = workspace_nav.child(
                             h_flex()
-                                .id(("home-side-sub", ws_ix * 100 + ix))
+                                .id(("home-side-sub", ix))
                                 .w_full()
                                 .h(px(30.))
                                 .pl(px(24.))
@@ -263,7 +269,7 @@ impl MarkdownWorkspace {
                                 .when(is_cur, |d| d.bg(pal.active_bg))
                                 .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.home.tab = HomeTab::AllDocs;
+                                    this.home.select_tab(HomeTab::AllDocs);
                                     this.home.browse_dir = Some(target.clone());
                                     this.refresh_home_data(cx);
                                     cx.notify();
@@ -271,9 +277,10 @@ impl MarkdownWorkspace {
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
                                         let entries = this.tree_entry_menu(ctx_sub.clone(), true, cx);
                                         this.open_context_menu(
-                                            menu_key("home-sub", (ws_ix * 100 + ix) as u64),
+                                            menu_key("home-sub", ix as u64),
                                             ev.position,
                                             entries,
                                             cx,

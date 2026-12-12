@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::storage::sidebar::{is_ignored_entry_name, is_markdown_file};
+use crate::storage::sidebar::{is_ignored_entry_name, is_markdown_file, same_path};
 
 const MAX_SNIPPET_BYTES: usize = 3072;
 const MAX_SNIPPET_LINES: usize = 6;
@@ -46,6 +46,9 @@ pub struct HomeDocItem {
 
 #[derive(Clone, Debug, Default)]
 pub struct HomeSnapshot {
+    /// 工作区根目录的直接子文件夹（供主页左侧导航栏稳定展示，切进子目录时不会丢失）
+    pub root_folders: Vec<HomeFolderItem>,
+    /// 当前浏览目录的直接子文件夹（供主页右侧文件夹卡片区展示）
     pub folders: Vec<HomeFolderItem>,
     pub docs: Vec<HomeDocItem>,
     pub recent_docs: Vec<HomeDocItem>,
@@ -254,45 +257,122 @@ fn extract_summary(text: &str, fallback_title: &str) -> (String, Vec<String>, bo
     )
 }
 
-/// 在后台线程扫描当前主页目录（含直接子目录与文档）以及最近打开列表。
-pub fn scan_home(dir: Option<&Path>, recent_paths: &[String]) -> HomeSnapshot {
-    let mut folders = Vec::new();
-    let mut docs = Vec::new();
+fn scan_subfolders(dir: &Path) -> Vec<HomeFolderItem> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut raw_dirs = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str().map(str::to_string) else {
+            continue;
+        };
+        if is_ignored_entry_name(&name) {
+            continue;
+        }
+        raw_dirs.push((name, entry.path()));
+    }
+    raw_dirs.sort_by_cached_key(|(name, _)| name.to_lowercase());
+    raw_dirs
+        .into_iter()
+        .map(|(name, path)| {
+            let doc_count = count_markdown_in_dir(&path, 0);
+            HomeFolderItem {
+                path,
+                name,
+                doc_count,
+            }
+        })
+        .collect()
+}
 
-    if let Some(folder) = dir
-        && let Ok(rd) = fs::read_dir(folder)
-    {
-        for entry in rd.flatten().take(MAX_HOME_ITEMS * 2) {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str().map(str::to_string) else {
-                continue;
-            };
-            if is_ignored_entry_name(&name) {
-                continue;
-            }
-            let path = entry.path();
-            if ft.is_dir() {
-                let doc_count = count_markdown_in_dir(&path, 0);
-                if doc_count > 0 {
-                    folders.push(HomeFolderItem {
-                        path,
-                        name,
-                        doc_count,
-                    });
-                }
-            } else if ft.is_file() && is_markdown_file(&path) && docs.len() < MAX_HOME_ITEMS
-                && let Some(doc) = inspect_doc(&path)
-            {
-                docs.push(doc);
-            }
+fn scan_browse_dir(dir: &Path) -> (Vec<HomeFolderItem>, Vec<HomeDocItem>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut raw_dirs = Vec::new();
+    let mut md_paths = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str().map(str::to_string) else {
+            continue;
+        };
+        if is_ignored_entry_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            raw_dirs.push((name, path));
+        } else if ft.is_file() && is_markdown_file(&path) {
+            md_paths.push(path);
         }
     }
+
+    raw_dirs.sort_by_cached_key(|(name, _)| name.to_lowercase());
+    let folders: Vec<HomeFolderItem> = raw_dirs
+        .into_iter()
+        .map(|(name, path)| {
+            let doc_count = count_markdown_in_dir(&path, 0);
+            HomeFolderItem {
+                path,
+                name,
+                doc_count,
+            }
+        })
+        .collect();
+
+    // 文档超过上限时按修改时间保留最新的 MAX_HOME_ITEMS 篇，避免刚新建的中文/靠后文件被截断
+    if md_paths.len() > MAX_HOME_ITEMS {
+        let mut stamped: Vec<(u64, PathBuf)> = md_paths
+            .into_iter()
+            .map(|p| {
+                let secs = fs::metadata(&p)
+                    .map(|m| modified_unix_secs(&m))
+                    .unwrap_or(0);
+                (secs, p)
+            })
+            .collect();
+        stamped.sort_by_key(|a| std::cmp::Reverse(a.0));
+        stamped.truncate(MAX_HOME_ITEMS);
+        md_paths = stamped.into_iter().map(|(_, p)| p).collect();
+    }
+
+    let docs: Vec<HomeDocItem> = md_paths
+        .iter()
+        .filter_map(|path| inspect_doc(path))
+        .collect();
+    (folders, docs)
+}
+
+/// 在后台线程扫描当前主页目录（含空子目录与文档）、工作区根子目录及最近打开列表。
+pub fn scan_home_with_root(
+    browse_dir: Option<&Path>,
+    root_dir: Option<&Path>,
+    recent_paths: &[String],
+) -> HomeSnapshot {
+    let (folders, docs) = browse_dir.map(scan_browse_dir).unwrap_or_default();
+    let root_folders = match root_dir {
+        Some(root) => {
+            if browse_dir.is_some_and(|b| same_path(b, root)) {
+                folders.clone()
+            } else {
+                scan_subfolders(root)
+            }
+        }
+        None => folders.clone(),
+    };
 
     let mut recent_docs = Vec::new();
     for raw in recent_paths {
@@ -305,10 +385,17 @@ pub fn scan_home(dir: Option<&Path>, recent_paths: &[String]) -> HomeSnapshot {
     }
 
     HomeSnapshot {
+        root_folders,
         folders,
         docs,
         recent_docs,
     }
+}
+
+/// 测试与基准辅助：以同一目录同时作为浏览目录与工作区根目录扫描主页快照。
+#[cfg(test)]
+pub fn scan_home(dir: Option<&Path>, recent_paths: &[String]) -> HomeSnapshot {
+    scan_home_with_root(dir, dir, recent_paths)
 }
 
 /// 格式化相对修改时间（如 `刚刚`、`12 分钟前`、`3 小时前`、`5 天前`）。
@@ -349,6 +436,19 @@ pub fn format_file_size(bytes: u64) -> String {
 mod tests {
     use super::*;
 
+    fn temp_home_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "plume-home-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn extract_summary_reads_h1_frontmatter_and_features() {
         let md = "---\ntitle: \"架构笔记\"\n---\n\n# 忽略这个次级\n\n这是 **正文** 和 [链接](https://example.com)。\n\n```rust\nfn a() {}\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n";
@@ -358,5 +458,85 @@ mod tests {
         assert!(has_table);
         assert!(!has_image);
         assert!(preview.iter().any(|l| l.contains("这是 正文 和 链接")));
+    }
+
+    #[test]
+    fn scan_home_includes_empty_folders_and_does_not_truncate_behind_non_md_files() {
+        let dir = temp_home_dir("empty-folder");
+        // 420 个非 Markdown 噪声文件排在 ASCII 前面，模拟含大量附件的工作区
+        for i in 0..420 {
+            fs::write(dir.join(format!("a-{i:04}.png")), b"").unwrap();
+        }
+        fs::create_dir(dir.join(".hidden")).unwrap();
+        fs::create_dir(dir.join("node_modules")).unwrap();
+        let with_doc = dir.join("alpha");
+        fs::create_dir(&with_doc).unwrap();
+        fs::write(with_doc.join("doc.md"), "# Hello").unwrap();
+        let empty = dir.join("新建文件夹");
+        fs::create_dir(&empty).unwrap();
+        let new_doc = dir.join("新建文档.md");
+        fs::write(&new_doc, "# 新建文档").unwrap();
+
+        let snap = scan_home(Some(&dir), &[]);
+        let folder_names: Vec<&str> = snap.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(folder_names, vec!["alpha", "新建文件夹"]);
+        assert_eq!(snap.folders[0].doc_count, 1);
+        assert_eq!(snap.folders[1].doc_count, 0);
+        assert_eq!(snap.root_folders.len(), 2);
+        assert!(snap.docs.iter().any(|d| d.file_name == "新建文档.md"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_home_with_root_keeps_root_folders_when_browsing_subfolder() {
+        let root = temp_home_dir("root-and-sub");
+        let sub1 = root.join("sub1");
+        let sub2 = root.join("sub2");
+        let nested = sub1.join("nested_empty");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&sub2).unwrap();
+        fs::write(sub1.join("note.md"), "# Note").unwrap();
+
+        let snap = scan_home_with_root(Some(&sub1), Some(&root), &[]);
+        let root_names: Vec<&str> = snap.root_folders.iter().map(|f| f.name.as_str()).collect();
+        let browse_names: Vec<&str> = snap.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(root_names, vec!["sub1", "sub2"]);
+        assert_eq!(snap.root_folders[0].doc_count, 1);
+        assert_eq!(snap.root_folders[1].doc_count, 0);
+        assert_eq!(browse_names, vec!["nested_empty"]);
+        assert_eq!(snap.folders[0].doc_count, 0);
+        assert_eq!(snap.docs.len(), 1);
+        assert_eq!(snap.docs[0].file_name, "note.md");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_home_keeps_newest_docs_when_exceeding_cap() {
+        let dir = temp_home_dir("cap-newest");
+        for i in 0..205 {
+            fs::write(dir.join(format!("a-{i:03}.md")), "# old").unwrap();
+        }
+        // 确保新建文档的修改时间严格晚于前 205 篇旧文档（部分文件系统 mtime 粒度较粗，用显式等待太慢，改用 FileTimes）
+        let older = SystemTime::now() - std::time::Duration::from_secs(120);
+        for i in 0..205 {
+            if let Ok(f) = fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(format!("a-{i:03}.md")))
+            {
+                let _ = f.set_modified(older);
+            }
+        }
+        fs::write(dir.join("新建笔记.md"), "# new").unwrap();
+
+        let snap = scan_home(Some(&dir), &[]);
+        assert_eq!(snap.docs.len(), MAX_HOME_ITEMS);
+        assert!(
+            snap.docs.iter().any(|d| d.file_name == "新建笔记.md"),
+            "newly created file must not be truncated by MAX_HOME_ITEMS"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

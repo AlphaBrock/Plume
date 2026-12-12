@@ -683,6 +683,8 @@ impl MarkdownWorkspace {
             self.flush_upload_cleanup(false, cx);
             self.after_doc_swapped(true, window, cx);
             self.show_home = true;
+            self.home.ensure_browse_dir(self.folder_root.as_ref());
+            self.refresh_home_data(cx);
             cx.notify();
             return;
         }
@@ -1437,8 +1439,11 @@ impl MarkdownWorkspace {
         };
         if let Some(root) = snap.folder_root.map(PathBuf::from).filter(|p| p.is_dir()) {
             self.folder_root = Some(root.clone());
+            self.home.ensure_browse_dir(self.folder_root.as_ref());
             self.fs_watcher.sync_root(Some(&root));
             self.refresh_workspace_tree(None, cx);
+        } else if self.show_home {
+            self.refresh_home_data(cx);
         }
         cx.notify();
     }

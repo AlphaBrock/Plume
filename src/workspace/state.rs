@@ -261,25 +261,55 @@ impl MarkdownWorkspace {
     }
 
     pub(super) fn refresh_home_data(&mut self, cx: &mut Context<Self>) {
-        self.home.snapshot_dirty = false;
         if self.home.browse_dir.as_ref().is_some_and(|d| !d.is_dir()) {
             self.home.browse_dir = self.folder_root.clone();
         }
+        self.home.ensure_browse_dir(self.folder_root.as_ref());
         let dir = self
-            .home.browse_dir
+            .home
+            .browse_dir
             .clone()
             .or_else(|| self.folder_root.clone());
+        let root_dir = self.folder_root.clone();
         let recent = self.prefs.recent_files.clone();
+        let scan_gen = self.home.begin_scan();
         cx.spawn(async move |this, cx| {
             let snapshot = cx
-                .background_spawn(async move { home::scan_home(dir.as_deref(), &recent) })
+                .background_spawn(async move {
+                    home::scan_home_with_root(dir.as_deref(), root_dir.as_deref(), &recent)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.home.snapshot = snapshot;
-                cx.notify();
+                if this.home.accept_scan(scan_gen, snapshot) {
+                    cx.notify();
+                }
             });
         })
         .detach();
+    }
+
+    /// 在主页对某工作区或子目录执行新建操作后，将主页视图与当前工作区对齐到目标目录，
+    /// 确保左侧栏和右侧列表框立即展示刚创建的文件夹/文件。
+    pub(in crate::workspace) fn align_home_to_dir(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let target_root = sidebar::owning_workspace_for_dir(
+            dir,
+            self.folder_root.as_deref(),
+            &self.prefs.workspaces,
+        );
+        let root_changed = !self
+            .folder_root
+            .as_deref()
+            .is_some_and(|cur| sidebar::same_path(cur, &target_root));
+        if root_changed && target_root.is_dir() {
+            self.folder_root = Some(target_root.clone());
+            self.prefs.last_folder = Some(target_root.to_string_lossy().into_owned());
+            self.file_entries.clear();
+            self.file_tree_state
+                .update(cx, |state, cx| state.set_items(Vec::new(), cx));
+            self.sync_workspace_watcher();
+            storage::save_prefs(&self.prefs);
+        }
+        self.home.focus_dir(dir.to_path_buf());
     }
 
     /// 处于主页时立即刷新主页快照；处于编辑模式时只标记脏，等切回主页再扫描（避免每次保存/Alt-Tab 扫 200+ 文件）。
@@ -453,6 +483,7 @@ impl MarkdownWorkspace {
 
     pub(super) fn close_settings_page(&mut self, cx: &mut Context<Self>) {
         if self.home.close_settings() {
+            self.home.ensure_browse_dir(self.folder_root.as_ref());
             self.refresh_home_data(cx);
             cx.notify();
         }

@@ -16,6 +16,7 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::prelude::*;
 
 use crate::storage::home::{self, HomeDocItem, HomeFolderItem};
+use crate::storage::sidebar;
 use crate::ui::i18n::Locale;
 use crate::ui::theme::Palette;
 use crate::workspace::chrome::menu::menu_key;
@@ -51,20 +52,20 @@ impl MarkdownWorkspace {
                     .map(str::to_string)
                     .unwrap_or_else(|| root.to_string_lossy().into_owned());
                 let browse = self.home.browse_dir.as_ref().unwrap_or(root);
-                let rel_parts: Vec<(String, PathBuf)> = browse
-                    .strip_prefix(root)
-                    .ok()
-                    .map(|rel| {
-                        let mut acc = root.clone();
-                        rel.components()
-                            .filter_map(|c| {
-                                let name = c.as_os_str().to_str()?.to_string();
-                                acc = acc.join(&name);
-                                Some((name, acc.clone()))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let rel_parts: Vec<(String, PathBuf)> = if sidebar::path_within(browse, root) {
+                    let mut acc = root.clone();
+                    browse
+                        .components()
+                        .skip(root.components().count())
+                        .filter_map(|c| {
+                            let name = c.as_os_str().to_str()?.to_string();
+                            acc = acc.join(&name);
+                            Some((name, acc.clone()))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let root_path = root.clone();
                 crumb_row = crumb_row.child(
                     BreadcrumbItem::new(root_name)
@@ -122,7 +123,7 @@ impl MarkdownWorkspace {
                     ),
             );
 
-        // 非空 Markdown 子文件夹卡片区（已过滤 0 篇文档目录，画面清爽有层次）
+        // 子文件夹卡片区（含新建的空目录）
         let folders_section = (!folders.is_empty()).then(|| {
             let mut wrap = div().w_full().flex().flex_wrap().gap(px(12.));
             for (ix, folder) in folders.iter().enumerate() {

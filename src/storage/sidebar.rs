@@ -215,6 +215,31 @@ pub fn outermost_workspace(folder: &Path, workspaces: &[String]) -> PathBuf {
         .unwrap_or_else(|| folder.to_path_buf())
 }
 
+/// 为主页或目录树操作的目标目录 `dir` 确定归属的工作区根目录：
+/// - 若 `dir` 位于某个已登记工作区之内，取最贴近它的工作区；
+/// - 否则若仍在 `current_root` 之内，保持 `current_root` 不变；
+/// - 其余情况退回 `dir` 本身。
+pub fn owning_workspace_for_dir(
+    dir: &Path,
+    current_root: Option<&Path>,
+    workspaces: &[String],
+) -> PathBuf {
+    if let Some(best_ws) = workspaces
+        .iter()
+        .map(PathBuf::from)
+        .filter(|ws| path_within(dir, ws) && ws.is_dir())
+        .max_by_key(|ws| ws.components().count())
+    {
+        return best_ws;
+    }
+    if let Some(cur) = current_root
+        && path_within(dir, cur)
+    {
+        return cur.to_path_buf();
+    }
+    dir.to_path_buf()
+}
+
 /// 把目录树里 `expanded` 列出的文件夹设为展开、其余折叠（重新扫描后沿用用户原来的展开状态）。
 pub fn apply_tree_expansion(nodes: &mut [TreeNode], expanded: &HashSet<String>) {
     for node in nodes {
@@ -450,6 +475,18 @@ mod tests {
         assert_eq!(outermost_workspace(&sub, &ws_both), sub);
         assert_eq!(outermost_workspace(&other, &ws_both), other);
         assert_eq!(root_for_opened_file(&file, Some(&other), &ws_outer), Some(dir.clone()));
+        // 主页右键操作目录归属工作区判定：优先匹配已登记工作区，其次沿用当前工作区
+        let other_sub = other.join("nested");
+        fs::create_dir_all(&other_sub).unwrap();
+        let ws_two = vec![
+            dir.to_string_lossy().into_owned(),
+            other.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(owning_workspace_for_dir(&other, Some(&dir), &ws_two), other);
+        assert_eq!(owning_workspace_for_dir(&other_sub, Some(&dir), &ws_two), other);
+        assert_eq!(owning_workspace_for_dir(&sub, Some(&other), &ws_two), dir);
+        assert_eq!(owning_workspace_for_dir(&sub, Some(&dir), &[]), dir);
+        assert_eq!(owning_workspace_for_dir(&other_sub, Some(&dir), &[]), other_sub);
         // 未登记工作区时：从侧栏内部打开保持当前目录，从外部/首页卡片打开切换到文件直接父目录
         assert_eq!(root_for_opened_file_opts(&file, Some(&dir), &[], true), None);
         assert_eq!(root_for_opened_file(&file, Some(&dir), &[]), Some(sub.clone()));
