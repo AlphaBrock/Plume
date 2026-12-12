@@ -13,11 +13,12 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 
 use crate::markdown::style as plugins_md;
-use crate::storage;
+use crate::storage::{self, PageWidth};
 use crate::ui::i18n::Locale;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::chrome::immersive::ImmersiveKind;
 use crate::workspace::types::{EditorViewMode, PaletteAction, lucide_icon};
 
 /// Popover 会把触发按钮标成打开态，Button 打开态画选中底色；顶栏图标按钮不要这层底色，故忽略打开态。
@@ -41,6 +42,15 @@ impl IntoElement for PlainTrigger {
     }
 }
 
+/// 页宽档位的界面文案（标准 / 较宽 / 全宽）
+pub(in crate::workspace) fn page_width_label(locale: Locale, width: PageWidth) -> &'static str {
+    match width {
+        PageWidth::Standard => locale.text("page_width_standard"),
+        PageWidth::Wide => locale.text("page_width_wide"),
+        PageWidth::Full => locale.text("page_width_full"),
+    }
+}
+
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn render_more_popover(
         &self,
@@ -50,10 +60,24 @@ impl MarkdownWorkspace {
     ) -> AnyElement {
         // 统一 `…` 菜单浮层（与左侧块菜单统一：floating_panel 12px 圆角 + 34px 行高 + 进场动效）
         let weak_more = cx.entity().downgrade();
+        let w_open = weak_more.clone();
         let more_popover = Popover::new("doc-more-popover")
             .anchor(Anchor::TopRight)
             .appearance(false)
             .p_0()
+            .on_open_change(move |open, _, cx| {
+                let open = *open;
+                let _ = w_open.update(cx, |ws, cx| {
+                    ws.more_menu_open = open;
+                    if !open {
+                        ws.more_page_width_open = false;
+                    }
+                    // 专注模式下菜单开着时顶栏保持显示
+                    if ws.immersive.is_some() {
+                        cx.notify();
+                    }
+                });
+            })
             .trigger(PlainTrigger(
                 Button::new("btn-more")
                     .ghost()
@@ -64,19 +88,33 @@ impl MarkdownWorkspace {
                     .child(Icon::default().path("icons/ellipsis.svg").size(px(17.5)).flex_shrink_0().text_color(pal.text)),
             ))
             .content(move |state, _, cx| {
-                let (in_home, is_source, font_size, wide, focus, typewriter, format_bar) = weak_more
-                    .read_with(cx, |ws, _| {
-                        (
-                            ws.show_home,
-                            ws.mode == EditorViewMode::SourceCode,
-                            ws.base_font_size(),
-                            ws.prefs.wide_paper,
-                            ws.prefs.focus_mode,
-                            ws.prefs.typewriter_mode,
-                            ws.prefs.format_bar_open,
-                        )
-                    })
-                    .unwrap_or((false, false, 15.5, false, false, false, false));
+                let (in_home, is_source, font_size, page_width, width_open, focus, typewriter, format_bar, focus_mode) =
+                    weak_more
+                        .read_with(cx, |ws, _| {
+                            (
+                                ws.show_home,
+                                ws.mode == EditorViewMode::SourceCode,
+                                ws.base_font_size(),
+                                ws.prefs.page_width,
+                                ws.more_page_width_open,
+                                ws.prefs.focus_mode,
+                                ws.prefs.typewriter_mode,
+                                ws.prefs.format_bar_open,
+                                ws.immersive_kind() == Some(ImmersiveKind::Focus),
+                            )
+                        })
+                        .unwrap_or((
+                            false,
+                            false,
+                            15.5,
+                            PageWidth::Standard,
+                            false,
+                            false,
+                            false,
+                            false,
+                            false,
+                        ));
+                let width_open = width_open && !in_home;
 
                 let pop_ent = cx.entity();
                 let menu_row = |id: &'static str,
@@ -117,6 +155,14 @@ impl MarkdownWorkspace {
                                 .child(div().truncate().child(label)),
                         )
                         .when_some(right_el, |d, r| d.child(r))
+                        .on_hover({
+                            let w = weak_more.clone();
+                            move |hovering, _, cx| {
+                                if *hovering {
+                                    let _ = w.update(cx, |ws, cx| ws.set_more_page_width_open(false, cx));
+                                }
+                            }
+                        })
                 };
 
                 let shortcut_hint = |spec: &'static str| {
@@ -137,7 +183,8 @@ impl MarkdownWorkspace {
 
                 if !in_home {
                     let w_src = weak_more.clone();
-                    let w_wide = weak_more.clone();
+                    let w_width_hover = weak_more.clone();
+                    let w_width_click = weak_more.clone();
                     let w_tw = weak_more.clone();
                     let w_focus = weak_more.clone();
                     let w_fmt = weak_more.clone();
@@ -168,26 +215,54 @@ impl MarkdownWorkspace {
                             ),
                             false,
                         ))
-                        .child(menu_row(
-                            "more-wide",
-                            "icons/maximize-2.svg",
-                            locale.text("reader_wide_paper"),
-                            Some(
-                                Switch::new("sw-wide-paper")
-                                    .small()
-                                    .checked(wide)
-                                    .on_change(move |checked, _, cx| {
-                                        let checked = *checked;
-                                        let _ = w_wide.update(cx, |ws, cx| {
-                                            ws.prefs.wide_paper = checked;
-                                            storage::save_prefs(&ws.prefs);
-                                            cx.notify();
-                                        });
-                                    })
-                                    .into_any_element(),
-                            ),
-                            false,
-                        ))
+                        .child(
+                            // 「页宽设置 >」：悬停或点击在左侧展开三档页宽卡片
+                            h_flex()
+                                .id("more-page-width")
+                                .w_full()
+                                .h(px(34.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .text_size(px(13.))
+                                .text_color(pal.text)
+                                .cursor_pointer()
+                                .when(width_open, |d| d.bg(pal.hover_bg))
+                                .hover(move |s| s.bg(pal.hover_bg))
+                                .on_hover(move |hovering, _, cx| {
+                                    if *hovering {
+                                        let _ = w_width_hover
+                                            .update(cx, |ws, cx| ws.set_more_page_width_open(true, cx));
+                                    }
+                                })
+                                .on_click(move |_, _, cx| {
+                                    let _ = w_width_click
+                                        .update(cx, |ws, cx| ws.set_more_page_width_open(true, cx));
+                                })
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .min_w_0()
+                                        .child(
+                                            Icon::default()
+                                                .path("icons/move-horizontal.svg")
+                                                .size(px(16.))
+                                                .flex_shrink_0()
+                                                .text_color(pal.text_muted),
+                                        )
+                                        .child(div().truncate().child(locale.text("page_width"))),
+                                )
+                                .child(
+                                    Icon::default()
+                                        .path("icons/chevron-right.svg")
+                                        .size(px(14.))
+                                        .flex_shrink_0()
+                                        .text_color(pal.text_dimmed),
+                                ),
+                        )
                         .child(menu_row(
                             "more-tw",
                             "icons/type.svg",
@@ -339,6 +414,18 @@ impl MarkdownWorkspace {
                     .when(!in_home, |d| {
                         d.child(
                             menu_row(
+                                "more-focus-mode",
+                                if focus_mode { "icons/minimize-2.svg" } else { "icons/maximize-2.svg" },
+                                if focus_mode { locale.text("focus_mode_exit") } else { locale.text("focus_mode") },
+                                Some(shortcut_hint("f11")),
+                                false,
+                            )
+                            .on_click(close_and_run(PaletteAction::ToggleFocusMode)),
+                        )
+                    })
+                    .when(!in_home, |d| {
+                        d.child(
+                            menu_row(
                                 "more-find",
                                 "icons/search.svg",
                                 locale.text("menu_find_replace"),
@@ -480,15 +567,104 @@ impl MarkdownWorkspace {
                         }),
                     );
 
-                motion::animate_popover(
-                    theme::floating_panel(cx)
-                        .overflow_hidden()
-                        .child(body),
-                    "doc-more-anim",
-                    4.0,
-                )
+                // 页宽子面板与主菜单并排放在同一内容框内：点在子面板上不算点到浮层外，不会关掉菜单
+                let width_panel = width_open.then(|| {
+                    let card = |id: &'static str, w: PageWidth, line_w: f32| {
+                        let selected = page_width == w;
+                        let line_color = if selected { pal.text } else { pal.text_dimmed };
+                        let w_pick = weak_more.clone();
+                        v_flex()
+                            .id(id)
+                            .w(px(72.))
+                            .h(px(76.))
+                            .rounded(px(10.))
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .text_color(if selected { pal.text } else { pal.text_muted })
+                            .map(|d| {
+                                if selected {
+                                    d.border(px(1.5)).border_color(pal.text_dimmed).bg(pal.card_surface)
+                                } else {
+                                    d.border_1()
+                                        .border_color(pal.border)
+                                        .hover(move |s| s.bg(pal.hover_bg))
+                                }
+                            })
+                            .on_click(move |_, _, cx| {
+                                let _ = w_pick.update(cx, |ws, cx| ws.set_page_width(w, cx));
+                            })
+                            .child(
+                                v_flex()
+                                    .w(px(50.))
+                                    .h(px(30.))
+                                    .rounded(px(4.))
+                                    .bg(pal.muted_surface)
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(3.))
+                                    .children((0..4).map(move |_| {
+                                        div().w(px(line_w)).h(px(1.5)).rounded(px(1.)).bg(line_color)
+                                    })),
+                            )
+                            .child(page_width_label(locale, w))
+                    };
+                    motion::animate_popover(
+                        theme::floating_panel(cx).child(
+                            v_flex()
+                                .p(px(12.))
+                                .gap(px(10.))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(pal.text_dimmed)
+                                        .child(locale.text("page_width_hint")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(8.))
+                                        .child(card("pw-standard", PageWidth::Standard, 22.))
+                                        .child(card("pw-wide", PageWidth::Wide, 32.))
+                                        .child(card("pw-full", PageWidth::Full, 42.)),
+                                ),
+                        ),
+                        "doc-more-width-anim",
+                        4.0,
+                    )
+                });
+
+                h_flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .children(width_panel)
+                    .child(motion::animate_popover(
+                        theme::floating_panel(cx)
+                            .overflow_hidden()
+                            .child(body),
+                        "doc-more-anim",
+                        4.0,
+                    ))
             });
 
         more_popover.into_any_element()
+    }
+
+    pub(in crate::workspace) fn set_more_page_width_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.more_page_width_open != open {
+            self.more_page_width_open = open;
+            cx.notify();
+        }
+    }
+
+    /// 切换正文页宽（标准 / 较宽 / 全宽）并保存设置。
+    pub(in crate::workspace) fn set_page_width(&mut self, width: PageWidth, cx: &mut Context<Self>) {
+        if self.prefs.page_width != width {
+            self.prefs.page_width = width;
+            storage::save_prefs(&self.prefs);
+            cx.notify();
+        }
     }
 }

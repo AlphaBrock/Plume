@@ -68,6 +68,20 @@ impl UiScalePreference {
     }
 }
 
+/// 编辑区正文版心宽度：标准 / 较宽 / 全宽（铺满编辑区）
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum PageWidth {
+    #[default]
+    Standard,
+    Wide,
+    Full,
+}
+
+impl PageWidth {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Wide, Self::Full];
+}
+
 /// 插入图片时的处理动作（参考 Typora 图像偏好）
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -127,7 +141,8 @@ pub struct WorkspacePrefs {
     /// 在打字机模式下始终保持光标位于视口正中
     pub typewriter_keep_center: bool,
     pub font_size: f32,
-    pub wide_paper: bool,
+    /// 正文版心宽度；旧版 `wide_paper: true` 在 [`load_prefs`] 里迁移为 `Wide`
+    pub page_width: PageWidth,
     /// 换了存储字段名：旧配置里默认存下的 `format_bar_open: true` 不再生效，大家都从收起开始
     #[serde(rename = "show_format_bar")]
     pub format_bar_open: bool,
@@ -213,7 +228,7 @@ impl Default for WorkspacePrefs {
             typewriter_mode: false,
             typewriter_keep_center: true,
             font_size: 15.5,
-            wide_paper: false,
+            page_width: PageWidth::Standard,
             format_bar_open: false,
             default_indent: 2,
             align_indent: false,
@@ -285,6 +300,7 @@ pub fn load_prefs() -> WorkspacePrefs {
         return WorkspacePrefs::default();
     };
     let mut prefs: WorkspacePrefs = serde_json::from_str(&raw).unwrap_or_default();
+    migrate_legacy_page_width(&mut prefs, &raw);
     prefs
         .recent_emojis
         .retain(|g| crate::markdown::emoji::is_renderable_glyph(g));
@@ -292,6 +308,18 @@ pub fn load_prefs() -> WorkspacePrefs {
         prefs.synced.set(snapshot);
     }
     prefs
+}
+
+/// 旧版只有「宽屏页宽」开关（`wide_paper`），没写过 `page_width` 时据此迁移为较宽
+fn migrate_legacy_page_width(prefs: &mut WorkspacePrefs, raw: &str) {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    if !map.contains_key("page_width")
+        && map.get("wide_paper").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        prefs.page_width = PageWidth::Wide;
+    }
 }
 
 /// 保存设置。每个窗口各持一份设置，以前整份写盘，后写的窗口会把别的窗口改过的设置冲掉；
@@ -341,6 +369,19 @@ fn merge_changed_prefs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_wide_paper_migrates_to_wide_page_width() {
+        let load = |raw: &str| {
+            let mut prefs: WorkspacePrefs = serde_json::from_str(raw).unwrap();
+            migrate_legacy_page_width(&mut prefs, raw);
+            prefs.page_width
+        };
+        assert_eq!(load(r#"{"wide_paper": true}"#), PageWidth::Wide);
+        assert_eq!(load(r#"{"wide_paper": false}"#), PageWidth::Standard);
+        assert_eq!(load(r#"{"wide_paper": true, "page_width": "full"}"#), PageWidth::Full);
+        assert_eq!(load(r#"{"page_width": "standard"}"#), PageWidth::Standard);
+    }
 
     /// 两个窗口各持一份设置：各自改不同的项、先后保存，谁也不冲掉谁的修改
     #[test]

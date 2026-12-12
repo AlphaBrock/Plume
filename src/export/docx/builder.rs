@@ -616,6 +616,37 @@ impl<'a> DocxBuilder<'a> {
                 }
             }
         }
+        if raw_lang.eq_ignore_ascii_case("excalidraw")
+            || raw_lang.eq_ignore_ascii_case("whiteboard")
+        {
+            match crate::whiteboard::export_svg_for_document(code.value.trim(), true) {
+                crate::whiteboard::DocumentSvgExport::Empty => return,
+                crate::whiteboard::DocumentSvgExport::Svg(svg_str) => {
+                    let max_px = self.image_max_px;
+                    let mut new_rels = Vec::new();
+                    let mut alloc = |mut r: DocRelationship| {
+                        let id = format!("rId{}", self.next_rid);
+                        self.next_rid += 1;
+                        r.id = id.clone();
+                        new_rels.push(r);
+                        id
+                    };
+                    if let Some(drawing) =
+                        self.media
+                            .embed_svg(&svg_str, "Whiteboard", max_px, 2.0, &mut alloc)
+                    {
+                        self.rels.extend(new_rels);
+                        let ind = self.ind_xml();
+                        let _ = writeln!(
+                            out,
+                            "<w:p><w:pPr><w:spacing w:before=\"120\" w:after=\"120\"/>{ind}<w:jc w:val=\"center\"/></w:pPr><w:r>{drawing}</w:r></w:p>"
+                        );
+                        return;
+                    }
+                }
+                crate::whiteboard::DocumentSvgExport::Invalid => {}
+            }
+        }
         if raw_lang.eq_ignore_ascii_case("math") {
             self.emit_display_math(&code.value, out);
             return;

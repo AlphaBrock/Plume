@@ -91,6 +91,7 @@ pub fn decode_png_with_logical_size(
         height: h,
         logical_width: logical_width.max(1.0),
         logical_height: logical_height.max(1.0),
+        has_embedded_scene: false,
     })
 }
 
@@ -107,6 +108,7 @@ fn rasterize_svg_with_options(
     max_width: f32,
     scale: f32,
     options: &usvg::Options<'_>,
+    apply_dark_scene_invert: bool,
 ) -> Result<(CachedImage, f32, f32), String> {
     let tree = usvg::Tree::from_data(svg_bytes, options).map_err(|e| e.to_string())?;
     let raw_w = tree.size().width().max(1.0);
@@ -128,11 +130,18 @@ fn rasterize_svg_with_options(
     let sy = px_h as f32 / raw_h;
     resvg::render(&tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
 
-    // tiny-skia 输出预乘 RGBA，反预乘后直接写出 BGRA，零二次拷贝
+    let has_embedded_scene = crate::whiteboard::codec::svg_embed::has_embedded_scene(svg_bytes);
+    let invert_dark = apply_dark_scene_invert && has_embedded_scene;
+    // tiny-skia 输出预乘 RGBA，反预乘后直接写出 BGRA（深色模式下的内嵌白板 SVG 做 Excalidraw 风格反色）
     let mut bgra = Vec::with_capacity((px_w as usize) * (px_h as usize) * 4);
     for pixel in pixmap.pixels() {
         let c = pixel.demultiply();
-        bgra.extend_from_slice(&[c.blue(), c.green(), c.red(), c.alpha()]);
+        let (r, g, b) = if invert_dark && c.alpha() > 0 {
+            crate::whiteboard::render::invert_excalidraw_dark(c.red(), c.green(), c.blue())
+        } else {
+            (c.red(), c.green(), c.blue())
+        };
+        bgra.extend_from_slice(&[b, g, r, c.alpha()]);
     }
     let img_buf = RgbaImage::from_raw(px_w, px_h, bgra)
         .ok_or_else(|| "RenderImage failed".to_string())?;
@@ -144,6 +153,7 @@ fn rasterize_svg_with_options(
             height: px_h,
             logical_width: logical_w,
             logical_height: logical_h,
+            has_embedded_scene,
         },
         logical_w,
         logical_h,
@@ -157,25 +167,55 @@ pub fn rasterize_path_svg_bytes(
     scale: f32,
 ) -> Result<(CachedImage, f32, f32), String> {
     let options = usvg::Options::default();
-    rasterize_svg_with_options(svg_bytes, max_width, scale, &options)
+    rasterize_svg_with_options(svg_bytes, max_width, scale, &options, false)
 }
 
-/// 使用 `resvg` 将 SVG 字节流光栅化为高清 `CachedImage`，返回 `(CachedImage, logical_w, logical_h)`。
-/// 无 `<text` 元素的纯矢量 SVG 自动跳过 `system_fontdb()` 初始化。
+/// 使用 `resvg` 将 SVG 字节流光栅化为高清 `CachedImage`（始终保持浅色原色，供 DOCX 导出与图标使用）。
 pub fn rasterize_svg_bytes(
     svg_bytes: &[u8],
     max_width: f32,
     scale: f32,
 ) -> Result<(CachedImage, f32, f32), String> {
+    rasterize_svg_bytes_inner(svg_bytes, max_width, scale, false)
+}
+
+/// 编辑区显示用 SVG 光栅化：深色模式下对内嵌 Excalidraw 场景数据的 SVG 做 Excalidraw 风格反色。
+pub fn rasterize_svg_bytes_for_display(
+    svg_bytes: &[u8],
+    max_width: f32,
+    scale: f32,
+) -> Result<(CachedImage, f32, f32), String> {
+    rasterize_svg_bytes_inner(svg_bytes, max_width, scale, crate::media::image_cache::is_dark_mode())
+}
+
+fn rasterize_svg_bytes_inner(
+    svg_bytes: &[u8],
+    max_width: f32,
+    scale: f32,
+    apply_dark_scene_invert: bool,
+) -> Result<(CachedImage, f32, f32), String> {
     if !svg_needs_fonts(svg_bytes) {
-        return rasterize_path_svg_bytes(svg_bytes, max_width, scale);
+        let options = usvg::Options::default();
+        return rasterize_svg_with_options(
+            svg_bytes,
+            max_width,
+            scale,
+            &options,
+            apply_dark_scene_invert,
+        );
     }
     let options = usvg::Options {
         fontdb: system_fontdb().clone(),
         font_family: platform::UI_FONT.to_string(),
         ..Default::default()
     };
-    rasterize_svg_with_options(svg_bytes, max_width, scale, &options)
+    rasterize_svg_with_options(
+        svg_bytes,
+        max_width,
+        scale,
+        &options,
+        apply_dark_scene_invert,
+    )
 }
 
 /// 按编辑区清晰度与像素预算计算光栅图的目标解码尺寸：
@@ -257,7 +297,7 @@ pub(super) fn decode_image_bytes_max(
         return Err("empty image data".to_string());
     }
     if looks_like_svg(bytes, hint) {
-        let (img, _, _) = rasterize_svg_bytes(bytes, 760.0, 2.0)?;
+        let (img, _, _) = rasterize_svg_bytes_for_display(bytes, 760.0, 2.0)?;
         return Ok(img);
     }
 
@@ -289,6 +329,7 @@ pub(super) fn decode_image_bytes_max(
         height: h,
         logical_width: logical_w as f32,
         logical_height: logical_h as f32,
+        has_embedded_scene: false,
     })
 }
 
@@ -424,7 +465,14 @@ pub(super) fn decode_image_bytes_viewer(bytes: &[u8], hint: Option<&str>) -> Opt
         let (w, h) = (rgba_img.width(), rgba_img.height());
         let render_image = rgba_vec_to_render_image(rgba_img.into_raw(), w, h)
             .ok_or_else(|| "RenderImage failed".to_string())?;
-        Ok(CachedImage { render_image, width: w, height: h, logical_width: src_w as f32, logical_height: src_h as f32 })
+        Ok(CachedImage {
+            render_image,
+            width: w,
+            height: h,
+            logical_width: src_w as f32,
+            logical_height: src_h as f32,
+            has_embedded_scene: false,
+        })
     })())
 }
 

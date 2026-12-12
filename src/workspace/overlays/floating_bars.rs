@@ -26,7 +26,11 @@ impl MarkdownWorkspace {
     /// 只在选中了单元格（点行列把手或跨格拖选）时出现，作用在选区上；平时在格子里打字不挡住表格上方的内容。
     pub(in crate::workspace) fn render_table_floating_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // 看图查看器是普通图层，延迟浮层会画在它上面，打开时一律收起
-        if self.mode != EditorViewMode::Wysiwyg || self.overlay.slash_menu.is_some() || self.image_viewer.is_some() {
+        if self.mode != EditorViewMode::Wysiwyg
+            || self.overlay.slash_menu.is_some()
+            || self.image_viewer.is_some()
+            || self.whiteboard_editor.is_some()
+        {
             return None;
         }
         let cur_idx = self.current_block_index();
@@ -351,6 +355,7 @@ impl MarkdownWorkspace {
             || self.overlay.slash_menu.is_some()
             || self.selected_image.is_some()
             || self.image_viewer.is_some()
+            || self.whiteboard_editor.is_some()
         {
             return None;
         }
@@ -454,7 +459,11 @@ impl MarkdownWorkspace {
         const BAR_W: f32 = 660.;
         const BAR_H: f32 = 40.;
         const GAP: f32 = 6.;
-        if self.mode != EditorViewMode::Wysiwyg || self.overlay.slash_menu.is_some() || self.image_viewer.is_some() {
+        if self.mode != EditorViewMode::Wysiwyg
+            || self.overlay.slash_menu.is_some()
+            || self.image_viewer.is_some()
+            || self.whiteboard_editor.is_some()
+        {
             return None;
         }
         let (img_addr, img_piece_idx) = self.selected_image?;

@@ -154,7 +154,8 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                 ),
                 ShortcutRow::key(locale.text("tip_sidebar"), &[&["Ctrl", "\\"]], "sidebar cebeilan"),
                 ShortcutRow::key(locale.text("sc_toggle_source"), &[&["Ctrl", "/"]], "source wysiwyg yuanma"),
-                ShortcutRow::key(locale.text("sc_focus_mode"), &[&["F8"]], "focus paragraph zhuanzhu"),
+                ShortcutRow::key(locale.text("focus_mode"), &[&["F11"]], "focus mode zen distraction free zhuanzhu chenjin"),
+                ShortcutRow::key(locale.text("sc_focus_mode"), &[&["F8"]], "focus paragraph duanluo jujiao"),
                 ShortcutRow::key(locale.text("sc_typewriter_mode"), &[&["F9"]], "typewriter daziji"),
                 ShortcutRow::key(
                     locale.text("sc_editor_zoom"),

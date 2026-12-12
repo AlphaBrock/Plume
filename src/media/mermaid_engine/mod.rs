@@ -31,8 +31,6 @@ pub struct MermaidDiagram {
     pub height: f32,
     /// SVG 原始宽度（未缩放）
     pub natural_width: f32,
-    /// SVG 原始高度（未缩放）
-    pub natural_height: f32,
     /// 编辑区原生绘制的文字（坐标已换算成显示尺寸）；空则文字已画在位图里（复制、导出或不支持的图）
     pub labels: Arc<[DiagramLabel]>,
 }
@@ -53,7 +51,7 @@ pub use labels::{DiagramLabel, LabelAnchor};
 
 pub use math::{math_mathml_for_export, math_svg_for_export, render_math};
 pub use mermaid::{
-    diagram_width, get_cached_mermaid_image, mermaid_svg_for_export, render_mermaid, zoom_range,
+    diagram_width, get_cached_mermaid_image, mermaid_svg_for_export, render_mermaid, render_mermaid_for_viewer,
 };
 #[cfg(test)]
 pub use mermaid::render_mermaid_sync;

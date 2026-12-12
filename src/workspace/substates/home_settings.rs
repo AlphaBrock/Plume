@@ -4,10 +4,13 @@
 //! 主页搜索框、PicGo 路径框等输入框是 GPUI 实体，留在工作区上；这里只放纯数据，不依赖 GPUI 就能测。
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use gpui_kit::{ScrollHandle, point, px};
 
 use crate::storage::home::HomeSnapshot;
+use crate::whiteboard::WbError;
 use crate::workspace::types::{HomeTab, PicGoVerifyState, SettingsPage, UpdateCheckState};
 
 pub(in crate::workspace) struct HomeSettingsState {
@@ -18,6 +21,8 @@ pub(in crate::workspace) struct HomeSettingsState {
     pub(in crate::workspace) snapshot: HomeSnapshot,
     /// 主页快照是否已过期（在编辑页保存/新建文件时不立即扫盘，切回主页再刷新）
     pub(in crate::workspace) snapshot_dirty: bool,
+    /// 主页后台扫描代数（丢弃迟到的旧快照，避免并发刷新覆盖新结果）
+    pub(in crate::workspace) scan_gen: u64,
     pub(in crate::workspace) search_open: bool,
     pub(in crate::workspace) search_anim_epoch: u64,
     pub(in crate::workspace) scroll: ScrollHandle,
@@ -34,6 +39,12 @@ pub(in crate::workspace) struct HomeSettingsState {
     /// 图像设置页的 PicGo 验证状态与请求版本号（迟到的验证结果凭它丢弃）
     pub(in crate::workspace) picgo_verify_state: PicGoVerifyState,
     pub(in crate::workspace) picgo_verify_epoch: u64,
+    /// 白板手写字体（小赖字体）下载状态、进度百分比、取消令牌与最近错误
+    pub(in crate::workspace) wb_font_downloading: bool,
+    pub(in crate::workspace) wb_font_download_pct: u8,
+    pub(in crate::workspace) wb_font_cancel: Option<Arc<AtomicBool>>,
+    pub(in crate::workspace) wb_font_error: Option<WbError>,
+    pub(in crate::workspace) wb_font_download_failed: bool,
 }
 
 impl HomeSettingsState {
@@ -44,6 +55,7 @@ impl HomeSettingsState {
             browse_dir,
             snapshot: HomeSnapshot::default(),
             snapshot_dirty: false,
+            scan_gen: 0,
             search_open: false,
             search_anim_epoch: 1,
             scroll: ScrollHandle::new(),
@@ -56,6 +68,11 @@ impl HomeSettingsState {
             update_check: UpdateCheckState::Idle,
             picgo_verify_state: PicGoVerifyState::Idle,
             picgo_verify_epoch: 0,
+            wb_font_downloading: false,
+            wb_font_download_pct: 0,
+            wb_font_cancel: None,
+            wb_font_error: None,
+            wb_font_download_failed: false,
         }
     }
 
@@ -67,11 +84,39 @@ impl HomeSettingsState {
         self.tab = target;
     }
 
-    /// 还没有浏览目录时落到工作区根目录
+    /// 还没有浏览目录、或当前浏览目录已经不在工作区根目录下时，落回工作区根目录
     pub(in crate::workspace) fn ensure_browse_dir(&mut self, folder_root: Option<&PathBuf>) {
-        if self.browse_dir.is_none() {
+        let invalid = match (&self.browse_dir, folder_root) {
+            (None, _) => true,
+            (Some(browse), Some(root)) => !crate::storage::sidebar::path_within(browse, root),
+            (Some(_), None) => false,
+        };
+        if invalid {
             self.browse_dir = folder_root.cloned();
         }
+    }
+
+    /// 聚焦到主页「全部文档」下的指定目录（如右键新建文件夹/文件后立即显示目标目录）
+    pub(in crate::workspace) fn focus_dir(&mut self, dir: PathBuf) {
+        self.select_tab(HomeTab::AllDocs);
+        self.browse_dir = Some(dir);
+        self.snapshot_dirty = true;
+    }
+
+    /// 启动一次主页后台扫描，清除脏标记并返回本次扫描版本号
+    pub(in crate::workspace) fn begin_scan(&mut self) -> u64 {
+        self.snapshot_dirty = false;
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        self.scan_gen
+    }
+
+    /// 仅当后台扫描结果仍是最新的那一次时采纳快照
+    pub(in crate::workspace) fn accept_scan(&mut self, scan_gen: u64, snapshot: HomeSnapshot) -> bool {
+        if self.scan_gen != scan_gen {
+            return false;
+        }
+        self.snapshot = snapshot;
+        true
     }
 
     /// 打开主页搜索条；从关到开时重播入场动画
@@ -215,14 +260,45 @@ mod tests {
     }
 
     #[test]
-    fn ensure_browse_dir_only_fills_empty() {
+    fn ensure_browse_dir_preserves_in_root_sub_and_resets_out_of_root() {
         let mut h = state();
         let root = PathBuf::from("root");
         h.ensure_browse_dir(Some(&root));
         assert_eq!(h.browse_dir.as_ref(), Some(&root));
-        h.browse_dir = Some(PathBuf::from("sub"));
+        // 工作区内的子目录保留
+        let sub = root.join("sub");
+        h.browse_dir = Some(sub.clone());
         h.ensure_browse_dir(Some(&root));
-        assert_eq!(h.browse_dir, Some(PathBuf::from("sub")));
+        assert_eq!(h.browse_dir, Some(sub));
+        // 切换工作区后旧工作区路径必须回退到新工作区根目录
+        let other = PathBuf::from("other_ws");
+        h.browse_dir = Some(other);
+        h.ensure_browse_dir(Some(&root));
+        assert_eq!(h.browse_dir, Some(root));
+    }
+
+    #[test]
+    fn focus_dir_and_scan_gen_drop_stale_snapshots() {
+        let mut h = state();
+        h.select_tab(HomeTab::Recent);
+        h.focus_dir(PathBuf::from("ws/sub"));
+        assert!(h.tab == HomeTab::AllDocs);
+        assert_eq!(h.browse_dir, Some(PathBuf::from("ws/sub")));
+        assert!(h.snapshot_dirty);
+
+        let g1 = h.begin_scan();
+        assert!(!h.snapshot_dirty);
+        let g2 = h.begin_scan();
+        assert!(!h.accept_scan(g1, HomeSnapshot::default()), "stale scan must be ignored");
+        let mut fresh = HomeSnapshot::default();
+        fresh.folders.push(crate::storage::home::HomeFolderItem {
+            path: PathBuf::from("ws/sub/new_dir"),
+            name: "new_dir".into(),
+            doc_count: 0,
+        });
+        assert!(h.accept_scan(g2, fresh));
+        assert_eq!(h.snapshot.folders.len(), 1);
+        assert_eq!(h.snapshot.folders[0].name, "new_dir");
     }
 
     #[test]

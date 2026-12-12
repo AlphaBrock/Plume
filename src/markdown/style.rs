@@ -84,6 +84,8 @@ pub fn wysiwyg_base_text_view_style(
     code_block.text.line_height = Some(relative(1.5));
     code_block.text.font_fallbacks = Some(crate::ui::theme::mono_fallbacks());
     code_block.text.font_family = Some(crate::ui::theme::MONO_FONT.into());
+    // 未着色的标识符用语法色板的正文色，与暖色代码底配套
+    code_block.text.color = Some(Hsla::from(rgb(crate::markdown::highlight::palette(dark).text)));
     // 浅底上 Regular 偏细发虚，用 Medium；深底上浅色字本来就显粗，Regular 正好
     code_block.text.font_weight = Some(if dark { FontWeight::NORMAL } else { FontWeight::MEDIUM });
     code_block.corner_radii.top_left = Some(px(0.).into());

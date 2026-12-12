@@ -1,0 +1,54 @@
+//! 把画布编码成图片文件。
+
+use std::path::{Path, PathBuf};
+
+use image::{ExtendedColorType, ImageEncoder, ImageResult, codecs::png::PngEncoder};
+use tiny_skia::Pixmap;
+
+pub fn encode_png(pixmap: &Pixmap) -> ImageResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes).write_image(
+        pixmap.data(),
+        pixmap.width(),
+        pixmap.height(),
+        ExtendedColorType::Rgba8,
+    )?;
+    Ok(bytes)
+}
+
+/// 保存框允许任意文件名，扩展名不对时补上。
+pub fn with_extension(path: &Path, extension: &str) -> PathBuf {
+    let matches = path
+        .extension()
+        .is_some_and(|current| current.eq_ignore_ascii_case(extension));
+    if matches {
+        return path.to_path_buf();
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(extension);
+    name.into()
+}
+
+pub fn write_png(path: &Path, pixmap: &Pixmap) -> Result<(), String> {
+    let bytes = encode_png(pixmap).map_err(|error| error.to_string())?;
+    std::fs::write(with_extension(path, "png"), bytes).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_is_added_only_when_missing() {
+        assert_eq!(with_extension(Path::new("a/board"), "png"), PathBuf::from("a/board.png"));
+        assert_eq!(with_extension(Path::new("a/board.PNG"), "png"), PathBuf::from("a/board.PNG"));
+        assert_eq!(with_extension(Path::new("a/v1.2"), "excalidraw"), PathBuf::from("a/v1.2.excalidraw"));
+    }
+
+    #[test]
+    fn png_starts_with_the_signature() {
+        let pixmap = Pixmap::new(2, 2).unwrap();
+        assert_eq!(&encode_png(&pixmap).unwrap()[..4], b"\x89PNG");
+    }
+}

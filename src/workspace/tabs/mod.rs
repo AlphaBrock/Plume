@@ -173,12 +173,18 @@ fn hibernate_tabs(
     active_tab: usize,
     max_loaded_bg: usize,
     file_exists: impl Fn(&Path) -> bool,
+    pinned: impl Fn(u64) -> bool,
 ) -> usize {
     let mut candidates: Vec<(u64, usize)> = tabs
         .iter()
         .enumerate()
         .filter_map(|(ix, tab)| {
-            if ix == active_tab || tab.is_lazy() || tab.doc.dirty || tab.deleted_name.is_some() {
+            if ix == active_tab
+                || tab.is_lazy()
+                || tab.doc.dirty
+                || tab.deleted_name.is_some()
+                || pinned(tab.id)
+            {
                 return None;
             }
             let path = tab.doc.file_path.as_deref()?;
@@ -233,6 +239,22 @@ impl MarkdownWorkspace {
     /// 第 `ix` 个标签的文档（当前标签读工作区上的那份）
     pub(in crate::workspace) fn tab_doc(&self, ix: usize) -> &RichDoc {
         if ix == self.active_tab { &self.doc } else { &self.tabs[ix].doc }
+    }
+
+    pub(in crate::workspace) fn active_tab_id(&self) -> u64 {
+        self.tabs.get(self.active_tab).map_or(0, |t| t.id)
+    }
+
+    /// 按稳定 `tab_id` 获取对应标签的可变文档引用（活动标签返回 `self.doc`，非活动且已加载标签返回 `tabs[ix].doc`）。
+    pub(in crate::workspace) fn tab_doc_mut_by_id(&mut self, tab_id: u64) -> Option<(bool, &mut RichDoc)> {
+        let ix = self.tabs.iter().position(|t| t.id == tab_id)?;
+        if ix == self.active_tab {
+            Some((true, &mut self.doc))
+        } else if !self.tabs[ix].is_lazy() {
+            Some((false, &mut self.tabs[ix].doc))
+        } else {
+            None
+        }
     }
 
     pub(in crate::workspace) fn find_tab_by_path(&self, path: &Path) -> Option<usize> {
@@ -326,7 +348,10 @@ impl MarkdownWorkspace {
     }
 
     fn hibernate_idle_background_tabs(&mut self) -> usize {
-        hibernate_tabs(&mut self.tabs, self.active_tab, MAX_LOADED_BG_TABS, Path::is_file)
+        let uploads = &self.whiteboard_upload_tabs;
+        hibernate_tabs(&mut self.tabs, self.active_tab, MAX_LOADED_BG_TABS, Path::is_file, |id| {
+            uploads.contains_key(&id)
+        })
     }
 
     /// 换文档时清掉只属于上一个文档的浮层、选中和缓存
@@ -340,8 +365,10 @@ impl MarkdownWorkspace {
         self.last_math_preview.borrow_mut().clear();
         self.last_mermaid_preview.borrow_mut().clear();
         self.mermaid_avail_w.borrow_mut().clear();
-        self.mermaid_view.borrow_mut().clear();
-        self.mermaid_pan.set(None);
+        self.last_whiteboard_preview.borrow_mut().clear();
+        self.whiteboard_avail_w.borrow_mut().clear();
+        self.whiteboard_src_keys.borrow_mut().clear();
+        self.wb_image_scenes.borrow_mut().clear();
         self.pending_scroll_leaf = None;
         self.cancel_smooth_scroll();
         self.stop_inline_video();
@@ -472,6 +499,7 @@ impl MarkdownWorkspace {
     }
 
     fn switch_tab_with_focus(&mut self, ix: usize, focus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_whiteboard_editor_if_open(window, cx);
         if ix >= self.tabs.len() {
             return;
         }
@@ -566,6 +594,9 @@ impl MarkdownWorkspace {
 
     /// 关闭标签：有未保存的修改先问
     pub(in crate::workspace) fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix == self.active_tab {
+            self.close_whiteboard_editor_if_open(window, cx);
+        }
         if ix >= self.tabs.len() {
             return;
         }
@@ -580,6 +611,9 @@ impl MarkdownWorkspace {
 
     pub(in crate::workspace) fn close_tab_by_id(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.tabs.iter().position(|t| t.id == id) {
+            if ix == self.active_tab {
+                self.close_whiteboard_editor_if_open(window, cx);
+            }
             self.remove_tab(ix, window, cx);
         }
     }
@@ -625,6 +659,9 @@ impl MarkdownWorkspace {
 
     /// 直接移除标签（不问是否保存）。最后一个标签关掉后留一个空白文档并回到主页
     fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix == self.active_tab {
+            self.close_whiteboard_editor_if_open(window, cx);
+        }
         if let Some(path) = self.tab_doc(ix).file_path.clone() {
             self.record_closed_tab(path);
         }
@@ -646,6 +683,8 @@ impl MarkdownWorkspace {
             self.flush_upload_cleanup(false, cx);
             self.after_doc_swapped(true, window, cx);
             self.show_home = true;
+            self.home.ensure_browse_dir(self.folder_root.as_ref());
+            self.refresh_home_data(cx);
             cx.notify();
             return;
         }
@@ -677,12 +716,14 @@ impl MarkdownWorkspace {
         if clear_all {
             image_cache::clear_memory_cache();
             mermaid_engine::clear_memory_caches();
+            crate::media::whiteboard_engine::clear_memory_caches();
             video_player::clear_memory_cache();
             crate::markdown::highlight::clear_cache();
             crate::markdown::highlight::release_engine();
         } else {
             let mut keep_keys = HashSet::new();
             let mut any_mermaid_or_math = false;
+            let mut any_whiteboard = false;
             let mut any_video = false;
             let mut any_code_highlight = self.mode != EditorViewMode::Wysiwyg;
             for ix in 0..self.tabs.len() {
@@ -700,6 +741,7 @@ impl MarkdownWorkspace {
                     base_dir,
                     &mut keep_keys,
                     &mut any_mermaid_or_math,
+                    &mut any_whiteboard,
                     &mut any_video,
                     &mut any_code_highlight,
                 );
@@ -707,6 +749,9 @@ impl MarkdownWorkspace {
             image_cache::prune_memory_cache_keeping(&keep_keys);
             if !any_mermaid_or_math {
                 mermaid_engine::clear_memory_caches();
+            }
+            if !any_whiteboard {
+                crate::media::whiteboard_engine::clear_memory_caches();
             }
             if !any_video {
                 video_player::clear_memory_cache();
@@ -933,6 +978,8 @@ impl MarkdownWorkspace {
         if self.hot_handoff_exiting {
             return true;
         }
+        // 关窗前先将未关闭的白板会话写回文档，使后续未保存确认框能完整接住修改
+        self.close_whiteboard_editor_if_open(window, cx);
         let Some(ix) = (0..self.tabs.len()).find(|&ix| self.tab_doc(ix).dirty) else {
             self.flush_upload_cleanup(true, cx);
             self.save_session();
@@ -1392,8 +1439,11 @@ impl MarkdownWorkspace {
         };
         if let Some(root) = snap.folder_root.map(PathBuf::from).filter(|p| p.is_dir()) {
             self.folder_root = Some(root.clone());
+            self.home.ensure_browse_dir(self.folder_root.as_ref());
             self.fs_watcher.sync_root(Some(&root));
             self.refresh_workspace_tree(None, cx);
+        } else if self.show_home {
+            self.refresh_home_data(cx);
         }
         cx.notify();
     }
@@ -1406,6 +1456,7 @@ fn collect_doc_media_refs(
     base_dir: Option<&Path>,
     keep_keys: &mut HashSet<String>,
     any_mermaid_or_math: &mut bool,
+    any_whiteboard: &mut bool,
     any_video: &mut bool,
     any_code_highlight: &mut bool,
 ) {
@@ -1421,6 +1472,9 @@ fn collect_doc_media_refs(
         match block {
             RichBlock::CodeBlock { lang, .. } if lang.trim().eq_ignore_ascii_case("mermaid") => {
                 *any_mermaid_or_math = true;
+            }
+            RichBlock::CodeBlock { .. } if block.is_whiteboard() => {
+                *any_whiteboard = true;
             }
             RichBlock::CodeBlock { .. }
             | RichBlock::Frontmatter { .. }
@@ -1554,7 +1608,8 @@ See ![logo](img/logo.png) here.
             Some(PathBuf::from("C:/sample/doc.md")),
         );
         let (mut keep, mut math, mut video, mut code) = (HashSet::new(), false, false, false);
-        collect_doc_media_refs(&doc, Some(Path::new("C:/sample")), &mut keep, &mut math, &mut video, &mut code);
+        let mut wb = false;
+        collect_doc_media_refs(&doc, Some(Path::new("C:/sample")), &mut keep, &mut math, &mut wb, &mut video, &mut code);
         assert_eq!(keep.len(), 1, "the image paragraph is still collected");
         let mut views: Vec<bool> = doc
             .blocks
@@ -1564,6 +1619,23 @@ See ![logo](img/logo.png) here.
         views.sort();
         // 只有含图片的那段建了行内视图，纯文本段没有被解析
         assert_eq!(views, vec![false, true]);
+    }
+
+    #[test]
+    fn hibernate_tabs_skips_tabs_with_pending_whiteboard_upload() {
+        let make = |id: u64, seq: u64| {
+            let path = PathBuf::from(format!("C:/sample/up-{id}.md"));
+            let mut tab = DocTab::new(id, RichDoc::from_markdown("Body
+", Some(path)), false);
+            tab.last_active_seq = seq;
+            tab
+        };
+        let mut tabs = vec![make(1, 10), make(2, 20), make(3, 30)];
+        // 最旧的标签 1 有进行中的白板上传：改为淘汰次旧的标签 2
+        let evicted = hibernate_tabs(&mut tabs, 2, 0, |_| true, |id| id == 1);
+        assert_eq!(evicted, 1);
+        assert!(!tabs[0].is_lazy(), "tab with pending upload must stay loaded");
+        assert!(tabs[1].is_lazy());
     }
 
     #[test]
@@ -1589,7 +1661,7 @@ See ![logo](img/logo.png) here.
         ];
 
         // 限制最多保留 1 个干净后台文件标签（共 3 个干净后台文件标签：1、3、4 -> 淘汰 1 与 3）
-        let evicted = hibernate_tabs(&mut tabs, 4, 1, |_| true);
+        let evicted = hibernate_tabs(&mut tabs, 4, 1, |_| true, |_| false);
         assert_eq!(evicted, 2);
 
         assert!(tabs[0].is_lazy(), "oldest clean file tab must hibernate");

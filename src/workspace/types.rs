@@ -16,24 +16,6 @@ use crate::markdown::richtext::{
 };
 use crate::markdown::style::AlertKind;
 
-/// 一张 Mermaid 图的画布状态：缩放倍数（相对全图）、视口中心对着图上哪一点（0..1 归一化），
-/// 以及上一帧量出来的几何（视口左上角的窗口坐标、视口宽高、图宽高，逻辑像素）。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct MermaidView {
-    pub zoom: f32,
-    pub cu: f32,
-    pub cv: f32,
-    pub vx: f32,
-    pub vy: f32,
-    pub vw: f32,
-    pub vh: f32,
-    pub w: f32,
-    pub h: f32,
-}
-
-/// 正在拖动平移的 Mermaid 图：(块 id, 上一次鼠标位置)
-pub(super) type MermaidPan = Option<(u64, gpui_kit::Point<gpui_kit::Pixels>)>;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarTab {
     Outline,
@@ -105,6 +87,7 @@ pub(super) enum SlashKind {
     Emoji,
     CodeBlock,
     Mermaid,
+    Whiteboard,
     MathBlock,
     InlineMath,
     Table,
@@ -346,13 +329,20 @@ pub(super) const SLASH_SPECS: &[SlashSpec] = &[
         color: 0x0ea5e9,
         keywords: &["video", "movie", "mp4", "webm", "media", "shipin", "sp", "视频", "本地视频"],
     },
+    // 32：手绘白板（Excalidraw）
+    SlashSpec {
+        kind: SlashKind::Whiteboard,
+        icon: "icons/shapes.svg",
+        color: 0x006cca,
+        keywords: &["whiteboard", "excalidraw", "draw", "sketch", "canvas", "baiban", "bb", "huaban", "白板", "画板", "手绘"],
+    },
 ];
 
 /// 空查询时顶部 6 列「基础」图标网格（2 行 × 6 列 = 12 项，整齐紧凑）
 pub(super) const SLASH_GRID_INDICES: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 pub(super) const SLASH_GRID_COLS: usize = 6;
 /// 空查询时下方「常用」彩色列表（表格、高亮块子菜单、表情符号、图片、视频等常用 Markdown 元素）
-pub(super) const SLASH_COMMON_INDICES: &[usize] = &[12, 13, 14, 15, 16, 31, 10, 17, 18, 19, 20, 21, 22, 23, 24];
+pub(super) const SLASH_COMMON_INDICES: &[usize] = &[12, 13, 14, 15, 16, 31, 10, 32, 17, 18, 19, 20, 21, 22, 23, 24];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SlashSub {
@@ -495,8 +485,10 @@ pub(super) enum PaletteAction {
     ToggleSidebar,
     ToggleShortcuts,
     ToggleFocus,
+    ToggleFocusMode,
+    OpenScratchBoard,
     ToggleTypewriter,
-    ToggleWidePaper,
+    SetPageWidth(crate::storage::PageWidth),
     InsertCodeBlock,
     InsertMermaid,
     InsertMathBlock,
@@ -560,7 +552,7 @@ pub(super) fn mermaid_template_source(kind: &str) -> &'static str {
 /// 保留旧实测高度作离屏回退，避免缩放/最大化瞬间把全篇退回粗估高度导致滚动条剧烈跳动。
 #[derive(Default)]
 pub(super) struct MeasureCache {
-    pub(super) env: (u32, u32, bool, u32),
+    pub(super) env: (u32, u32, u8, u32),
     pub(super) env_gen: u64,
     pub(super) blocks: MeasuredBlocks,
     /// 上一帧的虚拟化规划（各块高度与累计位置），纯滚动帧直接复用，见 `plan_virtual_blocks`
@@ -729,8 +721,8 @@ pub(super) struct Measured {
 /// 窗口缩放、最大化/还原、界面缩放或排版宽度变化前捕获的阅读/编辑位置锚点。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ViewportAnchor {
-    /// `(view_w, view_h, font_bits, wide_paper, scale_bits)`
-    pub(super) layout_key: (u32, u32, u32, bool, u32),
+    /// `(view_w, view_h, font_bits, page_width, scale_bits)`
+    pub(super) layout_key: (u32, u32, u32, u8, u32),
     pub(super) doc_rev: u64,
     pub(super) block_idx: usize,
     pub(super) leaf_addr: Option<LeafAddr>,
@@ -785,7 +777,7 @@ pub(super) fn block_has_async_content(block: &RichBlock) -> bool {
     let text_async = |rt: &RichText| rt.facts().has_async;
     match block {
         RichBlock::MathBlock { .. } => true,
-        RichBlock::CodeBlock { .. } => block.is_mermaid(),
+        RichBlock::CodeBlock { .. } => block.is_mermaid() || block.is_whiteboard(),
         RichBlock::HtmlBlock { html, .. } => {
             contains_ascii_ci(html, "<img")
                 || contains_ascii_ci(html, "<picture")
@@ -807,6 +799,7 @@ pub(super) fn estimate_block_height(block: &RichBlock, line_height: f32) -> f32 
     let has_img = |rt: &RichText| rt.facts().has_image_hint;
     match block {
         RichBlock::CodeBlock { .. } if block.is_mermaid() => 320.0,
+        RichBlock::CodeBlock { .. } if block.is_whiteboard() => 300.0,
         RichBlock::CodeBlock { code, .. } => 58.0 + code.lines().count().max(1) as f32 * 20.0,
         RichBlock::Table { headers, rows, .. } => {
             let mut h = 20.0 + if headers.iter().any(has_img) { 200.0 } else { 41.0 };
@@ -881,7 +874,7 @@ pub(super) fn block_margins(block: &RichBlock) -> (f32, f32) {
         return (8.0, 10.0);
     }
     match block {
-        RichBlock::CodeBlock { .. } if block.is_mermaid() => (8.0, 8.0),
+        RichBlock::CodeBlock { .. } if block.is_mermaid() || block.is_whiteboard() => (8.0, 8.0),
         RichBlock::Toc { .. } => (6.0, 10.0),
         RichBlock::Heading { level: 1, .. } => (22.0, 10.0),
         RichBlock::Heading { level: 2, .. } => (20.0, 8.0),

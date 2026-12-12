@@ -43,6 +43,7 @@ impl MarkdownWorkspace {
             SlashKind::Emoji => locale.text("slash_emoji"),
             SlashKind::CodeBlock => locale.text("fmt_code_block"),
             SlashKind::Mermaid => locale.text("mermaid_tpl_flow"),
+            SlashKind::Whiteboard => locale.text("slash_whiteboard"),
             SlashKind::MathBlock => locale.text("fmt_math_block"),
             SlashKind::InlineMath => locale.text("slash_inline_math"),
             SlashKind::Table => locale.text("fmt_table"),

@@ -24,8 +24,10 @@ use crate::workspace::types::{SidebarTab, action_button};
 impl MarkdownWorkspace {
     /// 重新扫描当前工作区，完成后在目录树里定位到 `reveal`（如果给了）。
     pub(in crate::workspace) fn refresh_workspace_tree(&mut self, reveal: Option<PathBuf>, cx: &mut Context<Self>) {
+        // 处于主页时立即并行刷新主页快照（不等 8 层递归目录树扫完再触发，也不受 folder_root 并发切换影响）；
+        // 处于编辑模式时仅置脏标记，行为与原逻辑一致。
+        self.mark_home_dirty_or_refresh(cx);
         let Some(root) = self.folder_root.clone() else {
-            self.mark_home_dirty_or_refresh(cx);
             cx.notify();
             return;
         };
@@ -41,28 +43,37 @@ impl MarkdownWorkspace {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.folder_root.as_ref() != Some(&root) {
+                if !this
+                    .folder_root
+                    .as_deref()
+                    .is_some_and(|cur| sidebar::same_path(cur, &root))
+                {
                     return;
                 }
                 this.sync_folder_views(root, entries, nodes, false, cx);
                 if let Some(path) = reveal {
                     this.reveal_in_tree(&path, cx);
                 }
-                this.mark_home_dirty_or_refresh(cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// 弹窗里显示的位置：相对工作区根目录的路径，根目录本身显示它的名字。
+    /// 弹窗里显示的位置：相对工作区根目录的路径，根目录本身（或非当前工作区）显示它自己的名字。
     fn tree_location_label(&self, dir: &Path) -> String {
-        let root = self.folder_root.as_deref();
-        let rel = root
-            .and_then(|r| dir.strip_prefix(r).ok())
-            .map(|p| p.to_string_lossy().replace('\\', " / "))
-            .filter(|s| !s.is_empty());
-        rel.or_else(|| root.and_then(|r| r.file_name()).map(|n| n.to_string_lossy().into_owned()))
+        if let Some(root) = self.folder_root.as_deref()
+            && sidebar::path_within(dir, root)
+        {
+            if let Some(rel) = sidebar::relative_display_path(dir, Some(root)) {
+                return rel.replace('/', " / ");
+            }
+            if let Some(name) = root.file_name() {
+                return name.to_string_lossy().into_owned();
+            }
+        }
+        dir.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| dir.to_string_lossy().into_owned())
     }
 
@@ -412,6 +423,9 @@ impl MarkdownWorkspace {
                 let locale = Self::locale(cx);
                 sidebar::validate_entry_name(raw).map_err(|e| Self::name_error_text(locale, e))?;
                 let path = sidebar::create_markdown_file(&dir, raw).map_err(|e| Self::io_error_text(locale, &e))?;
+                if this.show_home {
+                    this.align_home_to_dir(&dir, cx);
+                }
                 this.refresh_workspace_tree(Some(path.clone()), cx);
                 // 等这个弹窗关掉再打开文件（当前文档有改动时还会弹“是否保存”）
                 cx.defer_in(window, move |this, window, cx| {
@@ -438,6 +452,9 @@ impl MarkdownWorkspace {
                 let locale = Self::locale(cx);
                 sidebar::validate_entry_name(raw).map_err(|e| Self::name_error_text(locale, e))?;
                 let path = sidebar::create_folder(&dir, raw).map_err(|e| Self::io_error_text(locale, &e))?;
+                if this.show_home {
+                    this.align_home_to_dir(&dir, cx);
+                }
                 this.refresh_workspace_tree(Some(path), cx);
                 Ok(())
             },

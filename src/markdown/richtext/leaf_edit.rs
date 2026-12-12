@@ -20,7 +20,7 @@ impl RichDoc {
         for (idx, block) in self.blocks.iter().enumerate() {
             match block {
                 RichBlock::ThematicBreak { .. } | RichBlock::Toc { .. } => {}
-                RichBlock::CodeBlock { .. } if block.is_mermaid() => {}
+                RichBlock::CodeBlock { .. } if block.is_card_block() => {}
                 RichBlock::Table {
                     id, headers, rows, ..
                 } => {
@@ -310,7 +310,7 @@ impl RichDoc {
                 RichBlock::ThematicBreak { .. }
                 | RichBlock::Toc { .. }
                 | RichBlock::Table { .. } => None,
-                RichBlock::CodeBlock { .. } if block.is_mermaid() => None,
+                RichBlock::CodeBlock { .. } if block.is_card_block() => None,
                 _ => Some((i, 0, 0)),
             },
             LeafAddr::TableCell { block: i, row, col } => match block {
@@ -352,7 +352,7 @@ impl RichDoc {
             };
             match block {
                 RichBlock::ThematicBreak { .. } | RichBlock::Toc { .. } => {}
-                RichBlock::CodeBlock { .. } if block.is_mermaid() => {}
+                RichBlock::CodeBlock { .. } if block.is_card_block() => {}
                 RichBlock::Table {
                     id, headers, rows, ..
                 } => {

@@ -29,7 +29,7 @@ impl MarkdownWorkspace {
     }
 
     /// 源码模式下直接把 Markdown 片段插进源码编辑器；返回 `true` 表示已在源码模式处理完毕。
-    fn insert_source_snippet(&mut self, snippet: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(in crate::workspace) fn insert_source_snippet(&mut self, snippet: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.mode == EditorViewMode::Wysiwyg {
             return false;
         }
@@ -540,6 +540,10 @@ impl MarkdownWorkspace {
             }
             SlashKind::Mermaid => {
                 self.insert_mermaid(window, cx);
+                return;
+            }
+            SlashKind::Whiteboard => {
+                self.insert_whiteboard(window, cx);
                 return;
             }
             SlashKind::MathBlock => {

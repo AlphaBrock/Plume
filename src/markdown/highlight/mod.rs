@@ -12,17 +12,16 @@ use gpui_kit::{FontStyle, HighlightStyle, Hsla, rgb};
 pub type HighlightSpan = (Range<usize>, u32, bool);
 
 mod engine;
+mod mermaid;
 mod palette;
 
-#[cfg(test)]
-use engine::input_highlighter_factory;
 pub use engine::{
-    SourceLineKinds, markdown_editor_highlighter_factory, markdown_line_decoration_provider,
-    release_engine, release_idle_engine,
+    SourceLineKinds, input_highlighter_factory, markdown_editor_highlighter_factory,
+    markdown_line_decoration_provider, release_engine, release_idle_engine,
 };
 #[cfg(test)]
-pub use palette::LIGHT_PALETTE;
-pub use palette::{apply_to_highlight_theme, palette};
+pub use palette::{DARK_PALETTE, LIGHT_PALETTE};
+pub use palette::{DARK_CODE_BG, LIGHT_CODE_BG, apply_to_highlight_theme, palette};
 use engine::{canonical_lang, is_plain_lang, parse_language};
 use palette::style_of_semantic;
 
@@ -207,18 +206,37 @@ mod tests {
             .collect()
     }
 
+    fn styled(lang: &str, text: &str, dark: bool) -> Vec<(String, u32, bool)> {
+        spans(lang, text, dark)
+            .into_iter()
+            .map(|(r, hex, italic)| (text[r].to_string(), hex, italic))
+            .collect()
+    }
+
     #[test]
     fn rust_matches_highlight_palette() {
-        let src = "fn main() {\n    println!(\"hi\"); // x\n    let n: Option<u8> = Some(3);\n}";
-        let k = tokens("rs", src);
-        assert!(k.contains(&("fn".into(), LIGHT_PALETTE.keyword)), "{k:?}");
-        assert!(k.contains(&("main".into(), LIGHT_PALETTE.function)), "{k:?}");
-        assert!(k.contains(&("println!".into(), LIGHT_PALETTE.function)), "{k:?}");
-        assert!(k.contains(&("\"hi\"".into(), LIGHT_PALETTE.string)), "{k:?}");
-        assert!(k.contains(&("// x".into(), LIGHT_PALETTE.comment)), "{k:?}");
-        assert!(k.contains(&("let".into(), LIGHT_PALETTE.keyword)), "{k:?}");
-        assert!(k.contains(&("Option".into(), LIGHT_PALETTE.ty)), "{k:?}");
-        assert!(k.contains(&("3".into(), LIGHT_PALETTE.number)), "{k:?}");
+        let src = "pub fn main(n: u32) {\n    println!(\"hi\"); // x\n    let v: Option<u8> = Some(3);\n    self.go();\n}";
+        let p = LIGHT_PALETTE;
+        let k = styled("rs", src, false);
+        let has = |t: &str, hex: u32, italic: bool| {
+            assert!(k.contains(&(t.into(), hex, italic)), "missing {t} in {k:?}");
+        };
+        // 修饰词玫红、声明词青色斜体、函数绿、字符串黄、注释灰斜体、类型青、内置类型青斜体、数字紫
+        has("pub", p.keyword, false);
+        has("fn", p.storage, true);
+        has("let", p.storage, true);
+        has("main", p.function, false);
+        has("println!", p.function, false);
+        has("\"hi\"", p.string, false);
+        has("// x", p.comment, true);
+        has("Option", p.ty, false);
+        has("u32", p.ty, true);
+        has("3", p.number, false);
+        has("self", p.variable_special, true);
+        // 深色同一角色换深色色值
+        let d = styled("rs", src, true);
+        assert!(d.contains(&("fn".into(), DARK_PALETTE.storage, true)), "{d:?}");
+        assert!(d.contains(&("main".into(), DARK_PALETTE.function, false)), "{d:?}");
     }
 
     #[test]
@@ -230,27 +248,95 @@ mod tests {
         assert!(k.contains(&("read".into(), LIGHT_PALETTE.function)));
         assert!(k.contains(&("'输入 IP: '".into(), LIGHT_PALETTE.string)));
         assert!(k.contains(&("ss".into(), LIGHT_PALETTE.function)));
-        assert!(k.contains(&("$agent_ip".into(), LIGHT_PALETTE.ty)));
+        assert!(k.contains(&("$agent_ip".into(), LIGHT_PALETTE.parameter)), "{k:?}");
+    }
+
+    #[test]
+    fn js_python_operators_parameters_and_punctuation() {
+        let p = LIGHT_PALETTE;
+        let js = styled("ts", "const f = (a: string) => a + 1;\nclass A extends B {}", false);
+        assert!(js.contains(&("const".into(), p.storage, true)), "{js:?}");
+        assert!(js.contains(&("class".into(), p.storage, true)), "{js:?}");
+        assert!(js.contains(&("=".into(), p.operator, false)), "{js:?}");
+        assert!(js.contains(&("a".into(), p.parameter, true)), "{js:?}");
+        assert!(js.contains(&(";".into(), p.punctuation, false)), "{js:?}");
+        let py = styled("py", "def go(self, x=1):\n    return None", false);
+        assert!(py.contains(&("def".into(), p.storage, true)), "{py:?}");
+        assert!(py.contains(&("go".into(), p.function, false)), "{py:?}");
+        assert!(py.contains(&("return".into(), p.keyword, false)), "{py:?}");
+        assert!(py.contains(&("None".into(), p.literal, false)), "{py:?}");
     }
 
     #[test]
     fn html_and_json_and_yaml_highlight_accurately() {
-        let h = tokens("html", "<a href=\"x\">t</a>");
-        assert_eq!(h[0], ("a".into(), LIGHT_PALETTE.tag));
-        assert_eq!(h[1], ("href".into(), LIGHT_PALETTE.attr));
-        assert_eq!(h[2], ("\"x\"".into(), LIGHT_PALETTE.string));
+        let p = LIGHT_PALETTE;
+        let h = styled("html", "<a href=\"x\">t</a>", false);
+        assert!(h.contains(&("a".into(), p.tag, false)), "{h:?}");
+        assert!(h.contains(&("href".into(), p.attr, true)), "{h:?}");
+        assert!(h.contains(&("\"x\"".into(), p.string, false)), "{h:?}");
 
         let j = tokens("json", "{\"name\": \"ok\", \"count\": 42, \"ok\": true}");
-        assert_eq!(j[0], ("\"name\"".into(), LIGHT_PALETTE.attr));
-        assert_eq!(j[1], ("\"ok\"".into(), LIGHT_PALETTE.string));
-        assert_eq!(j[3], ("42".into(), LIGHT_PALETTE.number));
-        assert_eq!(j[5], ("true".into(), LIGHT_PALETTE.literal));
+        assert!(j.contains(&("\"name\"".into(), p.property)), "{j:?}");
+        assert!(j.contains(&("\"ok\"".into(), p.string)), "{j:?}");
+        assert!(j.contains(&("42".into(), p.number)), "{j:?}");
+        assert!(j.contains(&("true".into(), p.literal)), "{j:?}");
 
         let y = tokens("yaml", "title: \"Demo\"\nport: 8080\nenabled: true\n");
-        assert_eq!(y[0], ("title".into(), LIGHT_PALETTE.attr));
-        assert_eq!(y[1], ("\"Demo\"".into(), LIGHT_PALETTE.string));
-        assert_eq!(y[3], ("8080".into(), LIGHT_PALETTE.number));
-        assert_eq!(y[5], ("true".into(), LIGHT_PALETTE.literal));
+        assert!(y.contains(&("title".into(), p.property)), "{y:?}");
+        assert!(y.contains(&("\"Demo\"".into(), p.string)), "{y:?}");
+        assert!(y.contains(&("8080".into(), p.number)), "{y:?}");
+        assert!(y.contains(&("true".into(), p.literal)), "{y:?}");
+    }
+
+    #[test]
+    fn markdown_lists_color_only_the_bullet_and_hex_prefix_is_numeric() {
+        let p = LIGHT_PALETTE;
+        let md = styled("markdown", "- item with words\n> lazy\n", false);
+        assert!(md.contains(&("-".into(), p.keyword, false)), "{md:?}");
+        assert!(
+            !md.iter().any(|(t, _, _)| t.contains("words") || t.contains("lazy")),
+            "list body text must stay uncolored: {md:?}"
+        );
+        let py = styled("python", "x = 0x1F\n", false);
+        assert!(py.iter().all(|(t, hex, _)| !t.contains("0x") || *hex == p.number), "{py:?}");
+    }
+
+    #[test]
+    fn source_mode_resolves_fine_grained_names_from_palette() {
+        for dark in [false, true] {
+            let pal = palette(dark);
+            let storage = palette::semantic_highlight_style("keyword.storage", dark).unwrap();
+            assert_eq!(storage.color, Some(Hsla::from(rgb(pal.storage))));
+            assert_eq!(storage.font_style, Some(FontStyle::Italic));
+            let param = palette::semantic_highlight_style("variable.parameter", dark).unwrap();
+            assert_eq!(param.color, Some(Hsla::from(rgb(pal.parameter))));
+            // 成员访问 / 普通变量不着色，交回正文色
+            assert!(palette::semantic_highlight_style("variable.member", dark).is_none());
+        }
+        // Markdown 源码里的 mermaid 围栏也会拼入内置词法高亮
+        let doc = "# T\n\n```mermaid\nflowchart LR\n  A --> B\n```\n";
+        let parsed = engine::parse_markdown_source(doc);
+        let cache = engine::FencedBlockCache::default();
+        let merged = engine::splice_fenced_code_highlights(
+            parsed.highlights,
+            &parsed.fenced_blocks,
+            doc,
+            &cache,
+        );
+        assert!(merged.iter().any(|(r, n)| &doc[r.clone()] == "flowchart" && *n == "keyword.storage"));
+        assert!(merged.iter().any(|(r, n)| &doc[r.clone()] == "-->" && *n == "operator"));
+    }
+
+    #[test]
+    fn mermaid_highlights_without_loading_syntax_set() {
+        let pool = engine::EnginePool::new();
+        let src = "flowchart LR\n  A[Start] --> B\n";
+        let parsed = engine::parse_language_with(&pool, "mermaid", src);
+        assert!(!pool.is_loaded(), "mermaid must not load SyntaxSet");
+        assert!(parsed.iter().any(|(r, n)| &src[r.clone()] == "-->" && *n == "operator"));
+        let k = tokens("mmd", src);
+        assert!(k.contains(&("flowchart".into(), LIGHT_PALETTE.storage)), "{k:?}");
+        assert!(k.contains(&("Start".into(), LIGHT_PALETTE.string)), "{k:?}");
     }
 
     #[test]
@@ -261,7 +347,7 @@ mod tests {
         assert!(html.contains("&lt;"));
         assert!(html.contains("&amp;&amp;"));
         assert!(html.contains("&gt;"));
-        assert!(html.contains("color:#b2565c"));
+        assert!(html.contains(&format!("color:#{:06x}", LIGHT_PALETTE.operator)));
         assert!(html.contains("font-style:italic"));
     }
 

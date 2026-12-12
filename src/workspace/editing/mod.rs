@@ -665,6 +665,7 @@ impl MarkdownWorkspace {
         if self.mode == next {
             return;
         }
+        self.close_whiteboard_editor_if_open(window, cx);
         self.close_anchored_overlays();
         self.cancel_smooth_scroll();
         let was_wysiwyg = self.mode == EditorViewMode::Wysiwyg;

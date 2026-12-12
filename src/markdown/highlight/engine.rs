@@ -22,7 +22,7 @@ use syntect::util::LinesWithEndings;
 
 use super::palette::{
     LINE_KIND_CODE, LINE_KIND_H1, LINE_KIND_H2, LINE_KIND_NORMAL, is_current_dark,
-    markdown_line_band_color, markdown_source_style,
+    markdown_line_band_color, markdown_source_style, semantic_highlight_style,
 };
 
 /// 语法引擎空闲释放阈值（秒）：静置阅读命中结果缓存时自动释放 `SyntaxSet`，避免长期占住数十至百 MB 堆内存。
@@ -246,6 +246,10 @@ pub(super) fn canonical_lang(raw: &str) -> Cow<'_, str> {
     }
 }
 
+fn is_mermaid_lang(lang: &str) -> bool {
+    canonical_lang(lang) == "mermaid"
+}
+
 pub(super) fn is_plain_lang(lang: &str) -> bool {
     let canon = canonical_lang(lang);
     canon.is_empty() || canon == "text"
@@ -294,6 +298,10 @@ pub(super) fn parse_language_with(
 ) -> SemanticHighlights {
     if text.is_empty() || is_plain_lang(language) {
         return Vec::new();
+    }
+    // Mermaid 走内置轻量词法（syntect 语法包里没有它），也不必为此加载 SyntaxSet
+    if is_mermaid_lang(language) {
+        return super::mermaid::parse(text);
     }
     let syntaxes = pool.acquire();
     let Some(syntax) = find_syntax(&syntaxes, language) else {
@@ -395,7 +403,8 @@ fn semantic_name(scope: Scope) -> Option<&'static str> {
         "string.regex"
     } else if is("string") {
         "string"
-    } else if is("constant.numeric") {
+    } else if is("constant.numeric") || is("punctuation.definition.numeric") {
+        // `0x1F` 的 `0x` 前缀与数字同色
         "number"
     } else if is("constant.language.boolean") {
         "boolean"
@@ -403,13 +412,16 @@ fn semantic_name(scope: Scope) -> Option<&'static str> {
         "constant"
     } else if is("keyword.operator") {
         "operator"
-    } else if is("keyword.control.import") || is("meta.preprocessor") {
+    } else if is("keyword.control.import") {
         "preproc"
+    } else if is("keyword.declaration") {
+        // 部分语法把 `fn` / `struct` / `def` 写成 keyword.declaration.*，与 storage.type 声明词同色
+        "keyword.storage"
     } else if is("keyword") || is("storage.modifier") {
         "keyword"
     } else if is("storage.type") {
-        // 明确的类型原语（如 Rust `storage.type.numeric.rust` / `storage.type.primitive`、C/Java/Go 内置类型）归为 `type`；
-        // 其余声明词（`fn` / `let` / `var` / `const` / `struct` / `class` / `enum` / `trait` / `impl` 等）归为 `keyword`
+        // 明确的类型原语（如 Rust `storage.type.numeric.rust` / `storage.type.primitive`、C/Java/Go 内置类型）归为内置类型；
+        // 其余声明词（`fn` / `let` / `var` / `const` / `struct` / `class` / `enum` / `trait` / `impl` 等）归为声明词
         let rest = scope.strip_prefix("storage.type.").unwrap_or("");
         if rest.split('.').any(|seg| {
             matches!(
@@ -417,10 +429,12 @@ fn semantic_name(scope: Scope) -> Option<&'static str> {
                 "numeric" | "primitive" | "builtin" | "built-in" | "core" | "string" | "boolean"
             )
         }) {
-            "type"
+            "type.builtin"
         } else {
-            "keyword"
+            "keyword.storage"
         }
+    } else if is("support.type.primitive") || is("support.type.builtin") {
+        "type.builtin"
     } else if is("entity.name.function")
         || is("support.function")
         || is("support.macro")
@@ -456,18 +470,22 @@ fn semantic_name(scope: Scope) -> Option<&'static str> {
         "title"
     } else if is("variable.language") {
         "variable.special"
+    } else if is("variable.parameter") {
+        "variable.parameter"
     } else if is("variable.other.member")
         || is("variable.other.property")
         || is("support.variable.property")
-        || is("meta.mapping.key")
     {
-        "property"
+        // 成员访问（`cfg.name`、`this.cache`）保持正文色，只有键 / 属性名定义才着色
+        "variable.member"
     } else if (is("variable.other.readwrite")
         || is("variable.other.normal")
+        || is("variable.other.special")
+        || is("variable.other.positional")
         || is("punctuation.definition.variable"))
         && (scope.ends_with(".shell") || scope.ends_with(".bash"))
     {
-        "type"
+        "variable.shell"
     } else if is("variable") {
         "variable"
     } else if is("markup.bold") {
@@ -478,7 +496,8 @@ fn semantic_name(scope: Scope) -> Option<&'static str> {
         "link_uri"
     } else if is("markup.raw") {
         "text.literal"
-    } else if is("markup.list") {
+    } else if is("punctuation.definition.list_item") {
+        // 只给列表符号上色；`markup.list` 覆盖整条列表项（含懒续行），不能整段染色
         "punctuation.list_marker"
     } else if is("punctuation.section") || is("punctuation.definition.block") {
         "punctuation.bracket"
@@ -516,6 +535,7 @@ fn resolve_styles(
             runs.push((cursor..start, HighlightStyle::default()));
         }
         let style = markdown_source_style(name, dark)
+            .or_else(|| semantic_highlight_style(name, dark))
             .or_else(|| resolver.style(name))
             .unwrap_or_default();
         runs.push((start..end, style));
@@ -1212,7 +1232,7 @@ pub(super) fn parse_markdown_source(text: &str) -> ParsedMarkdownSource {
 }
 
 /// 每个围栏代码块的 `syntect` 结果，按 (语言, 块内容) 的哈希记下，区间相对块起点。
-type FencedBlockCache = Arc<Mutex<HashMap<(u64, u64), Arc<SemanticHighlights>>>>;
+pub(super) type FencedBlockCache = Arc<Mutex<HashMap<(u64, u64), Arc<SemanticHighlights>>>>;
 
 /// 仅对 Markdown 文档内部的非纯文本围栏代码块调用 `syntect` 精准上色，
 /// 外部标题/粗体/行内代码/链接等始终保留专属 `md.*` 高亮不被 TextMate 降级覆盖。
@@ -1220,7 +1240,7 @@ type FencedBlockCache = Arc<Mutex<HashMap<(u64, u64), Arc<SemanticHighlights>>>>
 /// 内容没变的代码块直接复用 `cache` 里上次的结果：打一个字只重新上色正在改的那一块，
 /// 不再每次把全篇几百个代码块都过一遍 `syntect`（大文档里那要好几个核跑满）。
 /// 全部命中缓存时连 `SyntaxSet` 都不取，引擎照常空闲释放。
-fn splice_fenced_code_highlights(
+pub(super) fn splice_fenced_code_highlights(
     base: SemanticHighlights,
     fenced_blocks: &[(String, Range<usize>)],
     text: &str,
@@ -1241,6 +1261,7 @@ fn splice_fenced_code_highlights(
         let key = hash_source_key(lang, slice);
         let spans = match current.get(&key).or_else(|| previous.get(&key)) {
             Some(hit) => Arc::clone(hit),
+            None if is_mermaid_lang(lang) => Arc::new(super::mermaid::parse(slice)),
             None => {
                 let set = syntaxes.get_or_insert_with(|| global_engine().acquire());
                 let Some(syntax) = find_syntax(set, lang) else {
@@ -1486,10 +1507,11 @@ impl InputHighlighter for ReleasableSyntectHighlighter {
             return;
         }
 
-        // 非 Markdown 语言：仅当引擎已热加载且为小文档增量打字时同步重解析
-        if edit.is_some()
-            && text_str.len() <= SYNC_PARSE_MAX_BYTES
-            && global_engine().is_loaded()
+        // 非 Markdown 语言：仅当引擎已热加载且为小文档增量打字时同步重解析；
+        // Mermaid 走内置轻量词法，不依赖引擎，小文档始终同步解析（首帧即有颜色）
+        if text_str.len() <= SYNC_PARSE_MAX_BYTES
+            && (is_mermaid_lang(self.language.as_ref())
+                || (edit.is_some() && global_engine().is_loaded()))
         {
             self.parse_task = None;
             let parsed = Arc::new(parse_language(self.language.as_ref(), &text_str));
@@ -1550,7 +1572,7 @@ impl InputHighlighter for ReleasableSyntectHighlighter {
 }
 
 /// 构造供 `EditorState::set_highlighter_factory` 使用的高亮工厂（工厂创建期零 `SyntaxSet` 初始化）。
-#[cfg(test)]
+/// Mermaid 卡片源码编辑器用它取得与代码块同源的配色。
 pub fn input_highlighter_factory() -> InputHighlighterFactory {
     Rc::new(|language| {
         (!is_plain_lang(language))

@@ -171,11 +171,19 @@ impl MarkdownWorkspace {
             ed
         });
 
+        // Mermaid 源码用轻量代码编辑器（无行号 / 折叠 / 缩进参考线 / 内置查找），套用与代码块同源的 Mermaid 高亮；
+        // 高度由卡片按行数给出，和代码块一样随内容自适应
         let mermaid_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(3, 22)
+            let mut ed = EditorState::new(window, cx)
+                .language("mermaid")
+                .line_number(false)
+                .folding(false)
+                .indent_guides(false)
                 .soft_wrap(false)
-                .placeholder("flowchart LR\n  A --> B")
+                .searchable(false)
+                .placeholder("flowchart LR\n  A --> B");
+            ed.set_highlighter_factory(crate::markdown::highlight::input_highlighter_factory(), cx);
+            ed
         });
         let video_source_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -751,13 +759,21 @@ impl MarkdownWorkspace {
             last_math_preview: RefCell::default(),
             last_mermaid_preview: RefCell::default(),
             mermaid_avail_w: Rc::default(),
+            last_whiteboard_preview: RefCell::default(),
+            whiteboard_avail_w: Rc::default(),
+            whiteboard_src_keys: RefCell::default(),
+            wb_image_scenes: RefCell::default(),
             image_viewer: None,
+            whiteboard_editor: None,
+            whiteboard_leaving: None,
+            whiteboard_upload_tabs: HashMap::new(),
             image_viewer_flush_frames: 0,
+            immersive: None,
+            more_menu_open: false,
             workspace_root_bounds: Rc::default(),
             editor_panel_bounds: Rc::default(),
             editor_area_bounds: Rc::default(),
-            mermaid_view: Rc::default(),
-            mermaid_pan: Rc::default(),
+            body_area_bounds: Rc::default(),
             last_recovery_rev: None,
             last_activation_rescan: Cell::new(None),
             source: SourceModeState::default(),
@@ -773,7 +789,7 @@ impl MarkdownWorkspace {
             block_drag: None,
             block_motion: RefCell::new(Default::default()),
             pending_scroll_leaf: None,
-            scroll_tween: motion::Tween::new(0.0, motion::SCROLL_DURATION),
+            scroll_tween: motion::Spring::new(0.0, motion::SPRING_SCROLL).with_rest(motion::PIXEL_REST),
             scroll_anim_target: None,
             last_anim_scroll_y: None,
             editing_mermaid_id: None,
@@ -808,13 +824,14 @@ impl MarkdownWorkspace {
             replace_input,
             emoji_search_input,
             zoom: ZoomState::default(),
-            sidebar_tween: motion::Tween::new(sidebar_initial_w, motion::SIDEBAR_DURATION),
+            sidebar_tween: motion::Spring::new(sidebar_initial_w, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),
             sidebar_resizing: false,
             shortcuts_open: false,
-            shortcuts_tween: motion::Tween::new(0.0, motion::SIDEBAR_DURATION),
+            more_page_width_open: false,
+            shortcuts_tween: motion::Spring::new(0.0, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),
             shortcuts_filter_input,
             shortcuts_scroll: ScrollHandle::new(),
-            format_bar_tween: motion::Tween::new(format_bar_initial_h, motion::VIEW_DURATION),
+            format_bar_tween: motion::Spring::new(format_bar_initial_h, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),
             view_anim_epoch: 1,
             sidebar_tab_anim_epoch: 1,
             status_notice,

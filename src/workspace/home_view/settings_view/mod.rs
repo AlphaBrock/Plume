@@ -24,6 +24,7 @@ use crate::{platform, storage};
 use crate::ui::i18n::Locale;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::{MenuEntry, menu_key};
+use crate::workspace::chrome::more_menu::page_width_label;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{SettingsPage, action_button, lucide_icon};
 
@@ -490,6 +491,33 @@ impl MarkdownWorkspace {
             )
             .into_any_element();
 
+        let page_width_key = menu_key("settings-dd-page-width", 0);
+        let page_width_control = self
+            .menu_trigger(
+                page_width_key,
+                settings_dropdown_trigger(
+                    "set-page-width-dropdown",
+                    page_width_label(locale, self.prefs.page_width),
+                    self.app_menu_key() == Some(page_width_key),
+                    pal,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let loc = Self::locale(cx);
+                    let cur = this.prefs.page_width;
+                    let entries = storage::PageWidth::ALL
+                        .into_iter()
+                        .map(|w| {
+                            MenuEntry::item(page_width_label(loc, w), move |this, _, cx| {
+                                this.set_page_width(w, cx);
+                            })
+                            .checked(cur == w)
+                        })
+                        .collect();
+                    this.toggle_trigger_menu(page_width_key, Anchor::TopRight, entries, cx);
+                })),
+            )
+            .into_any_element();
+
         // ---- 显示：字号、页宽、格式工具栏、块源码 ----
         let display_group = settings_group(
             locale.text("settings_group_display"),
@@ -501,17 +529,9 @@ impl MarkdownWorkspace {
                     pal,
                 ),
                 settings_row(
-                    locale.text("reader_wide_paper").to_string(),
-                    Some(locale.text("settings_wide_paper_desc").to_string()),
-                    Switch::new("set-wide-paper")
-                        .small()
-                        .checked(self.prefs.wide_paper)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            this.prefs.wide_paper = *checked;
-                            storage::save_prefs(&this.prefs);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
+                    locale.text("page_width").to_string(),
+                    Some(locale.text("settings_page_width_desc").to_string()),
+                    page_width_control,
                     pal,
                 ),
                 settings_row(
@@ -845,6 +865,143 @@ impl MarkdownWorkspace {
             card_shadow,
         );
 
+        let wb_installed = crate::whiteboard::platform::is_hand_font_installed();
+        let wb_size_text = crate::whiteboard::platform::hand_font_file_size()
+            .map(|b| format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "—".to_string());
+        let wb_font_desc = if let Some(err) = &self.home.wb_font_error {
+            let reason = err.display(locale);
+            if self.home.wb_font_download_failed {
+                locale.format("settings_wb_hand_font_download_failed", "reason", &reason)
+            } else {
+                reason
+            }
+        } else if wb_installed {
+            locale.format("settings_wb_hand_font_installed", "size", &wb_size_text)
+        } else {
+            locale.text("settings_wb_hand_font_missing").to_string()
+        };
+        let wb_downloading = self.home.wb_font_downloading;
+        let wb_download_failed = self.home.wb_font_download_failed;
+        let wb_dl_label = if wb_downloading {
+            locale.format("settings_wb_hand_font_downloading", "pct", &self.home.wb_font_download_pct)
+        } else {
+            locale.text("settings_wb_hand_font_download").to_string()
+        };
+        let wb_font_controls: AnyElement = if wb_installed {
+            h_flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    action_button("set-wb-font-open-dir")
+                        .outline()
+                        .label(locale.text("settings_wb_hand_font_open_dir"))
+                        .on_click(cx.listener(|_, _, _, _| {
+                            if let Some(dir) = crate::whiteboard::platform::hand_font_dir() {
+                                let _ = std::fs::create_dir_all(&dir);
+                                #[cfg(windows)]
+                                platform::open_folder_in_explorer(&dir);
+                            }
+                        })),
+                )
+                .child(
+                    action_button("set-wb-font-remove")
+                        .outline()
+                        .label(locale.text("settings_wb_hand_font_remove"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            match crate::whiteboard::platform::remove_hand_font() {
+                                Ok(()) => {
+                                    crate::media::whiteboard_engine::clear_memory_caches();
+                                    this.last_whiteboard_preview.borrow_mut().clear();
+                                    this.home.wb_font_error = None;
+                                    this.home.wb_font_download_failed = false;
+                                    window.push_notification(
+                                        Notification::success(
+                                            Self::locale(cx).text("settings_wb_hand_font_removed_notice"),
+                                        ),
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    this.home.wb_font_error = Some(err);
+                                    this.home.wb_font_download_failed = false;
+                                }
+                            }
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        } else {
+            let dl_btn = action_button("set-wb-font-download")
+                .disabled(wb_downloading)
+                .label(wb_dl_label)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.start_download_whiteboard_hand_font(window, cx);
+                }));
+            let dl_btn = if wb_download_failed {
+                dl_btn.outline()
+            } else {
+                dl_btn.primary()
+            };
+            let import_btn = action_button("set-wb-font-import")
+                .disabled(wb_downloading)
+                .label(locale.text("settings_wb_hand_font_import"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.import_local_whiteboard_hand_font(window, cx);
+                }));
+            let import_btn = if wb_download_failed {
+                import_btn.primary()
+            } else {
+                import_btn.outline()
+            };
+            h_flex()
+                .items_center()
+                .gap(px(8.))
+                .child(dl_btn)
+                .when(wb_downloading, |row| {
+                    row.child(
+                        action_button("set-wb-font-cancel")
+                            .outline()
+                            .label(locale.text("cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(flag) = &this.home.wb_font_cancel {
+                                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(!wb_downloading, |row| row.child(import_btn))
+                .into_any_element()
+        };
+        let wb_storage_desc = if self.is_picgo_upload_enabled() {
+            locale.text("settings_wb_storage_desc_picgo")
+        } else {
+            locale.text("settings_wb_storage_desc_inline")
+        };
+        let whiteboard_group = v_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(settings_group(
+                locale.text("settings_wb_section"),
+                vec![settings_row(
+                    locale.text("settings_wb_hand_font").to_string(),
+                    Some(wb_font_desc),
+                    wb_font_controls,
+                    pal,
+                )],
+                pal,
+                card_shadow,
+            ))
+            .child(
+                div()
+                    .px(px(4.))
+                    .text_size(px(12.))
+                    .text_color(pal.text_muted)
+                    .child(wb_storage_desc),
+            )
+            .into_any_element();
+
         v_flex()
             .w_full()
             .gap(px(20.))
@@ -852,7 +1009,129 @@ impl MarkdownWorkspace {
             .child(editing_group)
             .child(source_group)
             .child(writing_group)
+            .child(whiteboard_group)
             .into_any_element()
+    }
+
+    fn start_download_whiteboard_hand_font(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home.wb_font_downloading {
+            return;
+        }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.home.wb_font_downloading = true;
+        self.home.wb_font_download_pct = 0;
+        self.home.wb_font_cancel = Some(cancel.clone());
+        self.home.wb_font_error = None;
+        self.home.wb_font_download_failed = false;
+        cx.notify();
+
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<u8>();
+        cx.spawn_in(window, async move |this, cx| {
+            use futures::StreamExt as _;
+            while let Some(pct) = rx.next().await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.home.wb_font_download_pct != pct {
+                        this.home.wb_font_download_pct = pct;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let mut last_pct = 0u8;
+                    crate::whiteboard::platform::download_hand_font_with_progress(
+                        cancel,
+                        move |done, total| {
+                            let pct = total
+                                .filter(|&t| t > 0)
+                                .map_or(0, |t| ((done.saturating_mul(100)) / t).min(99) as u8);
+                            if pct != last_pct {
+                                last_pct = pct;
+                                let _ = tx.unbounded_send(pct);
+                            }
+                        },
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.home.wb_font_downloading = false;
+                this.home.wb_font_cancel = None;
+                match res {
+                    Ok(_) => {
+                        this.home.wb_font_download_pct = 100;
+                        this.home.wb_font_error = None;
+                        this.home.wb_font_download_failed = false;
+                        crate::media::whiteboard_engine::clear_memory_caches();
+                        this.last_whiteboard_preview.borrow_mut().clear();
+                        window.push_notification(
+                            Notification::success(
+                                Self::locale(cx).text("settings_wb_hand_font_installed_notice"),
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(crate::whiteboard::WbError::FontDownloadCancelled) => {
+                        this.home.wb_font_error = None;
+                        this.home.wb_font_download_failed = false;
+                    }
+                    Err(err) => {
+                        this.home.wb_font_error = Some(err);
+                        this.home.wb_font_download_failed = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn import_local_whiteboard_hand_font(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = Self::locale(cx).text("settings_wb_hand_font_import");
+        let dialog = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let res = cx
+                .background_spawn(async move {
+                    crate::whiteboard::platform::install_hand_font_from_path(&path)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(_) => {
+                        this.home.wb_font_error = None;
+                        this.home.wb_font_download_failed = false;
+                        crate::media::whiteboard_engine::clear_memory_caches();
+                        this.last_whiteboard_preview.borrow_mut().clear();
+                        window.push_notification(
+                            Notification::success(
+                                Self::locale(cx).text("settings_wb_hand_font_installed_notice"),
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.home.wb_font_error = Some(err);
+                        this.home.wb_font_download_failed = false;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_settings_shortcuts(

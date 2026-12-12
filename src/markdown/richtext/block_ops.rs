@@ -11,6 +11,17 @@ use crate::markdown::richtext::text_util::html_attr_escape;
 use crate::markdown::style::AlertKind;
 use crate::markdown::TableAlign;
 
+/// 白板图床上传完成后的收尾结果（见 [`RichDoc::finish_whiteboard_upload`]）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhiteboardUploadFinish {
+    /// 内联白板块已整块替换为图片段落
+    Replaced,
+    /// 原图片所在段落保留，仅更新了其 URL，并移除了内联白板块
+    ImageUpdated,
+    /// 内联块已不存在或内容已变，未做任何修改
+    Superseded,
+}
+
 /// 记录某段有序列表在结构变更前的起始编号与书写风格（供变更后自动重编号）
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OrderedRunInfo {
@@ -786,6 +797,175 @@ impl RichDoc {
                 code: "flowchart LR\n    A[Start] --> B{Ready?}\n    B -->|Yes| C[Ship]\n    B -->|No| D[Polish]".into(),
             },
         )
+    }
+
+    pub fn insert_whiteboard_block(&mut self, index: usize, code: String) -> usize {
+        let id = self.alloc_id();
+        self.insert_block_at_or_after(
+            index,
+            RichBlock::CodeBlock {
+                id,
+                lang: "excalidraw".into(),
+                code,
+            },
+        )
+    }
+
+    /// 在文档末尾追加一个白板代码块并记入单条撤销记录，返回其下标。
+    pub fn append_whiteboard_block(&mut self, code: String) -> usize {
+        self.push_undo();
+        let id = self.alloc_id();
+        self.blocks.push(RichBlock::CodeBlock {
+            id,
+            lang: "excalidraw".into(),
+            code,
+        });
+        self.dirty = true;
+        self.bump_revision();
+        self.blocks.len() - 1
+    }
+
+    /// 按块 ID 在其后插入白板代码块；若 `after_block_id` 缺失或已不存在，追加到文末并返回 `(下标, 是否触发兜底)`。
+    pub fn insert_whiteboard_block_after_id(
+        &mut self,
+        after_block_id: Option<u64>,
+        code: String,
+    ) -> (usize, bool) {
+        if let Some(target_id) = after_block_id {
+            if let Some(pos) = self.blocks.iter().position(|b| b.id() == target_id) {
+                return (self.insert_whiteboard_block(pos, code), false);
+            }
+            return (self.append_whiteboard_block(code), true);
+        }
+        (self.append_whiteboard_block(code), false)
+    }
+
+    /// 确保第 `index` 块之后存在一个可编辑段落（用于插入不可文本编辑的白板卡片后安全落光标）。
+    /// 不额外增加撤销栈条目，返回该后续段落下标。
+    pub fn ensure_paragraph_after(&mut self, index: usize) -> usize {
+        let next = index + 1;
+        if let Some(block) = self.blocks.get(next)
+            && !block.is_card_block()
+            && block.rich_text().is_some()
+        {
+            return next;
+        }
+        let id = self.alloc_id();
+        let insert_at = next.min(self.blocks.len());
+        self.blocks.insert(
+            insert_at,
+            RichBlock::Paragraph {
+                id,
+                content: RichText::default(),
+            },
+        );
+        self.bump_revision();
+        insert_at
+    }
+
+    /// 按「块 ID + 原 URL」精确定位图片（不依赖易漂移的序号），返回 `(块下标, 图片序号, 原 alt)`。
+    fn find_image_by_block_and_url(&self, block_id: u64, url: &str) -> Option<(usize, usize, String)> {
+        let pos = self.blocks.iter().position(|b| b.id() == block_id)?;
+        let rt = self.blocks[pos].rich_text()?;
+        (0..).map_while(|ordinal| rt.image_by_piece(ordinal).map(|img| (ordinal, img))).find_map(
+            |(ordinal, (alt, img_url))| (img_url == url).then(|| (pos, ordinal, alt.to_string())),
+        )
+    }
+
+    /// 一次性更新指定代码块内容并记入单条撤销记录（用于白板会话完成写回）。
+    pub fn update_code_block_by_id(&mut self, target_id: u64, new_code: String) -> bool {
+        let Some(pos) = self
+            .blocks
+            .iter()
+            .position(|b| matches!(b, RichBlock::CodeBlock { id, .. } if *id == target_id))
+        else {
+            return false;
+        };
+        if let RichBlock::CodeBlock { code, .. } = &self.blocks[pos]
+            && *code == new_code
+        {
+            return true;
+        }
+        self.push_undo();
+        if let RichBlock::CodeBlock { code, .. } = &mut self.blocks[pos] {
+            *code = new_code;
+        }
+        self.dirty = true;
+        self.bump_revision();
+        true
+    }
+
+    /// 图床上传成功后，把先行写入的内联白板块换成图片链接（单条撤销记录）：
+    /// - 内联块已被删除，或上传期间内容又被改过 → 保持原样，返回 `Superseded`；
+    /// - 指定的原图片（块 ID + 原 URL）仍在（它所在段落还有其它内容）→ 就地更新其 URL 并移除内联块；
+    /// - 否则 → 把内联块整块替换为图片段落。
+    pub fn finish_whiteboard_upload(
+        &mut self,
+        pending_id: u64,
+        expected_code: &str,
+        original_image: Option<(u64, &str)>,
+        alt: &str,
+        url: &str,
+    ) -> WhiteboardUploadFinish {
+        let Some(pending_pos) = self.blocks.iter().position(|b| {
+            matches!(b, RichBlock::CodeBlock { id, code, .. }
+                if *id == pending_id && code.trim() == expected_code.trim())
+        }) else {
+            return WhiteboardUploadFinish::Superseded;
+        };
+        let original = original_image
+            .and_then(|(block_id, old_url)| self.find_image_by_block_and_url(block_id, old_url));
+        self.push_undo();
+        let finish = if let Some((pos, ordinal, _)) = original {
+            if let Some(rt) = self.blocks[pos].rich_text_mut() {
+                rt.update_image(ordinal, alt.to_string(), url.to_string());
+            }
+            self.blocks.remove(pending_pos);
+            WhiteboardUploadFinish::ImageUpdated
+        } else {
+            let new_id = self.alloc_id();
+            self.blocks[pending_pos] = RichBlock::Paragraph {
+                id: new_id,
+                content: RichText::from_markdown(&format!("![{alt}]({url})")),
+            };
+            WhiteboardUploadFinish::Replaced
+        };
+        self.dirty = true;
+        self.bump_revision();
+        finish
+    }
+
+    /// 远程白板图片回落为内联块时调用：
+    /// - 若目标块是普通段落且仅包含 `old_url` 这一张图片（两侧至多有空白），则整块替换为内联白板块（1 步撤销）；
+    /// - 若段落里还有其他文字或图片，则把内联白板块插到它后面；
+    /// - 若目标块已不存在，兜底追加到文末并返回 `fallback = true`。
+    pub fn replace_standalone_image_with_whiteboard(
+        &mut self,
+        block_id: u64,
+        old_url: &str,
+        code: String,
+    ) -> (usize, bool) {
+        let Some(pos) = self.blocks.iter().position(|b| b.id() == block_id) else {
+            return (self.append_whiteboard_block(code), true);
+        };
+        let standalone = match &self.blocks[pos] {
+            RichBlock::Paragraph { content, .. } => content.is_standalone_image(old_url),
+            _ => false,
+        };
+        if standalone {
+            self.push_undo();
+            let new_id = self.alloc_id();
+            self.blocks[pos] = RichBlock::CodeBlock {
+                id: new_id,
+                lang: "excalidraw".into(),
+                code,
+            };
+            self.dirty = true;
+            self.bump_revision();
+            (pos, false)
+        } else {
+            (self.insert_whiteboard_block(pos, code), false)
+        }
     }
 
     pub fn set_heading_level(&mut self, index: usize, level: u8) {

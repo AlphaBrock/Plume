@@ -14,8 +14,8 @@ pub use media_library::{
     relocate_cached_media, write_media_bytes_to,
 };
 pub use prefs::{
-    DefaultLineEnding, ImageInsertAction, ImageUploaderKind, ThemePreference, UiScalePreference,
-    WorkspacePrefs, load_prefs, save_prefs,
+    DefaultLineEnding, ImageInsertAction, ImageUploaderKind, PageWidth, ThemePreference,
+    UiScalePreference, WorkspacePrefs, load_prefs, save_prefs,
 };
 pub use recovery::{
     RecoveryData, clear_recovery_for, latest_recovery_matching, load_recovery_for, move_recovery,

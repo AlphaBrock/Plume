@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use futures::channel::mpsc::UnboundedSender;
@@ -52,6 +52,47 @@ pub fn set_display_column(column_logical_width: f32, scale_factor: f32) {
     DISPLAY_DECODE_WIDTH.store(target, Ordering::Relaxed);
 }
 
+/// 当前界面是否为深色模式：供内嵌 Excalidraw 白板数据的 SVG 光栅化时决定是否做 Excalidraw 风格反色。
+static DARK_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_dark_mode() -> bool {
+    DARK_MODE.load(Ordering::Relaxed)
+}
+
+/// 切换浅/深色主题时刷新标记，并主动失效已缓存的内嵌白板 SVG 以便按新主题重新光栅化。
+pub fn set_dark_mode(dark: bool) {
+    let prev = DARK_MODE.swap(dark, Ordering::Relaxed);
+    if prev != dark {
+        let mut invalidated = false;
+        if let Ok(mut s) = store().lock() {
+            let to_drop: Vec<String> = s
+                .entries
+                .iter()
+                .filter_map(|(k, st)| {
+                    st.entry
+                        .image()
+                        .filter(|img| img.has_embedded_scene)
+                        .map(|_| k.clone())
+                })
+                .collect();
+            for key in to_drop {
+                if let Some(pos) = s.order.iter().position(|k| k == &key) {
+                    s.evict_at(pos);
+                } else if let Some(removed) = s.entries.remove(&key) {
+                    s.total_bytes = s.total_bytes.saturating_sub(removed.entry.byte_size());
+                    if let Some(img) = removed.entry.image() {
+                        queue_drop_image(img.render_image.clone());
+                    }
+                }
+                invalidated = true;
+            }
+        }
+        if invalidated {
+            notify_ui_refresh();
+        }
+    }
+}
+
 pub(super) fn display_decode_width() -> u32 {
     DISPLAY_DECODE_WIDTH.load(Ordering::Relaxed)
 }
@@ -67,6 +108,8 @@ pub struct CachedImage {
     /// 避免 shields.io 徽章、SVG 按钮等在未显式指定宽高时被放大两倍显示。
     pub logical_width: f32,
     pub logical_height: f32,
+    /// 该 SVG 是否内嵌了可编辑的 Excalidraw 白板场景数据（按内容检测，不依赖文件名后缀）。
+    pub has_embedded_scene: bool,
 }
 
 impl CachedImage {
@@ -815,7 +858,10 @@ pub(super) fn read_svg_browser_cache(svg_bytes: &[u8]) -> Option<CachedImage> {
         return None;
     }
     match decode_png_with_logical_size(&raw[8..], lw, lh) {
-        Ok(img) => Some(img),
+        Ok(mut img) => {
+            img.has_embedded_scene = crate::whiteboard::codec::svg_embed::has_embedded_scene(svg_bytes);
+            Some(img)
+        }
         Err(_) => {
             let _ = std::fs::remove_file(&path);
             None
@@ -871,7 +917,8 @@ pub fn upgrade_browser_svg(
     logical_w: f32,
     logical_h: f32,
 ) -> Result<(), String> {
-    let img = decode_png_with_logical_size(png_bytes, logical_w, logical_h)?;
+    let mut img = decode_png_with_logical_size(png_bytes, logical_w, logical_h)?;
+    img.has_embedded_scene = crate::whiteboard::codec::svg_embed::has_embedded_scene(svg_bytes);
     write_svg_browser_cache(svg_bytes, png_bytes, logical_w, logical_h);
     if let Ok(mut s) = store().lock()
         && s.insert_completed(cache_key.to_string(), CacheEntry::Ready(Arc::new(img)))
@@ -887,8 +934,10 @@ mod fetch;
 pub use decode::{
     decode_base64_str, decode_image_bytes, decode_png_with_logical_size, encode_base64,
     encode_rgba_to_png, rasterize_path_svg_bytes, rasterize_svg_bytes,
+    rasterize_svg_bytes_for_display,
 };
 pub use fetch::{
-    ImageLookup, cached_image_is_full, get_cached_image, is_image_loading_or_reloading,
-    load_image_full, load_image_original, lookup_image_or_load, reload_image, resolve_image_source, seed_cached_image,
+    ImageLookup, cached_image_has_embedded_scene, cached_image_is_full, get_cached_image,
+    is_image_loading_or_reloading, load_image_full, load_image_original, lookup_image_or_load,
+    read_source_bytes, reload_image, resolve_image_source, seed_cached_image,
 };

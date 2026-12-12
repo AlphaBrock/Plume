@@ -384,9 +384,9 @@ pub fn palette(cx: &App) -> Palette {
             accent,
             active_bg: nav_selected(cx),
             hover_bg: white_alpha(0.06),
-            // 代码块底色比 #191A1C 纸面略亮一档，便于在深色下区分代码块边界
-            code_bg: rgb(0x222428).into(),
-            code_header_bg: rgb(0x222428).into(),
+            // 代码块用暖灰底（与语法色板配套），比 #191A1C 纸面亮一档，深色下边界清楚
+            code_bg: rgb(crate::markdown::highlight::DARK_CODE_BG).into(),
+            code_header_bg: rgb(crate::markdown::highlight::DARK_CODE_BG).into(),
             code_border: white_alpha(0.07),
             match_bg: rgba(0xfacc1544).into(),
             active_match_bg: rgba(0xf9731688).into(),
@@ -417,10 +417,10 @@ pub fn palette(cx: &App) -> Palette {
             accent,
             active_bg: nav_selected(cx),
             hover_bg: rgb(0xf4f4f5).into(),
-            // 很浅的中性灰 + 一圈细边：比整块灰底干净，白纸上也分得清
-            code_bg: rgb(0xfafafa).into(),
-            code_header_bg: rgb(0xfafafa).into(),
-            code_border: rgb(0xe9e9ec).into(),
+            // 很浅的暖白 + 一圈细边（与语法色板配套）：比整块灰底干净，白纸上也分得清
+            code_bg: rgb(crate::markdown::highlight::LIGHT_CODE_BG).into(),
+            code_header_bg: rgb(crate::markdown::highlight::LIGHT_CODE_BG).into(),
+            code_border: rgb(0xece5e2).into(),
             match_bg: rgba(0xfef08acc).into(),
             active_match_bg: rgba(0xfb923c99).into(),
         }

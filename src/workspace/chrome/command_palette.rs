@@ -19,6 +19,7 @@ use crate::ui::i18n::Locale;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::chrome::immersive::ImmersiveKind;
 use crate::workspace::types::{CommandPaletteOverlay, EditorViewMode, PaletteAction, lucide_icon};
 
 impl MarkdownWorkspace {
@@ -210,6 +211,21 @@ impl MarkdownWorkspace {
             ),
             (
                 CommandItem::new()
+                    .label(locale.text("cmd_toggle_focus_mode"))
+                    .icon(lucide_icon("icons/maximize-2.svg"))
+                    .keywords(["focus", "zen", "distraction", "immersive", "zhuanzhu", "专注", "沉浸"])
+                    .checked(self.immersive_kind() == Some(ImmersiveKind::Focus)),
+                PaletteAction::ToggleFocusMode,
+            ),
+            (
+                CommandItem::new()
+                    .label(locale.text("cmd_scratch_board"))
+                    .icon(lucide_icon("icons/shapes.svg"))
+                    .keywords(["whiteboard", "scratch", "draft", "sketch", "draw", "excalidraw", "baiban", "caogao", "白板", "草稿", "画图"]),
+                PaletteAction::OpenScratchBoard,
+            ),
+            (
+                CommandItem::new()
                     .label(locale.text("cmd_toggle_typewriter"))
                     .icon(lucide_icon("icons/type.svg"))
                     .checked(self.prefs.typewriter_mode),
@@ -217,10 +233,24 @@ impl MarkdownWorkspace {
             ),
             (
                 CommandItem::new()
-                    .label(locale.text("cmd_toggle_wide"))
-                    .icon(lucide_icon("icons/maximize-2.svg"))
-                    .checked(self.prefs.wide_paper),
-                PaletteAction::ToggleWidePaper,
+                    .label(locale.text("cmd_page_width_standard"))
+                    .icon(lucide_icon("icons/move-horizontal.svg"))
+                    .checked(self.prefs.page_width == storage::PageWidth::Standard),
+                PaletteAction::SetPageWidth(storage::PageWidth::Standard),
+            ),
+            (
+                CommandItem::new()
+                    .label(locale.text("cmd_page_width_wide"))
+                    .icon(lucide_icon("icons/move-horizontal.svg"))
+                    .checked(self.prefs.page_width == storage::PageWidth::Wide),
+                PaletteAction::SetPageWidth(storage::PageWidth::Wide),
+            ),
+            (
+                CommandItem::new()
+                    .label(locale.text("cmd_page_width_full"))
+                    .icon(lucide_icon("icons/move-horizontal.svg"))
+                    .checked(self.prefs.page_width == storage::PageWidth::Full),
+                PaletteAction::SetPageWidth(storage::PageWidth::Full),
             ),
             (
                 CommandItem::new()
@@ -526,17 +556,20 @@ impl MarkdownWorkspace {
                 storage::save_prefs(&self.prefs);
                 cx.notify();
             }
+            PaletteAction::OpenScratchBoard => self.open_scratch_whiteboard(window, cx),
+            // 没有打开的文档时进不了专注模式，也就别从主页切走
+            PaletteAction::ToggleFocusMode if !self.tabs.is_empty() => {
+                self.show_home = false;
+                self.toggle_immersive(ImmersiveKind::Focus, window, cx);
+            }
+            PaletteAction::ToggleFocusMode => {}
             PaletteAction::ToggleTypewriter => {
                 self.prefs.typewriter_mode = !self.prefs.typewriter_mode;
                 storage::save_prefs(&self.prefs);
                 self.ensure_caret_visible();
                 cx.notify();
             }
-            PaletteAction::ToggleWidePaper => {
-                self.prefs.wide_paper = !self.prefs.wide_paper;
-                storage::save_prefs(&self.prefs);
-                cx.notify();
-            }
+            PaletteAction::SetPageWidth(w) => self.set_page_width(w, cx),
             PaletteAction::InsertCodeBlock => {
                 self.show_home = false;
                 self.insert_code_block(window, cx);

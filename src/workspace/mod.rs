@@ -300,19 +300,34 @@ pub struct MarkdownWorkspace {
     last_mermaid_preview: RefCell<HashMap<u64, mermaid_engine::MermaidDiagram>>,
     /// 各 Mermaid 卡片里图表实际可用的宽度（上一帧量出来的）：按它光栅化，图不会再被 GPU 缩放
     mermaid_avail_w: Rc<RefCell<HashMap<u64, f32>>>,
+    /// 白板阅读态卡片最近一次成图与实测可用宽度（重绘不跳高、按实测宽度清晰光栅化）
+    last_whiteboard_preview: RefCell<HashMap<u64, crate::media::whiteboard_engine::WhiteboardDiagram>>,
+    whiteboard_avail_w: Rc<RefCell<HashMap<u64, f32>>>,
+    /// 白板阅读态卡片的源码哈希缓存：`block_id -> (doc.revision, dark, font_epoch, src_key)`，避免滚动时每帧重算 JSON 哈希
+    whiteboard_src_keys: RefCell<HashMap<u64, (u64, bool, u64, u64)>>,
+    /// 白板图片（`.excalidraw.svg`）里取回的场景，按图片地址缓存
+    wb_image_scenes: RefCell<HashMap<String, editor_view::whiteboard_card::WbImageScene>>,
     /// 图片查看器（覆盖编辑区的浮层），没打开为 None
     image_viewer: Option<overlays::image_lightbox::ImageViewer>,
+    /// 沉浸式白板编辑器会话浮层（打开时按需实例化，关闭即彻底释放位图与显存）
+    whiteboard_editor: Option<ops::whiteboard_ops::ActiveWhiteboard>,
+    /// 刚收尾、正在淡出的白板编辑层
+    whiteboard_leaving: Option<ops::whiteboard_ops::LeavingWhiteboard>,
+    /// 正在后台上传图床的白板所属标签（`tab_id -> 进行中的上传数`）：这些标签不参与休眠，保证写回时块 ID 仍有效
+    whiteboard_upload_tabs: HashMap<u64, u32>,
     /// 查看器收起后还要补画的帧数（让显存及时归还）
     image_viewer_flush_frames: u8,
+    /// 沉浸式界面（专注模式等）：开着时只留编辑区，顶栏图标悬停才显示；会话状态，不进偏好
+    immersive: Option<chrome::immersive::Immersive>,
+    /// 顶栏 `…` 菜单是否开着（专注模式下开着菜单时顶栏不隐去）
+    more_menu_open: bool,
     /// 上一帧量到的工作区根节点、编辑卡片、编辑区（侧栏收起时编辑卡片能占的区域）在窗口里的位置，
     /// 图片查看器的展开 / 收起动画以它们为起止
     workspace_root_bounds: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     editor_panel_bounds: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     editor_area_bounds: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
-    /// 各 Mermaid 卡片的画布状态（缩放、视口中心、上一帧几何）；没有记录 = 显示全图
-    mermaid_view: Rc<RefCell<HashMap<u64, types::MermaidView>>>,
-    /// 正在拖动平移的 Mermaid 图
-    mermaid_pan: Rc<Cell<types::MermaidPan>>,
+    /// 顶栏以下的整块内容区（主页或文档页）：主页上打开白板草稿时编辑层铺在这里
+    body_area_bounds: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
 
     /// 上一次已写盘的文档版本（WYSIWYG 模式下 O(1) 跳过重复序列化）
     last_recovery_rev: Option<u64>,
@@ -339,7 +354,7 @@ pub struct MarkdownWorkspace {
     block_motion: RefCell<block_drag::BlockMotion>,
     /// 大纲/编辑滚动补偿与先快后慢平滑滚动缓动器。
     pending_scroll_leaf: Option<LeafAddr>,
-    scroll_tween: motion::Tween,
+    scroll_tween: motion::Spring,
     scroll_anim_target: Option<LeafAddr>,
     last_anim_scroll_y: Option<f32>,
 
@@ -349,7 +364,7 @@ pub struct MarkdownWorkspace {
     editing_html_id: Option<u64>,
     /// 记录 HTML/公式块收起态（WYSIWYG 预览）实测高度，回缩时同步补偿滚动偏移以锁定视口锚点
     collapsed_block_heights: Rc<RefCell<HashMap<u64, f32>>>,
-    mermaid_input: Entity<TextareaState>,
+    mermaid_input: Entity<EditorState>,
     /// 光标正在正文行内编辑脚注引用 `[^label]` 时绑定的目标脚注定义 `(叶子, 定义块ID, 最近同步的标签)`，
     /// 保证在正文连续一次、二次、多次更新引用值时实时同步目标脚注定义。
     editing_footnote_def: Option<(LeafAddr, u64, String)>,
@@ -401,13 +416,15 @@ pub struct MarkdownWorkspace {
     /// 编辑器等比缩放倍率、捏合累积量与右上角缩放浮条
     zoom: ZoomState,
     /// 侧边栏、右侧快捷键抽屉与格式工具栏平滑开合动效器与拖拽状态。
-    sidebar_tween: motion::Tween,
+    sidebar_tween: motion::Spring,
     sidebar_resizing: bool,
     shortcuts_open: bool,
-    shortcuts_tween: motion::Tween,
+    /// 顶栏 `…` 菜单里「页宽设置」子面板是否展开
+    more_page_width_open: bool,
+    shortcuts_tween: motion::Spring,
     shortcuts_filter_input: Entity<InputState>,
     shortcuts_scroll: ScrollHandle,
-    format_bar_tween: motion::Tween,
+    format_bar_tween: motion::Spring,
     /// 各浮层与视图切换的动效版本计数（仅在打开/切换时递增，避免输入时重复播动画）。
     view_anim_epoch: u64,
     sidebar_tab_anim_epoch: u64,
@@ -465,6 +482,7 @@ impl Render for MarkdownWorkspace {
         // 查看器先算：收起动画结束时它会把原图纹理排进释放队列，紧接着这里就能放掉
         let image_viewer = self.render_image_viewer(window, cx);
         image_cache::drain_dropped_images(window);
+        self.sync_immersive(window, cx);
         self.sync_placeholders(window, cx);
         if self.doc.dirty
             && let Some(tab) = self.tabs.get_mut(self.active_tab)
@@ -482,165 +500,196 @@ impl Render for MarkdownWorkspace {
         }
 
         let pal = theme::palette(cx);
+        // 沉浸模式（专注模式等）铺满整个窗口：不留四周间距，编辑卡片不要圆角和边框，顶栏浮在上面
+        let chrome_hidden = self.chrome_hidden();
         let gap = px(theme::GAP);
+        let body_gap = if chrome_hidden { px(0.) } else { gap };
         let target_sidebar_w = self.prefs.sidebar_width.clamp(210.0, 420.0);
         let full_sidebar_outer_w = target_sidebar_w + theme::GAP;
         let anim_outer_w = self.sidebar_tween.value().max(0.0);
         let shortcuts_outer_w = self.shortcuts_tween.value().max(0.0);
         let command_palette_overlay = self.render_command_palette_overlay(pal, anim_outer_w, cx);
         let app_menu_overlay = self.render_app_menu(pal, window, cx);
-        let shortcuts_drawer = self.render_shortcuts_drawer(pal, shortcuts_outer_w, cx);
+        let shortcuts_drawer = self
+            .render_shortcuts_drawer(pal, shortcuts_outer_w, cx)
+            .filter(|_| !self.chrome_hidden());
 
         let workspace_body: AnyElement = if self.show_home {
             self.render_home_page(pal, window, cx)
         } else {
-            let main_area: AnyElement = match self.mode {
-                EditorViewMode::SourceCode => div()
+            // 白板编辑浮层完全展开后跳过正文/源码块树与查找/缩放捕获层渲染，保留同尺寸占位与滚动/测量节点
+            // （进场淡入过程中正文还在底下透出来，不会先闪一块空白）
+            let wb_open = self.whiteboard_editor.as_ref().is_some_and(|a| a.fully_open());
+            let editor_column = if wb_open {
+                v_flex()
+                    .id("editor-drop-zone")
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .bg(pal.paper_bg)
+                    .when(!chrome_hidden, |d| {
+                        d.rounded(px(theme::PANEL_RADIUS)).border_1().border_color(pal.panel_border)
+                    })
+                    // 沉浸模式下顶栏浮在最上面：留出同样高的空白纸面，顶栏浮现时不压住正文，拖动区也不挡点击
+                    .when(chrome_hidden, |d| d.pt(px(chrome::top_bar::TOP_BAR_HEIGHT)))
+                    .child(div().flex_1().w_full().h_full().min_w_0().min_h_0())
+                    .child(measure_bounds(self.editor_panel_bounds.clone()))
+            } else {
+                let main_area: AnyElement = match self.mode {
+                    EditorViewMode::SourceCode => div()
+                        .flex_1()
+                        .w_full()
+                        .h_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .pt(px(14.))
+                        .px(px(16.))
+                        .child(
+                            Editor::new(&self.source_editor)
+                                .appearance(false)
+                                .bordered(false)
+                                .font(theme::mono_font())
+                                .text_size(px(self.font_size()))
+                                .line_height(gpui_kit::relative(1.65))
+                                .gutter_style(
+                                    GutterStyle::default()
+                                        .with_gap(px(18.))
+                                        .with_line_number_color(pal.text_dimmed.opacity(0.75))
+                                        .with_active_line_number_color(pal.text),
+                                )
+                                .size_full(),
+                        )
+                        .into_any_element(),
+
+                    EditorViewMode::Wysiwyg => self.render_wysiwyg_document(pal, window, cx),
+                };
+
+                // 在捕获阶段拦截编辑器区域内的 Ctrl+滚轮 与 触控板双指捏合缩放，
+                // 兼顾 WYSIWYG 与源码两种模式，且缩放时阻止文档跟着上下滚动。
+                let zoom_ws = cx.entity().downgrade();
+                let zoom_capture_layer = canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let ws_scroll = zoom_ws.clone();
+                        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture
+                                || !(event.modifiers.control || event.modifiers.platform)
+                                || !bounds.contains(&event.position)
+                            {
+                                return;
+                            }
+                            if window.has_active_dialog(cx) {
+                                return;
+                            }
+                            let mut handled = false;
+                            let _ = ws_scroll.update(cx, |this, cx| {
+                                if !this.show_home
+                                    && this.image_viewer.is_none()
+                                    && this.whiteboard_editor.is_none()
+                                    && this.overlay.command_palette.is_none()
+                                    && this.app_menu.is_none()
+                                {
+                                    this.handle_editor_ctrl_wheel(event, cx);
+                                    handled = true;
+                                }
+                            });
+                            if handled {
+                                cx.stop_propagation();
+                            }
+                        });
+
+                        let ws_pinch = zoom_ws.clone();
+                        window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
+                                return;
+                            }
+                            if window.has_active_dialog(cx) {
+                                return;
+                            }
+                            let mut handled = false;
+                            let _ = ws_pinch.update(cx, |this, cx| {
+                                if !this.show_home
+                                    && this.image_viewer.is_none()
+                                    && this.whiteboard_editor.is_none()
+                                    && this.overlay.command_palette.is_none()
+                                    && this.app_menu.is_none()
+                                {
+                                    this.handle_editor_pinch(event, cx);
+                                    handled = true;
+                                }
+                            });
+                            if handled {
+                                cx.stop_propagation();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0();
+
+                let zoom_hud = self.render_editor_zoom_hud(pal, cx);
+                let main_area = div()
+                    .relative()
                     .flex_1()
                     .w_full()
                     .h_full()
                     .min_w_0()
                     .min_h_0()
-                    .pt(px(14.))
-                    .px(px(16.))
-                    .child(
-                        Editor::new(&self.source_editor)
-                            .appearance(false)
-                            .bordered(false)
-                            .font(theme::mono_font())
-                            .text_size(px(self.font_size()))
-                            .line_height(gpui_kit::relative(1.65))
-                            .gutter_style(
-                                GutterStyle::default()
-                                    .with_gap(px(18.))
-                                    .with_line_number_color(pal.text_dimmed.opacity(0.75))
-                                    .with_active_line_number_color(pal.text),
-                            )
-                            .size_full(),
-                    )
-                    .into_any_element(),
+                    .flex()
+                    .flex_col()
+                    .child(main_area)
+                    .child(zoom_capture_layer)
+                    .when_some(zoom_hud, |d, hud| d.child(hud));
 
-                EditorViewMode::Wysiwyg => self.render_wysiwyg_document(pal, window, cx),
+                let fmt_h = self.format_bar_tween.value().max(0.0);
+                let show_format_bar =
+                    self.mode == EditorViewMode::Wysiwyg && !self.prefs.focus_mode && fmt_h > 0.5;
+                let find_overlay = self.render_find_overlay(pal, cx);
+
+                // 编辑主面板使用实心不透明纸面（不使用 MicaAlt），同时原生支持拖拽图片与视频文件自动缓存渲染
+                v_flex()
+                    .id("editor-drop-zone")
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .bg(pal.paper_bg)
+                    .when(!chrome_hidden, |d| {
+                        d.rounded(px(theme::PANEL_RADIUS)).border_1().border_color(pal.panel_border)
+                    })
+                    // 沉浸模式下顶栏浮在最上面：留出同样高的空白纸面，顶栏浮现时不压住正文，拖动区也不挡点击
+                    .when(chrome_hidden, |d| d.pt(px(chrome::top_bar::TOP_BAR_HEIGHT)))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_2().border_color(pal.accent)
+                    })
+                    // 标签栏在编辑器卡片顶部，全高标签 + 底部强调指示条 + 1px 分隔线（段落聚焦与专注模式下收起）
+                    .when(!self.prefs.focus_mode && !chrome_hidden, |d| d.child(self.render_tab_bar(pal, cx)))
+                    .when(show_format_bar, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .h(px(fmt_h))
+                                .overflow_hidden()
+                                .opacity((fmt_h / FORMAT_BAR_HEIGHT).clamp(0.0, 1.0))
+                                .child(self.render_format_bar(pal, cx)),
+                        )
+                    })
+                    .child(main_area)
+                    .when(!chrome_hidden, |d| d.child(self.render_status_bar(pal, cx)))
+                    .when_some(find_overlay, |d, ov| d.child(ov))
+                    .child(measure_bounds(self.editor_panel_bounds.clone()))
             };
-
-            // 在捕获阶段拦截编辑器区域内的 Ctrl+滚轮 与 触控板双指捏合缩放，
-            // 兼顾 WYSIWYG 与源码两种模式，且缩放时阻止文档跟着上下滚动。
-            let zoom_ws = cx.entity().downgrade();
-            let zoom_capture_layer = canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _| {
-                    let ws_scroll = zoom_ws.clone();
-                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Capture
-                            || !(event.modifiers.control || event.modifiers.platform)
-                            || !bounds.contains(&event.position)
-                        {
-                            return;
-                        }
-                        if window.has_active_dialog(cx) {
-                            return;
-                        }
-                        let mut handled = false;
-                        let _ = ws_scroll.update(cx, |this, cx| {
-                            if !this.show_home
-                                && this.image_viewer.is_none()
-                                && this.overlay.command_palette.is_none()
-                                && this.app_menu.is_none()
-                            {
-                                this.handle_editor_ctrl_wheel(event, cx);
-                                handled = true;
-                            }
-                        });
-                        if handled {
-                            cx.stop_propagation();
-                        }
-                    });
-
-                    let ws_pinch = zoom_ws.clone();
-                    window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
-                            return;
-                        }
-                        if window.has_active_dialog(cx) {
-                            return;
-                        }
-                        let mut handled = false;
-                        let _ = ws_pinch.update(cx, |this, cx| {
-                            if !this.show_home
-                                && this.image_viewer.is_none()
-                                && this.overlay.command_palette.is_none()
-                                && this.app_menu.is_none()
-                            {
-                                this.handle_editor_pinch(event, cx);
-                                handled = true;
-                            }
-                        });
-                        if handled {
-                            cx.stop_propagation();
-                        }
-                    });
-                },
-            )
-            .absolute()
-            .inset_0();
-
-            let zoom_hud = self.render_editor_zoom_hud(pal, cx);
-            let main_area = div()
-                .relative()
-                .flex_1()
-                .w_full()
-                .h_full()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(main_area)
-                .child(zoom_capture_layer)
-                .when_some(zoom_hud, |d, hud| d.child(hud));
-
-            let fmt_h = self.format_bar_tween.value().max(0.0);
-            let show_format_bar =
-                self.mode == EditorViewMode::Wysiwyg && !self.prefs.focus_mode && fmt_h > 0.5;
-            let find_overlay = self.render_find_overlay(pal, cx);
-
-            // 编辑主面板使用实心不透明纸面（不使用 MicaAlt），同时原生支持拖拽图片与视频文件自动缓存渲染
-            let editor_column = v_flex()
-                .id("editor-drop-zone")
-                .relative()
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .rounded(px(theme::PANEL_RADIUS))
-                .bg(pal.paper_bg)
-                .border_1()
-                .border_color(pal.panel_border)
-                .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                    style.border_2().border_color(pal.accent)
-                })
-                // 标签栏在编辑器卡片顶部，全高标签 + 底部强调指示条 + 1px 分隔线（专注模式下收起）
-                .when(!self.prefs.focus_mode, |d| d.child(self.render_tab_bar(pal, cx)))
-                .when(show_format_bar, |d| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .h(px(fmt_h))
-                            .overflow_hidden()
-                            .opacity((fmt_h / FORMAT_BAR_HEIGHT).clamp(0.0, 1.0))
-                            .child(self.render_format_bar(pal, cx)),
-                    )
-                })
-                .child(main_area)
-                .child(self.render_status_bar(pal, cx))
-                .when_some(find_overlay, |d, ov| d.child(ov))
-                .child(measure_bounds(self.editor_panel_bounds.clone()));
 
             // 侧边栏固定占 0 号槽位（收起时宽 0px），确保右侧 `editor_column` 永远保持稳定子节点索引，
             // 避免展开/隐藏瞬间切换 sibling index 导致 GPUI 重建编辑区子元素状态而闪烁。
             let sidebar_visible = anim_outer_w > 0.5;
             let sidebar_opacity = (anim_outer_w / full_sidebar_outer_w).clamp(0.0, 1.0);
-            let can_resize = self.prefs.sidebar_open && !self.sidebar_tween.is_moving();
+            let can_resize = self.prefs.sidebar_open && !self.chrome_hidden() && !self.sidebar_tween.is_moving();
 
             let sidebar_slot = h_flex()
                 .id("sidebar-slot")
@@ -705,6 +754,8 @@ impl Render for MarkdownWorkspace {
 
         self.sync_inline_video_overlay(window, cx);
 
+        let whiteboard_overlay = self.render_whiteboard_layers(window, cx);
+
         v_flex()
             .id("workspace-drop-zone")
             .relative()
@@ -714,7 +765,10 @@ impl Render for MarkdownWorkspace {
             .on_action(cx.listener(|this, _: &editing::keymap::EditorTab, window, cx| this.on_editor_tab(false, window, cx)))
             .on_action(cx.listener(|this, _: &editing::keymap::EditorShiftTab, window, cx| this.on_editor_tab(true, window, cx)))
             .on_action(cx.listener(|this, _: &InputSearch, window, cx| {
-                if window.has_active_dialog(cx) || this.image_viewer.is_some() {
+                if window.has_active_dialog(cx)
+                    || this.image_viewer.is_some()
+                    || this.whiteboard_editor.is_some()
+                {
                     return;
                 }
                 if this.show_home && !this.home.settings_open {
@@ -724,7 +778,11 @@ impl Render for MarkdownWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &InputReplace, window, cx| {
-                if window.has_active_dialog(cx) || this.show_home || this.image_viewer.is_some() {
+                if window.has_active_dialog(cx)
+                    || this.show_home
+                    || this.image_viewer.is_some()
+                    || this.whiteboard_editor.is_some()
+                {
                     return;
                 }
                 this.open_find_panel(true, window, cx);
@@ -748,6 +806,7 @@ impl Render for MarkdownWorkspace {
             }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.track_immersive_pointer(ev.position.y, cx);
                 if this.sidebar_resizing {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         let new_w = (f32::from(ev.position.x) - theme::GAP).clamp(210.0, 420.0);
@@ -776,17 +835,18 @@ impl Render for MarkdownWorkspace {
             .size_full()
             .bg(pal.canvas_bg)
             .text_color(pal.text)
-            .child(self.render_top_bar(pal, window, cx))
+            .when(!chrome_hidden, |d| d.child(self.render_top_bar(pal, window, cx)))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .px(gap)
-                    .pb(gap)
+                    .px(body_gap)
+                    .pb(body_gap)
                     .overflow_hidden()
                     .child(
                         h_flex()
+                            .relative()
                             .size_full()
                             .min_w_0()
                             .min_h_0()
@@ -805,11 +865,15 @@ impl Render for MarkdownWorkspace {
                                         ("view-switch-anim", self.view_anim_epoch),
                                     )),
                             )
-                            .when_some(shortcuts_drawer, |d, drawer| d.child(drawer)),
+                            .when_some(shortcuts_drawer, |d, drawer| d.child(drawer))
+                            .child(measure_bounds(self.body_area_bounds.clone())),
                     ),
             )
             .child(measure_bounds(self.workspace_root_bounds.clone()))
+            // 沉浸模式下顶栏浮在编辑区上方（后画才盖得住），图标悬停才浮现
+            .when(chrome_hidden, |d| d.child(self.render_top_bar(pal, window, cx)))
             .children(image_viewer)
+            .children(whiteboard_overlay)
             .when_some(command_palette_overlay, |d, ov| d.child(ov))
             .children(app_menu_overlay)
     }

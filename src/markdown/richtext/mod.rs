@@ -108,6 +108,7 @@ mod text_util;
 mod tests;
 
 pub use block::{LeafAddr, RichBlock};
+pub use block_ops::WhiteboardUploadFinish;
 pub use rich_text::RichText;
 pub use text_util::{
     clamp_str_boundary, code_lang, is_image_extension, is_video_extension,
