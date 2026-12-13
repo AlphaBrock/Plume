@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::{
     AnyElement, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
@@ -193,24 +194,45 @@ impl MarkdownWorkspace {
                 .into_any_element();
         }
 
+        enum OutlineRows {
+            Full(Arc<Vec<crate::markdown::OutlineItem>>),
+            Filtered(Vec<crate::markdown::OutlineItem>),
+        }
+        impl OutlineRows {
+            fn as_slice(&self) -> &[crate::markdown::OutlineItem] {
+                match self {
+                    Self::Full(v) => v.as_slice(),
+                    Self::Filtered(v) => v.as_slice(),
+                }
+            }
+        }
+
         let filter_q = self
             .outline_filter_input
             .read(cx)
             .value()
             .trim()
             .to_lowercase();
-        let filtered: Vec<_> = outline
-            .iter()
-            .filter(|item| {
-                filter_q.is_empty() || item.title.to_lowercase().contains(&filter_q)
-            })
-            .cloned()
-            .collect();
+        // 无搜索过滤时零拷贝直接复用缓存的 `Arc<Vec<OutlineItem>>`，
+        // 避免千级/万级标题大文档每帧深拷贝全篇标题字符串。
+        let rows: Rc<OutlineRows> = Rc::new(if filter_q.is_empty() {
+            OutlineRows::Full(outline)
+        } else {
+            OutlineRows::Filtered(
+                outline
+                    .iter()
+                    .filter(|item| item.title.to_lowercase().contains(&filter_q))
+                    .cloned()
+                    .collect(),
+            )
+        });
+        let row_slice = rows.as_slice();
+        let row_count = row_slice.len();
 
         // 计算最小标题层级做相对缩进（全篇从 H2 开始时不浪费多余左缩进）
-        let min_level = filtered.iter().map(|i| i.level).min().unwrap_or(1);
+        let min_level = row_slice.iter().map(|i| i.level).min().unwrap_or(1);
 
-        let list: AnyElement = if filtered.is_empty() {
+        let list: AnyElement = if row_count == 0 {
             div()
                 .size_full()
                 .p(px(8.))
@@ -225,23 +247,17 @@ impl MarkdownWorkspace {
                 )
                 .into_any_element()
         } else {
-            let untitled = locale.text("untitled_heading").to_string();
-            let rows: Rc<Vec<(usize, u8, String)>> = Rc::new(
-                filtered
-                    .into_iter()
-                    .map(|item| {
-                        let title = if item.title.is_empty() { untitled.clone() } else { item.title };
-                        (item.block_index, item.level, title)
-                    })
-                    .collect(),
-            );
+            let untitled = locale.text("untitled_heading");
             // 编辑器滚到另一个章节时，让大纲里对应的标题平滑滚到中间（已在可见范围内就不动）
-            let active_row_pos = active_section_block
-                .and_then(|b| rows.iter().position(|(idx, _, _)| *idx == b));
+            let active_row_pos = active_section_block.and_then(|b| {
+                row_slice
+                    .binary_search_by_key(&b, |item| item.block_index)
+                    .ok()
+            });
             if self.outline_followed.get() != active_section_block {
                 self.outline_followed.set(active_section_block);
                 if let Some(pos) = active_row_pos {
-                    self.follow_outline_row(pos, rows.len(), window);
+                    self.follow_outline_row(pos, row_count, window);
                 }
             }
             self.tick_outline_scroll(window);
@@ -252,8 +268,8 @@ impl MarkdownWorkspace {
                     .last_item_size
                     .map(|s| f32::from(s.contents.height))
                     .unwrap_or(0.0);
-                let row_h = if !rows.is_empty() {
-                    content_h / rows.len() as f32
+                let row_h = if row_count > 0 {
+                    content_h / row_count as f32
                 } else {
                     0.0
                 };
@@ -288,11 +304,17 @@ impl MarkdownWorkspace {
                     .opacity(alpha)
             });
             let weak = cx.entity().downgrade();
-            let ul = uniform_list("outline-list", rows.len(), move |range, _window, _cx| {
+            let ul = uniform_list("outline-list", row_count, move |range, _window, _cx| {
+                let slice = rows.as_slice();
                 range
                     .map(|ix| {
-                        let (target_idx, level, title) = &rows[ix];
-                        let (target_idx, level) = (*target_idx, *level);
+                        let item = &slice[ix];
+                        let (target_idx, level) = (item.block_index, item.level);
+                        let title = if item.title.is_empty() {
+                            untitled.to_string()
+                        } else {
+                            item.title.clone()
+                        };
                         let indent = (level.saturating_sub(min_level) as f32) * 14.0;
                         let is_active = active_section_block == Some(target_idx);
                         let weak = weak.clone();
@@ -330,7 +352,7 @@ impl MarkdownWorkspace {
                                         this.jump_to_outline_block(target_idx, window, cx);
                                     });
                                 })
-                                .child(div().flex_1().min_w_0().truncate().child(title.clone())),
+                                .child(div().flex_1().min_w_0().truncate().child(title)),
                         )
                     })
                     .collect::<Vec<_>>()

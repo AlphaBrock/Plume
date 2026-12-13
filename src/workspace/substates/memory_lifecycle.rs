@@ -178,6 +178,12 @@ impl MemoryLifecycleState {
             .is_some_and(|t| now.saturating_duration_since(t) < TRANSITION_GRACE)
     }
 
+    /// 是否刚在 200ms 内发生过用户滚动（用于压低大文档首测批量，保障高刷滚轮零掉帧）。
+    pub(in crate::workspace) fn is_scrolling_recently(&self, now: Instant) -> bool {
+        self.last_scroll_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(200))
+    }
+
     /// 进入主页或关闭最后文档回主页：允许后续主页静默回收重新生效。
     pub(in crate::workspace) fn note_entered_home(&mut self) {
         self.home_idle_trimmed = false;

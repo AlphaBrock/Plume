@@ -3,6 +3,8 @@
 > Date: 2026-12-08 · Baseline: `main@3883cec` · Release build (`Thin LTO`) · [中文版](BENCHMARK.zh-CN.md)
 >
 > Hardware: Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / NVIDIA GeForce RTX 4070 SUPER · OS: Windows 11 IoT Enterprise LTSC (Build 26100)
+>
+> Latest rerun (2026-12-14, v0.5.0 feature set on a 15W UMA laptop): see [Part 3: 2026-12-14 rerun](#part-3-2026-12-14-rerun-v050-uma-laptop).
 
 This report has two parts:
 
@@ -146,6 +148,72 @@ The numbers below come from a run on `3883cec` while the machine was quiet. The 
 | 58 language SVG icons rasterized (48 × 48) | cold 4.84 ms (0.08 ms each) · warm 0.003 ms | | | | +0.93 MB |
 
 Compared with the README's previous figures, 1 MB parse P50 dropped from 384.54 ms to 167.85 ms, and 500 KB from 157.73 ms to 95.26 ms. Single-key edits in a 1 MB document dropped from 0.67 ms to 0.54 ms at P50 and from 1.33 ms to 0.66 ms at P99.
+
+## Part 3: 2026-12-14 rerun (v0.5.0, UMA laptop)
+
+> Date: 2026-12-14 · Build: v0.5.0 (based on `a604b29` plus the 3 fixes found in this round) · Release build (`Thin LTO`) · Full per-run data: [`benchmark-results-2026-12-14.json`](benchmark-results-2026-12-14.json)
+>
+> Hardware: 12th Gen Intel Core i7-1255U (15W ultrabook) / 15.8 GB RAM / Intel Iris Xe Graphics (UMA shared memory) · OS: Windows 11 Home (Build 26300)
+
+This rerun covers the full v0.5.0 feature set added since `3883cec` (built-in whiteboard, slides presentation mode, 120fps+ GPU spring motion, P0–P2 animation-safe RAM/iGPU lifecycle scheduling, and bidirectional wrap-aware source-mode sync) with the low-memory/UMA adaptive policy active. The original 2026-12-08 discrete-GPU desktop baseline above is preserved unchanged.
+
+### End-to-end benchmark (median of 5 runs)
+
+#### Load time & CPU
+
+| Scenario | Window visible | First frame | Documents ready | CPU idle | CPU time to settle | Idle CPU | Scroll CPU |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty window | 125 ms | **199 ms** [185–236] | **199 ms** [185–236] | 1.3 s [0.5–3.3] | **0.30 s** [0.20–0.36] | **0.94%** [0.62–0.94] | — |
+| 1 small file (10 KB) | 120 ms | **271 ms** [261–286] | **271 ms** [261–286] | 1.4 s [0.8–2.1] | **0.34 s** [0.30–0.41] | **0.94%** [0.78–1.72] | **18.7%** [17.8–21.2] |
+| 1 large file (1 MB) | 124 ms | **203 ms** [199–204] | **433 ms** [429–438] | 4.3 s [4.3–6.1] | **2.41 s** [2.41–2.50] | **2.03%** [1.25–2.34] | **16.9%** [15.1–17.3] |
+| 1 very large file (5 MB) | 97 ms | **203 ms** [183–216] | **1,215 ms** [1,198–1,237] | 20.2 s [19.9–22.2] | **11.8 s** [11.8–12.2] | **2.50%** [1.88–3.28] | 22.7% [21.7–22.9] |
+| 20 small files (20 × 10 KB) | 109 ms | **268 ms** [253–283] | **626 ms** [606–642] | 1.4 s [0.9–2.2] | **0.69 s** [0.50–0.80] | **2.19%** [1.41–2.66] | **21.7%** [20.3–21.8] |
+| 10 large files (10 × 1 MB) | 128 ms | **221 ms** [186–223] | **2,343 ms** [2,329–2,379] | **6.2 s** [6.2–7.7] | **5.67 s** [5.58–5.77] | **2.19%** [1.72–3.12] | 18.2% [16.5–19.5] |
+
+#### Memory & UMA shared GPU memory
+
+| Scenario | Steady Private | Steady working set | Peak Private | Peak working set | Private after scroll | GPU dedicated / shared | Child processes |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty window | **65.2 MB** [65.1–65.2] | **7.7 MB** [4.4–9.3] | 87.4 MB | 119.7 MB | — | 0 / **45.0 MB** | 0 |
+| 1 small file (10 KB) | 93.0 MB [92.7–93.1] | 123.1 MB | 117.5 MB | 154.5 MB | 95.4 MB | 0 / 61.1 MB | 0 |
+| 1 large file (1 MB) | 109.6 MB [109.4–109.6] | 138.2 MB | 183.6 MB | 208.2 MB | 109.7 MB | 0 / 61.1 MB | 0 |
+| 1 very large file (5 MB) | 152.4 MB [149.9–152.5] | 181.0 MB | 222.0 MB | 249.9 MB | 152.6 MB | 0 / 61.1 MB | 0 |
+| 20 small files (20 × 10 KB) | **100.3 MB** [99.1–101.0] | 129.4 MB | **142.1 MB** | 168.2 MB | 102.3 MB | 0 / 61.2 MB | 0 |
+| 10 large files (10 × 1 MB) | **132.2 MB** [132.1–133.1] | **161.7 MB** | **321.1 MB** | 344.3 MB | **132.4 MB** | 0 / 61.2 MB | 0 |
+
+- **Lower empty-window & multi-large memory:** after 2 s on Home, `HomeIdle` trims the D3D11 depth buffer and working set, bringing empty-window memory down to **65.2 MB Private**, **7.7 MB working set**, and **45.0 MB shared GPU**. With automatic clean background tab hibernation (`MAX_LOADED_BG_TABS = 2`), opening ten 1 MB files drops steady Private memory by **80.8 MB (-38%)** compared with the 2026-12-08 baseline (213.0 → **132.2 MB**), lowers peak Private to **321.1 MB**, and halves CPU settle time to **6.2 s**.
+- **UMA working-set note:** on discrete GPUs, D3D11 surfaces live in dedicated VRAM, whereas on Intel Iris Xe UMA part of the shared driver mappings count toward process working set. Steady Private stays essentially flat (+0.1 to +2.2 MB on single files) and every scenario remains at **0 child processes**.
+
+### Regressions found and fixed in this round
+
+Before the fixes, `a604b29` hit the 120 s settle timeout on 4 consecutive `single-large` (1 MB) runs with **13.9%–19.2%** continuous idle CPU and **19.7 s** load CPU. Three causes were identified and fixed:
+
+1. **Spring-animated caret blinking (`SPRING_BLINK`) kept focused large documents redrawing at 40–80fps while idle:** every 530 ms blink triggered a ~340 ms `request_animation_frame()` spring fade across the full workspace. Smooth 120fps+ subpixel caret gliding (`SPRING_CARET`) is preserved while typing/navigating, and idle blinking now uses a crisp binary toggle (~1.9fps).
+2. **Per-frame double-cloning of all outline heading strings:** `render_outline_list` cloned every `OutlineItem` string twice per frame even when the outline filter was empty (1,500 headings on 1 MB / 7,500 on 5 MB). When unfiltered, it now reuses the cached `Arc<Vec<OutlineItem>>` with zero clones and locates the active heading via binary search.
+3. **Background pre-measure batch cut from 48 to 16 blocks/frame:** animations already pause offscreen measurement (`budget = 0`), so lowering the idle batch tripled total workspace frames needed to finish measuring large documents. Idle pre-measurement is restored to `48` blocks/frame (throttled to `0` during animations and `4` during active wheel scrolling within 200 ms to preserve 120–180Hz pacing).
+
+With these 3 fixes, `single-large` settle time dropped from **119.3 s → 4.3 s (-96.4%)**, load CPU from **19.70 s → 2.41 s (-87.8%)**, idle CPU from **15.0% → 2.03%**, and scroll CPU from **22.4% → 16.9%**.
+
+### In-process micro-benchmarks (2026-12-14, `i7-1255U`)
+
+Test process starts at 9.20 MB RSS (3.59 MB Private); peak working set over the suite is 144.99 MB (final RSS 75.16 MB / Private 53.93 MB):
+
+| Scenario | Avg | P50 | P95 | P99 | Memory (RSS / delta) |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Directory tree scan (500 md / 50 dirs + 300 noise) | 3.31 ms | **3.20 ms** | 4.33 ms | 5.52 ms | 10.77 MB (+1.13 MB) |
+| Directory tree scan (3,000 md / 150 dirs + 1,000 noise) | 11.30 ms | **11.48 ms** | 12.13 ms | 12.86 ms | 28.58 MB (+1.91 MB) |
+| Home dashboard scan (200 summaries / 30 dirs / 12 recent) | 12.03 ms | **12.15 ms** | 13.79 ms | 13.90 ms | 27.25 MB (-1.44 MB) |
+| 200-tab cold restore (lazy: 1 active + 199 placeholders) | 4.98 ms | **4.72 ms** | 6.38 ms | 12.30 ms | 28.68 MB (+1.43 MB) |
+| 200 tabs opened one by one and kept resident (6–60 KB mix, 40,160 blocks) | 3.85 ms/doc | **3.01 ms** | 8.31 ms | 9.07 ms | 78.35 MB (+49.67 MB) |
+| 200-tab external change probe (200 `stat` calls) | 3.24 ms | **3.15 ms** | 4.52 ms | 4.86 ms | 66.98 MB (+0.00 MB) |
+| 100 KB document parse (960 blocks) | 15.00 ms | **14.89 ms** | 15.99 ms | 16.12 ms | 68.40 MB (+1.33 MB) |
+| 100 KB single-key edit + virtual viewport (36 blocks) | 0.09 ms | **0.08 ms** | 0.09 ms | 0.09 ms | 68.43 MB (+0.03 MB) |
+| 500 KB document parse (4,744 blocks) | 96.78 ms | **96.90 ms** | 98.83 ms | 116.30 ms | 102.46 MB (+34.02 MB) |
+| 500 KB single-key edit + virtual viewport (36 blocks) | 0.31 ms | **0.29 ms** | 0.36 ms | 0.38 ms | 103.39 MB (+0.66 MB) |
+| 1 MB document parse (9,551 blocks) | 171.05 ms | **170.63 ms** | 179.03 ms | 182.55 ms | 79.38 MB (-13.62 MB) |
+| 1 MB single-key edit + virtual viewport (36 blocks) | 0.56 ms | **0.51 ms** | 0.65 ms | 0.78 ms | 80.68 MB (+0.71 MB) |
+| ```` ``` ```` 58-language fuzzy filter (600 queries) | < 0.01 ms | < 0.01 ms | < 0.01 ms | 0.01 ms | 74.81 MB (+0.00 MB) |
+| 59 language SVG icons rasterized (48 × 48) | cold 5.70 ms (0.10 ms each) · warm 0.004 ms | | | | 75.16 MB (+0.35 MB) |
 
 ## Reproduce
 

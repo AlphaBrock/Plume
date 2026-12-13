@@ -294,6 +294,8 @@ impl MarkdownWorkspace {
             }
             let first_measure_budget = if editor_animating {
                 0
+            } else if self.memory.is_scrolling_recently(std::time::Instant::now()) {
+                4
             } else {
                 FIRST_MEASURE_PER_FRAME
             };
@@ -1545,9 +1547,9 @@ fn details_roles_from_spans(
 /// 打开文档时所有块都没测过；以前首帧把它们一次全画出来量高度，等于整篇不做虚拟化：
 /// 1MB 文档首帧要排版上万个块、卡住数秒，那一帧冲出的 GB 级缓冲高水位之后也不回落。
 /// 现在每帧只多量一小批（离视口近的优先），其余先用估算高度，滚动锚点补偿负责修正位置。
-/// 虚拟化每帧离屏首测上限：控制在 16 块以内，确保空闲后台首测单帧也能稳定落在 180Hz（5.55ms）预算内；
-/// 动画进行期间由调用方传 0 暂停离屏首测，动画结束立即续测。
-const FIRST_MEASURE_PER_FRAME: usize = 16;
+/// 虚拟化每帧离屏首测上限：空闲后台首测取 48 块/帧（与基准一致，大幅减少大文档总渲染帧数）；
+/// 动画进行期间由调用方传 0 完全让路，手动滚轮期间降至 4 块/帧保障 120–180Hz 零掉帧。
+const FIRST_MEASURE_PER_FRAME: usize = 48;
 
 /// 虚拟化上下预渲染缓冲带（0.45 屏、夹在 260..=520px）：
 /// 兼顾快速滚轮不露白与高刷屏（144/180Hz）低每帧排版/绘制开销。

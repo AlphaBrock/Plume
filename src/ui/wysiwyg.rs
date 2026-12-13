@@ -217,14 +217,9 @@ impl<V: EntityInputHandler + 'static> Element for WysiwygSurface<V> {
                     }
                     if self.caret_blink_on != m.last_blink_on {
                         m.last_blink_on = self.caret_blink_on;
-                        if reduce {
-                            m.alpha.jump(if self.caret_blink_on { 1.0 } else { 0.0 });
-                        } else {
-                            m.alpha.animate_to_with(
-                                if self.caret_blink_on { 1.0 } else { 0.06 },
-                                motion::SPRING_BLINK,
-                            );
-                        }
+                        // 静置闪烁保持原生干脆切换（约 1.9fps），避免 `SPRING_BLINK` 每次闪烁连续请求 ~40 帧
+                        // 全工作区重绘导致大文档空闲 CPU 飙升至 15–20%；打字与方向键移标仍保留 120fps+ 亚像素滑行。
+                        m.alpha.jump(if self.caret_blink_on { 1.0 } else { 0.0 });
                     }
 
                     let far_jump = match (&m.x, &m.y) {
