@@ -53,6 +53,12 @@ pub(crate) struct DirectXRenderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+
+    /// Whether the swapchain and depth buffer were shrunk to 1×1 while minimized.
+    minimized_suspended: bool,
+    /// Last non-minimized physical dimensions, used as a safety fallback if draw
+    /// is ever invoked before a restore `WM_SIZE` resizes the swapchain back.
+    pre_minimize_size: Option<(u32, u32)>,
 }
 
 /// Direct3D objects
@@ -72,7 +78,7 @@ struct DirectXResources {
     swap_chain: IDXGISwapChain1,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
-    depth_stencil_texture: ID3D11Texture2D,
+    depth_stencil_texture: Option<ID3D11Texture2D>,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
 
     // Cached viewport
@@ -194,6 +200,8 @@ impl DirectXRenderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            minimized_suspended: false,
+            pre_minimize_size: None,
         })
     }
 
@@ -201,13 +209,11 @@ impl DirectXRenderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
-        let resources = self.resources.as_ref().expect("resources missing");
-        let device_context = &self
-            .devices
-            .as_ref()
-            .expect("devices missing")
-            .device_context;
+    fn pre_draw(&mut self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+        let devices = self.devices.as_ref().expect("devices missing");
+        let resources = self.resources.as_mut().expect("resources missing");
+        resources.ensure_depth_stencil(&devices.device, self.width, self.height)?;
+        let device_context = &devices.device_context;
         update_buffer(
             device_context,
             self.globals.global_params_buffer.as_ref().unwrap(),
@@ -344,6 +350,8 @@ impl DirectXRenderer {
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
         self.skip_draws = true;
+        self.minimized_suspended = false;
+        self.pre_minimize_size = None;
         Ok(())
     }
 
@@ -356,6 +364,14 @@ impl DirectXRenderer {
             // skip drawing this frame, we just recovered from a device lost event
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
+        }
+        if self.minimized_suspended {
+            self.minimized_suspended = false;
+            if let Some((w, h)) = self.pre_minimize_size.take()
+                && (w > 1 || h > 1)
+            {
+                self.resize(size(DevicePixels(w as i32), DevicePixels(h as i32)))?;
+            }
         }
         self.render(scene, background_appearance)?;
         self.present()
@@ -571,6 +587,10 @@ impl DirectXRenderer {
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
+        if width > 1 || height > 1 {
+            self.minimized_suspended = false;
+            self.pre_minimize_size = None;
+        }
         if self.width == width && self.height == height {
             return Ok(());
         }
@@ -901,6 +921,92 @@ impl DirectXRenderer {
     pub(crate) fn mark_drawable(&mut self) {
         self.skip_draws = false;
     }
+
+    /// Reclaims idle Direct3D/DXGI shared memory without touching active swapchain buffers:
+    /// unbinds shader resources (preserving rasterizer state), optionally evicts overgrown glyph
+    /// atlas pages and shrinks overgrown structured instance buffers, flushes the D3D11 deferred
+    /// destruction queue, and calls `IDXGIDevice3::Trim()` so Intel/AMD UMA drivers release pooled
+    /// shared system memory back to Windows.
+    ///
+    /// Returns `true` if glyph atlas pages were cleared (caller must set `force_render_pending`).
+    pub(crate) fn trim_memory(
+        &mut self,
+        clear_glyph_min_bytes: Option<usize>,
+        shrink_buffers: bool,
+        drop_depth: bool,
+    ) -> bool {
+        let Some(devices) = self.devices.as_ref() else {
+            return false;
+        };
+
+        // Unbind render targets and SRVs before releasing atlas textures / structured buffers
+        // so the immediate context holds no hidden references to destroyed GPU resources.
+        // We deliberately do NOT call ClearState() because RSSetState is only set once at init.
+        unsafe {
+            devices.device_context.OMSetRenderTargets(None, None);
+            let empty_srvs: [Option<ID3D11ShaderResourceView>; 4] = [None, None, None, None];
+            devices
+                .device_context
+                .VSSetShaderResources(0, Some(&empty_srvs));
+            devices
+                .device_context
+                .PSSetShaderResources(0, Some(&empty_srvs));
+        }
+
+        if drop_depth && let Some(resources) = self.resources.as_mut() {
+            resources.depth_stencil_view.take();
+            resources.depth_stencil_texture.take();
+        }
+
+        let cleared_glyphs = clear_glyph_min_bytes
+            .is_some_and(|min_bytes| self.atlas.clear_glyph_atlases(min_bytes));
+
+        if shrink_buffers {
+            self.pipelines.shrink_buffers(&devices.device);
+        }
+
+        unsafe {
+            devices.device_context.Flush();
+        }
+        if let Ok(dxgi_device3) = devices.device.cast::<IDXGIDevice3>() {
+            unsafe {
+                dxgi_device3.Trim();
+            }
+        }
+        cleared_glyphs
+    }
+
+    /// Suspends GPU backing allocations while the window is minimized (`IsIconic`):
+    /// shrinks the triple-buffered swapchain and depth stencil to 1×1, evicts glyph atlas pages,
+    /// shrinks overgrown instance buffers, flushes D3D11, and calls `IDXGIDevice3::Trim()`.
+    /// Triple buffering (`BUFFER_COUNT = 3`) is preserved untouched while the window is visible.
+    pub(crate) fn suspend_for_minimize(&mut self) -> Result<bool> {
+        if self.devices.is_none() {
+            return Ok(false);
+        }
+        if self.minimized_suspended {
+            self.trim_memory(Some(0), true, true);
+            return Ok(false);
+        }
+        if self.width > 1 || self.height > 1 {
+            self.pre_minimize_size = Some((self.width, self.height));
+        }
+        self.trim_memory(Some(0), true, true);
+        self.resize(size(DevicePixels(1), DevicePixels(1)))?;
+        if let Some(devices) = self.devices.as_ref() {
+            unsafe {
+                devices.device_context.OMSetRenderTargets(None, None);
+                devices.device_context.Flush();
+            }
+            if let Ok(dxgi_device3) = devices.device.cast::<IDXGIDevice3>() {
+                unsafe {
+                    dxgi_device3.Trim();
+                }
+            }
+        }
+        self.minimized_suspended = true;
+        Ok(true)
+    }
 }
 
 impl DirectXResources {
@@ -935,10 +1041,26 @@ impl DirectXResources {
             swap_chain,
             render_target: Some(render_target),
             render_target_view,
-            depth_stencil_texture,
+            depth_stencil_texture: Some(depth_stencil_texture),
             depth_stencil_view,
             viewport,
         })
+    }
+
+    #[inline]
+    fn ensure_depth_stencil(
+        &mut self,
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        if self.depth_stencil_texture.is_some() && self.depth_stencil_view.is_some() {
+            return Ok(());
+        }
+        let (tex, view) = create_depth_stencil_texture_and_view(device, width, height)?;
+        self.depth_stencil_texture = Some(tex);
+        self.depth_stencil_view = view;
+        Ok(())
     }
 
     #[inline]
@@ -957,7 +1079,7 @@ impl DirectXResources {
         ) = create_resources(devices, &self.swap_chain, width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
-        self.depth_stencil_texture = depth_stencil_texture;
+        self.depth_stencil_texture = Some(depth_stencil_texture);
         self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
         Ok(())
@@ -1031,6 +1153,18 @@ impl DirectXRenderPipelines {
             subpixel_sprites,
             poly_sprites,
         })
+    }
+
+    fn shrink_buffers(&mut self, device: &ID3D11Device) {
+        let _ = self.shadow_pipeline.shrink_buffer(device);
+        let _ = self.quad_pipeline.shrink_buffer(device);
+        let _ = self.path_tile_pipeline.shrink_buffer(device);
+        let _ = self.path_curves.shrink_to_initial(device);
+        let _ = self.path_paints.shrink_to_initial(device);
+        let _ = self.underline_pipeline.shrink_buffer(device);
+        let _ = self.mono_sprites.shrink_buffer(device);
+        let _ = self.subpixel_sprites.shrink_buffer(device);
+        let _ = self.poly_sprites.shrink_buffer(device);
     }
 }
 
@@ -1110,6 +1244,7 @@ struct BatchParams {
 struct StructuredBuffer<T> {
     label: &'static str,
     buffer: ID3D11Buffer,
+    initial_capacity: usize,
     capacity: usize,
     view: Option<ID3D11ShaderResourceView>,
     _marker: std::marker::PhantomData<T>,
@@ -1122,10 +1257,23 @@ impl<T> StructuredBuffer<T> {
         Ok(StructuredBuffer {
             label,
             buffer,
+            initial_capacity: capacity,
             capacity,
             view,
             _marker: std::marker::PhantomData,
         })
+    }
+
+    fn shrink_to_initial(&mut self, device: &ID3D11Device) -> Result<bool> {
+        if self.capacity <= self.initial_capacity.saturating_mul(4) {
+            return Ok(false);
+        }
+        let buffer = create_buffer(device, std::mem::size_of::<T>(), self.initial_capacity)?;
+        let view = create_buffer_view(device, &buffer)?;
+        self.buffer = buffer;
+        self.view = view;
+        self.capacity = self.initial_capacity;
+        Ok(true)
     }
 
     fn write(
@@ -1207,6 +1355,10 @@ impl<T> PipelineState<T> {
         data: &[T],
     ) -> Result<()> {
         self.instances.write(device, device_context, data)
+    }
+
+    fn shrink_buffer(&mut self, device: &ID3D11Device) -> Result<bool> {
+        self.instances.shrink_to_initial(device)
     }
 
     fn draw_range(

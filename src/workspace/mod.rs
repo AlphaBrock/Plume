@@ -24,8 +24,9 @@ mod types;
 use chrome::menu;
 use ops::{block_drag, table_ui};
 use substates::{
-    DocViewCache, FindState, FootnoteHoverState, HomeSettingsState, OverlayState, SourceModeState,
-    ZoomState,
+    ANIMATION_DEFER_RETRY, DocViewCache, FindState, FootnoteHoverState, HomeSettingsState,
+    MAX_ANIMATION_RETRIES, MemoryLifecycleState, OVERGROWN_GLYPH_ATLAS_BYTES, OverlayState,
+    ReclaimTier, SourceModeState, ZoomState,
 };
 use tabs::{DocTab, PendingClose};
 use types::{
@@ -276,14 +277,13 @@ pub(in crate::workspace) struct FlowShiftAnim {
     pub(in crate::workspace) spring: motion::Spring,
 }
 
-/// 正文页宽切换（标准 / 较宽 / 全宽）的零重排过渡状态：
-/// 实际排版列宽首帧一步到位（长文档只触发一次换行与视口锚点对齐，零掉帧），
-/// 同步驱动两层纯 GPU 视觉反馈：整页柔和淡入落位 + 左右边界微光引导线弹性滑移。
+/// 正文页宽切换（标准 / 较宽 / 全宽）的零抖动 GPU 过渡状态：
+/// 实际列宽首帧一步到位（避免多行文字逐帧跳行与滚动锚点拉扯抖动），
+/// 以与全站视图切换同源的临界阻尼弹簧驱动纯 GPU 亚像素方向滑入 + 柔和显影。
 pub(in crate::workspace) struct PageWidthAnim {
-    pub(in crate::workspace) fade: motion::Spring,
-    pub(in crate::workspace) left_x: motion::Spring,
-    pub(in crate::workspace) right_x: motion::Spring,
-    pub(in crate::workspace) started: Instant,
+    pub(in crate::workspace) progress: motion::Spring,
+    /// 起始水平微偏移（px）：变宽时为正（从原较窄左缘方向向外舒展），变窄时为负（向内收敛）。
+    pub(in crate::workspace) start_dx: f32,
 }
 
 /// 异步打开大文档时的过渡占位状态（从主页点击立即切入编辑页并柔和展示载入骨架，告别冷启动停顿硬切）。
@@ -494,7 +494,7 @@ pub struct MarkdownWorkspace {
     format_bar_tween: motion::Spring,
     /// 行/块增删时的双向流式亚像素位移动效（回车/插块下移展开、退格/删块上移收拢）
     flow_shift_anim: Option<FlowShiftAnim>,
-    /// 正文页宽切换（标准 / 较宽 / 全宽）零重排视觉过渡（柔和淡入 + 左右边界弹性微光引导线）
+    /// 正文页宽切换（标准 / 较宽 / 全宽）物理列宽平滑过渡弹簧
     page_width_anim: Option<PageWidthAnim>,
     /// 后台异步读取与解析文档时的过渡态（防大文档冷启动卡在主页后硬切）
     pending_doc_open: Option<PendingDocOpen>,
@@ -545,10 +545,268 @@ pub struct MarkdownWorkspace {
     active_disk_stamp: Option<tabs::DiskStamp>,
     /// 正在问“是否保存”的关窗/关标签
     pending_close: Option<PendingClose>,
+    /// 动画安全（120fps+）的静默窗口内存生命周期状态机
+    memory: MemoryLifecycleState,
     /// 方案 A 热更新握手成功后置为 `true`，退出旧进程时跳过未保存拦截与冗余崩溃恢复写入。
     hot_handoff_exiting: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+impl MarkdownWorkspace {
+    /// 判断当前是否正在进行任何弹簧动画、视图切换过渡、平滑滚动、块拖放、查看器或白板退场动画。
+    /// 为 `true` 时，所有静默内存/显存回收任务自动让路推迟，保障全局 120fps+ 零掉帧。
+    pub(in crate::workspace) fn has_active_animations(&self) -> bool {
+        let now = Instant::now();
+        self.sidebar_tween.is_moving()
+            || self.shortcuts_tween.is_moving()
+            || self.format_bar_tween.is_moving()
+            || self.focus_dim_spring.is_moving()
+            || self.focus_spot.as_ref().is_some_and(|(_, _, s)| s.is_moving())
+            || self.scroll_anim_target.is_some()
+            || self.flow_shift_anim.as_ref().is_some_and(|a| a.spring.is_moving())
+            || self.page_width_anim.as_ref().is_some_and(|a| a.progress.is_moving())
+            || self
+                .code_fold_anim
+                .as_ref()
+                .is_some_and(|(_, _, t)| now.saturating_duration_since(*t) < Duration::from_millis(350))
+            || self
+                .task_check_anim
+                .as_ref()
+                .is_some_and(|(_, _, t)| now.saturating_duration_since(*t) < Duration::from_millis(350))
+            || self.block_motion_animating()
+            || self.image_viewer.is_some()
+            || self.image_viewer_flush_frames > 0
+            || self.whiteboard_editor.is_some()
+            || self.whiteboard_leaving.is_some()
+            || self.whiteboard_loading.is_some()
+            || self.exiting_app_menu.is_some()
+            || self.overlay.exiting_command_palette.is_some()
+            || self.pending_doc_open.is_some()
+            || self.block_drag.is_some()
+            || self.sidebar_resizing
+            || self.dragging
+            || self.memory.in_transition_grace(now)
+    }
+
+    /// 工作区是否只剩单个未修改的空白未命名占位标签（关闭全部文档回主页后为 `true`）。
+    fn has_only_empty_untitled_tab(&self) -> bool {
+        self.tabs.len() == 1
+            && self.doc.file_path.is_none()
+            && !self.doc.dirty
+            && self.doc.blocks.len() <= 1
+            && self.doc.blocks.first().is_none_or(|b| {
+                b.rich_text().is_some_and(|rt| rt.src().trim().is_empty())
+            })
+    }
+
+    /// 渲染入口 O(1) 观测视图过渡动画版本号与滚动偏移，零分配维护动画保护宽限期与滚停静默回收。
+    fn observe_render_memory_signals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let sig = (
+            self.view_anim_epoch,
+            self.editor_view_anim_epoch,
+            self.sidebar_tab_anim_epoch,
+            self.home.tab_anim_epoch,
+            self.home.settings_anim_epoch,
+        );
+        self.memory.observe_anim_epochs(sig, now);
+
+        if !self.show_home && self.mode == EditorViewMode::Wysiwyg {
+            let scroll_y = f32::from(self.scroll_handle.offset().y);
+            if let Some(epoch) = self.memory.observe_scroll_y(scroll_y, now) {
+                self.spawn_post_scroll_reclaim(epoch, window, cx);
+            }
+        }
+    }
+
+    /// 单实例合并的滚停静默回收器：整个连续滚动会话只派生 1 个异步任务，滚停 600ms 且无动画后执行轻量回收。
+    fn spawn_post_scroll_reclaim(&self, epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |weak, cx| {
+            let mut wait = ReclaimTier::PostScroll.default_delay();
+            let mut anim_retries = 0u8;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let next_wait = weak.update_in(cx, |ws, window, cx| {
+                    if !ws.memory.is_current(ReclaimTier::PostScroll, epoch) {
+                        return None;
+                    }
+                    if ws.show_home || ws.mode != EditorViewMode::Wysiwyg {
+                        ws.memory.scroll_timer_running = false;
+                        return None;
+                    }
+                    let delay = ReclaimTier::PostScroll.default_delay();
+                    if let Some(last) = ws.memory.last_scroll_at {
+                        let elapsed = last.elapsed();
+                        if elapsed < delay {
+                            return Some(delay - elapsed);
+                        }
+                    }
+                    if ws.has_active_animations() && anim_retries < MAX_ANIMATION_RETRIES {
+                        anim_retries += 1;
+                        return Some(ANIMATION_DEFER_RETRY);
+                    }
+                    ws.memory.scroll_timer_running = false;
+                    ws.execute_memory_reclaim(ReclaimTier::PostScroll, window, cx);
+                    None
+                });
+                match next_wait {
+                    Ok(Some(d)) => wait = d,
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 调度一档动画安全的静默窗口内存回收任务（同通道新请求自动作废旧任务；唤醒时若动画未结束则顺延让路）。
+    pub(in crate::workspace) fn schedule_memory_reclaim(
+        &mut self,
+        tier: ReclaimTier,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let epoch = self.memory.arm(tier);
+        let initial_delay = tier.default_delay();
+        cx.spawn_in(window, async move |weak, cx| {
+            let mut wait = initial_delay;
+            let mut anim_retries = 0u8;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let next_wait = weak.update_in(cx, |ws, window, cx| {
+                    if !ws.memory.is_current(tier, epoch) {
+                        return None;
+                    }
+                    // 窗口最小化时请求帧已暂停，不必等动画；其余档位严格避开任何活跃动画，确保 120fps+
+                    if tier != ReclaimTier::WindowMinimize
+                        && ws.has_active_animations()
+                        && anim_retries < MAX_ANIMATION_RETRIES
+                    {
+                        anim_retries += 1;
+                        return Some(ANIMATION_DEFER_RETRY);
+                    }
+                    ws.execute_memory_reclaim(tier, window, cx);
+                    None
+                });
+                match next_wait {
+                    Ok(Some(d)) => wait = d,
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn execute_memory_reclaim(
+        &mut self,
+        tier: ReclaimTier,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match tier {
+            ReclaimTier::PostScroll => {
+                if self.show_home || self.mode != EditorViewMode::Wysiwyg {
+                    return;
+                }
+                let released = image_cache::release_offscreen_gpu_textures_now();
+                image_cache::drain_dropped_images(window);
+                #[cfg(windows)]
+                {
+                    if released > 0 {
+                        platform::trim_window_gpu_memory(window, None, false, false);
+                    }
+                    platform::collect_allocator_light();
+                }
+                let _ = released;
+            }
+            ReclaimTier::PostTabClose => {
+                image_cache::drain_dropped_images(window);
+                self.clear_unused_source_editor(window, cx);
+                #[cfg(windows)]
+                {
+                    let shrink_buffers = self.show_home || self.tabs.len() <= 2;
+                    platform::trim_window_gpu_memory(
+                        window,
+                        Some(OVERGROWN_GLYPH_ATLAS_BYTES),
+                        shrink_buffers,
+                        false,
+                    );
+                    platform::compact_process_heap();
+                }
+            }
+            ReclaimTier::PostTabSwitch => {
+                if self.show_home {
+                    return;
+                }
+                self.reclaim_closed_doc_media(false, window);
+                self.clear_unused_source_editor(window, cx);
+                #[cfg(windows)]
+                {
+                    platform::trim_window_gpu_memory(
+                        window,
+                        Some(OVERGROWN_GLYPH_ATLAS_BYTES),
+                        true,
+                        false,
+                    );
+                    platform::compact_process_heap();
+                }
+            }
+            ReclaimTier::HomeIdle => {
+                if !self.show_home || self.memory.home_idle_trimmed {
+                    return;
+                }
+                self.hibernate_all_clean_bg_tabs();
+                self.doc.release_inline_views(|_| false);
+                self.reclaim_closed_doc_media(true, window);
+                self.clear_unused_source_editor(window, cx);
+                #[cfg(windows)]
+                {
+                    // 不置 force_render_pending（膨胀字形页已在 PostTabClose 收敛为紧凑单页），
+                    // 避免立刻唤醒 VSync 重绘把刚释放的 16.6MB 深度缓冲与工作集拉回。
+                    platform::trim_window_gpu_memory(window, None, true, true);
+                    platform::compact_process_heap();
+                    if self.has_only_empty_untitled_tab() {
+                        platform::trim_process_working_set();
+                    }
+                }
+                self.memory.home_idle_trimmed = true;
+            }
+            ReclaimTier::WindowBlur => {
+                if window.is_window_active() || self.memory.blur_trimmed {
+                    return;
+                }
+                image_cache::release_all_gpu_textures();
+                image_cache::drain_dropped_images(window);
+                self.hibernate_all_clean_bg_tabs();
+                self.release_offscreen_inline_views();
+                crate::markdown::highlight::release_engine();
+                self.clear_unused_source_editor(window, cx);
+                #[cfg(windows)]
+                {
+                    platform::trim_window_gpu_memory(window, None, true, true);
+                    platform::compact_process_heap();
+                    platform::trim_process_working_set();
+                }
+                self.memory.blur_trimmed = true;
+            }
+            ReclaimTier::WindowMinimize => {
+                if self.memory.window_visible || self.memory.minimize_suspended {
+                    return;
+                }
+                self.hibernate_all_clean_bg_tabs();
+                self.doc.release_inline_views(|_| false);
+                self.reclaim_closed_doc_media(true, window);
+                self.clear_unused_source_editor(window, cx);
+                #[cfg(windows)]
+                {
+                    platform::suspend_window_gpu_for_minimize(window);
+                    platform::compact_process_heap();
+                    platform::trim_process_working_set();
+                }
+                self.memory.minimize_suspended = true;
+            }
+        }
+    }
 }
 
 impl Focusable for MarkdownWorkspace {
@@ -560,6 +818,7 @@ impl Focusable for MarkdownWorkspace {
 
 impl Render for MarkdownWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.observe_render_memory_signals(window, cx);
         if self.show_home {
             image_cache::release_all_gpu_textures();
         }
@@ -644,14 +903,8 @@ impl Render for MarkdownWorkspace {
             }
         }
         if let Some(anim) = &mut self.page_width_anim {
-            anim.fade.on_frame_render();
-            anim.left_x.on_frame_render();
-            anim.right_x.on_frame_render();
-            let active = anim.fade.is_moving()
-                || anim.left_x.is_moving()
-                || anim.right_x.is_moving()
-                || anim.started.elapsed() < Duration::from_millis(370);
-            if active
+            anim.progress.on_frame_render();
+            if anim.progress.is_moving()
                 && !cx.reduce_motion()
                 && !self.show_home
                 && self.presentation.is_none()

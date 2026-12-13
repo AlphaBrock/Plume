@@ -14,9 +14,21 @@ use resvg::usvg;
 
 use crate::{platform, storage};
 
-const MAX_MEMORY_IMAGES: usize = 96;
-/// 图片解码内存上限（按 CPU BGRA 像素计）：配合列宽按需解码与离屏 GPU 纹理回收，32MB 即可满足流畅滚动并显著压低常驻工作集。
-const MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MEMORY_IMAGES: usize = 64;
+/// 低内存 / 核显设备（≤ 16 GB 或 UMA 核显）更激进的缓存条目与字节上限，压低系统共享显存双份占用。
+const LOW_MEM_MAX_MEMORY_IMAGES: usize = 48;
+/// 图片解码内存上限（按 CPU BGRA 像素计）：配合列宽按需解码与离屏 GPU 纹理回收，既保持流畅滚动又显著压低常驻工作集。
+const MAX_MEMORY_BYTES: usize = 24 * 1024 * 1024;
+const LOW_MEM_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+
+#[inline]
+fn active_memory_budget() -> (usize, usize) {
+    #[cfg(windows)]
+    if platform::is_low_memory_or_uma() {
+        return (LOW_MEM_MAX_MEMORY_IMAGES, LOW_MEM_MAX_MEMORY_BYTES);
+    }
+    (MAX_MEMORY_IMAGES, MAX_MEMORY_BYTES)
+}
 const MAX_DISK_CACHE_FILES: usize = 200;
 /// 仅对极小内联 data: URI（≤ 16KB）在渲染线程同步解码，本地与远程图片全部走后台线程，彻底避免滚动期磁盘/解码阻塞。
 pub(super) const SYNC_DATA_URI_MAX_BYTES: usize = 16 * 1024;
@@ -272,10 +284,34 @@ impl ImageStore {
     fn begin_render_frame(&mut self) {
         self.render_gen = self.render_gen.saturating_add(1);
         // 滚离重图区域后即使没有新图加载，也在预算超限时及时回收已离屏的旧图与 GPU 纹理。
-        if self.total_bytes > MAX_MEMORY_BYTES || self.order.len() > MAX_MEMORY_IMAGES {
-            self.evict_to_budget(MAX_MEMORY_IMAGES, MAX_MEMORY_BYTES);
+        let (max_images, max_bytes) = active_memory_budget();
+        if self.total_bytes > max_bytes || self.order.len() > max_images {
+            self.evict_to_budget(max_images, max_bytes);
         }
         self.release_idle_gpu_textures();
+    }
+
+    /// 滚停静默期调用：立刻释放非最近一帧绘制的离屏 GPU 纹理（不等再滚过 2 帧），保留 CPU 像素供快速滚回。
+    fn release_offscreen_gpu_textures_now(&mut self) -> usize {
+        if !self.any_gpu_resident {
+            return 0;
+        }
+        let gen_now = self.render_gen;
+        let mut released = 0usize;
+        let mut still_resident = false;
+        for (key, stored) in self.entries.iter_mut() {
+            if stored.gpu_resident && stored.entry.image().is_some() {
+                if stored.last_used_gen < gen_now {
+                    stored.gpu_resident = false;
+                    self.gpu_release_pending.push(key.clone());
+                    released += 1;
+                } else {
+                    still_resident = true;
+                }
+            }
+        }
+        self.any_gpu_resident = still_resident;
+        released
     }
 
     /// 离开渲染窗口超过 [`GPU_IDLE_FRAMES`] 帧的已解码图片：登记释放 GPU 纹理，CPU 像素保留。
@@ -355,7 +391,7 @@ impl ImageStore {
                 self.evict_at(idx);
             }
         }
-        if self.entries.is_empty() {
+        if self.entries.is_empty() || self.entries.capacity() > self.entries.len().max(16) * 4 {
             self.entries.shrink_to_fit();
             self.order.shrink_to_fit();
         }
@@ -383,7 +419,8 @@ impl ImageStore {
     }
 
     fn insert(&mut self, key: String, entry: CacheEntry) {
-        self.insert_with_budget(key, entry, false, MAX_MEMORY_IMAGES, MAX_MEMORY_BYTES);
+        let (max_images, max_bytes) = active_memory_budget();
+        self.insert_with_budget(key, entry, false, max_images, max_bytes);
     }
 
     /// 后台解码完成回填：保留 `Loading`/`Reloading` 登记的最近使用帧代际；
@@ -392,7 +429,8 @@ impl ImageStore {
         if !self.entries.contains_key(&key) {
             return false;
         }
-        self.insert_with_budget(key, entry, true, MAX_MEMORY_IMAGES, MAX_MEMORY_BYTES);
+        let (max_images, max_bytes) = active_memory_budget();
+        self.insert_with_budget(key, entry, true, max_images, max_bytes);
         true
     }
 
@@ -544,6 +582,14 @@ pub fn release_all_gpu_textures() {
     if let Ok(mut s) = store().lock() {
         s.release_all_gpu_textures();
     }
+}
+
+/// 滚动停稳后的静默回收：立刻标记并释放未在最新一帧绘制过的离屏图片 GPU 纹理，返回标记数量。
+pub fn release_offscreen_gpu_textures_now() -> usize {
+    store()
+        .lock()
+        .map(|mut s| s.release_offscreen_gpu_textures_now())
+        .unwrap_or(0)
 }
 
 /// 清空全部内存图片缓存并登记释放 GPU 纹理（关闭最后文档或切回空白主页时调用）。

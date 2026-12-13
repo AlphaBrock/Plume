@@ -18,8 +18,8 @@ use crate::whiteboard::core::model;
 use crate::whiteboard::{WbError, render};
 
 const WHITEBOARD_ENGINE_VERSION: &str = "plume-wb-v2";
-const MAX_MEMORY_BOARDS: usize = 32;
-const MAX_MEMORY_BOARD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MEMORY_BOARDS: usize = 16;
+const MAX_MEMORY_BOARD_BYTES: usize = 8 * 1024 * 1024;
 const WIDTH_STEP: f32 = 8.0;
 const MIN_BOARD_WIDTH: f32 = 160.0;
 const DEFAULT_BOARD_WIDTH: f32 = 760.0;
@@ -203,6 +203,29 @@ impl BoardCache {
         self.respawn = HashMap::new();
     }
 
+    fn prune_keeping(&mut self, keep_src_keys: &std::collections::HashSet<u64>) {
+        let drop_keys: Vec<u64> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|k| {
+                self.variants
+                    .get(k)
+                    .is_none_or(|((src_key, _), _)| !keep_src_keys.contains(src_key))
+            })
+            .collect();
+        for key in drop_keys {
+            self.remove_entry(key);
+        }
+        self.natural.retain(|k, _| keep_src_keys.contains(k));
+        self.respawn
+            .retain(|(src_key, _), _| keep_src_keys.contains(src_key));
+        if self.entries.capacity() > self.entries.len().max(8) * 4 {
+            self.entries.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
+    }
+
     fn drop_stale_variants(&mut self, keep: u64, group: VariantGroup, now: Instant) {
         let stale: Vec<u64> = self
             .variants
@@ -287,6 +310,17 @@ fn run_bounded_job(job: impl FnOnce() + Send + 'static) {
 pub fn clear_memory_caches() {
     if let Ok(mut c) = cache().lock() {
         c.clear();
+    }
+}
+
+/// 按当前活动/保留文档引用的白板源码键精确裁剪内存缓存。
+pub fn prune_memory_caches_keeping(keep_src_keys: &std::collections::HashSet<u64>) {
+    if let Ok(mut c) = cache().lock() {
+        if keep_src_keys.is_empty() {
+            c.clear();
+        } else {
+            c.prune_keeping(keep_src_keys);
+        }
     }
 }
 

@@ -5232,6 +5232,7 @@ dependencies = [
  "emojis",
  "futures",
  "gpui-kit",
+ "gpui-pre-windows",
  "image",
  "markdown",
  "mathra",

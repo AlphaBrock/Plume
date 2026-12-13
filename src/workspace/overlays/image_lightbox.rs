@@ -1339,6 +1339,11 @@ impl MarkdownWorkspace {
                 v.view.update(cx, |view, _| view.release_full_image());
                 self.image_viewer_flush_frames = 8;
                 window.request_animation_frame();
+                self.schedule_memory_reclaim(
+                    crate::workspace::substates::ReclaimTier::PostTabClose,
+                    window,
+                    cx,
+                );
             }
             return None;
         }

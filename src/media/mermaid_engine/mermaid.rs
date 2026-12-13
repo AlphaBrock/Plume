@@ -22,8 +22,8 @@ use crate::media::mermaid_engine::{
 };
 
 /// 内存里最多留多少张图、多少像素字节（按 BGRA 计，GPU 纹理另占约同等大小）。
-const MAX_MEMORY_DIAGRAMS: usize = 64;
-const MAX_MEMORY_DIAGRAM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MEMORY_DIAGRAMS: usize = 32;
+const MAX_MEMORY_DIAGRAM_BYTES: usize = 8 * 1024 * 1024;
 /// 复制图片到剪贴板时用的光栅倍率，与屏幕缩放无关，保证贴到别处够清楚。
 const COPY_SCALE: f32 = 2.0;
 /// 比可用宽度宽、要缩小的图按 8px 一档取宽度：拖动窗口时不至于每变一像素就重画一张。
@@ -52,6 +52,10 @@ fn quantize_scale(scale: f32) -> f32 {
 
 fn source_key(source: &str, dark: bool) -> u64 {
     fnv1a_64(&[MERMAID_ENGINE_VERSION.as_bytes(), &[u8::from(dark)], source.as_bytes()])
+}
+
+pub fn mermaid_source_key(source: &str, dark: bool) -> u64 {
+    source_key(source, dark)
 }
 
 fn raster_key(source_key: u64, scale: f32, width: f32) -> u64 {
@@ -202,6 +206,32 @@ impl DiagramCache {
         self.natural = HashMap::new();
         self.variants = HashMap::new();
         self.respawn = HashMap::new();
+    }
+
+    pub(super) fn prune_keeping(&mut self, keep_src_keys: &std::collections::HashSet<u64>) {
+        let drop_keys: Vec<u64> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|k| {
+                self.variants
+                    .get(k)
+                    .is_none_or(|((src_key, _), _)| !keep_src_keys.contains(src_key))
+            })
+            .collect();
+        for key in drop_keys {
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+            self.remove_entry(key);
+        }
+        self.natural.retain(|k, _| keep_src_keys.contains(k));
+        self.respawn
+            .retain(|(src_key, _), _| keep_src_keys.contains(src_key));
+        if self.entries.capacity() > self.entries.len().max(8) * 4 {
+            self.entries.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
     }
 
     /// 丢掉同组里别的宽度、且最近没被画到的光栅图。

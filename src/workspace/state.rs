@@ -250,6 +250,29 @@ impl MarkdownWorkspace {
         self.sync_source_editor_with_markdown(md, focus, window, cx);
     }
 
+    /// 处于 WYSIWYG 模式或主页时，清空 `source_editor` 里滞留的旧文档 Rope/高亮缓冲，
+    /// 消除“切过源码模式后关闭大文档永久常驻数 MB”的内存残留。
+    pub(in crate::workspace) fn clear_unused_source_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.show_home && self.mode != EditorViewMode::Wysiwyg {
+            return;
+        }
+        if self.source_editor.read(cx).text().len() == 0 && self.source.synced_key.is_none() {
+            return;
+        }
+        self.source.prev_len.set(0);
+        self.with_sync_suppressed(|this| {
+            this.source_editor.update(cx, |s, cx| {
+                s.set_value(String::new(), window, cx);
+            });
+        });
+        self.source.synced_key = None;
+        self.source.edited_since_sync = false;
+    }
+
     /// 写入剪贴板并弹出统一的「已复制」轻提示。
     pub(super) fn copy_with_notice(text: impl Into<String>, window: &mut Window, cx: &mut App) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
@@ -459,9 +482,12 @@ impl MarkdownWorkspace {
             self.home.leave_home();
         }
         if open {
+            self.memory.note_entered_home();
             self.home.ensure_browse_dir(self.folder_root.as_ref());
             self.refresh_home_data(cx);
+            self.schedule_memory_reclaim(crate::workspace::substates::ReclaimTier::HomeIdle, window, cx);
         } else {
+            self.memory.note_left_home();
             if self.mode == EditorViewMode::Wysiwyg {
                 window.focus(&self.focus_handle, cx);
             } else {
@@ -488,12 +514,13 @@ impl MarkdownWorkspace {
             self.view_anim_epoch = self.view_anim_epoch.wrapping_add(1);
             self.view_anim_dir = motion::ViewDirection::Down;
             self.home.ensure_browse_dir(self.folder_root.as_ref());
+            self.memory.note_entered_home();
+            self.schedule_memory_reclaim(crate::workspace::substates::ReclaimTier::HomeIdle, window, cx);
         }
         if let Some(target) = page {
             self.home.switch_settings_page(target);
         }
         self.home.ensure_settings_open();
-        let _ = window;
         cx.notify();
     }
 

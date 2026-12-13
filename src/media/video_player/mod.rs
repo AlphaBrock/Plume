@@ -123,6 +123,10 @@ fn cache_key(raw_uri: &str, base_dir: Option<&Path>) -> String {
     }
 }
 
+pub fn cache_key_for_uri(raw_uri: &str, base_dir: Option<&Path>) -> String {
+    cache_key(raw_uri, base_dir)
+}
+
 /// 解析视频源为本地绝对路径（远程 HTTP/HTTPS 返回 `None`）。
 pub fn resolve_local_video_path(raw_uri: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
     resolve_local_image_path(raw_uri, base_dir)
@@ -155,6 +159,31 @@ pub fn clear_memory_cache() {
             }
         }
         map.shrink_to_fit();
+    }
+}
+
+/// 按活动/保留文档引用的视频键精确裁剪封面与元数据内存缓存。
+pub fn prune_memory_cache_keeping(keep_keys: &std::collections::HashSet<String>) {
+    if keep_keys.is_empty() {
+        clear_memory_cache();
+        return;
+    }
+    if let Ok(mut map) = meta_store().lock() {
+        let drop_keys: Vec<String> = map
+            .keys()
+            .filter(|k| !keep_keys.contains(*k))
+            .cloned()
+            .collect();
+        for key in drop_keys {
+            if let Some(MetaEntry::Ready(meta)) = map.remove(&key)
+                && let Some(poster) = &meta.poster
+            {
+                image_cache::queue_drop_image(poster.render_image.clone());
+            }
+        }
+        if map.capacity() > map.len().max(8) * 4 {
+            map.shrink_to_fit();
+        }
     }
 }
 

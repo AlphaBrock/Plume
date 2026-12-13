@@ -254,9 +254,18 @@ pub fn decode_image_bytes(bytes: &[u8], hint: Option<&str>) -> Result<CachedImag
 }
 
 /// 后台工作线程同时进行的解码数：每张 2400×1425 截图解码瞬间要 13.7MB 全尺寸缓冲，
-/// 下载仍可 4 路并行，只把解码这一段收窄到 2 路，压低同时存在的全尺寸缓冲。
+/// 下载仍可 4 路并行，低内存/核显设备将解码收窄到 1 路（高配独显 2 路），把 4K 解码瞬时峰值压半。
 /// 只在后台线程的解码处取（`fetch::decode_bytes_with_svg_upgrade` 与异步 data: 大图），粘贴、视频封面、同步 data: 小图等调用方不排队。
 const MAX_CONCURRENT_DECODES: usize = 2;
+
+#[inline]
+fn max_concurrent_decodes() -> usize {
+    #[cfg(windows)]
+    if platform::is_low_memory_or_uma() {
+        return 1;
+    }
+    MAX_CONCURRENT_DECODES
+}
 
 pub(super) struct DecodePermit;
 
@@ -268,8 +277,9 @@ impl DecodePermit {
 
     pub(super) fn acquire() -> Self {
         let (lock, cv) = Self::slots();
+        let limit = max_concurrent_decodes();
         let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *busy >= MAX_CONCURRENT_DECODES {
+        while *busy >= limit {
             busy = cv.wait(busy).unwrap_or_else(|e| e.into_inner());
         }
         *busy += 1;

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use etagere::BucketedAtlasAllocator;
 use parking_lot::Mutex;
 use windows::Win32::Graphics::{
@@ -13,7 +15,15 @@ use gpui::{
     AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
 };
 
-pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
+pub(crate) struct DirectXAtlas(Mutex<DirectXAtlasInner>);
+
+struct DirectXAtlasInner {
+    state: AtlasState<DirectXAtlasTextures>,
+    /// Tracks Monochrome / Subpixel keys currently resident in `state` so
+    /// glyph/monochrome atlas pages can be selectively reclaimed without
+    /// touching Polychrome textures or desyncing `AtlasState::tiles_by_key`.
+    non_polychrome_keys: HashSet<AtlasKey>,
+}
 
 struct DirectXAtlasTextures {
     device: ID3D11Device,
@@ -30,19 +40,23 @@ struct DirectXAtlasTexture {
     texture: ID3D11Texture2D,
     view: [Option<ID3D11ShaderResourceView>; 1],
     live_atlas_keys: u32,
+    byte_size: usize,
     /// 大尺寸独立图（超过 1024×1024）独享纹理页，不让小图标拼入，确保 drop_image 时整张 D3D11 纹理立即可释放。
     dedicated: bool,
 }
 
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
-        DirectXAtlas(Mutex::new(AtlasState::new(DirectXAtlasTextures {
-            device: device.clone(),
-            device_context: device_context.clone(),
-            monochrome_textures: Default::default(),
-            polychrome_textures: Default::default(),
-            subpixel_textures: Default::default(),
-        })))
+        DirectXAtlas(Mutex::new(DirectXAtlasInner {
+            state: AtlasState::new(DirectXAtlasTextures {
+                device: device.clone(),
+                device_context: device_context.clone(),
+                monochrome_textures: Default::default(),
+                polychrome_textures: Default::default(),
+                subpixel_textures: Default::default(),
+            }),
+            non_polychrome_keys: HashSet::new(),
+        }))
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -54,8 +68,36 @@ impl DirectXAtlas {
         id: AtlasTextureId,
     ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
         let lock = self.0.lock();
-        let texture = lock.backend.texture(id)?;
+        let texture = lock.state.backend.texture(id)?;
         Some(texture.view.clone())
+    }
+
+    /// Total GPU texture bytes currently held by Monochrome and Subpixel glyph/icon atlas pages.
+    #[cfg(test)]
+    pub(crate) fn glyph_atlas_bytes(&self) -> usize {
+        self.0.lock().state.backend.glyph_atlas_bytes()
+    }
+
+    /// Reclaims Monochrome and Subpixel atlas pages when their total size is at least `min_bytes`.
+    /// Polychrome image/emoji textures are left untouched. Returns `true` when any pages were
+    /// released (callers must schedule a forced render on the next visible frame so cached views
+    /// repopulate tiles instead of replaying removed texture IDs).
+    pub(crate) fn clear_glyph_atlases(&self, min_bytes: usize) -> bool {
+        let mut lock = self.0.lock();
+        let current_bytes = lock.state.backend.glyph_atlas_bytes();
+        if current_bytes == 0 || current_bytes < min_bytes {
+            return false;
+        }
+        let keys: Vec<AtlasKey> = lock.non_polychrome_keys.drain().collect();
+        for key in &keys {
+            lock.state.remove(key);
+        }
+        lock.non_polychrome_keys.shrink_to_fit();
+        lock.state.backend.compact_empty_glyph_lists();
+        unsafe {
+            lock.state.backend.device_context.Flush();
+        }
+        true
     }
 
     pub(crate) fn handle_device_lost(
@@ -64,7 +106,8 @@ impl DirectXAtlas {
         device_context: &ID3D11DeviceContext,
     ) {
         let mut lock = self.0.lock();
-        lock.clear(|textures| {
+        lock.non_polychrome_keys.clear();
+        lock.state.clear(|textures| {
             textures.device = device.clone();
             textures.device_context = device_context.clone();
             textures.monochrome_textures = AtlasTextureList::default();
@@ -82,11 +125,23 @@ impl PlatformAtlas for DirectXAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        let mut lock = self.0.lock();
+        let tile = lock.state.get_or_insert_with(key.clone(), build)?;
+        if let Some(ref allocated) = tile
+            && matches!(
+                allocated.texture_id.kind,
+                AtlasTextureKind::Monochrome | AtlasTextureKind::Subpixel
+            )
+        {
+            lock.non_polychrome_keys.insert(key);
+        }
+        Ok(tile)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.0.lock().remove(key);
+        let mut lock = self.0.lock();
+        lock.non_polychrome_keys.remove(key);
+        lock.state.remove(key);
     }
 }
 
@@ -261,6 +316,9 @@ impl DirectXAtlasTextures {
                 .ok()?;
             [view]
         };
+        let byte_size = (size.width.0.max(0) as usize)
+            .saturating_mul(size.height.0.max(0) as usize)
+            .saturating_mul(bytes_per_pixel as usize);
         let atlas_texture = DirectXAtlasTexture {
             id: AtlasTextureId {
                 index: index.unwrap_or(texture_list.textures.len()) as u32,
@@ -271,6 +329,7 @@ impl DirectXAtlasTextures {
             texture,
             view,
             live_atlas_keys: 0,
+            byte_size,
             dedicated,
         };
         if let Some(ix) = index {
@@ -289,6 +348,25 @@ impl DirectXAtlasTextures {
             AtlasTextureKind::Subpixel => &self.subpixel_textures,
         };
         textures.textures.get(id.index as usize)?.as_ref()
+    }
+
+    fn glyph_atlas_bytes(&self) -> usize {
+        self.monochrome_textures
+            .textures
+            .iter()
+            .flatten()
+            .chain(self.subpixel_textures.textures.iter().flatten())
+            .map(|t| t.byte_size)
+            .sum()
+    }
+
+    fn compact_empty_glyph_lists(&mut self) {
+        if self.monochrome_textures.textures.iter().all(Option::is_none) {
+            self.monochrome_textures = AtlasTextureList::default();
+        }
+        if self.subpixel_textures.textures.iter().all(Option::is_none) {
+            self.subpixel_textures = AtlasTextureList::default();
+        }
     }
 }
 
@@ -546,5 +624,86 @@ mod tests {
             atlas.get_texture_view(icon_tile.texture_id).is_some(),
             "small icon texture remains alive"
         );
+    }
+
+    #[test]
+    fn test_clear_glyph_atlases_drops_glyphs_without_touching_polychrome() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let glyph_size = Size {
+            width: DevicePixels(24),
+            height: DevicePixels(24),
+        };
+        let subpixel_key = AtlasKey::Glyph(gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0),
+            glyph_id: gpui::GlyphId(42),
+            font_size: gpui::px(16.0),
+            subpixel_variant: gpui::Point::default(),
+            scale_factor: 1.5,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        });
+        let mono_key = AtlasKey::Glyph(gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0),
+            glyph_id: gpui::GlyphId(43),
+            font_size: gpui::px(16.0),
+            subpixel_variant: gpui::Point::default(),
+            scale_factor: 1.5,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let img_key = make_image_key(99);
+
+        let subpixel_tile = atlas
+            .get_or_insert_with(subpixel_key.clone(), &mut || {
+                Ok(Some((glyph_size, Cow::Owned(vec![0u8; 24 * 24 * 4]))))
+            })
+            .unwrap()
+            .unwrap();
+        let mono_tile = atlas
+            .get_or_insert_with(mono_key.clone(), &mut || {
+                Ok(Some((glyph_size, Cow::Owned(vec![0u8; 24 * 24]))))
+            })
+            .unwrap()
+            .unwrap();
+        let img_tile = insert_tile(
+            &atlas,
+            img_key,
+            Size {
+                width: DevicePixels(32),
+                height: DevicePixels(32),
+            },
+        );
+
+        // 1 Subpixel 1024x1024x4 (4MB) + 1 Monochrome 1024x1024x1 (1MB) = 5MB
+        let bytes = atlas.glyph_atlas_bytes();
+        assert_eq!(bytes, 5 * 1024 * 1024);
+
+        // Threshold above current bytes must be a no-op
+        assert!(!atlas.clear_glyph_atlases(bytes + 1));
+        assert!(atlas.get_texture_view(subpixel_tile.texture_id).is_some());
+
+        // Clearing with threshold <= current bytes drops glyph pages only
+        assert!(atlas.clear_glyph_atlases(bytes));
+        assert_eq!(atlas.glyph_atlas_bytes(), 0);
+        assert!(atlas.get_texture_view(subpixel_tile.texture_id).is_none());
+        assert!(atlas.get_texture_view(mono_tile.texture_id).is_none());
+        assert!(
+            atlas.get_texture_view(img_tile.texture_id).is_some(),
+            "polychrome textures must survive glyph atlas eviction"
+        );
+
+        // Re-inserting cleared glyph keys works cleanly
+        let reloaded = atlas
+            .get_or_insert_with(subpixel_key, &mut || {
+                Ok(Some((glyph_size, Cow::Owned(vec![0u8; 24 * 24 * 4]))))
+            })
+            .unwrap()
+            .unwrap();
+        assert!(atlas.get_texture_view(reloaded.texture_id).is_some());
     }
 }

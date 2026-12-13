@@ -16,10 +16,10 @@ const MERMAID_ENGINE_VERSION: &str = "mermaid-svg-0.7-v2";
 /// 公式排版结果的缓存键版本（换排版库或字体时改它）。
 const MATH_ENGINE_VERSION: &str = "mathra-1.12-v1";
 /// 排好的公式 SVG（换字号、颜色时重画用）；现排只要约 0.1ms，不必多留
-const MAX_MEMORY_FORMULAS: usize = 512;
+const MAX_MEMORY_FORMULAS: usize = 256;
 /// 公式光栅缓存上限：同时约束条数与像素总字节（按 BGRA 计），LRU 渐进淘汰而非整批清空。
-const MAX_MATH_RASTERS: usize = 512;
-const MAX_MATH_RASTER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MATH_RASTERS: usize = 256;
+const MAX_MATH_RASTER_BYTES: usize = 8 * 1024 * 1024;
 /// 公式相对正文字号的放大倍数，让公式的 x 高度与正文字体接近（STIX Two Math 的 x 高度约 0.47em）。
 const MATH_SCALE: f32 = 1.10;
 const MAX_DIAGRAM_WIDTH: f32 = 760.0;
@@ -49,9 +49,10 @@ mod worker;
 
 pub use labels::{DiagramLabel, LabelAnchor};
 
-pub use math::{math_mathml_for_export, math_svg_for_export, render_math};
+pub use math::{math_cache_key, math_mathml_for_export, math_svg_for_export, render_math};
 pub use mermaid::{
-    diagram_width, get_cached_mermaid_image, mermaid_svg_for_export, render_mermaid, render_mermaid_for_viewer,
+    diagram_width, get_cached_mermaid_image, mermaid_source_key, mermaid_svg_for_export,
+    render_mermaid, render_mermaid_for_viewer,
 };
 #[cfg(test)]
 pub use mermaid::render_mermaid_sync;
@@ -81,6 +82,58 @@ pub fn clear_memory_caches() {
     if let Ok(mut cache) = mermaid::diagram_cache().lock() {
         cache.clear();
     }
+}
+
+/// 按当前仍引用的 Mermaid 源码键精确裁剪图表缓存（避免保留任一含图表的文档就锁死全部已关闭图表）。
+pub fn prune_mermaid_keeping(keep_source_keys: &HashSet<u64>) {
+    if let Ok(mut cache) = mermaid::diagram_cache().lock() {
+        if keep_source_keys.is_empty() {
+            cache.clear();
+        } else {
+            cache.prune_keeping(keep_source_keys);
+        }
+    }
+}
+
+/// 按当前仍引用的公式缓存键精确裁剪公式 SVG 与光栅缓存。
+pub fn prune_math_keeping(keep_math_keys: &HashSet<u64>) {
+    ENGINE.with(|s| {
+        let mut st = s.borrow_mut();
+        if keep_math_keys.is_empty() {
+            for (_, img) in st.math_rasters.drain() {
+                image_cache::queue_drop_image(img.cached.render_image.clone());
+            }
+            st.math_rasters.shrink_to_fit();
+            st.math_raster_order.clear();
+            st.math_raster_order.shrink_to_fit();
+            st.math_raster_bytes = 0;
+            st.math_done = HashMap::new();
+            st.math_order = VecDeque::new();
+            return;
+        }
+        let drop_rasters: Vec<RasterKey> = st
+            .math_rasters
+            .keys()
+            .copied()
+            .filter(|(mk, _, _, _)| !keep_math_keys.contains(mk))
+            .collect();
+        for key in drop_rasters {
+            if let Some(img) = st.math_rasters.remove(&key) {
+                st.math_raster_bytes = st
+                    .math_raster_bytes
+                    .saturating_sub(img.cached.byte_size());
+                image_cache::queue_drop_image(img.cached.render_image.clone());
+            }
+        }
+        st.math_raster_order
+            .retain(|(mk, _, _, _)| keep_math_keys.contains(mk));
+        st.math_done.retain(|mk, _| keep_math_keys.contains(mk));
+        st.math_order.retain(|mk| keep_math_keys.contains(mk));
+        if st.math_rasters.capacity() > st.math_rasters.len().max(16) * 4 {
+            st.math_rasters.shrink_to_fit();
+            st.math_raster_order.shrink_to_fit();
+        }
+    });
 }
 /// 交给离屏 WebView2 做浏览器级光栅化的复杂 SVG。
 struct RenderJob {

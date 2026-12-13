@@ -29,7 +29,7 @@ use crate::workspace::types::{
 };
 
 /// 后台非活动且无未保存改动的已加载文件标签上限：超出时将最久未访问的干净标签退回延迟加载态，释放其 AST 与排版测量缓存。
-const MAX_LOADED_BG_TABS: usize = 8;
+const MAX_LOADED_BG_TABS: usize = 2;
 
 fn next_tab_access_seq() -> u64 {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -332,7 +332,9 @@ impl MarkdownWorkspace {
     fn stash_active(&mut self, cx: &App) {
         self.sync_source_into_doc(cx);
         let ix = self.active_tab;
-        let doc = std::mem::replace(&mut self.doc, placeholder_doc());
+        let mut doc = std::mem::replace(&mut self.doc, placeholder_doc());
+        // 切入后台的标签立即可释放行内解析树（切回时仅对可见块按需重建，约 20µs/段），显著压低后台常驻内存
+        doc.release_inline_views(|_| false);
         let measured = std::mem::take(&mut *self.view_cache.measured.borrow_mut());
         let tab = &mut self.tabs[ix];
         tab.doc = doc;
@@ -351,6 +353,14 @@ impl MarkdownWorkspace {
     fn hibernate_idle_background_tabs(&mut self) -> usize {
         let uploads = &self.whiteboard_upload_tabs;
         hibernate_tabs(&mut self.tabs, self.active_tab, MAX_LOADED_BG_TABS, Path::is_file, |id| {
+            uploads.contains_key(&id)
+        })
+    }
+
+    /// 将所有干净的后台磁盘标签（不限数量）全部休眠回延迟加载态（用于主页久置、失焦与最小化深度回收）。
+    pub(in crate::workspace) fn hibernate_all_clean_bg_tabs(&mut self) -> usize {
+        let uploads = &self.whiteboard_upload_tabs;
+        hibernate_tabs(&mut self.tabs, self.active_tab, 0, Path::is_file, |id| {
             uploads.contains_key(&id)
         })
     }
@@ -480,8 +490,11 @@ impl MarkdownWorkspace {
         self.status_notice = None;
         if self.mode != EditorViewMode::Wysiwyg {
             self.sync_source_editor_from_doc(focus_editor, window, cx);
-        } else if focus_editor {
-            window.focus(&self.focus_handle, cx);
+        } else {
+            self.clear_unused_source_editor(window, cx);
+            if focus_editor {
+                window.focus(&self.focus_handle, cx);
+            }
         }
         if !focus_editor && !self.file_entries.is_empty() && !window.has_active_dialog(cx) {
             self.file_tree_state.update(cx, |s, cx| s.focus(window, cx));
@@ -528,6 +541,7 @@ impl MarkdownWorkspace {
         if ix == self.active_tab {
             if self.show_home {
                 self.show_home = false;
+                self.memory.note_left_home();
                 cx.notify();
             }
             if focus_editor {
@@ -537,6 +551,8 @@ impl MarkdownWorkspace {
             }
             return;
         }
+        self.memory.note_left_home();
+        self.memory.cancel_scroll();
         self.editor_view_anim_epoch = self.editor_view_anim_epoch.wrapping_add(1);
         self.editor_view_anim_dir = if ix > self.active_tab {
             motion::ViewDirection::Left
@@ -545,6 +561,7 @@ impl MarkdownWorkspace {
         };
         self.stash_active(cx);
         self.load_tab(ix, focus_editor, window, cx);
+        self.schedule_memory_reclaim(crate::workspace::substates::ReclaimTier::PostTabSwitch, window, cx);
     }
 
     /// 当前标签能不能直接被新打开的文档替换：没改过的预览标签，或者没改过的空白未命名文档
@@ -565,17 +582,22 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         doc.set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
+        self.memory.note_left_home();
+        self.memory.cancel_scroll();
         let focus_editor = !preview;
         if self.active_is_replaceable() {
             self.discard_recovery();
             let ix = self.active_tab;
             let id = self.alloc_tab_id();
-            self.tabs[ix] = DocTab::new(id, placeholder_doc(), preview);
-            self.active_disk_stamp = doc.file_path.as_deref().and_then(file_disk_stamp);
-            self.doc = doc;
-        self.doc
-            .set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
-            self.view_cache.measured.borrow_mut().blocks.clear();
+            let old_tab = std::mem::replace(&mut self.tabs[ix], DocTab::new(id, placeholder_doc(), preview));
+            let old_doc = std::mem::replace(&mut self.doc, doc);
+            let old_measured = std::mem::take(&mut *self.view_cache.measured.borrow_mut());
+            cx.background_executor()
+                .spawn(async move { drop((old_tab, old_doc, old_measured)) })
+                .detach();
+            self.active_disk_stamp = self.doc.file_path.as_deref().and_then(file_disk_stamp);
+            self.doc
+                .set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
             self.collapsed_code_blocks.clear();
             self.last_recovery_hash = None;
             self.cursor_leaf = Some(LeafAddr::Block(0));
@@ -586,6 +608,7 @@ impl MarkdownWorkspace {
             self.scroll_handle.set_offset(Point::default());
             self.reclaim_closed_doc_media(false, window);
             self.after_doc_swapped(focus_editor, window, cx);
+            self.schedule_memory_reclaim(crate::workspace::substates::ReclaimTier::PostTabClose, window, cx);
             return;
         }
         self.stash_active(cx);
@@ -593,6 +616,7 @@ impl MarkdownWorkspace {
         let at = self.active_tab + 1;
         self.tabs.insert(at, DocTab::new(id, doc, preview));
         self.load_tab(at, focus_editor, window, cx);
+        self.schedule_memory_reclaim(crate::workspace::substates::ReclaimTier::PostTabSwitch, window, cx);
     }
 
     /// 打开文件：已经开着就切过去（单击预览打开的、这次正式打开就固定下来并把焦点切回编辑区）；
@@ -614,6 +638,7 @@ impl MarkdownWorkspace {
         self.switch_tab_inner(ix, !preview, false, window, cx);
         if from_home {
             self.show_home = false;
+            self.memory.note_left_home();
             self.home.leave_home();
             self.view_anim_epoch = self.view_anim_epoch.wrapping_add(1);
             self.view_anim_dir = motion::ViewDirection::Up;
@@ -706,10 +731,14 @@ impl MarkdownWorkspace {
         }
         if self.tabs.len() == 1 {
             let id = self.alloc_tab_id();
-            self.tabs[0] = DocTab::new(id, placeholder_doc(), false);
-            self.doc = placeholder_doc();
+            let old_tab = std::mem::replace(&mut self.tabs[0], DocTab::new(id, placeholder_doc(), false));
+            let old_doc = std::mem::replace(&mut self.doc, placeholder_doc());
+            let old_measured = std::mem::take(&mut *self.view_cache.measured.borrow_mut());
+            // 将旧文档 AST 与测量缓存移至后台线程析构，避免大文档关闭阻塞 UI 帧
+            cx.background_executor()
+                .spawn(async move { drop((old_tab, old_doc, old_measured)) })
+                .detach();
             self.active_disk_stamp = None;
-            self.view_cache.measured.borrow_mut().blocks.clear();
             self.collapsed_code_blocks.clear();
             self.last_recovery_hash = None;
             self.cursor_leaf = Some(LeafAddr::Block(0));
@@ -722,31 +751,60 @@ impl MarkdownWorkspace {
             self.flush_upload_cleanup(false, cx);
             self.after_doc_swapped(true, window, cx);
             self.show_home = true;
+            self.clear_unused_source_editor(window, cx);
+            self.memory.note_entered_home();
             self.home.ensure_browse_dir(self.folder_root.as_ref());
             self.refresh_home_data(cx);
+            self.schedule_memory_reclaim(crate::workspace::substates::ReclaimTier::PostTabClose, window, cx);
+            self.schedule_memory_reclaim(crate::workspace::substates::ReclaimTier::HomeIdle, window, cx);
             cx.notify();
             return;
         }
         if ix == self.active_tab {
-            self.tabs.remove(ix);
+            // 先释放被关文档的 AST、测量缓存与独享媒体，再载入下一个标签，彻底消除关标签瞬时内存反向飙升
+            self.memory.cancel_scroll();
+            let old_doc = std::mem::replace(&mut self.doc, placeholder_doc());
+            let old_measured = std::mem::take(&mut *self.view_cache.measured.borrow_mut());
+            let removed_tab = self.tabs.remove(ix);
+            cx.background_executor()
+                .spawn(async move { drop((old_doc, old_measured, removed_tab)) })
+                .detach();
             let next = ix.min(self.tabs.len() - 1);
+            self.reclaim_media_for_tab_index(next, window);
             self.load_tab(next, true, window, cx);
-            self.reclaim_closed_doc_media(false, window);
             self.flush_upload_cleanup(false, cx);
+            self.schedule_memory_reclaim(crate::workspace::substates::ReclaimTier::PostTabClose, window, cx);
         } else {
-            self.tabs.remove(ix);
+            let removed_tab = self.tabs.remove(ix);
+            cx.background_executor()
+                .spawn(async move { drop(removed_tab) })
+                .detach();
             if ix < self.active_tab {
                 self.active_tab -= 1;
             }
             self.reclaim_closed_doc_media(false, window);
             self.flush_upload_cleanup(false, cx);
+            self.schedule_memory_reclaim(crate::workspace::substates::ReclaimTier::PostTabClose, window, cx);
             self.save_session();
             cx.notify();
         }
     }
 
-    /// 关闭或替换文档后即时回收不再被引用的远程/本地图片、Mermaid/公式、视频封面与 GPU 纹理，
-    /// 并提示 Windows 堆归还空闲内存段，避免关闭重图文档后工作集长期停留在数百 MB。
+    /// 关标签加载下一标签前，按即将激活的 `tabs[next]` 预先裁剪媒体缓存（若目标为延迟加载态则立刻清零旧缓存）。
+    fn reclaim_media_for_tab_index(&self, next_ix: usize, window: &mut Window) {
+        let Some(tab) = self.tabs.get(next_ix) else {
+            self.reclaim_closed_doc_media(true, window);
+            return;
+        };
+        if tab.is_lazy() {
+            self.reclaim_closed_doc_media(true, window);
+            return;
+        }
+        self.prune_media_to_doc(&tab.doc, window);
+    }
+
+    /// 关闭或替换文档后即时回收不再被当前活动文档引用的图片、Mermaid/公式、白板、视频封面与 GPU 纹理。
+    /// 堆压缩与 DXGI Trim 交由动画安全静默调度器延迟执行，不在关标签动画首帧阻塞 UI 线程。
     pub(in crate::workspace) fn reclaim_closed_doc_media(
         &self,
         clear_all: bool,
@@ -759,50 +817,40 @@ impl MarkdownWorkspace {
             video_player::clear_memory_cache();
             crate::markdown::highlight::clear_cache();
             crate::markdown::highlight::release_engine();
-        } else {
-            let mut keep_keys = HashSet::new();
-            let mut any_mermaid_or_math = false;
-            let mut any_whiteboard = false;
-            let mut any_video = false;
-            let mut any_code_highlight = self.mode != EditorViewMode::Wysiwyg;
-            for ix in 0..self.tabs.len() {
-                if ix != self.active_tab && self.tabs[ix].is_lazy() {
-                    continue;
-                }
-                let doc = self.tab_doc(ix);
-                let base_dir = doc
-                    .file_path
-                    .as_deref()
-                    .and_then(Path::parent)
-                    .or(self.folder_root.as_deref());
-                collect_doc_media_refs(
-                    doc,
-                    base_dir,
-                    &mut keep_keys,
-                    &mut any_mermaid_or_math,
-                    &mut any_whiteboard,
-                    &mut any_video,
-                    &mut any_code_highlight,
-                );
-            }
-            image_cache::prune_memory_cache_keeping(&keep_keys);
-            if !any_mermaid_or_math {
-                mermaid_engine::clear_memory_caches();
-            }
-            if !any_whiteboard {
-                crate::media::whiteboard_engine::clear_memory_caches();
-            }
-            if !any_video {
-                video_player::clear_memory_cache();
-            }
-            if !any_code_highlight {
-                crate::markdown::highlight::clear_cache();
-                crate::markdown::highlight::release_engine();
-            }
+            image_cache::drain_dropped_images(window);
+            return;
+        }
+        self.prune_media_to_doc(&self.doc, window);
+    }
+
+    /// 仅保留单个文档（通常是当前活动标签）引用的媒体缓存，精准裁剪其余文档的图片/Mermaid/公式/白板/视频。
+    fn prune_media_to_doc(&self, doc: &RichDoc, window: &mut Window) {
+        let base_dir = doc
+            .file_path
+            .as_deref()
+            .and_then(Path::parent)
+            .or(self.folder_root.as_deref());
+        let mut refs = DocMediaRefs {
+            has_code_highlight: self.mode != EditorViewMode::Wysiwyg,
+            ..Default::default()
+        };
+        collect_doc_media_refs(
+            doc,
+            base_dir,
+            image_cache::is_dark_mode(),
+            crate::whiteboard::platform::hand_font_epoch(),
+            &mut refs,
+        );
+        image_cache::prune_memory_cache_keeping(&refs.images);
+        mermaid_engine::prune_mermaid_keeping(&refs.mermaid_sources);
+        mermaid_engine::prune_math_keeping(&refs.math_keys);
+        crate::media::whiteboard_engine::prune_memory_caches_keeping(&refs.whiteboard_sources);
+        video_player::prune_memory_cache_keeping(&refs.videos);
+        if !refs.has_code_highlight {
+            crate::markdown::highlight::clear_cache();
+            crate::markdown::highlight::release_engine();
         }
         image_cache::drain_dropped_images(window);
-        #[cfg(windows)]
-        platform::compact_process_heap();
     }
 
     pub(in crate::workspace) fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1488,52 +1536,150 @@ impl MarkdownWorkspace {
     }
 }
 
-/// 收集单个已加载文档引用的全部图片缓存键以及是否存在 Mermaid/公式/视频/代码高亮块，
-/// 供关闭其他标签后按引用集合精确裁剪内存缓存。
+#[derive(Default)]
+struct DocMediaRefs {
+    images: HashSet<String>,
+    mermaid_sources: HashSet<u64>,
+    math_keys: HashSet<u64>,
+    whiteboard_sources: HashSet<u64>,
+    videos: HashSet<String>,
+    has_code_highlight: bool,
+}
+
+/// 扫描行内 Markdown 文本中真实配对的 `$...$` / `$$...$$` 数学公式并收集其缓存键，
+/// 避免把普通货币金额（如 `$100`）或环境变量（如 `$PATH`）误判为公式而锁死公式缓存。
+fn collect_inline_math_keys(src: &str, math_keys: &mut HashSet<u64>) {
+    if !src.contains('$') {
+        return;
+    }
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_code_ticks = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\\' && in_code_ticks == 0 {
+            i += 2;
+            continue;
+        }
+        if b == b'`' {
+            let start = i;
+            while i < len && bytes[i] == b'`' {
+                i += 1;
+            }
+            let count = i - start;
+            if in_code_ticks == 0 {
+                in_code_ticks = count;
+            } else if in_code_ticks == count {
+                in_code_ticks = 0;
+            }
+            continue;
+        }
+        if in_code_ticks == 0 && b == b'$' {
+            let is_display = i + 1 < len && bytes[i + 1] == b'$';
+            let delim = if is_display { 2 } else { 1 };
+            let content_start = i + delim;
+            if content_start >= len {
+                break;
+            }
+            // 单 `$` 行内公式起始紧跟空白时不成立（如 "$ 100 and $ 200"）
+            if !is_display && bytes[content_start].is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            let mut j = content_start;
+            let mut found_end = None;
+            while j < len {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if is_display {
+                    if j + 1 < len && bytes[j] == b'$' && bytes[j + 1] == b'$' {
+                        found_end = Some(j);
+                        break;
+                    }
+                } else if bytes[j] == b'`' || bytes[j] == b'\n' {
+                    break;
+                } else if bytes[j] == b'$' {
+                    if j > content_start
+                        && !bytes[j - 1].is_ascii_whitespace()
+                        && bytes.get(j + 1).is_none_or(|c| !c.is_ascii_digit())
+                    {
+                        found_end = Some(j);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found_end {
+                let inner = src[content_start..end].trim();
+                if !inner.is_empty() {
+                    math_keys.insert(mermaid_engine::math_cache_key(inner, is_display));
+                }
+                i = end + delim;
+                continue;
+            }
+            i += delim;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// 收集单个已加载文档引用的全部图片、Mermaid、公式、白板、视频缓存键及代码高亮需求，
+/// 供关闭或切换标签后按精确引用集合裁剪内存缓存。
 fn collect_doc_media_refs(
     doc: &RichDoc,
     base_dir: Option<&Path>,
-    keep_keys: &mut HashSet<String>,
-    any_mermaid_or_math: &mut bool,
-    any_whiteboard: &mut bool,
-    any_video: &mut bool,
-    any_code_highlight: &mut bool,
+    dark: bool,
+    whiteboard_font_epoch: u64,
+    refs: &mut DocMediaRefs,
 ) {
     let mut record_url = |url: &str| {
         if !url.is_empty() {
-            keep_keys.insert(image_cache::cache_key_for_uri(url, base_dir));
+            refs.images.insert(image_cache::cache_key_for_uri(url, base_dir));
         }
     };
     for block in &doc.blocks {
-        if block.video_src().is_some() {
-            *any_video = true;
+        if let Some(vsrc) = block.video_src()
+            && !vsrc.is_empty()
+        {
+            refs.videos
+                .insert(video_player::cache_key_for_uri(&vsrc, base_dir));
         }
         match block {
-            RichBlock::CodeBlock { lang, .. } if lang.trim().eq_ignore_ascii_case("mermaid") => {
-                *any_mermaid_or_math = true;
+            RichBlock::CodeBlock { lang, code, .. } if lang.trim().eq_ignore_ascii_case("mermaid") => {
+                refs.mermaid_sources
+                    .insert(mermaid_engine::mermaid_source_key(code, dark));
             }
-            RichBlock::CodeBlock { .. } if block.is_whiteboard() => {
-                *any_whiteboard = true;
+            RichBlock::CodeBlock { code, .. } if block.is_whiteboard() => {
+                refs.whiteboard_sources.insert(
+                    crate::media::whiteboard_engine::compute_source_key(
+                        code,
+                        dark,
+                        whiteboard_font_epoch,
+                    ),
+                );
             }
             RichBlock::CodeBlock { .. }
             | RichBlock::Frontmatter { .. }
             | RichBlock::Definition { .. } => {
-                *any_code_highlight = true;
+                refs.has_code_highlight = true;
             }
-            RichBlock::MathBlock { .. } => {
-                *any_mermaid_or_math = true;
-                *any_code_highlight = true;
+            RichBlock::MathBlock { tex, .. } => {
+                refs.math_keys
+                    .insert(mermaid_engine::math_cache_key(tex.trim(), true));
+                refs.has_code_highlight = true;
             }
             RichBlock::HtmlBlock { html, .. } => {
-                *any_code_highlight = true;
+                refs.has_code_highlight = true;
                 let parsed = crate::markdown::html_ast::parse_html_block(html);
                 collect_html_block_img_urls(&parsed, &mut record_url);
             }
             RichBlock::Table { headers, rows, .. } => {
                 for cell in headers.iter().chain(rows.iter().flatten()) {
-                    if cell.src().contains('$') {
-                        *any_mermaid_or_math = true;
-                    }
+                    collect_inline_math_keys(cell.src(), &mut refs.math_keys);
                     if !cell.facts().has_async {
                         continue;
                     }
@@ -1544,9 +1690,7 @@ fn collect_doc_media_refs(
             }
             other => {
                 if let Some(rt) = other.rich_text() {
-                    if rt.src().contains('$') {
-                        *any_mermaid_or_math = true;
-                    }
+                    collect_inline_math_keys(rt.src(), &mut refs.math_keys);
                     // 源码里根本没有图片写法（`![` / `<img`）的段落不做行内解析：
                     // image_urls 会为每段建出并常驻完整的行内视图，5 MB 文档在 UI 线程上要花近 1 秒
                     if !rt.facts().has_async {
@@ -1646,10 +1790,9 @@ See ![logo](img/logo.png) here.
 ",
             Some(PathBuf::from("C:/sample/doc.md")),
         );
-        let (mut keep, mut math, mut video, mut code) = (HashSet::new(), false, false, false);
-        let mut wb = false;
-        collect_doc_media_refs(&doc, Some(Path::new("C:/sample")), &mut keep, &mut math, &mut wb, &mut video, &mut code);
-        assert_eq!(keep.len(), 1, "the image paragraph is still collected");
+        let mut refs = DocMediaRefs::default();
+        collect_doc_media_refs(&doc, Some(Path::new("C:/sample")), false, 0, &mut refs);
+        assert_eq!(refs.images.len(), 1, "the image paragraph is still collected");
         let mut views: Vec<bool> = doc
             .blocks
             .iter_mut()
@@ -1658,6 +1801,20 @@ See ![logo](img/logo.png) here.
         views.sort();
         // 只有含图片的那段建了行内视图，纯文本段没有被解析
         assert_eq!(views, vec![false, true]);
+    }
+
+    #[test]
+    fn inline_math_collector_ignores_currency_and_code_but_captures_formulas() {
+        let mut keys = HashSet::new();
+        collect_inline_math_keys(
+            "Total cost is $100 and $200 or $50-$99, `$x+y$` in code, $PATH too.",
+            &mut keys,
+        );
+        assert!(keys.is_empty(), "currency, env vars and inline code must not trigger math retention");
+
+        collect_inline_math_keys("Energy $E=mc^2$ and display $$a^2 + b^2 = c^2$$.", &mut keys);
+        assert!(keys.contains(&mermaid_engine::math_cache_key("E=mc^2", false)));
+        assert!(keys.contains(&mermaid_engine::math_cache_key("a^2 + b^2 = c^2", true)));
     }
 
     #[test]

@@ -10,9 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use gpui_kit::{
-    AnimationExt as _, AnyElement, Bounds, Context, FontWeight, Hsla, InteractiveElement,
+    AnimationExt as _, AnyElement, Context, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, StatefulInteractiveElement,
-    Styled, Window, canvas, deferred, div, fill, point, px, rgba, size, transparent_black,
+    Styled, Window, deferred, div, point, px, rgba, transparent_black,
 };
 use gpui_kit::base::text::editor_host::{Caret, FlowPosition, RenderContext};
 use gpui_kit::component::{ElementExt, h_flex, v_flex};
@@ -30,7 +30,6 @@ use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::ui::wysiwyg::WysiwygSurface;
 use crate::workspace::chrome::menu;
-use crate::workspace::chrome::more_menu::page_width_guide_envelope;
 use crate::workspace::{MarkdownWorkspace, ops};
 use crate::workspace::present::SlideFrame;
 use crate::workspace::types::{
@@ -135,7 +134,7 @@ impl MarkdownWorkspace {
         // 文本块首次或状态变化时会实测一次；含图片/Mermaid/公式的异步块仅在进入虚拟窗口后才渲染与加载，
         // 避免单张图就绪触发全局 epoch 递增时把整篇文档离屏图片全部唤醒重排。
         image_cache::begin_render_frame();
-        // 光栅图按当前缩放后的正文列最大宽 × 屏幕缩放解码，放大时图片依然锐利清晰
+        // 光栅图按正文列最大宽 × 屏幕缩放解码，放大时图片依然锐利清晰
         image_cache::set_display_column(col_max_w_f32, window.scale_factor());
         image_cache::set_dark_mode(dark);
         mermaid_engine::drain_svg_raster_queue(cx);
@@ -1284,58 +1283,23 @@ impl MarkdownWorkspace {
         let emoji_overlay = self.render_emoji_picker_overlay(pal, window, cx);
         let emoji_ac_overlay = self.render_emoji_autocomplete_overlay(pal, window, cx);
 
-        // 正文页宽切换时的零重排视觉过渡：整页柔和交叉落位（0.44→1.0）+ 左右边界微光弹性引导线
-        let (pw_alpha, page_width_guides) = match &self.page_width_anim {
+        // 正文页宽切换时的纯 GPU 亚像素过渡（与全站 `animate_view_dir` 同源：零重排、零灰条、零跳行抖动）
+        let surface_node: AnyElement = match &self.page_width_anim {
             Some(anim) => {
-                let alpha = (0.44 + 0.56 * anim.fade.value().clamp(0.0, 1.0)).clamp(0.44, 1.0);
-                let env = page_width_guide_envelope(anim.started.elapsed().as_secs_f32());
-                let guides = (env > 0.005).then(|| {
-                    let cur_left = anim.left_x.value();
-                    let cur_right = anim.right_x.value();
-                    let accent = pal.accent;
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            let vp_left = f32::from(bounds.origin.x);
-                            let vp_top = f32::from(bounds.origin.y);
-                            let vp_w = f32::from(bounds.size.width);
-                            let vp_h = f32::from(bounds.size.height);
-                            let rail_top = vp_top + 18.0;
-                            let rail_h = (vp_h - 36.0).max(0.0);
-                            if rail_h <= 4.0 || vp_w <= 24.0 {
-                                return;
-                            }
-                            let half = vp_w * 0.5;
-                            let left_x =
-                                vp_left + (cur_left - 12.0).clamp(6.0, (half - 2.0).max(6.0));
-                            let right_x = vp_left
-                                + (cur_right + 12.0).clamp(half + 2.0, (vp_w - 6.0).max(half + 2.0));
-                            if right_x <= left_x + 8.0 {
-                                return;
-                            }
-                            let halo = accent.opacity(0.06 * env);
-                            let line = accent.opacity(0.32 * env);
-                            for x in [left_x, right_x] {
-                                let halo_quad = Bounds::new(
-                                    point(px(x - 3.0), px(rail_top)),
-                                    size(px(6.0), px(rail_h)),
-                                );
-                                window.paint_quad(fill(halo_quad, halo).corner_radii(px(3.0)));
-                                let line_quad = Bounds::new(
-                                    point(px(x - 0.75), px(rail_top)),
-                                    size(px(1.5), px(rail_h)),
-                                );
-                                window.paint_quad(fill(line_quad, line).corner_radii(px(1.0)));
-                            }
-                        },
-                    )
-                    .absolute()
-                    .inset_0()
-                    .into_any_element()
-                });
-                (alpha, guides)
+                let p = anim.progress.value().clamp(0.0, 1.0);
+                let dx = (1.0 - p) * anim.start_dx;
+                let alpha = (0.28 + 0.72 * p).clamp(0.28, 1.0);
+                motion::offset(
+                    dx,
+                    0.0,
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .when(alpha < 0.995, |d| d.opacity(alpha))
+                        .child(surface),
+                )
             }
-            None => (1.0, None),
+            None => div().w_full().flex_none().child(surface).into_any_element(),
         };
 
         // 统一右键上下文菜单（原生 ContextMenuExt）+ 记录视口边界供嵌入式视频播放器裁剪跟随
@@ -1381,13 +1345,7 @@ impl MarkdownWorkspace {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_wysiwyg_mouse_down))
             .on_mouse_move(cx.listener(Self::on_wysiwyg_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_wysiwyg_mouse_up))
-            .child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .when(pw_alpha < 0.995, |d| d.opacity(pw_alpha))
-                    .child(surface),
-            )
+            .child(surface_node)
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -1410,7 +1368,6 @@ impl MarkdownWorkspace {
                 *scroll_bounds_slot.borrow_mut() = Some(bounds);
             })
             .child(scroll_area)
-            .when_some(page_width_guides, |d, guides| d.child(guides))
             .when_some(selection_bar, |d, bar| d.child(bar))
             .when_some(table_bar, |d, bar| d.child(bar))
             .when_some(table_image_bar, |d, bar| d.child(bar))

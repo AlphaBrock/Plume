@@ -33,6 +33,7 @@ two-face = { version = "0.4", default-features = false, features = ["syntect-fan
 emojis = "0.9"
 
 [target.'cfg(windows)'.dependencies]
+gpui-pre-windows = "0.3.15"
 webview2-com = "0.39.1"
 
 [target.'cfg(windows)'.dependencies.windows]

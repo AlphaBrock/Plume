@@ -10,7 +10,7 @@ use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::command::CommandState;
 use gpui_kit::component::input::{EditorState, InputEvent, InputState};
 use gpui_kit::component::tree::TreeState;
-use gpui_kit::{Context, ScrollHandle, UniformListScrollHandle, Window};
+use gpui_kit::{Context, ScrollHandle, UniformListScrollHandle, Window, WindowVisibility};
 use gpui_kit::prelude::*;
 
 use crate::markdown::emoji;
@@ -26,8 +26,8 @@ use crate::ui::{motion, theme};
 use crate::workspace::chrome::menu;
 use crate::workspace::{MarkdownWorkspace, recovered_doc};
 use crate::workspace::substates::{
-    DocViewCache, FindState, FootnoteHoverState, HomeSettingsState, OverlayState, SourceModeState,
-    ZoomState,
+    DocViewCache, FindState, FootnoteHoverState, HomeSettingsState, MemoryLifecycleState,
+    OverlayState, ReclaimTier, SourceModeState, ZoomState,
 };
 use crate::workspace::tabs::{self, DocTab};
 use crate::workspace::types::{EditorViewMode, FORMAT_BAR_HEIGHT, HomeTab, SidebarTab};
@@ -39,6 +39,8 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(windows)]
+        let _ = platform::detect_window_uma_gpu(window);
         let locale = cx.global::<Shell>().locale;
         let mut prefs = storage::load_prefs();
         let mut status_notice = None;
@@ -254,7 +256,9 @@ impl MarkdownWorkspace {
         // 切回窗口时：若 OS 文件监听未挂载（如网络盘/受限目录），按 3 秒防抖兜底重扫工作区；
         // 主页停留在「最近」标签时也刷新跨工作区最近文件；其余情况由 OS 文件监听实时驱动，避免 Alt-Tab 无谓扫盘。
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            let active = window.is_window_active();
+            this.memory.note_window_active(active);
+            if active {
                 // 切回窗口时立即后台核对所有已打开标签的 `(mtime, len)`（零 UI 阻塞，无 3 秒漏检），
                 // 支持外部编辑器/终端修改文件后即时自动重载（干净标签）或弹出可点击重载提示（未保存冲突）。
                 this.sync_open_tabs_from_disk(window, cx);
@@ -271,10 +275,32 @@ impl MarkdownWorkspace {
                         this.refresh_home_data(cx);
                     }
                 }
+                if this.show_home && !this.memory.home_idle_trimmed {
+                    this.schedule_memory_reclaim(ReclaimTier::HomeIdle, window, cx);
+                }
             } else {
-                // 切走窗口时关掉菜单，回来时位置可能已经不对
+                // 切走窗口时关掉菜单，回来时位置可能已经不对；若失焦超过 12s 则进入静默低内存态
                 this.close_app_menu(cx);
+                if this.memory.window_visible {
+                    this.schedule_memory_reclaim(ReclaimTier::WindowBlur, window, cx);
+                }
             }
+        }));
+        // 监听窗口最小化/隐藏与恢复可见：最小化 500ms 后自动挂起 1×1 交换链与媒体缓存，恢复时立即唤醒重绘
+        let vis_weak = cx.entity().downgrade();
+        subscriptions.push(window.observe_window_visibility(move |visibility, window, cx| {
+            let visible = visibility == WindowVisibility::Visible;
+            let _ = vis_weak.update(cx, |this, cx| {
+                this.memory.note_window_visible(visible);
+                if visible {
+                    cx.notify();
+                    if this.show_home {
+                        this.schedule_memory_reclaim(ReclaimTier::HomeIdle, window, cx);
+                    }
+                } else {
+                    this.schedule_memory_reclaim(ReclaimTier::WindowMinimize, window, cx);
+                }
+            });
         }));
         subscriptions.push(cx.subscribe_in(
             &emoji_search_input,
@@ -671,13 +697,16 @@ impl MarkdownWorkspace {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                if crate::markdown::highlight::release_idle_engine() {
-                    #[cfg(windows)]
-                    platform::compact_process_heap();
-                }
+                let released_syntax = crate::markdown::highlight::release_idle_engine();
                 if this
                     .update_in(cx, |ws, window, cx| {
-                        if ws.mode != EditorViewMode::Wysiwyg
+                        let animating = ws.has_active_animations();
+                        #[cfg(windows)]
+                        if released_syntax && !animating {
+                            platform::collect_allocator_light();
+                        }
+                        if !animating
+                            && ws.mode != EditorViewMode::Wysiwyg
                             && ws
                                 .source.mode_entered_at
                                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(6))
@@ -686,10 +715,15 @@ impl MarkdownWorkspace {
                             image_cache::release_all_gpu_textures();
                             image_cache::drain_dropped_images(window);
                             #[cfg(windows)]
-                            platform::compact_process_heap();
+                            {
+                                platform::trim_window_gpu_memory(window, None, false, false);
+                                platform::compact_process_heap();
+                            }
                         }
                         ws.autosave_recovery(cx);
-                        ws.release_offscreen_inline_views();
+                        if !animating {
+                            ws.release_offscreen_inline_views();
+                        }
                     })
                     .is_err()
                 {
@@ -912,6 +946,7 @@ impl MarkdownWorkspace {
             closed_tabs: Vec::new(),
             active_disk_stamp,
             pending_close: None,
+            memory: MemoryLifecycleState::new((1, 0, 1, 1, 1)),
             hot_handoff_exiting: false,
             focus_handle,
             _subscriptions: subscriptions,
@@ -925,6 +960,9 @@ impl MarkdownWorkspace {
             ws.refresh_workspace_tree(None, cx);
         }
         ws.refresh_home_data(cx);
+        if ws.show_home {
+            ws.schedule_memory_reclaim(ReclaimTier::HomeIdle, window, cx);
+        }
         ws
     }
 

@@ -73,8 +73,8 @@ pub const SPRING_BLINK: SpringParams = SpringParams::new(0.20, 1.0);
 pub const SPRING_TYPEWRITER: SpringParams = SpringParams::new(0.22, 1.0);
 /// 段落聚焦模式透明度聚光灯过渡
 pub const SPRING_FOCUS_DIM: SpringParams = SpringParams::new(0.18, 1.0);
-/// 正文页宽切换时的左右边界微光引导线弹性滑移（~250ms 轻回弹落位，绝不越界）
-pub const SPRING_PAGE_WIDTH: SpringParams = SpringParams::new(0.25, 0.80);
+/// 正文页宽切换时的纯 GPU 亚像素柔和过渡弹簧（临界阻尼 ~360ms 零回弹、零重排抖动，对齐全局 `SPRING_VIEW` / `SPRING_PANEL` 节奏）
+pub const SPRING_PAGE_WIDTH: SpringParams = SpringParams::new(0.30, 1.0);
 /// 复选框勾选等超微元素灵动弹出（~200ms 轻弹）
 pub const SPRING_MICRO_POP: SpringParams = SpringParams::new(0.22, 0.62);
 /// 侧栏、抽屉、格式栏这类会推动正文的面板：高阻尼顺滑推开，不晃正文
