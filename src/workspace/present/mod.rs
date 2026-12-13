@@ -1,15 +1,17 @@
 //! 演示（放映）模式：文档按 [`split`] 的规则分页，全屏逐页播放（方案见 `docs/SLIDES_MODE_DESIGN.md`）。
 //!
-//! 放映复用编辑区的渲染：当前页以外的块全部隐藏，按 16:9 画布放大，编辑交互全部关掉。为了不动编辑状态：
+//! 放映复用编辑区的渲染：当前页以外的块全部隐藏，铺满当前视口（自适应 4:3、3:2、16:10、16:9、21:9 等各种
+//! 屏幕比例，无黑边），编辑交互全部关掉。为了不动编辑状态：
 //! - 放映层有自己的焦点，按键和文字输入都到不了编辑区，文档只读；
 //! - 有自己的滚动句柄和测量缓存，编辑区的滚动位置、各块实测高度原样保留，退出后不用还原；
 //! - 盖在整个窗口上，鼠标事件由最上面一层透明输入层统一处理（单击翻页、滚轮翻页）。
 //!
 //! 外框收起、系统全屏、顶栏浮现和退出按钮复用沉浸模式套件（[`ImmersiveKind::Present`]）。
-//! 画笔、激光笔、橡皮擦复用白板的画法，见 [`ink`]。
+//! 画笔、激光笔、橡皮擦复用白板的画法，见 [`ink`]；左下角折叠胶囊浮动工具栏见 [`toolbar`]。
 
 pub(in crate::workspace) mod ink;
 pub(in crate::workspace) mod split;
+pub(in crate::workspace) mod toolbar;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -19,17 +21,15 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AnyElement, Context, FillOptions, FillRule, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, PathStyle,
-    Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle, StrokeOptions, Styled, Window, canvas, div, point,
-    px,
+    LineCap, LineJoin, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathBuilder, PathStyle, Pixels,
+    Point, ScrollDelta, ScrollEvent, ScrollHandle, StrokeOptions, Styled, Window, canvas, div, point, px,
 };
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{Icon, Selectable, WindowExt};
+use gpui_kit::component::{WindowExt, h_flex};
 use gpui_kit::prelude::*;
 
 use crate::ui::motion::{self, Spring};
-use crate::ui::theme::Palette;
+use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{Color, Vec2, vec2};
 use crate::whiteboard::render::{LASER_COLOR, LASER_WIDTH, laser_shape};
 use crate::whiteboard::session::LASER_TICK;
@@ -39,10 +39,13 @@ use crate::workspace::types::{EditorViewMode, MeasureCache};
 
 use ink::{Ink, PEN_COLOR, PEN_LINE, PresentTool};
 use split::{SlideUnit, SplitRule};
+use toolbar::{BAR_H, INTRO_REVEAL, TIMER_SLOP, ToolbarState, corner_edges};
 
-
-/// 设计画布：所有尺寸按 1280×720 设计，再按实际画布等比缩放
+/// 参考设计尺寸：字号与边距以 1280×720 为基准，按当前视口的较小边等比缩放，同时纸面铺满整个视口
 const DESIGN_W: f32 = 1280.0;
+const DESIGN_H: f32 = 720.0;
+/// 超宽屏（21:9 / 32:9）上正文排版列的最大设计宽度，避免单行文字拉得过长；纸面背景仍铺满全屏无黑边
+const MAX_CONTENT_DESIGN_W: f32 = 1520.0;
 /// 设计画布上的正文字号
 const DESIGN_BODY_FONT: f32 = 24.0;
 /// 设计画布上的左右、上下页边距
@@ -56,15 +59,33 @@ const FLIP_LINES: f32 = 1.0;
 const WHEEL_GESTURE_GAP: Duration = Duration::from_millis(250);
 /// 长页页内滚动时一行滚多少像素
 const LINE_PX: f32 = 40.0;
-/// 画布底部的工具条（左边画笔等工具、中间提示、右边页码）有多高（设计单位）；内容排在它上面，永远不会被工具挡住
-const FOOTER_H: f32 = 52.0;
 /// 换页时新一页的内容从这么远（设计单位）滑进来；进放映时内容从下面这么远升上来
 const TURN_SHIFT: f32 = 72.0;
 const ENTER_RISE: f32 = 24.0;
 /// 进放映后这么久内画布尺寸变了（窗口刚切到全屏），进场动画重新来
 const ENTER_SETTLE: Duration = Duration::from_millis(800);
-/// 一进放映工具条旁边带一句提示，过这么久收起
-const TOOLS_HINT: Duration = Duration::from_millis(5000);
+
+/// 视口自适应排版参数：画布始终铺满窗口无黑边，字号按短边相对 1280×720 等比缩放
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ViewportLayout {
+    pub(super) canvas_w: f32,
+    pub(super) canvas_h: f32,
+    pub(super) content_w: f32,
+    pub(super) scale: f32,
+}
+
+fn compute_viewport_layout(viewport_w: f32, viewport_h: f32) -> ViewportLayout {
+    let canvas_w = viewport_w.max(320.0);
+    let canvas_h = viewport_h.max(180.0);
+    let scale = (canvas_w / DESIGN_W).min(canvas_h / DESIGN_H).max(0.35);
+    let content_w = canvas_w.min((MAX_CONTENT_DESIGN_W * scale).round());
+    ViewportLayout {
+        canvas_w,
+        canvas_h,
+        content_w,
+        scale,
+    }
+}
 
 pub(in crate::workspace) struct Presentation {
     slides: Vec<Range<usize>>,
@@ -83,17 +104,19 @@ pub(in crate::workspace) struct Presentation {
     measured: Rc<RefCell<MeasureCache>>,
     /// 当前页的缩放状态
     fit: FitState,
-    /// 量好的每页缩放比：`(页, 画布宽, 画布高) → 比例`，再翻回来时直接用
+    /// 量好的每页缩放比：`(页, 视口宽, 视口高) → 比例`，再翻回来时直接用
     fits: HashMap<(usize, u32, u32), f32>,
     /// 这一帧排出来的内容高度，以及排版时用的缩放比（位模式）
     content_h: Rc<Cell<(u32, f32)>>,
     wheel: WheelGesture,
-    /// 画布在窗口里的位置（逻辑像素）和缩放，鼠标坐标换算到设计画布用；每帧渲染时更新
+    /// 画布在窗口里的位置（逻辑像素）和缩放，鼠标坐标换算用；每帧渲染时更新
     canvas: Canvas,
     /// 画笔、激光笔、橡皮擦
     ink: Ink,
-    /// 放映开始的时间：开头那几秒工具条旁边带一句提示
+    /// 放映开始的时间：刚切全屏导致尺寸变化时重播进场动画
     started: Instant,
+    /// 底部浮动工具栏的状态机与弹簧
+    toolbar: ToolbarState,
     /// 进场、换页动画的进度（0 → 1 的弹簧）
     turn: Spring,
     /// 1 往后翻（新页从右边滑进来），-1 往前翻，0 刚进放映（整页从黑场淡入、内容升上来）
@@ -137,12 +160,12 @@ pub(in crate::workspace) struct SlideFrame {
     pub mask: Vec<bool>,
     /// 相对用户基准字号的缩放倍率
     pub zoom: f32,
+    /// 正文列最大宽度（4:3 / 3:2 / 16:10 / 16:9 铺满视口宽，超宽屏居中限宽）
     pub canvas_w: f32,
-    /// 排内容的那块高度：画布去掉底部工具条
+    /// 排内容可用的完整高度（不再被底部工具栏硬切分）
     pub canvas_h: f32,
     pub margin_x: f32,
     pub margin_y: f32,
-    /// 内容下边距：下面还有底部工具条，比上边距小
     pub margin_bottom: f32,
     pub measured: Rc<RefCell<MeasureCache>>,
     pub scroll: ScrollHandle,
@@ -220,6 +243,7 @@ impl MarkdownWorkspace {
         }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let now = Instant::now();
         self.presentation = Some(Presentation {
             slides,
             units,
@@ -237,18 +261,14 @@ impl MarkdownWorkspace {
             wheel: WheelGesture::default(),
             canvas: Canvas::default(),
             ink: Ink::default(),
-            started: Instant::now(),
+            started: now,
+            toolbar: ToolbarState::new(now),
             turn: Spring::new(0.0, motion::SPRING_MORPH),
             turn_dir: 0.0,
             turn_pending: true,
             progress: Spring::new(0.0, motion::SPRING_PANEL),
         });
-        // 到点收起工具条旁边那句提示
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TOOLS_HINT).await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+        self.schedule_toolbar_refresh(INTRO_REVEAL + TIMER_SLOP, cx);
         cx.notify();
     }
 
@@ -308,6 +328,17 @@ impl MarkdownWorkspace {
                 p.ink.clear_all();
             }
         }
+        // 指针移出窗口外时清掉悬停状态，避免工具栏一直卡在展开态
+        let reduce = cx.reduce_motion();
+        if let Some(p) = self.presentation.as_mut() {
+            if !window.is_window_hovered() {
+                p.toolbar.hovered = false;
+            }
+            p.toolbar.sync_target(Instant::now(), p.ink.busy(), reduce);
+            if p.toolbar.reveal.is_moving() {
+                window.request_animation_frame();
+            }
+        }
     }
 
     fn go_to_slide(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -325,7 +356,7 @@ impl MarkdownWorkspace {
         }
     }
 
-    fn step_slide(&mut self, forward: bool, cx: &mut Context<Self>) {
+    pub(super) fn step_slide(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(p) = self.presentation.as_ref() else { return };
         let next = if forward { p.current + 1 } else { p.current.saturating_sub(1) };
         self.go_to_slide(next, cx);
@@ -364,14 +395,14 @@ impl MarkdownWorkspace {
         }
     }
 
-    fn set_present_tool(&mut self, tool: PresentTool, cx: &mut Context<Self>) {
+    pub(super) fn set_present_tool(&mut self, tool: PresentTool, cx: &mut Context<Self>) {
         if let Some(p) = self.presentation.as_mut() {
             p.ink.set_tool(tool);
             cx.notify();
         }
     }
 
-    fn clear_slide_ink(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn clear_slide_ink(&mut self, cx: &mut Context<Self>) {
         if let Some(p) = self.presentation.as_mut()
             && p.ink.clear_slide(p.current)
         {
@@ -393,7 +424,13 @@ impl MarkdownWorkspace {
 
     fn on_present_mouse_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
         let Some((canvas, content)) = self.present_point(ev.position) else { return };
+        let reduce = cx.reduce_motion();
         let Some(p) = self.presentation.as_mut() else { return };
+        // 点击页面任意处时取消触屏对折叠胶囊的临时固定
+        if p.toolbar.pinned_open {
+            p.toolbar.pinned_open = false;
+            p.toolbar.sync_target(Instant::now(), p.ink.busy(), reduce);
+        }
         let (slide, scale) = (p.current, p.canvas.scale);
         match p.ink.tool {
             PresentTool::Pointer => {
@@ -469,7 +506,7 @@ impl MarkdownWorkspace {
         .detach();
     }
 
-    fn on_present_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_present_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Windows 上鼠标滚轮和触控板都报成「行」（滚轮一格 = 系统设置的行数，通常 3 行；触控板是一串零点几行的小量，
         // 抬手后还有一段惯性）。连续的一串滚动算一次手势，一次手势最多翻一页，否则触控板一划会连翻好几页
         let lines = match event.delta {
@@ -488,7 +525,7 @@ impl MarkdownWorkspace {
         let overflow = f32::from(p.scroll.max_offset().y.abs());
         if overflow > 0.5 {
             // 缩到最小仍放不下的长页：滚轮只在页内滚，滚到头也不翻页（滚过头一下就跳页太容易误触），
-            // 翻页交给单击和方向键，页底有提示
+            // 翻页交给单击和方向键，页底有浮动提示
             let cur = f32::from(p.scroll.offset().y);
             let next = (cur + lines * LINE_PX).clamp(-overflow, 0.0);
             if (next - cur).abs() > 0.1 {
@@ -513,8 +550,8 @@ impl MarkdownWorkspace {
         }
     }
 
-    /// 每帧渲染前算好放映页参数（分页、画布、缩放比），没在放映时返回 None
-    fn prepare_slide_frame(&mut self, window: &mut Window) -> Option<(SlideFrame, usize, usize, bool)> {
+    /// 每帧渲染前算好放映页参数（分页、自适应视口画布、缩放比），没在放映时返回 None
+    fn prepare_slide_frame(&mut self, window: &mut Window) -> Option<(SlideFrame, ViewportLayout, usize, usize, bool)> {
         self.presentation.as_ref()?;
         let base_font = self.base_font_size();
         let total_blocks = self.doc.blocks.len();
@@ -523,22 +560,18 @@ impl MarkdownWorkspace {
             return None;
         }
 
-        // 16:9 画布放在窗口正中，多出来的地方留黑边
+        // 画布直接铺满当前视口（消除 4:3 / 3:2 / 16:10 等屏幕的黑边），字号与边距按短边等比缩放
         let vs = window.viewport_size();
-        let (win_w, win_h) = (f32::from(vs.width).max(320.0), f32::from(vs.height).max(180.0));
-        let canvas_w = win_w.min(win_h * 16.0 / 9.0).floor();
-        let canvas_h = (canvas_w * 9.0 / 16.0).floor();
-        let scale = canvas_w / DESIGN_W;
-        // 内容只排在底部工具条上面
-        let area_h = canvas_h - footer_h(scale);
+        let layout = compute_viewport_layout(f32::from(vs.width), f32::from(vs.height));
+        let area_h = layout.canvas_h;
         p.canvas = Canvas {
-            x: ((f32::from(vs.width) - canvas_w) / 2.0).max(0.0),
-            y: ((f32::from(vs.height) - canvas_h) / 2.0).max(0.0),
-            scale,
+            x: 0.0,
+            y: 0.0,
+            scale: layout.scale,
         };
 
-        // 缩放比：进新页（或画布尺寸变了）时从 1 开始；排出来放不下就按比例缩小再排，直到放得下或到下限
-        let key = (p.current, canvas_w as u32, canvas_h as u32);
+        // 缩放比：进新页（或视口尺寸变了）时从 1 开始；排出来放不下就按比例缩小再排，直到放得下或到下限
+        let key = (p.current, layout.canvas_w.round() as u32, layout.canvas_h.round() as u32);
         if p.fit.key != key {
             // 刚进放映窗口才切到全屏：画布尺寸变了，进场动画在新尺寸上重新来
             if p.fit.key.0 == key.0 && p.turn_dir == 0.0 && p.started.elapsed() < ENTER_SETTLE {
@@ -569,22 +602,23 @@ impl MarkdownWorkspace {
         for i in range.clone().take_while(|&i| i < total_blocks) {
             mask[i] = !p.shows(i);
         }
-        let zoom = DESIGN_BODY_FONT * scale * p.fit.fit / base_font.max(1.0);
+        let zoom = DESIGN_BODY_FONT * layout.scale * p.fit.fit / base_font.max(1.0);
+        let margin_y = (DESIGN_MARGIN_Y * layout.scale).round();
         let frame = SlideFrame {
             mask,
             zoom,
-            canvas_w,
+            canvas_w: layout.content_w,
             canvas_h: area_h,
-            margin_x: (DESIGN_MARGIN_X * scale).round(),
-            margin_y: (DESIGN_MARGIN_Y * scale).round(),
-            margin_bottom: (DESIGN_MARGIN_Y * 0.5 * scale).round(),
+            margin_x: (DESIGN_MARGIN_X * layout.scale).round(),
+            margin_y,
+            margin_bottom: margin_y,
             measured: p.measured.clone(),
             scroll: p.scroll.clone(),
             content_h: p.content_h.clone(),
             fit_bits: p.fit.fit.to_bits(),
             fits,
         };
-        Some((frame, p.current, p.slides.len(), p.fit.settled))
+        Some((frame, layout, p.current, p.slides.len(), p.fit.settled))
     }
 
     /// 盖住整个窗口的放映层；没在放映时返回 None
@@ -594,27 +628,27 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (frame, current, count, settled) = self.prepare_slide_frame(window)?;
+        let (frame, layout, current, count, settled) = self.prepare_slide_frame(window)?;
         let focus = self.presentation.as_ref()?.focus.clone();
-        let canvas_w = frame.canvas_w;
-        let scale = canvas_w / DESIGN_W;
-        let canvas_h = (canvas_w * 9.0 / 16.0).floor();
-        let footer = footer_h(scale);
+        let scale = layout.scale;
         let doc = self.render_wysiwyg_document(pal, Some(&frame), window, cx);
         let locale = Self::locale(cx);
 
         let progress = (current + 1) as f32 / count.max(1) as f32;
-        let text_size = px((13.0 * scale).clamp(11.0, 18.0));
+        let (edge_x, edge_y) = corner_edges(scale);
+        let page_text_size = px((13.0 * scale).clamp(11.0, 16.0));
 
-        // 长页（页内可滚动）的提示放在底部工具条中间：还没滚到底时提示往下滚，到底了提示怎么翻页
+        // 长页（页内可滚动）的提示改为底部居中轻量浮动胶囊，不占用普通页高度
         let p = self.presentation.as_ref()?;
         let overflow = f32::from(p.scroll.max_offset().y.abs());
         let scroll_hint = (overflow > 0.5).then(|| {
             let at_end = f32::from(p.scroll.offset().y) <= -overflow + 1.0;
-            if at_end { locale.text("present_scroll_end_hint") } else { locale.text("present_scroll_more_hint") }
+            if at_end {
+                locale.text("present_scroll_end_hint")
+            } else {
+                locale.text("present_scroll_more_hint")
+            }
         });
-        // 一进放映的头几秒，工具旁边说一句有画笔和激光笔（长页的滚动提示优先）
-        let tools_hint = (scroll_hint.is_none() && p.started.elapsed() < TOOLS_HINT).then(|| locale.text("present_tools_hint"));
 
         // 进场、换页的弹簧：这一页排好了才开始弹
         let reduce = cx.reduce_motion();
@@ -654,42 +688,59 @@ impl MarkdownWorkspace {
         let pens = p.ink.pen_paths(current);
         let lasers = p.ink.laser_trails(Instant::now());
         crate::whiteboard::platform::set_tool_cursor(window, tool.cursor());
-        let ink = (!pens.is_empty() || !lasers.is_empty())
-            .then(|| ink_canvas(pens, lasers, scale, scroll_y));
+        let ink = (!pens.is_empty() || !lasers.is_empty()).then(|| ink_canvas(pens, lasers, scale, scroll_y));
 
-        // 底部工具条：内容排在它上面。左边工具（画在输入层上面，见下）、中间提示、右边页码
-        let footer_strip = div()
-            .flex_none()
-            .h(px(footer))
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(text_size)
-            .text_color(pal.text_dimmed)
-            .children(scroll_hint)
-            .child(
-                div()
-                    .absolute()
-                    .right(px((24.0 * scale).round()))
-                    .bottom_0()
-                    .h(px(footer))
-                    .flex()
-                    .items_center()
-                    .child(format!("{} / {}", current + 1, count)),
-            );
-
+        // 底部极细进度条 + 右下角低干扰悬浮页码（不占内容高度）
         let progress_bar = div()
             .absolute()
             .left_0()
             .bottom_0()
-            .h(px((3.0 * scale).max(2.0)))
-            .w(px(canvas_w * progress_now))
-            .bg(pal.accent.opacity(0.7));
-        // 内容（和这一页的笔迹）一起滑进来；纸面、底部工具条和页码不动，换页时不会闪黑
+            .h(px((2.5 * scale).clamp(2.0, 3.5).round()))
+            .w(px(layout.canvas_w * progress_now))
+            .bg(pal.accent.opacity(0.6));
+
+        let page_counter = div()
+            .absolute()
+            .right(px(edge_x))
+            .bottom(px(edge_y))
+            .h(px(BAR_H))
+            .flex()
+            .items_center()
+            .text_size(page_text_size)
+            .text_color(pal.text_dimmed.opacity(0.72))
+            .child(format!("{} / {}", current + 1, count));
+
+        let scroll_hint_pill = scroll_hint.map(|hint| {
+            h_flex()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(edge_y))
+                .h(px(BAR_H))
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded_full()
+                        .bg(pal.card_surface.opacity(0.90))
+                        .border_1()
+                        .border_color(pal.panel_border)
+                        .shadow(theme::card_shadow(cx))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(pal.text_muted)
+                        .child(hint),
+                )
+        });
+
+        // 内容（和这一页的笔迹）铺满整屏并一起滑进来；纸面与页码不动，换页时不会闪黑
         let content = div()
             .relative()
             .flex_1()
+            .w_full()
             .min_h_0()
             .flex()
             .flex_col()
@@ -700,16 +751,15 @@ impl MarkdownWorkspace {
             .children(ink);
         let slide = div()
             .relative()
-            .flex_none()
-            .w(px(canvas_w))
-            .h(px(canvas_h))
+            .size_full()
             .overflow_hidden()
             .bg(pal.paper_bg)
             .flex()
             .flex_col()
             .opacity(page_opacity)
             .child(content)
-            .child(footer_strip)
+            .child(page_counter)
+            .children(scroll_hint_pill)
             .child(progress_bar);
 
         // 最上面一层透明输入层：吞掉所有鼠标事件，卡片上的按钮、链接、勾选框在放映时都点不到
@@ -738,71 +788,8 @@ impl MarkdownWorkspace {
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| this.on_present_wheel(ev, window, cx)))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_present_mouse_move(ev, cx)));
 
-        // 工具一直在底部工具条左边，不浮在内容上；平时淡一点免得抢观众视线，指针移上去才全亮。
-        // 它盖在输入层上面（不然点不到），在它上面滚动照样交给翻页/页内滚动
-        let vs = window.viewport_size();
-        let left = ((f32::from(vs.width) - canvas_w) / 2.0).max(0.0) + (DESIGN_MARGIN_X * scale * 0.5).round();
-        let top = ((f32::from(vs.height) - canvas_h) / 2.0).max(0.0) + canvas_h - footer;
-        let tool_button = |id: &'static str, icon: &'static str, tip: &'static str, t: PresentTool, cx: &mut Context<Self>| {
-            Button::new(id)
-                .ghost()
-                .icon(Icon::default().path(icon))
-                .tooltip(tip)
-                .selected(tool == t)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let next = if tool == t && t != PresentTool::Pointer { PresentTool::Pointer } else { t };
-                    this.set_present_tool(next, cx);
-                }))
-        };
-        let separator = || div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(pal.subtle_border);
-        let toolbar = div()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .h(px(footer))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(
-                div()
-                    .id("present-toolbar")
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .opacity(if tool == PresentTool::Pointer { 0.55 } else { 0.85 })
-                    .hover(|s| s.opacity(1.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| this.on_present_wheel(ev, window, cx)))
-                    .child(
-                        Button::new("present-prev")
-                            .ghost()
-                            .icon(Icon::default().path("icons/chevron-left.svg"))
-                            .tooltip(locale.text("present_prev"))
-                            .on_click(cx.listener(|this, _, _, cx| this.step_slide(false, cx))),
-                    )
-                    .child(
-                        Button::new("present-next")
-                            .ghost()
-                            .icon(Icon::default().path("icons/chevron-right.svg"))
-                            .tooltip(locale.text("present_next"))
-                            .on_click(cx.listener(|this, _, _, cx| this.step_slide(true, cx))),
-                    )
-                    .child(separator())
-                    .child(tool_button("present-pointer", "icons/mouse-pointer-2.svg", locale.text("present_pointer"), PresentTool::Pointer, cx))
-                    .child(tool_button("present-pen", "icons/pencil.svg", locale.text("present_pen"), PresentTool::Pen, cx))
-                    .child(tool_button("present-laser", "icons/mouse-pointer-click.svg", locale.text("present_laser"), PresentTool::Laser, cx))
-                    .child(tool_button("present-eraser", "icons/eraser.svg", locale.text("present_eraser"), PresentTool::Eraser, cx))
-                    .child(separator())
-                    .child(
-                        Button::new("present-clear-ink")
-                            .ghost()
-                            .icon(Icon::default().path("icons/brush-cleaning.svg"))
-                            .tooltip(locale.text("present_clear_ink"))
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_slide_ink(cx))),
-                    ),
-            )
-            .children(tools_hint.map(|hint| div().text_size(text_size).text_color(pal.text_dimmed).child(hint)));
+        let floating_toolbar =
+            self.render_floating_toolbar(pal, layout, tool, &focus, scroll_hint.is_some(), cx);
 
         Some(
             div()
@@ -816,20 +803,12 @@ impl MarkdownWorkspace {
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_present_mouse_up(cx)))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_present_mouse_up(cx)))
                 .bg(gpui_kit::black())
-                .flex()
-                .items_center()
-                .justify_center()
                 .child(slide)
                 .child(input_layer)
-                .child(toolbar)
+                .children(floating_toolbar)
                 .into_any_element(),
         )
     }
-}
-
-/// 底部工具条的高度（逻辑像素）：跟着画布缩放，但不小于放得下一排按钮
-fn footer_h(scale: f32) -> f32 {
-    (FOOTER_H * scale).clamp(44.0, 80.0).round()
 }
 
 /// 画笔和激光的矢量画布，盖满整张放映页。`pens` 是内容坐标（跟着页内滚动 `scroll_y` 走），`lasers` 是画布坐标
@@ -876,7 +855,8 @@ fn ink_canvas(pens: Vec<Vec<Vec2>>, lasers: Vec<Vec<(Vec2, f32)>>, scale: f32, s
                 let screen: Vec<(Vec2, f32)> =
                     trail.iter().map(|(p, strength)| (vec2(p.x * scale, p.y * scale), *strength)).collect();
                 let (dots, joins) = laser_shape(&screen, LASER_WIDTH);
-                let mut path = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions { fill_rule: FillRule::NonZero }));
+                let mut path =
+                    PathBuilder::fill().with_style(PathStyle::Fill(FillOptions { fill_rule: FillRule::NonZero }));
                 // 各块方向一致，非零规则下重叠处不会抵消
                 let mut add = |mut polygon: Vec<Vec2>| {
                     if signed_area(&polygon) < 0.0 {
@@ -908,7 +888,7 @@ fn ink_canvas(pens: Vec<Vec<Vec2>>, lasers: Vec<Vec<(Vec2, f32)>>, scale: f32, s
     .inset_0()
 }
 
-fn color_hex(color: Color) -> u32 {
+pub(super) fn color_hex(color: Color) -> u32 {
     (u32::from(color.0) << 16) | (u32::from(color.1) << 8) | u32::from(color.2)
 }
 
@@ -920,4 +900,40 @@ fn signed_area(polygon: &[Vec2]) -> f32 {
         .map(|(a, b)| a.x * b.y - b.x * a.y)
         .sum::<f32>()
         / 2.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_layout_fills_all_aspect_ratios_without_letterboxing() {
+        // Surface Laptop 3:2 (1504×1003 逻辑像素)
+        let surface = compute_viewport_layout(1504.0, 1003.0);
+        assert_eq!(surface.canvas_w, 1504.0);
+        assert_eq!(surface.canvas_h, 1003.0);
+        assert_eq!(surface.content_w, 1504.0);
+        assert!((surface.scale - 1504.0 / DESIGN_W).abs() < 1e-4);
+
+        // 4:3 (1024×768)
+        let four_three = compute_viewport_layout(1024.0, 768.0);
+        assert_eq!(four_three.canvas_w, 1024.0);
+        assert_eq!(four_three.canvas_h, 768.0);
+        assert_eq!(four_three.content_w, 1024.0);
+        assert!((four_three.scale - 0.8).abs() < 1e-4);
+
+        // 16:9 (1920×1080)
+        let widescreen = compute_viewport_layout(1920.0, 1080.0);
+        assert_eq!(widescreen.canvas_w, 1920.0);
+        assert_eq!(widescreen.canvas_h, 1080.0);
+        assert_eq!(widescreen.content_w, 1920.0);
+        assert!((widescreen.scale - 1.5).abs() < 1e-4);
+
+        // 21:9 超宽屏 (2560×1080)：纸面铺满 2560，字号由高度定标，正文列宽适度封顶居中
+        let ultrawide = compute_viewport_layout(2560.0, 1080.0);
+        assert_eq!(ultrawide.canvas_w, 2560.0);
+        assert_eq!(ultrawide.canvas_h, 1080.0);
+        assert!((ultrawide.scale - 1.5).abs() < 1e-4);
+        assert_eq!(ultrawide.content_w, (MAX_CONTENT_DESIGN_W * 1.5).round());
+    }
 }

@@ -358,7 +358,7 @@
   "present_laser": "Laser Pointer (K)",
   "present_eraser": "Eraser (E)",
   "present_clear_ink": "Clear Ink on This Slide (Delete)",
-  "present_tools_hint": "← Pen (P), laser pointer (K) and eraser (E) are here for marking up slides",
+  "present_tools_hint": "← Folds into a corner pill in 3.5s; hover to expand (P Pen / K Laser / E Eraser)",
   "present_scroll_more_hint": "Long slide: scroll to see more",
   "present_scroll_end_hint": "End of slide · click or press → to continue",
   "cmd_present_from_start": "Present from Start",
