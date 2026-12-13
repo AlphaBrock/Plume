@@ -4,6 +4,29 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.5.0] - 2026-12-13
+
+### Added
+
+- **Built-In Excalidraw Whiteboard & Scratch Whiteboard**: Added a pure-Rust hand-drawn vector whiteboard editor embedded directly in the editor area with shapes, elbow-routed arrows, freehand drawing, text, embedded images, sticky notes, comments, on-canvas find, and SVG/PNG/`.excalidraw` export; boards persist as official `.excalidraw.svg` files with lossless Markdown round-trips, PicGo upload support, dark-mode SVG inversion, dirty-rect rendering, and an optional downloadable hand-drawn font in Settings -> Image. Also added a document-independent **Scratch Whiteboard** accessible from the top bar and command palette that auto-saves across sessions.
+- **Slides Presentation Mode (`F5`)**: Play any Markdown document full screen as a presentation deck—headings and horizontal rules split slides automatically (with frontmatter rule overrides), speaker-note HTML comments stay hidden, and layouts fill 16:9, 16:10, 3:2, 4:3, and ultrawide screens without black bars while long slides scroll smoothly inside the page. Includes live pen (`P`), laser pointer (`K`), and eraser (`E`) annotations plus a collapsible bottom-left floating pill toolbar.
+- **Immersive Focus Mode (`F11`) & Three-Step Page Width**: Added full-window Focus Mode (`F11`) with an auto-hiding floating top bar (while renaming `F8` to Focus Paragraph spotlight), and replaced the two-state wide-paper toggle with **Standard / Wide / Full** page widths selectable from preview cards in the More menu, Settings, or command palette with spring-gliding margin guide rails.
+- **MIT License**: Added the `MIT` `LICENSE` file and declared `license = "MIT"` in `Cargo.toml`.
+
+### Improved & Performance
+
+- **Global Apple-Style Spring Motion & 180 Hz Frame Pacing**: Rebuilt interactive transitions on zero-relayout GPU subpixel analytic springs (`src/ui/motion.rs`) with bidirectional overlay enter/exit presence, Traveling Lens indicators (nav rail, top tab bar, sidebar outline, page-width picker, presenter toolbar), gliding/breathing WYSIWYG caret, bidirectional Enter/Backspace/Paste/Table row flow shifts, `Alt+Up/Down` block swap springs, smooth spring scrolling, and FLIP spring reflow for Home folder/document grids when toggling the shortcuts drawer, resizing, or sorting. Added `[profile.dev.package."*"] opt-level = 2`, paused offscreen pre-measurement during active animations, tightened viewport overscan, and added first-frame stall rebasing for smooth high-refresh rendering.
+- **Redesigned Inline Video & Audio Cards with Seamless Playback**: Unified `<video>` / `<audio>` cards with Plume's card shell, left gutter media icons, a compact audio player layout, and a smoothly revealing wrapped HTML source drawer; replaced 1-bit GDI window clipping with GPU anti-aliased CSS framing (eliminating jagged black edges), added dedicated autoplay WebView2 offscreen staging and warm instance reuse for true one-click flicker-free playback, and synchronized playback visibility across focus mode, overlays, and tab switches.
+- **Refined Code Palette, Native Mermaid Highlighting & Lightbox Zoom**: Introduced a unified role-based syntax highlight palette (`#2d2a2e` dark / `#faf6f4` light) shared across code blocks, source mode, and HTML/PDF exports, plus a zero-dependency Mermaid tokenizer and lightweight Mermaid card editor; Mermaid cards now display the full diagram with a **Zoom** button that opens the full-screen image viewer at up to 2x resolution.
+- **Categorized Editor More Menu & Synced Shortcuts**: Reorganized the top-bar More menu into View, Document, and Utility groups with side submenus (View & Layout, Page Width, Present, File, Export), synced missing keyboard shortcuts, and standardized `Kbd` hint styling.
+
+### Fixed
+
+- Fixed bottom-clamped left block menus and `/` slash menus hard-jumping upward when opening taller secondary/tertiary submenus: cascading panels now anchor independently beside their parent (automatically flipping left near the right window edge) with bidirectional `SPRING_MENU` transitions.
+- Fixed Home page folder and document lists not refreshing immediately after creating files or folders, and guarded async Home scans with a monotonic `scan_gen` while reconciling `browse_dir` on workspace switches.
+- Fixed inline videos getting stuck on the loading spinner after scrolling the editor, and fixed long `<video>` HTML tags overflowing the inline source drawer.
+- Fixed batch multi-file open cancellation, pending document open races, `reduce_motion` consistency across whiteboard/lightbox/FLIP animations, and stale exiting overlay snapshots or tab lens metrics lingering after close.
+
 ## [0.4.4] - 2026-12-09
 
 ### Added
