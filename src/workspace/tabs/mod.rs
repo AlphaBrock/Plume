@@ -389,7 +389,13 @@ impl MarkdownWorkspace {
         self.pending_resize_anchor.borrow_mut().take();
         self.reset_table_ui();
         self.block_drag = None;
-        self.enter_line_anim = None;
+        self.flow_shift_anim = None;
+        self.page_width_anim = None;
+        self.code_fold_anim = None;
+        self.task_check_anim = None;
+        self.caret_motion.borrow_mut().reset();
+        self.focus_spot = None;
+        self.last_focus_block_id = None;
         *self.block_motion.borrow_mut() = Default::default();
     }
 
@@ -501,9 +507,20 @@ impl MarkdownWorkspace {
     }
 
     fn switch_tab_with_focus(&mut self, ix: usize, focus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab_inner(ix, focus_editor, true, window, cx);
+    }
+
+    fn switch_tab_inner(
+        &mut self,
+        ix: usize,
+        focus_editor: bool,
+        cancel_pending: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_whiteboard_editor_if_open(window, cx);
-        if self.pending_doc_open.take().is_some() {
-            self.pending_doc_open_gen = self.pending_doc_open_gen.wrapping_add(1);
+        if cancel_pending {
+            self.cancel_pending_doc_open();
         }
         if ix >= self.tabs.len() {
             return;
@@ -578,19 +595,23 @@ impl MarkdownWorkspace {
         self.load_tab(at, focus_editor, window, cx);
     }
 
-    /// 打开文件：已经开着就切过去（单击预览打开的、这次正式打开就固定下来并把焦点切回编辑区）
+    /// 打开文件：已经开着就切过去（单击预览打开的、这次正式打开就固定下来并把焦点切回编辑区）；
+    /// 在批量打开流程内不取消同批次其余在途文件的异步加载，仅顶掉旧的单击预览请求。
     pub(in crate::workspace) fn focus_open_tab(&mut self, path: &Path, preview: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(ix) = self.find_tab_by_path(path) else {
             return false;
         };
-        if self.pending_doc_open.take().is_some() {
-            self.pending_doc_open_gen = self.pending_doc_open_gen.wrapping_add(1);
+        self.pending_preview_gen = self.pending_preview_gen.wrapping_add(1);
+        if self.pending_doc_open.as_ref().is_some_and(|p| p.preview) {
+            self.pending_doc_open = None;
+        } else if let Some(p) = self.pending_doc_open.as_mut() {
+            p.from_home = false;
         }
         if !preview {
             self.tabs[ix].preview = false;
         }
         let from_home = self.show_home;
-        self.switch_tab_with_focus(ix, !preview, window, cx);
+        self.switch_tab_inner(ix, !preview, false, window, cx);
         if from_home {
             self.show_home = false;
             self.home.leave_home();

@@ -81,8 +81,18 @@ fn push_exported_notification(path: PathBuf, window: &mut Window, cx: &mut App) 
 }
 
 impl MarkdownWorkspace {
+    /// 取消所有在途的异步文档打开请求并清除加载过渡骨架。
+    pub(in crate::workspace) fn cancel_pending_doc_open(&mut self) {
+        let had = self.pending_doc_open.take().is_some();
+        if had {
+            self.pending_doc_cancel_gen = self.pending_doc_cancel_gen.wrapping_add(1);
+            self.pending_preview_gen = self.pending_preview_gen.wrapping_add(1);
+        }
+    }
+
     /// 新建空白文档（开一个新标签）
     pub(in crate::workspace) fn new_file_immediate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_doc_open();
         let locale = Self::locale(cx);
         let mut doc = RichDoc::from_markdown("", None);
         doc.file_format.crlf = self.prefs.default_line_ending == storage::DefaultLineEnding::Crlf;
@@ -213,7 +223,7 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         let locale = Self::locale(cx);
-        // 读文件期间别处已经打开了它
+        // 读文件期间别处已经打开了它（不取消同批次仍在读盘的其它文件）
         if self.focus_open_tab(&path, preview, window, cx) {
             if !from_tree {
                 self.ensure_sidebar_tree_for_active_doc(cx);
@@ -269,19 +279,27 @@ impl MarkdownWorkspace {
             return;
         }
         // 立即进入平滑过渡态：从主页打开时第一时间滑入编辑页，超过 65ms 柔和淡入骨架屏，
-        // 避免大文档冷启动在主页停顿后再硬切
-        self.pending_doc_open_gen = self.pending_doc_open_gen.wrapping_add(1);
-        let load_gen = self.pending_doc_open_gen;
+        // 避免大文档冷启动在主页停顿后再硬切。
+        // 非预览打开（拖入多个文件、命令行/资源管理器批量打开）不递增 `pending_doc_cancel_gen`，
+        // 确保批量打开中的每一篇都会正常落入标签页；连续单击预览则递增 `pending_preview_gen` 只保留最后一次。
+        self.pending_doc_open_seq = self.pending_doc_open_seq.wrapping_add(1);
+        let load_seq = self.pending_doc_open_seq;
+        let cancel_gen = self.pending_doc_cancel_gen;
+        // 任意新的打开动作都顶掉尚未落盘的旧预览请求（不影响同批次正式打开的多个文件）
+        self.pending_preview_gen = self.pending_preview_gen.wrapping_add(1);
+        let preview_gen = self.pending_preview_gen;
         let was_home = self.show_home;
+        let prev_from_home = self.pending_doc_open.as_ref().is_some_and(|p| p.from_home);
         let title = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
         self.pending_doc_open = Some(PendingDocOpen {
-            seq: load_gen,
+            seq: load_seq,
             title,
             started: Instant::now(),
-            from_home: was_home,
+            from_home: was_home || prev_from_home,
+            preview,
         });
         if was_home {
             self.show_home = false;
@@ -296,7 +314,7 @@ impl MarkdownWorkspace {
                 .timer(Duration::from_millis(65))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.pending_doc_open.as_ref().is_some_and(|p| p.seq == load_gen) {
+                if this.pending_doc_open.as_ref().is_some_and(|p| p.seq == load_seq) {
                     cx.notify();
                 }
             });
@@ -344,10 +362,20 @@ impl MarkdownWorkspace {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.pending_doc_open_gen != load_gen {
+                if this.pending_doc_cancel_gen != cancel_gen
+                    || (preview && this.pending_preview_gen != preview_gen)
+                {
                     return;
                 }
-                let loaded_from_home = this.pending_doc_open.take().is_some_and(|p| p.from_home);
+                let mut loaded_from_home = false;
+                if this.pending_doc_open.as_ref().is_some_and(|p| p.seq == load_seq) {
+                    loaded_from_home = this.pending_doc_open.take().is_some_and(|p| p.from_home);
+                } else if read_res.is_ok()
+                    && let Some(p) = this.pending_doc_open.as_mut()
+                {
+                    // 批量打开中前一篇已成功落位，后续其它文件若读盘失败不应再退回主页
+                    p.from_home = false;
+                }
                 match read_res {
                     Ok((path, doc, recovered_at, scanned)) => {
                         this.editor_view_anim_epoch = this.editor_view_anim_epoch.wrapping_add(1);
@@ -369,7 +397,7 @@ impl MarkdownWorkspace {
                     }
                     Err(error) => {
                         if loaded_from_home {
-                            this.show_home = true;
+                            this.toggle_home_page(true, window, cx);
                         }
                         let msg = Self::locale(cx).format("error_notice", "error", &error);
                         window.push_notification(Notification::error(msg), cx);

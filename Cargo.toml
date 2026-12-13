@@ -65,6 +65,11 @@ features = [
 [build-dependencies]
 resvg = { version = "0.45", default-features = false }
 
+# 开发构建优化依赖库（gpui / taffy / resvg / tiny-skia / syntect 等），
+# 保持 plume 自身快速增量编译的同时，让 Debug 运行也能稳定贴合高刷屏帧率
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 strip = true
 lto = "thin"

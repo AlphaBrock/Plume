@@ -1,10 +1,12 @@
 //! 块级外框装饰：列表悬挂标记、任务复选框、引用竖线容器，以及左侧悬停块级操作手柄。
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, div, px, rgb,
+    Animation, AnimationExt as _, AnyElement, Context, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled,
+    div, px, rgb,
 };
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{Icon, h_flex};
@@ -13,6 +15,7 @@ use gpui_kit::prelude::*;
 use crate::markdown::blocks::Ctn;
 use crate::markdown::richtext::{LeafAddr, RichBlock};
 use crate::ui::i18n::Locale;
+use crate::ui::motion;
 use crate::ui::theme::Palette;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{SlashMenuState, lucide_icon};
@@ -59,6 +62,12 @@ impl MarkdownWorkspace {
                 RichBlock::TaskListItem { checked, .. } => {
                     let color = if *checked { pal.accent } else { pal.text_muted };
                     let box_size = (font_size * 0.94).round();
+                    let pop_ep = self
+                        .task_check_anim
+                        .filter(|(id, _, started)| {
+                            *id == block_id && started.elapsed() < Duration::from_millis(280)
+                        })
+                        .map(|(_, ep, _)| ep);
                     let check = div()
                         .flex()
                         .flex_none()
@@ -69,14 +78,45 @@ impl MarkdownWorkspace {
                         .border(px(1.5))
                         .border_color(color)
                         .when(*checked, |d| {
-                            d.bg(pal.accent).child(
-                                lucide_icon("icons/check.svg")
-                                    .size(px(box_size * 0.75))
-                                    .text_color(gpui_kit::white()),
+                            let icon = lucide_icon("icons/check.svg")
+                                .size(px(box_size * 0.75))
+                                .text_color(gpui_kit::white());
+                            let mark_el: AnyElement = if let Some(ep) = pop_ep {
+                                let base = box_size * 0.75;
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon)
+                                    .with_animation(
+                                        ("task-check-pop", ep as usize),
+                                        motion::spring_animation(motion::SPRING_MICRO_POP),
+                                        move |el, d| {
+                                            // 从轻微下沉 + 低不透明度灵动弹出到终位（带微弹手感）
+                                            let dy = (1.0 - d) * 2.5;
+                                            el.mt(px(dy))
+                                                .size(px((base * (0.65 + 0.35 * d)).clamp(4.0, base * 1.15)))
+                                                .opacity(d.clamp(0.0, 1.0))
+                                        },
+                                    )
+                                    .into_any_element()
+                            } else {
+                                icon.into_any_element()
+                            };
+                            d.bg(pal.accent).child(mark_el)
+                        });
+                    let check_el: AnyElement = if let Some(ep) = pop_ep {
+                        check
+                            .with_animation(
+                                ("task-box-pop", ep as usize),
+                                motion::spring_animation(motion::SPRING_MICRO_POP),
+                                |el, d| el.opacity((0.72 + 0.28 * d).clamp(0.0, 1.0)),
                             )
-                        })
-                        .into_any_element();
-                    Some(check)
+                            .into_any_element()
+                    } else {
+                        check.into_any_element()
+                    };
+                    Some(check_el)
                 }
                 _ => None,
             };
@@ -262,57 +302,68 @@ impl MarkdownWorkspace {
                 .is_some_and(|m| m.block_id == block_id);
             let always_show_handle = is_cursor_in_this || is_block_menu_open;
             let row_group: gpui_kit::SharedString = format!("blk-row-{block_id}").into();
+            let fade_focused_handle = is_cursor_in_this
+                && !self.last_reduce_motion
+                && self.focus_block_changed_at.elapsed() < Duration::from_millis(180);
             let gutter_handle = {
                 if is_empty_para {
-                    Some(
-                        div()
-                            .absolute()
-                            .left(px(12.))
-                            .top(px(1.))
-                            .when(!always_show_handle, |d| {
-                                d.invisible().group_hover(row_group.clone(), |s| s.visible())
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .id(("blk-plus", block_id))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(26.))
-                                    .h(px(24.))
-                                    .rounded(px(6.))
-                                    .bg(pal.paper_bg)
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(pal.hover_bg).border_color(pal.accent))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let addr = LeafAddr::Block(idx);
-                                        this.place_caret(addr, Caret::new(0), false);
-                                        this.overlay.block_menu = None;
-                                        this.overlay.emoji_picker = None;
-                                        this.overlay.bump_slash_anim();
-                                        this.overlay.slash_menu = Some(SlashMenuState {
-                                            addr,
-                                            trigger_offset: None,
-                                            query: String::new(),
-                                            selected: 0,
-                                            sub: None,
-                                            table_hover: None,
-                                        });
-                                        window.focus(&this.focus_handle, cx);
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        Icon::default()
-                                            .path("icons/plus.svg")
-                                            .size(px(13.5))
-                                            .text_color(pal.text_muted),
-                                    ),
+                    let plus_wrap = div()
+                        .absolute()
+                        .left(px(12.))
+                        .top(px(1.))
+                        .when(!always_show_handle, |d| {
+                            d.invisible().group_hover(row_group.clone(), |s| s.visible())
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .id(("blk-plus", block_id))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(26.))
+                                .h(px(24.))
+                                .rounded(px(6.))
+                                .bg(pal.paper_bg)
+                                .border_1()
+                                .border_color(pal.border)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.hover_bg).border_color(pal.accent))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let addr = LeafAddr::Block(idx);
+                                    this.place_caret(addr, Caret::new(0), false);
+                                    this.overlay.block_menu = None;
+                                    this.overlay.emoji_picker = None;
+                                    this.overlay.bump_slash_anim();
+                                    this.overlay.slash_menu = Some(SlashMenuState {
+                                        addr,
+                                        trigger_offset: None,
+                                        query: String::new(),
+                                        selected: 0,
+                                        sub: None,
+                                        table_hover: None,
+                                    });
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::default()
+                                        .path("icons/plus.svg")
+                                        .size(px(13.5))
+                                        .text_color(pal.text_muted),
+                                ),
+                        );
+                    Some(if fade_focused_handle {
+                        plus_wrap
+                            .with_animation(
+                                ("blk-plus-fade", self.focus_block_anim_epoch as usize),
+                                Animation::new(Duration::from_millis(110)),
+                                |el, d| el.opacity(d.clamp(0.0, 1.0)),
                             )
-                            .into_any_element(),
-                    )
+                            .into_any_element()
+                    } else {
+                        plus_wrap.into_any_element()
+                    })
                 } else {
                     let (type_el, _color_hex): (AnyElement, u32) = match block {
                         // 白板图片段落显示成白板卡片，手柄也和内联白板一致

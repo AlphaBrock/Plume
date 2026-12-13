@@ -725,6 +725,7 @@ impl MarkdownWorkspace {
         } else {
             0.0
         };
+        let focus_dim_initial = if prefs.focus_mode { 0.30 } else { 1.0 };
 
         let active_disk_stamp = doc.file_path.as_deref().and_then(tabs::file_disk_stamp);
         let mut ws = Self {
@@ -751,6 +752,7 @@ impl MarkdownWorkspace {
             dragging: false,
             caret_blink_on: true,
             caret_blink_epoch: 0,
+            caret_motion: Rc::default(),
             view_cache: DocViewCache::default(),
             content_left: Rc::new(Cell::new(0.)),
             content_right: Rc::new(Cell::new(0.)),
@@ -796,6 +798,15 @@ impl MarkdownWorkspace {
             scroll_tween: motion::Spring::new(0.0, motion::SPRING_SCROLL).with_rest(motion::PIXEL_REST),
             scroll_anim_target: None,
             last_anim_scroll_y: None,
+            focus_dim_spring: motion::Spring::new(
+                focus_dim_initial,
+                motion::SPRING_FOCUS_DIM,
+            ),
+            last_focus_block_id: None,
+            focus_spot: None,
+            focus_block_anim_epoch: 0,
+            focus_block_changed_at: Instant::now() - Duration::from_secs(1),
+            last_reduce_motion: false,
             editing_mermaid_id: None,
             editing_html_id: None,
             collapsed_block_heights: Rc::new(RefCell::new(HashMap::new())),
@@ -817,6 +828,7 @@ impl MarkdownWorkspace {
             code_lang_input,
             collapsed_code_blocks: HashSet::new(),
             code_fold_anim: None,
+            task_check_anim: None,
             html_details_open: HashMap::new(),
             selected_image: None,
             image_url_input,
@@ -839,9 +851,12 @@ impl MarkdownWorkspace {
             shortcuts_filter_input,
             shortcuts_scroll: ScrollHandle::new(),
             format_bar_tween: motion::Spring::new(format_bar_initial_h, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),
-            enter_line_anim: None,
+            flow_shift_anim: None,
+            page_width_anim: None,
             pending_doc_open: None,
-            pending_doc_open_gen: 0,
+            pending_doc_open_seq: 0,
+            pending_doc_cancel_gen: 0,
+            pending_preview_gen: 0,
             view_anim_epoch: 1,
             view_anim_dir: motion::ViewDirection::Up,
             editor_view_anim_epoch: 0,

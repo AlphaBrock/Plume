@@ -182,8 +182,10 @@ impl MarkdownWorkspace {
         if self.presenting()
             || self.show_home
             || self.tabs.is_empty()
+            || self.pending_doc_open.is_some()
             || self.image_viewer.is_some()
             || self.whiteboard_editor.is_some()
+            || self.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
         {
             return;
         }
@@ -639,6 +641,8 @@ impl MarkdownWorkspace {
                 p.progress.animate_to_with(progress, motion::SPRING_ENTER);
             }
         }
+        p.turn.on_frame_render();
+        p.progress.on_frame_render();
         if p.turn.is_moving() || p.progress.is_moving() {
             window.request_animation_frame();
         }

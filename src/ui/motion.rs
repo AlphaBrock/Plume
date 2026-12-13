@@ -5,7 +5,7 @@
 //! - `Spring`：有状态的解析弹簧（侧栏宽度、格式栏高度、平滑滚动、白板与看图层、放映翻页）
 //! - `BaseSpring` / `spring_px`：桥接 `gpui_kit::base::motion::spring`，按 `ElementId` 跨帧保留位置与速度，
 //!   用于全站 Traveling Lens 滑动指示器与二级子菜单形态平滑过渡
-//! - `OverlayPresence` / `overlay_presence`：双曲线进退场生命周期（进场果冻弹入、退场干脆淡出、随时可打断反转）
+//! - `OverlayPresence` / `overlay_presence`：双曲线进退场生命周期（进场临界阻尼丝滑落位、退场干脆淡出、随时可打断反转）
 //! - `PopoverDirection` / `ViewDirection`：方向同源入场（上/下/左/右），告别全站统一往下掉
 //! - `reveal_vertical`：基于 `MotionReveal` + 弹簧的平滑折叠/展开容器
 //! - `stagger_enter`：列表项错峰入场
@@ -60,8 +60,20 @@ pub const SPRING_POPOVER: SpringParams = SpringParams::new(0.22, 1.0);
 pub const SPRING_MENU: SpringParams = SpringParams::new(0.19, 1.0);
 /// 页面与标签视图切换：临界阻尼零回弹（避免整页文字终点回弹造成抖动感）
 pub const SPRING_VIEW: SpringParams = SpringParams::new(0.24, 1.0);
-/// 编辑器回车新行展开：干脆顺滑跟手（~180ms 零过冲落位，连续回车如瀑布流畅且绝不晃眼）
+/// 编辑器回车/删除行双向流式展开与收拢：干脆顺滑跟手（~180ms 零过冲落位，连续回车或退格如流体且绝不晃眼）
 pub const SPRING_LINE_ENTER: SpringParams = SpringParams::new(0.18, 0.92);
+/// 编辑区光标亚像素滑行：极快临界阻尼零过冲（~75ms 丝滑贴合打字与方向键）
+pub const SPRING_CARET: SpringParams = SpringParams::new(0.085, 1.0);
+/// 光标柔和呼吸淡入淡出（临界阻尼 ~190ms）
+pub const SPRING_BLINK: SpringParams = SpringParams::new(0.20, 1.0);
+/// 打字机模式跟随滚动：较快临界阻尼，连续上下键或换行时丝滑跟随不晕眩
+pub const SPRING_TYPEWRITER: SpringParams = SpringParams::new(0.22, 1.0);
+/// 段落聚焦模式透明度聚光灯过渡
+pub const SPRING_FOCUS_DIM: SpringParams = SpringParams::new(0.18, 1.0);
+/// 正文页宽切换时的左右边界微光引导线弹性滑移（~250ms 轻回弹落位，绝不越界）
+pub const SPRING_PAGE_WIDTH: SpringParams = SpringParams::new(0.25, 0.80);
+/// 复选框勾选等超微元素灵动弹出（~200ms 轻弹）
+pub const SPRING_MICRO_POP: SpringParams = SpringParams::new(0.22, 0.62);
 /// 侧栏、抽屉、格式栏这类会推动正文的面板：高阻尼顺滑推开，不晃正文
 pub const SPRING_PANEL: SpringParams = SpringParams::new(0.28, 0.92);
 /// 平滑滚动：临界阻尼绝不回弹，避免阅读晕眩
@@ -240,6 +252,17 @@ impl OverlayPresence {
     }
 }
 
+/// 弹簧从静止启动时的首帧防吃帧状态：
+/// 事件处理回调启动动画后，首帧往往承担全列换行/图标光栅化/DOM 首次挂载等一次性开销；
+/// 通过两步状态机在第二帧到来时检测首帧是否超时（>16.7ms），若超时则将起算时刻回拨至
+/// `now - 8.3ms`，防止首帧耗时直接吞掉前 30%~50% 的动效行程。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstFramePhase {
+    Idle,
+    Frame0,
+    Frame1,
+}
+
 /// 阻尼弹簧数值：按解析解随时间求值，不需要每帧步进；改目标时从当前位置和速度接着走，绝不回跳。
 #[derive(Clone, Copy, Debug)]
 pub struct Spring {
@@ -251,6 +274,7 @@ pub struct Spring {
     params: SpringParams,
     /// 差这么多以内就算停稳（默认按 0..1 的进度算；像素单位用 `with_rest(PIXEL_REST)`）
     rest: f32,
+    first_frame: FirstFramePhase,
 }
 
 impl Spring {
@@ -262,6 +286,7 @@ impl Spring {
             since: None,
             params,
             rest: SPRING_REST,
+            first_frame: FirstFramePhase::Idle,
         }
     }
 
@@ -315,13 +340,45 @@ impl Spring {
 
     /// 换一种手感弹向新目标：从当前实时位置、带着当前速度出发
     pub fn animate_to_with(&mut self, target: f32, params: SpringParams) {
-        let (x, v) = self.current().unwrap_or((0.0, 0.0));
+        let cur = self.current();
+        let was_idle = cur.is_none();
+        let (x, v) = cur.unwrap_or((0.0, 0.0));
         let pos = self.target + x;
         self.params = params;
         self.target = target;
         self.x0 = pos - target;
         self.v0 = v;
-        self.since = (self.x0.abs() > self.rest || v.abs() > self.rest * 10.0).then(Instant::now);
+        let moving = self.x0.abs() > self.rest || v.abs() > self.rest * 10.0;
+        self.since = moving.then(Instant::now);
+        self.first_frame = if moving && was_idle {
+            FirstFramePhase::Frame0
+        } else {
+            FirstFramePhase::Idle
+        };
+    }
+
+    /// 每帧渲染前调用：消除重型首帧（图标光栅化、页宽重排、冷挂载）吞掉动画起手进度的跳帧感；
+    /// 若首帧很快（≤16.7ms）则零延迟直通。
+    pub fn on_frame_render(&mut self) {
+        match self.first_frame {
+            FirstFramePhase::Idle => {}
+            FirstFramePhase::Frame0 => {
+                if self.since.is_some() {
+                    self.since = Some(Instant::now());
+                    self.first_frame = FirstFramePhase::Frame1;
+                } else {
+                    self.first_frame = FirstFramePhase::Idle;
+                }
+            }
+            FirstFramePhase::Frame1 => {
+                self.first_frame = FirstFramePhase::Idle;
+                if let Some(since) = self.since
+                    && since.elapsed() > Duration::from_micros(16_667)
+                {
+                    self.since = Instant::now().checked_sub(Duration::from_micros(8_333));
+                }
+            }
+        }
     }
 
     /// 立即停在某个值（手动拖拽调宽时保证 1:1 跟手）
@@ -330,6 +387,7 @@ impl Spring {
         self.x0 = 0.0;
         self.v0 = 0.0;
         self.since = None;
+        self.first_frame = FirstFramePhase::Idle;
     }
 
     /// 停在当前实时位置（用户手动滚动时立即让出控制权）
@@ -372,6 +430,18 @@ fn cached_settle_secs(params: SpringParams) -> f32 {
         cached!(SPRING_VIEW)
     } else if params == SPRING_LINE_ENTER {
         cached!(SPRING_LINE_ENTER)
+    } else if params == SPRING_CARET {
+        cached!(SPRING_CARET)
+    } else if params == SPRING_BLINK {
+        cached!(SPRING_BLINK)
+    } else if params == SPRING_TYPEWRITER {
+        cached!(SPRING_TYPEWRITER)
+    } else if params == SPRING_FOCUS_DIM {
+        cached!(SPRING_FOCUS_DIM)
+    } else if params == SPRING_PAGE_WIDTH {
+        cached!(SPRING_PAGE_WIDTH)
+    } else if params == SPRING_MICRO_POP {
+        cached!(SPRING_MICRO_POP)
     } else if params == SPRING_ENTER {
         cached!(SPRING_ENTER)
     } else if params == SPRING_LEAVE {
@@ -426,6 +496,7 @@ struct SpringSlide<E> {
     params: SpringParams,
     delay: Duration,
     dir: PopoverDirection,
+    min_opacity: f32,
 }
 
 impl<E: IntoElement + Styled + 'static> Element for SpringSlide<E> {
@@ -492,10 +563,12 @@ impl<E: IntoElement + Styled + 'static> Element for SpringSlide<E> {
                     dir.offset(delta)
                 };
                 let el = self.element.take().expect("SpringSlide rendered once");
+                let min_op = self.min_opacity.clamp(0.0, 1.0);
                 let mut child = if done {
                     el.into_any_element()
                 } else {
-                    el.opacity(delta.clamp(0.0, 1.0)).into_any_element()
+                    let op = min_op + (1.0 - min_op) * delta.clamp(0.0, 1.0);
+                    el.opacity(op).into_any_element()
                 };
                 let layout_id = child.request_layout(window, cx);
                 // 首帧在子元素布局完成后才记时，确保重型下拉列表首次渲染不会吃掉动画起手帧
@@ -628,6 +701,12 @@ pub fn overlay_presence_with(
         dirty = true;
     }
 
+    let prev_ff = next.spring.first_frame;
+    next.spring.on_frame_render();
+    if next.spring.first_frame != prev_ff {
+        dirty = true;
+    }
+
     if dirty {
         state.update(cx, |st, _| *st = next);
     }
@@ -693,6 +772,7 @@ where
         params: SPRING_POPOVER,
         delay: Duration::ZERO,
         dir,
+        min_opacity: 0.0,
     }
 }
 
@@ -711,10 +791,11 @@ where
         params: SPRING_MENU,
         delay: Duration::ZERO,
         dir,
+        min_opacity: 0.0,
     }
 }
 
-/// 方向感知页面或页签切换入场动效（临界阻尼亚像素滑入，零文字回弹、零布局重排）。
+/// 方向感知页面或页签切换入场动效（临界阻尼亚像素滑入，零文字回弹、零首帧白闪、零布局重排）。
 pub fn animate_view_dir<E>(
     el: E,
     id: impl Into<ElementId>,
@@ -735,6 +816,7 @@ where
         params: SPRING_VIEW,
         delay: Duration::ZERO,
         dir: pop_dir,
+        min_opacity: 0.30,
     }
 }
 
@@ -756,6 +838,7 @@ where
         params: SPRING_POPOVER,
         delay,
         dir: PopoverDirection::Up(slide_px),
+        min_opacity: 0.0,
     }
 }
 
@@ -956,10 +1039,41 @@ mod tests {
             SPRING_MENU,
             SPRING_VIEW,
             SPRING_LINE_ENTER,
+            SPRING_CARET,
+            SPRING_BLINK,
+            SPRING_TYPEWRITER,
+            SPRING_FOCUS_DIM,
+            SPRING_PAGE_WIDTH,
+            SPRING_MICRO_POP,
             SPRING_PANEL,
             SPRING_SCROLL,
         ] {
             assert!((cached_settle_secs(p) - compute_settle_secs(p)).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn first_frame_stall_rebases_clock_without_skipping_progress() {
+        let mut s = Spring::new(0.0, SPRING_MENU);
+        s.animate_to(1.0);
+        // Frame 1 开始：落位 Frame0 -> Frame1，进度仍接近 0
+        s.on_frame_render();
+        assert!(s.value() < 0.05);
+        // 模拟重型首帧卡住 45ms 后进入 Frame 2
+        s.since = Instant::now().checked_sub(Duration::from_millis(45));
+        s.on_frame_render();
+        let after_rebase = s.value();
+        assert!(
+            after_rebase < 0.15,
+            "stalled first frame must rebase to smooth initial step instead of jumping (got {after_rebase})"
+        );
+        // 快速首帧（6ms）不应被回拨
+        let mut fast = Spring::new(0.0, SPRING_MENU);
+        fast.animate_to(1.0);
+        fast.on_frame_render();
+        let t0 = Instant::now().checked_sub(Duration::from_millis(6));
+        fast.since = t0;
+        fast.on_frame_render();
+        assert_eq!(fast.since, t0);
     }
 }

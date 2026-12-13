@@ -52,6 +52,7 @@ impl MarkdownWorkspace {
         let idx = self.current_block_index();
         let sample = Self::locale(cx).text("alert_sample").to_string();
         let next = self.doc.insert_alert_block(idx, kind, &sample);
+        self.trigger_flow_expand(next, Some(48.0), cx);
         self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
         cx.notify();
     }
@@ -62,6 +63,7 @@ impl MarkdownWorkspace {
         }
         let idx = self.current_block_index();
         let next = self.doc.insert_code_block(idx, "rust");
+        self.trigger_flow_expand(next, Some(56.0), cx);
         self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
         cx.notify();
     }
@@ -74,6 +76,7 @@ impl MarkdownWorkspace {
         }
         let idx = self.current_block_index();
         let next = self.doc.insert_mermaid_block(idx);
+        self.trigger_flow_expand(next, Some(64.0), cx);
         self.place_caret(LeafAddr::Block(next), Caret::new(0), false);
         if let Some(RichBlock::CodeBlock { id, code, .. }) = self.doc.blocks.get(next) {
             let id = *id;
@@ -95,6 +98,7 @@ impl MarkdownWorkspace {
         }
         let idx = self.current_block_index();
         let next = self.doc.insert_math_block(idx);
+        self.trigger_flow_expand(next, Some(48.0), cx);
         self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
         cx.notify();
     }
@@ -125,6 +129,7 @@ impl MarkdownWorkspace {
         }
         let idx = self.current_block_index();
         let next = self.doc.insert_table_sized(idx, cols, total_rows);
+        self.trigger_flow_expand(next, Some(64.0), cx);
         let addr = LeafAddr::TableCell {
             block: next,
             row: None,
@@ -140,18 +145,46 @@ impl MarkdownWorkspace {
         }
         let idx = self.current_block_index();
         let next = self.doc.insert_thematic_break(idx);
+        self.trigger_flow_expand(next, None, cx);
         self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
         cx.notify();
     }
 
     pub(in crate::workspace) fn apply_block_move(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
         let idx = self.current_block_index();
+        let neighbor_idx = if up {
+            idx.checked_sub(1)
+        } else if idx + 1 < self.doc.blocks.len() {
+            Some(idx + 1)
+        } else {
+            None
+        };
+        let swap_meta = neighbor_idx.and_then(|n_idx| {
+            let moved_id = self.doc.blocks.get(idx)?.id();
+            let neighbor_id = self.doc.blocks.get(n_idx)?.id();
+            let default_h = self.font_size() * 1.85;
+            let tops = self.view_cache.block_tops.borrow();
+            let span_h = |i: usize| -> f32 {
+                match (tops.get(i), tops.get(i + 1)) {
+                    (Some(&a), Some(&b)) if (b - a) > 4.0 => b - a,
+                    _ => default_h,
+                }
+            };
+            Some((moved_id, span_h(idx), neighbor_id, span_h(n_idx)))
+        });
         let moved = if up {
             self.doc.move_block_up(idx)
         } else {
             self.doc.move_block_down(idx)
         };
         if let Some(new_idx) = moved {
+            if let Some((moved_id, moved_h, neighbor_id, neighbor_h)) = swap_meta {
+                if up {
+                    self.animate_block_swap(moved_id, neighbor_h, neighbor_id, -moved_h, cx);
+                } else {
+                    self.animate_block_swap(moved_id, -neighbor_h, neighbor_id, moved_h, cx);
+                }
+            }
             // 移动表格/不可编辑块时定位到目标块内首个合法叶子，避免光标落到无效 Block 地址
             let addr = self
                 .doc
@@ -170,11 +203,8 @@ impl MarkdownWorkspace {
 
     // ---- `/` 斜杠快速插入菜单（6 列基础网格与彩色常用列表） ----
 
-    pub(in crate::workspace) fn filtered_slash_indices(&self, locale: Locale) -> Vec<usize> {
-        let Some(slash) = &self.overlay.slash_menu else {
-            return Vec::new();
-        };
-        let q = slash.query.trim().to_lowercase();
+    pub(in crate::workspace) fn filter_slash_indices_for(query: &str, locale: Locale) -> Vec<usize> {
+        let q = query.trim().to_lowercase();
         if q.is_empty() {
             let mut out = Vec::with_capacity(SLASH_GRID_INDICES.len() + SLASH_COMMON_INDICES.len());
             out.extend_from_slice(SLASH_GRID_INDICES);
@@ -205,6 +235,13 @@ impl MarkdownWorkspace {
         }
         ranked.sort_by_key(|&(score, idx)| (score, idx));
         ranked.into_iter().map(|(_, idx)| idx).collect()
+    }
+
+    pub(in crate::workspace) fn filtered_slash_indices(&self, locale: Locale) -> Vec<usize> {
+        let Some(slash) = &self.overlay.slash_menu else {
+            return Vec::new();
+        };
+        Self::filter_slash_indices_for(&slash.query, locale)
     }
 
     pub(in crate::workspace) fn sync_slash_query_after_edit(&mut self, addr: LeafAddr, caret: usize, cx: &App) {
@@ -281,6 +318,7 @@ impl MarkdownWorkspace {
         let sample = Self::locale(cx).text("alert_sample").to_string();
         let next = self.doc.insert_alert_with_emoji(idx, kind, emoji, &sample);
         let new_id = self.doc.blocks.get(next).map(RichBlock::id);
+        self.trigger_flow_expand(next, Some(48.0), cx);
         self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
         if open_emoji_picker_after
             && let Some(bid) = new_id
@@ -298,6 +336,7 @@ impl MarkdownWorkspace {
         }
         let idx = self.current_block_index();
         let next = self.doc.insert_toc_block(idx);
+        self.trigger_flow_expand(next, Some(56.0), cx);
         // 仅当 TOC 位于文档末尾（下方没有任何块可落标）时才补一个空段落；
         // 若下方已有内容块则直接落标到下一块，不再多插入空白行。
         let focus_addr = if next + 1 < self.doc.blocks.len() {
@@ -333,7 +372,9 @@ impl MarkdownWorkspace {
             return;
         };
         self.overlay.block_menu = None;
+        let del_h = self.measured_block_height(idx);
         let next = self.doc.delete_block(idx);
+        self.trigger_flow_collapse(idx, del_h, cx);
         self.place_caret(LeafAddr::Block(next), Caret::new(0), false);
         self.clamp_cursor_after_doc_change();
         window.focus(&self.focus_handle, cx);
@@ -380,6 +421,7 @@ impl MarkdownWorkspace {
         let idx = self.current_block_index();
         let next = self.doc.insert_html_block(idx);
         self.editing_html_id = self.doc.blocks.get(next).map(RichBlock::id);
+        self.trigger_flow_expand(next, Some(56.0), cx);
         self.focus_inserted_leaf(LeafAddr::Block(next), window, cx);
         cx.notify();
     }
@@ -623,6 +665,7 @@ impl MarkdownWorkspace {
                         content: RichText::default(),
                     },
                 );
+                self.trigger_flow_expand(p_idx, None, cx);
                 self.place_caret(LeafAddr::Block(p_idx), Caret::new(0), false);
                 self.execute_slash_kind_sized(kind, table_size, window, cx);
             }
@@ -643,6 +686,7 @@ impl MarkdownWorkspace {
                             content: RichText::default(),
                         },
                     );
+                    self.trigger_flow_expand(p_idx, None, cx);
                     let addr = LeafAddr::Block(p_idx);
                     self.place_caret(addr, Caret::new(0), false);
                     self.execute_slash_kind_sized(kind, table_size, window, cx);

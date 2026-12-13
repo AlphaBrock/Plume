@@ -706,6 +706,9 @@ impl MarkdownWorkspace {
         let reduce = cx.reduce_motion();
         if reduce {
             open.jump(1.0);
+            if from_loading {
+                self.whiteboard_loading = None;
+            }
         }
         self.whiteboard_editor = Some(ActiveWhiteboard {
             session,
@@ -734,6 +737,9 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut layers = Vec::new();
+        if let Some(leaving) = &mut self.whiteboard_leaving {
+            leaving.fade.on_frame_render();
+        }
         if let Some(leaving) = &self.whiteboard_leaving
             && (self.show_home || !leaving.fade.is_moving())
         {
@@ -766,8 +772,16 @@ impl MarkdownWorkspace {
                     handoff_loading = active.from_loading;
                 }
                 window.request_animation_frame();
-            } else if active.open.is_moving() {
-                window.request_animation_frame();
+            } else {
+                if active.from_loading
+                    && self.whiteboard_loading.as_ref().is_some_and(|l| !l.closing)
+                {
+                    handoff_loading = true;
+                }
+                active.open.on_frame_render();
+                if active.open.is_moving() {
+                    window.request_animation_frame();
+                }
             }
         }
         if handoff_loading

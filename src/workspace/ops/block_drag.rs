@@ -14,8 +14,8 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyElement, Bounds, Context, Hsla, IntoElement, MouseButton, MouseMoveEvent, Pixels, Point,
-    Styled, Window, div, point, px, rgb, size,
+    AnyElement, App, Bounds, Context, Hsla, IntoElement, MouseButton, MouseMoveEvent, Pixels,
+    Point, Styled, Window, div, point, px, rgb, size,
 };
 use gpui_kit::base::text::editor_host::Caret;
 
@@ -378,10 +378,75 @@ impl MarkdownWorkspace {
             .map_or(0.0, |(_, f)| f.p.max(0.0))
     }
 
-    /// 还有块浮着或在滑动（光标先不画，免得画在旧位置上）
+    /// 计算块当前视觉左缩进（列表层级 + 嵌套引用竖线留白），供缩进/反缩进横向弹簧计算精确位移差。
+    pub(in crate::workspace) fn block_visual_indent(&self, idx: usize) -> f32 {
+        let base = self.block_indent(idx);
+        let quote_depth = self
+            .doc
+            .nest_of(idx)
+            .iter()
+            .filter(|c| **c == Ctn::Quote)
+            .count() as f32;
+        let own_quote = matches!(
+            self.doc.blocks.get(idx),
+            Some(RichBlock::Blockquote { .. })
+        ) as u8 as f32;
+        base + (quote_depth + own_quote) * 17.0
+    }
+
+    /// 键盘 `Alt+↑/↓` 交换块时的双向物理弹簧滑移与落位柔和光晕（与拖拽放手手感一致）。
+    pub(in crate::workspace) fn animate_block_swap(
+        &self,
+        moved_id: u64,
+        moved_dy: f32,
+        displaced_id: u64,
+        displaced_dy: f32,
+        cx: &App,
+    ) {
+        if cx.reduce_motion() {
+            return;
+        }
+        let mut m = self.block_motion.borrow_mut();
+        let accum = |shifts: &mut HashMap<u64, Spring<2>>, id: u64, dy: f32| {
+            let prev = shifts.get(&id).map_or([0.0, 0.0], |s| s.p);
+            let next_y = (prev[1] + dy).clamp(-260.0, 260.0);
+            shifts.insert(id, Spring::from_to([prev[0], next_y], [0.0, 0.0]));
+        };
+        if moved_dy.abs() > 0.5 {
+            accum(&mut m.shifts, moved_id, moved_dy);
+        }
+        if displaced_dy.abs() > 0.5 {
+            accum(&mut m.shifts, displaced_id, displaced_dy);
+        }
+        m.glow = Some((vec![moved_id], GLOW.from(0.85, 0.0)));
+    }
+
+    /// 列表缩进/反缩进或退出引用/列表时的横向亚像素弹簧滑移。
+    pub(in crate::workspace) fn animate_block_horizontal(
+        &self,
+        block_id: u64,
+        start_dx: f32,
+        cx: &App,
+    ) {
+        if cx.reduce_motion() || start_dx.abs() < 0.5 {
+            return;
+        }
+        let mut m = self.block_motion.borrow_mut();
+        let prev = m.shifts.get(&block_id).map_or([0.0, 0.0], |s| s.p);
+        let next_x = (prev[0] + start_dx).clamp(-72.0, 72.0);
+        m.shifts
+            .insert(block_id, Spring::from_to([next_x, prev[1]], [0.0, 0.0]));
+    }
+
+    /// 还有块被拖拽浮起成卡片（拖拽期间先不画光标，键盘交换/缩进时仍保持光滑光标可见）
     pub(in crate::workspace) fn block_motion_busy(&self) -> bool {
+        self.block_motion.borrow().lift.is_some()
+    }
+
+    /// 块拖拽/换序/缩进/落点微光是否有任意动画仍在推进（用于暂停离屏首测以保障动画帧率）
+    pub(in crate::workspace) fn block_motion_animating(&self) -> bool {
         let m = self.block_motion.borrow();
-        m.lift.is_some() || !m.shifts.is_empty()
+        !m.shifts.is_empty() || m.lift.is_some() || m.slot.is_some() || m.glow.is_some()
     }
 
     /// 卡片底板：页面底色 + 随浮起渐显的阴影，比块略宽一圈；画在一组块的第一块身上、盖住整组

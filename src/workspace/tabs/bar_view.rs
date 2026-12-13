@@ -99,6 +99,10 @@ impl MarkdownWorkspace {
         let scroll_x = f32::from(self.tab_scroll.offset().x);
         let scrolled_left = scroll_x < -0.5;
         self.tab_scrolled_left.set(scrolled_left);
+        self.tab_lens_metrics
+            .borrow_mut()
+            .rects
+            .retain(|id, _| self.tabs.iter().any(|t| t.id == *id));
         let active_tab_id = self.tabs.get(self.active_tab).map(|t| t.id);
         let mut strip = h_flex()
             .id("doc-tab-strip")

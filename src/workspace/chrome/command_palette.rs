@@ -318,11 +318,9 @@ impl MarkdownWorkspace {
                 .collect(),
         );
 
-        let anim_epoch = self.overlay.next_command_palette_epoch();
         self.overlay.command_palette = Some(CommandPaletteOverlay {
             group_specs,
             action_matrix,
-            anim_epoch,
         });
         let cmd = self.command_state.clone();
         window.defer(cx, move |window, cx| {
@@ -350,7 +348,7 @@ impl MarkdownWorkspace {
     /// 渲染以编辑器区域居中定位的命令面板浮层：
     /// 无论侧边栏是否展开或拖动到任意宽度，弹窗均严格相对右侧编辑主面板居中（主页则相对右侧文档区居中）。
     pub(in crate::workspace) fn render_command_palette_overlay(
-        &self,
+        &mut self,
         pal: Palette,
         sidebar_outer_w: f32,
         window: &mut Window,
@@ -363,6 +361,7 @@ impl MarkdownWorkspace {
             cx,
         );
         if !presence.visible() {
+            self.overlay.exiting_command_palette = None;
             return None;
         }
         let overlay = self
@@ -376,7 +375,6 @@ impl MarkdownWorkspace {
         let cmd_state = self.command_state.clone();
         let group_specs = overlay.group_specs.clone();
         let action_matrix = overlay.action_matrix.clone();
-        let _ = overlay.anim_epoch;
         let weak_confirm = cx.entity().downgrade();
         let weak_cancel = cx.entity().downgrade();
 
@@ -609,7 +607,7 @@ impl MarkdownWorkspace {
             PaletteAction::ToggleTypewriter => {
                 self.prefs.typewriter_mode = !self.prefs.typewriter_mode;
                 storage::save_prefs(&self.prefs);
-                self.ensure_caret_visible();
+                self.ensure_caret_visible(cx);
                 cx.notify();
             }
             PaletteAction::SetPageWidth(w) => self.set_page_width(w, cx),

@@ -198,8 +198,6 @@ struct ImageLightboxView {
     stage: Rc<Cell<Bounds<Pixels>>>,
     /// 当前帧工作区同步进来的精确画布尺寸（消除全屏/展开时 1 帧滞后造成的图框割裂）
     stage_size_override: Option<gpui_kit::Size<Pixels>>,
-    /// 查看器外框是否正在做展开/全屏形变
-    frame_morphing: bool,
     /// 是否全屏（由工作区切换后同步过来，决定按钮图标与 Esc 的行为）
     fullscreen: bool,
     /// 画布圆角（工作区每帧同步：铺满编辑区时与编辑卡片一致，全屏时为 0）。
@@ -542,13 +540,11 @@ impl Render for ImageLightboxView {
             self.clamp_pan(zoom, viewport);
         }
         self.ensure_anim_init(viewport);
-        // 处于 Fit 适应模式时：若没有在执行还原弹簧（或正随外框展开/全屏形变），
-        // 缩放弹簧直接锁步紧跟当前帧画布 fit，保证图片与外框完全同步、零撕裂；
-        // 若正在从手动缩放弹簧还原到 Fit 且中途窗口变尺寸，则无缝改标到新 fit
+        // 处于 Fit 适应模式时：若当前未在执行还原缩放弹簧，直接锁步紧跟当前帧画布 fit，
+        // 保证全屏/展开形变期间图片与外框完全同步、零撕裂；
+        // 若正在从手动缩放弹簧还原到 Fit 且中途全屏或窗口改尺寸，则平滑改标到新 fit，避免画面瞬跳
         if self.anim_ready && self.zoom.is_none() {
-            if self.frame_morphing && !self.anim_pan_x.is_moving() && !self.anim_pan_y.is_moving() {
-                self.anim_zoom.jump(fit);
-            } else if self.anim_zoom.is_moving() {
+            if self.anim_zoom.is_moving() {
                 if (self.anim_zoom.target() - fit).abs() > 0.002 {
                     self.anim_zoom.animate_to_with(fit, motion::SPRING_ENTER);
                 }
@@ -556,6 +552,9 @@ impl Render for ImageLightboxView {
                 self.anim_zoom.jump(fit);
             }
         }
+        self.anim_zoom.on_frame_render();
+        self.anim_pan_x.on_frame_render();
+        self.anim_pan_y.on_frame_render();
         if self.anim_zoom.is_moving() || self.anim_pan_x.is_moving() || self.anim_pan_y.is_moving() {
             window.request_animation_frame();
         }
@@ -901,8 +900,15 @@ impl Render for ImageLightboxView {
                             let viewport = window.viewport_size();
                             let zoom = this.effective_zoom(viewport);
                             this.clamp_pan(zoom, viewport);
-                            this.anim_pan_x.animate_to_with(f32::from(this.pan.x), motion::SPRING_ENTER);
-                            this.anim_pan_y.animate_to_with(f32::from(this.pan.y), motion::SPRING_ENTER);
+                            if cx.reduce_motion() {
+                                this.anim_pan_x.jump(f32::from(this.pan.x));
+                                this.anim_pan_y.jump(f32::from(this.pan.y));
+                            } else {
+                                this.anim_pan_x
+                                    .animate_to_with(f32::from(this.pan.x), motion::SPRING_ENTER);
+                                this.anim_pan_y
+                                    .animate_to_with(f32::from(this.pan.y), motion::SPRING_ENTER);
+                            }
                             cx.notify();
                             return;
                         }
@@ -1200,7 +1206,6 @@ impl MarkdownWorkspace {
             drag: None,
             stage: Rc::new(Cell::new(Bounds::default())),
             stage_size_override: None,
-            frame_morphing: false,
             fullscreen: false,
             corner_radius: theme::PANEL_RADIUS,
             transparency: None,
@@ -1350,6 +1355,8 @@ impl MarkdownWorkspace {
                 window.request_animation_frame();
             }
         }
+        v.open.on_frame_render();
+        v.full.on_frame_render();
         let morphing = v.open.is_moving() || v.full.is_moving() || v.full_pending.is_some();
         if morphing {
             window.request_animation_frame();
@@ -1374,7 +1381,6 @@ impl MarkdownWorkspace {
         v.view.update(cx, |view, _| {
             view.corner_radius = radius;
             view.stage_size_override = Some(rect.size);
-            view.frame_morphing = morphing;
         });
         Some(
             div()

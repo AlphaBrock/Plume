@@ -347,11 +347,18 @@ impl MarkdownWorkspace {
                 gpui_kit::component::tooltip::Tooltip::new(edit_tip).build(window, cx)
             })
             .on_click(cx.listener(move |this, _, window, cx| {
+                let b_idx = this.doc.blocks.iter().position(|b| b.id() == block_id);
                 if this.editing_mermaid_id == Some(block_id) {
                     this.editing_mermaid_id = None;
+                    if let Some(i) = b_idx {
+                        this.trigger_flow_collapse(i + 1, Some(48.0), cx);
+                    }
                     window.focus(&this.focus_handle, cx);
                 } else {
                     this.editing_mermaid_id = Some(block_id);
+                    if let Some(i) = b_idx {
+                        this.trigger_flow_expand(i + 1, Some(48.0), cx);
+                    }
                     this.with_sync_suppressed(|this| {
                         this.mermaid_input.update(cx, |s, cx| {
                             s.set_value(code_for_edit.clone(), window, cx);

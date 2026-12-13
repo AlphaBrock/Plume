@@ -368,8 +368,8 @@ impl MarkdownWorkspace {
                         }
                         let next_epoch = this
                             .code_fold_anim
-                            .map_or(1, |(_, ep)| ep.wrapping_add(1));
-                        this.code_fold_anim = Some((block_id, next_epoch));
+                            .map_or(1, |(_, ep, _)| ep.wrapping_add(1));
+                        this.code_fold_anim = Some((block_id, next_epoch, std::time::Instant::now()));
                         cx.notify();
                     }));
                 let copy_btn = Clipboard::new(("code-copy-btn", block_id))
@@ -430,8 +430,11 @@ impl MarkdownWorkspace {
                     .child({
                         let fold_anim_epoch = self
                             .code_fold_anim
-                            .filter(|(id, _)| *id == block_id)
-                            .map(|(_, ep)| ep);
+                            .filter(|(id, _, started)| {
+                                *id == block_id
+                                    && started.elapsed() < std::time::Duration::from_millis(320)
+                            })
+                            .map(|(_, ep, _)| ep);
                         if is_folded {
                             let bar = folded_bar(lang_dropdown, fold_btn, copy_btn);
                             if let Some(ep) = fold_anim_epoch {

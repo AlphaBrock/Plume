@@ -1,6 +1,6 @@
 //! 顶栏右侧统一 `…` 更多菜单浮层（按视图/文档/系统分门别类，并通过左侧二级子菜单收纳细节选项）。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, Context, FontWeight,
@@ -20,10 +20,37 @@ use crate::storage::{self, PageWidth};
 use crate::ui::i18n::Locale;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
-use crate::workspace::MarkdownWorkspace;
+use crate::workspace::{MarkdownWorkspace, PageWidthAnim};
 use crate::workspace::chrome::immersive::ImmersiveKind;
-use crate::workspace::ops::scroll::{EDITOR_ZOOM_STEP, zoom_percent};
+use crate::workspace::ops::scroll::{
+    EDITOR_ZOOM_STEP, proportional_col_max_width, zoom_percent,
+};
 use crate::workspace::types::{EditorViewMode, PaletteAction, lucide_icon};
+
+/// 根据视口宽度与缩放比计算正文文字区域的左右边界 X（相对编辑区视口左缘）。
+/// 与 `editor_view/mod.rs` 的 `col_pl = 14 + 46`（块手柄区）、`col_pr = 56` 严格一致。
+pub(in crate::workspace) fn page_width_text_edges(
+    page_width: PageWidth,
+    zoom: f32,
+    view_w: f32,
+) -> (f32, f32) {
+    let col_w = view_w.min(proportional_col_max_width(page_width, zoom)).max(0.0);
+    let col_left = ((view_w - col_w) * 0.5).max(0.0);
+    let text_left = (col_left + 60.0).min(view_w * 0.5);
+    let text_right = (col_left + col_w - 56.0).max(text_left);
+    (text_left, text_right)
+}
+
+/// 页宽切换左右微光引导线的显隐包络（快速浮现 → 随弹簧到位柔和消散，共 360ms）。
+pub(in crate::workspace) fn page_width_guide_envelope(elapsed_secs: f32) -> f32 {
+    if elapsed_secs <= 0.0 || elapsed_secs >= 0.36 {
+        return 0.0;
+    }
+    let fade_in = (elapsed_secs / 0.045).clamp(0.0, 1.0);
+    let out_t = ((elapsed_secs - 0.10) / 0.26).clamp(0.0, 1.0);
+    let fade_out = (1.0 - out_t) * (1.0 - out_t);
+    fade_in * fade_out
+}
 
 /// 顶栏 `…` 更多菜单左侧可展开的二级子面板。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -661,7 +688,7 @@ impl MarkdownWorkspace {
                                                 let _ = w_tw.update(cx, |ws, cx| {
                                                     ws.prefs.typewriter_mode = checked;
                                                     storage::save_prefs(&ws.prefs);
-                                                    ws.ensure_caret_visible();
+                                                    ws.ensure_caret_visible(cx);
                                                     cx.notify();
                                                 });
                                             })
@@ -1058,6 +1085,19 @@ impl MarkdownWorkspace {
                             .offset(sub_presence.progress)
                             .x,
                     );
+                    let animated_body: AnyElement = if cx.reduce_motion() {
+                        div().child(panel_content).into_any_element()
+                    } else {
+                        div()
+                            .child(panel_content)
+                            .with_animation(
+                                ("doc-more-sub-body", sub.anim_id()),
+                                Animation::new(Duration::from_millis(120)),
+                                |el, delta| el.opacity(delta.clamp(0.0, 1.0)),
+                            )
+                            .into_any_element()
+                    };
+                    let pop_dismiss = pop_ent.clone();
                     let sub_panel_card = motion::offset(
                         sub_dx,
                         anim_top,
@@ -1065,13 +1105,22 @@ impl MarkdownWorkspace {
                             .pr(px(6.))
                             .opacity(sub_presence.opacity())
                             .child(
-                                theme::floating_panel(cx).overflow_hidden().child(
-                                    div().child(panel_content).with_animation(
-                                        ("doc-more-sub-body", sub.anim_id()),
-                                        Animation::new(Duration::from_millis(120)),
-                                        |el, delta| el.opacity(delta.clamp(0.0, 1.0)),
-                                    ),
-                                ),
+                                theme::floating_panel(cx)
+                                    .relative()
+                                    .overflow_hidden()
+                                    .child(animated_body)
+                                    // 退场淡出期间拦截子菜单项的误触，点击直接收起整个更多菜单
+                                    .when(!sub_presence.open, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .occlude()
+                                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                                    pop_dismiss.update(cx, |s, cx| s.dismiss(window, cx));
+                                                }),
+                                        )
+                                    }),
                             ),
                     );
                     div()
@@ -1124,11 +1173,64 @@ impl MarkdownWorkspace {
         }
     }
 
-    /// 切换正文页宽（标准 / 较宽 / 全宽）并保存设置。
+    /// 切换正文页宽（标准 / 较宽 / 全宽）并保存设置；在所见即所得编辑区且可视列宽实际变化时
+    /// 触发零重排柔和落位与左右微光边界引导线动画（连续快速切档保留弹簧速度无缝衔接）。
     pub(in crate::workspace) fn set_page_width(&mut self, width: PageWidth, cx: &mut Context<Self>) {
-        if self.prefs.page_width != width {
+        let prev = self.prefs.page_width;
+        if prev != width {
             self.prefs.page_width = width;
             storage::save_prefs(&self.prefs);
+
+            if !self.show_home
+                && self.presentation.is_none()
+                && self.mode == EditorViewMode::Wysiwyg
+                && !cx.reduce_motion()
+            {
+                let view_w = self
+                    .editor_scroll_bounds
+                    .borrow()
+                    .map(|b| f32::from(b.size.width))
+                    .unwrap_or_else(|| f32::from(self.scroll_handle.bounds().size.width));
+                if view_w > 10.0 {
+                    let zoom = self.zoom.factor();
+                    let (old_l, old_r) = page_width_text_edges(prev, zoom, view_w);
+                    let (new_l, new_r) = page_width_text_edges(width, zoom, view_w);
+                    let changed = (old_l - new_l).abs() >= 1.5 || (old_r - new_r).abs() >= 1.5;
+                    if changed {
+                        let now = Instant::now();
+                        if let Some(anim) = self.page_width_anim.as_mut() {
+                            let cur_fade = anim.fade.value().min(0.32);
+                            anim.fade.jump(cur_fade);
+                            anim.fade.animate_to_with(1.0, motion::SPRING_FOCUS_DIM);
+                            anim.left_x.animate_to_with(new_l, motion::SPRING_PAGE_WIDTH);
+                            anim.right_x.animate_to_with(new_r, motion::SPRING_PAGE_WIDTH);
+                            anim.started = now;
+                        } else {
+                            let mut fade = motion::Spring::new(0.0, motion::SPRING_FOCUS_DIM);
+                            fade.animate_to_with(1.0, motion::SPRING_FOCUS_DIM);
+                            let mut left_x = motion::Spring::new(old_l, motion::SPRING_PAGE_WIDTH)
+                                .with_rest(motion::PIXEL_REST);
+                            left_x.animate_to_with(new_l, motion::SPRING_PAGE_WIDTH);
+                            let mut right_x = motion::Spring::new(old_r, motion::SPRING_PAGE_WIDTH)
+                                .with_rest(motion::PIXEL_REST);
+                            right_x.animate_to_with(new_r, motion::SPRING_PAGE_WIDTH);
+                            self.page_width_anim = Some(PageWidthAnim {
+                                fade,
+                                left_x,
+                                right_x,
+                                started: now,
+                            });
+                        }
+                    } else {
+                        self.page_width_anim = None;
+                    }
+                } else {
+                    self.page_width_anim = None;
+                }
+            } else {
+                self.page_width_anim = None;
+            }
+
             cx.notify();
         }
     }
@@ -1149,6 +1251,36 @@ mod tests {
         assert_eq!(next_page_width(PageWidth::Standard), PageWidth::Wide);
         assert_eq!(next_page_width(PageWidth::Wide), PageWidth::Full);
         assert_eq!(next_page_width(PageWidth::Full), PageWidth::Standard);
+    }
+
+    #[test]
+    fn page_width_text_edges_expand_on_wide_viewport_and_collapse_on_narrow() {
+        let (std_l, std_r) = page_width_text_edges(PageWidth::Standard, 1.0, 1400.0);
+        let (wide_l, wide_r) = page_width_text_edges(PageWidth::Wide, 1.0, 1400.0);
+        let (full_l, full_r) = page_width_text_edges(PageWidth::Full, 1.0, 1400.0);
+        assert!(full_l < wide_l && wide_l < std_l);
+        assert!(std_r < wide_r && wide_r < full_r);
+        assert!((full_l - 60.0).abs() < 0.01);
+        assert!((full_r - (1400.0 - 56.0)).abs() < 0.01);
+
+        // 窄窗下标准/较宽/全宽均受视口夹紧，边界一致（避免无视觉列宽变化时误闪）
+        let narrow_std = page_width_text_edges(PageWidth::Standard, 1.0, 760.0);
+        let narrow_wide = page_width_text_edges(PageWidth::Wide, 1.0, 760.0);
+        let narrow_full = page_width_text_edges(PageWidth::Full, 1.0, 760.0);
+        assert_eq!(narrow_std, narrow_wide);
+        assert_eq!(narrow_wide, narrow_full);
+    }
+
+    #[test]
+    fn page_width_guide_envelope_rises_and_fades_cleanly() {
+        assert_eq!(page_width_guide_envelope(0.0), 0.0);
+        assert!(page_width_guide_envelope(0.02) > 0.3);
+        assert!((page_width_guide_envelope(0.08) - 1.0).abs() < 1e-4);
+        let mid = page_width_guide_envelope(0.22);
+        let late = page_width_guide_envelope(0.30);
+        assert!(mid > late && late > 0.0);
+        assert_eq!(page_width_guide_envelope(0.36), 0.0);
+        assert_eq!(page_width_guide_envelope(0.5), 0.0);
     }
 
     #[test]

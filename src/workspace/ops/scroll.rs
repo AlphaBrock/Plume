@@ -19,7 +19,7 @@ use crate::platform;
 use crate::storage::PageWidth;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
-use crate::workspace::MarkdownWorkspace;
+use crate::workspace::{MarkdownWorkspace, ScrollAnimTarget};
 use crate::workspace::types::{EditorViewMode, lucide_icon};
 
 impl MarkdownWorkspace {
@@ -81,9 +81,38 @@ impl MarkdownWorkspace {
         true
     }
 
-    /// 保证光标在视野内；若开启打字机模式且光标不在表格单元格内，则将当前行保持在视口约 42% 高度处。
-    /// 返回是否实际改动了滚动位置。
-    pub(in crate::workspace) fn ensure_caret_visible(&self) -> bool {
+    /// 沿临界阻尼弹簧平滑滚向指定纵向偏移 `target_y`（≤ 0）；`reduce_motion` 开启时直接落位。
+    pub(in crate::workspace) fn smooth_scroll_to_offset(
+        &mut self,
+        target_y: f32,
+        params: motion::SpringParams,
+        cx: &gpui_kit::App,
+    ) -> bool {
+        let current = self.scroll_handle.offset();
+        let cur_y = f32::from(current.y);
+        let raw_max = f32::from(self.scroll_handle.max_offset().y);
+        let max_y = if raw_max.is_finite() { raw_max.abs() } else { 0.0 };
+        let clamped = target_y.clamp(-max_y, 0.0);
+        if !cur_y.is_finite() || !clamped.is_finite() || (clamped - cur_y).abs() < 0.5 {
+            return false;
+        }
+        if cx.reduce_motion() {
+            self.cancel_smooth_scroll();
+            self.scroll_handle.set_offset(Point::new(current.x, px(clamped)));
+            return true;
+        }
+        if !self.scroll_tween.is_moving() || self.scroll_anim_target.is_none() {
+            self.scroll_tween.jump(cur_y);
+        }
+        self.scroll_tween.animate_to_with(clamped, params);
+        self.scroll_anim_target = Some(ScrollAnimTarget::OffsetY);
+        self.last_anim_scroll_y = Some(cur_y);
+        true
+    }
+
+    /// 保证光标在视野内；若开启打字机模式且光标不在表格单元格内，则将当前行平滑保持在视口约 42%/50% 高度处。
+    /// 返回是否实际触发了滚动。
+    pub(in crate::workspace) fn ensure_caret_visible(&mut self, cx: &gpui_kit::App) -> bool {
         let Some(addr) = self.cursor_leaf else {
             return false;
         };
@@ -96,6 +125,8 @@ impl MarkdownWorkspace {
         }
         let geoms = self.view_cache.geometries.borrow();
         let Some(geom) = geoms.get(&leaf_key) else {
+            drop(geoms);
+            self.cancel_smooth_scroll();
             // 光标块还没排版（刚插入或跳到视口外）：先按块位置滚入视口，待本轮渲染排版后再精确对齐
             if self.scroll_to_block_top(addr, true) {
                 self.reveal_after_render.set(true);
@@ -104,16 +135,17 @@ impl MarkdownWorkspace {
             return false;
         };
         let pos = geom.position_for_caret(self.cursor_head);
-        // 回车新行展开动画期间扣除临时向上偏移，确保首帧即可精确滚动到最终落位
-        let enter_dy = self
-            .enter_line_anim
+        // 行/块增删展开或收拢动画期间扣除临时纵向偏移，确保首帧即可精确滚动到最终落位
+        let flow_dy = self
+            .flow_shift_anim
             .as_ref()
             .filter(|a| addr.block_index() >= a.from_idx)
             .map_or(0.0, |a| a.spring.value());
         let lh = geom.line_height().max(px(20.0));
+        drop(geoms);
         let in_table = matches!(addr, LeafAddr::TableCell { .. });
         let Some(delta_f) = caret_scroll_delta(
-            f32::from(pos.y) - enter_dy,
+            f32::from(pos.y) - flow_dy,
             f32::from(lh),
             f32::from(viewport.top()),
             f32::from(viewport.bottom()),
@@ -129,8 +161,7 @@ impl MarkdownWorkspace {
         if (next_y - current.y).abs() < px(0.5) {
             return false;
         }
-        self.scroll_handle.set_offset(Point::new(current.x, next_y));
-        true
+        self.smooth_scroll_to_offset(f32::from(next_y), motion::SPRING_TYPEWRITER, cx)
     }
 
     /// 安排在本轮渲染并完成 `prepaint`（`geometries` 与表格单元格布局刷新）后再检查光标可见性，
@@ -142,13 +173,18 @@ impl MarkdownWorkspace {
 
     pub(in crate::workspace) fn scroll_page(&mut self, down: bool, cx: &mut Context<Self>) {
         let viewport = self.scroll_handle.bounds();
-        let step = (viewport.size.height * 0.85).max(px(240.0));
-        let current = self.scroll_handle.offset();
-        let max_y = self.scroll_handle.max_offset().y.abs();
+        let step = f32::from((viewport.size.height * 0.85).max(px(240.0)));
+        let base_y = if matches!(self.scroll_anim_target, Some(ScrollAnimTarget::OffsetY))
+            && self.scroll_tween.is_moving()
+        {
+            self.scroll_tween.target()
+        } else {
+            f32::from(self.scroll_handle.offset().y)
+        };
         let delta = if down { -step } else { step };
-        let next_y = (current.y + delta).clamp(-max_y, px(0.0));
-        self.scroll_handle.set_offset(Point::new(current.x, next_y));
-        cx.notify();
+        if self.smooth_scroll_to_offset(base_y + delta, motion::SPRING_SCROLL, cx) {
+            cx.notify();
+        }
     }
 
     pub(in crate::workspace) fn scroll_to_leaf(&mut self, addr: LeafAddr, window: &mut Window, cx: &mut Context<Self>) {
@@ -259,9 +295,14 @@ impl MarkdownWorkspace {
             }
             return;
         }
+        if cx.reduce_motion() {
+            self.cancel_smooth_scroll();
+            self.scroll_to_leaf(addr, window, cx);
+            return;
+        }
         self.scroll_tween.jump(current_y);
-        self.scroll_tween.animate_to(target_y);
-        self.scroll_anim_target = Some(addr);
+        self.scroll_tween.animate_to_with(target_y, motion::SPRING_SCROLL);
+        self.scroll_anim_target = Some(ScrollAnimTarget::Leaf(addr));
         self.last_anim_scroll_y = Some(current_y);
         cx.notify();
     }
@@ -269,7 +310,7 @@ impl MarkdownWorkspace {
     /// 在每帧 `render()` 中推进平滑滚动缓动；若目标块刚进入视口完成排版，自动修正目标坐标，
     /// 若检测到用户手动滚轮或拖动滚动条则立即停止动画。
     pub(in crate::workspace) fn tick_smooth_scroll(&mut self, window: &mut Window) {
-        let Some(target_addr) = self.scroll_anim_target else {
+        let Some(target) = self.scroll_anim_target else {
             return;
         };
         if self.show_home || self.mode != EditorViewMode::Wysiwyg {
@@ -293,20 +334,24 @@ impl MarkdownWorkspace {
             }
         }
         // 目标块一旦渲染排版出精确位置，无感微调目标值避免虚拟化高度偏差
-        let exact_y = self.doc.leaf_key_for(target_addr).and_then(|leaf_key| {
-            let geoms = self.view_cache.geometries.borrow();
-            geoms.get(&leaf_key).and_then(|geom| {
-                let viewport = self.scroll_handle.bounds();
-                let target_top = viewport.top() + px(32.0);
-                let delta = f32::from(geom.bounds().top() - target_top);
-                delta.is_finite().then(|| (cur_y - delta).clamp(-max_y, 0.0))
-            })
-        });
+        let exact_y = match target {
+            ScrollAnimTarget::Leaf(target_addr) => self.doc.leaf_key_for(target_addr).and_then(|leaf_key| {
+                let geoms = self.view_cache.geometries.borrow();
+                geoms.get(&leaf_key).and_then(|geom| {
+                    let viewport = self.scroll_handle.bounds();
+                    let target_top = viewport.top() + px(32.0);
+                    let delta = f32::from(geom.bounds().top() - target_top);
+                    delta.is_finite().then(|| (cur_y - delta).clamp(-max_y, 0.0))
+                })
+            }),
+            ScrollAnimTarget::OffsetY => None,
+        };
         if let Some(exact) = exact_y
             && (exact - self.scroll_tween.target()).abs() > 3.0
         {
             self.scroll_tween.animate_to(exact);
         }
+        self.scroll_tween.on_frame_render();
         let still_moving = self.scroll_tween.is_moving();
         let next_y = if still_moving {
             self.scroll_tween.value()

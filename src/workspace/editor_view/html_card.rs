@@ -147,6 +147,7 @@ impl MarkdownWorkspace {
                         // 若上方有别的已展开 HTML/公式块，先锁定当前视口再收起旧块并展开本块
                         this.collapse_expanded_block_keeping_viewport(Some(idx));
                         this.editing_html_id = Some(block_id);
+                        this.trigger_flow_expand(idx + 1, Some(48.0), cx);
                         this.place_caret(LeafAddr::Block(idx), Caret::new(html_len), false);
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
@@ -291,6 +292,17 @@ impl MarkdownWorkspace {
                         return;
                     }
                     let next = !is_open;
+                    let collapsed_span_h: f32 = if !next {
+                        let cache = this.view_cache.measured.borrow();
+                        ((idx + 1)..=close_idx)
+                            .filter_map(|k| {
+                                let id = this.doc.blocks.get(k)?.id();
+                                cache.blocks.get(&id).map(|m| m.height)
+                            })
+                            .sum()
+                    } else {
+                        0.0
+                    };
                     this.html_details_open.insert((block_id, 0), next);
                     if !next {
                         let cur = this.current_block_index();
@@ -307,6 +319,16 @@ impl MarkdownWorkspace {
                         }
                     }
                     drop(cache);
+                    if next {
+                        this.trigger_flow_expand(idx + 1, Some(44.0), cx);
+                    } else {
+                        let h = if collapsed_span_h > 4.0 {
+                            Some(collapsed_span_h)
+                        } else {
+                            Some(44.0)
+                        };
+                        this.trigger_flow_collapse(close_idx + 1, h, cx);
+                    }
                     cx.notify();
                 }),
             )
@@ -725,6 +747,15 @@ impl MarkdownWorkspace {
                                         let next = !is_open;
                                         this.html_details_open.insert((block_id, details_idx), next);
                                         this.view_cache.measured.borrow_mut().blocks.remove(&block_id);
+                                        if let Some(b_idx) =
+                                            this.doc.blocks.iter().position(|b| b.id() == block_id)
+                                        {
+                                            if next {
+                                                this.trigger_flow_expand(b_idx + 1, Some(36.0), cx);
+                                            } else {
+                                                this.trigger_flow_collapse(b_idx + 1, Some(36.0), cx);
+                                            }
+                                        }
                                         cx.notify();
                                     }),
                                 )

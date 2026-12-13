@@ -463,7 +463,6 @@ pub(super) const FORMAT_BAR_HEIGHT: f32 = 54.0;
 pub(super) struct CommandPaletteOverlay {
     pub(super) group_specs: Rc<Vec<(String, Vec<CommandItem>)>>,
     pub(super) action_matrix: Rc<Vec<Vec<PaletteAction>>>,
-    pub(super) anim_epoch: u64,
 }
 
 #[derive(Clone)]

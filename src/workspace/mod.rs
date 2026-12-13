@@ -254,10 +254,27 @@ type FootnoteRefIndex = Arc<HashMap<String, Vec<LeafAddr>>>;
 /// 行内视频播放器同步状态：(block_id, rect, visible)
 type VideoSyncState = (u64, (i32, i32, i32, i32), bool);
 
-/// 回车创建新行/新块时的亚像素平滑展开状态（新块与下方被推开的块整体顺滑落位，不晃眼、不阻断连续输入）。
-pub(in crate::workspace) struct EnterLineAnim {
+/// 编辑器平滑滚动目标：跟踪指定叶子（排版后自动精修）或直接滚向指定纵向偏移。
+#[derive(Clone, Copy, Debug)]
+pub(in crate::workspace) enum ScrollAnimTarget {
+    Leaf(LeafAddr),
+    OffsetY,
+}
+
+/// 编辑器行/块增删时的双向亚像素流式位移状态（新增/回车向下展开、退格/删除向上收拢，不晃眼、不阻断连续输入）。
+pub(in crate::workspace) struct FlowShiftAnim {
     pub(in crate::workspace) from_idx: usize,
     pub(in crate::workspace) spring: motion::Spring,
+}
+
+/// 正文页宽切换（标准 / 较宽 / 全宽）的零重排过渡状态：
+/// 实际排版列宽首帧一步到位（长文档只触发一次换行与视口锚点对齐，零掉帧），
+/// 同步驱动两层纯 GPU 视觉反馈：整页柔和淡入落位 + 左右边界微光引导线弹性滑移。
+pub(in crate::workspace) struct PageWidthAnim {
+    pub(in crate::workspace) fade: motion::Spring,
+    pub(in crate::workspace) left_x: motion::Spring,
+    pub(in crate::workspace) right_x: motion::Spring,
+    pub(in crate::workspace) started: Instant,
 }
 
 /// 异步打开大文档时的过渡占位状态（从主页点击立即切入编辑页并柔和展示载入骨架，告别冷启动停顿硬切）。
@@ -266,6 +283,7 @@ pub(in crate::workspace) struct PendingDocOpen {
     pub(in crate::workspace) title: String,
     pub(in crate::workspace) started: Instant,
     pub(in crate::workspace) from_home: bool,
+    pub(in crate::workspace) preview: bool,
 }
 
 pub struct MarkdownWorkspace {
@@ -300,6 +318,8 @@ pub struct MarkdownWorkspace {
     dragging: bool,
     caret_blink_on: bool,
     caret_blink_epoch: u64,
+    /// 编辑区光标亚像素滑行与柔和呼吸状态（Paint 阶段驱动，滚动零拖尾）
+    caret_motion: Rc<RefCell<crate::ui::wysiwyg::CaretMotion>>,
     /// 叶子排版几何、虚拟化块高与块顶，以及按 `(标签页, 文档版本)` 缓存的统计、大纲等派生数据
     view_cache: DocViewCache,
     /// 排版列里正文（块手柄区右边）的左边缘，窗口坐标；表格浮动条按它对齐，不受单元格对齐方式影响
@@ -377,8 +397,17 @@ pub struct MarkdownWorkspace {
     /// 大纲/编辑滚动补偿与先快后慢平滑滚动缓动器。
     pending_scroll_leaf: Option<LeafAddr>,
     scroll_tween: motion::Spring,
-    scroll_anim_target: Option<LeafAddr>,
+    scroll_anim_target: Option<ScrollAnimTarget>,
     last_anim_scroll_y: Option<f32>,
+    /// 段落聚焦模式（F8）聚光灯平滑透明度：全局非当前块透明度与旧/新聚焦块交叉淡入淡出。
+    focus_dim_spring: motion::Spring,
+    last_focus_block_id: Option<u64>,
+    focus_spot: Option<(u64, u64, motion::Spring)>,
+    /// 聚焦块切换计数与时间戳（供空行占位提示与左侧 `+` 手柄轻柔淡入，打字不重播）。
+    focus_block_anim_epoch: u64,
+    focus_block_changed_at: Instant,
+    /// 最近一帧采样的系统减弱动画偏好（供不持有 `cx` 的内部编辑辅助方法遵循 `reduce_motion`）。
+    last_reduce_motion: bool,
 
     /// 展开源码抽屉的 Mermaid 块 ID 及编辑器。
     editing_mermaid_id: Option<u64>,
@@ -411,9 +440,11 @@ pub struct MarkdownWorkspace {
     /// 正在打开语言选择下拉菜单的代码块 ID 及搜索输入框。
     editing_code_lang_id: Option<u64>,
     code_lang_input: Entity<InputState>,
-    /// 已折叠隐藏代码主体的代码块 ID 集合及最近一次主动折叠/展开的动画标记。
+    /// 已折叠隐藏代码主体的代码块 ID 集合及最近一次主动折叠/展开的动画标记（带时间戳防虚拟化滚回误重播）。
     collapsed_code_blocks: HashSet<u64>,
-    code_fold_anim: Option<(u64, u64)>,
+    code_fold_anim: Option<(u64, u64, Instant)>,
+    /// 任务列表复选框最近一次点击勾选的微弹动效标记 `(block_id, epoch, started)`。
+    task_check_anim: Option<(u64, u64, Instant)>,
     /// HTML `<details>` 块展开/收起交互状态（按 `(block_id, details_index)` 存储）
     html_details_open: HashMap<(u64, usize), bool>,
     /// 选中图片的编辑面板（点击图片原子时展示）。
@@ -451,11 +482,18 @@ pub struct MarkdownWorkspace {
     shortcuts_filter_input: Entity<InputState>,
     shortcuts_scroll: ScrollHandle,
     format_bar_tween: motion::Spring,
-    /// 回车新建行时的平滑下移动效（新块及下方块按 `SPRING_LINE_ENTER` 顺滑落位）
-    enter_line_anim: Option<EnterLineAnim>,
+    /// 行/块增删时的双向流式亚像素位移动效（回车/插块下移展开、退格/删块上移收拢）
+    flow_shift_anim: Option<FlowShiftAnim>,
+    /// 正文页宽切换（标准 / 较宽 / 全宽）零重排视觉过渡（柔和淡入 + 左右边界弹性微光引导线）
+    page_width_anim: Option<PageWidthAnim>,
     /// 后台异步读取与解析文档时的过渡态（防大文档冷启动卡在主页后硬切）
     pending_doc_open: Option<PendingDocOpen>,
-    pending_doc_open_gen: u64,
+    /// 每次发起异步文档打开递增（区分多次请求的 UI 元素键与最新骨架）
+    pending_doc_open_seq: u64,
+    /// 仅在用户显式离开/取消时递增（不互相取消拖入/启动时的批量多文件打开）
+    pending_doc_cancel_gen: u64,
+    /// 侧栏单击预览打开的代数（连续单击不同文件时仅保留最后一次预览，不影响正式批量打开）
+    pending_preview_gen: u64,
     /// 各浮层与视图切换的动效版本计数（仅在打开/切换时递增，避免输入时重复播动画）。
     view_anim_epoch: u64,
     view_anim_dir: motion::ViewDirection,
@@ -529,14 +567,85 @@ impl Render for MarkdownWorkspace {
 
         self.tick_smooth_scroll(window);
 
-        if let Some(anim) = &self.enter_line_anim {
+        if let Some(anim) = &mut self.flow_shift_anim {
+            anim.spring.on_frame_render();
             if anim.spring.is_moving() {
                 window.request_animation_frame();
             } else {
-                self.enter_line_anim = None;
+                self.flow_shift_anim = None;
+            }
+        }
+        if let Some((_, _, started)) = self.code_fold_anim
+            && started.elapsed() >= Duration::from_millis(320)
+        {
+            self.code_fold_anim = None;
+        }
+        if let Some((_, _, started)) = self.task_check_anim
+            && started.elapsed() >= Duration::from_millis(280)
+        {
+            self.task_check_anim = None;
+        }
+        self.last_reduce_motion = cx.reduce_motion();
+        // 段落聚焦模式（F8）聚光灯平滑透明度推进
+        let want_focus_dim = if self.prefs.focus_mode { 0.30 } else { 1.0 };
+        if (self.focus_dim_spring.target() - want_focus_dim).abs() > 0.001 {
+            if cx.reduce_motion() {
+                self.focus_dim_spring.jump(want_focus_dim);
+            } else {
+                self.focus_dim_spring
+                    .animate_to_with(want_focus_dim, motion::SPRING_FOCUS_DIM);
+            }
+        }
+        self.focus_dim_spring.on_frame_render();
+        let cur_focus_bid = self.doc.blocks.get(self.current_block_index()).map(|b| b.id());
+        if cur_focus_bid != self.last_focus_block_id {
+            self.focus_block_anim_epoch = self.focus_block_anim_epoch.wrapping_add(1);
+            self.focus_block_changed_at = Instant::now();
+            if self.prefs.focus_mode
+                && !self.show_home
+                && !cx.reduce_motion()
+                && let (Some(prev), Some(cur)) = (self.last_focus_block_id, cur_focus_bid)
+            {
+                let mut sp = motion::Spring::new(0.0, motion::SPRING_FOCUS_DIM);
+                sp.animate_to(1.0);
+                self.focus_spot = Some((prev, cur, sp));
+            }
+            self.last_focus_block_id = cur_focus_bid;
+        }
+        if self.focus_dim_spring.is_moving() {
+            window.request_animation_frame();
+        }
+        if let Some((_, _, sp)) = &mut self.focus_spot {
+            sp.on_frame_render();
+            if sp.is_moving() {
+                window.request_animation_frame();
+            } else {
+                self.focus_spot = None;
+            }
+        }
+        if let Some(anim) = &mut self.page_width_anim {
+            anim.fade.on_frame_render();
+            anim.left_x.on_frame_render();
+            anim.right_x.on_frame_render();
+            let active = anim.fade.is_moving()
+                || anim.left_x.is_moving()
+                || anim.right_x.is_moving()
+                || anim.started.elapsed() < Duration::from_millis(370);
+            if active
+                && !cx.reduce_motion()
+                && !self.show_home
+                && self.presentation.is_none()
+                && self.mode == EditorViewMode::Wysiwyg
+            {
+                window.request_animation_frame();
+            } else {
+                self.page_width_anim = None;
             }
         }
 
+        self.sidebar_tween.on_frame_render();
+        self.format_bar_tween.on_frame_render();
+        self.shortcuts_tween.on_frame_render();
         if self.sidebar_tween.is_moving()
             || self.format_bar_tween.is_moving()
             || self.shortcuts_tween.is_moving()
@@ -638,8 +747,10 @@ impl Render for MarkdownWorkspace {
                             let _ = ws_scroll.update(cx, |this, cx| {
                                 if !this.show_home
                                     && !this.presenting()
+                                    && this.pending_doc_open.is_none()
                                     && this.image_viewer.is_none()
                                     && this.whiteboard_editor.is_none()
+                                    && !this.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
                                     && this.overlay.command_palette.is_none()
                                     && this.app_menu.is_none()
                                 {
@@ -664,8 +775,10 @@ impl Render for MarkdownWorkspace {
                             let _ = ws_pinch.update(cx, |this, cx| {
                                 if !this.show_home
                                     && !this.presenting()
+                                    && this.pending_doc_open.is_none()
                                     && this.image_viewer.is_none()
                                     && this.whiteboard_editor.is_none()
+                                    && !this.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
                                     && this.overlay.command_palette.is_none()
                                     && this.app_menu.is_none()
                                 {
@@ -919,8 +1032,10 @@ impl Render for MarkdownWorkspace {
             .on_action(cx.listener(|this, _: &InputSearch, window, cx| {
                 if window.has_active_dialog(cx)
                     || this.presenting()
+                    || this.pending_doc_open.is_some()
                     || this.image_viewer.is_some()
                     || this.whiteboard_editor.is_some()
+                    || this.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
                 {
                     return;
                 }
@@ -934,8 +1049,10 @@ impl Render for MarkdownWorkspace {
                 if window.has_active_dialog(cx)
                     || this.presenting()
                     || this.show_home
+                    || this.pending_doc_open.is_some()
                     || this.image_viewer.is_some()
                     || this.whiteboard_editor.is_some()
+                    || this.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
                 {
                     return;
                 }

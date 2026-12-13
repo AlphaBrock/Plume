@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     Anchor, AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px,
+    Pixels, Point, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px,
 };
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{h_flex, v_flex};
@@ -116,25 +116,82 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn render_emoji_autocomplete_overlay(
         &self,
         pal: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let ac = self.overlay.emoji_autocomplete.as_ref()?;
-        let items = self.emoji_autocomplete_matches();
+        let active: Option<(Point<Pixels>, EmojiAutocompleteState)> =
+            self.overlay.emoji_autocomplete.as_ref().and_then(|ac| {
+                if emoji::search(&ac.query).is_empty() {
+                    return None;
+                }
+                let key = self.doc.leaf_key_for(ac.addr)?;
+                let (pos, line_h) = {
+                    let geoms = self.view_cache.geometries.borrow();
+                    let geom = geoms.get(&key)?;
+                    (
+                        geom.position_for_index(ac.trigger_offset),
+                        geom.line_height().max(px(20.)),
+                    )
+                };
+                Some((point(pos.x, pos.y + line_h + px(6.)), ac.clone()))
+            });
+
+        let last_slot = window.use_keyed_state(
+            "emoji-ac-last",
+            cx,
+            |_, _| None::<(Point<Pixels>, EmojiAutocompleteState)>,
+        );
+        if let Some(cur) = active.clone() {
+            last_slot.update(cx, |s, _| *s = Some(cur));
+        }
+        let presence = motion::overlay_presence_with(
+            "emoji-ac-presence",
+            active.is_some(),
+            self.overlay.emoji_ac_anim_epoch,
+            motion::SPRING_MENU,
+            window,
+            cx,
+        );
+        if !presence.visible() {
+            if last_slot.read(cx).is_some() {
+                last_slot.update(cx, |s, _| *s = None);
+            }
+            return None;
+        }
+        let (anchor_pos, ac) = active.or_else(|| last_slot.read(cx).clone())?;
+        let items: Vec<&'static emojis::Emoji> = emoji::search(&ac.query)
+            .into_iter()
+            .take(MAX_EMOJI_SUGGESTIONS)
+            .collect();
         if items.is_empty() {
             return None;
         }
-        let key = self.doc.leaf_key_for(ac.addr)?;
-        let (pos, line_h) = {
-            let geoms = self.view_cache.geometries.borrow();
-            let geom = geoms.get(&key)?;
-            (
-                geom.position_for_index(ac.trigger_offset),
-                geom.line_height().max(px(20.)),
-            )
-        };
+        let interactive = presence.open;
         let selected = ac.selected.min(items.len() - 1);
+        let lens_y = motion::spring_px(
+            "emoji-ac-lens-y",
+            selected as f32 * 32.0,
+            motion::LENS_SPRING,
+            window,
+            cx,
+        );
 
-        let mut list = v_flex().w_full().gap(px(2.));
+        let mut list = v_flex()
+            .relative()
+            .w_full()
+            .gap(px(2.))
+            .child(motion::offset(
+                0.0,
+                lens_y,
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(30.))
+                    .rounded(px(6.))
+                    .bg(pal.active_bg),
+            ));
         for (ix, em) in items.into_iter().enumerate() {
             let is_sel = ix == selected;
             let glyph = em.as_str().to_string();
@@ -153,12 +210,13 @@ impl MarkdownWorkspace {
                     .items_center()
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .when(is_sel, |d| d.bg(pal.active_bg))
                     .when(!is_sel, |d| d.hover(move |s| s.bg(hover_bg)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.apply_emoji_autocomplete(&glyph, window, cx);
-                    }))
+                    .when(interactive, |d| {
+                        d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_emoji_autocomplete(&glyph, window, cx);
+                            }))
+                    })
                     .child(div().text_size(px(15.)).child(em.as_str()))
                     .child(
                         div()
@@ -176,20 +234,18 @@ impl MarkdownWorkspace {
         let card = theme::floating_panel(cx)
             .w(px(230.))
             .p(px(6.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(interactive, |d| {
+                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
             .child(list);
 
         Some(
             deferred(
                 anchored()
-                    .position(point(pos.x, pos.y + line_h + px(6.)))
+                    .position(anchor_pos)
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(12.))
-                    .child(motion::animate_menu_dir(
-                        card,
-                        ("emoji-ac-anim", self.overlay.emoji_ac_anim_epoch),
-                        motion::PopoverDirection::Down(6.0),
-                    )),
+                    .child(presence.apply(card, motion::PopoverDirection::Down(6.0))),
             )
             .with_priority(2)
             .into_any_element(),

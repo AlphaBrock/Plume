@@ -12,12 +12,13 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Window,
-    point, px, rgb, rgba, size,
+    App, Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    ScrollHandle, Window, point, px, rgb, rgba, size,
 };
 use gpui_kit::base::text::editor_host::Caret;
 
 use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::ui::motion;
 use crate::ui::theme::Palette;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::EditorViewMode;
@@ -115,6 +116,29 @@ pub(crate) enum TableDrag {
     },
 }
 
+/// 表格单元格选区框的亚像素平滑过渡状态（内容坐标系，滚动零滞后）。
+pub(crate) struct TableSelAnim {
+    block_id: u64,
+    l: Option<motion::Spring>,
+    t: Option<motion::Spring>,
+    r: Option<motion::Spring>,
+    b: Option<motion::Spring>,
+    alpha: motion::Spring,
+}
+
+impl Default for TableSelAnim {
+    fn default() -> Self {
+        Self {
+            block_id: 0,
+            l: None,
+            t: None,
+            r: None,
+            b: None,
+            alpha: motion::Spring::new(0.0, motion::SPRING_POPOVER),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TableUi {
     pub sel: Option<CellSel>,
@@ -122,6 +146,8 @@ pub(crate) struct TableUi {
     pub drag: Option<TableDrag>,
     /// 在单元格里按下鼠标的位置：拖到别的格子就变成区域选择
     pub press_cell: Option<(LeafAddr, Caret)>,
+    /// 选区蓝色外框的亚像素滑移与柔和显隐弹簧
+    pub sel_anim: Rc<RefCell<TableSelAnim>>,
 }
 
 /// 上一帧画出来的表格行列分割线（窗口坐标）
@@ -213,10 +239,14 @@ fn rect(l: f32, t: f32, r: f32, b: f32) -> Bounds<Pixels> {
 
 #[allow(clippy::too_many_arguments)]
 fn paint_chrome(
+    block_id: u64,
     edges: &TableEdges,
     sel: Option<CellSel>,
     hover: Option<Zone>,
     drag: Option<TableDrag>,
+    sel_anim: &Rc<RefCell<TableSelAnim>>,
+    scroll: &ScrollHandle,
+    reduce_motion: bool,
     colors: &ChromeColors,
     window: &mut Window,
 ) {
@@ -225,15 +255,76 @@ fn paint_chrome(
     let (l, t) = (edges.cols[0], edges.rows[0]);
     let (r, b) = (edges.cols[ncols], edges.rows[nrows]);
 
-    // 选区底色和描边
-    if let Some(sel) = sel {
-        let (rr, cc) = sel.rect(nrows, ncols);
-        let area = rect(edges.cols[cc.start], edges.rows[rr.start], edges.cols[cc.end], edges.rows[rr.end]);
-        window.paint_quad(
-            fill(area, colors.accent.opacity(0.10))
-                .border_widths(px(1.5))
-                .border_color(colors.accent),
-        );
+    // 选区底色和描边：内容坐标系下亚像素弹簧滑移与柔和淡出，滚动页面零滞后
+    let sb = scroll.bounds();
+    let off = scroll.offset();
+    let ox = f32::from(sb.origin.x + off.x);
+    let oy = f32::from(sb.origin.y + off.y);
+    {
+        let mut anim = sel_anim.borrow_mut();
+        if let Some(sel) = sel {
+            let (rr, cc) = sel.rect(nrows, ncols);
+            let tl = edges.cols[cc.start] - ox;
+            let tt = edges.rows[rr.start] - oy;
+            let tr = edges.cols[cc.end] - ox;
+            let tb = edges.rows[rr.end] - oy;
+            let snap = reduce_motion
+                || anim.block_id != block_id
+                || anim.alpha.value() < 0.02
+                || anim.l.is_none();
+            anim.block_id = block_id;
+            if snap {
+                anim.l = Some(motion::Spring::new(tl, motion::SPRING_CARET).with_rest(motion::PIXEL_REST));
+                anim.t = Some(motion::Spring::new(tt, motion::SPRING_CARET).with_rest(motion::PIXEL_REST));
+                anim.r = Some(motion::Spring::new(tr, motion::SPRING_CARET).with_rest(motion::PIXEL_REST));
+                anim.b = Some(motion::Spring::new(tb, motion::SPRING_CARET).with_rest(motion::PIXEL_REST));
+            } else {
+                if let Some(s) = anim.l.as_mut() && (s.target() - tl).abs() > 0.25 {
+                    s.animate_to_with(tl, motion::SPRING_CARET);
+                }
+                if let Some(s) = anim.t.as_mut() && (s.target() - tt).abs() > 0.25 {
+                    s.animate_to_with(tt, motion::SPRING_CARET);
+                }
+                if let Some(s) = anim.r.as_mut() && (s.target() - tr).abs() > 0.25 {
+                    s.animate_to_with(tr, motion::SPRING_CARET);
+                }
+                if let Some(s) = anim.b.as_mut() && (s.target() - tb).abs() > 0.25 {
+                    s.animate_to_with(tb, motion::SPRING_CARET);
+                }
+            }
+            if reduce_motion {
+                anim.alpha.jump(1.0);
+            } else if (anim.alpha.target() - 1.0).abs() > 0.01 {
+                anim.alpha.animate_to_with(1.0, motion::SPRING_POPOVER);
+            }
+        } else if anim.block_id == block_id && anim.alpha.target() > 0.01 {
+            if reduce_motion {
+                anim.alpha.jump(0.0);
+            } else {
+                anim.alpha.animate_to_with(0.0, motion::SPRING_LEAVE);
+            }
+        }
+
+        let alpha = anim.alpha.value().clamp(0.0, 1.0);
+        let moving = anim.alpha.is_moving()
+            || anim.l.as_ref().is_some_and(|s| s.is_moving())
+            || anim.t.as_ref().is_some_and(|s| s.is_moving())
+            || anim.r.as_ref().is_some_and(|s| s.is_moving())
+            || anim.b.as_ref().is_some_and(|s| s.is_moving());
+        if moving {
+            window.request_animation_frame();
+        }
+        if anim.block_id == block_id
+            && alpha > 0.01
+            && let (Some(sl), Some(st), Some(sr), Some(sb_s)) = (&anim.l, &anim.t, &anim.r, &anim.b)
+        {
+            let area = rect(sl.value() + ox, st.value() + oy, sr.value() + ox, sb_s.value() + oy);
+            window.paint_quad(
+                fill(area, colors.accent.opacity(0.10 * alpha))
+                    .border_widths(px(1.5))
+                    .border_color(colors.accent.opacity(alpha)),
+            );
+        }
     }
 
     let selected = |cols: bool, i: usize| {
@@ -424,6 +515,9 @@ impl MarkdownWorkspace {
         let sel = self.valid_table_sel().map(|(_, s, ..)| s);
         let hover = self.table_ui.hover;
         let drag = self.table_ui.drag;
+        let sel_anim = self.table_ui.sel_anim.clone();
+        let scroll = self.scroll_handle.clone();
+        let reduce_motion = self.last_reduce_motion;
         let colors = ChromeColors {
             accent: pal.accent,
             bar: if dark { rgba(0xffffff1f).into() } else { rgb(0xe2e8f0).into() },
@@ -448,7 +542,18 @@ impl MarkdownWorkspace {
                 *slot.borrow_mut() = None;
                 return;
             };
-            paint_chrome(&edges, sel, hover, drag, &colors, window);
+            paint_chrome(
+                block_id,
+                &edges,
+                sel,
+                hover,
+                drag,
+                &sel_anim,
+                &scroll,
+                reduce_motion,
+                &colors,
+                window,
+            );
             *slot.borrow_mut() = Some(TableGeom { block_id, edges });
         }))
     }
@@ -482,6 +587,7 @@ impl MarkdownWorkspace {
             }
             Zone::Insert { cols: false, at } => {
                 self.doc.table_insert_row(idx, at - 1);
+                self.trigger_flow_expand(idx + 1, None, cx);
                 let col = match self.cursor_leaf {
                     Some(LeafAddr::TableCell { block, col, .. }) if block == idx => col.min(ncols - 1),
                     _ => 0,
@@ -767,6 +873,7 @@ impl MarkdownWorkspace {
         let (rr, cc) = sel.rect(nrows, ncols);
         let target = match sel.kind {
             SelKind::Rows if rr.start >= 1 && self.doc.table_remove_rows(idx, rr.start - 1..rr.end - 1) => {
+                self.trigger_flow_collapse(idx + 1, Some((rr.len() as f32) * 32.0), cx);
                 let left = nrows - rr.len();
                 Some(cell_addr(idx, rr.start.min(left - 1), 0))
             }

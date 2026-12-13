@@ -169,7 +169,7 @@ impl MarkdownWorkspace {
         self.cursor_head = Caret::new(end);
         self.sync_doc_cursor();
         self.reset_caret_blink();
-        self.scroll_to_leaf(hit.addr, window, cx);
+        self.smooth_scroll_to_leaf(hit.addr, window, cx);
     }
 
     pub(in crate::workspace) fn step_search(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {

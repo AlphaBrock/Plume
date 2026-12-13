@@ -357,7 +357,7 @@ impl MarkdownWorkspace {
     }
 
     /// 在根节点渲染打开着（或正在退场淡出）的菜单（主列表 + 子菜单）。
-    pub(in crate::workspace) fn render_app_menu(&self, pal: Palette, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(in crate::workspace) fn render_app_menu(&mut self, pal: Palette, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let is_open = self.app_menu.is_some();
         let active_epoch = self
             .app_menu
@@ -373,6 +373,7 @@ impl MarkdownWorkspace {
             cx,
         );
         if !presence.visible() {
+            self.exiting_app_menu = None;
             return None;
         }
         let menu = self.app_menu.as_ref().or(self.exiting_app_menu.as_ref())?;

@@ -4,7 +4,8 @@
 //! - 支持鼠标平滑移入卡片点击「跳转定义 / 编辑 / 创建定义」，单击脚注胶囊可固定展示，点外部/Esc/滚动自动收起
 
 use gpui_kit::base::{Align, Placement, Positioner, ResolvedPosition};
-use gpui_kit::{AnimationExt as _, CursorStyle, PathBuilder, canvas};
+use gpui_kit::{CursorStyle, PathBuilder, canvas};
+use gpui_kit::prelude::*;
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -35,6 +36,7 @@ const CARD_RADIUS: f32 = 10.0;
 const HOVER_CLOSE_DELAY: Duration = Duration::from_millis(220);
 
 /// 供渲染阶段使用的已解析脚注目标（来源可能是悬停/固定的胶囊，或光标落入的展开态 `[^label]`）
+#[derive(Clone)]
 struct ResolvedFootnoteTarget {
     label: String,
     trigger_bounds: Bounds<Pixels>,
@@ -251,22 +253,47 @@ impl MarkdownWorkspace {
         })
     }
 
-    /// 渲染带指向箭头的 shadcn/ui 风格脚注批注浮层（浮于文档之上，零布局抖动）。
+    /// 渲染带指向箭头的 shadcn/ui 风格脚注批注浮层（支持双向进退场、方向位移动效与 `reduce_motion`）。
     pub(in crate::workspace) fn render_footnote_popover(
         &self,
         pal: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let target = self.resolve_footnote_target()?;
-
-        // 锚点滚出编辑区视口时不绘制
         let viewport = self.scroll_handle.bounds();
-        if viewport.size.height > px(1.0)
-            && (target.trigger_bounds.bottom() < viewport.top()
-                || target.trigger_bounds.top() > viewport.bottom())
-        {
+        let active_target = self.resolve_footnote_target().filter(|t| {
+            // 锚点滚出编辑区视口时不显示
+            viewport.size.height <= px(1.0)
+                || (t.trigger_bounds.bottom() >= viewport.top()
+                    && t.trigger_bounds.top() <= viewport.bottom())
+        });
+        let last_slot = window.use_keyed_state(
+            "footnote-popover-last",
+            cx,
+            |_, _| None::<ResolvedFootnoteTarget>,
+        );
+        if let Some(cur) = active_target.clone() {
+            last_slot.update(cx, |s, _| *s = Some(cur));
+        }
+        let anim_epoch = active_target
+            .as_ref()
+            .map(|t| t.anim_key)
+            .or_else(|| last_slot.read(cx).as_ref().map(|t| t.anim_key))
+            .unwrap_or(0);
+        let presence = motion::overlay_presence_epoch(
+            "footnote-popover-presence",
+            active_target.is_some(),
+            anim_epoch,
+            window,
+            cx,
+        );
+        if !presence.visible() {
+            if last_slot.read(cx).is_some() {
+                last_slot.update(cx, |s, _| *s = None);
+            }
             return None;
         }
+        let target = active_target.or_else(|| last_slot.read(cx).clone())?;
 
         let locale = Self::locale(cx);
         let dark = theme::is_dark(cx);
@@ -439,8 +466,7 @@ impl MarkdownWorkspace {
         let resolved_slot: Rc<Cell<Option<ResolvedPosition>>> = Rc::new(Cell::new(None));
         let resolved_for_pos = resolved_slot.clone();
         let resolved_for_arrow = resolved_slot;
-        let anim_alpha: Rc<Cell<f32>> = Rc::new(Cell::new(1.0));
-        let alpha_for_anim = anim_alpha.clone();
+        let pop_alpha = presence.opacity();
         let trigger_bounds = target.trigger_bounds;
         let is_hover_or_pin = target.is_hover_or_pin;
 
@@ -452,7 +478,7 @@ impl MarkdownWorkspace {
                     .get()
                     .and_then(|r| r.placement)
                     .unwrap_or(Placement::Bottom);
-                let alpha = anim_alpha.get().clamp(0.0, 1.0);
+                let alpha = pop_alpha.clamp(0.0, 1.0);
                 let fill_color = card_bg.opacity(card_bg.a * alpha);
                 let stroke_color = card_border.opacity(card_border.a * alpha);
                 let depth = px(ARROW_DEPTH);
@@ -522,18 +548,20 @@ impl MarkdownWorkspace {
                     inset: false,
                 },
             ])
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_hover(cx.listener(move |this, hovering: &bool, window, cx| {
-                this.footnote.popover_hovered = *hovering;
-                if *hovering {
-                    this.footnote.bump_close_seq();
-                } else if is_hover_or_pin
-                    && !this.footnote.pill_hovered
-                    && this.footnote.popover.as_ref().is_some_and(|p| !p.pinned)
-                {
-                    this.schedule_footnote_popover_close(window, cx);
-                }
-            }))
+            .when(presence.open, |d| {
+                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_hover(cx.listener(move |this, hovering: &bool, window, cx| {
+                        this.footnote.popover_hovered = *hovering;
+                        if *hovering {
+                            this.footnote.bump_close_seq();
+                        } else if is_hover_or_pin
+                            && !this.footnote.pill_hovered
+                            && this.footnote.popover.as_ref().is_some_and(|p| !p.pinned)
+                        {
+                            this.schedule_footnote_popover_close(window, cx);
+                        }
+                    }))
+            })
             .child(arrow_layer)
             .child(
                 h_flex()
@@ -545,25 +573,19 @@ impl MarkdownWorkspace {
                     .child(header_badge)
                     .child(header_actions),
             )
-            .child(body_el)
-            .with_animation(
-                ("fn-popover-anim", target.anim_key),
-                motion::spring_animation(motion::SPRING_POPOVER),
-                move |el, delta| {
-                    let a = delta.clamp(0.0, 1.0);
-                    alpha_for_anim.set(a);
-                    el.opacity(a)
-                },
-            );
+            .child(body_el);
 
-        let positioner = Positioner::side(trigger_bounds)
+        let card_el = presence.apply(card, motion::PopoverDirection::Down(6.0));
+        let mut positioner = Positioner::side(trigger_bounds)
             .placement(Placement::Bottom)
             .align(Align::Center)
             .offset(px(ARROW_GAP + ARROW_DEPTH))
             .margin(px(12.))
-            .occlude()
-            .on_position(move |resolved| resolved_for_pos.set(Some(resolved)))
-            .child(card);
+            .on_position(move |resolved| resolved_for_pos.set(Some(resolved)));
+        if presence.open {
+            positioner = positioner.occlude();
+        }
+        let positioner = positioner.child(card_el);
 
         Some(deferred(positioner).with_priority(2).into_any_element())
     }

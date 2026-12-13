@@ -2,8 +2,8 @@
 
 use gpui_kit::{
     Anchor, AnyElement, ClipboardItem, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, anchored, deferred, div, px,
-    rgb,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, anchored, deferred,
+    div, px, rgb,
 };
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
@@ -17,57 +17,97 @@ use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{
-    BlockMenuSub, InsertEdge, OverlayKind, SLASH_COMMON_INDICES, SLASH_GRID_COLS,
+    BlockMenuState, BlockMenuSub, InsertEdge, OverlayKind, SLASH_COMMON_INDICES, SLASH_GRID_COLS,
     SLASH_GRID_INDICES, SLASH_SPECS, SlashKind,
 };
 
 impl MarkdownWorkspace {
-    /// 渲染左侧块级操作菜单（顶部 2×6 块类型快切网格 + 移动/缩进 + 剪切/复制/副本/删除 + 「在下方添加 >」联级插块面板）。
+    /// 渲染左侧块级操作菜单（顶部 2×6 块类型快切网格 + 移动/缩进 + 剪切/复制/副本/删除 + 双向进退场）。
     pub(in crate::workspace) fn render_block_menu_overlay(
         &self,
         pal: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let bm = self.overlay.block_menu.as_ref()?;
-        let block = self.doc.blocks.get(bm.block_idx)?;
-        if block.id() != bm.block_id {
+        #[derive(Clone)]
+        struct BlockMenuSnap {
+            bm: BlockMenuState,
+            is_list: bool,
+            convertible: bool,
+            current_kind: Option<SlashKind>,
+        }
+
+        let active_snap = self.overlay.block_menu.as_ref().and_then(|bm| {
+            let block = self.doc.blocks.get(bm.block_idx)?;
+            if block.id() != bm.block_id {
+                return None;
+            }
+            let is_list = matches!(
+                block,
+                RichBlock::BulletListItem { .. }
+                    | RichBlock::OrderedListItem { .. }
+                    | RichBlock::TaskListItem { .. }
+            );
+            let convertible = matches!(
+                block,
+                RichBlock::Paragraph { .. }
+                    | RichBlock::Heading { .. }
+                    | RichBlock::BulletListItem { .. }
+                    | RichBlock::OrderedListItem { .. }
+                    | RichBlock::TaskListItem { .. }
+                    | RichBlock::Blockquote { .. }
+                    | RichBlock::Alert { .. }
+                    | RichBlock::CodeBlock { .. }
+            );
+            let current_kind = match block {
+                RichBlock::Paragraph { .. } => Some(SlashKind::Paragraph),
+                RichBlock::Heading { level, .. } => Some(SlashKind::Heading(*level)),
+                RichBlock::OrderedListItem { .. } => Some(SlashKind::Ordered),
+                RichBlock::BulletListItem { .. } => Some(SlashKind::Bullet),
+                RichBlock::TaskListItem { .. } => Some(SlashKind::Task),
+                RichBlock::CodeBlock { .. } => Some(SlashKind::CodeBlock),
+                RichBlock::Blockquote { .. } => Some(SlashKind::Quote),
+                RichBlock::Alert { .. } => Some(SlashKind::CalloutMenu),
+                _ => None,
+            };
+            Some(BlockMenuSnap {
+                bm: bm.clone(),
+                is_list,
+                convertible,
+                current_kind,
+            })
+        });
+
+        let last_slot =
+            window.use_keyed_state("block-menu-last", cx, |_, _| None::<BlockMenuSnap>);
+        if let Some(cur) = active_snap.clone() {
+            last_slot.update(cx, |s, _| *s = Some(cur));
+        }
+        let presence = motion::overlay_presence_with(
+            "block-menu-presence",
+            active_snap.is_some(),
+            self.overlay.block_menu_anim_epoch,
+            motion::SPRING_MENU,
+            window,
+            cx,
+        );
+        if !presence.visible() {
+            if last_slot.read(cx).is_some() {
+                last_slot.update(cx, |s, _| *s = None);
+            }
             return None;
         }
+        let snap = active_snap.or_else(|| last_slot.read(cx).clone())?;
+        let interactive = presence.open;
+        let bm = &snap.bm;
         let idx = bm.block_idx;
         let menu_block_id = bm.block_id;
         let locale = Self::locale(cx);
         let danger_color = cx.theme().danger;
-        let is_list = matches!(
-            block,
-            RichBlock::BulletListItem { .. }
-                | RichBlock::OrderedListItem { .. }
-                | RichBlock::TaskListItem { .. }
-        );
-        let convertible = matches!(
-            block,
-            RichBlock::Paragraph { .. }
-                | RichBlock::Heading { .. }
-                | RichBlock::BulletListItem { .. }
-                | RichBlock::OrderedListItem { .. }
-                | RichBlock::TaskListItem { .. }
-                | RichBlock::Blockquote { .. }
-                | RichBlock::Alert { .. }
-                | RichBlock::CodeBlock { .. }
-        );
+        let is_list = snap.is_list;
+        let convertible = snap.convertible;
 
-        let is_current_kind = |kind: SlashKind| -> bool {
-            match (kind, block) {
-                (SlashKind::Paragraph, RichBlock::Paragraph { .. }) => true,
-                (SlashKind::Heading(lv), RichBlock::Heading { level, .. }) => *level == lv,
-                (SlashKind::Ordered, RichBlock::OrderedListItem { .. }) => true,
-                (SlashKind::Bullet, RichBlock::BulletListItem { .. }) => true,
-                (SlashKind::Task, RichBlock::TaskListItem { .. }) => true,
-                (SlashKind::CodeBlock, RichBlock::CodeBlock { .. }) => true,
-                (SlashKind::Quote, RichBlock::Blockquote { .. }) => true,
-                (SlashKind::CalloutMenu, RichBlock::Alert { .. }) => true,
-                _ => false,
-            }
-        };
+        let is_current_kind = |kind: SlashKind| -> bool { snap.current_kind == Some(kind) };
 
         let mut main_menu = theme::floating_panel(cx)
             .w(px(236.))
@@ -75,7 +115,9 @@ impl MarkdownWorkspace {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .when(interactive, |d| {
+                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            });
 
         if convertible {
             // 顶部 2×6 块类型快速转换图标网格
@@ -261,7 +303,13 @@ impl MarkdownWorkspace {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.overlay.block_menu = None;
+                        let old_x = this.block_visual_indent(idx);
+                        let bid = this.doc.blocks.get(idx).map(RichBlock::id);
                         this.doc.indent_list_item(idx, 1);
+                        if let Some(id) = bid {
+                            let new_x = this.block_visual_indent(idx);
+                            this.animate_block_horizontal(id, old_x - new_x, cx);
+                        }
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
                     })),
@@ -276,7 +324,13 @@ impl MarkdownWorkspace {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.overlay.block_menu = None;
+                        let old_x = this.block_visual_indent(idx);
+                        let bid = this.doc.blocks.get(idx).map(RichBlock::id);
                         this.doc.indent_list_item(idx, -1);
+                        if let Some(id) = bid {
+                            let new_x = this.block_visual_indent(idx);
+                            this.animate_block_horizontal(id, old_x - new_x, cx);
+                        }
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
                     })),
@@ -294,10 +348,12 @@ impl MarkdownWorkspace {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.overlay.block_menu = None;
+                    let del_h = this.measured_block_height(idx);
                     if let Some(b) = this.doc.blocks.get(idx) {
                         cx.write_to_clipboard(ClipboardItem::new_string(b.to_markdown()));
                     }
                     let next = this.doc.delete_block(idx);
+                    this.trigger_flow_collapse(idx, del_h, cx);
                     this.place_caret(LeafAddr::Block(next), Caret::new(0), false);
                     this.clamp_cursor_after_doc_change();
                     window.focus(&this.focus_handle, cx);
@@ -331,7 +387,9 @@ impl MarkdownWorkspace {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.overlay.block_menu = None;
+                    let dup_h = this.measured_block_height(idx);
                     if let Some(n) = this.doc.duplicate_block(idx) {
+                        this.trigger_flow_expand(n, dup_h, cx);
                         this.place_caret(LeafAddr::Block(n), Caret::new(0), false);
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
@@ -348,7 +406,9 @@ impl MarkdownWorkspace {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.overlay.block_menu = None;
+                    let del_h = this.measured_block_height(idx);
                     let next = this.doc.delete_block(idx);
+                    this.trigger_flow_collapse(idx, del_h, cx);
                     this.place_caret(LeafAddr::Block(next), Caret::new(0), false);
                     this.clamp_cursor_after_doc_change();
                     window.focus(&this.focus_handle, cx);
@@ -637,8 +697,13 @@ impl MarkdownWorkspace {
             .items_start()
             .gap(px(6.))
             .child(main_menu)
-            .when_some(add_panel, |d, p| d.child(p))
-            .when_some(third_panel, |d, p| d.child(p));
+            .when(interactive, |d| {
+                d.when_some(add_panel, |d, p| d.child(p))
+                    .when_some(third_panel, |d, p| d.child(p))
+                    .on_mouse_down_out(cx.listener(move |this, _, window, cx| {
+                        this.dismiss_on_outside(OverlayKind::Block(menu_block_id), window, cx)
+                    }))
+            });
 
         Some(
             deferred(
@@ -646,13 +711,7 @@ impl MarkdownWorkspace {
                     .position(bm.anchor)
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(10.))
-                    .child(motion::animate_menu_dir(
-                        wrapper.on_mouse_down_out(cx.listener(move |this, _, window, cx| {
-                            this.dismiss_on_outside(OverlayKind::Block(menu_block_id), window, cx)
-                        })),
-                        ("blk-menu-anim", self.overlay.block_menu_anim_epoch),
-                        motion::PopoverDirection::Right(8.0),
-                    )),
+                    .child(presence.apply(wrapper, motion::PopoverDirection::Right(8.0))),
             )
             .with_priority(2)
             .into_any_element(),

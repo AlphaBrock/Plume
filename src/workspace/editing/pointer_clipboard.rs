@@ -87,13 +87,18 @@ impl MarkdownWorkspace {
 
         // 检测任务列表复选框点击
         if let LeafAddr::Block(idx) = addr
-            && let Some(RichBlock::TaskListItem { checked, .. }) = self.doc.blocks.get(idx)
+            && let Some(RichBlock::TaskListItem { id, checked, .. }) = self.doc.blocks.get(idx)
             && let Some(geom) = geoms.get(&leaf_key)
             && event.position.x < geom.bounds().left()
         {
+            let bid = *id;
             let next_checked = !*checked;
             drop(geoms);
             self.doc.set_task_checked(idx, next_checked);
+            if !cx.reduce_motion() {
+                let next_ep = self.task_check_anim.map_or(1, |(_, ep, _)| ep.wrapping_add(1));
+                self.task_check_anim = Some((bid, next_ep, std::time::Instant::now()));
+            }
             cx.notify();
             return;
         }
@@ -490,7 +495,16 @@ impl MarkdownWorkspace {
         }
         if self.cross_selection().is_some() {
             self.copy_selection(true, window, cx);
+            let prev_len = self.doc.blocks.len();
             if self.delete_cross_selection() {
+                let removed = prev_len.saturating_sub(self.doc.blocks.len());
+                if removed > 0 {
+                    self.trigger_flow_collapse(
+                        self.current_block_index() + 1,
+                        Some((removed as f32) * self.font_size() * 1.65),
+                        cx,
+                    );
+                }
                 self.schedule_caret_reveal(window, cx);
                 cx.notify();
             }
@@ -520,7 +534,9 @@ impl MarkdownWorkspace {
             } else if let LeafAddr::Block(idx) = addr
                 && self.doc.blocks.len() > 1
             {
+                let del_h = self.measured_block_height(idx);
                 let next_idx = self.doc.delete_block(idx);
+                self.trigger_flow_collapse(idx, del_h, cx);
                 self.selected_image = None;
                 self.place_caret(LeafAddr::Block(next_idx), Caret::new(0), false);
                 cx.notify();
@@ -623,8 +639,17 @@ impl MarkdownWorkspace {
             Some(b) if b.raw_text().is_some()
             )
         {
+            let prev_len = self.doc.blocks.len();
             let (new_addr, new_caret) =
                 self.doc.paste_markdown_blocks(idx, range, &normalized);
+            let added = self.doc.blocks.len().saturating_sub(prev_len);
+            if added > 0 {
+                self.trigger_flow_expand(
+                    idx + 1,
+                    Some((added as f32) * self.font_size() * 1.65),
+                    cx,
+                );
+            }
             self.place_caret(new_addr, Caret::new(new_caret), false);
             self.schedule_caret_reveal(window, cx);
             cx.notify();
@@ -650,7 +675,15 @@ impl MarkdownWorkspace {
             }
         }
 
+        let added_nl = normalized.chars().filter(|&c| c == '\n').count();
         let (pos, _) = self.doc.replace_in_leaf(addr, range, &normalized);
+        if added_nl > 0 {
+            self.trigger_flow_expand(
+                addr.block_index() + 1,
+                Some((added_nl as f32) * self.font_size() * 1.5),
+                cx,
+            );
+        }
         self.place_caret(addr, Caret::new(pos), false);
         self.schedule_caret_reveal(window, cx);
         cx.notify();
