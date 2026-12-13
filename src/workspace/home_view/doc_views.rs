@@ -1,10 +1,10 @@
 //! 主页右侧文档内容区（面包屑页头、子文件夹卡片、空状态 `Empty` 与宫格/列表文档视图）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, StatefulInteractiveElement, Styled, div, px,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_kit::component::button::ButtonVariants;
@@ -24,6 +24,19 @@ use crate::workspace::chrome::menu::menu_key;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{HomeTab, action_button, lucide_icon};
 
+/// 按路径生成稳定的 FLIP 卡片标识，保证排序、筛选、快捷键抽屉开关或窗口缩放时同一卡片身份不变。
+fn flip_path_key(tag: u64, path: &Path) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ tag.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for b in path.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+const DOCS_HEADING_FLIP_KEY: u64 = 0xD0C5_0001;
+const DOCS_TABLE_FLIP_KEY: u64 = 0xD0C5_0002;
+
 impl MarkdownWorkspace {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_home_doc_area(
@@ -35,9 +48,18 @@ impl MarkdownWorkspace {
         card_shadow: &[gpui_kit::BoxShadow],
         folders: &[HomeFolderItem],
         docs: Vec<HomeDocItem>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let card_shadow = card_shadow.to_vec();
+        // 切换视图/主页标签/目录/网格与列表模式时重置 FLIP，避免跨视图从旧坐标误飞入；
+        // 快捷键抽屉展开收起、窗口缩放、排序、搜索过滤保持同 epoch，使卡片沿弹簧平滑滑入新槽位。
+        let flip_epoch = self
+            .view_anim_epoch
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ self.home.tab_anim_epoch.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ u64::from(self.prefs.home_grid);
+        let flip_scope = motion::flip_scope("home-cards-flip", flip_epoch, window, cx);
         // ---- 右侧实心画布页头面包屑（回归 gpui-kit 原生 Breadcrumb / BreadcrumbItem） ----
         let mut crumb_row = Breadcrumb::new()
             .items_center()
@@ -139,9 +161,10 @@ impl MarkdownWorkspace {
             for (ix, folder) in folders.iter().enumerate() {
                 let target_path = folder.path.clone();
                 let ctx_folder_path = folder.path.clone();
+                let folder_key = flip_path_key(1, &folder.path);
                 let count_label = locale.format("home_doc_count", "count", &folder.doc_count);
                 let folder_card = h_flex()
-                    .id(("home-folder", ix))
+                    .id(("home-folder", folder_key))
                     .w(px(224.))
                     .items_center()
                     .gap(px(11.))
@@ -211,12 +234,20 @@ impl MarkdownWorkspace {
                             .flex_shrink_0()
                             .text_color(pal.text_dimmed),
                     );
-                wrap = wrap.child(motion::stagger_enter(
-                    folder_card,
-                    ("home-folder-in", tab_epoch.wrapping_mul(1000).wrapping_add(ix as u64)),
-                    ix,
-                    8,
-                    8.0,
+                wrap = wrap.child(motion::flip_item(
+                    &flip_scope,
+                    folder_key,
+                    motion::SPRING_MORPH,
+                    motion::stagger_enter(
+                        folder_card,
+                        (
+                            "home-folder-in",
+                            tab_epoch.wrapping_mul(0x9e37_79b9).wrapping_add(folder_key),
+                        ),
+                        ix,
+                        8,
+                        8.0,
+                    ),
                 ));
             }
             v_flex()
@@ -337,6 +368,7 @@ impl MarkdownWorkspace {
             for (ix, item) in docs.into_iter().enumerate() {
                 let open_path = item.path.clone();
                 let ctx_path = item.path.clone();
+                let card_key = flip_path_key(2, &item.path);
                 let time_str = home::format_relative_time(item.modified_secs, is_zh);
                 let mut preview_lines = v_flex().gap(px(4.)).overflow_hidden();
                 for line in item.preview_lines.iter().take(4) {
@@ -358,7 +390,7 @@ impl MarkdownWorkspace {
                     );
                 }
                 let card = v_flex()
-                    .id(("home-doc-card", ix))
+                    .id(("home-doc-card", card_key))
                     .w(px(248.))
                     .h(px(208.))
                     .rounded(px(14.))
@@ -467,18 +499,29 @@ impl MarkdownWorkspace {
                             this.open_context_menu(menu_key("home-doc", 0), ev.position, entries, cx);
                         }),
                     );
-                grid = grid.child(motion::stagger_enter(
-                    card,
-                    ("home-doc-card-in", tab_epoch.wrapping_mul(1000).wrapping_add(ix as u64)),
-                    ix,
-                    10,
-                    8.0,
+                grid = grid.child(motion::flip_item(
+                    &flip_scope,
+                    card_key,
+                    motion::SPRING_MORPH,
+                    motion::stagger_enter(
+                        card,
+                        (
+                            "home-doc-card-in",
+                            tab_epoch.wrapping_mul(0x9e37_79b9).wrapping_add(card_key),
+                        ),
+                        ix,
+                        10,
+                        8.0,
+                    ),
                 ));
             }
             v_flex()
                 .w_full()
                 .gap(px(12.))
-                .child(
+                .child(motion::flip_item(
+                    &flip_scope,
+                    DOCS_HEADING_FLIP_KEY,
+                    motion::SPRING_MORPH,
                     h_flex()
                         .items_center()
                         .gap(px(6.))
@@ -495,7 +538,7 @@ impl MarkdownWorkspace {
                                 .text_color(pal.text_dimmed)
                                 .child(doc_count.to_string()),
                         ),
-                )
+                ))
                 .child(grid)
                 .into_any_element()
         } else {
@@ -629,10 +672,11 @@ impl MarkdownWorkspace {
                         ),
                 );
             }
-            table.into_any_element()
+            motion::flip_item(&flip_scope, DOCS_TABLE_FLIP_KEY, motion::SPRING_MORPH, table)
+                .into_any_element()
         };
 
-        v_flex()
+        let inner = v_flex()
             .w_full()
             .max_w(px(1120.))
             .mx_auto()
@@ -642,6 +686,10 @@ impl MarkdownWorkspace {
             .gap(px(22.))
             .child(header_row)
             .when_some(folders_section, |d, sec| d.child(sec))
-            .child(docs_body)
+            .child(docs_body);
+
+        div()
+            .w_full()
+            .child(motion::flip_container(&flip_scope, inner))
     }
 }

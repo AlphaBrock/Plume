@@ -683,7 +683,7 @@ impl MarkdownWorkspace {
         if was_wysiwyg && next != EditorViewMode::Wysiwyg {
             let (md, target_line, target_col, total_lines, rel_y) =
                 self.wysiwyg_source_sync_target();
-            self.stop_inline_video();
+            self.close_inline_video_runtime();
             self.editing_video_id = None;
             self.editing_mermaid_id = None;
             self.selected_image = None;

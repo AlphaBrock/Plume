@@ -443,7 +443,7 @@ impl MarkdownWorkspace {
         self.close_transient_overlays();
         self.cancel_smooth_scroll();
         if open {
-            self.stop_inline_video();
+            self.close_inline_video_runtime();
             self.zoom.hide_hud();
         }
         if self.show_home != open {
@@ -483,7 +483,7 @@ impl MarkdownWorkspace {
         self.cancel_smooth_scroll();
         self.home.search_open = false;
         if !self.show_home {
-            self.stop_inline_video();
+            self.close_inline_video_runtime();
             self.show_home = true;
             self.view_anim_epoch = self.view_anim_epoch.wrapping_add(1);
             self.view_anim_dir = motion::ViewDirection::Down;

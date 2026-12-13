@@ -12,6 +12,9 @@
 //! - `shake_offset_px`：表单校验失败 220ms 水平轻颤（移植自 `liquid-glass` `INPUT_SHAKE`）
 //! - `rubber_band`：越界拖拽橡皮筋阻尼（移植自 `liquid-glass` `rubberBand`）
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -388,6 +391,28 @@ impl Spring {
         self.v0 = 0.0;
         self.since = None;
         self.first_frame = FirstFramePhase::Idle;
+    }
+
+    /// 叠加一段瞬时位移（保持当前目标与实时速度不变，专用于 FLIP 布局重排：
+    /// 布局坐标突变 `Δ` 时把 `−Δ` 注入当前视觉偏移，首帧视觉原地不动再沿弹簧滑到新槽位）。
+    pub fn shift_origin(&mut self, delta: f32) {
+        if delta == 0.0 {
+            return;
+        }
+        let cur = self.current();
+        let was_idle = cur.is_none();
+        let (x, v) = cur.unwrap_or((0.0, 0.0));
+        self.x0 = x + delta;
+        self.v0 = v;
+        let moving = self.x0.abs() > self.rest || v.abs() > self.rest * 10.0;
+        self.since = moving.then(Instant::now);
+        // `shift_origin` 在布局跳变的当帧 `prepaint` 内调用（当帧即 Frame0），
+        // 下一帧直接进入 Frame1 仅作重帧保护，避免多停滞一帧再启动。
+        self.first_frame = if moving && was_idle {
+            FirstFramePhase::Frame1
+        } else {
+            FirstFramePhase::Idle
+        };
     }
 
     /// 停在当前实时位置（用户手动滚动时立即让出控制权）
@@ -891,6 +916,250 @@ pub fn rubber_band(offset: f32, limit: f32, resistance: f32) -> f32 {
     offset.signum() * limit * (1.0 - 1.0 / ((offset.abs() * r) / limit + 1.0))
 }
 
+#[derive(Clone, Copy)]
+struct FlipEntry {
+    last_rel: [f32; 2],
+    sx: Spring,
+    sy: Spring,
+    last_seen_gen: u64,
+}
+
+#[derive(Default)]
+struct FlipStore {
+    epoch: u64,
+    frame_seq: u64,
+    origin: Point<Pixels>,
+    items: HashMap<u64, FlipEntry>,
+}
+
+impl FlipStore {
+    fn begin_frame(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.items.clear();
+            self.epoch = epoch;
+        }
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        let cur_gen = self.frame_seq;
+        // 超过两帧未渲染的离屏/筛选过滤卡片自动淘汰，避免切回时从陈旧坐标误飞入
+        self.items
+            .retain(|_, e| cur_gen.wrapping_sub(e.last_seen_gen) <= 2);
+    }
+
+    fn resolve_item(
+        &mut self,
+        key: u64,
+        rel: [f32; 2],
+        params: SpringParams,
+        reduce_motion: bool,
+    ) -> ([f32; 2], bool) {
+        let cur_gen = self.frame_seq;
+        let entry = self.items.entry(key).or_insert_with(|| FlipEntry {
+            last_rel: rel,
+            sx: Spring::new(0.0, params).with_rest(PIXEL_REST),
+            sy: Spring::new(0.0, params).with_rest(PIXEL_REST),
+            last_seen_gen: cur_gen,
+        });
+        entry.last_seen_gen = cur_gen;
+
+        if reduce_motion {
+            entry.last_rel = rel;
+            entry.sx.jump(0.0);
+            entry.sy.jump(0.0);
+            return ([0.0, 0.0], false);
+        }
+
+        entry.sx.on_frame_render();
+        entry.sy.on_frame_render();
+
+        let dx = entry.last_rel[0] - rel[0];
+        let dy = entry.last_rel[1] - rel[1];
+        if dx.abs() > 0.5 || dy.abs() > 0.5 {
+            entry.sx.shift_origin(dx);
+            entry.sy.shift_origin(dy);
+            entry.last_rel = rel;
+        }
+        let ox = entry.sx.value();
+        let oy = entry.sy.value();
+        let moving = entry.sx.is_moving() || entry.sy.is_moving();
+        ([ox, oy], moving)
+    }
+}
+
+/// FLIP 网格重排作用域：由外层 `flip_container` 记录容器基准原点，子项 `flip_item`
+/// 在 `prepaint` 同帧捕获列数变化或排序造成的相对坐标跳变，并以零重排 GPU 亚像素弹簧平滑滑入新槽位。
+#[derive(Clone)]
+pub struct FlipScope {
+    store: Rc<RefCell<FlipStore>>,
+}
+
+/// 获取（或按 `epoch` 重置）一份与窗口绑定的 FLIP 网格重排作用域。
+pub fn flip_scope(
+    id: impl Into<ElementId>,
+    epoch: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> FlipScope {
+    let store = window
+        .use_keyed_state(id.into(), cx, |_, _| Rc::new(RefCell::new(FlipStore::default())))
+        .read(cx)
+        .clone();
+    store.borrow_mut().begin_frame(epoch);
+    FlipScope { store }
+}
+
+struct FlipContainerEl<E> {
+    scope: FlipScope,
+    element: Option<E>,
+}
+
+impl<E: IntoElement + 'static> Element for FlipContainerEl<E> {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut child = self.element.take().expect("FlipContainerEl rendered once").into_any_element();
+        let layout_id = child.request_layout(window, cx);
+        (layout_id, child)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.scope.store.borrow_mut().origin = bounds.origin;
+        child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
+    }
+}
+
+/// 标记 FLIP 相对坐标的基准容器（必须在对应 `flip_item` 祖先节点上包裹，天然免疫滚动与外层视图偏移）。
+pub fn flip_container<E: IntoElement + 'static>(scope: &FlipScope, el: E) -> impl IntoElement {
+    FlipContainerEl {
+        scope: scope.clone(),
+        element: Some(el),
+    }
+}
+
+struct FlipItemEl<E> {
+    scope: FlipScope,
+    key: u64,
+    params: SpringParams,
+    element: Option<E>,
+}
+
+impl<E: IntoElement + 'static> Element for FlipItemEl<E> {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut child = self.element.take().expect("FlipItemEl rendered once").into_any_element();
+        let layout_id = child.request_layout(window, cx);
+        (layout_id, child)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let ([ox, oy], moving) = {
+            let mut store = self.scope.store.borrow_mut();
+            let rel = [
+                f32::from(bounds.origin.x - store.origin.x),
+                f32::from(bounds.origin.y - store.origin.y),
+            ];
+            store.resolve_item(self.key, rel, self.params, cx.reduce_motion())
+        };
+        if moving {
+            window.request_animation_frame();
+        }
+        if ox != 0.0 || oy != 0.0 {
+            window.with_element_offset(point(px(ox), px(oy)), |window| {
+                child.prepaint(window, cx);
+            });
+        } else {
+            child.prepaint(window, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
+    }
+}
+
+/// 为可变列数网格中的单张卡片提供同帧零闪烁 Apple 风格 FLIP 弹簧重排（零 Taffy 重排、支持中途打断反向衔接）。
+pub fn flip_item<E: IntoElement + 'static>(
+    scope: &FlipScope,
+    key: u64,
+    params: SpringParams,
+    el: E,
+) -> impl IntoElement {
+    FlipItemEl {
+        scope: scope.clone(),
+        key,
+        params,
+        element: Some(el),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,5 +1344,34 @@ mod tests {
         fast.since = t0;
         fast.on_frame_render();
         assert_eq!(fast.since, t0);
+    }
+
+    #[test]
+    fn flip_store_inverts_layout_reflow_on_same_frame_and_resets_on_epoch_change() {
+        let mut store = FlipStore::default();
+        store.begin_frame(1);
+        // 首次出现于 4 列第 4 位 (792, 0)：无位移
+        let (off0, moving0) = store.resolve_item(42, [792.0, 0.0], SPRING_MORPH, false);
+        assert_eq!(off0, [0.0, 0.0]);
+        assert!(!moving0);
+
+        // 快捷键栏展开，网格压成 3 列，该卡片折行到 (0, 224)：同帧立刻反演 (+792, -224) 杜绝 1 帧硬跳
+        store.begin_frame(1);
+        let (off1, moving1) = store.resolve_item(42, [0.0, 224.0], SPRING_MORPH, false);
+        assert!(moving1);
+        assert!((off1[0] - 792.0).abs() < 15.0, "expected ~792, got {}", off1[0]);
+        assert!((off1[1] + 224.0).abs() < 15.0, "expected ~-224, got {}", off1[1]);
+
+        // reduce_motion 下立即归零不动画
+        store.begin_frame(1);
+        let (off_rm, moving_rm) = store.resolve_item(42, [264.0, 224.0], SPRING_MORPH, true);
+        assert_eq!(off_rm, [0.0, 0.0]);
+        assert!(!moving_rm);
+
+        // 切换分页（epoch 变化）清空历史坐标，不跨页误飞入
+        store.begin_frame(2);
+        let (off_tab, moving_tab) = store.resolve_item(42, [0.0, 0.0], SPRING_MORPH, false);
+        assert_eq!(off_tab, [0.0, 0.0]);
+        assert!(!moving_tab);
     }
 }

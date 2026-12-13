@@ -1,12 +1,15 @@
 //! 左侧块级操作菜单（2×6 类型转换网格、复制/移动/删除与在下方添加子菜单）。
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui_kit::{
-    Anchor, AnyElement, ClipboardItem, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, anchored, deferred,
-    div, px, rgb,
+    Anchor, AnyElement, Bounds, ClipboardItem, Context, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, StatefulInteractiveElement,
+    Styled, Window, anchored, deferred, div, px, rgb, size,
 };
 use gpui_kit::base::text::editor_host::Caret;
-use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, ElementExt, Icon, h_flex, v_flex};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::prelude::*;
@@ -16,6 +19,7 @@ use crate::markdown::style::AlertKind;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::overlays::slash_menu::place_side_submenu;
 use crate::workspace::types::{
     BlockMenuState, BlockMenuSub, InsertEdge, OverlayKind, SLASH_COMMON_INDICES, SLASH_GRID_COLS,
     SLASH_GRID_INDICES, SLASH_SPECS, SlashKind,
@@ -48,17 +52,19 @@ impl MarkdownWorkspace {
                     | RichBlock::OrderedListItem { .. }
                     | RichBlock::TaskListItem { .. }
             );
-            let convertible = matches!(
-                block,
-                RichBlock::Paragraph { .. }
-                    | RichBlock::Heading { .. }
-                    | RichBlock::BulletListItem { .. }
-                    | RichBlock::OrderedListItem { .. }
-                    | RichBlock::TaskListItem { .. }
-                    | RichBlock::Blockquote { .. }
-                    | RichBlock::Alert { .. }
-                    | RichBlock::CodeBlock { .. }
-            );
+            let convertible = block.video_src().is_none()
+                && !block.is_card_block()
+                && matches!(
+                    block,
+                    RichBlock::Paragraph { .. }
+                        | RichBlock::Heading { .. }
+                        | RichBlock::BulletListItem { .. }
+                        | RichBlock::OrderedListItem { .. }
+                        | RichBlock::TaskListItem { .. }
+                        | RichBlock::Blockquote { .. }
+                        | RichBlock::Alert { .. }
+                        | RichBlock::CodeBlock { .. }
+                );
             let current_kind = match block {
                 RichBlock::Paragraph { .. } => Some(SlashKind::Paragraph),
                 RichBlock::Heading { level, .. } => Some(SlashKind::Heading(*level)),
@@ -78,11 +84,56 @@ impl MarkdownWorkspace {
             })
         });
 
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ThirdSub {
+            Table(InsertEdge),
+            Callout(InsertEdge),
+        }
+
+        #[derive(Default)]
+        struct BlockMenuGeom {
+            main: Option<Bounds<Pixels>>,
+            sub: Option<Bounds<Pixels>>,
+            third: Option<Bounds<Pixels>>,
+            table_row_top: Option<Pixels>,
+            callout_row_top: Option<Pixels>,
+        }
+
+        let geom = window
+            .use_keyed_state("block-menu-geom", cx, |_, _| {
+                Rc::new(RefCell::new(BlockMenuGeom::default()))
+            })
+            .read(cx)
+            .clone();
         let last_slot =
             window.use_keyed_state("block-menu-last", cx, |_, _| None::<BlockMenuSnap>);
+        let last_sub_slot =
+            window.use_keyed_state("block-menu-sub-last", cx, |_, _| None::<BlockMenuSub>);
+        let last_third_slot =
+            window.use_keyed_state("block-menu-third-last", cx, |_, _| None::<ThirdSub>);
         if let Some(cur) = active_snap.clone() {
             last_slot.update(cx, |s, _| *s = Some(cur));
         }
+        let active_sub = active_snap.as_ref().and_then(|s| s.bm.sub);
+        if let Some(sub) = active_sub {
+            last_sub_slot.update(cx, |s, _| *s = Some(sub));
+        }
+        let active_third = active_sub.and_then(|s| match s {
+            BlockMenuSub::AddTable(edge) => Some(ThirdSub::Table(edge)),
+            BlockMenuSub::AddCallout(edge) => Some(ThirdSub::Callout(edge)),
+            BlockMenuSub::Add(_) => None,
+        });
+        if let Some(third) = active_third {
+            last_third_slot.update(cx, |s, _| *s = Some(third));
+        }
+        let effective_sub = active_sub.or_else(|| *last_sub_slot.read(cx));
+        let effective_third = active_third.or_else(|| *last_third_slot.read(cx));
+        let third_tag = match effective_third {
+            Some(ThirdSub::Table(_)) => 1u64,
+            Some(ThirdSub::Callout(_)) => 2u64,
+            None => 0u64,
+        };
+
         let presence = motion::overlay_presence_with(
             "block-menu-presence",
             active_snap.is_some(),
@@ -91,10 +142,45 @@ impl MarkdownWorkspace {
             window,
             cx,
         );
+        let sub_presence = motion::overlay_presence_with(
+            "block-menu-sub-presence",
+            active_sub.is_some(),
+            self.overlay.block_menu_anim_epoch,
+            motion::SPRING_MENU,
+            window,
+            cx,
+        );
+        let third_presence = motion::overlay_presence_with(
+            "block-menu-third-presence",
+            active_third.is_some(),
+            self.overlay
+                .submenu_anim_key()
+                .wrapping_mul(4)
+                .wrapping_add(third_tag),
+            motion::SPRING_MENU,
+            window,
+            cx,
+        );
+        if !third_presence.visible() {
+            if last_third_slot.read(cx).is_some() {
+                last_third_slot.update(cx, |s, _| *s = None);
+            }
+            geom.borrow_mut().third = None;
+        }
+        if !sub_presence.visible() {
+            if last_sub_slot.read(cx).is_some() {
+                last_sub_slot.update(cx, |s, _| *s = None);
+            }
+            let mut g = geom.borrow_mut();
+            g.sub = None;
+            g.table_row_top = None;
+            g.callout_row_top = None;
+        }
         if !presence.visible() {
             if last_slot.read(cx).is_some() {
                 last_slot.update(cx, |s, _| *s = None);
             }
+            *geom.borrow_mut() = BlockMenuGeom::default();
             return None;
         }
         let snap = active_snap.or_else(|| last_slot.read(cx).clone())?;
@@ -109,6 +195,7 @@ impl MarkdownWorkspace {
 
         let is_current_kind = |kind: SlashKind| -> bool { snap.current_kind == Some(kind) };
 
+        let geom_out = geom.clone();
         let mut main_menu = theme::floating_panel(cx)
             .w(px(236.))
             .p(px(6.))
@@ -116,7 +203,16 @@ impl MarkdownWorkspace {
             .flex_col()
             .gap(px(2.))
             .when(interactive, |d| {
-                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                d.occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        let g = geom_out.borrow();
+                        let in_sub = g.sub.is_some_and(|b| b.contains(&ev.position));
+                        let in_third = g.third.is_some_and(|b| b.contains(&ev.position));
+                        if !in_sub && !in_third {
+                            this.dismiss_on_outside(OverlayKind::Block(menu_block_id), window, cx);
+                        }
+                    }))
             });
 
         if convertible {
@@ -348,6 +444,12 @@ impl MarkdownWorkspace {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.overlay.block_menu = None;
+                    if this.playing_video_id == Some(menu_block_id) {
+                        this.stop_inline_video();
+                    }
+                    if this.editing_video_id == Some(menu_block_id) {
+                        this.editing_video_id = None;
+                    }
                     let del_h = this.measured_block_height(idx);
                     if let Some(b) = this.doc.blocks.get(idx) {
                         cx.write_to_clipboard(ClipboardItem::new_string(b.to_markdown()));
@@ -406,6 +508,12 @@ impl MarkdownWorkspace {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.overlay.block_menu = None;
+                    if this.playing_video_id == Some(menu_block_id) {
+                        this.stop_inline_video();
+                    }
+                    if this.editing_video_id == Some(menu_block_id) {
+                        this.editing_video_id = None;
+                    }
                     let del_h = this.measured_block_height(idx);
                     let next = this.doc.delete_block(idx);
                     this.trigger_flow_collapse(idx, del_h, cx);
@@ -519,202 +627,310 @@ impl MarkdownWorkspace {
                     ),
             );
 
-        // 「在上方添加 > / 在下方添加 >」二级插块面板（与 `/` 菜单共享完整的基础网格 + 彩色常用列表）
-        let add_panel = bm.sub.map(|sub| {
-            let edge = sub.edge();
-            let mut list = v_flex()
-                .id("bm-add-list")
-                .w(px(252.))
-                .max_h(px(390.))
-                .p(px(8.))
-                .gap(px(2.));
-
-            list = list.child(
-                div()
-                    .px(px(4.))
-                    .pb(px(4.))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(pal.text_dimmed)
-                    .child(locale.text("slash_group_basic")),
-            );
-            let mut grid = v_flex().gap(px(4.)).pb(px(4.));
-            for (r_i, chunk) in SLASH_GRID_INDICES.chunks(SLASH_GRID_COLS).enumerate() {
-                let mut row = h_flex().items_center().justify_between().gap(px(2.));
-                for (c_i, &spec_idx) in chunk.iter().enumerate() {
-                    let spec = &SLASH_SPECS[spec_idx];
-                    let kind = spec.kind;
-                    let tip = Self::slash_label(locale, kind);
-                    let glyph: AnyElement = match kind {
-                        SlashKind::Paragraph => div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text_muted)
-                            .child("T")
-                            .into_any_element(),
-                        SlashKind::Heading(lv) => div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text_muted)
-                            .child(format!("H{lv}"))
-                            .into_any_element(),
-                        _ => Icon::default()
-                            .path(spec.icon)
-                            .size(px(15.5))
-                            .text_color(pal.text_muted)
-                            .into_any_element(),
-                    };
-                    row = row.child(
-                        div()
-                            .id(("bm-add-grid", r_i * 6 + c_i))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(36.))
-                            .h(px(32.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(pal.hover_bg))
-                            .tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.insert_kind_adjacent_to_block(idx, edge, kind, None, window, cx);
-                            }))
-                            .child(glyph),
-                    );
-                }
-                grid = grid.child(row);
-            }
-            list = list
-                .child(grid)
-                .child(Separator::horizontal().my(px(4.)))
+        let geom_main = geom.clone();
+        let main_el = deferred(
+            anchored()
+                .position(bm.anchor)
+                .anchor(Anchor::TopLeft)
+                .snap_to_window_with_margin(px(10.))
                 .child(
                     div()
+                        .on_prepaint(move |bounds, _, _| geom_main.borrow_mut().main = Some(bounds))
+                        .child(presence.apply(main_menu, motion::PopoverDirection::Right(8.0))),
+                ),
+        )
+        .with_priority(2);
+
+        let viewport = window.viewport_size();
+        // 「在上方添加 > / 在下方添加 >」二级插块面板：独立 anchored() 定位，贴底时只调整自身绝不推动一级菜单
+        let sub_el = if sub_presence.visible() {
+            effective_sub.map(|sub| {
+                let sub_interactive = interactive && sub_presence.open;
+                let edge = sub.edge();
+                let mut list = v_flex()
+                    .id("bm-add-list")
+                    .w(px(252.))
+                    .max_h(px(390.))
+                    .p(px(8.))
+                    .gap(px(2.));
+
+                list = list.child(
+                    div()
                         .px(px(4.))
-                        .pt(px(2.))
                         .pb(px(4.))
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.text_dimmed)
-                        .child(locale.text("slash_group_common")),
+                        .child(locale.text("slash_group_basic")),
                 );
-
-            for (row_ix, &spec_idx) in SLASH_COMMON_INDICES.iter().enumerate() {
-                let spec = &SLASH_SPECS[spec_idx];
-                let kind = spec.kind;
-                let icon_color: Hsla = rgb(spec.color).into();
-                let next_sub = match kind {
-                    SlashKind::Table => BlockMenuSub::AddTable(edge),
-                    SlashKind::CalloutMenu => BlockMenuSub::AddCallout(edge),
-                    _ => BlockMenuSub::Add(edge),
-                };
-                let has_third = matches!(kind, SlashKind::Table | SlashKind::CalloutMenu);
-                let is_open = has_third && sub == next_sub;
-                list = list.child(
-                    h_flex()
-                        .id(("bm-add-common", row_ix))
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .px(px(8.))
-                        .py(px(6.5))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_size(px(12.5))
-                        .text_color(pal.text)
-                        .when(is_open, |d| d.bg(pal.muted_surface))
-                        .hover(move |s| s.bg(pal.hover_bg))
-                        .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                            if *hovering
-                                && let Some(m) = &mut this.overlay.block_menu
-                                && m.sub != Some(next_sub)
-                            {
-                                m.sub = Some(next_sub);
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if kind == SlashKind::CalloutMenu {
-                                if let Some(m) = &mut this.overlay.block_menu {
-                                    m.sub = Some(BlockMenuSub::AddCallout(edge));
-                                    cx.notify();
-                                }
-                            } else {
-                                this.insert_kind_adjacent_to_block(idx, edge, kind, None, window, cx);
-                            }
-                        }))
-                        .child(
-                            h_flex()
+                let mut grid = v_flex().gap(px(4.)).pb(px(4.));
+                for (r_i, chunk) in SLASH_GRID_INDICES.chunks(SLASH_GRID_COLS).enumerate() {
+                    let mut row = h_flex().items_center().justify_between().gap(px(2.));
+                    for (c_i, &spec_idx) in chunk.iter().enumerate() {
+                        let spec = &SLASH_SPECS[spec_idx];
+                        let kind = spec.kind;
+                        let tip = Self::slash_label(locale, kind);
+                        let glyph: AnyElement = match kind {
+                            SlashKind::Paragraph => div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_muted)
+                                .child("T")
+                                .into_any_element(),
+                            SlashKind::Heading(lv) => div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_muted)
+                                .child(format!("H{lv}"))
+                                .into_any_element(),
+                            _ => Icon::default()
+                                .path(spec.icon)
+                                .size(px(15.5))
+                                .text_color(pal.text_muted)
+                                .into_any_element(),
+                        };
+                        row = row.child(
+                            div()
+                                .id(("bm-add-grid", r_i * 6 + c_i))
+                                .flex()
                                 .items_center()
-                                .gap(px(9.))
-                                .min_w_0()
-                                .child(
-                                    Icon::default()
-                                        .path(spec.icon)
-                                        .size(px(15.5))
-                                        .flex_shrink_0()
-                                        .text_color(icon_color),
-                                )
-                                .child(div().truncate().child(Self::slash_label(locale, kind))),
-                        )
-                        .when(has_third, |d| {
-                            d.child(
-                                Icon::default()
-                                    .path("icons/chevron-right.svg")
-                                    .size(px(13.))
-                                    .text_color(pal.text_dimmed),
+                                .justify_center()
+                                .w(px(36.))
+                                .h(px(32.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.hover_bg))
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+                                })
+                                .when(sub_interactive, |d| {
+                                    d.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.insert_kind_adjacent_to_block(
+                                            idx, edge, kind, None, window, cx,
+                                        );
+                                    }))
+                                })
+                                .child(glyph),
+                        );
+                    }
+                    grid = grid.child(row);
+                }
+                list = list
+                    .child(grid)
+                    .child(Separator::horizontal().my(px(4.)))
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .pt(px(2.))
+                            .pb(px(4.))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text_dimmed)
+                            .child(locale.text("slash_group_common")),
+                    );
+
+                for (row_ix, &spec_idx) in SLASH_COMMON_INDICES.iter().enumerate() {
+                    let spec = &SLASH_SPECS[spec_idx];
+                    let kind = spec.kind;
+                    let icon_color: Hsla = rgb(spec.color).into();
+                    let next_sub = match kind {
+                        SlashKind::Table => BlockMenuSub::AddTable(edge),
+                        SlashKind::CalloutMenu => BlockMenuSub::AddCallout(edge),
+                        _ => BlockMenuSub::Add(edge),
+                    };
+                    let has_third = matches!(kind, SlashKind::Table | SlashKind::CalloutMenu);
+                    let is_open = has_third && sub == next_sub;
+                    let geom_row = geom.clone();
+                    list = list.child(
+                        h_flex()
+                            .id(("bm-add-common", row_ix))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(8.))
+                            .py(px(6.5))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .text_color(pal.text)
+                            .when(is_open, |d| d.bg(pal.muted_surface))
+                            .hover(move |s| s.bg(pal.hover_bg))
+                            .when(has_third, |d| {
+                                d.on_prepaint(move |bounds, _, _| {
+                                    let mut g = geom_row.borrow_mut();
+                                    match kind {
+                                        SlashKind::Table => g.table_row_top = Some(bounds.top()),
+                                        SlashKind::CalloutMenu => {
+                                            g.callout_row_top = Some(bounds.top())
+                                        }
+                                        _ => {}
+                                    }
+                                })
+                            })
+                            .when(sub_interactive, |d| {
+                                d.on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                                    if *hovering
+                                        && let Some(m) = &mut this.overlay.block_menu
+                                        && m.sub != Some(next_sub)
+                                    {
+                                        m.sub = Some(next_sub);
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if kind == SlashKind::CalloutMenu {
+                                        if let Some(m) = &mut this.overlay.block_menu {
+                                            m.sub = Some(BlockMenuSub::AddCallout(edge));
+                                            cx.notify();
+                                        }
+                                    } else {
+                                        this.insert_kind_adjacent_to_block(
+                                            idx, edge, kind, None, window, cx,
+                                        );
+                                    }
+                                }))
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(9.))
+                                    .min_w_0()
+                                    .child(
+                                        Icon::default()
+                                            .path(spec.icon)
+                                            .size(px(15.5))
+                                            .flex_shrink_0()
+                                            .text_color(icon_color),
+                                    )
+                                    .child(div().truncate().child(Self::slash_label(locale, kind))),
                             )
-                        }),
+                            .when(has_third, |d| {
+                                d.child(
+                                    Icon::default()
+                                        .path("icons/chevron-right.svg")
+                                        .size(px(13.))
+                                        .text_color(pal.text_dimmed),
+                                )
+                            }),
+                    );
+                }
+
+                let panel = theme::floating_panel(cx)
+                    .overflow_hidden()
+                    .when(sub_interactive, |d| {
+                        d.occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    })
+                    .child(list.overflow_y_scrollbar());
+                let main_bounds = geom
+                    .borrow()
+                    .main
+                    .unwrap_or_else(|| Bounds::new(bm.anchor, size(px(236.), px(280.))));
+                let (sub_pos, sub_corner, sub_dir) = place_side_submenu(
+                    main_bounds,
+                    main_bounds.top(),
+                    px(252.),
+                    viewport.width,
+                    px(6.),
+                    px(10.),
                 );
-            }
-
-            let panel = theme::floating_panel(cx)
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(list.overflow_y_scrollbar());
-            motion::animate_menu_dir(
-                panel,
-                ("bm-sub-anim", self.overlay.block_menu_anim_epoch),
-                motion::PopoverDirection::Right(8.0),
-            )
-            .into_any_element()
-        });
-
-        let third_panel = match bm.sub {
-            Some(BlockMenuSub::AddTable(edge)) => {
-                Some(self.render_table_size_submenu(pal, bm.table_hover, Some((idx, edge)), cx))
-            }
-            Some(BlockMenuSub::AddCallout(edge)) => {
-                Some(self.render_callout_submenu(pal, Some((idx, edge)), cx))
-            }
-            _ => None,
+                let geom_sub = geom.clone();
+                deferred(
+                    anchored()
+                        .position(sub_pos)
+                        .anchor(sub_corner)
+                        .snap_to_window_with_margin(px(10.))
+                        .child(
+                            div()
+                                .on_prepaint(move |bounds, _, _| {
+                                    geom_sub.borrow_mut().sub = Some(bounds);
+                                })
+                                .child(sub_presence.apply(panel, sub_dir)),
+                        ),
+                )
+                .with_priority(3)
+            })
+        } else {
+            None
         };
 
-        let wrapper = h_flex()
-            .items_start()
-            .gap(px(6.))
-            .child(main_menu)
-            .when(interactive, |d| {
-                d.when_some(add_panel, |d, p| d.child(p))
-                    .when_some(third_panel, |d, p| d.child(p))
-                    .on_mouse_down_out(cx.listener(move |this, _, window, cx| {
-                        this.dismiss_on_outside(OverlayKind::Block(menu_block_id), window, cx)
-                    }))
-            });
+        let third_el = if third_presence.visible() {
+            effective_third.map(|third| {
+                let third_interactive = interactive && sub_presence.open && third_presence.open;
+                let (panel, third_w, row_top) = match third {
+                    ThirdSub::Table(edge) => (
+                        self.render_table_size_submenu(
+                            pal,
+                            bm.table_hover,
+                            Some((idx, edge)),
+                            third_interactive,
+                            cx,
+                        ),
+                        px(184.),
+                        geom.borrow().table_row_top,
+                    ),
+                    ThirdSub::Callout(edge) => (
+                        self.render_callout_submenu(pal, Some((idx, edge)), third_interactive, cx),
+                        px(216.),
+                        geom.borrow().callout_row_top,
+                    ),
+                };
+                let parent_bounds = geom.borrow().sub.unwrap_or_else(|| {
+                    let mb = geom
+                        .borrow()
+                        .main
+                        .unwrap_or_else(|| Bounds::new(bm.anchor, size(px(236.), px(280.))));
+                    let (p, _, _) = place_side_submenu(
+                        mb,
+                        mb.top(),
+                        px(252.),
+                        viewport.width,
+                        px(6.),
+                        px(10.),
+                    );
+                    Bounds::new(p, size(px(252.), px(360.)))
+                });
+                let anchor_y = row_top
+                    .map(|y| (y - px(8.)).clamp(parent_bounds.top(), parent_bounds.bottom()))
+                    .unwrap_or(parent_bounds.top());
+                let (third_pos, third_corner, third_dir) = place_side_submenu(
+                    parent_bounds,
+                    anchor_y,
+                    third_w,
+                    viewport.width,
+                    px(6.),
+                    px(10.),
+                );
+                let geom_third = geom.clone();
+                deferred(
+                    anchored()
+                        .position(third_pos)
+                        .anchor(third_corner)
+                        .snap_to_window_with_margin(px(10.))
+                        .child(
+                            div()
+                                .on_prepaint(move |bounds, _, _| {
+                                    geom_third.borrow_mut().third = Some(bounds);
+                                })
+                                .child(third_presence.apply(panel, third_dir)),
+                        ),
+                )
+                .with_priority(4)
+            })
+        } else {
+            None
+        };
 
         Some(
-            deferred(
-                anchored()
-                    .position(bm.anchor)
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(10.))
-                    .child(presence.apply(wrapper, motion::PopoverDirection::Right(8.0))),
-            )
-            .with_priority(2)
-            .into_any_element(),
+            div()
+                .child(main_el)
+                .children(sub_el)
+                .children(third_el)
+                .into_any_element(),
         )
     }
 

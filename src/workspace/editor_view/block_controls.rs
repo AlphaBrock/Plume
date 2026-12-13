@@ -506,7 +506,9 @@ impl MarkdownWorkspace {
 
             let raw_meta = match block {
                 RichBlock::MathBlock { .. } => Some(("icons/sigma.svg", Hsla::from(rgb(0xec4899)), locale.text("block_math"))),
-                RichBlock::HtmlBlock { .. } => Some(("icons/code-xml.svg", Hsla::from(rgb(0xf97316)), locale.text("block_html"))),
+                RichBlock::HtmlBlock { .. } if block.video_src().is_none() => {
+                    Some(("icons/code-xml.svg", Hsla::from(rgb(0xf97316)), locale.text("block_html")))
+                }
                 RichBlock::Definition { .. } => Some(("icons/link.svg", pal.accent, locale.text("block_definition"))),
                 _ => None,
             };

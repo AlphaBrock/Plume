@@ -45,7 +45,7 @@ use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::command::CommandState;
 use gpui_kit::component::input::{
     Editor, EditorState, Escape as InputEscape, GutterStyle, InputState, Replace as InputReplace,
-    Search as InputSearch, TextareaState,
+    Search as InputSearch,
 };
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tree::TreeState;
@@ -251,8 +251,17 @@ pub fn open(
 /// 全文脚注引用索引：ASCII 小写标签 → 引用它的叶子（文档顺序）。
 type FootnoteRefIndex = Arc<HashMap<String, Vec<LeafAddr>>>;
 
-/// 行内视频播放器同步状态：(block_id, rect, visible)
-type VideoSyncState = (u64, (i32, i32, i32, i32), bool);
+/// 行内视频播放器同步状态
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VideoSyncState {
+    block_id: u64,
+    rect: (i32, i32, i32, i32),
+    visible: bool,
+    dark: bool,
+    audio_only: bool,
+    clip_edges: u8,
+    reduce_motion: bool,
+}
 
 /// 编辑器平滑滚动目标：跟踪指定叶子（排版后自动精修）或直接滚向指定纵向偏移。
 #[derive(Clone, Copy, Debug)]
@@ -432,8 +441,9 @@ pub struct MarkdownWorkspace {
     app_menu_epoch: usize,
     menu_geometry: Rc<RefCell<menu::MenuGeometry>>,
     playing_video_src: Option<String>,
+    playing_video_started: Option<Instant>,
     editing_video_id: Option<u64>,
-    video_source_input: Entity<TextareaState>,
+    video_source_input: Entity<EditorState>,
     /// 视频视口与编辑区滚动视口的最新布局边界（用于驱动嵌入式 WebView2 播放器跟随与裁剪）。
     video_viewport_bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
     editor_scroll_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -559,6 +569,16 @@ impl Render for MarkdownWorkspace {
         self.sync_immersive(window, cx);
         self.sync_presentation(window, cx);
         self.sync_placeholders(window, cx);
+        if let Some(vid_id) = self.playing_video_id
+            && !self.doc.blocks.iter().any(|b| b.id() == vid_id && b.video_src().is_some())
+        {
+            self.stop_inline_video();
+        }
+        if let Some(edit_id) = self.editing_video_id
+            && !self.doc.blocks.iter().any(|b| b.id() == edit_id && b.video_src().is_some())
+        {
+            self.editing_video_id = None;
+        }
         if self.doc.dirty
             && let Some(tab) = self.tabs.get_mut(self.active_tab)
         {

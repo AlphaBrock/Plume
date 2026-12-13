@@ -434,14 +434,6 @@ impl MarkdownWorkspace {
             // 浮成卡片的块画在最上层（排版位置不变）
             let lift = self.block_card_lift(block_id);
             let on_top = |el: AnyElement| if lift > 0.0 { deferred(el).with_priority(1).into_any_element() } else { el };
-            // 卡片类（流程图/视频/目录）通过 GPU 亚像素偏移挪画的位置，零 Taffy 布局重排
-            let card_shift = |el: AnyElement| {
-                on_top(motion::offset(
-                    shift_dx,
-                    shift_dy,
-                    div().relative().w_full().child(el),
-                ))
-            };
             planned_tops.push(tops[idx]);
             measure_metas.push(Some((
                 idx,
@@ -451,10 +443,9 @@ impl MarkdownWorkspace {
                     nest: self.doc.nest_of(idx).to_vec(),
                     edges: quote_edges(&self.doc, idx),
                     state: block_state(idx, block_id),
-                    is_collapsible_raw: matches!(
-                        block,
-                        RichBlock::HtmlBlock { .. } | RichBlock::MathBlock { .. }
-                    ),
+                    is_collapsible_raw: (matches!(block, RichBlock::HtmlBlock { .. })
+                        && block.video_src().is_none())
+                        || matches!(block, RichBlock::MathBlock { .. }),
                     epoch: if matches!(block, RichBlock::Toc { .. }) {
                         self.doc.revision
                     } else if block_has_async_content(block) {
@@ -469,7 +460,10 @@ impl MarkdownWorkspace {
                 0.0f32,
             )));
             let base_dim = self.focus_dim_spring.value().clamp(0.30, 1.0);
-            let block_alpha = if presenting {
+            let block_alpha = if presenting
+                || self.playing_video_id == Some(block_id)
+                || self.editing_video_id == Some(block_id)
+            {
                 1.0
             } else if cur_block == idx {
                 if let Some((_, spot_cur, sp)) = &self.focus_spot
@@ -493,19 +487,11 @@ impl MarkdownWorkspace {
             let is_empty_para =
                 matches!(block, RichBlock::Paragraph { content, .. } if content.is_empty());
 
-            if let Some(video_src) = block.video_src() {
-                zero_card_margins(&mut measure_metas);
-                let vid = self.render_video_card(block, block_id, video_src, &base_dir_for_video, false, mt_px, mb_px, pal, locale, cx);
-                let vid = if dimmed {
-                    div().w_full().opacity(block_alpha).child(vid).into_any_element()
-                } else {
-                    vid
-                };
-                rendered_items.push(card_shift(vid));
-                continue;
-            }
-
-            let mut rendered = if let RichBlock::CodeBlock { code, .. } = block
+            let mut rendered = if let Some(video_src) = block.video_src() {
+                let est_w = (if view_w > 1.0 { view_w.min(col_max_w_f32) } else { col_max_w_f32 })
+                    - chrome_w - 22.0;
+                self.render_video_card(block, block_id, video_src, &base_dir_for_video, est_w, pal, dark, locale, window, cx)
+            } else if let RichBlock::CodeBlock { code, .. } = block
                 && block.is_mermaid()
             {
                 // 量到实际宽度之前先按正文列估一个：列宽减左右手柄区、卡片边框和内边距
@@ -788,7 +774,9 @@ impl MarkdownWorkspace {
                     .into_any_element();
             }
             rendered = self.wrap_block_list_and_quote(idx, block, block_id, rendered, &nest, &numbering, font_size, line_height, marker_col, pal, locale, cx);
-            let handle_active = if matches!(block, RichBlock::HtmlBlock { .. }) {
+            let handle_active = if block.video_src().is_some() {
+                self.playing_video_id == Some(block_id) || self.editing_video_id == Some(block_id)
+            } else if matches!(block, RichBlock::HtmlBlock { .. }) {
                 is_cursor_in_this && self.editing_html_id == Some(block_id)
             } else {
                 is_cursor_in_this
@@ -1375,17 +1363,18 @@ impl MarkdownWorkspace {
             }))
             .flex()
             .flex_col()
-            .on_prepaint(move |bounds, _, _| {
-                *scroll_bounds_slot.borrow_mut() = Some(bounds);
-            })
             .on_scroll(cx.listener(|this, _, _, cx| {
                 this.cancel_smooth_scroll();
                 let was_cursor_pref = this.outline_prefer_cursor.replace(false);
                 this.pending_resize_anchor.borrow_mut().take();
                 // 所有锚定在文档块上的浮层在滚动后位置都会失配，一并收起；
-                // 若大纲高亮状态从光标模式切回 Scroll-Spy（例如滚回顶部时），立即通知刷新侧栏大纲。
+                // 若大纲高亮状态从光标模式切回 Scroll-Spy，或行内视频正在播放需跟随滚动重算窗口坐标，立即通知重绘。
                 let closed = this.close_anchored_overlays();
-                if closed || was_cursor_pref || this.outline_followed.get() != this.active_outline_block() {
+                if closed
+                    || was_cursor_pref
+                    || this.playing_video_id.is_some()
+                    || this.outline_followed.get() != this.active_outline_block()
+                {
                     cx.notify();
                 }
             }))
@@ -1407,6 +1396,8 @@ impl MarkdownWorkspace {
                 }),
             );
 
+        // 必须在非滚动外层容器上测量视口边界：挂在 `scroll_area` 上会被 GPUI 累加 `scroll_handle.offset()`，
+        // 导致滚动后 `editor_scroll_bounds.bottom()` 上移甚至变负，误把视口内的嵌入式视频播放器裁掉隐藏。
         v_flex()
             .relative()
             .flex_1()
@@ -1415,6 +1406,9 @@ impl MarkdownWorkspace {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .on_prepaint(move |bounds, _, _| {
+                *scroll_bounds_slot.borrow_mut() = Some(bounds);
+            })
             .child(scroll_area)
             .when_some(page_width_guides, |d, guides| d.child(guides))
             .when_some(selection_bar, |d, bar| d.child(bar))
@@ -1860,14 +1854,6 @@ fn desired_resize_offset(prev_offset_from_top: f32, prev_rel_y: f32, new_view_h:
         prev_offset_from_top
     } else {
         (prev_rel_y.clamp(0.0, 1.0) * new_view_h).clamp(24.0, safe_bottom)
-    }
-}
-
-/// 卡片类块外面包了一层挪位置的 div，外边距在这层里面：量高度时按 0 外边距算
-fn zero_card_margins(metas: &mut [MeasureMeta]) {
-    if let Some(Some((_, _, _, mt, mb, _))) = metas.last_mut() {
-        *mt = 0.0;
-        *mb = 0.0;
     }
 }
 

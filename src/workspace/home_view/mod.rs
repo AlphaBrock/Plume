@@ -113,7 +113,17 @@ impl MarkdownWorkspace {
             };
 
             (
-                self.render_home_doc_area(pal, locale, is_zh, &query, &card_shadow, &folders, docs, cx),
+                self.render_home_doc_area(
+                    pal,
+                    locale,
+                    is_zh,
+                    &query,
+                    &card_shadow,
+                    &folders,
+                    docs,
+                    window,
+                    cx,
+                ),
                 &self.home.scroll,
                 "home-page-scroll",
                 ("home-tab-anim", self.home.tab_anim_epoch),

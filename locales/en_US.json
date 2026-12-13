@@ -378,6 +378,7 @@
   "fmt_video_local": "Video",
   "video_inserted_notice": "Video inserted",
   "video_loading": "Loading inline video player…",
+  "audio_loading": "Loading inline audio player…",
   "video_play": "Play",
   "video_stop": "Stop",
   "video_open_external": "Open in system player",

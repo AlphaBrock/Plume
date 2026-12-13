@@ -365,8 +365,24 @@ impl MarkdownWorkspace {
                         plus_wrap.into_any_element()
                     })
                 } else {
-                    let (type_el, _color_hex): (AnyElement, u32) = match block {
-                        // 白板图片段落显示成白板卡片，手柄也和内联白板一致
+                    let (type_el, _color_hex): (AnyElement, u32) = if let Some(video_src) = block.video_src() {
+                        // 视频 / 音频媒体卡片（可能是 HtmlBlock 或单行 `<video>` 段落）
+                        let meta = crate::media::video_player::peek_video_meta(
+                            &video_src,
+                            self.asset_base_dir().as_deref(),
+                        );
+                        let is_audio = crate::media::video_player::is_audio_only(&video_src, meta.as_deref());
+                        (
+                            Icon::default()
+                                .path(if is_audio { "icons/volume-2.svg" } else { "icons/video.svg" })
+                                .size(px(12.5))
+                                .text_color(Hsla::from(rgb(0x0ea5e9)))
+                                .into_any_element(),
+                            0x0ea5e9,
+                        )
+                    } else {
+                        match block {
+                            // 白板图片段落显示成白板卡片，手柄也和内联白板一致
                         RichBlock::Paragraph { content, .. }
                             if content.sole_image().is_some_and(|(_, url)| {
                                 super::whiteboard_card::is_whiteboard_image(url, self.asset_base_dir().as_deref())
@@ -509,6 +525,7 @@ impl MarkdownWorkspace {
                                 .into_any_element(),
                             0x64748b,
                         ),
+                        }
                     };
 
                     // 表格显示行把手时，块手柄往左让一让，不和行把手、插入点挤在一起

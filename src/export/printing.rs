@@ -53,7 +53,7 @@ pub(crate) mod wv2 {
         ICoreWebView2Environment6, ICoreWebView2EnvironmentOptions,
     };
     use webview2_com::{
-        CreateCoreWebView2ControllerCompletedHandler,
+        CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler,
         PrintToPdfCompletedHandler,
     };
@@ -137,14 +137,34 @@ pub(crate) mod wv2 {
         timeout: Duration,
         cx: &mut AsyncApp,
     ) -> Result<(ICoreWebView2Environment, ICoreWebView2Controller, ICoreWebView2), PdfError> {
+        create_webview2_with_args(host, profile_dir, None, timeout, cx).await
+    }
+
+    /// 带可选 Chromium 命令行参数的 WebView2 环境初始化（例如为行内音视频播放器开启免手势自动播放）。
+    /// 注意：传入不同 `additional_args` 的调用方应使用独立的 `profile_dir`，避免与既有环境冲突。
+    pub(crate) async fn create_webview2_with_args(
+        host: HWND,
+        profile_dir: &Path,
+        additional_args: Option<&str>,
+        timeout: Duration,
+        cx: &mut AsyncApp,
+    ) -> Result<(ICoreWebView2Environment, ICoreWebView2Controller, ICoreWebView2), PdfError> {
         let _ = std::fs::create_dir_all(profile_dir);
+
+        let env_options: Option<ICoreWebView2EnvironmentOptions> = additional_args.map(|args| {
+            let opts = CoreWebView2EnvironmentOptions::default();
+            unsafe {
+                opts.set_additional_browser_arguments(args.to_string());
+            }
+            opts.into()
+        });
 
         let (env_tx, env_rx) = oneshot_slot::<windows::core::Result<ICoreWebView2Environment>>();
         unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
                 &HSTRING::from(profile_dir.as_os_str()),
-                None::<&ICoreWebView2EnvironmentOptions>,
+                env_options.as_ref(),
                 &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
                     send_slot(
                         &env_tx,

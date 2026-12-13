@@ -378,6 +378,7 @@
   "fmt_video_local": "视频",
   "video_inserted_notice": "已插入视频",
   "video_loading": "正在加载行内视频播放器…",
+  "audio_loading": "正在加载行内音频播放器…",
   "video_play": "播放",
   "video_stop": "停止",
   "video_open_external": "用系统播放器打开",

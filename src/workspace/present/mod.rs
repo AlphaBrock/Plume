@@ -229,7 +229,7 @@ impl MarkdownWorkspace {
         let current = if from_current { split::slide_at(&slides, self.current_block_index()) } else { 0 };
 
         // 卡片的编辑态、正在播的视频都收起来，放映页上只出现成品
-        self.stop_inline_video();
+        self.close_inline_video_runtime();
         self.editing_video_id = None;
         self.editing_mermaid_id = None;
         self.editing_html_id = None;

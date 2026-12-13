@@ -794,8 +794,12 @@ pub(super) fn block_has_async_content(block: &RichBlock) -> bool {
 
 /// 没量过的块的粗估高度（只影响第一帧之前的滚动条和跳转估算；没量过的块在进入虚拟窗口后会实测更新）。
 pub(super) fn estimate_block_height(block: &RichBlock, line_height: f32) -> f32 {
-    if block.video_src().is_some() {
-        return 410.0;
+    if let Some(src) = block.video_src() {
+        return if crate::media::video_player::is_audio_extension_uri(&src) {
+            128.0
+        } else {
+            410.0
+        };
     }
     let has_img = |rt: &RichText| rt.facts().has_image_hint;
     match block {

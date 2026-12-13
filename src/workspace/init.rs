@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::command::CommandState;
-use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{EditorState, InputEvent, InputState};
 use gpui_kit::component::tree::TreeState;
 use gpui_kit::{Context, ScrollHandle, UniformListScrollHandle, Window};
 use gpui_kit::prelude::*;
@@ -186,10 +186,17 @@ impl MarkdownWorkspace {
             ed
         });
         let video_source_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 8)
+            let mut ed = EditorState::new(window, cx)
+                .language("html")
+                .line_number(false)
+                .folding(false)
+                .indent_guides(false)
                 .soft_wrap(true)
-                .placeholder("<video src=\"...\" controls></video>")
+                .scroll_beyond_last_line(Some(0))
+                .searchable(false)
+                .placeholder("<video src=\"...\" controls></video>");
+            ed.set_highlighter_factory(crate::markdown::highlight::input_highlighter_factory(), cx);
+            ed
         });
         let code_lang_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.text("code_lang_placeholder"))
@@ -420,12 +427,14 @@ impl MarkdownWorkspace {
                     if changed {
                         this.record_input_undo(target_id ^ 0x5649_4445);
                     }
+                    let mut updated_src: Option<Option<String>> = None;
                     if let Some(block) =
                         this.doc.blocks.iter_mut().find(|b| b.id() == target_id)
                     {
                         match block {
                             RichBlock::HtmlBlock { html, .. } if *html != new_html => {
                                 *html = new_html;
+                                updated_src = Some(block.video_src());
                                 this.doc.dirty = true;
                                 this.doc.bump_revision();
                                 cx.notify();
@@ -434,10 +443,23 @@ impl MarkdownWorkspace {
                                 if content.src() != new_html =>
                             {
                                 *content = RichText::from_markdown(&new_html);
+                                updated_src = Some(block.video_src());
                                 this.doc.dirty = true;
                                 this.doc.bump_revision();
                                 cx.notify();
                             }
+                            _ => {}
+                        }
+                    }
+                    if let Some(next_src) = updated_src
+                        && this.playing_video_id == Some(target_id)
+                    {
+                        match next_src {
+                            Some(src) if this.playing_video_src.as_deref() != Some(src.as_str()) => {
+                                this.playing_video_src = Some(src);
+                                this.last_video_sync.set(None);
+                            }
+                            None => this.stop_inline_video(),
                             _ => {}
                         }
                     }
@@ -820,6 +842,7 @@ impl MarkdownWorkspace {
             app_menu_epoch: 0,
             menu_geometry: Rc::new(RefCell::new(menu::MenuGeometry::default())),
             playing_video_src: None,
+            playing_video_started: None,
             editing_video_id: None,
             video_source_input,
             video_viewport_bounds: Rc::new(RefCell::new(HashMap::new())),

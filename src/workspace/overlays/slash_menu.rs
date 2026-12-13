@@ -1,12 +1,16 @@
 //! `/` 斜杠快速插入浮层、高亮块/表格尺寸共享子菜单与 ```` ``` ```` 代码围栏语言补全浮层。
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Point, StatefulInteractiveElement, Styled, Window,
-    anchored, deferred, div, img, point, px, rgb, transparent_black,
+    Anchor, AnyElement, Bounds, Context, FontWeight, Hsla, ImageSource, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, img, point, px, rgb,
+    size, transparent_black,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ElementExt, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::tag::Tag;
@@ -22,6 +26,34 @@ use crate::workspace::types::{
     FenceMenuState, InsertEdge, OverlayKind, SLASH_COMMON_INDICES, SLASH_GRID_COLS,
     SLASH_GRID_INDICES, SLASH_SPECS, SlashKind, SlashMenuState, SlashSub,
 };
+
+/// 计算侧开二级/三级子菜单的锚点位置、锚点角与入场方向：
+/// 默认紧贴父菜单右侧；若右侧空间不足且左侧放得下，则自动翻到父菜单左侧并翻转水平推入方向。
+/// 子菜单通过独立的 `anchored().snap_to_window_with_margin(...)` 定位，纵向贴底时只微调自身，绝不硬推父菜单。
+pub(super) fn place_side_submenu(
+    parent: Bounds<Pixels>,
+    anchor_y: Pixels,
+    sub_width: Pixels,
+    viewport_width: Pixels,
+    gap: Pixels,
+    margin: Pixels,
+) -> (Point<Pixels>, Anchor, motion::PopoverDirection) {
+    if parent.right() + gap + sub_width + margin > viewport_width
+        && parent.left() - gap - sub_width >= margin
+    {
+        (
+            point(parent.left() - gap, anchor_y),
+            Anchor::TopRight,
+            motion::PopoverDirection::Left(8.0),
+        )
+    } else {
+        (
+            point(parent.right() + gap, anchor_y),
+            Anchor::TopLeft,
+            motion::PopoverDirection::Right(8.0),
+        )
+    }
+}
 
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn slash_label(locale: Locale, kind: SlashKind) -> &'static str {
@@ -63,8 +95,9 @@ impl MarkdownWorkspace {
         &self,
         pal: Palette,
         adjacent_block: Option<(usize, InsertEdge)>,
+        interactive: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> gpui_kit::Div {
         let locale = Self::locale(cx);
         let dark = theme::is_dark(cx);
 
@@ -74,7 +107,10 @@ impl MarkdownWorkspace {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .when(interactive, |d| {
+                d.occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            });
 
         for (i, ak) in AlertKind::ALL.into_iter().enumerate() {
             let (accent, tint) = ak.colors(dark);
@@ -90,21 +126,23 @@ impl MarkdownWorkspace {
                     .text_size(px(12.5))
                     .text_color(pal.text)
                     .hover(move |s| s.bg(pal.hover_bg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some((anchor_idx, edge)) = adjacent_block {
-                            this.insert_kind_adjacent_to_block(
-                                anchor_idx,
-                                edge,
-                                SlashKind::Alert(ak),
-                                None,
-                                window,
-                                cx,
-                            );
-                        } else {
-                            this.execute_slash_kind(SlashKind::Alert(ak), window, cx);
-                        }
-                    }))
+                    .when(interactive, |d| {
+                        d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some((anchor_idx, edge)) = adjacent_block {
+                                    this.insert_kind_adjacent_to_block(
+                                        anchor_idx,
+                                        edge,
+                                        SlashKind::Alert(ak),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.execute_slash_kind(SlashKind::Alert(ak), window, cx);
+                                }
+                            }))
+                    })
                     .child(
                         div()
                             .flex()
@@ -136,21 +174,23 @@ impl MarkdownWorkspace {
                 .text_size(px(12.5))
                 .text_color(pal.text)
                 .hover(move |s| s.bg(pal.hover_bg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some((anchor_idx, edge)) = adjacent_block {
-                        this.insert_kind_adjacent_to_block(
-                            anchor_idx,
-                            edge,
-                            SlashKind::AlertEmoji,
-                            None,
-                            window,
-                            cx,
-                        );
-                    } else {
-                        this.execute_slash_kind(SlashKind::AlertEmoji, window, cx);
-                    }
-                }))
+                .when(interactive, |d| {
+                    d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some((anchor_idx, edge)) = adjacent_block {
+                                this.insert_kind_adjacent_to_block(
+                                    anchor_idx,
+                                    edge,
+                                    SlashKind::AlertEmoji,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                this.execute_slash_kind(SlashKind::AlertEmoji, window, cx);
+                            }
+                        }))
+                })
                 .child(
                     div()
                         .flex()
@@ -165,12 +205,7 @@ impl MarkdownWorkspace {
                 .child(div().truncate().child(locale.text("slash_callout_emoji"))),
         );
 
-        motion::animate_menu_dir(
-            panel,
-            ("callout-sub-anim", self.overlay.submenu_anim_key()),
-            motion::PopoverDirection::Right(8.0),
-        )
-        .into_any_element()
+        panel
     }
 
     /// 复用 6×6 可视化表格行列选择器子菜单，支持悬停预览并一键插入或进入自定义弹窗。
@@ -179,8 +214,9 @@ impl MarkdownWorkspace {
         pal: Palette,
         hover: Option<(usize, usize)>,
         adjacent_block: Option<(usize, InsertEdge)>,
+        interactive: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> gpui_kit::Div {
         let locale = Self::locale(cx);
         let (sel_cols, sel_rows) = hover.unwrap_or((3, 3));
         let mut grid = v_flex().gap(px(4.));
@@ -206,56 +242,61 @@ impl MarkdownWorkspace {
                         } else {
                             pal.muted_surface
                         })
-                        .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                            if *hovering {
-                                if adjacent_block.is_some() {
-                                    if let Some(bm) = &mut this.overlay.block_menu
-                                        && bm.table_hover != Some((c, r))
+                        .when(interactive, |d| {
+                            d.on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                                if *hovering {
+                                    if adjacent_block.is_some() {
+                                        if let Some(bm) = &mut this.overlay.block_menu
+                                            && bm.table_hover != Some((c, r))
+                                        {
+                                            bm.table_hover = Some((c, r));
+                                            cx.notify();
+                                        }
+                                    } else if let Some(sm) = &mut this.overlay.slash_menu
+                                        && sm.table_hover != Some((c, r))
                                     {
-                                        bm.table_hover = Some((c, r));
+                                        sm.table_hover = Some((c, r));
                                         cx.notify();
                                     }
-                                } else if let Some(sm) = &mut this.overlay.slash_menu
-                                    && sm.table_hover != Some((c, r))
-                                {
-                                    sm.table_hover = Some((c, r));
-                                    cx.notify();
                                 }
-                            }
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let rows = r.max(2);
-                            if let Some((anchor_idx, edge)) = adjacent_block {
-                                this.insert_kind_adjacent_to_block(
-                                    anchor_idx,
-                                    edge,
-                                    SlashKind::Table,
-                                    Some((c, rows)),
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                this.execute_slash_kind_sized(
-                                    SlashKind::Table,
-                                    Some((c, rows)),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })),
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let rows = r.max(2);
+                                if let Some((anchor_idx, edge)) = adjacent_block {
+                                    this.insert_kind_adjacent_to_block(
+                                        anchor_idx,
+                                        edge,
+                                        SlashKind::Table,
+                                        Some((c, rows)),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.execute_slash_kind_sized(
+                                        SlashKind::Table,
+                                        Some((c, rows)),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }))
+                        }),
                 );
             }
             grid = grid.child(row);
         }
 
-        let panel = theme::floating_panel(cx)
+        theme::floating_panel(cx)
             .w(px(184.))
             .p(px(10.))
             .flex()
             .flex_col()
             .gap(px(8.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(interactive, |d| {
+                d.occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
             .child(
                 h_flex()
                     .items_center()
@@ -284,28 +325,23 @@ impl MarkdownWorkspace {
                     .w_full()
                     .h(px(28.))
                     .label(locale.text("table_custom_size"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some((anchor_idx, edge)) = adjacent_block {
-                            this.insert_kind_adjacent_to_block(
-                                anchor_idx,
-                                edge,
-                                SlashKind::Table,
-                                None,
-                                window,
-                                cx,
-                            );
-                        } else {
-                            this.execute_slash_kind(SlashKind::Table, window, cx);
-                        }
-                    })),
-            );
-
-        motion::animate_menu_dir(
-            panel,
-            ("tbl-sub-anim", self.overlay.submenu_anim_key()),
-            motion::PopoverDirection::Right(8.0),
-        )
-        .into_any_element()
+                    .when(interactive, |b| {
+                        b.on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some((anchor_idx, edge)) = adjacent_block {
+                                this.insert_kind_adjacent_to_block(
+                                    anchor_idx,
+                                    edge,
+                                    SlashKind::Table,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                this.execute_slash_kind(SlashKind::Table, window, cx);
+                            }
+                        }))
+                    }),
+            )
     }
 
     /// 渲染 `/` 斜杠快速插入浮层（2×6 基础图标网格 + 完整彩色常用列表 + 键盘滑动光带 + 双向进退场）。
@@ -327,14 +363,46 @@ impl MarkdownWorkspace {
                 Some((point(pos.x, pos.y + lh + px(4.)), slash.clone()))
             });
 
+        #[derive(Default)]
+        struct SlashMenuGeom {
+            main: Option<Bounds<Pixels>>,
+            sub: Option<Bounds<Pixels>>,
+            table_row_top: Option<Pixels>,
+            callout_row_top: Option<Pixels>,
+        }
+
+        let geom = window
+            .use_keyed_state("slash-menu-geom", cx, |_, _| {
+                Rc::new(RefCell::new(SlashMenuGeom::default()))
+            })
+            .read(cx)
+            .clone();
         let last_slot = window.use_keyed_state(
             "slash-menu-last",
             cx,
             |_, _| None::<(Point<Pixels>, SlashMenuState)>,
         );
+        let last_sub_slot =
+            window.use_keyed_state("slash-menu-sub-last", cx, |_, _| None::<SlashSub>);
         if let Some(cur) = active.clone() {
             last_slot.update(cx, |s, _| *s = Some(cur));
         }
+        let active_sub = active.as_ref().and_then(|(_, s)| {
+            if s.query.trim().is_empty() {
+                s.sub
+            } else {
+                None
+            }
+        });
+        if let Some(sub) = active_sub {
+            last_sub_slot.update(cx, |s, _| *s = Some(sub));
+        }
+        let effective_sub = active_sub.or_else(|| *last_sub_slot.read(cx));
+        let sub_tag = match effective_sub {
+            Some(SlashSub::TableSize) => 1u64,
+            Some(SlashSub::Callout) => 2u64,
+            None => 0u64,
+        };
         let presence = motion::overlay_presence_with(
             "slash-menu-presence",
             active.is_some(),
@@ -343,10 +411,25 @@ impl MarkdownWorkspace {
             window,
             cx,
         );
+        let sub_presence = motion::overlay_presence_with(
+            "slash-sub-presence",
+            active_sub.is_some(),
+            self.overlay.submenu_anim_key().wrapping_mul(4).wrapping_add(sub_tag),
+            motion::SPRING_MENU,
+            window,
+            cx,
+        );
+        if !sub_presence.visible() {
+            if last_sub_slot.read(cx).is_some() {
+                last_sub_slot.update(cx, |s, _| *s = None);
+            }
+            geom.borrow_mut().sub = None;
+        }
         if !presence.visible() {
             if last_slot.read(cx).is_some() {
                 last_slot.update(cx, |s, _| *s = None);
             }
+            *geom.borrow_mut() = SlashMenuGeom::default();
             return None;
         }
         let (anchor_pos, slash) = active.or_else(|| last_slot.read(cx).clone())?;
@@ -506,6 +589,7 @@ impl MarkdownWorkspace {
                     _ => None,
                 };
                 let is_sub_open = sub_kind.is_some() && slash.sub == sub_kind;
+                let geom_row = geom.clone();
                 common_box = common_box.child(
                     h_flex()
                         .id(("slash-common", row_ix))
@@ -520,6 +604,15 @@ impl MarkdownWorkspace {
                         .text_color(pal.text)
                         .when(is_sub_open && !is_sel, |d| d.bg(pal.muted_surface))
                         .when(!is_sel, |d| d.hover(move |s| s.bg(pal.hover_bg)))
+                        .when_some(sub_kind, |d, sk| {
+                            d.on_prepaint(move |bounds, _, _| {
+                                let mut g = geom_row.borrow_mut();
+                                match sk {
+                                    SlashSub::TableSize => g.table_row_top = Some(bounds.top()),
+                                    SlashSub::Callout => g.callout_row_top = Some(bounds.top()),
+                                }
+                            })
+                        })
                         .when(interactive, |d| {
                             d.on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
                                 if *hovering
@@ -636,49 +729,87 @@ impl MarkdownWorkspace {
             list = list.child(search_box);
         }
 
+        let geom_out = geom.clone();
         let main_panel = theme::floating_panel(cx)
             .overflow_hidden()
             .when(interactive, |d| {
-                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                d.occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        let in_sub = geom_out.borrow().sub.is_some_and(|b| b.contains(&ev.position));
+                        if !in_sub {
+                            this.dismiss_on_outside(OverlayKind::Slash, window, cx);
+                        }
+                    }))
             })
             .child(list.overflow_y_scrollbar());
 
-        let sub_panel = if interactive {
-            match slash.sub {
-                Some(SlashSub::TableSize) if is_empty_query => {
-                    Some(self.render_table_size_submenu(pal, slash.table_hover, None, cx))
-                }
-                Some(SlashSub::Callout) if is_empty_query => {
-                    Some(self.render_callout_submenu(pal, None, cx))
-                }
-                _ => None,
-            }
+        let geom_main = geom.clone();
+        let main_el = deferred(
+            anchored()
+                .position(anchor_pos)
+                .anchor(Anchor::TopLeft)
+                .snap_to_window_with_margin(px(10.))
+                .child(
+                    div()
+                        .on_prepaint(move |bounds, _, _| geom_main.borrow_mut().main = Some(bounds))
+                        .child(presence.apply(main_panel, motion::PopoverDirection::Down(6.0))),
+                ),
+        )
+        .with_priority(2);
+
+        let viewport = window.viewport_size();
+        let sub_el = if sub_presence.visible() {
+            effective_sub.map(|sub| {
+                let sub_interactive = interactive && sub_presence.open;
+                let (panel, sub_w, row_top) = match sub {
+                    SlashSub::TableSize => (
+                        self.render_table_size_submenu(
+                            pal,
+                            slash.table_hover,
+                            None,
+                            sub_interactive,
+                            cx,
+                        ),
+                        px(184.),
+                        geom.borrow().table_row_top,
+                    ),
+                    SlashSub::Callout => (
+                        self.render_callout_submenu(pal, None, sub_interactive, cx),
+                        px(216.),
+                        geom.borrow().callout_row_top,
+                    ),
+                };
+                let parent_bounds = geom
+                    .borrow()
+                    .main
+                    .unwrap_or_else(|| Bounds::new(anchor_pos, size(px(272.), px(360.))));
+                let anchor_y = row_top
+                    .map(|y| (y - px(8.)).clamp(parent_bounds.top(), parent_bounds.bottom()))
+                    .unwrap_or(parent_bounds.top());
+                let (sub_pos, sub_corner, sub_dir) =
+                    place_side_submenu(parent_bounds, anchor_y, sub_w, viewport.width, px(6.), px(10.));
+                let geom_sub = geom.clone();
+                deferred(
+                    anchored()
+                        .position(sub_pos)
+                        .anchor(sub_corner)
+                        .snap_to_window_with_margin(px(10.))
+                        .child(
+                            div()
+                                .on_prepaint(move |bounds, _, _| {
+                                    geom_sub.borrow_mut().sub = Some(bounds);
+                                })
+                                .child(sub_presence.apply(panel, sub_dir)),
+                        ),
+                )
+                .with_priority(3)
+            })
         } else {
             None
         };
 
-        let wrapper = h_flex()
-            .items_start()
-            .gap(px(6.))
-            .child(main_panel)
-            .when_some(sub_panel, |d, sub| d.child(sub))
-            .when(interactive, |d| {
-                d.on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                    this.dismiss_on_outside(OverlayKind::Slash, window, cx)
-                }))
-            });
-
-        Some(
-            deferred(
-                anchored()
-                    .position(anchor_pos)
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(10.))
-                    .child(presence.apply(wrapper, motion::PopoverDirection::Down(6.0))),
-            )
-            .with_priority(2)
-            .into_any_element(),
-        )
+        Some(div().child(main_el).children(sub_el).into_any_element())
     }
 
 
@@ -861,5 +992,40 @@ pub(in crate::workspace) fn render_lang_icon(spec: &'static lang::LangSpec, size
             .font_weight(FontWeight::BOLD)
             .child(spec.badge)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_side_submenu_opens_right_when_space_allows() {
+        let parent = Bounds::new(point(px(120.), px(520.)), size(px(236.), px(280.)));
+        let (pos, anchor, dir) =
+            place_side_submenu(parent, px(520.), px(252.), px(1200.), px(6.), px(10.));
+        assert_eq!(pos, point(px(362.), px(520.)));
+        assert_eq!(anchor, Anchor::TopLeft);
+        assert_eq!(dir, motion::PopoverDirection::Right(8.0));
+    }
+
+    #[test]
+    fn place_side_submenu_flips_left_near_right_edge() {
+        let parent = Bounds::new(point(px(900.), px(520.)), size(px(236.), px(280.)));
+        let (pos, anchor, dir) =
+            place_side_submenu(parent, px(520.), px(252.), px(1200.), px(6.), px(10.));
+        assert_eq!(pos, point(px(894.), px(520.)));
+        assert_eq!(anchor, Anchor::TopRight);
+        assert_eq!(dir, motion::PopoverDirection::Left(8.0));
+    }
+
+    #[test]
+    fn place_side_submenu_stays_right_when_left_also_too_narrow() {
+        let parent = Bounds::new(point(px(100.), px(400.)), size(px(236.), px(280.)));
+        let (pos, anchor, dir) =
+            place_side_submenu(parent, px(400.), px(252.), px(420.), px(6.), px(10.));
+        assert_eq!(pos, point(px(342.), px(400.)));
+        assert_eq!(anchor, Anchor::TopLeft);
+        assert_eq!(dir, motion::PopoverDirection::Right(8.0));
     }
 }

@@ -32,6 +32,64 @@ pub struct VideoMeta {
     pub height: Option<u32>,
 }
 
+/// 行内视频播放器被编辑区滚动视口裁切到的边缘位掩码（用于保持未裁切侧的 GPU 抗锯齿圆角）。
+pub const CLIP_TOP: u8 = 1 << 0;
+pub const CLIP_RIGHT: u8 = 1 << 1;
+pub const CLIP_BOTTOM: u8 = 1 << 2;
+pub const CLIP_LEFT: u8 = 1 << 3;
+
+/// 嵌入式 WebView2 行内播放器的屏幕几何与外观同步参数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InlineVideoLayout {
+    pub rect: (i32, i32, i32, i32),
+    pub visible: bool,
+    pub dark: bool,
+    pub audio_only: bool,
+    pub clip_edges: u8,
+    pub reduce_motion: bool,
+}
+
+/// 判断资源 URI 的扩展名是否为纯音频格式（如 `.mp3` / `.wav` / `.m4a` 等）。
+pub fn is_audio_extension_uri(raw_uri: &str) -> bool {
+    let clean = raw_uri.trim().split(['?', '#']).next().unwrap_or("");
+    let Some(ext) = clean.rsplit('.').next() else {
+        return false;
+    };
+    if ext.contains(['/', '\\']) || ext.len() == clean.len() {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "wav" | "m4a" | "aac" | "ogg" | "oga" | "flac" | "opus" | "wma"
+    )
+}
+
+/// 判断当前媒体资源是否为纯音频（音频扩展名，或已探测出时长且无视频流与封面图）。
+pub fn is_audio_only(raw_uri: &str, meta: Option<&VideoMeta>) -> bool {
+    if is_audio_extension_uri(raw_uri) {
+        return true;
+    }
+    meta.is_some_and(|m| {
+        m.duration_secs.is_some()
+            && m.width.is_none()
+            && m.height.is_none()
+            && m.poster.is_none()
+    })
+}
+
+/// 仅从内存缓存读取已就绪的视频/音频元数据（不触发后台提取）。
+pub fn peek_video_meta(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<VideoMeta>> {
+    let key = cache_key(raw_uri, base_dir);
+    if key.is_empty() {
+        return None;
+    }
+    let map = meta_store().lock().ok()?;
+    match map.get(&key) {
+        Some(MetaEntry::Ready(meta)) => Some(meta.clone()),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 enum MetaEntry {
     Loading,
@@ -151,6 +209,7 @@ impl VideoMetaPool {
                                 resolve_local_video_path(&task.raw_uri, task.base_dir.as_deref());
                             let meta = Arc::new(load_or_extract_meta(
                                 &task.key,
+                                &task.raw_uri,
                                 local_path.as_deref(),
                             ));
                             let mut accepted = false;
@@ -245,7 +304,7 @@ fn file_mtime_tag(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn load_or_extract_meta(key: &str, local_path: Option<&Path>) -> VideoMeta {
+fn load_or_extract_meta(key: &str, raw_uri: &str, local_path: Option<&Path>) -> VideoMeta {
     let mtime_tag = local_path.map_or(0, file_mtime_tag);
     let paths = disk_cache_paths(key, mtime_tag);
 
@@ -254,10 +313,14 @@ fn load_or_extract_meta(key: &str, local_path: Option<&Path>) -> VideoMeta {
         && let Ok(raw_json) = std::fs::read_to_string(json_path)
         && let Ok(disk) = serde_json::from_str::<DiskVideoMeta>(&raw_json)
     {
-        let poster = std::fs::read(png_path)
-            .ok()
-            .and_then(|b| image_cache::decode_image_bytes(&b, Some("poster.png")).ok())
-            .map(Arc::new);
+        let poster = (!is_audio_extension_uri(raw_uri))
+            .then(|| {
+                std::fs::read(png_path)
+                    .ok()
+                    .and_then(|b| image_cache::decode_image_bytes(&b, Some("poster.png")).ok())
+                    .map(Arc::new)
+            })
+            .flatten();
         if poster.is_some() || disk.duration_secs.is_some() {
             return VideoMeta {
                 poster,
@@ -272,8 +335,14 @@ fn load_or_extract_meta(key: &str, local_path: Option<&Path>) -> VideoMeta {
     let Some(path) = local_path.filter(|p| p.is_file()) else {
         return VideoMeta::default();
     };
-    let mut disk = probe_with_ffprobe(path).unwrap_or_default();
-    let png_bytes = extract_poster_with_ffmpeg(path, disk.duration_secs);
+    let probed = probe_with_ffprobe(path);
+    let probed_ok = probed.is_some();
+    let mut disk = probed.unwrap_or_default();
+    let skip_poster = is_audio_extension_uri(raw_uri)
+        || (probed_ok && disk.width.is_none() && disk.height.is_none());
+    let png_bytes = (!skip_poster)
+        .then(|| extract_poster_with_ffmpeg(path, disk.duration_secs))
+        .flatten();
     let poster = png_bytes
         .as_deref()
         .and_then(|b| image_cache::decode_image_bytes(b, Some("poster.png")).ok())
@@ -344,7 +413,11 @@ fn probe_with_ffprobe(path: &Path) -> Option<DiskVideoMeta> {
     let mut height = None;
     if let Some(streams) = val.get("streams").and_then(|v| v.as_array()) {
         for s in streams {
-            if s.get("codec_type").and_then(|v| v.as_str()) == Some("video") {
+            let is_attached_pic = s
+                .pointer("/disposition/attached_pic")
+                .and_then(|v| v.as_i64())
+                == Some(1);
+            if s.get("codec_type").and_then(|v| v.as_str()) == Some("video") && !is_attached_pic {
                 width = s.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
                 height = s.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
                 break;
@@ -418,20 +491,18 @@ mod inline_wv2;
 pub fn open_or_sync_inline_video(
     raw_src: String,
     base_dir: Option<PathBuf>,
-    rect: (i32, i32, i32, i32),
-    visible: bool,
+    layout: InlineVideoLayout,
     window: &gpui_kit::Window,
     cx: &mut gpui_kit::App,
 ) {
-    inline_wv2::open_or_sync(raw_src, base_dir, rect, visible, window, cx);
+    inline_wv2::open_or_sync(raw_src, base_dir, layout, window, cx);
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn open_or_sync_inline_video(
     _raw_src: String,
     _base_dir: Option<PathBuf>,
-    _rect: (i32, i32, i32, i32),
-    _visible: bool,
+    _layout: InlineVideoLayout,
     _window: &gpui_kit::Window,
     _cx: &mut gpui_kit::App,
 ) {
@@ -444,6 +515,26 @@ pub fn hide_inline_video() {
 
 #[cfg(not(target_os = "windows"))]
 pub fn hide_inline_video() {}
+
+/// 暂停并隐藏行内播放器，但保留已预热的 WebView2 实例以便下次点击播放瞬间秒开。
+#[cfg(target_os = "windows")]
+pub fn pause_and_hide_inline_video() {
+    inline_wv2::pause_and_hide();
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn pause_and_hide_inline_video() {}
+
+/// 查询指定媒体源对应的嵌入式 WebView2 首帧是否已解码并上屏（用于无缝衔接 GPUI 封面与加载态）。
+#[cfg(target_os = "windows")]
+pub fn is_inline_video_ready(raw_src: &str, base_dir: Option<&Path>) -> bool {
+    inline_wv2::is_ready_for(raw_src, base_dir)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_inline_video_ready(_raw_src: &str, _base_dir: Option<&Path>) -> bool {
+    false
+}
 
 #[cfg(target_os = "windows")]
 pub fn close_inline_video() {
@@ -471,5 +562,30 @@ mod tests {
             percent_encode_component("演示 clip 1.mp4"),
             "%E6%BC%94%E7%A4%BA%20clip%201.mp4"
         );
+    }
+
+    #[test]
+    fn audio_only_detection_handles_extensions_queries_and_metadata() {
+        assert!(is_audio_extension_uri("C:/Music/粉红色的回忆.mp3"));
+        assert!(is_audio_extension_uri("https://example.com/track.M4A?token=1#t=5"));
+        assert!(!is_audio_extension_uri("C:/Videos/demo.mp4"));
+        assert!(!is_audio_extension_uri("C:/folder.mp3/clip"));
+
+        let audio_meta = VideoMeta {
+            poster: None,
+            duration_secs: Some(35.0),
+            width: None,
+            height: None,
+        };
+        assert!(is_audio_only("https://example.com/stream", Some(&audio_meta)));
+
+        let video_meta = VideoMeta {
+            poster: None,
+            duration_secs: Some(35.0),
+            width: Some(1920),
+            height: Some(1080),
+        };
+        assert!(!is_audio_only("https://example.com/stream", Some(&video_meta)));
+        assert!(is_audio_only("track.mp3", Some(&video_meta)));
     }
 }

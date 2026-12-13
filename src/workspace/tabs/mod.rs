@@ -372,7 +372,7 @@ impl MarkdownWorkspace {
         self.wb_image_scenes.borrow_mut().clear();
         self.pending_scroll_leaf = None;
         self.cancel_smooth_scroll();
-        self.stop_inline_video();
+        self.close_inline_video_runtime();
         self.editing_video_id = None;
         self.editing_mermaid_id = None;
         self.editing_html_id = None;

@@ -500,6 +500,7 @@ impl MarkdownWorkspace {
             };
             let addr = LeafAddr::Block(next_idx);
             self.focus_inserted_leaf(addr, window, cx);
+            self.trigger_flow_expand(v_idx, Some(56.0), cx);
         }
         cx.notify();
     }
@@ -579,24 +580,59 @@ impl MarkdownWorkspace {
 
     pub(in crate::workspace) fn play_inline_video(&mut self, block_id: u64, src: String, cx: &mut Context<Self>) {
         self.close_anchored_overlays();
+        if self.block_drag_span().is_none() {
+            self.block_drag = None;
+        }
         self.playing_video_id = Some(block_id);
-        self.playing_video_src = Some(src);
+        self.playing_video_src = Some(src.clone());
+        self.playing_video_started = Some(std::time::Instant::now());
         self.last_video_sync.set(None);
+        // 65ms 宽限期后再渐显加载提示胶囊：热复用秒开时不闪任何加载文字，冷启动时柔和过渡
+        let base_dir = self.asset_base_dir();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(70))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.playing_video_id == Some(block_id)
+                    && !video_player::is_inline_video_ready(&src, base_dir.as_deref())
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
+    /// 文档内停止当前播放：清空媒体并隐藏，但保留已预热的 WebView2 实例以便下次秒开。
     pub(in crate::workspace) fn stop_inline_video(&mut self) {
         if self.playing_video_id.is_some() || self.playing_video_src.is_some() {
             self.playing_video_id = None;
             self.playing_video_src = None;
+            self.playing_video_started = None;
             self.last_video_sync.set(None);
-            video_player::close_inline_video();
+            video_player::pause_and_hide_inline_video();
         }
+    }
+
+    /// 离开编辑视图（返回主页、切标签、切源码、进放映）时彻底销毁 WebView2 实例释放内存。
+    pub(in crate::workspace) fn close_inline_video_runtime(&mut self) {
+        self.playing_video_id = None;
+        self.playing_video_src = None;
+        self.playing_video_started = None;
+        self.last_video_sync.set(None);
+        video_player::close_inline_video();
     }
 
     pub(in crate::workspace) fn has_blocking_overlay_state(&self) -> bool {
         self.show_home
+            || self.presenting()
+            || self.pending_doc_open.is_some()
             || self.image_viewer.is_some()
+            || self.whiteboard_editor.is_some()
+            || self.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
+            || self.block_drag_span().is_some()
             || self.mode != EditorViewMode::Wysiwyg
             || self.overlay.command_palette.is_some()
             || self.overlay.slash_menu.is_some()
@@ -607,6 +643,8 @@ impl MarkdownWorkspace {
             || self.table_resize_block_id.is_some()
             || self.find.open
             || self.app_menu.is_some()
+            || self.exiting_app_menu.is_some()
+            || self.more_menu_open
     }
 
     /// 重新加载指定图片：自动拦截在途重复请求，并在工具条展示加载中状态与完成后结果轻提示。
@@ -651,27 +689,48 @@ impl MarkdownWorkspace {
         else {
             return;
         };
+        let dark = crate::ui::theme::is_dark(cx);
+        let reduce_motion = cx.reduce_motion();
+        let base_dir = self.asset_base_dir();
+        let audio_only = video_player::is_audio_only(
+            &vid_src,
+            video_player::peek_video_meta(&vid_src, base_dir.as_deref()).as_deref(),
+        );
         if self.has_blocking_overlay_state() || window.has_active_dialog(cx) {
-            if self.last_video_sync.get().is_none_or(|(_, _, vis)| vis) {
-                self.last_video_sync.set(Some((vid_id, (0, 0, 0, 0), false)));
+            if self.last_video_sync.get().is_none_or(|s| s.visible) {
+                self.last_video_sync.set(Some(crate::workspace::VideoSyncState {
+                    block_id: vid_id,
+                    rect: (0, 0, 0, 0),
+                    visible: false,
+                    dark,
+                    audio_only,
+                    clip_edges: 0,
+                    reduce_motion,
+                }));
                 video_player::hide_inline_video();
             }
             return;
         }
-        let base_dir = self.asset_base_dir();
         let vbounds = self.video_viewport_bounds.clone();
         let sbounds = self.editor_scroll_bounds.clone();
         let last_sync = self.last_video_sync.clone();
         let weak = cx.entity().downgrade();
         window.on_next_frame(move |window, cx| {
             let hide_once = || {
-                if last_sync.get().is_none_or(|(_, _, vis)| vis) {
-                    last_sync.set(Some((vid_id, (0, 0, 0, 0), false)));
+                if last_sync.get().is_none_or(|s| s.visible) {
+                    last_sync.set(Some(crate::workspace::VideoSyncState {
+                        block_id: vid_id,
+                        rect: (0, 0, 0, 0),
+                        visible: false,
+                        dark,
+                        audio_only,
+                        clip_edges: 0,
+                        reduce_motion,
+                    }));
                     video_player::hide_inline_video();
                 }
             };
-            let dialog_open = window.has_active_dialog(cx);
-            let blocked = dialog_open
+            let blocked = window.has_active_dialog(cx)
                 || weak
                     .read_with(cx, |this, _| {
                         this.playing_video_id != Some(vid_id) || this.has_blocking_overlay_state()
@@ -685,27 +744,22 @@ impl MarkdownWorkspace {
                 hide_once();
                 return;
             };
-            let clipped = if let Some(sr) = *sbounds.borrow() {
-                let left = vr.left().max(sr.left());
-                let top = vr.top().max(sr.top());
-                let right = vr.right().min(sr.right());
-                let bottom = vr.bottom().min(sr.bottom());
-                if right - left < px(48.) || bottom - top < px(48.) {
-                    hide_once();
-                    return;
-                }
-                Bounds::from_corners(point(left, top), point(right, bottom))
-            } else {
-                vr
-            };
             let scale = window.scale_factor();
-            let rect = (
-                (f32::from(clipped.origin.x) * scale).round() as i32,
-                (f32::from(clipped.origin.y) * scale).round() as i32,
-                (f32::from(clipped.size.width) * scale).round() as i32,
-                (f32::from(clipped.size.height) * scale).round() as i32,
-            );
-            let next = Some((vid_id, rect, true));
+            let Some((rect, clip_edges)) =
+                compute_inline_video_overlay_rect(vr, *sbounds.borrow(), scale)
+            else {
+                hide_once();
+                return;
+            };
+            let next = Some(crate::workspace::VideoSyncState {
+                block_id: vid_id,
+                rect,
+                visible: true,
+                dark,
+                audio_only,
+                clip_edges,
+                reduce_motion,
+            });
             if last_sync.get() == next {
                 return;
             }
@@ -713,8 +767,14 @@ impl MarkdownWorkspace {
             video_player::open_or_sync_inline_video(
                 vid_src.clone(),
                 base_dir.clone(),
-                rect,
-                true,
+                video_player::InlineVideoLayout {
+                    rect,
+                    visible: true,
+                    dark,
+                    audio_only,
+                    clip_edges,
+                    reduce_motion,
+                },
                 window,
                 cx,
             );
@@ -766,4 +826,88 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
+}
+
+/// 按视频视口框与非滚动编辑区视口计算嵌入式 WebView2 子窗口的物理像素矩形与被裁切边缘位掩码；
+/// 不再做 1px 内缩或 1-bit GDI 圆角裁剪，而是完整覆盖视口矩形并在 WebView2 内部用 GPU 抗锯齿 CSS
+/// 绘制 8px 圆角边框与匹配卡片底色的外角，彻底消除锯齿黑边与尖角；不可见或可见区域过小时返回 `None`。
+pub(in crate::workspace) fn compute_inline_video_overlay_rect(
+    vr: Bounds<gpui_kit::Pixels>,
+    sr: Option<Bounds<gpui_kit::Pixels>>,
+    scale: f32,
+) -> Option<((i32, i32, i32, i32), u8)> {
+    if vr.size.width < px(48.) || vr.size.height < px(44.) {
+        return None;
+    }
+    let (clipped, clip_edges) = if let Some(sr) = sr {
+        let left = vr.left().max(sr.left());
+        let top = vr.top().max(sr.top());
+        let right = vr.right().min(sr.right());
+        let bottom = vr.bottom().min(sr.bottom());
+        if right - left < px(48.) || bottom - top < px(44.) {
+            return None;
+        }
+        let mut edges = 0u8;
+        if top > vr.top() {
+            edges |= video_player::CLIP_TOP;
+        }
+        if right < vr.right() {
+            edges |= video_player::CLIP_RIGHT;
+        }
+        if bottom < vr.bottom() {
+            edges |= video_player::CLIP_BOTTOM;
+        }
+        if left > vr.left() {
+            edges |= video_player::CLIP_LEFT;
+        }
+        (Bounds::from_corners(point(left, top), point(right, bottom)), edges)
+    } else {
+        (vr, 0)
+    };
+    // 外扩取整（floor/ceil）确保高分屏亚像素下不漏出底层的深色占位细缝；外围 10px 均是与 WebView2 外角同色的卡片底色
+    let x0 = (f32::from(clipped.left()) * scale).floor() as i32;
+    let y0 = (f32::from(clipped.top()) * scale).floor() as i32;
+    let x1 = (f32::from(clipped.right()) * scale).ceil() as i32;
+    let y1 = (f32::from(clipped.bottom()) * scale).ceil() as i32;
+    let rect = (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0));
+    Some((rect, clip_edges))
+}
+
+#[cfg(test)]
+mod video_overlay_rect_tests {
+    use super::compute_inline_video_overlay_rect;
+    use crate::media::video_player::{CLIP_BOTTOM, CLIP_TOP};
+    use gpui_kit::{Bounds, point, px, size};
+
+    #[test]
+    fn unclipped_audio_card_in_viewport_keeps_all_four_rounded_corners() {
+        let sr = Bounds::new(point(px(300.), px(72.)), size(px(1028.), px(750.)));
+        let vr = Bounds::new(point(px(372.), px(334.)), size(px(890.), px(68.)));
+        let (rect, clip_edges) = compute_inline_video_overlay_rect(vr, Some(sr), 1.25).unwrap();
+        assert_eq!(rect, (465, 417, 1113, 86));
+        assert_eq!(clip_edges, 0);
+    }
+
+    #[test]
+    fn partially_clipped_video_flags_only_clipped_edges() {
+        let sr = Bounds::new(point(px(300.), px(72.)), size(px(1028.), px(750.)));
+        let vr_bottom = Bounds::new(point(px(372.), px(620.)), size(px(890.), px(380.)));
+        let (rect, clip_edges) =
+            compute_inline_video_overlay_rect(vr_bottom, Some(sr), 1.0).unwrap();
+        assert_eq!(rect, (372, 620, 890, 202));
+        assert_eq!(clip_edges, CLIP_BOTTOM);
+
+        let vr_top = Bounds::new(point(px(372.), px(10.)), size(px(890.), px(380.)));
+        let (rect_top, clip_top) =
+            compute_inline_video_overlay_rect(vr_top, Some(sr), 1.0).unwrap();
+        assert_eq!(rect_top, (372, 72, 890, 318));
+        assert_eq!(clip_top, CLIP_TOP);
+    }
+
+    #[test]
+    fn scrolled_out_of_viewport_returns_none() {
+        let sr = Bounds::new(point(px(300.), px(72.)), size(px(1028.), px(750.)));
+        let vr = Bounds::new(point(px(372.), px(800.)), size(px(890.), px(68.)));
+        assert!(compute_inline_video_overlay_rect(vr, Some(sr), 1.0).is_none());
+    }
 }
