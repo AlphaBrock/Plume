@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 
 use crate::ui::i18n::Locale;
+use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{
     ArrowKind, Color, FillStyle, Font, Head, Kind, StrokeStyle,
@@ -714,22 +715,26 @@ impl WhiteboardSession {
             ));
         }
         let title = if end { locale.text("wb_head_end") } else { locale.text("wb_head_start") };
-        theme::floating_panel(cx)
-            .id("wb-heads-popover")
-            .occlude()
-            .absolute()
-            .left(px(12. + PANEL_WIDTH + 8.))
-            .top(px(PANEL_TOP))
-            .w(px(HEADS_POPOVER_WIDTH))
-            .p(px(12.))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(div().text_xs().text_color(pal.text_muted).child(title))
-            .child(h_flex().flex_wrap().gap(px(8.)).children(tiles))
-            .into_any_element()
+        motion::animate_menu_dir(
+            theme::floating_panel(cx)
+                .id("wb-heads-popover")
+                .occlude()
+                .absolute()
+                .left(px(12. + PANEL_WIDTH + 8.))
+                .top(px(PANEL_TOP))
+                .w(px(HEADS_POPOVER_WIDTH))
+                .p(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(div().text_xs().text_color(pal.text_muted).child(title))
+                .child(h_flex().flex_wrap().gap(px(8.)).children(tiles)),
+            ("wb-heads-anim", end as usize),
+            motion::PopoverDirection::Right(6.0),
+        )
+        .into_any_element()
     }
 
     fn section(title: &'static str, items: Vec<AnyElement>, pal: Palette) -> AnyElement {

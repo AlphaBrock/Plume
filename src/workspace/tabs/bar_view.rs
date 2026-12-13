@@ -1,8 +1,12 @@
 //! 顶部多文档标签栏视图、拖拽排序预览与标签右键/列表下拉菜单。
 
+use std::collections::HashMap;
+use std::time::Instant;
+
 use gpui_kit::{
-    Anchor, App, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, transparent_black,
+    Anchor, App, Bounds, Context, Corners, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window,
+    canvas, div, fill, point, px, size, transparent_black,
 };
 use gpui_kit::component::{Icon, WindowExt, h_flex};
 use gpui_kit::component::notification::Notification;
@@ -14,6 +18,50 @@ use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::{MenuEntry, menu_key, tool_cell, tool_tip};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{PANEL_HEADER_BTN_SIZE, PANEL_HEADER_HEIGHT};
+
+/// 单轴帧步长限幅阻尼弹簧：大文档切换导致首帧耗时长时，按 `dt ≤ 1/30s` 限幅推进，
+/// 杜绝指示条跳过大半段行程或视觉瞬移卡顿。
+#[derive(Clone, Copy, Debug)]
+struct LensAxis {
+    pos: f32,
+    vel: f32,
+}
+
+impl LensAxis {
+    fn new(pos: f32) -> Self {
+        Self { pos, vel: 0.0 }
+    }
+
+    fn step(&mut self, target: f32, dt: f32) -> bool {
+        let omega = std::f32::consts::TAU / 0.25;
+        let zeta = 0.72;
+        let dt = dt.clamp(0.0, 1.0 / 30.0);
+        // 二阶半隐式子步进，任意刷新率下稳定不发散
+        let sub = dt * 0.5;
+        for _ in 0..2 {
+            let acc = -omega * omega * (self.pos - target) - 2.0 * zeta * omega * self.vel;
+            self.vel += acc * sub;
+            self.pos += self.vel * sub;
+        }
+        let settled = (self.pos - target).abs() < 0.15 && self.vel.abs() < 2.0;
+        if settled {
+            self.pos = target;
+            self.vel = 0.0;
+        }
+        !settled
+    }
+}
+
+/// 多文档标签栏滑动指示条几何与平滑弹簧状态（直接按实时 `tab_scroll.offset().x` 在 GPU 绘制，
+/// 零布局重排、横滚零延迟贴合、切换大文件不跳帧）。
+#[derive(Default)]
+pub(in crate::workspace) struct TabLensMetrics {
+    strip_viewport_left: f32,
+    rects: HashMap<u64, (f32, f32)>,
+    lens_x: Option<LensAxis>,
+    lens_w: Option<LensAxis>,
+    last_tick: Option<Instant>,
+}
 
 /// 拖动标签时跟着鼠标走的小卡片
 pub(in crate::workspace) struct DraggedTab {
@@ -40,16 +88,22 @@ impl MarkdownWorkspace {
     /// - 未横向滚动时，首标签左/上完全贴边并以 `15px` 左上圆角与卡片外框无缝融合，标签全高铺满顶栏
     /// - 发生横向滚动时，左侧自动浮出 24px 返回箭头按钮（自身带 `15px` 左上圆角），将滚动裁剪边界推至圆角之外，
     ///   杜绝滚动或悬停非首标签时左顶角露尖角或出现双圆弧
-    pub(in crate::workspace) fn render_tab_bar(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(in crate::workspace) fn render_tab_bar(
+        &self,
+        pal: Palette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let locale = Self::locale(cx);
         let corner_r = px(theme::PANEL_RADIUS - 1.);
-        let scrolled_left = f32::from(self.tab_scroll.offset().x) < -0.5;
+        let scroll_x = f32::from(self.tab_scroll.offset().x);
+        let scrolled_left = scroll_x < -0.5;
         self.tab_scrolled_left.set(scrolled_left);
+        let active_tab_id = self.tabs.get(self.active_tab).map(|t| t.id);
         let mut strip = h_flex()
             .id("doc-tab-strip")
-            .flex_1()
+            .size_full()
             .min_w_0()
-            .h_full()
             .items_stretch()
             .gap(px(1.))
             .overflow_x_scroll()
@@ -158,17 +212,23 @@ impl MarkdownWorkspace {
                         .child(title),
                 )
                 .child(close_btn)
-                .when(active, |d| {
-                    // 底部 2px 品牌色指示线，贴齐底部分隔线且与左右描边齐边
-                    d.child(
-                        div()
-                            .absolute()
-                            .left(if flush_left_corner { px(0.) } else { px(-1.) })
-                            .right(px(-1.))
-                            .bottom_0()
-                            .h(px(2.))
-                            .bg(pal.accent),
+                // 记录每个标签相对滚动内容的 (left, width)，在同帧 prepaint 阶段即刻供底部 GPU 指示条消费
+                .child({
+                    let metrics = self.tab_lens_metrics.clone();
+                    let tab_scroll = self.tab_scroll.clone();
+                    canvas(
+                        move |bounds, _, _| {
+                            let cur_scroll_x = f32::from(tab_scroll.offset().x);
+                            let mut m = metrics.borrow_mut();
+                            let content_left =
+                                f32::from(bounds.origin.x) - m.strip_viewport_left - cur_scroll_x;
+                            let width = f32::from(bounds.size.width);
+                            m.rects.insert(id, (content_left, width));
+                        },
+                        |_, _, _, _| {},
                     )
+                    .absolute()
+                    .inset_0()
                 })
                 .when_some(full_path, |d, path| {
                     d.tooltip(move |window, cx| {
@@ -279,6 +339,104 @@ impl MarkdownWorkspace {
             })),
         );
 
+        let strip_metrics = self.tab_lens_metrics.clone();
+        let lens_metrics = self.tab_lens_metrics.clone();
+        let lens_scroll = self.tab_scroll.clone();
+        let accent = pal.accent;
+        // 底部蓝色 Traveling Lens 指示条：在 paint 阶段直接读取同帧实测标签坐标 + 实时横向滚动偏移，
+        // 并按限幅阻尼弹簧（dt ≤ 1/30s）推进绘制 GPU 矩形，彻底消除大文件切换卡顿、横滚脱节与布局重排
+        let tab_lens_canvas = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                let Some(active_id) = active_tab_id else {
+                    return;
+                };
+                let mut guard = lens_metrics.borrow_mut();
+                let m = &mut *guard;
+                let Some(&(target_x, target_w)) = m.rects.get(&active_id) else {
+                    return;
+                };
+                let now = Instant::now();
+                let raw_dt = m
+                    .last_tick
+                    .map_or(0.0, |prev| now.duration_since(prev).as_secs_f32());
+                // 从静息态刚被点击唤醒时首帧给一个柔和起步步长（1/60s），避免瞬间跨步
+                let dt = if raw_dt > 0.1 {
+                    1.0 / 60.0
+                } else {
+                    raw_dt.min(1.0 / 30.0)
+                };
+                m.last_tick = Some(now);
+
+                let reduce = cx.reduce_motion();
+                let (cur_x, cur_w, moving) = match (m.lens_x.as_mut(), m.lens_w.as_mut()) {
+                    (Some(lx), Some(lw)) => {
+                        if reduce {
+                            *lx = LensAxis::new(target_x);
+                            *lw = LensAxis::new(target_w);
+                            (target_x, target_w, false)
+                        } else {
+                            let mx = lx.step(target_x, dt);
+                            let mw = lw.step(target_w, dt);
+                            (lx.pos, lw.pos, mx || mw)
+                        }
+                    }
+                    _ => {
+                        m.lens_x = Some(LensAxis::new(target_x));
+                        m.lens_w = Some(LensAxis::new(target_w));
+                        (target_x, target_w, false)
+                    }
+                };
+                drop(guard);
+
+                if moving {
+                    window.request_animation_frame();
+                }
+
+                let live_scroll_x = f32::from(lens_scroll.offset().x);
+                let vp_left = f32::from(bounds.origin.x);
+                let vp_right = f32::from(bounds.right());
+                let raw_left = vp_left + cur_x + live_scroll_x;
+                let raw_right = raw_left + cur_w.max(12.0);
+                let clipped_left = raw_left.max(vp_left);
+                let clipped_right = raw_right.min(vp_right);
+                if clipped_right <= clipped_left + 0.5 {
+                    return;
+                }
+                let bar_h = 2.5;
+                let quad = Bounds::new(
+                    point(px(clipped_left), bounds.bottom() - px(bar_h)),
+                    size(px(clipped_right - clipped_left), px(bar_h)),
+                );
+                window.paint_quad(fill(quad, accent).corner_radii(Corners {
+                    top_left: px(1.5),
+                    top_right: px(1.5),
+                    bottom_right: px(0.),
+                    bottom_left: px(0.),
+                }));
+            },
+        )
+        .absolute()
+        .inset_0();
+        let strip_wrap = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        strip_metrics.borrow_mut().strip_viewport_left = f32::from(bounds.origin.x);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(strip)
+            .child(tab_lens_canvas);
+
         h_flex()
             .w_full()
             .flex_none()
@@ -293,7 +451,7 @@ impl MarkdownWorkspace {
             .border_b_1()
             .border_color(pal.subtle_border)
             .when_some(left_scroll_btn, |d, btn| d.child(btn))
-            .child(strip)
+            .child(strip_wrap)
             .child(list_btn)
     }
 

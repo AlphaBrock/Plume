@@ -185,10 +185,10 @@ impl MarkdownWorkspace {
                     .position(point(pos.x, pos.y + line_h + px(6.)))
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(12.))
-                    .child(motion::animate_popover(
+                    .child(motion::animate_menu_dir(
                         card,
                         ("emoji-ac-anim", self.overlay.emoji_ac_anim_epoch),
-                        3.0,
+                        motion::PopoverDirection::Down(6.0),
                     )),
             )
             .with_priority(2)

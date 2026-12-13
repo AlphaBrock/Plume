@@ -67,7 +67,8 @@ impl<const N: usize> Spring<N> {
             }
             let mut d = self.p[i] - self.target[i];
             for _ in 0..4 {
-                self.v[i] += (-420.0 * d - 31.0 * self.v[i]) * dt / 4.0;
+                // 灵动果冻感阻尼（ζ ≈ 0.67），与全仓动效手感一致
+                self.v[i] += (-420.0 * d - 27.5 * self.v[i]) * dt / 4.0;
                 d += self.v[i] * dt / 4.0;
             }
             if d.abs() < 0.05 && self.v[i].abs() < 0.1 {

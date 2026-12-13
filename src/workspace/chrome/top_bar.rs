@@ -10,6 +10,7 @@ use gpui_kit::component::separator::Separator;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::prelude::*;
 
+use crate::ui::motion;
 use crate::ui::theme::Palette;
 use crate::workspace::chrome::menu::{menu_key, tool_cell, tool_tip};
 use crate::workspace::MarkdownWorkspace;
@@ -331,29 +332,15 @@ impl MarkdownWorkspace {
             );
 
         let floating = self.chrome_hidden();
-        h_flex()
-            .id("custom-title-bar")
-            .flex_shrink_0()
-            .w_full()
-            .h(px(TOP_BAR_HEIGHT))
+        let inner_bar = h_flex()
+            .size_full()
             .items_center()
             .justify_between()
-            .bg(transparent_black())
-            // 沉浸模式：浮在编辑区顶上，浮现时跟着带出纸面底色和分隔线，图标压在正文上也看得清
+            // 沉浸模式：浮在编辑区顶上，浮现时跟着带出纸面底色和分隔线，并随弹簧平滑下移 6px 落位
             .when(floating, |d| {
-                d.absolute()
-                    .top_0()
-                    .left_0()
-                    .bg(pal.paper_bg.opacity(0.94 * reveal))
+                d.bg(pal.paper_bg.opacity(0.94 * reveal))
                     .border_b_1()
                     .border_color(pal.panel_border.opacity(reveal))
-            })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                // 对齐 gpui-kit TitleBar：Windows 标题栏命中拖拽会吞掉 mouse_up，必须抑制文本选区
-                GlobalState::suppress_text_selection(cx);
-            })
-            .when(self.chrome_hidden(), |d| {
-                d.on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_immersive_top_hover(*hovered, cx)))
             })
             .child(
                 h_flex()
@@ -368,7 +355,27 @@ impl MarkdownWorkspace {
                     .child(left.opacity(reveal))
                     .child(right.opacity(reveal)),
             )
-            .child(win_controls)
+            .child(win_controls);
+
+        h_flex()
+            .id("custom-title-bar")
+            .flex_shrink_0()
+            .w_full()
+            .h(px(TOP_BAR_HEIGHT))
+            .bg(transparent_black())
+            .when(floating, |d| d.absolute().top_0().left_0())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                // 对齐 gpui-kit TitleBar：Windows 标题栏命中拖拽会吞掉 mouse_up，必须抑制文本选区
+                GlobalState::suppress_text_selection(cx);
+            })
+            .when(floating, |d| {
+                d.on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_immersive_top_hover(*hovered, cx)))
+            })
+            .child(if floating {
+                motion::offset(0.0, -6.0 * (1.0 - reveal), inner_bar)
+            } else {
+                inner_bar.into_any_element()
+            })
     }
 
 }

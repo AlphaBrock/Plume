@@ -615,8 +615,12 @@ impl MarkdownWorkspace {
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(list.overflow_y_scrollbar());
-            motion::animate_popover(panel, ("bm-sub-anim", self.overlay.block_menu_anim_epoch), 4.0)
-                .into_any_element()
+            motion::animate_menu_dir(
+                panel,
+                ("bm-sub-anim", self.overlay.block_menu_anim_epoch),
+                motion::PopoverDirection::Right(8.0),
+            )
+            .into_any_element()
         });
 
         let third_panel = match bm.sub {
@@ -642,12 +646,12 @@ impl MarkdownWorkspace {
                     .position(bm.anchor)
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(10.))
-                    .child(motion::animate_popover(
+                    .child(motion::animate_menu_dir(
                         wrapper.on_mouse_down_out(cx.listener(move |this, _, window, cx| {
                             this.dismiss_on_outside(OverlayKind::Block(menu_block_id), window, cx)
                         })),
                         ("blk-menu-anim", self.overlay.block_menu_anim_epoch),
-                        6.0,
+                        motion::PopoverDirection::Right(8.0),
                     )),
             )
             .with_priority(2)

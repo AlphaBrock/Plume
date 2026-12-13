@@ -11,6 +11,7 @@ use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::component::input::Position;
+use gpui_kit::prelude::*;
 
 use crate::markdown::richtext::LeafAddr;
 #[cfg(windows)]
@@ -103,10 +104,16 @@ impl MarkdownWorkspace {
             return false;
         };
         let pos = geom.position_for_caret(self.cursor_head);
+        // 回车新行展开动画期间扣除临时向上偏移，确保首帧即可精确滚动到最终落位
+        let enter_dy = self
+            .enter_line_anim
+            .as_ref()
+            .filter(|a| addr.block_index() >= a.from_idx)
+            .map_or(0.0, |a| a.spring.value());
         let lh = geom.line_height().max(px(20.0));
         let in_table = matches!(addr, LeafAddr::TableCell { .. });
         let Some(delta_f) = caret_scroll_delta(
-            f32::from(pos.y),
+            f32::from(pos.y) - enter_dy,
             f32::from(lh),
             f32::from(viewport.top()),
             f32::from(viewport.bottom()),
@@ -628,13 +635,15 @@ impl MarkdownWorkspace {
         }
     }
 
-    /// 右上角浮动缩放比例控制条（`120%   −  +  |  重置`），采用与全站一致的 shadcn/ui 浮卡风格。
+    /// 右上角浮动缩放比例控制条（`120%   −  +  |  重置`），支持 Presence 果冻进退场与查找栏让位滑移。
     pub(in crate::workspace) fn render_editor_zoom_hud(
         &self,
         pal: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.zoom.hud_visible {
+        let presence = motion::overlay_presence("zoom-hud-presence", self.zoom.hud_visible, window, cx);
+        if !presence.visible() {
             return None;
         }
         let locale = Self::locale(cx);
@@ -643,20 +652,29 @@ impl MarkdownWorkspace {
         let at_min = zoom <= EDITOR_ZOOM_MIN + 0.005;
         let at_max = zoom >= EDITOR_ZOOM_MAX - 0.005;
         let at_default = (zoom - EDITOR_ZOOM_DEFAULT).abs() < 0.005;
-        let right_offset = if self.find.open { px(416.) } else { px(18.) };
+        let right_offset = px(motion::spring_px(
+            "zoom-hud-right",
+            if self.find.open { 416.0 } else { 18.0 },
+            motion::LENS_SPRING,
+            window,
+            cx,
+        ));
 
-        let bar = theme::floating_panel(cx)
-            .id("editor-zoom-hud")
-            .h(px(36.))
-            .px(px(8.))
-            .rounded(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.on_zoom_hud_hover(*hovered, cx);
-            }))
+        let bar = presence.apply(
+            theme::floating_panel(cx)
+                .id("editor-zoom-hud")
+                .h(px(36.))
+                .px(px(8.))
+                .rounded(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .when(presence.open, |d| {
+                    d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            this.on_zoom_hud_hover(*hovered, cx);
+                        }))
+                })
             .child(
                 div()
                     .min_w(px(48.))
@@ -707,18 +725,16 @@ impl MarkdownWorkspace {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.reset_editor_zoom(cx);
                     })),
-            );
+            ),
+            motion::PopoverDirection::Down(10.0),
+        );
 
         Some(
             div()
                 .absolute()
                 .top(px(12.))
                 .right(right_offset)
-                .child(motion::animate_popover(
-                    bar,
-                    ("zoom-hud-anim", self.zoom.hud_anim_epoch),
-                    -6.0,
-                ))
+                .child(bar)
                 .into_any_element(),
         )
     }

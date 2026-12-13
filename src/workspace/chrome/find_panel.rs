@@ -247,9 +247,15 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
-    /// 右上角浮动「查找 / 替换」卡片（不挤压正文布局）。
-    pub(in crate::workspace) fn render_find_overlay(&self, pal: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.find.open {
+    /// 右上角浮动「查找 / 替换」卡片（不挤压正文布局，支持 Presence 进退场与替换框弹性折叠展开）。
+    pub(in crate::workspace) fn render_find_overlay(
+        &self,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let presence = motion::overlay_presence("find-panel-presence", self.find.open, window, cx);
+        if !presence.visible() {
             return None;
         }
         let locale = Self::locale(cx);
@@ -341,34 +347,36 @@ impl MarkdownWorkspace {
                             ),
                     ),
             )
-            .when(replace, |d| {
-                d.child(
-                    v_flex()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.text_muted)
-                                .child(locale.text("find_replace_with")),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .rounded(px(8.))
-                                .bg(pal.paper_bg)
-                                .border_1()
-                                .border_color(pal.border)
-                                .px(px(4.))
-                                .child(
-                                    Input::new(&self.replace_input)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .cleanable(true),
-                                ),
-                        ),
-                )
-            })
+            .child(motion::reveal_vertical(
+                "find-replace-reveal",
+                replace,
+                v_flex()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text_muted)
+                            .child(locale.text("find_replace_with")),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(8.))
+                            .bg(pal.paper_bg)
+                            .border_1()
+                            .border_color(pal.border)
+                            .px(px(4.))
+                            .child(
+                                Input::new(&self.replace_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .cleanable(true),
+                            ),
+                    ),
+                window,
+                cx,
+            ))
             .child(
                 h_flex()
                     .pt(px(4.))
@@ -409,28 +417,32 @@ impl MarkdownWorkspace {
                     ),
             );
 
+        let panel = presence.apply(
+            theme::floating_panel(cx)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(header)
+                .child(body),
+            motion::PopoverDirection::Down(12.0),
+        );
+
         Some(
             div()
                 .absolute()
                 .top(px(12.))
                 .right(px(20.))
                 .w(px(384.))
-                // 面板盖在编辑区上方：空白处显式用默认箭头，否则会沿用下层编辑区的输入光标
-                .cursor_default()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                    this.dismiss_on_outside(OverlayKind::Find, window, cx)
-                }))
-                .child(motion::animate_popover(
-                    theme::floating_panel(cx)
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(header)
-                        .child(body),
-                    ("find-pop-anim", self.find.anim_epoch),
-                    -8.0,
-                ))
+                // 面板盖在编辑区上方：空白处显式用默认箭头，否则会沿用下层编辑区的输入光标；
+                // 退场期间放行所有鼠标事件，不阻挡用户立即编辑正文
+                .when(presence.open, |d| {
+                    d.cursor_default()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                            this.dismiss_on_outside(OverlayKind::Find, window, cx)
+                        }))
+                })
+                .child(panel)
                 .into_any_element(),
         )
     }

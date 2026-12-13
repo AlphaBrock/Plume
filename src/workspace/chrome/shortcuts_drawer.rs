@@ -805,7 +805,7 @@ impl MarkdownWorkspace {
 
         let card = v_flex()
             .flex_none()
-            .w(px(SHORTCUTS_DRAWER_W))
+            .w(px(SHORTCUTS_DRAWER_W.max(anim_outer_w - theme::GAP)))
             .h_full()
             .min_h_0()
             .overflow_hidden()

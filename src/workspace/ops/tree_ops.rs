@@ -2,13 +2,13 @@
 //! 操作完重新扫描目录树（沿用原来的展开状态）并定位到新的条目；涉及当前打开的文档时同步它的路径。
 
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::{App, Context, ParentElement, Styled, Window, div, px};
 use gpui_kit::component::button::ButtonVariants;
-use gpui_kit::component::{Icon, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, WindowExt, h_flex, v_flex};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
@@ -16,7 +16,7 @@ use gpui_kit::prelude::*;
 use crate::{platform, storage};
 use crate::storage::sidebar::{self, scan_tree_nodes};
 use crate::ui::i18n::Locale;
-use crate::ui::theme;
+use crate::ui::{motion, theme};
 use crate::workspace::chrome::menu::MenuEntry;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{SidebarTab, action_button};
@@ -122,6 +122,8 @@ impl MarkdownWorkspace {
         let select_initial = !initial.is_empty();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
         let focus_guard = Rc::new(Cell::new(true));
+        let shake_epoch = Rc::new(Cell::new(0u64));
+        let err_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let weak = cx.entity().downgrade();
         let on_ok = Rc::new(on_ok);
         // 对话框关掉时把焦点还给打开前的元素；那多半是已经关掉的右键菜单，焦点会落空、
@@ -142,19 +144,29 @@ impl MarkdownWorkspace {
             let input_ok = input.clone();
             let weak_ok = weak.clone();
             let on_ok = on_ok.clone();
-            // 回车和“确定”按钮走同一段：成功返回 true 关窗，名字不对就提示并留着弹窗
+            let shake_submit = shake_epoch.clone();
+            let err_submit = err_msg.clone();
+            // 回车和“确定”按钮走同一段：成功返回 true 关窗，名字不对就触发水平轻颤 + 行内红字提示
             let submit: crate::workspace::chrome::dialogs::SubmitFn = Rc::new(move |window, cx| {
                 let name = input_ok.read(cx).value().to_string();
                 match weak_ok.update(cx, |this, cx| on_ok(this, &name, window, cx)) {
                     Ok(Err(msg)) => {
-                        window.push_notification(Notification::error(msg), cx);
+                        shake_submit.set(shake_submit.get().wrapping_add(1));
+                        *err_submit.borrow_mut() = Some(msg);
+                        input_ok.update(cx, |s, cx| s.focus(window, cx));
+                        window.refresh();
                         false
                     }
                     _ => true,
                 }
             });
             let submit_enter = submit.clone();
+            let cur_shake = shake_epoch.get();
+            let shake_x = motion::shake_offset_px("tree-name-shake", cur_shake, window, cx);
+            let cur_err = err_msg.borrow().clone();
+            let danger_c = cx.theme().danger;
             dialog
+                .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .centered()
                 .w(px(400.))
                 .title(title)
@@ -179,7 +191,21 @@ impl MarkdownWorkspace {
                                     .child(div().min_w_0().truncate().child(loc)),
                             )
                         })
-                        .child(Input::new(&input)),
+                        .child(motion::offset(
+                            shake_x,
+                            0.0,
+                            div().w_full().child(Input::new(&input)),
+                        ))
+                        .when_some(cur_err, |d, msg| {
+                            d.child(motion::animate_popover_dir(
+                                div()
+                                    .text_xs()
+                                    .text_color(danger_c)
+                                    .child(msg),
+                                ("tree-name-err", cur_shake),
+                                motion::PopoverDirection::Down(4.0),
+                            ))
+                        }),
                 )
                 .footer(Self::dialog_action_footer(
                     "tree-name-dlg",

@@ -160,7 +160,7 @@ pub(in crate::workspace) fn menu_key(tag: &str, n: u64) -> u64 {
 pub(in crate::workspace) struct MenuGeometry {
     triggers: HashMap<u64, Bounds<Pixels>>,
     sub_rows: HashMap<usize, Bounds<Pixels>>,
-    sub_panel: Option<Bounds<Pixels>>,
+    pub(in crate::workspace) sub_panel: Option<Bounds<Pixels>>,
 }
 
 impl MarkdownWorkspace {
@@ -227,6 +227,7 @@ impl MarkdownWorkspace {
         self.overlay.block_menu = None;
         self.overlay.emoji_picker = None;
         self.app_menu_epoch = self.app_menu_epoch.wrapping_add(1);
+        self.exiting_app_menu = None;
         self.menu_geometry.borrow_mut().sub_rows.clear();
         self.app_menu = Some(AppMenuState {
             key,
@@ -248,7 +249,8 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn close_app_menu(&mut self, cx: &mut Context<Self>) {
-        if self.app_menu.take().is_some() {
+        if let Some(prev) = self.app_menu.take() {
+            self.exiting_app_menu = Some(prev);
             self.menu_geometry.borrow_mut().sub_panel = None;
             cx.notify();
         }
@@ -354,9 +356,26 @@ impl MarkdownWorkspace {
         true
     }
 
-    /// 在根节点渲染打开着的菜单（主列表 + 子菜单）。
-    pub(in crate::workspace) fn render_app_menu(&self, pal: Palette, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.app_menu.as_ref()?;
+    /// 在根节点渲染打开着（或正在退场淡出）的菜单（主列表 + 子菜单）。
+    pub(in crate::workspace) fn render_app_menu(&self, pal: Palette, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let is_open = self.app_menu.is_some();
+        let active_epoch = self
+            .app_menu
+            .as_ref()
+            .or(self.exiting_app_menu.as_ref())
+            .map_or(0, |m| m.epoch as u64);
+        let presence = motion::overlay_presence_with(
+            "app-menu-presence",
+            is_open,
+            active_epoch,
+            motion::SPRING_MENU,
+            window,
+            cx,
+        );
+        if !presence.visible() {
+            return None;
+        }
+        let menu = self.app_menu.as_ref().or(self.exiting_app_menu.as_ref())?;
         let viewport = window.viewport_size();
         let max_h = (viewport.height - px(24.)).max(px(120.));
         let key = menu.key;
@@ -372,25 +391,34 @@ impl MarkdownWorkspace {
             cx,
         );
         let geometry = self.menu_geometry.clone();
-        let main_panel = theme::floating_panel(cx)
-            .occlude()
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            // 点在主菜单和子菜单以外的地方才关
-            .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                let in_sub = geometry.borrow().sub_panel.is_some_and(|b| b.contains(&ev.position));
-                if !in_sub {
-                    this.dismiss_on_outside(OverlayKind::Menu(key), window, cx);
-                }
-            }))
-            .child(main_list);
+        let main_dir = match menu.corner {
+            Anchor::BottomLeft | Anchor::BottomRight => motion::PopoverDirection::Up(6.0),
+            _ => motion::PopoverDirection::Down(6.0),
+        };
+        let main_panel = presence.apply(
+            theme::floating_panel(cx)
+                .overflow_hidden()
+                .when(presence.open, |d| {
+                    d.occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        // 点在主菜单和子菜单以外的地方才关
+                        .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            let in_sub = geometry.borrow().sub_panel.is_some_and(|b| b.contains(&ev.position));
+                            if !in_sub {
+                                this.dismiss_on_outside(OverlayKind::Menu(key), window, cx);
+                            }
+                        }))
+                })
+                .child(main_list),
+            main_dir,
+        );
         let main = deferred(
             anchored()
                 .position(menu.anchor)
                 .anchor(menu.corner)
                 .snap_to_window_with_margin(px(8.))
-                .child(motion::animate_popover(main_panel, ("app-menu-anim", menu.epoch), 6.0)),
+                .child(main_panel),
         )
         .with_priority(4);
 
@@ -405,19 +433,30 @@ impl MarkdownWorkspace {
                 .borrow()
                 .sub_panel
                 .map_or(px(200.), |b| b.size.width);
-            // 右边放不下就放到左边
-            let (pos, corner) = if row.right() + px(14.) + sub_w > viewport.width {
-                (point(row.left() - px(14.), row.top() - px(9.)), Anchor::TopRight)
+            // 右边放不下就放到左边，同时自动翻转水平推入方向
+            let (pos, corner, sub_dir) = if row.right() + px(14.) + sub_w > viewport.width {
+                (
+                    point(row.left() - px(14.), row.top() - px(9.)),
+                    Anchor::TopRight,
+                    motion::PopoverDirection::Left(10.0),
+                )
             } else {
-                (point(row.right() + px(14.), row.top() - px(9.)), Anchor::TopLeft)
+                (
+                    point(row.right() + px(14.), row.top() - px(9.)),
+                    Anchor::TopLeft,
+                    motion::PopoverDirection::Right(10.0),
+                )
             };
             let list = self.render_menu_list(entries, menu.sub_selected, None, true, px(168.), max_h, pal, cx);
             let geometry = self.menu_geometry.clone();
             let panel = theme::floating_panel(cx)
-                .occlude()
                 .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_prepaint(move |bounds, _, _| geometry.borrow_mut().sub_panel = Some(bounds))
+                .when(presence.open, |d| {
+                    d.occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_prepaint(move |bounds, _, _| geometry.borrow_mut().sub_panel = Some(bounds))
+                })
+                .when(!presence.open, |d| d.opacity(presence.opacity()))
                 .child(list);
             Some(
                 deferred(
@@ -425,12 +464,12 @@ impl MarkdownWorkspace {
                         .position(pos)
                         .anchor(corner)
                         .snap_to_window_with_margin(px(8.))
-                        .child(motion::animate_popover(panel, ("app-submenu-anim", ix), 4.0)),
+                        .child(motion::animate_menu_dir(panel, ("app-submenu-anim", ix), sub_dir)),
                 )
                 .with_priority(5),
             )
         });
-        if sub.is_none() {
+        if sub.is_none() || !presence.open {
             self.menu_geometry.borrow_mut().sub_panel = None;
         }
 

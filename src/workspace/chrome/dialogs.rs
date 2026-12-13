@@ -16,7 +16,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
 
 use crate::markdown::richtext::{LeafAddr, RichDoc};
-use crate::ui::theme;
+use crate::ui::{motion, theme};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{EditorViewMode, OverlayKind, action_button, lucide_icon};
 
@@ -80,6 +80,7 @@ impl MarkdownWorkspace {
             );
             let title = title.clone();
             alert
+                .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .close_button(false)
                 .keyboard(true)
                 .centered()
@@ -240,6 +241,7 @@ impl MarkdownWorkspace {
             });
             let submit_enter = submit.clone();
             dialog
+                .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .centered()
                 .w(px(340.))
                 .title(locale.text("table_dialog_title"))
@@ -360,6 +362,7 @@ impl MarkdownWorkspace {
                 })
         });
         let focus_guard = Rc::new(Cell::new(true));
+        let shake_epoch = Rc::new(Cell::new(0u64));
         let weak = cx.entity().downgrade();
 
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -377,10 +380,14 @@ impl MarkdownWorkspace {
             let url_in = url_input.clone();
             let weak_ok = weak.clone();
             let range_ok = target_range.clone();
+            let shake_submit = shake_epoch.clone();
             let submit: SubmitFn = Rc::new(move |window, cx| {
                 let link_text = text_in.read(cx).value().trim().to_string();
                 let link_url = url_in.read(cx).value().trim().to_string();
                 if link_url.is_empty() {
+                    shake_submit.set(shake_submit.get().wrapping_add(1));
+                    url_in.update(cx, |s, cx| s.focus(window, cx));
+                    window.refresh();
                     return false;
                 }
                 let display = if link_text.is_empty() {
@@ -402,7 +409,9 @@ impl MarkdownWorkspace {
                 true
             });
             let submit_enter = submit.clone();
+            let shake_x = motion::shake_offset_px("link-url-shake", shake_epoch.get(), window, cx);
             dialog
+                .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .centered()
                 .w(px(440.))
                 .title(locale.text("link_dialog_title"))
@@ -410,11 +419,15 @@ impl MarkdownWorkspace {
                     v_flex()
                         .gap_3()
                         .child(Input::new(&text_input).cleanable(true))
-                        .child(
-                            Input::new(&url_input)
-                                .prefix(lucide_icon("icons/globe.svg"))
-                                .cleanable(true),
-                        ),
+                        .child(motion::offset(
+                            shake_x,
+                            0.0,
+                            div().w_full().child(
+                                Input::new(&url_input)
+                                    .prefix(lucide_icon("icons/globe.svg"))
+                                    .cleanable(true),
+                            ),
+                        )),
                 )
                 .footer(Self::dialog_action_footer(
                     "link-dlg",
@@ -454,6 +467,7 @@ impl MarkdownWorkspace {
                 .default_value(init_content)
         });
         let focus_guard = Rc::new(Cell::new(true));
+        let shake_epoch = Rc::new(Cell::new(0u64));
         let weak = cx.entity().downgrade();
 
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -464,9 +478,13 @@ impl MarkdownWorkspace {
             let lbl_in = label_input.clone();
             let body_in = content_input.clone();
             let weak_ok = weak.clone();
+            let shake_submit = shake_epoch.clone();
             let submit: SubmitFn = Rc::new(move |window, cx| {
                 let raw_label = lbl_in.read(cx).value().to_string();
                 let Some(clean_label) = RichDoc::sanitize_footnote_label(&raw_label) else {
+                    shake_submit.set(shake_submit.get().wrapping_add(1));
+                    lbl_in.update(cx, |s, cx| s.focus(window, cx));
+                    window.refresh();
                     return false;
                 };
                 let body = body_in.read(cx).value().to_string();
@@ -485,18 +503,24 @@ impl MarkdownWorkspace {
                 true
             });
             let submit_enter = submit.clone();
+            let shake_x = motion::shake_offset_px("footnote-lbl-shake", shake_epoch.get(), window, cx);
             dialog
+                .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .centered()
                 .w(px(460.))
                 .title(locale.text("footnote_dialog_title"))
                 .child(
                     v_flex()
                         .gap_3()
-                        .child(
-                            Input::new(&label_input)
-                                .prefix(lucide_icon("icons/hash.svg"))
-                                .cleanable(true),
-                        )
+                        .child(motion::offset(
+                            shake_x,
+                            0.0,
+                            div().w_full().child(
+                                Input::new(&label_input)
+                                    .prefix(lucide_icon("icons/hash.svg"))
+                                    .cleanable(true),
+                            ),
+                        ))
                         .child(
                             Input::new(&content_input)
                                 .prefix(lucide_icon("icons/bookmark-plus.svg"))
@@ -523,6 +547,7 @@ impl MarkdownWorkspace {
             InputState::new(window, cx).placeholder(locale.text("image_alt_placeholder"))
         });
         let focus_guard = Rc::new(Cell::new(true));
+        let shake_epoch = Rc::new(Cell::new(0u64));
         let weak = cx.entity().downgrade();
 
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -533,9 +558,13 @@ impl MarkdownWorkspace {
             let url_in = url_input.clone();
             let alt_in = alt_input.clone();
             let weak_ok = weak.clone();
+            let shake_submit = shake_epoch.clone();
             let submit: SubmitFn = Rc::new(move |window, cx| {
                 let url = url_in.read(cx).value().trim().to_string();
                 if url.is_empty() {
+                    shake_submit.set(shake_submit.get().wrapping_add(1));
+                    url_in.update(cx, |s, cx| s.focus(window, cx));
+                    window.refresh();
                     return false;
                 }
                 let alt = alt_in.read(cx).value().trim().to_string();
@@ -550,18 +579,24 @@ impl MarkdownWorkspace {
                 true
             });
             let submit_enter = submit.clone();
+            let shake_x = motion::shake_offset_px("img-url-shake", shake_epoch.get(), window, cx);
             dialog
+                .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .centered()
                 .w(px(460.))
                 .title(locale.text("image_dialog_title"))
                 .child(
                     v_flex()
                         .gap_3()
-                        .child(
-                            Input::new(&url_input)
-                                .prefix(lucide_icon("icons/globe.svg"))
-                                .cleanable(true),
-                        )
+                        .child(motion::offset(
+                            shake_x,
+                            0.0,
+                            div().w_full().child(
+                                Input::new(&url_input)
+                                    .prefix(lucide_icon("icons/globe.svg"))
+                                    .cleanable(true),
+                            ),
+                        ))
                         .child(Input::new(&alt_input).cleanable(true)),
                 )
                 .footer(Self::dialog_action_footer(

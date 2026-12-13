@@ -297,12 +297,12 @@ impl MarkdownWorkspace {
                     .position(picker.anchor)
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(12.))
-                    .child(motion::animate_popover(
+                    .child(motion::animate_menu_dir(
                         panel.on_mouse_down_out(cx.listener(move |this, _, window, cx| {
                             this.dismiss_on_outside(OverlayKind::Emoji(emoji_target), window, cx)
                         })),
                         ("emoji-pop-anim", self.overlay.emoji_anim_epoch),
-                        6.0,
+                        motion::PopoverDirection::Down(6.0),
                     )),
             )
             .with_priority(3)

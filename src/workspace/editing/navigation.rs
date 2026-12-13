@@ -7,10 +7,33 @@ use crate::markdown::blocks::Ctn;
 use crate::markdown::richtext::{
     LeafAddr, RichBlock, RichText, clamp_str_boundary, next_word_in_str, prev_word_in_str,
 };
-use crate::workspace::MarkdownWorkspace;
+use crate::ui::motion;
+use crate::workspace::{EnterLineAnim, MarkdownWorkspace};
 use crate::workspace::types::{EditorViewMode, HARD_BREAK_STR};
 
 impl MarkdownWorkspace {
+    /// 触发编辑器回车新行/新块的顺滑下移动效：新块与下方被推开的块整体从上方轻柔滑落至终位，
+    /// 连续快速回车时自动平滑叠加残余位移（限幅 36px），绝不阻断或延迟打字。
+    pub(in crate::workspace) fn trigger_enter_line_anim(
+        &mut self,
+        from_idx: usize,
+        cx: &gpui_kit::App,
+    ) {
+        if cx.reduce_motion() {
+            self.enter_line_anim = None;
+            return;
+        }
+        let step = (self.font_size() * 1.65 * 0.58).clamp(11.0, 22.0);
+        let initial = match &self.enter_line_anim {
+            Some(prev) if prev.spring.is_moving() => (prev.spring.value() - step).max(-36.0),
+            _ => -step,
+        };
+        let mut spring = motion::Spring::new(initial, motion::SPRING_LINE_ENTER)
+            .with_rest(motion::PIXEL_REST);
+        spring.animate_to(0.0);
+        self.enter_line_anim = Some(EnterLineAnim { from_idx, spring });
+    }
+
     pub(in crate::workspace) fn handle_wysiwyg_enter(
         &mut self,
         ctrl: bool,
@@ -42,6 +65,7 @@ impl MarkdownWorkspace {
                 Some(r) if r + 1 < row_count => Some(r + 1),
                 Some(_) => {
                     self.doc.table_add_row(block);
+                    self.trigger_enter_line_anim(block + 1, cx);
                     Some(row_count)
                 }
             };
@@ -91,6 +115,7 @@ impl MarkdownWorkspace {
                 let p = self.doc.new_empty_paragraph();
                 let next = self.doc.insert_block_after(idx, p);
                 self.place_caret(LeafAddr::Block(next), Caret::new(0), false);
+                self.trigger_enter_line_anim(next, cx);
             } else {
                 // 代码块里是普通换行；引用和提示块里是硬换行，保存后在别的编辑器里也是换行
                 let line_break = if block.raw_text().is_some() {
@@ -100,6 +125,7 @@ impl MarkdownWorkspace {
                 };
                 let (caret, _) = self.doc.type_in_leaf(addr, range, line_break, false, false);
                 self.place_caret(addr, Caret::new(caret), false);
+                self.trigger_enter_line_anim(idx + 1, cx);
             }
             self.schedule_caret_reveal(window, cx);
             cx.notify();
@@ -109,6 +135,7 @@ impl MarkdownWorkspace {
         if shift {
             let (caret, _) = self.doc.type_in_leaf(addr, range, HARD_BREAK_STR, false, false);
             self.place_caret(addr, Caret::new(caret), false);
+            self.trigger_enter_line_anim(idx + 1, cx);
             self.schedule_caret_reveal(window, cx);
             cx.notify();
             return;
@@ -135,6 +162,7 @@ impl MarkdownWorkspace {
         if range.is_empty() {
             if let Some(next_addr) = self.doc.convert_toc_paragraph_on_enter(idx) {
                 self.place_caret(next_addr, Caret::new(0), false);
+                self.trigger_enter_line_anim(next_addr.block_index(), cx);
                 self.schedule_caret_reveal(window, cx);
                 cx.notify();
                 return;
@@ -149,6 +177,7 @@ impl MarkdownWorkspace {
                     let p = self.doc.new_empty_paragraph();
                     let next = self.doc.insert_block_after(idx, p);
                     self.place_caret(LeafAddr::Block(next), Caret::new(0), false);
+                    self.trigger_enter_line_anim(next, cx);
                     self.schedule_caret_reveal(window, cx);
                     cx.notify();
                     return;
@@ -242,6 +271,7 @@ impl MarkdownWorkspace {
 
         let next_idx = self.doc.split_block_on_enter(idx, left_rt, right_rt);
         self.place_caret(LeafAddr::Block(next_idx), Caret::new(0), false);
+        self.trigger_enter_line_anim(next_idx, cx);
         self.schedule_caret_reveal(window, cx);
         cx.notify();
     }

@@ -25,7 +25,7 @@ use gpui_kit::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{Icon, Selectable, WindowExt};
+use gpui_kit::component::{Icon, WindowExt};
 use gpui_kit::prelude::*;
 
 use crate::ui::motion::{self, Spring};
@@ -59,8 +59,8 @@ const LINE_PX: f32 = 40.0;
 /// 画布底部的工具条（左边画笔等工具、中间提示、右边页码）有多高（设计单位）；内容排在它上面，永远不会被工具挡住
 const FOOTER_H: f32 = 52.0;
 /// 换页时新一页的内容从这么远（设计单位）滑进来；进放映时内容从下面这么远升上来
-const TURN_SHIFT: f32 = 72.0;
-const ENTER_RISE: f32 = 24.0;
+const TURN_SHIFT: f32 = 96.0;
+const ENTER_RISE: f32 = 28.0;
 /// 进放映后这么久内画布尺寸变了（窗口刚切到全屏），进场动画重新来
 const ENTER_SETTLE: Duration = Duration::from_millis(800);
 /// 一进放映工具条旁边带一句提示，过这么久收起
@@ -238,10 +238,10 @@ impl MarkdownWorkspace {
             canvas: Canvas::default(),
             ink: Ink::default(),
             started: Instant::now(),
-            turn: Spring::new(0.0, motion::SPRING_MORPH),
+            turn: Spring::new(0.0, motion::SPRING_ENTER),
             turn_dir: 0.0,
             turn_pending: true,
-            progress: Spring::new(0.0, motion::SPRING_PANEL),
+            progress: Spring::new(0.0, motion::SPRING_ENTER),
         });
         // 到点收起工具条旁边那句提示
         cx.spawn(async move |this, cx| {
@@ -614,9 +614,13 @@ impl MarkdownWorkspace {
             if at_end { locale.text("present_scroll_end_hint") } else { locale.text("present_scroll_more_hint") }
         });
         // 一进放映的头几秒，工具旁边说一句有画笔和激光笔（长页的滚动提示优先）
-        let tools_hint = (scroll_hint.is_none() && p.started.elapsed() < TOOLS_HINT).then(|| locale.text("present_tools_hint"));
+        let show_tools_hint = scroll_hint.is_none() && p.started.elapsed() < TOOLS_HINT;
+        let scroll_hint_presence =
+            motion::overlay_presence("present-scroll-hint-presence", scroll_hint.is_some(), window, cx);
+        let tools_hint_presence =
+            motion::overlay_presence("present-tools-hint-presence", show_tools_hint, window, cx);
 
-        // 进场、换页的弹簧：这一页排好了才开始弹
+        // 进场、换页的弹簧：这一页排好了才开始弹（统一使用灵动果冻 SPRING_ENTER）
         let reduce = cx.reduce_motion();
         let p = self.presentation.as_mut()?;
         if settled && p.turn_pending {
@@ -624,16 +628,15 @@ impl MarkdownWorkspace {
             if reduce {
                 p.turn.jump(1.0);
             } else {
-                let feel = if p.turn_dir == 0.0 { motion::SPRING_MORPH } else { motion::SPRING_ENTER };
                 p.turn.jump(0.0);
-                p.turn.animate_to_with(1.0, feel);
+                p.turn.animate_to_with(1.0, motion::SPRING_ENTER);
             }
         }
         if (p.progress.target() - progress).abs() > f32::EPSILON {
             if reduce || p.progress.target() == 0.0 {
                 p.progress.jump(progress);
             } else {
-                p.progress.animate_to_with(progress, motion::SPRING_PANEL);
+                p.progress.animate_to_with(progress, motion::SPRING_ENTER);
             }
         }
         if p.turn.is_moving() || p.progress.is_moving() {
@@ -641,10 +644,10 @@ impl MarkdownWorkspace {
         }
         let turn = if settled && !p.turn_pending { p.turn.value() } else { 0.0 };
         let (turn_dir, progress_now) = (p.turn_dir, p.progress.value().clamp(0.0, 1.0));
-        // 内容的位移和不透明度；弹簧略冲过头时位移会反向一点再回来，不透明度封顶 1
+        // 内容的亚像素 GPU 位移与清脆不透明度曲线：前 42% 行程内迅速达到清晰，后段保留灵动果冻回弹
         let shift_x = turn_dir * (1.0 - turn) * TURN_SHIFT * scale;
         let shift_y = if turn_dir == 0.0 { (1.0 - turn) * ENTER_RISE * scale } else { 0.0 };
-        let content_opacity = turn.clamp(0.0, 1.0);
+        let content_opacity = (turn / 0.42).clamp(0.0, 1.0);
         // 进放映时整页从黑场淡入
         let page_opacity = if turn_dir == 0.0 { content_opacity } else { 1.0 };
 
@@ -657,7 +660,17 @@ impl MarkdownWorkspace {
         let ink = (!pens.is_empty() || !lasers.is_empty())
             .then(|| ink_canvas(pens, lasers, scale, scroll_y));
 
-        // 底部工具条：内容排在它上面。左边工具（画在输入层上面，见下）、中间提示、右边页码
+        // 底部工具条：内容排在它上面。左边工具（画在输入层上面，见下）、中间提示、右边滚动页码
+        let page_dir = if turn_dir < 0.0 {
+            motion::PopoverDirection::Down(6.0)
+        } else {
+            motion::PopoverDirection::Up(6.0)
+        };
+        let scroll_hint_el = (scroll_hint_presence.visible())
+            .then(|| scroll_hint.unwrap_or(locale.text("present_scroll_more_hint")))
+            .map(|hint| {
+                scroll_hint_presence.apply(div().child(hint), motion::PopoverDirection::Up(5.0))
+            });
         let footer_strip = div()
             .flex_none()
             .h(px(footer))
@@ -667,7 +680,7 @@ impl MarkdownWorkspace {
             .justify_center()
             .text_size(text_size)
             .text_color(pal.text_dimmed)
-            .children(scroll_hint)
+            .children(scroll_hint_el)
             .child(
                 div()
                     .absolute()
@@ -676,7 +689,11 @@ impl MarkdownWorkspace {
                     .h(px(footer))
                     .flex()
                     .items_center()
-                    .child(format!("{} / {}", current + 1, count)),
+                    .child(motion::animate_popover_dir(
+                        div().child(format!("{} / {}", current + 1, count)),
+                        ("present-page-num", current),
+                        page_dir,
+                    )),
             );
 
         let progress_bar = div()
@@ -685,19 +702,22 @@ impl MarkdownWorkspace {
             .bottom_0()
             .h(px((3.0 * scale).max(2.0)))
             .w(px(canvas_w * progress_now))
-            .bg(pal.accent.opacity(0.7));
-        // 内容（和这一页的笔迹）一起滑进来；纸面、底部工具条和页码不动，换页时不会闪黑
-        let content = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .left(px(shift_x))
-            .top(px(shift_y))
-            .opacity(content_opacity)
-            .child(doc)
-            .children(ink);
+            .bg(pal.accent.opacity(0.75));
+        // 内容（和这一页的笔迹）经亚像素 GPU 偏移滑入（零 Taffy 重排，杜绝切页掉帧/阶梯感）；
+        // 纸面、底部工具条和页码不动，换页时不会闪黑
+        let content = motion::offset(
+            shift_x,
+            shift_y,
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .opacity(content_opacity)
+                .child(doc)
+                .children(ink),
+        );
         let slide = div()
             .relative()
             .flex_none()
@@ -743,18 +763,69 @@ impl MarkdownWorkspace {
         let vs = window.viewport_size();
         let left = ((f32::from(vs.width) - canvas_w) / 2.0).max(0.0) + (DESIGN_MARGIN_X * scale * 0.5).round();
         let top = ((f32::from(vs.height) - canvas_h) / 2.0).max(0.0) + canvas_h - footer;
+        let tool_idx: usize = match tool {
+            PresentTool::Pointer => 0,
+            PresentTool::Pen => 1,
+            PresentTool::Laser => 2,
+            PresentTool::Eraser => 3,
+        };
+        const TOOL_BTN_W: f32 = 32.0;
+        const TOOL_BTN_GAP: f32 = 2.0;
+        let tool_lens_x = motion::spring_px(
+            "present-tool-lens-x",
+            tool_idx as f32 * (TOOL_BTN_W + TOOL_BTN_GAP),
+            motion::LENS_SPRING,
+            window,
+            cx,
+        );
         let tool_button = |id: &'static str, icon: &'static str, tip: &'static str, t: PresentTool, cx: &mut Context<Self>| {
             Button::new(id)
                 .ghost()
-                .icon(Icon::default().path(icon))
+                .w(px(TOOL_BTN_W))
+                .h(px(TOOL_BTN_W))
+                .p_0()
+                .icon(
+                    Icon::default()
+                        .path(icon)
+                        .text_color(if tool == t { pal.accent } else { pal.text }),
+                )
                 .tooltip(tip)
-                .selected(tool == t)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let next = if tool == t && t != PresentTool::Pointer { PresentTool::Pointer } else { t };
                     this.set_present_tool(next, cx);
                 }))
         };
+        let tool_group = div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(TOOL_BTN_GAP))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(tool_lens_x))
+                    .w(px(TOOL_BTN_W))
+                    .h(px(TOOL_BTN_W))
+                    .rounded(px(8.))
+                    .bg(pal.active_bg)
+                    .border_1()
+                    .border_color(pal.subtle_border),
+            )
+            .child(tool_button("present-pointer", "icons/mouse-pointer-2.svg", locale.text("present_pointer"), PresentTool::Pointer, cx))
+            .child(tool_button("present-pen", "icons/pencil.svg", locale.text("present_pen"), PresentTool::Pen, cx))
+            .child(tool_button("present-laser", "icons/mouse-pointer-click.svg", locale.text("present_laser"), PresentTool::Laser, cx))
+            .child(tool_button("present-eraser", "icons/eraser.svg", locale.text("present_eraser"), PresentTool::Eraser, cx));
         let separator = || div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(pal.subtle_border);
+        let tools_hint_el = tools_hint_presence.visible().then(|| {
+            tools_hint_presence.apply(
+                div()
+                    .text_size(text_size)
+                    .text_color(pal.text_dimmed)
+                    .child(locale.text("present_tools_hint")),
+                motion::PopoverDirection::Right(6.0),
+            )
+        });
         let toolbar = div()
             .absolute()
             .left(px(left))
@@ -763,14 +834,14 @@ impl MarkdownWorkspace {
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(
+            .child(motion::animate_popover_dir(
                 div()
                     .id("present-toolbar")
                     .occlude()
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .opacity(if tool == PresentTool::Pointer { 0.55 } else { 0.85 })
+                    .opacity(if tool == PresentTool::Pointer { 0.55 } else { 0.88 })
                     .hover(|s| s.opacity(1.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| this.on_present_wheel(ev, window, cx)))
@@ -789,10 +860,7 @@ impl MarkdownWorkspace {
                             .on_click(cx.listener(|this, _, _, cx| this.step_slide(true, cx))),
                     )
                     .child(separator())
-                    .child(tool_button("present-pointer", "icons/mouse-pointer-2.svg", locale.text("present_pointer"), PresentTool::Pointer, cx))
-                    .child(tool_button("present-pen", "icons/pencil.svg", locale.text("present_pen"), PresentTool::Pen, cx))
-                    .child(tool_button("present-laser", "icons/mouse-pointer-click.svg", locale.text("present_laser"), PresentTool::Laser, cx))
-                    .child(tool_button("present-eraser", "icons/eraser.svg", locale.text("present_eraser"), PresentTool::Eraser, cx))
+                    .child(tool_group)
                     .child(separator())
                     .child(
                         Button::new("present-clear-ink")
@@ -801,8 +869,10 @@ impl MarkdownWorkspace {
                             .tooltip(locale.text("present_clear_ink"))
                             .on_click(cx.listener(|this, _, _, cx| this.clear_slide_ink(cx))),
                     ),
-            )
-            .children(tools_hint.map(|hint| div().text_size(text_size).text_color(pal.text_dimmed).child(hint)));
+                "present-toolbar-enter",
+                motion::PopoverDirection::Up(8.0),
+            ))
+            .children(tools_hint_el);
 
         Some(
             div()

@@ -22,6 +22,7 @@ use crate::platform;
 use crate::storage::fileio::{self, FileFormat};
 use crate::storage::{self, RecoveryData, sidebar};
 use crate::ui::i18n::Locale;
+use crate::ui::motion;
 use crate::workspace::{MarkdownWorkspace, content_hash, recovered_doc};
 use crate::workspace::types::{
     EditorViewMode, MeasureCache, SettingsPage, SidebarTab, action_button,
@@ -388,6 +389,7 @@ impl MarkdownWorkspace {
         self.pending_resize_anchor.borrow_mut().take();
         self.reset_table_ui();
         self.block_drag = None;
+        self.enter_line_anim = None;
         *self.block_motion.borrow_mut() = Default::default();
     }
 
@@ -500,6 +502,9 @@ impl MarkdownWorkspace {
 
     fn switch_tab_with_focus(&mut self, ix: usize, focus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.close_whiteboard_editor_if_open(window, cx);
+        if self.pending_doc_open.take().is_some() {
+            self.pending_doc_open_gen = self.pending_doc_open_gen.wrapping_add(1);
+        }
         if ix >= self.tabs.len() {
             return;
         }
@@ -515,6 +520,12 @@ impl MarkdownWorkspace {
             }
             return;
         }
+        self.editor_view_anim_epoch = self.editor_view_anim_epoch.wrapping_add(1);
+        self.editor_view_anim_dir = if ix > self.active_tab {
+            motion::ViewDirection::Left
+        } else {
+            motion::ViewDirection::Right
+        };
         self.stash_active(cx);
         self.load_tab(ix, focus_editor, window, cx);
     }
@@ -572,12 +583,19 @@ impl MarkdownWorkspace {
         let Some(ix) = self.find_tab_by_path(path) else {
             return false;
         };
+        if self.pending_doc_open.take().is_some() {
+            self.pending_doc_open_gen = self.pending_doc_open_gen.wrapping_add(1);
+        }
         if !preview {
             self.tabs[ix].preview = false;
         }
+        let from_home = self.show_home;
         self.switch_tab_with_focus(ix, !preview, window, cx);
-        if self.show_home {
+        if from_home {
             self.show_home = false;
+            self.home.leave_home();
+            self.view_anim_epoch = self.view_anim_epoch.wrapping_add(1);
+            self.view_anim_dir = motion::ViewDirection::Up;
         }
         cx.notify();
         true
@@ -1682,5 +1700,5 @@ See ![logo](img/logo.png) here.
     }
 }
 
-mod bar_view;
+pub(in crate::workspace) mod bar_view;
 mod disk_sync;

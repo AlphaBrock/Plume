@@ -16,6 +16,7 @@ use gpui_kit::component::input::Position;
 use crate::markdown::lang;
 use crate::markdown::richtext::{DocPos, LeafAddr, RichBlock, RichDoc, clamp_str_boundary};
 use crate::markdown::style as plugins_md;
+use crate::ui::motion;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{EditorViewMode, FenceMenuState, TableEdit, estimate_block_height};
 
@@ -711,6 +712,12 @@ impl MarkdownWorkspace {
         } else {
             self.mode = next;
         }
+        self.editor_view_anim_epoch = self.editor_view_anim_epoch.wrapping_add(1);
+        self.editor_view_anim_dir = if next == EditorViewMode::SourceCode {
+            motion::ViewDirection::Left
+        } else {
+            motion::ViewDirection::Right
+        };
         self.refresh_search(cx);
         cx.notify();
     }

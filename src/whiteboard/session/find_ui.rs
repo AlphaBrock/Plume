@@ -39,10 +39,10 @@ const STAGGER: Duration = Duration::from_millis(30);
 const STAGGER_LIMIT: usize = 12;
 /// 面板关上后还画多久：弹簧退回去的时间
 pub(super) const PANEL_LEAVE: Duration = Duration::from_millis(320);
-/// 落位：面板出现
-pub(super) const SETTLE: SpringConfig = SpringConfig::new(380., 29., 1.);
-/// 跟手：让开评论列表
-pub(super) const SNAPPY: SpringConfig = SpringConfig::new(520., 36., 1.);
+/// 落位：查找栏、导出弹窗、评论侧栏（临界阻尼 ζ ≈ 1.0，丝滑落位零反向弹回）
+pub(super) const SETTLE: SpringConfig = SpringConfig::new(420., 41., 1.);
+/// 跟手：让开评论列表（临界阻尼 ζ ≈ 1.0，干脆零回弹）
+pub(super) const SNAPPY: SpringConfig = SpringConfig::new(520., 46., 1.);
 
 /// 先等 delay，再沿弹簧的曲线走到 1，会稍微冲过头一点再回来。
 pub(super) fn rise(config: SpringConfig, delay: Duration) -> Animation {

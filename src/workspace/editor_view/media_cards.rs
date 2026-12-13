@@ -22,6 +22,7 @@ use crate::markdown::richtext::{LeafAddr, RichBlock};
 use crate::media::{image_cache, video_player};
 use crate::media::mermaid_engine::{self, DiagramLabel, LabelAnchor, MathStatus, MermaidStatus};
 use crate::ui::i18n::Locale;
+use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::menu_key;
 use crate::workspace::MarkdownWorkspace;
@@ -399,19 +400,23 @@ impl MarkdownWorkspace {
             const LINE_H: f32 = 22.;
             const FRAME_PAD: f32 = 18.;
             let rows = self.mermaid_input.read(cx).value().matches('\n').count() + 1;
-            div()
-                .w_full()
-                .p(px(10.))
-                .border_b_1()
-                .border_color(pal.subtle_border)
-                .child(
-                    Editor::new(&self.mermaid_input)
-                        .h(px(rows as f32 * LINE_H + FRAME_PAD))
-                        .font(theme::mono_font())
-                        .text_size(px(14.))
-                        .line_height(px(LINE_H)),
-                )
-                .into_any_element()
+            motion::animate_popover_dir(
+                div()
+                    .w_full()
+                    .p(px(10.))
+                    .border_b_1()
+                    .border_color(pal.subtle_border)
+                    .child(
+                        Editor::new(&self.mermaid_input)
+                            .h(px(rows as f32 * LINE_H + FRAME_PAD))
+                            .font(theme::mono_font())
+                            .text_size(px(14.))
+                            .line_height(px(LINE_H)),
+                    ),
+                ("mmd-edit-anim", block_id),
+                motion::PopoverDirection::Down(8.0),
+            )
+            .into_any_element()
         });
 
         let body = div()
@@ -795,14 +800,16 @@ impl MarkdownWorkspace {
                     .child(viewport_el);
 
                 if is_editing_vid {
-                    card = card.child(
+                    card = card.child(motion::animate_popover_dir(
                         div()
                             .w_full()
                             .p(px(10.))
                             .border_t_1()
                             .border_color(pal.subtle_border)
                             .child(Textarea::new(&self.video_source_input)),
-                    );
+                        ("vid-edit-anim", block_id),
+                        motion::PopoverDirection::Down(8.0),
+                    ));
                 }
 
                     div()

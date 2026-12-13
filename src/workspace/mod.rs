@@ -39,7 +39,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::command::CommandState;
@@ -49,10 +49,10 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tree::TreeState;
-use gpui_kit::component::{TitleBar, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, TitleBar, WindowExt, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Bounds, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, Focusable,
-    Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
+    FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
     ParentElement, PinchEvent, Pixels, Render, ScrollEvent, ScrollHandle, Styled, Subscription,
     UniformListScrollHandle, WeakEntity, Window, WindowBounds, WindowOptions, canvas, div, point,
     prelude::*, px, size, transparent_black,
@@ -254,6 +254,20 @@ type FootnoteRefIndex = Arc<HashMap<String, Vec<LeafAddr>>>;
 /// 行内视频播放器同步状态：(block_id, rect, visible)
 type VideoSyncState = (u64, (i32, i32, i32, i32), bool);
 
+/// 回车创建新行/新块时的亚像素平滑展开状态（新块与下方被推开的块整体顺滑落位，不晃眼、不阻断连续输入）。
+pub(in crate::workspace) struct EnterLineAnim {
+    pub(in crate::workspace) from_idx: usize,
+    pub(in crate::workspace) spring: motion::Spring,
+}
+
+/// 异步打开大文档时的过渡占位状态（从主页点击立即切入编辑页并柔和展示载入骨架，告别冷启动停顿硬切）。
+pub(in crate::workspace) struct PendingDocOpen {
+    pub(in crate::workspace) seq: u64,
+    pub(in crate::workspace) title: String,
+    pub(in crate::workspace) started: Instant,
+    pub(in crate::workspace) from_home: bool,
+}
+
 pub struct MarkdownWorkspace {
     doc: RichDoc,
     prefs: WorkspacePrefs,
@@ -314,6 +328,9 @@ pub struct MarkdownWorkspace {
     whiteboard_editor: Option<ops::whiteboard_ops::ActiveWhiteboard>,
     /// 刚收尾、正在淡出的白板编辑层
     whiteboard_leaving: Option<ops::whiteboard_ops::LeavingWhiteboard>,
+    /// 远程图床/磁盘白板异步拉取期间的即时加载过渡层
+    whiteboard_loading: Option<ops::whiteboard_ops::LoadingWhiteboard>,
+    whiteboard_loading_gen: u64,
     /// 正在后台上传图床的白板所属标签（`tab_id -> 进行中的上传数`）：这些标签不参与休眠，保证写回时块 ID 仍有效
     whiteboard_upload_tabs: HashMap<u64, u32>,
     /// 查看器收起后还要补画的帧数（让显存及时归还）
@@ -324,6 +341,8 @@ pub struct MarkdownWorkspace {
     presentation: Option<present::Presentation>,
     /// 顶栏 `…` 菜单是否开着（专注模式下开着菜单时顶栏不隐去）
     more_menu_open: bool,
+    /// 顶栏 `…` 菜单每次打开递增，用于重置二级子面板初始纵坐标
+    more_menu_epoch: u64,
     /// 上一帧量到的工作区根节点、编辑卡片、编辑区（侧栏收起时编辑卡片能占的区域）在窗口里的位置，
     /// 图片查看器的展开 / 收起动画以它们为起止
     workspace_root_bounds: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
@@ -379,6 +398,8 @@ pub struct MarkdownWorkspace {
     last_out_dismiss: Option<(OverlayKind, Instant)>,
     /// 打开着的自绘菜单（右键菜单和下拉按钮共用，见 menu.rs）
     app_menu: Option<menu::AppMenuState>,
+    /// 自绘菜单退场淡出期间保留的最后快照
+    exiting_app_menu: Option<menu::AppMenuState>,
     app_menu_epoch: usize,
     menu_geometry: Rc<RefCell<menu::MenuGeometry>>,
     playing_video_src: Option<String>,
@@ -390,8 +411,9 @@ pub struct MarkdownWorkspace {
     /// 正在打开语言选择下拉菜单的代码块 ID 及搜索输入框。
     editing_code_lang_id: Option<u64>,
     code_lang_input: Entity<InputState>,
-    /// 已折叠隐藏代码主体的代码块 ID 集合。
+    /// 已折叠隐藏代码主体的代码块 ID 集合及最近一次主动折叠/展开的动画标记。
     collapsed_code_blocks: HashSet<u64>,
+    code_fold_anim: Option<(u64, u64)>,
     /// HTML `<details>` 块展开/收起交互状态（按 `(block_id, details_index)` 存储）
     html_details_open: HashMap<(u64, usize), bool>,
     /// 选中图片的编辑面板（点击图片原子时展示）。
@@ -422,14 +444,23 @@ pub struct MarkdownWorkspace {
     sidebar_tween: motion::Spring,
     sidebar_resizing: bool,
     shortcuts_open: bool,
-    /// 顶栏 `…` 菜单当前展开的二级子面板
+    /// 顶栏 `…` 菜单当前展开的二级子面板与最近一次展开项（供退场与平滑滑移过渡）
     more_submenu: Option<chrome::more_menu::MoreSubmenu>,
+    last_more_submenu: Option<chrome::more_menu::MoreSubmenu>,
     shortcuts_tween: motion::Spring,
     shortcuts_filter_input: Entity<InputState>,
     shortcuts_scroll: ScrollHandle,
     format_bar_tween: motion::Spring,
+    /// 回车新建行时的平滑下移动效（新块及下方块按 `SPRING_LINE_ENTER` 顺滑落位）
+    enter_line_anim: Option<EnterLineAnim>,
+    /// 后台异步读取与解析文档时的过渡态（防大文档冷启动卡在主页后硬切）
+    pending_doc_open: Option<PendingDocOpen>,
+    pending_doc_open_gen: u64,
     /// 各浮层与视图切换的动效版本计数（仅在打开/切换时递增，避免输入时重复播动画）。
     view_anim_epoch: u64,
+    view_anim_dir: motion::ViewDirection,
+    editor_view_anim_epoch: u64,
+    editor_view_anim_dir: motion::ViewDirection,
     sidebar_tab_anim_epoch: u64,
 
     status_notice: Option<String>,
@@ -458,6 +489,8 @@ pub struct MarkdownWorkspace {
     next_tab_id: u64,
     tab_scroll: ScrollHandle,
     tab_scrolled_left: Cell<bool>,
+    /// 多文档标签栏滑动指示条几何缓存（按标签 ID 记下相对滚动内容的 (left, width)）
+    tab_lens_metrics: Rc<RefCell<tabs::bar_view::TabLensMetrics>>,
     /// 最近关闭的文件标签栈（供 `Ctrl+Shift+T` 一键恢复，最多保留 20 条）
     closed_tabs: Vec<PathBuf>,
     /// 当前活动标签对应的磁盘文件快照 `(mtime, size)`（用于识别外部修改/删除并避免自身保存误重载）
@@ -496,6 +529,14 @@ impl Render for MarkdownWorkspace {
 
         self.tick_smooth_scroll(window);
 
+        if let Some(anim) = &self.enter_line_anim {
+            if anim.spring.is_moving() {
+                window.request_animation_frame();
+            } else {
+                self.enter_line_anim = None;
+            }
+        }
+
         if self.sidebar_tween.is_moving()
             || self.format_bar_tween.is_moving()
             || self.shortcuts_tween.is_moving()
@@ -512,7 +553,7 @@ impl Render for MarkdownWorkspace {
         let full_sidebar_outer_w = target_sidebar_w + theme::GAP;
         let anim_outer_w = self.sidebar_tween.value().max(0.0);
         let shortcuts_outer_w = self.shortcuts_tween.value().max(0.0);
-        let command_palette_overlay = self.render_command_palette_overlay(pal, anim_outer_w, cx);
+        let command_palette_overlay = self.render_command_palette_overlay(pal, anim_outer_w, window, cx);
         let app_menu_overlay = self.render_app_menu(pal, window, cx);
         let shortcuts_drawer = self
             .render_shortcuts_drawer(pal, shortcuts_outer_w, cx)
@@ -521,10 +562,13 @@ impl Render for MarkdownWorkspace {
         let workspace_body: AnyElement = if self.show_home {
             self.render_home_page(pal, window, cx)
         } else {
-            // 白板编辑浮层完全展开后跳过正文/源码块树与查找/缩放捕获层渲染，保留同尺寸占位与滚动/测量节点
+            // 白板编辑浮层或图片看图器完全展开后跳过正文/源码块树与查找/缩放捕获层渲染，
+            // 保留同尺寸占位与滚动/测量节点，把完整帧率留给画板/看图器交互与动画
             // （进场淡入过程中正文还在底下透出来，不会先闪一块空白）
-            let wb_open = self.whiteboard_editor.as_ref().is_some_and(|a| a.fully_open());
-            let editor_column = if wb_open {
+            let img_viewer_open = self.image_viewer.as_ref().is_some_and(|v| v.fully_open());
+            let overlay_occludes =
+                self.whiteboard_editor.as_ref().is_some_and(|a| a.fully_open()) || img_viewer_open;
+            let editor_column = if overlay_occludes {
                 v_flex()
                     .id("editor-drop-zone")
                     .relative()
@@ -638,7 +682,98 @@ impl Render for MarkdownWorkspace {
                 .absolute()
                 .inset_0();
 
-                let zoom_hud = self.render_editor_zoom_hud(pal, cx);
+                let zoom_hud = self.render_editor_zoom_hud(pal, window, cx);
+                let pending_from_home = self.pending_doc_open.as_ref().is_some_and(|p| p.from_home);
+                let loading_overlay: Option<AnyElement> = self.pending_doc_open.as_ref().and_then(|p| {
+                    let show_skel = p.started.elapsed() >= Duration::from_millis(65);
+                    if !p.from_home && !show_skel {
+                        return None;
+                    }
+                    let locale = Self::locale(cx);
+                    let skel_c = cx.theme().skeleton;
+                    let card_inner = v_flex()
+                        .w_full()
+                        .max_w(px(680.))
+                        .px(px(48.))
+                        .pt(px(56.))
+                        .gap(px(18.))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    gpui_kit::component::spinner::Spinner::new()
+                                        .icon(Icon::default().path("icons/loader-circle.svg"))
+                                        .with_size(gpui_kit::component::Size::Size(px(16.)))
+                                        .color(pal.accent)
+                                        .ease(gpui_kit::linear),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text)
+                                        .truncate()
+                                        .child(p.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(pal.text_muted)
+                                        .child(locale.text("doc_opening")),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap(px(12.))
+                                .pt(px(8.))
+                                .child(div().w(gpui_kit::relative(0.42)).h(px(22.)).rounded(px(6.)).bg(skel_c))
+                                .child(div().w(gpui_kit::relative(0.92)).h(px(13.)).rounded(px(5.)).bg(skel_c))
+                                .child(div().w(gpui_kit::relative(0.84)).h(px(13.)).rounded(px(5.)).bg(skel_c))
+                                .child(div().w(gpui_kit::relative(0.68)).h(px(13.)).rounded(px(5.)).bg(skel_c)),
+                        );
+                    let body = div()
+                        .id(("doc-open-loading", p.seq))
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .justify_center()
+                        .bg(if p.from_home {
+                            pal.paper_bg
+                        } else {
+                            pal.paper_bg.opacity(0.90)
+                        })
+                        .occlude()
+                        .when(show_skel, |d| {
+                            d.child(motion::animate_popover_dir(
+                                card_inner,
+                                ("doc-open-skel", p.seq),
+                                motion::PopoverDirection::Up(8.0),
+                            ))
+                        });
+                    Some(body.into_any_element())
+                });
+                let main_content: AnyElement = if pending_from_home {
+                    div().flex_1().w_full().h_full().min_w_0().min_h_0().into_any_element()
+                } else if self.editor_view_anim_epoch > 0 {
+                    motion::animate_view_dir(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .h_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(main_area),
+                        ("editor-view-anim", self.editor_view_anim_epoch),
+                        self.editor_view_anim_dir,
+                    )
+                    .into_any_element()
+                } else {
+                    main_area
+                };
                 let main_area = div()
                     .relative()
                     .flex_1()
@@ -648,14 +783,15 @@ impl Render for MarkdownWorkspace {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(main_area)
+                    .child(main_content)
                     .child(zoom_capture_layer)
-                    .when_some(zoom_hud, |d, hud| d.child(hud));
+                    .when_some(zoom_hud, |d, hud| d.child(hud))
+                    .when_some(loading_overlay, |d, ov| d.child(ov));
 
                 let fmt_h = self.format_bar_tween.value().max(0.0);
                 let show_format_bar =
                     self.mode == EditorViewMode::Wysiwyg && !self.prefs.focus_mode && fmt_h > 0.5;
-                let find_overlay = self.render_find_overlay(pal, cx);
+                let find_overlay = self.render_find_overlay(pal, window, cx);
 
                 // 编辑主面板使用实心不透明纸面（不使用 MicaAlt），同时原生支持拖拽图片与视频文件自动缓存渲染
                 v_flex()
@@ -676,15 +812,16 @@ impl Render for MarkdownWorkspace {
                         style.border_2().border_color(pal.accent)
                     })
                     // 标签栏在编辑器卡片顶部，全高标签 + 底部强调指示条 + 1px 分隔线（段落聚焦与专注模式下收起）
-                    .when(!self.prefs.focus_mode && !chrome_hidden, |d| d.child(self.render_tab_bar(pal, cx)))
+                    .when(!self.prefs.focus_mode && !chrome_hidden, |d| d.child(self.render_tab_bar(pal, window, cx)))
                     .when(show_format_bar, |d| {
+                        let slide_y = (fmt_h - FORMAT_BAR_HEIGHT) * 0.35;
                         d.child(
                             div()
                                 .w_full()
                                 .h(px(fmt_h))
                                 .overflow_hidden()
                                 .opacity((fmt_h / FORMAT_BAR_HEIGHT).clamp(0.0, 1.0))
-                                .child(self.render_format_bar(pal, cx)),
+                                .child(motion::offset(0.0, slide_y, self.render_format_bar(pal, cx))),
                         )
                     })
                     .child(main_area)
@@ -695,9 +832,15 @@ impl Render for MarkdownWorkspace {
 
             // 侧边栏固定占 0 号槽位（收起时宽 0px），确保右侧 `editor_column` 永远保持稳定子节点索引，
             // 避免展开/隐藏瞬间切换 sibling index 导致 GPUI 重建编辑区子元素状态而闪烁。
-            let sidebar_visible = anim_outer_w > 0.5;
+            let sidebar_visible = anim_outer_w > 0.5 && !img_viewer_open;
             let sidebar_opacity = (anim_outer_w / full_sidebar_outer_w).clamp(0.0, 1.0);
             let can_resize = self.prefs.sidebar_open && !self.chrome_hidden() && !self.sidebar_tween.is_moving();
+            // 拖拽越界橡皮筋拉伸或打开微过冲时同步伸缩侧栏卡片宽度，避免与拖拽把手之间露出缝隙
+            let inner_sidebar_w = if self.sidebar_resizing {
+                (anim_outer_w - theme::GAP).max(180.0)
+            } else {
+                target_sidebar_w.max(anim_outer_w - theme::GAP)
+            };
 
             let sidebar_slot = h_flex()
                 .id("sidebar-slot")
@@ -710,7 +853,7 @@ impl Render for MarkdownWorkspace {
                     d.child(
                         div()
                             .flex_none()
-                            .w(px(target_sidebar_w))
+                            .w(px(inner_sidebar_w))
                             .h_full()
                             .child(self.render_sidebar(pal, window, cx)),
                     )
@@ -820,14 +963,27 @@ impl Render for MarkdownWorkspace {
                 this.track_immersive_pointer(ev.position.y, cx);
                 if this.sidebar_resizing {
                     if ev.pressed_button == Some(MouseButton::Left) {
-                        let new_w = (f32::from(ev.position.x) - theme::GAP).clamp(210.0, 420.0);
-                        if (new_w - this.prefs.sidebar_width).abs() > 0.5 {
-                            this.prefs.sidebar_width = new_w;
-                            this.sidebar_tween.jump(new_w + theme::GAP);
+                        let raw_w = f32::from(ev.position.x) - theme::GAP;
+                        let clamped_w = raw_w.clamp(210.0, 420.0);
+                        // 超出 210~420 范围时施加橡皮筋阻尼（最多 ±18px），松手弹簧回弹到边界
+                        let visual_w = if raw_w < 210.0 {
+                            210.0 + motion::rubber_band(raw_w - 210.0, 18.0, 0.55)
+                        } else if raw_w > 420.0 {
+                            420.0 + motion::rubber_band(raw_w - 420.0, 18.0, 0.55)
+                        } else {
+                            raw_w
+                        };
+                        let target_outer = visual_w + theme::GAP;
+                        if (clamped_w - this.prefs.sidebar_width).abs() > 0.5
+                            || (target_outer - this.sidebar_tween.value()).abs() > 0.3
+                        {
+                            this.prefs.sidebar_width = clamped_w;
+                            this.sidebar_tween.jump(target_outer);
                             cx.notify();
                         }
                     } else {
                         this.sidebar_resizing = false;
+                        this.sidebar_tween.animate_to(this.sidebar_outer_target());
                         storage::save_prefs(&this.prefs);
                         cx.notify();
                     }
@@ -838,6 +994,7 @@ impl Render for MarkdownWorkspace {
                 cx.listener(|this, _, _, cx| {
                     if this.sidebar_resizing {
                         this.sidebar_resizing = false;
+                        this.sidebar_tween.animate_to(this.sidebar_outer_target());
                         storage::save_prefs(&this.prefs);
                         cx.notify();
                     }
@@ -867,13 +1024,14 @@ impl Render for MarkdownWorkspace {
                                     .h_full()
                                     .min_w_0()
                                     .min_h_0()
-                                    .child(motion::animate_view_enter(
+                                    .child(motion::animate_view_dir(
                                         div()
                                             .size_full()
                                             .min_w_0()
                                             .min_h_0()
                                             .child(workspace_body),
                                         ("view-switch-anim", self.view_anim_epoch),
+                                        self.view_anim_dir,
                                     )),
                             )
                             .when_some(shortcuts_drawer, |d, drawer| d.child(drawer))

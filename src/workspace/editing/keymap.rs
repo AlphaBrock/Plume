@@ -61,6 +61,15 @@ impl MarkdownWorkspace {
             return;
         }
         let key = event.keystroke.key.as_str();
+        // 白板异步加载过渡层打开期间：Esc 取消载入并淡出，其它按键不落到背后正文
+        if self.whiteboard_loading.as_ref().is_some_and(|l| l.is_active()) {
+            if key == "escape" {
+                self.cancel_whiteboard_loading(cx);
+                window.focus(&self.focus_handle, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
         let alt = event.keystroke.modifiers.alt;

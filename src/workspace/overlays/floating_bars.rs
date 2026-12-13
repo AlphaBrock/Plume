@@ -256,7 +256,11 @@ impl MarkdownWorkspace {
                                     }),
                             ),
                     );
-                motion::animate_popover(card, ("tbl-resize-anim", block_id), 4.0)
+                motion::animate_menu_dir(
+                    card,
+                    ("tbl-resize-anim", block_id),
+                    motion::PopoverDirection::Down(6.0),
+                )
             });
 
         // 按钮和格式栏、/ 菜单同一套（menu::tool_cell）
@@ -321,7 +325,11 @@ impl MarkdownWorkspace {
                     .position(anchor_pos)
                     .anchor(Anchor::BottomLeft)
                     .snap_to_window_with_margin(px(10.))
-                    .child(bar),
+                    .child(motion::animate_popover_dir(
+                        bar,
+                        ("tbl-float-bar-anim", block_id),
+                        motion::PopoverDirection::Up(6.0),
+                    )),
             )
             .with_priority(1)
             .into_any_element(),
@@ -434,10 +442,18 @@ impl MarkdownWorkspace {
                 )),
             );
 
-        let (anchor_corner, anchor_pos) = if below_header_cell {
-            (Anchor::TopLeft, point(pos.x, pos.y + line_h + px(8.)))
+        let (anchor_corner, anchor_pos, pop_dir) = if below_header_cell {
+            (
+                Anchor::TopLeft,
+                point(pos.x, pos.y + line_h + px(8.)),
+                motion::PopoverDirection::Down(6.0),
+            )
         } else {
-            (Anchor::BottomLeft, point(pos.x, (pos.y - px(8.)).max(min_y)))
+            (
+                Anchor::BottomLeft,
+                point(pos.x, (pos.y - px(8.)).max(min_y)),
+                motion::PopoverDirection::Up(6.0),
+            )
         };
 
         Some(
@@ -446,7 +462,11 @@ impl MarkdownWorkspace {
                     .position(anchor_pos)
                     .anchor(anchor_corner)
                     .snap_to_window_with_margin(px(10.))
-                    .child(bar),
+                    .child(motion::animate_popover_dir(
+                        bar,
+                        ("sel-float-bar-anim", key),
+                        pop_dir,
+                    )),
             )
             .with_priority(1)
             .into_any_element(),
@@ -510,7 +530,11 @@ impl MarkdownWorkspace {
                     .position(point(x, y))
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(10.))
-                    .child(bar),
+                    .child(motion::animate_popover_dir(
+                        bar,
+                        ("tbl-img-bar-anim", block_id),
+                        motion::PopoverDirection::Down(6.0),
+                    )),
             )
             .with_priority(1)
             .into_any_element(),

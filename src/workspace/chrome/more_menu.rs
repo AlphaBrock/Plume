@@ -1,8 +1,11 @@
 //! 顶栏右侧统一 `…` 更多菜单浮层（按视图/文档/系统分门别类，并通过左侧二级子菜单收纳细节选项）。
 
+use std::time::Duration;
+
 use gpui_kit::{
-    Anchor, AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, Context, FontWeight,
+    InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px, transparent_black,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
@@ -111,8 +114,11 @@ impl MarkdownWorkspace {
                 let open = *open;
                 let _ = w_open.update(cx, |ws, cx| {
                     ws.more_menu_open = open;
-                    if !open {
+                    if open {
+                        ws.more_menu_epoch = ws.more_menu_epoch.wrapping_add(1);
+                    } else {
                         ws.more_submenu = None;
+                        ws.last_more_submenu = None;
                     }
                     // 专注模式下菜单开着时顶栏保持显示
                     if ws.immersive.is_some() {
@@ -135,7 +141,7 @@ impl MarkdownWorkspace {
                             .text_color(pal.text),
                     ),
             ))
-            .content(move |state, _, cx| {
+            .content(move |state, window, cx| {
                 let (
                     in_home,
                     is_source,
@@ -143,6 +149,8 @@ impl MarkdownWorkspace {
                     zoom_pct,
                     page_width,
                     active_sub,
+                    last_sub,
+                    open_epoch,
                     focus,
                     typewriter,
                     format_bar,
@@ -156,6 +164,8 @@ impl MarkdownWorkspace {
                             zoom_percent(ws.zoom.factor()),
                             ws.prefs.page_width,
                             ws.more_submenu,
+                            ws.last_more_submenu,
+                            ws.more_menu_epoch,
                             ws.prefs.focus_mode,
                             ws.prefs.typewriter_mode,
                             ws.prefs.format_bar_open,
@@ -169,12 +179,15 @@ impl MarkdownWorkspace {
                         100,
                         PageWidth::Standard,
                         None,
+                        None,
+                        0,
                         false,
                         false,
                         false,
                         false,
                     ));
                 let active_sub = if in_home { None } else { active_sub };
+                let last_sub = if in_home { None } else { last_sub };
                 let pop_ent = cx.entity();
                 let _ = state;
 
@@ -520,8 +533,28 @@ impl MarkdownWorkspace {
                         }),
                     );
 
-                // 二级子面板与主菜单并排放在同一内容框内：点在子面板上不算点到浮层外，不会关掉菜单
-                let submenu_panel = active_sub.map(|sub| {
+                // 二级子面板与主菜单并排放在同一内容框内：支持果冻向左推出 + 退场干脆收回 +
+                // 在不同子菜单行间切换时的平滑纵移变形（SUBMENU_MORPH_SPRING）
+                let sub_presence = motion::overlay_presence_with(
+                    ("doc-more-sub-presence", open_epoch as usize),
+                    active_sub.is_some(),
+                    0,
+                    motion::SPRING_MENU,
+                    window,
+                    cx,
+                );
+                let display_sub = active_sub.or(last_sub);
+                let submenu_panel = (sub_presence.visible())
+                    .then_some(display_sub)
+                    .flatten()
+                    .map(|sub| {
+                    let anim_top = motion::spring_px(
+                        ("doc-more-sub-top", open_epoch as usize),
+                        sub.top_offset(),
+                        motion::SUBMENU_MORPH_SPRING,
+                        window,
+                        cx,
+                    );
                     let panel_content: AnyElement = match sub {
                         MoreSubmenu::View => {
                             let w_src = weak_more.clone();
@@ -761,12 +794,25 @@ impl MarkdownWorkspace {
                                 .into_any_element()
                         }
                         MoreSubmenu::PageWidth => {
+                            let pw_target_x = match page_width {
+                                PageWidth::Standard => 0.0,
+                                PageWidth::Wide => 80.0,
+                                PageWidth::Full => 160.0,
+                            };
+                            let pw_lens_x = motion::spring_px(
+                                ("more-pw-lens-x", open_epoch as usize),
+                                pw_target_x,
+                                motion::LENS_SPRING,
+                                window,
+                                cx,
+                            );
                             let card = |id: &'static str, w: PageWidth, line_w: f32| {
                                 let selected = page_width == w;
                                 let line_color = if selected { pal.text } else { pal.text_dimmed };
                                 let w_pick = weak_more.clone();
                                 v_flex()
                                     .id(id)
+                                    .relative()
                                     .w(px(72.))
                                     .h(px(76.))
                                     .rounded(px(10.))
@@ -776,17 +822,13 @@ impl MarkdownWorkspace {
                                     .cursor_pointer()
                                     .text_size(px(12.5))
                                     .text_color(if selected { pal.text } else { pal.text_muted })
-                                    .map(|d| {
-                                        if selected {
-                                            d.border(px(1.5))
-                                                .border_color(pal.text_dimmed)
-                                                .bg(pal.card_surface)
-                                        } else {
-                                            d.border_1()
-                                                .border_color(pal.border)
-                                                .hover(move |s| s.bg(pal.hover_bg))
-                                        }
+                                    .border_1()
+                                    .border_color(if selected {
+                                        transparent_black()
+                                    } else {
+                                        pal.border
                                     })
+                                    .when(!selected, |d| d.hover(move |s| s.bg(pal.hover_bg)))
                                     .on_click(move |_, _, cx| {
                                         let _ = w_pick.update(cx, |ws, cx| ws.set_page_width(w, cx));
                                     })
@@ -821,7 +863,20 @@ impl MarkdownWorkspace {
                                 )
                                 .child(
                                     h_flex()
+                                        .relative()
                                         .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .left(px(pw_lens_x))
+                                                .w(px(72.))
+                                                .h(px(76.))
+                                                .rounded(px(10.))
+                                                .border(px(1.5))
+                                                .border_color(pal.text_dimmed)
+                                                .bg(pal.card_surface),
+                                        )
                                         .child(card("pw-standard", PageWidth::Standard, 22.))
                                         .child(card("pw-wide", PageWidth::Wide, 32.))
                                         .child(card("pw-full", PageWidth::Full, 42.)),
@@ -995,29 +1050,61 @@ impl MarkdownWorkspace {
                             .into_any_element(),
                     };
 
-                    // 用右侧 6px 内边距做鼠标桥接区，横向移入子面板时不丢失交互
+                    // 用右侧 6px 内边距做鼠标桥接区，横向移入子面板时不丢失交互；
+                    // 绝对定位在左侧固定槽位内，纵向随行滑移（anim_top）与向左果冻推出（sub_dx）
+                    // 全部经亚像素 GPU 偏移施加，不改变 Popover 宽高，彻底杜绝主菜单悬停抖动
+                    let sub_dx = f32::from(
+                        motion::PopoverDirection::Left(10.0)
+                            .offset(sub_presence.progress)
+                            .x,
+                    );
+                    let sub_panel_card = motion::offset(
+                        sub_dx,
+                        anim_top,
+                        div()
+                            .pr(px(6.))
+                            .opacity(sub_presence.opacity())
+                            .child(
+                                theme::floating_panel(cx).overflow_hidden().child(
+                                    div().child(panel_content).with_animation(
+                                        ("doc-more-sub-body", sub.anim_id()),
+                                        Animation::new(Duration::from_millis(120)),
+                                        |el, delta| el.opacity(delta.clamp(0.0, 1.0)),
+                                    ),
+                                ),
+                            ),
+                    );
                     div()
-                        .pt(px(sub.top_offset()))
-                        .pr(px(6.))
-                        .child(motion::animate_popover(
-                            theme::floating_panel(cx)
-                                .overflow_hidden()
-                                .child(panel_content),
-                            ("doc-more-sub-anim", sub.anim_id()),
-                            4.0,
-                        ))
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .child(sub_panel_card)
                 });
 
+                // 固定双子槽位：主菜单始终位于索引 1 且不受二级面板显隐或高度变化影响，
+                // 避免触发 Popover 重排或主菜单入场动效重复播放
+                let submenu_slot = if submenu_panel.is_some() {
+                    div()
+                        .relative()
+                        .flex_none()
+                        .w(px(296.))
+                        .children(submenu_panel)
+                } else {
+                    div().flex_none().w_0()
+                };
+
                 h_flex()
-                    .items_start()
-                    .children(submenu_panel)
-                    .child(motion::animate_popover(
-                        theme::floating_panel(cx)
-                            .overflow_hidden()
-                            .child(body),
-                        "doc-more-anim",
-                        4.0,
-                    ))
+                    .items_stretch()
+                    .child(submenu_slot)
+                    .child(
+                        div().flex_none().child(motion::animate_menu_dir(
+                            theme::floating_panel(cx)
+                                .overflow_hidden()
+                                .child(body),
+                            ("doc-more-anim", open_epoch as usize),
+                            motion::PopoverDirection::Down(6.0),
+                        )),
+                    )
             });
 
         more_popover.into_any_element()
@@ -1029,6 +1116,9 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         if self.more_submenu != sub {
+            if let Some(s) = sub {
+                self.last_more_submenu = Some(s);
+            }
             self.more_submenu = sub;
             cx.notify();
         }

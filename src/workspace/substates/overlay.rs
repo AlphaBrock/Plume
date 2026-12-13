@@ -30,6 +30,8 @@ pub(in crate::workspace) struct OverlayState {
     pub(in crate::workspace) emoji_ac_anim_epoch: u64,
     /// `Ctrl+P` 命令面板的编辑器居中浮层快照。
     pub(in crate::workspace) command_palette: Option<CommandPaletteOverlay>,
+    /// 命令面板退场淡出期间保留的最后快照（不拦截鼠标/键盘事件）。
+    pub(in crate::workspace) exiting_command_palette: Option<CommandPaletteOverlay>,
     pub(in crate::workspace) command_palette_epoch: u64,
 }
 
@@ -48,6 +50,7 @@ impl Default for OverlayState {
             emoji_autocomplete: None,
             emoji_ac_anim_epoch: 1,
             command_palette: None,
+            exiting_command_palette: None,
             command_palette_epoch: 1,
         }
     }

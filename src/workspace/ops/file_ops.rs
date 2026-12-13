@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     App, Context, IntoElement, ParentElement, PathPromptOptions, Styled, Window, div, px,
@@ -16,7 +17,8 @@ use crate::markdown::richtext::RichDoc;
 use crate::{Shell, platform};
 use crate::storage::{self, fileio};
 use crate::storage::sidebar::{self, FileEntry, TreeNode, scan_tree_nodes, tree_nodes_to_items};
-use crate::workspace::{MarkdownWorkspace, content_hash, recovered_doc};
+use crate::ui::motion;
+use crate::workspace::{MarkdownWorkspace, PendingDocOpen, content_hash, recovered_doc};
 use crate::workspace::tabs::{self, PendingClose};
 use crate::workspace::types::{
     EditorViewMode, HomeTab, SidebarTab, action_button, ensure_extension, lucide_icon,
@@ -266,6 +268,41 @@ impl MarkdownWorkspace {
             }
             return;
         }
+        // 立即进入平滑过渡态：从主页打开时第一时间滑入编辑页，超过 65ms 柔和淡入骨架屏，
+        // 避免大文档冷启动在主页停顿后再硬切
+        self.pending_doc_open_gen = self.pending_doc_open_gen.wrapping_add(1);
+        let load_gen = self.pending_doc_open_gen;
+        let was_home = self.show_home;
+        let title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        self.pending_doc_open = Some(PendingDocOpen {
+            seq: load_gen,
+            title,
+            started: Instant::now(),
+            from_home: was_home,
+        });
+        if was_home {
+            self.show_home = false;
+            self.home.leave_home();
+            self.view_anim_epoch = self.view_anim_epoch.wrapping_add(1);
+            self.view_anim_dir = motion::ViewDirection::Up;
+        }
+        cx.notify();
+        // 小文件在 65ms 内即可读完，不闪骨架；大文件超过 65ms 时触发一次刷新淡入加载骨架
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(65))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.pending_doc_open.as_ref().is_some_and(|p| p.seq == load_gen) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+
         let current_root = self.folder_root.clone();
         let workspaces = self.prefs.workspaces.clone();
         let need_initial_scan = current_root.is_some() && self.file_entries.is_empty();
@@ -306,23 +343,38 @@ impl MarkdownWorkspace {
                     Ok::<_, std::io::Error>((path, doc, recovered_at, scanned))
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| match read_res {
-                Ok((path, doc, recovered_at, scanned)) => {
-                    this.apply_opened_document(
-                        path,
-                        doc,
-                        recovered_at,
-                        scanned,
-                        preview,
-                        from_tree,
-                        window,
-                        cx,
-                    );
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.pending_doc_open_gen != load_gen {
+                    return;
                 }
-                Err(error) => {
-                    let msg = Self::locale(cx).format("error_notice", "error", &error);
-                    window.push_notification(Notification::error(msg), cx);
-                    cx.notify();
+                let loaded_from_home = this.pending_doc_open.take().is_some_and(|p| p.from_home);
+                match read_res {
+                    Ok((path, doc, recovered_at, scanned)) => {
+                        this.editor_view_anim_epoch = this.editor_view_anim_epoch.wrapping_add(1);
+                        this.editor_view_anim_dir = if loaded_from_home {
+                            motion::ViewDirection::Up
+                        } else {
+                            motion::ViewDirection::Left
+                        };
+                        this.apply_opened_document(
+                            path,
+                            doc,
+                            recovered_at,
+                            scanned,
+                            preview,
+                            from_tree,
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        if loaded_from_home {
+                            this.show_home = true;
+                        }
+                        let msg = Self::locale(cx).format("error_notice", "error", &error);
+                        window.push_notification(Notification::error(msg), cx);
+                        cx.notify();
+                    }
                 }
             });
         })

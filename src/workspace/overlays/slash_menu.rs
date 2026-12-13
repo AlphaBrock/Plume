@@ -165,8 +165,12 @@ impl MarkdownWorkspace {
                 .child(div().truncate().child(locale.text("slash_callout_emoji"))),
         );
 
-        motion::animate_popover(panel, ("callout-sub-anim", self.overlay.submenu_anim_key()), 4.0)
-            .into_any_element()
+        motion::animate_menu_dir(
+            panel,
+            ("callout-sub-anim", self.overlay.submenu_anim_key()),
+            motion::PopoverDirection::Right(8.0),
+        )
+        .into_any_element()
     }
 
     /// 复用 6×6 可视化表格行列选择器子菜单，支持悬停预览并一键插入或进入自定义弹窗。
@@ -296,8 +300,12 @@ impl MarkdownWorkspace {
                     })),
             );
 
-        motion::animate_popover(panel, ("tbl-sub-anim", self.overlay.submenu_anim_key()), 4.0)
-            .into_any_element()
+        motion::animate_menu_dir(
+            panel,
+            ("tbl-sub-anim", self.overlay.submenu_anim_key()),
+            motion::PopoverDirection::Right(8.0),
+        )
+        .into_any_element()
     }
 
     /// 渲染 `/` 斜杠快速插入浮层（2×6 基础图标网格 + 完整彩色常用列表 + 表格尺寸网格 & 高亮块统一子菜单）。
@@ -552,12 +560,12 @@ impl MarkdownWorkspace {
                     .position(point(pos.x, pos.y + lh + px(4.)))
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(10.))
-                    .child(motion::animate_popover(
+                    .child(motion::animate_menu_dir(
                         wrapper.on_mouse_down_out(cx.listener(|this, _, window, cx| {
                             this.dismiss_on_outside(OverlayKind::Slash, window, cx)
                         })),
                         ("slash-pop-anim", self.overlay.slash_anim_epoch),
-                        6.0,
+                        motion::PopoverDirection::Down(6.0),
                     )),
             )
             .with_priority(2)
@@ -646,12 +654,12 @@ impl MarkdownWorkspace {
                     .position(point(pos.x, pos.y + lh + px(4.)))
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(10.))
-                    .child(motion::animate_popover(
+                    .child(motion::animate_menu_dir(
                         panel.on_mouse_down_out(cx.listener(|this, _, window, cx| {
                             this.dismiss_on_outside(OverlayKind::Fence, window, cx)
                         })),
                         "fence-menu-anim",
-                        4.0,
+                        motion::PopoverDirection::Down(6.0),
                     )),
             )
             .with_priority(2)

@@ -15,7 +15,7 @@ use crate::{Shell, platform};
 use crate::storage::{self, RecoveryData, home};
 use crate::storage::sidebar::{self, scan_tree_nodes, tree_nodes_to_items};
 use crate::ui::i18n::Locale;
-use crate::ui::theme;
+use crate::ui::{motion, theme};
 use crate::workspace::{FootnoteRefIndex, MarkdownWorkspace, content_hash, editor_view, tabs};
 use crate::workspace::substates::memo;
 use crate::workspace::types::{
@@ -172,7 +172,10 @@ impl MarkdownWorkspace {
             || self.table_resize_hover.is_some()
             || self.editing_code_lang_id.is_some()
             || self.footnote.is_active();
-        self.app_menu = None;
+        if let Some(m) = self.app_menu.take() {
+            self.exiting_app_menu = Some(m);
+            self.menu_geometry.borrow_mut().sub_panel = None;
+        }
         self.table_resize_block_id = None;
         self.table_resize_hover = None;
         self.editing_code_lang_id = None;
@@ -182,7 +185,12 @@ impl MarkdownWorkspace {
 
     /// 收起全部瞬态浮层（含居中命令面板），返回是否有浮层被关闭。
     pub(super) fn close_transient_overlays(&mut self) -> bool {
-        let had_cmd = self.overlay.command_palette.take().is_some();
+        let had_cmd = if let Some(cmd) = self.overlay.command_palette.take() {
+            self.overlay.exiting_command_palette = Some(cmd);
+            true
+        } else {
+            false
+        };
         self.close_anchored_overlays() || had_cmd
     }
 
@@ -430,6 +438,9 @@ impl MarkdownWorkspace {
     pub(super) fn toggle_home_page(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open {
             self.close_whiteboard_editor_if_open(window, cx);
+            if self.pending_doc_open.take().is_some() {
+                self.pending_doc_open_gen = self.pending_doc_open_gen.wrapping_add(1);
+            }
         }
         self.close_transient_overlays();
         self.cancel_smooth_scroll();
@@ -439,6 +450,11 @@ impl MarkdownWorkspace {
         }
         if self.show_home != open {
             self.view_anim_epoch = self.view_anim_epoch.wrapping_add(1);
+            self.view_anim_dir = if open {
+                motion::ViewDirection::Down
+            } else {
+                motion::ViewDirection::Up
+            };
         }
         self.show_home = open;
         if !open {
@@ -471,6 +487,7 @@ impl MarkdownWorkspace {
             self.stop_inline_video();
             self.show_home = true;
             self.view_anim_epoch = self.view_anim_epoch.wrapping_add(1);
+            self.view_anim_dir = motion::ViewDirection::Down;
             self.home.ensure_browse_dir(self.folder_root.as_ref());
         }
         if let Some(target) = page {

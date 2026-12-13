@@ -27,7 +27,7 @@ impl MarkdownWorkspace {
     pub(super) fn render_home_page(
         &self,
         pal: Palette,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let locale = Self::locale(cx);
@@ -45,120 +45,131 @@ impl MarkdownWorkspace {
                 .and_then(RichBlock::rich_text)
                 .is_some_and(|rt| !rt.is_empty());
 
-        let base_docs: &[HomeDocItem] = match self.home.tab {
-            HomeTab::AllDocs => &self.home.snapshot.docs,
-            HomeTab::Recent => &self.home.snapshot.recent_docs,
-        };
-        let mut docs: Vec<HomeDocItem> = base_docs
-            .iter()
-            .filter(|d| {
-                query.is_empty()
-                    || d.title.to_lowercase().contains(&query)
-                    || d.file_name.to_lowercase().contains(&query)
-                    || d.preview_lines
-                        .iter()
-                        .any(|line| line.to_lowercase().contains(&query))
-                    || d.parent_label.to_lowercase().contains(&query)
-            })
-            .cloned()
-            .collect();
-        match self.prefs.home_sort {
-            HomeSort::Modified => docs.sort_by(|a, b| {
-                let ord = a.modified_secs.cmp(&b.modified_secs);
-                if self.prefs.home_sort_desc {
-                    ord.reverse()
-                } else {
-                    ord
-                }
-            }),
-            HomeSort::Name => docs.sort_by(|a, b| {
-                let ord = a.title.to_lowercase().cmp(&b.title.to_lowercase());
-                if self.prefs.home_sort_desc {
-                    ord.reverse()
-                } else {
-                    ord
-                }
-            }),
-        }
-
-        let folders: Vec<HomeFolderItem> = if self.home.tab == HomeTab::AllDocs {
-            self.home.snapshot
-                .folders
-                .iter()
-                .filter(|f| query.is_empty() || f.name.to_lowercase().contains(&query))
-                .cloned()
-                .collect()
+        let left_rail = self.render_home_nav_rail(pal, locale, has_active_doc, window, cx);
+        let (content_inner, active_scroll, scroll_id, anim_key, anim_dir): (
+            gpui_kit::Div,
+            &ScrollHandle,
+            &'static str,
+            (&'static str, u64),
+            motion::ViewDirection,
+        ) = if self.home.settings_open {
+            (
+                self.render_settings_content(pal, locale, &card_shadow, window, cx),
+                &self.home.settings_scroll,
+                "home-settings-scroll",
+                ("home-settings-anim", self.home.settings_anim_epoch),
+                self.home.settings_nav_dir,
+            )
         } else {
-            Vec::new()
-        };
+            let base_docs: &[HomeDocItem] = match self.home.tab {
+                HomeTab::AllDocs => &self.home.snapshot.docs,
+                HomeTab::Recent => &self.home.snapshot.recent_docs,
+            };
+            let mut docs: Vec<HomeDocItem> = base_docs
+                .iter()
+                .filter(|d| {
+                    query.is_empty()
+                        || d.title.to_lowercase().contains(&query)
+                        || d.file_name.to_lowercase().contains(&query)
+                        || d.preview_lines
+                            .iter()
+                            .any(|line| line.to_lowercase().contains(&query))
+                        || d.parent_label.to_lowercase().contains(&query)
+                })
+                .cloned()
+                .collect();
+            match self.prefs.home_sort {
+                HomeSort::Modified => docs.sort_by(|a, b| {
+                    let ord = a.modified_secs.cmp(&b.modified_secs);
+                    if self.prefs.home_sort_desc {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                }),
+                HomeSort::Name => docs.sort_by(|a, b| {
+                    let ord = a
+                        .title
+                        .chars()
+                        .flat_map(char::to_lowercase)
+                        .cmp(b.title.chars().flat_map(char::to_lowercase));
+                    if self.prefs.home_sort_desc {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                }),
+            }
 
-        let left_rail = self.render_home_nav_rail(pal, locale, has_active_doc, cx);
-        let (content_inner, active_scroll, scroll_id, anim_key): (gpui_kit::Div, &ScrollHandle, &'static str, (&'static str, u64)) =
-            if self.home.settings_open {
-                (
-                    self.render_settings_content(pal, locale, &card_shadow, window, cx),
-                    &self.home.settings_scroll,
-                    "home-settings-scroll",
-                    ("home-settings-anim", self.home.settings_anim_epoch),
-                )
+            let folders: Vec<HomeFolderItem> = if self.home.tab == HomeTab::AllDocs {
+                self.home.snapshot
+                    .folders
+                    .iter()
+                    .filter(|f| query.is_empty() || f.name.to_lowercase().contains(&query))
+                    .cloned()
+                    .collect()
             } else {
-                (
-                    self.render_home_doc_area(pal, locale, is_zh, &query, &card_shadow, &folders, docs, cx),
-                    &self.home.scroll,
-                    "home-page-scroll",
-                    ("home-tab-anim", self.home.tab_anim_epoch),
-                )
+                Vec::new()
             };
 
-        // 点击顶栏右侧 🔍 或按下 Ctrl+F 时在主页右上角浮出搜索条（设置页不显示）
-        let home_search_overlay = (!self.home.settings_open && (self.home.search_open || !query.is_empty())).then(|| {
-            let bar = theme::floating_panel(cx)
-                .w(px(292.))
-                .h(px(38.))
-                .px(px(10.))
-                .rounded(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                    this.dismiss_on_outside(OverlayKind::HomeSearch, window, cx)
-                }))
-                .child(
-                    Icon::default()
-                        .path("icons/search.svg")
-                        .size(px(14.))
-                        .flex_shrink_0()
-                        .text_color(pal.text_dimmed),
-                )
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(&self.home_search_input)
-                            .small()
-                            .appearance(false)
-                            .bordered(false)
-                            .cleanable(true),
+            (
+                self.render_home_doc_area(pal, locale, is_zh, &query, &card_shadow, &folders, docs, cx),
+                &self.home.scroll,
+                "home-page-scroll",
+                ("home-tab-anim", self.home.tab_anim_epoch),
+                self.home.tab_nav_dir,
+            )
+        };
+
+        // 点击顶栏右侧 🔍 或按下 Ctrl+F 时在主页右上角浮出搜索条（设置页不显示），支持 Presence 进退场
+        let show_home_search = !self.home.settings_open && (self.home.search_open || !query.is_empty());
+        let search_presence =
+            motion::overlay_presence("home-search-presence", show_home_search, window, cx);
+        let home_search_overlay = search_presence.visible().then(|| {
+            let bar = search_presence.apply(
+                theme::floating_panel(cx)
+                    .w(px(292.))
+                    .h(px(38.))
+                    .px(px(10.))
+                    .rounded(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .when(search_presence.open, |d| {
+                        d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                                this.dismiss_on_outside(OverlayKind::HomeSearch, window, cx)
+                            }))
+                    })
+                    .child(
+                        Icon::default()
+                            .path("icons/search.svg")
+                            .size(px(14.))
+                            .flex_shrink_0()
+                            .text_color(pal.text_dimmed),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.home_search_input)
+                                .small()
+                                .appearance(false)
+                                .bordered(false)
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(
+                        Button::new("btn-home-search-close")
+                            .ghost()
+                            .xsmall()
+                            .compact()
+                            .icon(lucide_icon("icons/x.svg"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_home_search(window, cx);
+                            })),
                     ),
-                )
-                .child(
-                    Button::new("btn-home-search-close")
-                        .ghost()
-                        .xsmall()
-                        .compact()
-                        .icon(lucide_icon("icons/x.svg"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_home_search(window, cx);
-                        })),
-                );
-            div()
-                .absolute()
-                .top(px(14.))
-                .right(px(24.))
-                .child(motion::animate_popover(
-                    bar,
-                    ("home-search-bar-anim", self.home.search_anim_epoch),
-                    -6.0,
-                ))
+                motion::PopoverDirection::Down(8.0),
+            );
+            div().absolute().top(px(14.)).right(px(24.)).child(bar)
         });
 
         let right_panel = v_flex()
@@ -189,7 +200,7 @@ impl MarkdownWorkspace {
                             .track_scroll(active_scroll)
                             .size_full()
                             .overflow_y_scroll()
-                            .child(motion::animate_view_enter(content_inner, anim_key)),
+                            .child(motion::animate_view_dir(content_inner, anim_key, anim_dir)),
                     )
                     .vertical_scrollbar(active_scroll),
             )

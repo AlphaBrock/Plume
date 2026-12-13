@@ -410,7 +410,13 @@ impl MarkdownWorkspace {
                 _ => {}
             }
             let drag_source = drag_span.as_ref().is_some_and(|r| r.contains(&idx));
-            let (shift_dx, shift_dy) = self.block_draw_offset(block_id, drag_source);
+            let (shift_dx, mut shift_dy) = self.block_draw_offset(block_id, drag_source);
+            if !presenting
+                && let Some(anim) = &self.enter_line_anim
+                && idx >= anim.from_idx
+            {
+                shift_dy += anim.spring.value();
+            }
             // 浮成卡片的块画在最上层（排版位置不变）
             let lift = self.block_card_lift(block_id);
             let on_top = |el: AnyElement| if lift > 0.0 { deferred(el).with_priority(1).into_any_element() } else { el };
