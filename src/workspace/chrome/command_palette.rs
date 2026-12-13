@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
-    ParentElement, Styled, Window, div, px, rgba,
+    AnyElement, Context, Hsla, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
+    MouseButton, ParentElement, Styled, Window, div, px, rgba,
 };
 use gpui_kit::component::{ActiveTheme, FocusTrapElement, IndexPath, h_flex};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem};
@@ -318,11 +318,9 @@ impl MarkdownWorkspace {
                 .collect(),
         );
 
-        let anim_epoch = self.overlay.next_command_palette_epoch();
         self.overlay.command_palette = Some(CommandPaletteOverlay {
             group_specs,
             action_matrix,
-            anim_epoch,
         });
         let cmd = self.command_state.clone();
         window.defer(cx, move |window, cx| {
@@ -337,9 +335,10 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay.command_palette.take().is_none() {
+        let Some(prev) = self.overlay.command_palette.take() else {
             return;
-        }
+        };
+        self.overlay.exiting_command_palette = Some(prev);
         if restore_focus {
             window.focus(&self.focus_handle, cx);
         }
@@ -349,19 +348,33 @@ impl MarkdownWorkspace {
     /// 渲染以编辑器区域居中定位的命令面板浮层：
     /// 无论侧边栏是否展开或拖动到任意宽度，弹窗均严格相对右侧编辑主面板居中（主页则相对右侧文档区居中）。
     pub(in crate::workspace) fn render_command_palette_overlay(
-        &self,
+        &mut self,
         pal: Palette,
         sidebar_outer_w: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let overlay = self.overlay.command_palette.as_ref()?;
+        let presence = motion::overlay_presence(
+            "cmd-palette-presence",
+            self.overlay.command_palette.is_some(),
+            window,
+            cx,
+        );
+        if !presence.visible() {
+            self.overlay.exiting_command_palette = None;
+            return None;
+        }
+        let overlay = self
+            .overlay
+            .command_palette
+            .as_ref()
+            .or(self.overlay.exiting_command_palette.as_ref())?;
         let locale = Self::locale(cx);
         let dark = theme::is_dark(cx);
         let is_zh = locale == Locale::Chinese;
         let cmd_state = self.command_state.clone();
         let group_specs = overlay.group_specs.clone();
         let action_matrix = overlay.action_matrix.clone();
-        let anim_epoch = overlay.anim_epoch;
         let weak_confirm = cx.entity().downgrade();
         let weak_cancel = cx.entity().downgrade();
 
@@ -453,74 +466,83 @@ impl MarkdownWorkspace {
             palette = palette.group(grp);
         }
 
-        let card = theme::floating_panel(cx)
-            .w(px(540.))
-            .max_w_full()
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(palette);
+        let card = presence.apply(
+            theme::floating_panel(cx)
+                .w(px(540.))
+                .max_w_full()
+                .overflow_hidden()
+                .when(presence.open, |d| {
+                    d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                })
+                .child(palette),
+            motion::PopoverDirection::Down(14.0),
+        );
 
-        let scrim = rgba(if dark { 0x0000004d } else { 0x0f172a1c });
+        let scrim_base = Hsla::from(rgba(if dark { 0x0000004d } else { 0x0f172a1c }));
+        let scrim = scrim_base.opacity(scrim_base.a * presence.scrim_opacity());
         let left_offset = if self.show_home {
             232.0 + theme::GAP
         } else {
             sidebar_outer_w
         };
 
-        Some(
-            div()
-                .id("cmd-palette-backdrop")
-                .track_focus(&self.cmd_palette_focus)
-                .absolute()
-                .top(px(38.))
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .bg(scrim)
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
+        let content = h_flex()
+            .size_full()
+            .px(px(theme::GAP))
+            .pb(px(theme::GAP))
+            .when(left_offset > 0.5, |row| {
+                row.child(div().flex_none().w(px(left_offset)))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .pt(px(64.))
+                    .px(px(16.))
+                    .child(card),
+            );
+
+        let backdrop = div()
+            .id("cmd-palette-backdrop")
+            .absolute()
+            .top(px(38.))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(scrim)
+            .child(content);
+
+        // 退场淡出期间不拦截鼠标/键盘事件，立即归还编辑区交互权
+        if presence.open {
+            Some(
+                backdrop
+                    .track_focus(&self.cmd_palette_focus)
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_command_palette(true, window, cx);
+                        }),
+                    )
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        let key = ev.keystroke.key.as_str();
+                        let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+                        if key == "escape" || (ctrl && key == "p") {
+                            this.close_command_palette(true, window, cx);
+                        }
                         cx.stop_propagation();
-                        this.close_command_palette(true, window, cx);
-                    }),
-                )
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                    let key = ev.keystroke.key.as_str();
-                    let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
-                    if key == "escape" || (ctrl && key == "p") {
-                        this.close_command_palette(true, window, cx);
-                    }
-                    cx.stop_propagation();
-                }))
-                .child(
-                    h_flex()
-                        .size_full()
-                        .px(px(theme::GAP))
-                        .pb(px(theme::GAP))
-                        .when(left_offset > 0.5, |row| {
-                            row.child(div().flex_none().w(px(left_offset)))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .flex()
-                                .justify_center()
-                                .items_start()
-                                .pt(px(64.))
-                                .px(px(16.))
-                                .child(motion::animate_popover(
-                                    card,
-                                    ("cmd-palette-anim", anim_epoch),
-                                    8.0,
-                                )),
-                        ),
-                )
-                .focus_trap("cmd-palette-trap", &self.cmd_palette_focus)
-                .into_any_element(),
-        )
+                    }))
+                    .focus_trap("cmd-palette-trap", &self.cmd_palette_focus)
+                    .into_any_element(),
+            )
+        } else {
+            Some(backdrop.into_any_element())
+        }
     }
 
     pub(in crate::workspace) fn run_palette_action(
@@ -585,7 +607,7 @@ impl MarkdownWorkspace {
             PaletteAction::ToggleTypewriter => {
                 self.prefs.typewriter_mode = !self.prefs.typewriter_mode;
                 storage::save_prefs(&self.prefs);
-                self.ensure_caret_visible();
+                self.ensure_caret_visible(cx);
                 cx.notify();
             }
             PaletteAction::SetPageWidth(w) => self.set_page_width(w, cx),

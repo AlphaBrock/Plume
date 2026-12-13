@@ -7,10 +7,92 @@ use crate::markdown::blocks::Ctn;
 use crate::markdown::richtext::{
     LeafAddr, RichBlock, RichText, clamp_str_boundary, next_word_in_str, prev_word_in_str,
 };
-use crate::workspace::MarkdownWorkspace;
+use crate::ui::motion;
+use crate::workspace::{FlowShiftAnim, MarkdownWorkspace};
 use crate::workspace::types::{EditorViewMode, HARD_BREAK_STR};
 
 impl MarkdownWorkspace {
+    /// 读取某块最近一次实测外高（删块或折叠前采集，供流式上收弹簧估算自然幅度）。
+    pub(in crate::workspace) fn measured_block_height(&self, idx: usize) -> Option<f32> {
+        let id = self.doc.blocks.get(idx)?.id();
+        self.view_cache
+            .measured
+            .borrow()
+            .blocks
+            .get(&id)
+            .map(|m| m.height)
+    }
+
+    /// 触发编辑器行/块新增或展开时的顺滑下移动效：新块与下方被推开的块整体从上方轻柔滑落至终位，
+    /// 连续快速回车时自动平滑叠加残余位移（限幅 -48px），绝不阻断或延迟打字。
+    pub(in crate::workspace) fn trigger_flow_expand(
+        &mut self,
+        from_idx: usize,
+        step_px: Option<f32>,
+        cx: &gpui_kit::App,
+    ) {
+        self.trigger_flow_expand_inner(from_idx, step_px, cx.reduce_motion());
+    }
+
+    pub(in crate::workspace) fn trigger_flow_expand_inner(
+        &mut self,
+        from_idx: usize,
+        step_px: Option<f32>,
+        reduce_motion: bool,
+    ) {
+        if reduce_motion {
+            self.flow_shift_anim = None;
+            return;
+        }
+        let default_step = (self.font_size() * 1.65 * 0.58).clamp(11.0, 22.0);
+        let step = step_px
+            .map(|h| (h * 0.58).clamp(default_step, 46.0))
+            .unwrap_or(default_step);
+        let initial = match &self.flow_shift_anim {
+            Some(prev) if prev.spring.is_moving() => (prev.spring.value() - step).clamp(-48.0, 48.0),
+            _ => -step,
+        };
+        let mut spring = motion::Spring::new(initial, motion::SPRING_LINE_ENTER)
+            .with_rest(motion::PIXEL_REST);
+        spring.animate_to(0.0);
+        self.flow_shift_anim = Some(FlowShiftAnim { from_idx, spring });
+    }
+
+    /// 触发编辑器退格合并、删行/删块或折叠收起时的顺滑上收动效：下方块从原位轻柔上收至新位置，
+    /// 与回车展开形成完全对称的物理手感；连续快速退格自动平滑叠加残余位移（限幅 +48px）。
+    pub(in crate::workspace) fn trigger_flow_collapse(
+        &mut self,
+        from_idx: usize,
+        step_px: Option<f32>,
+        cx: &gpui_kit::App,
+    ) {
+        self.trigger_flow_collapse_inner(from_idx, step_px, cx.reduce_motion());
+    }
+
+    pub(in crate::workspace) fn trigger_flow_collapse_inner(
+        &mut self,
+        from_idx: usize,
+        step_px: Option<f32>,
+        reduce_motion: bool,
+    ) {
+        if reduce_motion {
+            self.flow_shift_anim = None;
+            return;
+        }
+        let default_step = (self.font_size() * 1.65 * 0.58).clamp(11.0, 22.0);
+        let step = step_px
+            .map(|h| (h * 0.58).clamp(default_step, 46.0))
+            .unwrap_or(default_step);
+        let initial = match &self.flow_shift_anim {
+            Some(prev) if prev.spring.is_moving() => (prev.spring.value() + step).clamp(-48.0, 48.0),
+            _ => step,
+        };
+        let mut spring = motion::Spring::new(initial, motion::SPRING_LINE_ENTER)
+            .with_rest(motion::PIXEL_REST);
+        spring.animate_to(0.0);
+        self.flow_shift_anim = Some(FlowShiftAnim { from_idx, spring });
+    }
+
     pub(in crate::workspace) fn handle_wysiwyg_enter(
         &mut self,
         ctrl: bool,
@@ -42,6 +124,7 @@ impl MarkdownWorkspace {
                 Some(r) if r + 1 < row_count => Some(r + 1),
                 Some(_) => {
                     self.doc.table_add_row(block);
+                    self.trigger_flow_expand(block + 1, None, cx);
                     Some(row_count)
                 }
             };
@@ -91,6 +174,7 @@ impl MarkdownWorkspace {
                 let p = self.doc.new_empty_paragraph();
                 let next = self.doc.insert_block_after(idx, p);
                 self.place_caret(LeafAddr::Block(next), Caret::new(0), false);
+                self.trigger_flow_expand(next, None, cx);
             } else {
                 // 代码块里是普通换行；引用和提示块里是硬换行，保存后在别的编辑器里也是换行
                 let line_break = if block.raw_text().is_some() {
@@ -100,6 +184,7 @@ impl MarkdownWorkspace {
                 };
                 let (caret, _) = self.doc.type_in_leaf(addr, range, line_break, false, false);
                 self.place_caret(addr, Caret::new(caret), false);
+                self.trigger_flow_expand(idx + 1, None, cx);
             }
             self.schedule_caret_reveal(window, cx);
             cx.notify();
@@ -109,6 +194,7 @@ impl MarkdownWorkspace {
         if shift {
             let (caret, _) = self.doc.type_in_leaf(addr, range, HARD_BREAK_STR, false, false);
             self.place_caret(addr, Caret::new(caret), false);
+            self.trigger_flow_expand(idx + 1, None, cx);
             self.schedule_caret_reveal(window, cx);
             cx.notify();
             return;
@@ -135,6 +221,7 @@ impl MarkdownWorkspace {
         if range.is_empty() {
             if let Some(next_addr) = self.doc.convert_toc_paragraph_on_enter(idx) {
                 self.place_caret(next_addr, Caret::new(0), false);
+                self.trigger_flow_expand(next_addr.block_index(), None, cx);
                 self.schedule_caret_reveal(window, cx);
                 cx.notify();
                 return;
@@ -149,6 +236,7 @@ impl MarkdownWorkspace {
                     let p = self.doc.new_empty_paragraph();
                     let next = self.doc.insert_block_after(idx, p);
                     self.place_caret(LeafAddr::Block(next), Caret::new(0), false);
+                    self.trigger_flow_expand(next, None, cx);
                     self.schedule_caret_reveal(window, cx);
                     cx.notify();
                     return;
@@ -198,6 +286,7 @@ impl MarkdownWorkspace {
                 _ => false,
             };
         if quote_exit {
+            let old_x = self.block_visual_indent(idx);
             self.doc.push_undo();
             let id = self.doc.blocks[idx].id();
             if matches!(self.doc.blocks[idx], RichBlock::Blockquote { .. }) {
@@ -212,6 +301,8 @@ impl MarkdownWorkspace {
                 }
             }
             self.doc.dirty = true;
+            let new_x = self.block_visual_indent(idx);
+            self.animate_block_horizontal(id, old_x - new_x, cx);
             self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
             self.schedule_caret_reveal(window, cx);
             cx.notify();
@@ -219,11 +310,19 @@ impl MarkdownWorkspace {
         }
 
         // 空列表子内容段落按 Enter（Typora 双回车）：自动升为该层的下一个同级列表项并接续编号
-        if range.is_empty() && self.doc.enter_on_empty_list_continuation(idx) {
-            self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
-            self.schedule_caret_reveal(window, cx);
-            cx.notify();
-            return;
+        if range.is_empty() {
+            let old_x = self.block_visual_indent(idx);
+            let bid = self.doc.blocks.get(idx).map(RichBlock::id);
+            if self.doc.enter_on_empty_list_continuation(idx) {
+                if let Some(id) = bid {
+                    let new_x = self.block_visual_indent(idx);
+                    self.animate_block_horizontal(id, old_x - new_x, cx);
+                }
+                self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
+                self.schedule_caret_reveal(window, cx);
+                cx.notify();
+                return;
+            }
         }
 
         // 空列表项按 Enter：深层的退回上一层接着那层编号，最外层的退出列表回到普通段落并重排后续编号
@@ -231,17 +330,24 @@ impl MarkdownWorkspace {
             && self.doc.blocks.get(idx).is_some_and(|cur| {
                 cur.is_list_item() && cur.rich_text().is_some_and(RichText::is_empty)
             });
-        if is_empty_list
-            && (self.doc.outdent_empty_list_item(idx) || self.doc.exit_empty_top_level_list_item(idx))
-        {
-            self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
-            self.schedule_caret_reveal(window, cx);
-            cx.notify();
-            return;
+        if is_empty_list {
+            let old_x = self.block_visual_indent(idx);
+            let bid = self.doc.blocks.get(idx).map(RichBlock::id);
+            if self.doc.outdent_empty_list_item(idx) || self.doc.exit_empty_top_level_list_item(idx) {
+                if let Some(id) = bid {
+                    let new_x = self.block_visual_indent(idx);
+                    self.animate_block_horizontal(id, old_x - new_x, cx);
+                }
+                self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
+                self.schedule_caret_reveal(window, cx);
+                cx.notify();
+                return;
+            }
         }
 
         let next_idx = self.doc.split_block_on_enter(idx, left_rt, right_rt);
         self.place_caret(LeafAddr::Block(next_idx), Caret::new(0), false);
+        self.trigger_flow_expand(next_idx, None, cx);
         self.schedule_caret_reveal(window, cx);
         cx.notify();
     }
@@ -252,7 +358,17 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prev_blocks = self.doc.blocks.len();
         if self.delete_cross_selection() {
+            let removed = prev_blocks.saturating_sub(self.doc.blocks.len());
+            if removed > 0 {
+                let from_idx = self.current_block_index() + 1;
+                self.trigger_flow_collapse(
+                    from_idx,
+                    Some((removed as f32) * self.font_size() * 1.65),
+                    cx,
+                );
+            }
             self.schedule_caret_reveal(window, cx);
             cx.notify();
             return;
@@ -262,8 +378,22 @@ impl MarkdownWorkspace {
         };
         let range = self.selected_byte_range();
         if !range.is_empty() {
+            let text_before = self.doc.leaf_rendered_text(addr);
+            let s = clamp_str_boundary(&text_before, range.start);
+            let e = clamp_str_boundary(&text_before, range.end);
+            let removed_lines = text_before[s..e]
+                .chars()
+                .filter(|&c| c == '\n' || c == '\r')
+                .count();
             let (pos, _) = self.doc.replace_in_leaf(addr, range, "");
             self.place_caret(addr, Caret::new(pos), false);
+            if removed_lines > 0 {
+                self.trigger_flow_collapse(
+                    addr.block_index() + 1,
+                    Some((removed_lines as f32) * self.font_size() * 1.5),
+                    cx,
+                );
+            }
             self.selected_image = None;
             self.sync_slash_query_after_edit(addr, pos, cx);
             self.sync_fence_menu(addr, pos);
@@ -307,8 +437,16 @@ impl MarkdownWorkspace {
                     }
                 }
             }
+            let ps = clamp_str_boundary(&rendered_before, prev);
+            let pe = clamp_str_boundary(&rendered_before, del_end);
+            let removed_nl = rendered_before[ps..pe]
+                .chars()
+                .any(|c| c == '\n' || c == '\r');
             let (pos, _) = self.doc.type_in_leaf(addr, prev..del_end, "", false, false);
             self.place_caret(addr, Caret::new(pos), false);
+            if removed_nl {
+                self.trigger_flow_collapse(addr.block_index() + 1, None, cx);
+            }
             self.selected_image = None;
             self.sync_slash_query_after_edit(addr, pos, cx);
             self.sync_fence_menu(addr, pos);
@@ -331,8 +469,12 @@ impl MarkdownWorkspace {
             RichBlock::BulletListItem { .. }
             | RichBlock::OrderedListItem { .. }
             | RichBlock::TaskListItem { .. } => {
+                let old_x = self.block_visual_indent(idx);
+                let bid = cur.id();
                 self.sync_doc_cursor();
                 if self.doc.backspace_at_start_of_list_item(idx) {
+                    let new_x = self.block_visual_indent(idx);
+                    self.animate_block_horizontal(bid, old_x - new_x, cx);
                     self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
                     self.schedule_caret_reveal(window, cx);
                     cx.notify();
@@ -341,15 +483,19 @@ impl MarkdownWorkspace {
             RichBlock::Heading { id, content, .. }
             | RichBlock::Blockquote { id, content }
             | RichBlock::Alert { id, content, .. } => {
+                let old_x = self.block_visual_indent(idx);
                 self.sync_doc_cursor();
                 self.doc.push_undo();
                 self.doc.blocks[idx] = RichBlock::Paragraph { id, content };
                 self.doc.dirty = true;
+                let new_x = self.block_visual_indent(idx);
+                self.animate_block_horizontal(id, old_x - new_x, cx);
                 self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
                 self.schedule_caret_reveal(window, cx);
                 cx.notify();
             }
             RichBlock::Paragraph { content, .. } if idx > 0 => {
+                let del_h = self.measured_block_height(idx);
                 if matches!(self.doc.blocks[idx - 1], RichBlock::Toc { .. }) {
                     // 删除目录块下方的空白行时仅移除该空白行，保持上方目录块渲染样式不被降级为 `[TOC]` 源码
                     if content.is_empty() {
@@ -368,6 +514,7 @@ impl MarkdownWorkspace {
                             })
                             .unwrap_or((LeafAddr::Block(fallback_idx), 0));
                         self.place_caret(target.0, Caret::new(target.1), false);
+                        self.trigger_flow_collapse(idx, del_h, cx);
                         self.schedule_caret_reveal(window, cx);
                         cx.notify();
                     }
@@ -375,6 +522,7 @@ impl MarkdownWorkspace {
                     self.sync_doc_cursor();
                     if let Some(join_offset) = self.doc.merge_paragraph_into_prev(idx) {
                         self.place_caret(LeafAddr::Block(idx - 1), Caret::new(join_offset), false);
+                        self.trigger_flow_collapse(idx, del_h, cx);
                         self.schedule_caret_reveal(window, cx);
                         cx.notify();
                     }
@@ -386,11 +534,13 @@ impl MarkdownWorkspace {
                     } else {
                         self.clamp_cursor_after_doc_change();
                     }
+                    self.trigger_flow_collapse(idx, del_h, cx);
                     self.schedule_caret_reveal(window, cx);
                     cx.notify();
                 }
             }
             RichBlock::CodeBlock { code, .. } if code.is_empty() && idx > 0 => {
+                let del_h = self.measured_block_height(idx);
                 self.sync_doc_cursor();
                 self.doc.delete_block(idx);
                 if let Some((target_leaf, end_offset)) = self.prev_editable_leaf_before(idx) {
@@ -398,6 +548,7 @@ impl MarkdownWorkspace {
                 } else {
                     self.clamp_cursor_after_doc_change();
                 }
+                self.trigger_flow_collapse(idx, del_h, cx);
                 self.schedule_caret_reveal(window, cx);
                 cx.notify();
             }
@@ -406,7 +557,16 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn handle_wysiwyg_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_blocks = self.doc.blocks.len();
         if self.delete_cross_selection() {
+            let removed = prev_blocks.saturating_sub(self.doc.blocks.len());
+            if removed > 0 {
+                self.trigger_flow_collapse(
+                    self.current_block_index() + 1,
+                    Some((removed as f32) * self.font_size() * 1.65),
+                    cx,
+                );
+            }
             self.schedule_caret_reveal(window, cx);
             cx.notify();
             return;
@@ -416,8 +576,22 @@ impl MarkdownWorkspace {
         };
         let range = self.selected_byte_range();
         if !range.is_empty() {
+            let text_before = self.doc.leaf_rendered_text(addr);
+            let s = clamp_str_boundary(&text_before, range.start);
+            let e = clamp_str_boundary(&text_before, range.end);
+            let removed_lines = text_before[s..e]
+                .chars()
+                .filter(|&c| c == '\n' || c == '\r')
+                .count();
             let (pos, _) = self.doc.replace_in_leaf(addr, range, "");
             self.place_caret(addr, Caret::new(pos), false);
+            if removed_lines > 0 {
+                self.trigger_flow_collapse(
+                    addr.block_index() + 1,
+                    Some((removed_lines as f32) * self.font_size() * 1.5),
+                    cx,
+                );
+            }
             self.selected_image = None;
             self.schedule_caret_reveal(window, cx);
             cx.notify();
@@ -433,8 +607,13 @@ impl MarkdownWorkspace {
             None
         };
         if let Some(next) = next_opt {
+            let ne = clamp_str_boundary(&text, next);
+            let removed_nl = text[head..ne].chars().any(|c| c == '\n' || c == '\r');
             let (pos, _) = self.doc.type_in_leaf(addr, head..next, "", false, false);
             self.place_caret(addr, Caret::new(pos), false);
+            if removed_nl {
+                self.trigger_flow_collapse(addr.block_index() + 1, None, cx);
+            }
             self.schedule_caret_reveal(window, cx);
             cx.notify();
         } else if let LeafAddr::Block(idx) = addr {
@@ -442,15 +621,19 @@ impl MarkdownWorkspace {
                 && self.doc.blocks[idx].rich_text().is_some()
                 && matches!(self.doc.blocks[idx + 1], RichBlock::Toc { .. })
             {
+                let del_h = self.measured_block_height(idx + 1);
                 self.doc.delete_block(idx + 1);
+                self.trigger_flow_collapse(idx + 1, del_h, cx);
                 self.schedule_caret_reveal(window, cx);
                 cx.notify();
             } else if idx + 1 < self.doc.blocks.len()
                 && self.doc.blocks[idx].rich_text().is_some()
                 && self.doc.blocks[idx + 1].rich_text().is_some()
             {
+                let del_h = self.measured_block_height(idx + 1);
                 self.sync_doc_cursor();
                 if self.doc.merge_next_into_block(idx) {
+                    self.trigger_flow_collapse(idx + 1, del_h, cx);
                     self.schedule_caret_reveal(window, cx);
                     cx.notify();
                 }
@@ -470,7 +653,7 @@ impl MarkdownWorkspace {
         {
             let to = if forward { end } else { start };
             self.place_caret(to.leaf, Caret::new(to.offset), false);
-            self.ensure_caret_visible();
+            self.ensure_caret_visible(cx);
             cx.notify();
             return;
         }
@@ -478,7 +661,7 @@ impl MarkdownWorkspace {
             let r = self.selected_byte_range();
             let target = if forward { r.end } else { r.start };
             self.place_caret(addr, Caret::new(target), false);
-            self.ensure_caret_visible();
+            self.ensure_caret_visible(cx);
             cx.notify();
             return;
         }
@@ -540,7 +723,7 @@ impl MarkdownWorkspace {
         }
         self.overlay.slash_menu = None;
         self.overlay.fence_menu = None;
-        self.ensure_caret_visible();
+        self.ensure_caret_visible(cx);
         cx.notify();
     }
 
@@ -600,7 +783,7 @@ impl MarkdownWorkspace {
                 if !skip_to_neighbor && next_caret != self.cursor_head {
                     drop(geoms);
                     self.place_caret(addr, next_caret, shift);
-                    self.ensure_caret_visible();
+                    self.ensure_caret_visible(cx);
                     cx.notify();
                     return;
                 }
@@ -631,7 +814,7 @@ impl MarkdownWorkspace {
                     };
                     drop(geoms);
                     self.place_caret(next_addr, next_caret, shift);
-                    self.ensure_caret_visible();
+                    self.ensure_caret_visible(cx);
                     cx.notify();
                 }
             }
@@ -639,11 +822,19 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn handle_wysiwyg_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
-        // 跨块选区：选中的列表项一起缩进/取消缩进
+        // 跨块选区：选中的列表项一起缩进/取消缩进（同步触发横向弹簧滑移）
         if let Some((start, end)) = self.cross_selection() {
             let first = start.leaf.block_index();
             let last = end.leaf.block_index();
-            self.doc.indent_list_items(first, last, if shift { -1 } else { 1 });
+            let before: Vec<(usize, u64, f32)> = (first..=last.min(self.doc.blocks.len().saturating_sub(1)))
+                .map(|i| (i, self.doc.blocks[i].id(), self.block_visual_indent(i)))
+                .collect();
+            if self.doc.indent_list_items(first, last, if shift { -1 } else { 1 }) {
+                for (i, id, old_x) in before {
+                    let new_x = self.block_visual_indent(i);
+                    self.animate_block_horizontal(id, old_x - new_x, cx);
+                }
+            }
             cx.notify();
             return;
         }
@@ -660,8 +851,9 @@ impl MarkdownWorkspace {
                     if row == last_row && col + 1 >= headers.len() {
                         let at = rows.len();
                         self.doc.table_add_row(block);
+                        self.trigger_flow_expand(block + 1, None, cx);
                         self.place_caret(LeafAddr::TableCell { block, row: Some(at), col: 0 }, Caret::new(0), false);
-                        self.ensure_caret_visible();
+                        self.ensure_caret_visible(cx);
                         cx.notify();
                         return;
                     }
@@ -675,7 +867,7 @@ impl MarkdownWorkspace {
                     };
                     if let Some((_, next_addr)) = target {
                         self.place_caret(*next_addr, Caret::new(0), false);
-                        self.ensure_caret_visible();
+                        self.ensure_caret_visible(cx);
                         cx.notify();
                     }
                 }
@@ -686,14 +878,22 @@ impl MarkdownWorkspace {
                     | RichBlock::OrderedListItem { .. }
                     | RichBlock::TaskListItem { .. },
                 ) => {
+                    let old_x = self.block_visual_indent(idx);
+                    let id = self.doc.blocks[idx].id();
                     self.sync_doc_cursor();
                     if self.doc.indent_list_items(idx, idx, if shift { -1 } else { 1 }) {
+                        let new_x = self.block_visual_indent(idx);
+                        self.animate_block_horizontal(id, old_x - new_x, cx);
                         cx.notify();
                     }
                 }
                 Some(RichBlock::Paragraph { .. }) => {
+                    let old_x = self.block_visual_indent(idx);
+                    let id = self.doc.blocks[idx].id();
                     self.sync_doc_cursor();
                     if self.doc.indent_paragraph_in_list(idx, if shift { -1 } else { 1 }) {
+                        let new_x = self.block_visual_indent(idx);
+                        self.animate_block_horizontal(id, old_x - new_x, cx);
                         cx.notify();
                     }
                 }
@@ -716,15 +916,28 @@ impl MarkdownWorkspace {
         if let Some((start, end)) = self.cross_selection() {
             let first = start.leaf.block_index();
             let last = end.leaf.block_index();
+            let before: Vec<(usize, u64, f32)> = (first..=last.min(self.doc.blocks.len().saturating_sub(1)))
+                .map(|i| (i, self.doc.blocks[i].id(), self.block_visual_indent(i)))
+                .collect();
             if self.doc.indent_list_items(first, last, delta) {
+                for (i, id, old_x) in before {
+                    let new_x = self.block_visual_indent(i);
+                    self.animate_block_horizontal(id, old_x - new_x, cx);
+                }
                 cx.notify();
             }
             return;
         }
-        if let Some(LeafAddr::Block(idx)) = self.cursor_leaf
-            && self.doc.indent_list_items(idx, idx, delta)
-        {
-            cx.notify();
+        if let Some(LeafAddr::Block(idx)) = self.cursor_leaf {
+            let old_x = self.block_visual_indent(idx);
+            let bid = self.doc.blocks.get(idx).map(RichBlock::id);
+            if self.doc.indent_list_items(idx, idx, delta) {
+                if let Some(id) = bid {
+                    let new_x = self.block_visual_indent(idx);
+                    self.animate_block_horizontal(id, old_x - new_x, cx);
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -755,16 +968,40 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn do_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_len = self.doc.blocks.len();
         self.sync_doc_cursor();
         if let Some(cursor) = self.doc.undo() {
+            let new_len = self.doc.blocks.len();
             self.apply_history_cursor(cursor, window, cx);
+            if self.mode == EditorViewMode::Wysiwyg && new_len != prev_len {
+                let cur_idx = self.current_block_index();
+                let diff = new_len.abs_diff(prev_len) as f32;
+                let step = Some(diff * self.font_size() * 1.65);
+                if new_len > prev_len {
+                    self.trigger_flow_expand(cur_idx, step, cx);
+                } else {
+                    self.trigger_flow_collapse(cur_idx + 1, step, cx);
+                }
+            }
         }
     }
 
     pub(in crate::workspace) fn do_redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_len = self.doc.blocks.len();
         self.sync_doc_cursor();
         if let Some(cursor) = self.doc.redo() {
+            let new_len = self.doc.blocks.len();
             self.apply_history_cursor(cursor, window, cx);
+            if self.mode == EditorViewMode::Wysiwyg && new_len != prev_len {
+                let cur_idx = self.current_block_index();
+                let diff = new_len.abs_diff(prev_len) as f32;
+                let step = Some(diff * self.font_size() * 1.65);
+                if new_len > prev_len {
+                    self.trigger_flow_expand(cur_idx, step, cx);
+                } else {
+                    self.trigger_flow_collapse(cur_idx + 1, step, cx);
+                }
+            }
         }
     }
 

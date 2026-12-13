@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     Anchor, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, anchored, deferred, div, px,
+    ParentElement, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Selectable, Sizable, h_flex, v_flex};
@@ -14,16 +14,38 @@ use crate::markdown::emoji;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::types::{EmojiTarget, OverlayKind};
+use crate::workspace::types::{EmojiPickerState, EmojiTarget, OverlayKind};
 
 impl MarkdownWorkspace {
-    /// Emoji 表情符号选择器（顶部搜索框 + 随机按钮 + 最近 & 7 大分类网格 + 底部 8 图标分类栏）。
+    /// Emoji 表情符号选择器（支持双向进退场与 `reduce_motion`）。
     pub(in crate::workspace) fn render_emoji_picker_overlay(
         &self,
         pal: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let picker = self.overlay.emoji_picker.as_ref()?;
+        let active = self.overlay.emoji_picker.clone();
+        let last_slot =
+            window.use_keyed_state("emoji-picker-last", cx, |_, _| None::<EmojiPickerState>);
+        if let Some(cur) = active.clone() {
+            last_slot.update(cx, |s, _| *s = Some(cur));
+        }
+        let presence = motion::overlay_presence_with(
+            "emoji-picker-presence",
+            active.is_some(),
+            self.overlay.emoji_anim_epoch,
+            motion::SPRING_MENU,
+            window,
+            cx,
+        );
+        if !presence.visible() {
+            if last_slot.read(cx).is_some() {
+                last_slot.update(cx, |s, _| *s = None);
+            }
+            return None;
+        }
+        let picker = active.or_else(|| last_slot.read(cx).clone())?;
+        let interactive = presence.open;
         let emoji_target = picker.target;
         let locale = Self::locale(cx);
         let query = self.emoji_search_input.read(cx).value().trim().to_string();
@@ -291,19 +313,19 @@ impl MarkdownWorkspace {
             .child(grid_box.overflow_y_scrollbar())
             .child(nav_bar);
 
+        let panel = panel.when(interactive, |d| {
+            d.on_mouse_down_out(cx.listener(move |this, _, window, cx| {
+                this.dismiss_on_outside(OverlayKind::Emoji(emoji_target), window, cx)
+            }))
+        });
+
         Some(
             deferred(
                 anchored()
                     .position(picker.anchor)
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(12.))
-                    .child(motion::animate_popover(
-                        panel.on_mouse_down_out(cx.listener(move |this, _, window, cx| {
-                            this.dismiss_on_outside(OverlayKind::Emoji(emoji_target), window, cx)
-                        })),
-                        ("emoji-pop-anim", self.overlay.emoji_anim_epoch),
-                        6.0,
-                    )),
+                    .child(presence.apply(panel, motion::PopoverDirection::Down(6.0))),
             )
             .with_priority(3)
             .into_any_element(),

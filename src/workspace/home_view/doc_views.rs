@@ -18,6 +18,7 @@ use gpui_kit::prelude::*;
 use crate::storage::home::{self, HomeDocItem, HomeFolderItem};
 use crate::storage::sidebar;
 use crate::ui::i18n::Locale;
+use crate::ui::motion;
 use crate::ui::theme::Palette;
 use crate::workspace::chrome::menu::menu_key;
 use crate::workspace::MarkdownWorkspace;
@@ -73,9 +74,13 @@ impl MarkdownWorkspace {
                         .py(px(2.))
                         .rounded(px(6.))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.home.browse_dir = Some(root_path.clone());
-                            this.refresh_home_data(cx);
-                            cx.notify();
+                            if this.home.browse_dir.as_ref() != Some(&root_path) {
+                                this.home.browse_dir = Some(root_path.clone());
+                                this.home.tab_nav_dir = motion::ViewDirection::Right;
+                                this.home.tab_anim_epoch = this.home.tab_anim_epoch.wrapping_add(1);
+                                this.refresh_home_data(cx);
+                                cx.notify();
+                            }
                         })),
                 );
                 for (seg, path) in rel_parts {
@@ -85,9 +90,13 @@ impl MarkdownWorkspace {
                             .py(px(2.))
                             .rounded(px(6.))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.home.browse_dir = Some(path.clone());
-                                this.refresh_home_data(cx);
-                                cx.notify();
+                                if this.home.browse_dir.as_ref() != Some(&path) {
+                                    this.home.browse_dir = Some(path.clone());
+                                    this.home.tab_nav_dir = motion::ViewDirection::Right;
+                                    this.home.tab_anim_epoch = this.home.tab_anim_epoch.wrapping_add(1);
+                                    this.refresh_home_data(cx);
+                                    cx.notify();
+                                }
                             })),
                     );
                 }
@@ -124,83 +133,91 @@ impl MarkdownWorkspace {
             );
 
         // 子文件夹卡片区（含新建的空目录）
+        let tab_epoch = self.home.tab_anim_epoch;
         let folders_section = (!folders.is_empty()).then(|| {
             let mut wrap = div().w_full().flex().flex_wrap().gap(px(12.));
             for (ix, folder) in folders.iter().enumerate() {
                 let target_path = folder.path.clone();
                 let ctx_folder_path = folder.path.clone();
                 let count_label = locale.format("home_doc_count", "count", &folder.doc_count);
-                wrap = wrap.child(
-                    h_flex()
-                        .id(("home-folder", ix))
-                        .w(px(224.))
-                        .items_center()
-                        .gap(px(11.))
-                        .px(px(14.))
-                        .py(px(12.))
-                        .rounded(px(12.))
-                        .bg(pal.card_surface)
-                        .border_1()
-                        .border_color(pal.border)
-                        .shadow(card_shadow.clone())
-                        .cursor_pointer()
-                        .hover(move |s| s.border_color(pal.accent))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.home.browse_dir = Some(target_path.clone());
-                            this.refresh_home_data(cx);
-                            cx.notify();
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                let entries = this.tree_entry_menu(ctx_folder_path.clone(), true, cx);
-                                this.open_context_menu(menu_key("home-folder", ix as u64), ev.position, entries, cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(34.))
-                                .rounded(px(8.))
-                                .bg(pal.accent.opacity(0.11))
-                                .flex_shrink_0()
-                                .child(
-                                    Icon::default()
-                                        .path("icons/folder.svg")
-                                        .size(px(16.))
-                                        .text_color(pal.accent),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.text)
-                                        .child(folder.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(pal.text_dimmed)
-                                        .child(count_label),
-                                ),
-                        )
-                        .child(
-                            Icon::default()
-                                .path("icons/chevron-right.svg")
-                                .size(px(13.))
-                                .flex_shrink_0()
-                                .text_color(pal.text_dimmed),
-                        ),
-                );
+                let folder_card = h_flex()
+                    .id(("home-folder", ix))
+                    .w(px(224.))
+                    .items_center()
+                    .gap(px(11.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .rounded(px(12.))
+                    .bg(pal.card_surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .shadow(card_shadow.clone())
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(pal.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.home.browse_dir = Some(target_path.clone());
+                        this.home.tab_nav_dir = motion::ViewDirection::Left;
+                        this.home.tab_anim_epoch = this.home.tab_anim_epoch.wrapping_add(1);
+                        this.refresh_home_data(cx);
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            let entries = this.tree_entry_menu(ctx_folder_path.clone(), true, cx);
+                            this.open_context_menu(menu_key("home-folder", ix as u64), ev.position, entries, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(34.))
+                            .rounded(px(8.))
+                            .bg(pal.accent.opacity(0.11))
+                            .flex_shrink_0()
+                            .child(
+                                Icon::default()
+                                    .path("icons/folder.svg")
+                                    .size(px(16.))
+                                    .text_color(pal.accent),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(folder.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.text_dimmed)
+                                    .child(count_label),
+                            ),
+                    )
+                    .child(
+                        Icon::default()
+                            .path("icons/chevron-right.svg")
+                            .size(px(13.))
+                            .flex_shrink_0()
+                            .text_color(pal.text_dimmed),
+                    );
+                wrap = wrap.child(motion::stagger_enter(
+                    folder_card,
+                    ("home-folder-in", tab_epoch.wrapping_mul(1000).wrapping_add(ix as u64)),
+                    ix,
+                    8,
+                    8.0,
+                ));
             }
             v_flex()
                 .w_full()
@@ -450,7 +467,13 @@ impl MarkdownWorkspace {
                             this.open_context_menu(menu_key("home-doc", 0), ev.position, entries, cx);
                         }),
                     );
-                grid = grid.child(card);
+                grid = grid.child(motion::stagger_enter(
+                    card,
+                    ("home-doc-card-in", tab_epoch.wrapping_mul(1000).wrapping_add(ix as u64)),
+                    ix,
+                    10,
+                    8.0,
+                ));
             }
             v_flex()
                 .w_full()

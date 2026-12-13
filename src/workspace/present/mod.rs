@@ -60,8 +60,8 @@ const WHEEL_GESTURE_GAP: Duration = Duration::from_millis(250);
 /// 长页页内滚动时一行滚多少像素
 const LINE_PX: f32 = 40.0;
 /// 换页时新一页的内容从这么远（设计单位）滑进来；进放映时内容从下面这么远升上来
-const TURN_SHIFT: f32 = 72.0;
-const ENTER_RISE: f32 = 24.0;
+const TURN_SHIFT: f32 = 96.0;
+const ENTER_RISE: f32 = 28.0;
 /// 进放映后这么久内画布尺寸变了（窗口刚切到全屏），进场动画重新来
 const ENTER_SETTLE: Duration = Duration::from_millis(800);
 
@@ -205,8 +205,10 @@ impl MarkdownWorkspace {
         if self.presenting()
             || self.show_home
             || self.tabs.is_empty()
+            || self.pending_doc_open.is_some()
             || self.image_viewer.is_some()
             || self.whiteboard_editor.is_some()
+            || self.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
         {
             return;
         }
@@ -263,10 +265,10 @@ impl MarkdownWorkspace {
             ink: Ink::default(),
             started: now,
             toolbar: ToolbarState::new(now),
-            turn: Spring::new(0.0, motion::SPRING_MORPH),
+            turn: Spring::new(0.0, motion::SPRING_ENTER),
             turn_dir: 0.0,
             turn_pending: true,
-            progress: Spring::new(0.0, motion::SPRING_PANEL),
+            progress: Spring::new(0.0, motion::SPRING_ENTER),
         });
         self.schedule_toolbar_refresh(INTRO_REVEAL + TIMER_SLOP, cx);
         cx.notify();
@@ -335,6 +337,7 @@ impl MarkdownWorkspace {
                 p.toolbar.hovered = false;
             }
             p.toolbar.sync_target(Instant::now(), p.ink.busy(), reduce);
+            p.toolbar.reveal.on_frame_render();
             if p.toolbar.reveal.is_moving() {
                 window.request_animation_frame();
             }
@@ -649,8 +652,10 @@ impl MarkdownWorkspace {
                 locale.text("present_scroll_more_hint")
             }
         });
+        let scroll_hint_presence =
+            motion::overlay_presence("present-scroll-hint-presence", scroll_hint.is_some(), window, cx);
 
-        // 进场、换页的弹簧：这一页排好了才开始弹
+        // 进场、换页的弹簧：这一页排好了才开始弹（统一使用灵动果冻 SPRING_ENTER）
         let reduce = cx.reduce_motion();
         let p = self.presentation.as_mut()?;
         if settled && p.turn_pending {
@@ -658,27 +663,28 @@ impl MarkdownWorkspace {
             if reduce {
                 p.turn.jump(1.0);
             } else {
-                let feel = if p.turn_dir == 0.0 { motion::SPRING_MORPH } else { motion::SPRING_ENTER };
                 p.turn.jump(0.0);
-                p.turn.animate_to_with(1.0, feel);
+                p.turn.animate_to_with(1.0, motion::SPRING_ENTER);
             }
         }
         if (p.progress.target() - progress).abs() > f32::EPSILON {
             if reduce || p.progress.target() == 0.0 {
                 p.progress.jump(progress);
             } else {
-                p.progress.animate_to_with(progress, motion::SPRING_PANEL);
+                p.progress.animate_to_with(progress, motion::SPRING_ENTER);
             }
         }
+        p.turn.on_frame_render();
+        p.progress.on_frame_render();
         if p.turn.is_moving() || p.progress.is_moving() {
             window.request_animation_frame();
         }
         let turn = if settled && !p.turn_pending { p.turn.value() } else { 0.0 };
         let (turn_dir, progress_now) = (p.turn_dir, p.progress.value().clamp(0.0, 1.0));
-        // 内容的位移和不透明度；弹簧略冲过头时位移会反向一点再回来，不透明度封顶 1
+        // 内容的亚像素 GPU 位移与清脆不透明度曲线：前 42% 行程内迅速达到清晰，后段保留灵动果冻回弹
         let shift_x = turn_dir * (1.0 - turn) * TURN_SHIFT * scale;
         let shift_y = if turn_dir == 0.0 { (1.0 - turn) * ENTER_RISE * scale } else { 0.0 };
-        let content_opacity = turn.clamp(0.0, 1.0);
+        let content_opacity = (turn / 0.42).clamp(0.0, 1.0);
         // 进放映时整页从黑场淡入
         let page_opacity = if turn_dir == 0.0 { content_opacity } else { 1.0 };
 
@@ -697,8 +703,13 @@ impl MarkdownWorkspace {
             .bottom_0()
             .h(px((2.5 * scale).clamp(2.0, 3.5).round()))
             .w(px(layout.canvas_w * progress_now))
-            .bg(pal.accent.opacity(0.6));
+            .bg(pal.accent.opacity(0.65));
 
+        let page_dir = if turn_dir < 0.0 {
+            motion::PopoverDirection::Down(6.0)
+        } else {
+            motion::PopoverDirection::Up(6.0)
+        };
         let page_counter = div()
             .absolute()
             .right(px(edge_x))
@@ -708,47 +719,58 @@ impl MarkdownWorkspace {
             .items_center()
             .text_size(page_text_size)
             .text_color(pal.text_dimmed.opacity(0.72))
-            .child(format!("{} / {}", current + 1, count));
+            .child(motion::animate_popover_dir(
+                div().child(format!("{} / {}", current + 1, count)),
+                ("present-page-num", current),
+                page_dir,
+            ));
 
-        let scroll_hint_pill = scroll_hint.map(|hint| {
-            h_flex()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom(px(edge_y))
-                .h(px(BAR_H))
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .h(px(28.))
-                        .px(px(12.))
-                        .rounded_full()
-                        .bg(pal.card_surface.opacity(0.90))
-                        .border_1()
-                        .border_color(pal.panel_border)
-                        .shadow(theme::card_shadow(cx))
-                        .flex()
-                        .items_center()
-                        .text_size(px(12.))
-                        .text_color(pal.text_muted)
-                        .child(hint),
-                )
-        });
+        let scroll_hint_pill = scroll_hint_presence
+            .visible()
+            .then(|| scroll_hint.unwrap_or(locale.text("present_scroll_more_hint")))
+            .map(|hint| {
+                h_flex()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(edge_y))
+                    .h(px(BAR_H))
+                    .items_center()
+                    .justify_center()
+                    .child(scroll_hint_presence.apply(
+                        div()
+                            .h(px(28.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .bg(pal.card_surface.opacity(0.90))
+                            .border_1()
+                            .border_color(pal.panel_border)
+                            .shadow(theme::card_shadow(cx))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.))
+                            .text_color(pal.text_muted)
+                            .child(hint),
+                        motion::PopoverDirection::Up(5.0),
+                    ))
+            });
 
-        // 内容（和这一页的笔迹）铺满整屏并一起滑进来；纸面与页码不动，换页时不会闪黑
-        let content = div()
-            .relative()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .left(px(shift_x))
-            .top(px(shift_y))
-            .opacity(content_opacity)
-            .child(doc)
-            .children(ink);
+        // 内容（和这一页的笔迹）铺满整屏并经亚像素 GPU 偏移滑入（零 Taffy 重排，杜绝切页掉帧/阶梯感）；
+        // 纸面与页码不动，换页时不会闪黑
+        let content = motion::offset(
+            shift_x,
+            shift_y,
+            div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .opacity(content_opacity)
+                .child(doc)
+                .children(ink),
+        );
         let slide = div()
             .relative()
             .size_full()
@@ -789,7 +811,7 @@ impl MarkdownWorkspace {
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_present_mouse_move(ev, cx)));
 
         let floating_toolbar =
-            self.render_floating_toolbar(pal, layout, tool, &focus, scroll_hint.is_some(), cx);
+            self.render_floating_toolbar(pal, layout, scroll_hint.is_some(), window, cx);
 
         Some(
             div()

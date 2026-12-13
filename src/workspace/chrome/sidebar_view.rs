@@ -150,9 +150,14 @@ impl MarkdownWorkspace {
                             ),
                     ),
             )
-            .child(motion::animate_view_enter(
+            .child(motion::animate_view_dir(
                 div().flex_1().min_h_0().w_full().flex().flex_col().child(body),
                 ("sidebar-tab-anim", self.sidebar_tab_anim_epoch),
+                if self.sidebar_tab == SidebarTab::Files {
+                    motion::ViewDirection::Left
+                } else {
+                    motion::ViewDirection::Right
+                },
             ))
     }
 
@@ -231,17 +236,59 @@ impl MarkdownWorkspace {
                     .collect(),
             );
             // 编辑器滚到另一个章节时，让大纲里对应的标题平滑滚到中间（已在可见范围内就不动）
+            let active_row_pos = active_section_block
+                .and_then(|b| rows.iter().position(|(idx, _, _)| *idx == b));
             if self.outline_followed.get() != active_section_block {
                 self.outline_followed.set(active_section_block);
-                if let Some(pos) = active_section_block
-                    .and_then(|b| rows.iter().position(|(idx, _, _)| *idx == b))
-                {
+                if let Some(pos) = active_row_pos {
                     self.follow_outline_row(pos, rows.len(), window);
                 }
             }
             self.tick_outline_scroll(window);
+            // 大纲 Scroll-Spy 滑动高亮指示竖条：按内容坐标系弹簧跟随活跃章节，手动滚动大纲时零延迟锁定
+            let (outline_row_h, outline_scroll_y) = {
+                let state = self.outline_scroll.0.borrow();
+                let content_h = state
+                    .last_item_size
+                    .map(|s| f32::from(s.contents.height))
+                    .unwrap_or(0.0);
+                let row_h = if !rows.is_empty() {
+                    content_h / rows.len() as f32
+                } else {
+                    0.0
+                };
+                (row_h, f32::from(state.base_handle.offset().y))
+            };
+            let has_gliding_spy = outline_row_h > 1.0 && active_row_pos.is_some();
+            let spy_bar = (outline_row_h > 1.0).then(|| {
+                let target_y = active_row_pos.map_or(0.0, |p| 8.0 + p as f32 * outline_row_h);
+                let anim_y = motion::spring_px("outline-spy-y", target_y, motion::LENS_SPRING, window, cx);
+                let alpha = motion::spring_px(
+                    "outline-spy-alpha",
+                    if active_row_pos.is_some() { 1.0 } else { 0.0 },
+                    if active_row_pos.is_some() {
+                        motion::REVEAL_OPEN_SPRING
+                    } else {
+                        motion::REVEAL_CLOSE_SPRING
+                    },
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
+                let bar_h = (outline_row_h - 12.0).clamp(14.0, 22.0);
+                let screen_y = anim_y + outline_scroll_y + (outline_row_h - 2.0 - bar_h) * 0.5;
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .top(px(screen_y))
+                    .w(px(3.))
+                    .h(px(bar_h))
+                    .rounded_full()
+                    .bg(pal.accent)
+                    .opacity(alpha)
+            });
             let weak = cx.entity().downgrade();
-            uniform_list("outline-list", rows.len(), move |range, _window, _cx| {
+            let ul = uniform_list("outline-list", rows.len(), move |range, _window, _cx| {
                 range
                     .map(|ix| {
                         let (target_idx, level, title) = &rows[ix];
@@ -254,7 +301,7 @@ impl MarkdownWorkspace {
                                 .id(("outline-item", target_idx))
                                 .items_center()
                                 .gap(px(6.))
-                                .pl(px(8. + indent))
+                                .pl(px(10. + indent))
                                 .pr(px(8.))
                                 .py(px(6.))
                                 .rounded(px(7.))
@@ -273,7 +320,9 @@ impl MarkdownWorkspace {
                                     pal.text_muted
                                 })
                                 .when(is_active, |d| {
-                                    d.bg(pal.active_bg).border_l_2().border_color(pal.accent)
+                                    d.bg(pal.active_bg).when(!has_gliding_spy, |d| {
+                                        d.border_l_2().border_color(pal.accent)
+                                    })
                                 })
                                 .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
                                 .on_click(move |_, window, cx| {
@@ -288,8 +337,14 @@ impl MarkdownWorkspace {
             })
             .track_scroll(&self.outline_scroll)
             .size_full()
-            .p(px(8.))
-            .into_any_element()
+            .p(px(8.));
+            div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .child(ul)
+                .children(spy_bar)
+                .into_any_element()
         };
 
         // 侧边栏筛选框：实心不透明圆角框 + 精细 1px 描边 + 居中弱化搜索图标

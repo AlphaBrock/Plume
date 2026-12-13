@@ -16,6 +16,7 @@ use gpui_kit::component::input::Position;
 use crate::markdown::lang;
 use crate::markdown::richtext::{DocPos, LeafAddr, RichBlock, RichDoc, clamp_str_boundary};
 use crate::markdown::style as plugins_md;
+use crate::ui::motion;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{EditorViewMode, FenceMenuState, TableEdit, estimate_block_height};
 
@@ -23,6 +24,7 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn reset_caret_blink(&mut self) {
         self.caret_blink_on = true;
         self.caret_blink_epoch = self.caret_blink_epoch.wrapping_add(1);
+        self.caret_motion.borrow_mut().snap_full_brightness();
     }
 
     /// 光标所在叶子里被选中的字节范围。跨块选区时只是光标这一端所在叶子的那部分。
@@ -248,6 +250,13 @@ impl MarkdownWorkspace {
         ) {
             self.scroll_handle
                 .set_offset(point(cur_off.x, px(-next_scroll_top)));
+        } else if old_h - collapsed_h > 6.0 {
+            // 收起的 HTML / 公式块位于视口内且未补偿向上滚动：下方文档顺滑上收，与展开动效首尾呼应
+            self.trigger_flow_collapse_inner(
+                old_idx + 1,
+                Some(old_h - collapsed_h),
+                self.last_reduce_motion,
+            );
         }
     }
 
@@ -312,6 +321,7 @@ impl MarkdownWorkspace {
                     (_, Some(r)) => r + 1,
                 };
                 self.doc.table_insert_row(block, at);
+                self.trigger_flow_expand_inner(block + 1, None, self.last_reduce_motion);
                 (Some(at), col)
             }
             // 在当前列左边/右边插一列，光标跟到新列
@@ -326,6 +336,7 @@ impl MarkdownWorkspace {
                 if !self.doc.table_remove_row(block, r) {
                     return;
                 }
+                self.trigger_flow_collapse_inner(block + 1, None, self.last_reduce_motion);
                 (row.map(|_| r.min(rows - 2)), col)
             }
             TableEdit::RemoveCol => {
@@ -711,6 +722,12 @@ impl MarkdownWorkspace {
         } else {
             self.mode = next;
         }
+        self.editor_view_anim_epoch = self.editor_view_anim_epoch.wrapping_add(1);
+        self.editor_view_anim_dir = if next == EditorViewMode::SourceCode {
+            motion::ViewDirection::Left
+        } else {
+            motion::ViewDirection::Right
+        };
         self.refresh_search(cx);
         cx.notify();
     }

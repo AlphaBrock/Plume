@@ -11,17 +11,56 @@ use std::rc::Rc;
 use gpui_kit::base::text::editor_host::{Caret, LeafGeometry, collect_leaf_geometry};
 use gpui_kit::{
     AnyElement, App, Bounds, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point, Window, fill,
-    px, size,
+    FocusHandle, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point, ScrollHandle,
+    Window, fill, px, size,
 };
 
 use crate::markdown::TableAlign;
 use crate::markdown::style::{TABLE_CELL_PAD_X, TABLE_CELL_PAD_Y};
 use crate::markdown::richtext::LeafAddr;
+use crate::ui::motion;
 
 pub type LeafGeometries = Rc<RefCell<HashMap<u64, LeafGeometry>>>;
 /// 画完正文之后、画光标之前调用的附加绘制（表格行列把手等），拿到的是本帧刚量好的叶子几何
 pub type SurfaceOverlay = Box<dyn FnOnce(&HashMap<u64, LeafGeometry>, &mut Window, &mut App)>;
+
+/// 编辑区光标的亚像素滑行与柔和呼吸状态（内容坐标系存储：滚动页面时零滞后紧贴正文）。
+pub struct CaretMotion {
+    x: Option<motion::Spring>,
+    y: Option<motion::Spring>,
+    h: Option<motion::Spring>,
+    alpha: motion::Spring,
+    last_blink_on: bool,
+    last_tab_id: u64,
+}
+
+impl Default for CaretMotion {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            h: None,
+            alpha: motion::Spring::new(1.0, motion::SPRING_BLINK),
+            last_blink_on: true,
+            last_tab_id: 0,
+        }
+    }
+}
+
+impl CaretMotion {
+    pub fn reset(&mut self) {
+        self.x = None;
+        self.y = None;
+        self.h = None;
+        self.alpha.jump(1.0);
+        self.last_blink_on = true;
+    }
+
+    pub fn snap_full_brightness(&mut self) {
+        self.alpha.jump(1.0);
+        self.last_blink_on = true;
+    }
+}
 
 pub struct WysiwygSurface<V: EntityInputHandler + 'static> {
     child: Option<AnyElement>,
@@ -32,6 +71,10 @@ pub struct WysiwygSurface<V: EntityInputHandler + 'static> {
     caret: Option<(u64, Caret)>,
     caret_color: Hsla,
     caret_visible: bool,
+    caret_blink_on: bool,
+    caret_motion: Option<Rc<RefCell<CaretMotion>>>,
+    scroll_handle: Option<ScrollHandle>,
+    caret_tab_id: u64,
     overlay: Option<SurfaceOverlay>,
 }
 
@@ -56,8 +99,26 @@ impl<V: EntityInputHandler + 'static> WysiwygSurface<V> {
             caret,
             caret_color,
             caret_visible,
+            caret_blink_on: true,
+            caret_motion: None,
+            scroll_handle: None,
+            caret_tab_id: 0,
             overlay: None,
         }
+    }
+
+    pub fn smooth_caret(
+        mut self,
+        motion: Rc<RefCell<CaretMotion>>,
+        scroll_handle: ScrollHandle,
+        blink_on: bool,
+        tab_id: u64,
+    ) -> Self {
+        self.caret_motion = Some(motion);
+        self.scroll_handle = Some(scroll_handle);
+        self.caret_blink_on = blink_on;
+        self.caret_tab_id = tab_id;
+        self
     }
 
     pub fn overlay(mut self, overlay: Option<SurfaceOverlay>) -> Self {
@@ -135,11 +196,115 @@ impl<V: EntityInputHandler + 'static> Element for WysiwygSurface<V> {
                 let line_h = geom.line_height().max(px(16.0));
                 let caret_h = geom.caret_height().max(px(14.0)).min(line_h);
                 let y_pad = ((line_h - caret_h) * 0.5).max(px(0.0));
-                let caret_bounds = Bounds::new(
-                    Point::new(pos.x, pos.y + y_pad),
-                    size(px(2.0), caret_h),
-                );
-                window.paint_quad(fill(caret_bounds, self.caret_color));
+                let target_win_x = f32::from(pos.x);
+                let target_win_y = f32::from(pos.y + y_pad);
+                let target_h = f32::from(caret_h);
+
+                if let (Some(motion_rc), Some(scroll)) = (&self.caret_motion, &self.scroll_handle) {
+                    let sb = scroll.bounds();
+                    let off = scroll.offset();
+                    let origin_x = f32::from(sb.origin.x + off.x);
+                    let origin_y = f32::from(sb.origin.y + off.y);
+                    let view_h = f32::from(sb.size.height).max(400.0);
+                    let tx = target_win_x - origin_x;
+                    let ty = target_win_y - origin_y;
+                    let reduce = cx.reduce_motion();
+
+                    let mut m = motion_rc.borrow_mut();
+                    if m.last_tab_id != self.caret_tab_id {
+                        m.reset();
+                        m.last_tab_id = self.caret_tab_id;
+                    }
+                    if self.caret_blink_on != m.last_blink_on {
+                        m.last_blink_on = self.caret_blink_on;
+                        if reduce {
+                            m.alpha.jump(if self.caret_blink_on { 1.0 } else { 0.0 });
+                        } else {
+                            m.alpha.animate_to_with(
+                                if self.caret_blink_on { 1.0 } else { 0.06 },
+                                motion::SPRING_BLINK,
+                            );
+                        }
+                    }
+
+                    let far_jump = match (&m.x, &m.y) {
+                        (Some(sx), Some(sy)) => {
+                            reduce
+                                || (ty - sy.value()).abs() > view_h * 0.45
+                                || (tx - sx.value()).abs() > 800.0
+                        }
+                        _ => true,
+                    };
+                    if far_jump {
+                        m.x = Some(
+                            motion::Spring::new(tx, motion::SPRING_CARET)
+                                .with_rest(motion::PIXEL_REST),
+                        );
+                        m.y = Some(
+                            motion::Spring::new(ty, motion::SPRING_CARET)
+                                .with_rest(motion::PIXEL_REST),
+                        );
+                        m.h = Some(
+                            motion::Spring::new(target_h, motion::SPRING_CARET)
+                                .with_rest(motion::PIXEL_REST),
+                        );
+                    } else {
+                        if let Some(sx) = m.x.as_mut()
+                            && (sx.target() - tx).abs() > 0.25
+                        {
+                            sx.animate_to_with(tx, motion::SPRING_CARET);
+                        }
+                        if let Some(sy) = m.y.as_mut()
+                            && (sy.target() - ty).abs() > 0.25
+                        {
+                            sy.animate_to_with(ty, motion::SPRING_CARET);
+                        }
+                        if let Some(sh) = m.h.as_mut()
+                            && (sh.target() - target_h).abs() > 0.25
+                        {
+                            sh.animate_to_with(target_h, motion::SPRING_CARET);
+                        }
+                    }
+
+                    if let Some(sx) = m.x.as_mut() {
+                        sx.on_frame_render();
+                    }
+                    if let Some(sy) = m.y.as_mut() {
+                        sy.on_frame_render();
+                    }
+                    if let Some(sh) = m.h.as_mut() {
+                        sh.on_frame_render();
+                    }
+                    m.alpha.on_frame_render();
+                    let (cx_pos, cy_pos, ch_val) = match (&m.x, &m.y, &m.h) {
+                        (Some(sx), Some(sy), Some(sh)) => (sx.value(), sy.value(), sh.value()),
+                        _ => (tx, ty, target_h),
+                    };
+                    let alpha = m.alpha.value().clamp(0.0, 1.0);
+                    let moving = m.x.as_ref().is_some_and(|s| s.is_moving())
+                        || m.y.as_ref().is_some_and(|s| s.is_moving())
+                        || m.h.as_ref().is_some_and(|s| s.is_moving())
+                        || m.alpha.is_moving();
+                    if moving {
+                        window.request_animation_frame();
+                    }
+                    if alpha > 0.01 {
+                        let caret_bounds = Bounds::new(
+                            Point::new(px(cx_pos + origin_x), px(cy_pos + origin_y)),
+                            size(px(2.0), px(ch_val.max(12.0))),
+                        );
+                        window.paint_quad(
+                            fill(caret_bounds, self.caret_color.opacity(alpha))
+                                .corner_radii(px(1.0)),
+                        );
+                    }
+                } else if self.caret_blink_on {
+                    let caret_bounds = Bounds::new(
+                        Point::new(pos.x, pos.y + y_pad),
+                        size(px(2.0), caret_h),
+                    );
+                    window.paint_quad(fill(caret_bounds, self.caret_color).corner_radii(px(1.0)));
+                }
             }
         }
     }

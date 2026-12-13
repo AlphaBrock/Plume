@@ -2,8 +2,8 @@
 
 use gpui_kit::{
     Anchor, AnyElement, Context, FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, anchored, deferred, div, img,
-    point, px, rgb, transparent_black,
+    MouseButton, ParentElement, Pixels, Point, StatefulInteractiveElement, Styled, Window,
+    anchored, deferred, div, img, point, px, rgb, transparent_black,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
@@ -19,8 +19,8 @@ use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{
-    InsertEdge, OverlayKind, SLASH_COMMON_INDICES, SLASH_GRID_COLS, SLASH_GRID_INDICES, SLASH_SPECS,
-    SlashKind, SlashSub,
+    FenceMenuState, InsertEdge, OverlayKind, SLASH_COMMON_INDICES, SLASH_GRID_COLS,
+    SLASH_GRID_INDICES, SLASH_SPECS, SlashKind, SlashMenuState, SlashSub,
 };
 
 impl MarkdownWorkspace {
@@ -165,8 +165,12 @@ impl MarkdownWorkspace {
                 .child(div().truncate().child(locale.text("slash_callout_emoji"))),
         );
 
-        motion::animate_popover(panel, ("callout-sub-anim", self.overlay.submenu_anim_key()), 4.0)
-            .into_any_element()
+        motion::animate_menu_dir(
+            panel,
+            ("callout-sub-anim", self.overlay.submenu_anim_key()),
+            motion::PopoverDirection::Right(8.0),
+        )
+        .into_any_element()
     }
 
     /// 复用 6×6 可视化表格行列选择器子菜单，支持悬停预览并一键插入或进入自定义弹窗。
@@ -296,23 +300,60 @@ impl MarkdownWorkspace {
                     })),
             );
 
-        motion::animate_popover(panel, ("tbl-sub-anim", self.overlay.submenu_anim_key()), 4.0)
-            .into_any_element()
+        motion::animate_menu_dir(
+            panel,
+            ("tbl-sub-anim", self.overlay.submenu_anim_key()),
+            motion::PopoverDirection::Right(8.0),
+        )
+        .into_any_element()
     }
 
-    /// 渲染 `/` 斜杠快速插入浮层（2×6 基础图标网格 + 完整彩色常用列表 + 表格尺寸网格 & 高亮块统一子菜单）。
-    pub(in crate::workspace) fn render_slash_overlay(&self, pal: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let slash = self.overlay.slash_menu.as_ref()?;
-        let key = self.doc.leaf_key_for(slash.addr)?;
-        let (pos, lh) = {
-            let geoms = self.view_cache.geometries.borrow();
-            let geom = geoms.get(&key)?;
-            let offset = slash.trigger_offset.unwrap_or(0);
-            (geom.position_for_index(offset), geom.line_height().max(px(20.)))
-        };
+    /// 渲染 `/` 斜杠快速插入浮层（2×6 基础图标网格 + 完整彩色常用列表 + 键盘滑动光带 + 双向进退场）。
+    pub(in crate::workspace) fn render_slash_overlay(
+        &self,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let active: Option<(Point<Pixels>, SlashMenuState)> =
+            self.overlay.slash_menu.as_ref().and_then(|slash| {
+                let key = self.doc.leaf_key_for(slash.addr)?;
+                let (pos, lh) = {
+                    let geoms = self.view_cache.geometries.borrow();
+                    let geom = geoms.get(&key)?;
+                    let offset = slash.trigger_offset.unwrap_or(0);
+                    (geom.position_for_index(offset), geom.line_height().max(px(20.)))
+                };
+                Some((point(pos.x, pos.y + lh + px(4.)), slash.clone()))
+            });
+
+        let last_slot = window.use_keyed_state(
+            "slash-menu-last",
+            cx,
+            |_, _| None::<(Point<Pixels>, SlashMenuState)>,
+        );
+        if let Some(cur) = active.clone() {
+            last_slot.update(cx, |s, _| *s = Some(cur));
+        }
+        let presence = motion::overlay_presence_with(
+            "slash-menu-presence",
+            active.is_some(),
+            self.overlay.slash_anim_epoch,
+            motion::SPRING_MENU,
+            window,
+            cx,
+        );
+        if !presence.visible() {
+            if last_slot.read(cx).is_some() {
+                last_slot.update(cx, |s, _| *s = None);
+            }
+            return None;
+        }
+        let (anchor_pos, slash) = active.or_else(|| last_slot.read(cx).clone())?;
+        let interactive = presence.open;
         let locale = Self::locale(cx);
         let is_empty_query = slash.query.trim().is_empty();
-        let matches = self.filtered_slash_indices(locale);
+        let matches = Self::filter_slash_indices_for(&slash.query, locale);
 
         let mut list = v_flex()
             .id("slash-menu-list")
@@ -322,7 +363,7 @@ impl MarkdownWorkspace {
             .gap(px(2.));
 
         if is_empty_query {
-            // 顶部区块：基础（2 行 × 6 列紧凑图标网格）
+            // 顶部区块：基础（2 行 × 6 列紧凑图标网格 + 2D 弹簧滑动选框）
             list = list.child(
                 div()
                     .px(px(4.))
@@ -332,7 +373,28 @@ impl MarkdownWorkspace {
                     .text_color(pal.text_dimmed)
                     .child(locale.text("slash_group_basic")),
             );
-            let mut grid = v_flex().gap(px(4.)).pb(px(4.));
+            let in_grid = slash.selected < SLASH_GRID_INDICES.len();
+            let mut grid = v_flex().relative().gap(px(4.)).pb(px(4.));
+            if in_grid {
+                let gx = (slash.selected % SLASH_GRID_COLS) as f32 * 42.0;
+                let gy = (slash.selected / SLASH_GRID_COLS) as f32 * 38.0;
+                let lens_x = motion::spring_px("slash-grid-lens-x", gx, motion::LENS_SPRING, window, cx);
+                let lens_y = motion::spring_px("slash-grid-lens-y", gy, motion::LENS_SPRING, window, cx);
+                grid = grid.child(motion::offset(
+                    lens_x,
+                    lens_y,
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(38.))
+                        .h(px(34.))
+                        .rounded(px(7.))
+                        .bg(pal.muted_surface)
+                        .border_1()
+                        .border_color(pal.border),
+                ));
+            }
             for (row_i, chunk) in SLASH_GRID_INDICES.chunks(SLASH_GRID_COLS).enumerate() {
                 let mut row = h_flex().items_center().gap(px(4.));
                 for (col_i, &spec_idx) in chunk.iter().enumerate() {
@@ -370,26 +432,25 @@ impl MarkdownWorkspace {
                             .h(px(34.))
                             .rounded(px(7.))
                             .cursor_pointer()
-                            .when(is_sel, |d| {
-                                d.bg(pal.muted_surface).border_1().border_color(pal.border)
-                            })
-                            .hover(move |s| s.bg(pal.hover_bg))
+                            .when(!is_sel, |d| d.hover(move |s| s.bg(pal.hover_bg)))
                             .tooltip(move |window, cx| {
                                 gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
                             })
-                            .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
-                                if *hovering
-                                    && let Some(sm) = &mut this.overlay.slash_menu
-                                    && sm.sub.is_some()
-                                {
-                                    sm.sub = None;
-                                    cx.notify();
-                                }
-                            }))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.execute_slash_kind(kind, window, cx);
-                            }))
+                            .when(interactive, |d| {
+                                d.on_hover(cx.listener(|this, hovering: &bool, _, cx| {
+                                    if *hovering
+                                        && let Some(sm) = &mut this.overlay.slash_menu
+                                        && sm.sub.is_some()
+                                    {
+                                        sm.sub = None;
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.execute_slash_kind(kind, window, cx);
+                                }))
+                            })
                             .child(cell_icon),
                     );
                 }
@@ -409,6 +470,30 @@ impl MarkdownWorkspace {
                         .child(locale.text("slash_group_common")),
                 );
 
+            let mut common_box = v_flex().relative().w_full().gap(px(2.));
+            if slash.selected >= SLASH_GRID_INDICES.len() && !SLASH_COMMON_INDICES.is_empty() {
+                let row_ix = (slash.selected - SLASH_GRID_INDICES.len())
+                    .min(SLASH_COMMON_INDICES.len() - 1);
+                let lens_y = motion::spring_px(
+                    "slash-common-lens-y",
+                    row_ix as f32 * 36.0,
+                    motion::LENS_SPRING,
+                    window,
+                    cx,
+                );
+                common_box = common_box.child(motion::offset(
+                    0.0,
+                    lens_y,
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(34.))
+                        .rounded(px(6.))
+                        .bg(pal.muted_surface),
+                ));
+            }
             for (row_ix, &spec_idx) in SLASH_COMMON_INDICES.iter().enumerate() {
                 let flat_ix = SLASH_GRID_INDICES.len() + row_ix;
                 let spec = &SLASH_SPECS[spec_idx];
@@ -421,40 +506,42 @@ impl MarkdownWorkspace {
                     _ => None,
                 };
                 let is_sub_open = sub_kind.is_some() && slash.sub == sub_kind;
-                list = list.child(
+                common_box = common_box.child(
                     h_flex()
                         .id(("slash-common", row_ix))
+                        .h(px(34.))
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
                         .px(px(8.))
-                        .py(px(7.))
                         .rounded(px(6.))
                         .cursor_pointer()
                         .text_size(px(13.))
                         .text_color(pal.text)
-                        .when(is_sel || is_sub_open, |d| d.bg(pal.muted_surface))
-                        .hover(move |s| s.bg(pal.hover_bg))
-                        .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                            if *hovering
-                                && let Some(sm) = &mut this.overlay.slash_menu
-                                && sm.sub != sub_kind
-                            {
-                                sm.sub = sub_kind;
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if kind == SlashKind::CalloutMenu {
-                                if let Some(sm) = &mut this.overlay.slash_menu {
-                                    sm.sub = Some(SlashSub::Callout);
+                        .when(is_sub_open && !is_sel, |d| d.bg(pal.muted_surface))
+                        .when(!is_sel, |d| d.hover(move |s| s.bg(pal.hover_bg)))
+                        .when(interactive, |d| {
+                            d.on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                                if *hovering
+                                    && let Some(sm) = &mut this.overlay.slash_menu
+                                    && sm.sub != sub_kind
+                                {
+                                    sm.sub = sub_kind;
                                     cx.notify();
                                 }
-                            } else {
-                                this.execute_slash_kind(kind, window, cx);
-                            }
-                        }))
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if kind == SlashKind::CalloutMenu {
+                                    if let Some(sm) = &mut this.overlay.slash_menu {
+                                        sm.sub = Some(SlashSub::Callout);
+                                        cx.notify();
+                                    }
+                                } else {
+                                    this.execute_slash_kind(kind, window, cx);
+                                }
+                            }))
+                        })
                         .child(
                             h_flex()
                                 .items_center()
@@ -480,6 +567,7 @@ impl MarkdownWorkspace {
                         }),
                 );
             }
+            list = list.child(common_box);
         } else if matches.is_empty() {
             list = list.child(
                 div()
@@ -491,28 +579,50 @@ impl MarkdownWorkspace {
                     .child(locale.text("slash_empty")),
             );
         } else {
+            let mut search_box = v_flex().relative().w_full().gap(px(2.));
+            let sel_ix = slash.selected.min(matches.len() - 1);
+            let lens_y = motion::spring_px(
+                "slash-search-lens-y",
+                sel_ix as f32 * 36.0,
+                motion::LENS_SPRING,
+                window,
+                cx,
+            );
+            search_box = search_box.child(motion::offset(
+                0.0,
+                lens_y,
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(34.))
+                    .rounded(px(6.))
+                    .bg(pal.muted_surface),
+            ));
             for (row_ix, &spec_idx) in matches.iter().enumerate() {
                 let spec = &SLASH_SPECS[spec_idx];
-                let is_sel = row_ix == slash.selected;
+                let is_sel = row_ix == sel_ix;
                 let kind = spec.kind;
                 let icon_color: Hsla = rgb(spec.color).into();
-                list = list.child(
+                search_box = search_box.child(
                     h_flex()
                         .id(("slash-item", spec_idx))
+                        .h(px(34.))
                         .items_center()
                         .gap(px(10.))
                         .px(px(8.))
-                        .py(px(7.))
                         .rounded(px(6.))
                         .cursor_pointer()
                         .text_size(px(13.))
                         .text_color(pal.text)
-                        .when(is_sel, |d| d.bg(pal.muted_surface))
-                        .hover(move |s| s.bg(pal.hover_bg))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.execute_slash_kind(kind, window, cx);
-                        }))
+                        .when(!is_sel, |d| d.hover(move |s| s.bg(pal.hover_bg)))
+                        .when(interactive, |d| {
+                            d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.execute_slash_kind(kind, window, cx);
+                                }))
+                        })
                         .child(
                             Icon::default()
                                 .path(spec.icon)
@@ -523,42 +633,48 @@ impl MarkdownWorkspace {
                         .child(Self::slash_label(locale, kind)),
                 );
             }
+            list = list.child(search_box);
         }
 
         let main_panel = theme::floating_panel(cx)
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(interactive, |d| {
+                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
             .child(list.overflow_y_scrollbar());
 
-        let sub_panel = match slash.sub {
-            Some(SlashSub::TableSize) if is_empty_query => {
-                Some(self.render_table_size_submenu(pal, slash.table_hover, None, cx))
+        let sub_panel = if interactive {
+            match slash.sub {
+                Some(SlashSub::TableSize) if is_empty_query => {
+                    Some(self.render_table_size_submenu(pal, slash.table_hover, None, cx))
+                }
+                Some(SlashSub::Callout) if is_empty_query => {
+                    Some(self.render_callout_submenu(pal, None, cx))
+                }
+                _ => None,
             }
-            Some(SlashSub::Callout) if is_empty_query => {
-                Some(self.render_callout_submenu(pal, None, cx))
-            }
-            _ => None,
+        } else {
+            None
         };
 
         let wrapper = h_flex()
             .items_start()
             .gap(px(6.))
             .child(main_panel)
-            .when_some(sub_panel, |d, sub| d.child(sub));
+            .when_some(sub_panel, |d, sub| d.child(sub))
+            .when(interactive, |d| {
+                d.on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    this.dismiss_on_outside(OverlayKind::Slash, window, cx)
+                }))
+            });
 
         Some(
             deferred(
                 anchored()
-                    .position(point(pos.x, pos.y + lh + px(4.)))
+                    .position(anchor_pos)
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(10.))
-                    .child(motion::animate_popover(
-                        wrapper.on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                            this.dismiss_on_outside(OverlayKind::Slash, window, cx)
-                        })),
-                        ("slash-pop-anim", self.overlay.slash_anim_epoch),
-                        6.0,
-                    )),
+                    .child(presence.apply(wrapper, motion::PopoverDirection::Down(6.0))),
             )
             .with_priority(2)
             .into_any_element(),
@@ -566,34 +682,87 @@ impl MarkdownWorkspace {
     }
 
 
-    /// 渲染 ```` ``` ```` 围栏语言下拉自动补全浮层（展示全部匹配语言及其原版彩色语言图标，支持键盘上下滚动选择）。
-    pub(in crate::workspace) fn render_fence_overlay(&self, pal: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let fence = self.overlay.fence_menu.as_ref()?;
-        let key = self.doc.leaf_key_for(fence.addr)?;
-        let (pos, lh) = {
-            let geoms = self.view_cache.geometries.borrow();
-            let geom = geoms.get(&key)?;
-            let offset = self.cursor_head.index;
-            (geom.position_for_index(offset), geom.line_height().max(px(20.)))
-        };
+    /// 渲染 ```` ``` ```` 围栏语言下拉自动补全浮层（带键盘滑动光带与双向进退场）。
+    pub(in crate::workspace) fn render_fence_overlay(
+        &self,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let active: Option<(Point<Pixels>, FenceMenuState)> =
+            self.overlay.fence_menu.as_ref().and_then(|fence| {
+                if lang::filter_languages(&fence.query).is_empty() {
+                    return None;
+                }
+                let key = self.doc.leaf_key_for(fence.addr)?;
+                let (pos, lh) = {
+                    let geoms = self.view_cache.geometries.borrow();
+                    let geom = geoms.get(&key)?;
+                    let offset = self.cursor_head.index;
+                    (geom.position_for_index(offset), geom.line_height().max(px(20.)))
+                };
+                Some((point(pos.x, pos.y + lh + px(4.)), fence.clone()))
+            });
+
+        let last_slot = window.use_keyed_state(
+            "fence-menu-last",
+            cx,
+            |_, _| None::<(Point<Pixels>, FenceMenuState)>,
+        );
+        if let Some(cur) = active.clone() {
+            last_slot.update(cx, |s, _| *s = Some(cur));
+        }
+        let presence = motion::overlay_presence_with(
+            "fence-menu-presence",
+            active.is_some(),
+            0,
+            motion::SPRING_MENU,
+            window,
+            cx,
+        );
+        if !presence.visible() {
+            if last_slot.read(cx).is_some() {
+                last_slot.update(cx, |s, _| *s = None);
+            }
+            return None;
+        }
+        let (anchor_pos, fence) = active.or_else(|| last_slot.read(cx).clone())?;
         let matches = lang::filter_languages(&fence.query);
         if matches.is_empty() {
             return None;
         }
+        let interactive = presence.open;
+        let sel_ix = fence.selected.min(matches.len() - 1);
+        let lens_y = motion::spring_px(
+            "fence-lens-y",
+            sel_ix as f32 * 34.0,
+            motion::LENS_SPRING,
+            window,
+            cx,
+        );
 
-        let mut list = v_flex()
-            .id("fence-lang-list")
-            .track_scroll(&self.overlay.fence_scroll)
-            .w(px(244.))
-            .max_h(px(300.))
-            .p(px(6.))
-            .gap(px(2.));
+        let mut rows_box = v_flex()
+            .relative()
+            .w_full()
+            .gap(px(2.))
+            .child(motion::offset(
+                0.0,
+                lens_y,
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(32.))
+                    .rounded(px(6.))
+                    .bg(pal.muted_surface),
+            ));
 
         for (row_ix, spec) in matches.into_iter().enumerate() {
-            let is_sel = row_ix == fence.selected;
+            let is_sel = row_ix == sel_ix;
             let token = spec.token.to_string();
             let icon_el = render_lang_icon(spec, 17.0);
-            list = list.child(
+            rows_box = rows_box.child(
                 h_flex()
                     .id(("fence-lang", row_ix))
                     .h(px(32.))
@@ -604,12 +773,13 @@ impl MarkdownWorkspace {
                     .cursor_pointer()
                     .text_size(px(13.))
                     .text_color(pal.text)
-                    .when(is_sel, |d| d.bg(pal.muted_surface))
-                    .hover(move |s| s.bg(pal.hover_bg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.apply_fence_language(token.clone(), window, cx);
-                    }))
+                    .when(!is_sel, |d| d.hover(move |s| s.bg(pal.hover_bg)))
+                    .when(interactive, |d| {
+                        d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_fence_language(token.clone(), window, cx);
+                            }))
+                    })
                     .child(icon_el)
                     .child(
                         div()
@@ -635,24 +805,31 @@ impl MarkdownWorkspace {
             );
         }
 
+        let list = v_flex()
+            .id("fence-lang-list")
+            .track_scroll(&self.overlay.fence_scroll)
+            .w(px(244.))
+            .max_h(px(300.))
+            .p(px(6.))
+            .child(rows_box);
+
         let panel = theme::floating_panel(cx)
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(interactive, |d| {
+                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                        this.dismiss_on_outside(OverlayKind::Fence, window, cx)
+                    }))
+            })
             .child(list.overflow_y_scrollbar());
 
         Some(
             deferred(
                 anchored()
-                    .position(point(pos.x, pos.y + lh + px(4.)))
+                    .position(anchor_pos)
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(10.))
-                    .child(motion::animate_popover(
-                        panel.on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                            this.dismiss_on_outside(OverlayKind::Fence, window, cx)
-                        })),
-                        "fence-menu-anim",
-                        4.0,
-                    )),
+                    .child(presence.apply(panel, motion::PopoverDirection::Down(6.0))),
             )
             .with_priority(2)
             .into_any_element(),

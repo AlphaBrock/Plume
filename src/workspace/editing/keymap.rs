@@ -61,6 +61,30 @@ impl MarkdownWorkspace {
             return;
         }
         let key = event.keystroke.key.as_str();
+        // 异步文档加载骨架屏展示期间：Esc 取消载入（若来自主页则返回主页），其它按键不落到背后旧文档
+        if let Some(pending) = self.pending_doc_open.as_ref() {
+            if key == "escape" {
+                let return_home = pending.from_home;
+                self.cancel_pending_doc_open();
+                if return_home {
+                    self.toggle_home_page(true, window, cx);
+                } else {
+                    self.focus_active_editor(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
+        // 白板异步加载过渡层打开期间：Esc 取消载入并淡出，其它按键不落到背后正文
+        if self.whiteboard_loading.as_ref().is_some_and(|l| l.is_active()) {
+            if key == "escape" {
+                self.cancel_whiteboard_loading(cx);
+                window.focus(&self.focus_handle, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
         let alt = event.keystroke.modifiers.alt;
@@ -307,7 +331,7 @@ impl MarkdownWorkspace {
             "f9" if !self.show_home && !ctrl && !alt => {
                 self.prefs.typewriter_mode = !self.prefs.typewriter_mode;
                 storage::save_prefs(&self.prefs);
-                self.ensure_caret_visible();
+                self.ensure_caret_visible(cx);
                 cx.notify();
                 return;
             }
@@ -710,7 +734,7 @@ impl MarkdownWorkspace {
                             self.doc.leaf_rendered_text(addr).len()
                         };
                         self.place_caret(addr, Caret::new(offset), shift);
-                        self.ensure_caret_visible();
+                        self.smooth_scroll_to_leaf(addr, window, cx);
                         cx.notify();
                     }
                     return;
@@ -780,7 +804,7 @@ impl MarkdownWorkspace {
                         Caret::new(if end { self.doc.leaf_rendered_text(addr).len() } else { 0 })
                     });
                     self.place_caret(addr, caret, shift);
-                    self.ensure_caret_visible();
+                    self.ensure_caret_visible(cx);
                     cx.notify();
                 }
             }

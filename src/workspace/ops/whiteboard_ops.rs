@@ -8,13 +8,13 @@
 use std::path::PathBuf;
 
 use gpui_kit::base::text::editor_host::Caret;
-use gpui_kit::component::WindowExt;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{Icon, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::{
-    AnyElement, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
-    ParentElement,
-    Styled, Window, div, px,
+    AnyElement, Context, Entity, Focusable as _, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Styled, Window, div, px,
 };
 
 use crate::markdown::richtext::{LeafAddr, RichBlock, RichDoc, WhiteboardUploadFinish};
@@ -51,12 +51,29 @@ pub(in crate::workspace) struct ActiveWhiteboard {
     pub(in crate::workspace) open: Spring,
     /// 进场弹簧是否已经起跳：等会话画完第一帧再起跳
     started: bool,
+    /// 是否由异步加载过渡层无缝接管（已在位，仅做原地交叉淡入不再重复上移）
+    from_loading: bool,
 }
 
 impl ActiveWhiteboard {
     /// 进场已经走完：此时才可以跳过底下正文的渲染
     pub(in crate::workspace) fn fully_open(&self) -> bool {
         self.started && !self.open.is_moving()
+    }
+}
+
+/// 远程图床 / 磁盘白板拉取与首帧准备期间的即时过渡浮层：
+/// 点击「编辑白板」瞬间立刻平滑升起，就绪后原地交叉淡出交给真实白板，消除等待停顿与硬切。
+pub(in crate::workspace) struct LoadingWhiteboard {
+    pub(in crate::workspace) seq: u64,
+    pub(in crate::workspace) title: String,
+    pub(in crate::workspace) open: Spring,
+    pub(in crate::workspace) closing: bool,
+}
+
+impl LoadingWhiteboard {
+    pub(in crate::workspace) fn is_active(&self) -> bool {
+        !self.closing
     }
 }
 
@@ -362,8 +379,31 @@ impl MarkdownWorkspace {
         } else {
             None
         };
-        let uri_clone = uri.clone();
+        self.whiteboard_loading_gen = self.whiteboard_loading_gen.wrapping_add(1);
+        let load_gen = self.whiteboard_loading_gen;
         let locale = Self::locale(cx);
+        let needs_async_fetch = known_scene.is_none();
+        if needs_async_fetch {
+            let mut open = Spring::new(0.0, SPRING_ENTER);
+            if cx.reduce_motion() {
+                open.jump(1.0);
+            } else {
+                open.animate_to(1.0);
+            }
+            let title = if alt.trim().is_empty() {
+                locale.text("wb_title").to_string()
+            } else {
+                alt.trim().to_string()
+            };
+            self.whiteboard_loading = Some(LoadingWhiteboard {
+                seq: load_gen,
+                title,
+                open,
+                closing: false,
+            });
+            cx.notify();
+        }
+        let uri_clone = uri.clone();
         cx.spawn_in(window, async move |this, cx| {
             let loaded: Result<file::Loaded, WbError> = cx
                 .background_spawn(async move {
@@ -384,71 +424,82 @@ impl MarkdownWorkspace {
                     file::load(&scene).ok_or(WbError::InvalidData)
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| match loaded {
-                Ok(loaded) => {
-                    let base_dir = this.asset_base_dir();
-                    let local_target = image_cache::resolve_local_image_path(&uri, base_dir.as_deref());
-                    let uri_for_save = uri.clone();
-                    let target = WhiteboardTarget::Image {
-                        tab_id,
-                        block_id,
-                        url: uri.clone(),
-                    };
-                    let alt_for_save = alt.clone();
-                    this.open_whiteboard_session_with(
-                        loaded.elements,
-                        loaded.extras,
-                        window,
-                        cx,
-                        move |this, outcome, window, cx| {
-                            let Some(elements) = outcome.saved_elements else {
-                                return;
-                            };
-                            if let Some(path) = local_target {
-                                this.save_local_excalidraw_svg(
-                                    path,
-                                    uri_for_save,
-                                    elements,
-                                    outcome.extras,
-                                    window,
-                                    cx,
-                                );
-                            } else if this.is_picgo_upload_enabled() {
-                                this.commit_whiteboard_via_picgo(
-                                    target,
-                                    alt_for_save,
-                                    elements,
-                                    outcome.extras,
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                // 无图床设备编辑远程图床白板：自动转为内联块保存，确保修改不丢失
-                                let compact =
-                                    file::save_compact_with_extras(&elements, &outcome.extras, measure);
-                                this.apply_whiteboard_result(
-                                    target,
-                                    WhiteboardWrite::InlineJson(compact),
-                                    window,
-                                    cx,
-                                );
-                                window.push_notification(
-                                    Notification::info(Self::locale(cx).text("wb_remote_saved_inline")),
-                                    cx,
-                                );
-                            }
-                        },
-                    );
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.whiteboard_loading_gen != load_gen {
+                    return;
                 }
-                Err(err) => {
-                    window.push_notification(
-                        Notification::warning(format!(
-                            "{}: {}",
-                            locale.text("wb_open_failed"),
-                            err.display(locale)
-                        )),
-                        cx,
-                    );
+                match loaded {
+                    Ok(loaded) => {
+                        let base_dir = this.asset_base_dir();
+                        let local_target = image_cache::resolve_local_image_path(&uri, base_dir.as_deref());
+                        let uri_for_save = uri.clone();
+                        let target = WhiteboardTarget::Image {
+                            tab_id,
+                            block_id,
+                            url: uri.clone(),
+                        };
+                        let alt_for_save = alt.clone();
+                        let from_loading = this
+                            .whiteboard_loading
+                            .as_ref()
+                            .is_some_and(|l| l.seq == load_gen && !l.closing);
+                        this.open_whiteboard_session_internal(
+                            loaded.elements,
+                            loaded.extras,
+                            from_loading,
+                            window,
+                            cx,
+                            move |this, outcome, window, cx| {
+                                let Some(elements) = outcome.saved_elements else {
+                                    return;
+                                };
+                                if let Some(path) = local_target {
+                                    this.save_local_excalidraw_svg(
+                                        path,
+                                        uri_for_save,
+                                        elements,
+                                        outcome.extras,
+                                        window,
+                                        cx,
+                                    );
+                                } else if this.is_picgo_upload_enabled() {
+                                    this.commit_whiteboard_via_picgo(
+                                        target,
+                                        alt_for_save,
+                                        elements,
+                                        outcome.extras,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    // 无图床设备编辑远程图床白板：自动转为内联块保存，确保修改不丢失
+                                    let compact =
+                                        file::save_compact_with_extras(&elements, &outcome.extras, measure);
+                                    this.apply_whiteboard_result(
+                                        target,
+                                        WhiteboardWrite::InlineJson(compact),
+                                        window,
+                                        cx,
+                                    );
+                                    window.push_notification(
+                                        Notification::info(Self::locale(cx).text("wb_remote_saved_inline")),
+                                        cx,
+                                    );
+                                }
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        this.cancel_whiteboard_loading(cx);
+                        window.push_notification(
+                            Notification::warning(format!(
+                                "{}: {}",
+                                locale.text("wb_open_failed"),
+                                err.display(locale)
+                            )),
+                            cx,
+                        );
+                    }
                 }
             });
         })
@@ -538,6 +589,22 @@ impl MarkdownWorkspace {
         .detach();
     }
 
+    /// 取消正在进行的远程/磁盘白板载入并让过渡层平滑淡出。
+    pub(in crate::workspace) fn cancel_whiteboard_loading(&mut self, cx: &mut Context<Self>) {
+        self.whiteboard_loading_gen = self.whiteboard_loading_gen.wrapping_add(1);
+        if let Some(loading) = self.whiteboard_loading.as_mut()
+            && !loading.closing
+        {
+            loading.closing = true;
+            if cx.reduce_motion() {
+                loading.open.jump(0.0);
+            } else {
+                loading.open.animate_to_with(0.0, SPRING_LEAVE);
+            }
+            cx.notify();
+        }
+    }
+
     /// 统一同步收尾入口：切标签、关标签、打开文件、切源码、去设置/主页、重载磁盘或关窗前调用，
     /// 立即同步取出白板结果并写回文档，然后销毁会话、回收 GPU 纹理。
     pub(in crate::workspace) fn close_whiteboard_editor_if_open(
@@ -545,6 +612,11 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_whiteboard_loading(cx);
+        self.close_active_whiteboard_only(window, cx);
+    }
+
+    fn close_active_whiteboard_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut active) = self.whiteboard_editor.take() else {
             return;
         };
@@ -588,8 +660,23 @@ impl MarkdownWorkspace {
     ) where
         F: FnOnce(&mut Self, SessionOutcome, &mut Window, &mut Context<Self>) + 'static,
     {
+        self.cancel_whiteboard_loading(cx);
+        self.open_whiteboard_session_internal(initial_elements, extras, false, window, cx, on_done);
+    }
+
+    fn open_whiteboard_session_internal<F>(
+        &mut self,
+        initial_elements: Vec<Element>,
+        extras: SceneExtras,
+        from_loading: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_done: F,
+    ) where
+        F: FnOnce(&mut Self, SessionOutcome, &mut Window, &mut Context<Self>) + 'static,
+    {
         // 打开新会话前确保前一个会话已同步落盘收尾，还在淡出的旧画面直接撤掉
-        self.close_whiteboard_editor_if_open(window, cx);
+        self.close_active_whiteboard_only(window, cx);
         self.drop_leaving_whiteboard(window);
         let weak = cx.entity().downgrade();
         let default_dir = self.whiteboard_default_dir();
@@ -619,12 +706,16 @@ impl MarkdownWorkspace {
         let reduce = cx.reduce_motion();
         if reduce {
             open.jump(1.0);
+            if from_loading {
+                self.whiteboard_loading = None;
+            }
         }
         self.whiteboard_editor = Some(ActiveWhiteboard {
             session,
             on_done: Some(Box::new(on_done)),
             open,
             started: reduce,
+            from_loading,
         });
         cx.notify();
     }
@@ -646,6 +737,9 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut layers = Vec::new();
+        if let Some(leaving) = &mut self.whiteboard_leaving {
+            leaving.fade.on_frame_render();
+        }
         if let Some(leaving) = &self.whiteboard_leaving
             && (self.show_home || !leaving.fade.is_moving())
         {
@@ -663,27 +757,61 @@ impl MarkdownWorkspace {
                 "whiteboard-session-leaving",
                 leaving.session.clone(),
                 leaving.fade.value(),
+                false,
                 Some(cover.into_any_element()),
                 cx,
             ));
         }
+        let mut handoff_loading = false;
         if let Some(active) = self.whiteboard_editor.as_mut() {
             if !active.started {
                 // 首帧（整张光栅化）可能要几百毫秒：画完之前保持透明，画完再起跳，动画完整可见
                 if active.session.read(cx).first_frame_ready() {
                     active.started = true;
                     active.open.animate_to(1.0);
+                    handoff_loading = active.from_loading;
                 }
                 window.request_animation_frame();
-            } else if active.open.is_moving() {
+            } else {
+                if active.from_loading
+                    && self.whiteboard_loading.as_ref().is_some_and(|l| !l.closing)
+                {
+                    handoff_loading = true;
+                }
+                active.open.on_frame_render();
+                if active.open.is_moving() {
+                    window.request_animation_frame();
+                }
+            }
+        }
+        if handoff_loading
+            && let Some(loading) = self.whiteboard_loading.as_mut()
+            && !loading.closing
+        {
+            loading.closing = true;
+            if cx.reduce_motion() {
+                loading.open.jump(0.0);
+            } else {
+                loading.open.animate_to_with(0.0, SPRING_LEAVE);
+            }
+        }
+        if let Some(loading) = &self.whiteboard_loading
+            && (self.show_home || (loading.closing && !loading.open.is_moving()))
+        {
+            self.whiteboard_loading = None;
+        }
+        if let Some(loading) = &self.whiteboard_loading {
+            if loading.open.is_moving() {
                 window.request_animation_frame();
             }
+            layers.push(self.whiteboard_loading_layer(loading, cx));
         }
         if let Some(active) = &self.whiteboard_editor {
             layers.push(self.whiteboard_layer(
                 "whiteboard-session-layer",
                 active.session.clone(),
                 active.open.value(),
+                active.from_loading,
                 None,
                 cx,
             ));
@@ -691,22 +819,131 @@ impl MarkdownWorkspace {
         layers
     }
 
+    fn whiteboard_loading_layer(
+        &self,
+        loading: &LoadingWhiteboard,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = theme::palette(cx);
+        let locale = Self::locale(cx);
+        let t = loading.open.value().clamp(-0.1, 1.1);
+        let root = self.workspace_root_bounds.get();
+        let area = if self.show_home {
+            self.body_area_bounds.get()
+        } else {
+            self.editor_area_bounds.get()
+        };
+        let has_area = area.size.width > px(1.) && area.size.height > px(1.);
+        let slide = if loading.closing {
+            px(0.)
+        } else {
+            px(WB_SLIDE_PX * (1.0 - t))
+        };
+        let framed = !self.chrome_hidden() || self.show_home;
+        let card = div()
+            .id(("whiteboard-loading-layer", loading.seq))
+            .absolute()
+            .when(framed, |d| {
+                d.rounded(px(theme::PANEL_RADIUS))
+                    .border_1()
+                    .border_color(pal.panel_border)
+            })
+            .overflow_hidden()
+            .bg(pal.paper_bg)
+            .opacity(t.clamp(0.0, 1.0))
+            .when(!loading.closing, |d| {
+                d.occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .px(px(28.))
+                    .py(px(24.))
+                    .rounded(px(14.))
+                    .bg(pal.card_surface)
+                    .border_1()
+                    .border_color(pal.subtle_border)
+                    .shadow(theme::card_shadow(cx))
+                    .child(
+                        gpui_kit::component::spinner::Spinner::new()
+                            .icon(Icon::default().path("icons/loader-circle.svg"))
+                            .with_size(gpui_kit::component::Size::Size(px(22.)))
+                            .color(pal.accent)
+                            .ease(gpui_kit::linear),
+                    )
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .max_w(px(320.))
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .child(loading.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(pal.text_muted)
+                                    .child(locale.text("wb_loading")),
+                            ),
+                    )
+                    .when(!loading.closing, |d| {
+                        d.child(
+                            h_flex().pt(px(2.)).child(
+                                Button::new(("wb-loading-cancel", loading.seq))
+                                    .outline()
+                                    .small()
+                                    .label(locale.text("cancel"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_whiteboard_loading(cx);
+                                        window.focus(&this.focus_handle, cx);
+                                    })),
+                            ),
+                        )
+                    }),
+            );
+        if has_area {
+            card.left(area.origin.x - root.origin.x)
+                .top(area.origin.y - root.origin.y + slide)
+                .w(area.size.width)
+                .h(area.size.height)
+        } else {
+            card.inset_0().mt(slide)
+        }
+        .into_any_element()
+    }
+
     fn whiteboard_layer(
         &self,
         id: &'static str,
         session: Entity<WhiteboardSession>,
         t: f32,
+        crossfade_only: bool,
         cover: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = theme::palette(cx);
-        // 位移跟着弹簧走（冲过头时略高一点再落回），透明度只在 0..1 之间
+        // 位移跟着弹簧走（冲过头时略高一点再落回），透明度只在 0..1 之间；
+        // 从加载过渡层原地交接时只做平滑交叉淡入，不再重复上移
         let t = t.clamp(-0.1, 1.1);
         let root = self.workspace_root_bounds.get();
         // 文档页铺在编辑区上（侧栏收起时编辑卡片能占的区域）；主页上打开的白板草稿铺满主页内容区
         let area = if self.show_home { self.body_area_bounds.get() } else { self.editor_area_bounds.get() };
         let has_area = area.size.width > px(1.) && area.size.height > px(1.);
-        let slide = px(WB_SLIDE_PX * (1.0 - t));
+        let slide = if crossfade_only {
+            px(0.)
+        } else {
+            px(WB_SLIDE_PX * (1.0 - t))
+        };
         // 专注模式下编辑区铺满窗口、没有圆角边框，编辑层跟着一样
         let framed = !self.chrome_hidden() || self.show_home;
         let layer = div()

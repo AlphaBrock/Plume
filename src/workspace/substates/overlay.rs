@@ -30,7 +30,8 @@ pub(in crate::workspace) struct OverlayState {
     pub(in crate::workspace) emoji_ac_anim_epoch: u64,
     /// `Ctrl+P` 命令面板的编辑器居中浮层快照。
     pub(in crate::workspace) command_palette: Option<CommandPaletteOverlay>,
-    pub(in crate::workspace) command_palette_epoch: u64,
+    /// 命令面板退场淡出期间保留的最后快照（不拦截鼠标/键盘事件）。
+    pub(in crate::workspace) exiting_command_palette: Option<CommandPaletteOverlay>,
 }
 
 impl Default for OverlayState {
@@ -48,7 +49,7 @@ impl Default for OverlayState {
             emoji_autocomplete: None,
             emoji_ac_anim_epoch: 1,
             command_palette: None,
-            command_palette_epoch: 1,
+            exiting_command_palette: None,
         }
     }
 }
@@ -95,12 +96,6 @@ impl OverlayState {
         self.emoji_seed = self.emoji_seed.wrapping_add(step);
         self.emoji_seed
     }
-
-    /// 命令面板每次打开换一个动画版本号并返回它
-    pub(in crate::workspace) fn next_command_palette_epoch(&mut self) -> u64 {
-        self.command_palette_epoch = self.command_palette_epoch.wrapping_add(1);
-        self.command_palette_epoch
-    }
 }
 
 #[cfg(test)]
@@ -143,8 +138,5 @@ mod tests {
         );
         assert_eq!(o.next_emoji_seed(1), 2);
         assert_eq!(o.next_emoji_seed(7), 9);
-        assert_eq!(o.next_command_palette_epoch(), 2);
-        o.command_palette_epoch = u64::MAX;
-        assert_eq!(o.next_command_palette_epoch(), 0, "回绕不溢出");
     }
 }

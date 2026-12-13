@@ -5,6 +5,7 @@
 //! - 强调色固定 `#006CCA`；所有弹窗、输入框与下拉菜单使用不透明 `popover`/`background` 防止透字
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::{ActiveTheme, Colorize, Theme, ThemeMode};
 use gpui_kit::{
@@ -14,6 +15,7 @@ use gpui_kit::{
 
 use crate::Shell;
 use crate::platform;
+use crate::ui::motion;
 
 const HOVER_STEP: f32 = 0.08;
 const ACTIVE_STEP: f32 = 0.14;
@@ -183,6 +185,13 @@ pub fn apply(cx: &mut App) {
         theme.radius = px(8.);
         theme.radius_lg = px(12.);
         theme.ring = rgba(if dark { 0xffffff52 } else { 0xa7b1beff }).into();
+        // 统一注入 Plume 灵动果冻感语义动效令牌：gpui-kit 内置 Switch / TabBar / Checkbox / Dialog 自动同步手感
+        theme.motion.duration_fast = Duration::from_millis(120);
+        theme.motion.duration_normal = Duration::from_millis(180);
+        theme.motion.duration_slow = Duration::from_millis(260);
+        theme.motion.distance_short = gpui_kit::rems(0.625);
+        theme.motion.spring_control = motion::CONTROL_SPRING;
+        theme.motion.spring_move = motion::MOVE_SPRING;
         // 不要输入框聚焦时外圈那层灰色光晕，聚焦只靠边框变色
         theme.focus_ring = false;
         apply_accent(theme, accent, button, dark);

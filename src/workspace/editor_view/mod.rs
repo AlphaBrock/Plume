@@ -10,9 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, deferred,
-    div, point, px, rgba, transparent_black,
+    AnimationExt as _, AnyElement, Bounds, Context, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, StatefulInteractiveElement,
+    Styled, Window, canvas, deferred, div, fill, point, px, rgba, size, transparent_black,
 };
 use gpui_kit::base::text::editor_host::{Caret, FlowPosition, RenderContext};
 use gpui_kit::component::{ElementExt, h_flex, v_flex};
@@ -26,9 +26,11 @@ use crate::markdown::style as plugins_md;
 use crate::media::{image_cache, mermaid_engine};
 use crate::Shell;
 use crate::ui::i18n::Locale;
+use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::ui::wysiwyg::WysiwygSurface;
-use crate::workspace::chrome::menu::self;
+use crate::workspace::chrome::menu;
+use crate::workspace::chrome::more_menu::page_width_guide_envelope;
 use crate::workspace::{MarkdownWorkspace, ops};
 use crate::workspace::present::SlideFrame;
 use crate::workspace::types::{
@@ -218,6 +220,13 @@ impl MarkdownWorkspace {
         let chrome_animating = self.sidebar_tween.is_moving()
             || self.shortcuts_tween.is_moving()
             || self.format_bar_tween.is_moving();
+        let editor_animating = chrome_animating
+            || self.scroll_anim_target.is_some()
+            || self.flow_shift_anim.is_some()
+            || self.page_width_anim.is_some()
+            || self.focus_dim_spring.is_moving()
+            || self.focus_spot.is_some()
+            || self.block_motion_animating();
 
         // 检测窗口放大/最大化/还原/拖拽缩窄/界面缩放/宽版切换：锁住变更前的编辑或阅读锚点，
         // 避免缩放后排版换行变化或缓存失效把正在编辑的位置推到底部或视野之外。
@@ -284,6 +293,11 @@ impl MarkdownWorkspace {
                     }
                 }
             }
+            let first_measure_budget = if editor_animating {
+                0
+            } else {
+                FIRST_MEASURE_PER_FRAME
+            };
             plan_virtual_blocks(
                 &self.doc,
                 &mut cache,
@@ -294,7 +308,7 @@ impl MarkdownWorkspace {
                 line_height,
                 &pinned_blocks,
                 &hidden_blocks,
-                FIRST_MEASURE_PER_FRAME,
+                first_measure_budget,
             )
         };
         // 还有从没测过的文本块：下一帧接着分批量，直到全篇都换成实测高度
@@ -322,7 +336,7 @@ impl MarkdownWorkspace {
             let entity = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
                 let _ = entity.update(cx, |this, cx| {
-                    if this.ensure_caret_visible() {
+                    if this.ensure_caret_visible(cx) {
                         cx.notify();
                     }
                 });
@@ -410,13 +424,23 @@ impl MarkdownWorkspace {
                 _ => {}
             }
             let drag_source = drag_span.as_ref().is_some_and(|r| r.contains(&idx));
-            let (shift_dx, shift_dy) = self.block_draw_offset(block_id, drag_source);
+            let (shift_dx, mut shift_dy) = self.block_draw_offset(block_id, drag_source);
+            if !presenting
+                && let Some(anim) = &self.flow_shift_anim
+                && idx >= anim.from_idx
+            {
+                shift_dy += anim.spring.value();
+            }
             // 浮成卡片的块画在最上层（排版位置不变）
             let lift = self.block_card_lift(block_id);
             let on_top = |el: AnyElement| if lift > 0.0 { deferred(el).with_priority(1).into_any_element() } else { el };
-            // 卡片类（流程图/视频/目录）自己带外边距，外面包一层挪位置：量高度时外边距算在这一层里
+            // 卡片类（流程图/视频/目录）通过 GPU 亚像素偏移挪画的位置，零 Taffy 布局重排
             let card_shift = |el: AnyElement| {
-                on_top(div().relative().w_full().left(px(shift_dx)).top(px(shift_dy)).child(el).into_any_element())
+                on_top(motion::offset(
+                    shift_dx,
+                    shift_dy,
+                    div().relative().w_full().child(el),
+                ))
             };
             planned_tops.push(tops[idx]);
             measure_metas.push(Some((
@@ -442,16 +466,42 @@ impl MarkdownWorkspace {
                 },
                 mt_px,
                 mb_px,
-                shift_dy,
+                0.0f32,
             )));
-            let dimmed = !presenting && self.prefs.focus_mode && cur_block != idx;
+            let base_dim = self.focus_dim_spring.value().clamp(0.30, 1.0);
+            let block_alpha = if presenting {
+                1.0
+            } else if cur_block == idx {
+                if let Some((_, spot_cur, sp)) = &self.focus_spot
+                    && *spot_cur == block_id
+                {
+                    let p = sp.value().clamp(0.0, 1.0);
+                    base_dim + (1.0 - base_dim) * p
+                } else {
+                    1.0
+                }
+            } else if let Some((spot_prev, _, sp)) = &self.focus_spot
+                && *spot_prev == block_id
+            {
+                let p = sp.value().clamp(0.0, 1.0);
+                1.0 - (1.0 - base_dim) * p
+            } else {
+                base_dim
+            };
+            let dimmed = !presenting && block_alpha < 0.995;
             let is_cursor_in_this = cur_block == idx;
             let is_empty_para =
                 matches!(block, RichBlock::Paragraph { content, .. } if content.is_empty());
 
             if let Some(video_src) = block.video_src() {
                 zero_card_margins(&mut measure_metas);
-                rendered_items.push(card_shift(self.render_video_card(block, block_id, video_src, &base_dir_for_video, dimmed, mt_px, mb_px, pal, locale, cx)));
+                let vid = self.render_video_card(block, block_id, video_src, &base_dir_for_video, false, mt_px, mb_px, pal, locale, cx);
+                let vid = if dimmed {
+                    div().w_full().opacity(block_alpha).child(vid).into_any_element()
+                } else {
+                    vid
+                };
+                rendered_items.push(card_shift(vid));
                 continue;
             }
 
@@ -482,11 +532,12 @@ impl MarkdownWorkspace {
                     window.scale_factor(), est_w, cx,
                 )
             } else if let RichBlock::Toc { .. } = block {
-                // 目录卡片只画视口上下各一屏内的条目（相对卡片顶部的区间）；不虚拟化时整张画出
+                // 目录卡片只画视口上下缓冲带内的条目（相对卡片顶部的区间）；不虚拟化时整张画出
+                let toc_overscan = virtual_overscan_px(effective_view_h);
                 let toc_window = virtual_on.then(|| {
                     (
-                        scroll_top - effective_view_h - tops[idx],
-                        scroll_top + 2.0 * effective_view_h - tops[idx],
+                        scroll_top - toc_overscan - tops[idx],
+                        scroll_top + effective_view_h + toc_overscan - tops[idx],
                     )
                 });
                 self.render_toc_card(block_id, toc_window, line_height, pal, locale, cx)
@@ -530,21 +581,34 @@ impl MarkdownWorkspace {
                 && self.overlay.fence_menu.is_none()
                 && self.ime_marked_range.is_none()
             {
+                let hint_el = div()
+                    .absolute()
+                    .top_0()
+                    .left(px(2.))
+                    .text_size(px(font_size))
+                    .line_height(px(line_height))
+                    .text_color(pal.text_dimmed.opacity(0.68))
+                    .child(locale.text("empty_line_hint"));
+                let hint_el: AnyElement = if is_cursor_in_this
+                    && !self.last_reduce_motion
+                    && self.focus_block_changed_at.elapsed() < std::time::Duration::from_millis(180)
+                {
+                    hint_el
+                        .with_animation(
+                            ("empty-hint-fade", self.focus_block_anim_epoch as usize),
+                            gpui_kit::Animation::new(std::time::Duration::from_millis(110)),
+                            |el, d| el.opacity(d.clamp(0.0, 1.0)),
+                        )
+                        .into_any_element()
+                } else {
+                    hint_el.into_any_element()
+                };
                 rendered = div()
                     .relative()
                     .w_full()
                     .min_w_0()
                     .child(rendered)
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(px(2.))
-                            .text_size(px(font_size))
-                            .line_height(px(line_height))
-                            .text_color(pal.text_dimmed.opacity(0.68))
-                            .child(locale.text("empty_line_hint")),
-                    )
+                    .child(hint_el)
                     .into_any_element();
             } else if let RichBlock::Heading { level, content, .. } = block
                 && !presenting
@@ -746,9 +810,7 @@ impl MarkdownWorkspace {
                 .pl(px(46. + indent_px))
                 .mt(mt)
                 .mb(mb)
-                .when(dimmed, |d| d.opacity(0.30))
-                // 拖动让位、卡片跟着指针：只挪画的位置，不改排版
-                .when(shift_dx != 0.0 || shift_dy != 0.0, |d| d.left(px(shift_dx)).top(px(shift_dy)))
+                .when(dimmed, |d| d.opacity(block_alpha))
                 .when_some(card_backdrop, |d, c| d.child(c))
                 .when_some(gutter_handle, |d, h| d.child(h))
                 .child(if heading_divider {
@@ -770,7 +832,8 @@ impl MarkdownWorkspace {
                 }
             }
 
-            rendered_items.push(on_top(item_box.into_any_element()));
+            // 通过 GPU 亚像素偏移施加拖拽让位、流式行增删与缩进滑移（零 Taffy 重排、120Hz 无像素阶梯）
+            rendered_items.push(on_top(motion::offset(shift_dx, shift_dy, item_box)));
         }
 
         // 构造选区、IME 组合态与查找高亮 decorations
@@ -1163,7 +1226,7 @@ impl MarkdownWorkspace {
         };
 
         let focused = !presenting && self.focus_handle.is_focused(window);
-        let surface = WysiwygSurface::new(
+        let mut surface = WysiwygSurface::new(
             paper_shell,
             cx.entity(),
             self.focus_handle.clone(),
@@ -1172,12 +1235,20 @@ impl MarkdownWorkspace {
             caret_for_paint,
             pal.accent,
             focused
-                && self.caret_blink_on
                 && !self.has_selection()
                 && self.table_ui.sel.is_none()
                 && self.block_drag_span().is_none()
                 && !self.block_motion_busy(),
-        )
+        );
+        if !presenting {
+            surface = surface.smooth_caret(
+                self.caret_motion.clone(),
+                self.scroll_handle.clone(),
+                self.caret_blink_on,
+                self.active_tab_id(),
+            );
+        }
+        let surface = surface
         .overlay({
             // 拖动时落点处的浅灰空位，和表格把手画在同一层（放映时都不画）
             let table = if presenting { None } else { self.table_chrome_overlay(pal, dark) };
@@ -1215,15 +1286,69 @@ impl MarkdownWorkspace {
                 .into_any_element();
         }
 
-        let selection_bar = self.render_selection_floating_bar(cx);
+        let selection_bar = self.render_selection_floating_bar(window, cx);
         let table_bar = self.render_table_floating_bar(cx);
         let table_image_bar = self.render_table_image_floating_bar(cx);
-        let footnote_popover = self.render_footnote_popover(pal, cx);
-        let slash_overlay = self.render_slash_overlay(pal, cx);
-        let fence_overlay = self.render_fence_overlay(pal, cx);
-        let block_menu_overlay = self.render_block_menu_overlay(pal, cx);
-        let emoji_overlay = self.render_emoji_picker_overlay(pal, cx);
-        let emoji_ac_overlay = self.render_emoji_autocomplete_overlay(pal, cx);
+        let footnote_popover = self.render_footnote_popover(pal, window, cx);
+        let slash_overlay = self.render_slash_overlay(pal, window, cx);
+        let fence_overlay = self.render_fence_overlay(pal, window, cx);
+        let block_menu_overlay = self.render_block_menu_overlay(pal, window, cx);
+        let emoji_overlay = self.render_emoji_picker_overlay(pal, window, cx);
+        let emoji_ac_overlay = self.render_emoji_autocomplete_overlay(pal, window, cx);
+
+        // 正文页宽切换时的零重排视觉过渡：整页柔和交叉落位（0.44→1.0）+ 左右边界微光弹性引导线
+        let (pw_alpha, page_width_guides) = match &self.page_width_anim {
+            Some(anim) => {
+                let alpha = (0.44 + 0.56 * anim.fade.value().clamp(0.0, 1.0)).clamp(0.44, 1.0);
+                let env = page_width_guide_envelope(anim.started.elapsed().as_secs_f32());
+                let guides = (env > 0.005).then(|| {
+                    let cur_left = anim.left_x.value();
+                    let cur_right = anim.right_x.value();
+                    let accent = pal.accent;
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let vp_left = f32::from(bounds.origin.x);
+                            let vp_top = f32::from(bounds.origin.y);
+                            let vp_w = f32::from(bounds.size.width);
+                            let vp_h = f32::from(bounds.size.height);
+                            let rail_top = vp_top + 18.0;
+                            let rail_h = (vp_h - 36.0).max(0.0);
+                            if rail_h <= 4.0 || vp_w <= 24.0 {
+                                return;
+                            }
+                            let half = vp_w * 0.5;
+                            let left_x =
+                                vp_left + (cur_left - 12.0).clamp(6.0, (half - 2.0).max(6.0));
+                            let right_x = vp_left
+                                + (cur_right + 12.0).clamp(half + 2.0, (vp_w - 6.0).max(half + 2.0));
+                            if right_x <= left_x + 8.0 {
+                                return;
+                            }
+                            let halo = accent.opacity(0.06 * env);
+                            let line = accent.opacity(0.32 * env);
+                            for x in [left_x, right_x] {
+                                let halo_quad = Bounds::new(
+                                    point(px(x - 3.0), px(rail_top)),
+                                    size(px(6.0), px(rail_h)),
+                                );
+                                window.paint_quad(fill(halo_quad, halo).corner_radii(px(3.0)));
+                                let line_quad = Bounds::new(
+                                    point(px(x - 0.75), px(rail_top)),
+                                    size(px(1.5), px(rail_h)),
+                                );
+                                window.paint_quad(fill(line_quad, line).corner_radii(px(1.0)));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                    .into_any_element()
+                });
+                (alpha, guides)
+            }
+            None => (1.0, None),
+        };
 
         // 统一右键上下文菜单（原生 ContextMenuExt）+ 记录视口边界供嵌入式视频播放器裁剪跟随
         let scroll_bounds_slot = self.editor_scroll_bounds.clone();
@@ -1267,7 +1392,13 @@ impl MarkdownWorkspace {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_wysiwyg_mouse_down))
             .on_mouse_move(cx.listener(Self::on_wysiwyg_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_wysiwyg_mouse_up))
-            .child(surface)
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .when(pw_alpha < 0.995, |d| d.opacity(pw_alpha))
+                    .child(surface),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -1285,6 +1416,7 @@ impl MarkdownWorkspace {
             .min_h_0()
             .overflow_hidden()
             .child(scroll_area)
+            .when_some(page_width_guides, |d, guides| d.child(guides))
             .when_some(selection_bar, |d, bar| d.child(bar))
             .when_some(table_bar, |d, bar| d.child(bar))
             .when_some(table_image_bar, |d, bar| d.child(bar))
@@ -1435,7 +1567,15 @@ fn details_roles_from_spans(
 /// 打开文档时所有块都没测过；以前首帧把它们一次全画出来量高度，等于整篇不做虚拟化：
 /// 1MB 文档首帧要排版上万个块、卡住数秒，那一帧冲出的 GB 级缓冲高水位之后也不回落。
 /// 现在每帧只多量一小批（离视口近的优先），其余先用估算高度，滚动锚点补偿负责修正位置。
-const FIRST_MEASURE_PER_FRAME: usize = 48;
+/// 虚拟化每帧离屏首测上限：控制在 16 块以内，确保空闲后台首测单帧也能稳定落在 180Hz（5.55ms）预算内；
+/// 动画进行期间由调用方传 0 暂停离屏首测，动画结束立即续测。
+const FIRST_MEASURE_PER_FRAME: usize = 16;
+
+/// 虚拟化上下预渲染缓冲带（0.45 屏、夹在 260..=520px）：
+/// 兼顾快速滚轮不露白与高刷屏（144/180Hz）低每帧排版/绘制开销。
+fn virtual_overscan_px(view_h: f32) -> f32 {
+    (view_h * 0.45).clamp(260.0, 520.0)
+}
 
 /// 计算本帧虚拟化渲染掩码与各块纵向累计位置 `tops`，返回 `(各块是否要画, tops, 是否还有没首测完的块)`：
 /// - 普通文本块：从没测过的分批首测（每帧最多 `first_measure_budget` 个），之后状态变更时按需重测、否则复用缓存高度；
@@ -1554,7 +1694,8 @@ fn plan_virtual_blocks(
     }
 
     if virtual_on {
-        let (lo, hi) = (scroll_top - view_h, scroll_top + view_h * 2.0);
+        let overscan = virtual_overscan_px(view_h);
+        let (lo, hi) = (scroll_top - overscan, scroll_top + view_h + overscan);
         // tops 单调不减：满足 `tops[i + 1] >= lo && tops[i] <= hi` 的块是连续一段
         let start = tops[1..].partition_point(|&bottom| bottom < lo);
         let end = tops[..total].partition_point(|&top| top <= hi);
@@ -1568,6 +1709,10 @@ fn plan_virtual_blocks(
             {
                 *flag = true;
             }
+        }
+        if first_measure_budget == 0 {
+            let left = memo.unmeasured.iter().any(|&i| !render_flags[i]);
+            return (render_flags, tops, left);
         }
         // 视口附近本来就要画的不占名额；剩下的按离虚拟窗口的距离挑一批顺带首测
         let mut unmeasured: Vec<usize> =
@@ -2147,5 +2292,39 @@ mod virtual_tests {
         // 跨视口顶边的大块（负偏移）与贴顶 0px 锚点不再被错误抬升到 +12px 引起跳动
         assert_eq!(desired_resize_offset(0.0, 0.0, 720.0), 0.0);
         assert_eq!(desired_resize_offset(-36.0, 0.0, 720.0), -36.0);
+    }
+
+    #[test]
+    fn zero_measure_budget_pauses_offscreen_premeasure_during_animations() {
+        let mut md = String::new();
+        for i in 0..300 {
+            md.push_str(&format!("Paragraph {i} with sample text for animation frame budget.\n\n"));
+        }
+        let doc = RichDoc::from_markdown(&md, None);
+        let mut cache = MeasureCache::default();
+        let env = (820, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
+        let pinned = [Some(0), None, Some(1)];
+        let (flags_paused, _, left_paused) =
+            plan_virtual_blocks(&doc, &mut cache, env, 0.0, 900.0, true, 25.0, &pinned, &[], 0);
+        let (flags_idle, _, _) = plan_virtual_blocks(
+            &doc,
+            &mut cache,
+            env,
+            0.0,
+            900.0,
+            true,
+            25.0,
+            &pinned,
+            &[],
+            FIRST_MEASURE_PER_FRAME,
+        );
+        let paused_count = flags_paused.iter().filter(|&&f| f).count();
+        let idle_count = flags_idle.iter().filter(|&&f| f).count();
+        assert!(left_paused, "unmeasured blocks must stay queued for resume after animation");
+        assert_eq!(
+            idle_count - paused_count,
+            FIRST_MEASURE_PER_FRAME,
+            "zero budget must skip all offscreen pre-measure blocks during active animation"
+        );
     }
 }

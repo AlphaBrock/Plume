@@ -186,11 +186,18 @@ struct ImageLightboxView {
     load_error: Option<String>,
     /// 缩放倍率：`None` 表示自动适应画布（Fit），`Some(z)` 表示手动倍率
     zoom: Option<f32>,
-    /// 图片中心相对画布中心的平移（逻辑像素）
+    /// 图片中心相对画布中心的平移目标（逻辑像素）
     pan: Point<Pixels>,
+    /// 渲染用弹簧缩放与平移（按钮/滚轮/双击/还原走灵动果冻弹簧；捏合与拖拽 1:1 跟手）
+    anim_zoom: motion::Spring,
+    anim_pan_x: motion::Spring,
+    anim_pan_y: motion::Spring,
+    anim_ready: bool,
     drag: Option<DragState>,
     /// 上一帧画布在窗口里的位置与大小（缩放锚点、平移边界都按它算）
     stage: Rc<Cell<Bounds<Pixels>>>,
+    /// 当前帧工作区同步进来的精确画布尺寸（消除全屏/展开时 1 帧滞后造成的图框割裂）
+    stage_size_override: Option<gpui_kit::Size<Pixels>>,
     /// 是否全屏（由工作区切换后同步过来，决定按钮图标与 Esc 的行为）
     fullscreen: bool,
     /// 画布圆角（工作区每帧同步：铺满编辑区时与编辑卡片一致，全屏时为 0）。
@@ -214,8 +221,14 @@ impl Drop for ImageLightboxView {
 }
 
 impl ImageLightboxView {
-    /// 画布尺寸：优先用上一帧量到的，首帧按窗口估算
+    /// 画布尺寸：优先用工作区当前帧精确同步的容器尺寸，避免全屏/展开动画出现 1 帧滞后割裂
     fn stage_size(&self, viewport: gpui_kit::Size<Pixels>) -> (f32, f32) {
+        if let Some(sz) = self.stage_size_override {
+            let (w, h) = (f32::from(sz.width), f32::from(sz.height));
+            if w > 1.0 && h > 1.0 {
+                return (w, h);
+            }
+        }
         let b = self.stage.get();
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
         if w > 1.0 && h > 1.0 { (w, h) } else { (f32::from(viewport.width), f32::from(viewport.height)) }
@@ -226,13 +239,17 @@ impl ImageLightboxView {
             .map_or((800.0, 600.0), |i| (i.logical_width.max(1.0), i.logical_height.max(1.0)))
     }
 
-    fn fit_scale(&self, viewport: gpui_kit::Size<Pixels>) -> f32 {
-        let (nw, nh) = self.natural_size();
-        let (sw, sh) = self.stage_size(viewport);
+    fn fit_scale_for_stage(nw: f32, nh: f32, sw: f32, sh: f32) -> f32 {
         let avail_w = (sw - FIT_PAD_X * 2.0).max(120.0);
         let avail_h = (sh - FIT_PAD_Y * 2.0).max(90.0);
         // 小图不放大，保持原尺寸清晰
         (avail_w / nw).min(avail_h / nh).min(1.0).clamp(LIGHTBOX_MIN_ZOOM, LIGHTBOX_MAX_ZOOM)
+    }
+
+    fn fit_scale(&self, viewport: gpui_kit::Size<Pixels>) -> f32 {
+        let (nw, nh) = self.natural_size();
+        let (sw, sh) = self.stage_size(viewport);
+        Self::fit_scale_for_stage(nw, nh, sw, sh)
     }
 
     fn effective_zoom(&self, viewport: gpui_kit::Size<Pixels>) -> f32 {
@@ -241,19 +258,33 @@ impl ImageLightboxView {
             .clamp(LIGHTBOX_MIN_ZOOM, LIGHTBOX_MAX_ZOOM)
     }
 
-    /// 平移可以自由拖到任意方向，只要求图片在画布里至少留下一块（不会被甩出视野找不回来）
-    fn clamp_pan(&mut self, zoom: f32, viewport: gpui_kit::Size<Pixels>) {
+    fn pan_bounds(&self, zoom: f32, viewport: gpui_kit::Size<Pixels>) -> (f32, f32) {
         let (nw, nh) = self.natural_size();
         let (sw, sh) = self.stage_size(viewport);
         let limit = |img: f32, stage: f32| {
             let keep = img.min((stage * 0.25).max(PAN_KEEP_VISIBLE));
             ((img + stage) / 2.0 - keep).max(0.0)
         };
-        let (max_x, max_y) = (limit(nw * zoom, sw), limit(nh * zoom, sh));
+        (limit(nw * zoom, sw), limit(nh * zoom, sh))
+    }
+
+    /// 平移可以自由拖到任意方向，只要求图片在画布里至少留下一块（不会被甩出视野找不回来）
+    fn clamp_pan(&mut self, zoom: f32, viewport: gpui_kit::Size<Pixels>) {
+        let (max_x, max_y) = self.pan_bounds(zoom, viewport);
         self.pan = point(
             px(f32::from(self.pan.x).clamp(-max_x, max_x)),
             px(f32::from(self.pan.y).clamp(-max_y, max_y)),
         );
+    }
+
+    fn ensure_anim_init(&mut self, viewport: gpui_kit::Size<Pixels>) {
+        if !self.anim_ready && self.current_image().is_some() {
+            let z = self.effective_zoom(viewport);
+            self.anim_zoom.jump(z);
+            self.anim_pan_x.jump(f32::from(self.pan.x));
+            self.anim_pan_y.jump(f32::from(self.pan.y));
+            self.anim_ready = true;
+        }
     }
 
     /// 有图就能拖（光标变手形）
@@ -261,9 +292,18 @@ impl ImageLightboxView {
         self.current_image().is_some()
     }
 
-    /// 缩放到 `next` 倍；`anchor`（窗口坐标）下面的那一点保持不动，没有就以画布中心为准
-    fn zoom_to(&mut self, next: f32, anchor: Option<Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
+    /// 缩放到 `next` 倍；`anchor`（窗口坐标）下面的那一点保持不动，没有就以画布中心为准。
+    /// `instant = true` 用于触控板双指捏合（1:1 跟手），`false` 用于滚轮/按钮/快捷键/双击（走灵动果冻弹簧）。
+    fn zoom_to(
+        &mut self,
+        next: f32,
+        anchor: Option<Point<Pixels>>,
+        instant: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let viewport = window.viewport_size();
+        self.ensure_anim_init(viewport);
         let cur = self.effective_zoom(viewport);
         let next = next.clamp(LIGHTBOX_MIN_ZOOM, LIGHTBOX_MAX_ZOOM);
         if (next - cur).abs() < 1e-4 {
@@ -277,18 +317,47 @@ impl ImageLightboxView {
         self.pan = point(px(ax - (ax - px0) * k), px(ay - (ay - py0) * k));
         self.zoom = Some(next);
         self.clamp_pan(next, viewport);
+        if instant || cx.reduce_motion() {
+            self.anim_zoom.jump(next);
+            self.anim_pan_x.jump(f32::from(self.pan.x));
+            self.anim_pan_y.jump(f32::from(self.pan.y));
+        } else {
+            self.anim_zoom.animate_to_with(next, motion::SPRING_POPOVER);
+            self.anim_pan_x.animate_to_with(f32::from(self.pan.x), motion::SPRING_POPOVER);
+            self.anim_pan_y.animate_to_with(f32::from(self.pan.y), motion::SPRING_POPOVER);
+        }
         cx.notify();
     }
 
-    fn zoom_by(&mut self, factor: f32, anchor: Option<Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
+    fn zoom_by(
+        &mut self,
+        factor: f32,
+        anchor: Option<Point<Pixels>>,
+        instant: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let cur = self.effective_zoom(window.viewport_size());
-        self.zoom_to(cur * factor, anchor, window, cx);
+        self.zoom_to(cur * factor, anchor, instant, window, cx);
     }
 
-    fn reset_fit(&mut self, cx: &mut Context<Self>) {
+    /// 还原适应画布：缩放倍率与偏移量同步按果冻弹簧丝滑回弹至居中适应状态
+    fn reset_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let viewport = window.viewport_size();
+        self.ensure_anim_init(viewport);
+        let fit = self.fit_scale(viewport);
         self.zoom = None;
         self.pan = point(px(0.), px(0.));
         self.drag = None;
+        if cx.reduce_motion() {
+            self.anim_zoom.jump(fit);
+            self.anim_pan_x.jump(0.0);
+            self.anim_pan_y.jump(0.0);
+        } else {
+            self.anim_zoom.animate_to_with(fit, motion::SPRING_ENTER);
+            self.anim_pan_x.animate_to_with(0.0, motion::SPRING_ENTER);
+            self.anim_pan_y.animate_to_with(0.0, motion::SPRING_ENTER);
+        }
         cx.notify();
     }
 
@@ -465,14 +534,48 @@ impl Render for ImageLightboxView {
                 .to_string()
         };
 
+        let fit = self.fit_scale(viewport);
         let zoom = self.effective_zoom(viewport);
-        if self.zoom.is_some() {
+        if self.zoom.is_some() && self.drag.is_none() {
             self.clamp_pan(zoom, viewport);
         }
+        self.ensure_anim_init(viewport);
+        // 处于 Fit 适应模式时：若当前未在执行还原缩放弹簧，直接锁步紧跟当前帧画布 fit，
+        // 保证全屏/展开形变期间图片与外框完全同步、零撕裂；
+        // 若正在从手动缩放弹簧还原到 Fit 且中途全屏或窗口改尺寸，则平滑改标到新 fit，避免画面瞬跳
+        if self.anim_ready && self.zoom.is_none() {
+            if self.anim_zoom.is_moving() {
+                if (self.anim_zoom.target() - fit).abs() > 0.002 {
+                    self.anim_zoom.animate_to_with(fit, motion::SPRING_ENTER);
+                }
+            } else {
+                self.anim_zoom.jump(fit);
+            }
+        }
+        self.anim_zoom.on_frame_render();
+        self.anim_pan_x.on_frame_render();
+        self.anim_pan_y.on_frame_render();
+        if self.anim_zoom.is_moving() || self.anim_pan_x.is_moving() || self.anim_pan_y.is_moving() {
+            window.request_animation_frame();
+        }
+        let draw_zoom = if self.anim_ready {
+            self.anim_zoom.value().clamp(LIGHTBOX_MIN_ZOOM * 0.85, LIGHTBOX_MAX_ZOOM * 1.1)
+        } else {
+            zoom
+        };
+        let (draw_pan_x, draw_pan_y) = if self.anim_ready {
+            (self.anim_pan_x.value(), self.anim_pan_y.value())
+        } else {
+            (f32::from(self.pan.x), f32::from(self.pan.y))
+        };
+        let is_fit_lock = self.zoom.is_none()
+            && !self.anim_zoom.is_moving()
+            && !self.anim_pan_x.is_moving()
+            && !self.anim_pan_y.is_moving();
+
         let pannable = current_img.is_some();
         let dragging = self.drag.is_some_and(|d| d.moved);
-        let fit = self.fit_scale(viewport);
-        let zoom_pct = format!("{}%", (zoom * 100.0).round() as u32);
+        let zoom_pct = format!("{}%", (draw_zoom * 100.0).round().max(1.0) as u32);
         let dims = current_img
             .as_ref()
             .map(|i| format!("{} × {}", i.logical_width.round() as u32, i.logical_height.round() as u32));
@@ -567,9 +670,9 @@ impl Render for ImageLightboxView {
         let (sw, sh) = self.stage_size(viewport);
         let content: AnyElement = if let Some(cached) = current_img.clone() {
             let (nw, nh) = self.natural_size();
-            let (dw, dh) = ((nw * zoom).max(1.0), (nh * zoom).max(1.0));
-            let left = (sw - dw) / 2.0 + f32::from(self.pan.x);
-            let top = (sh - dh) / 2.0 + f32::from(self.pan.y);
+            let (dw, dh) = ((nw * draw_zoom).max(1.0), (nh * draw_zoom).max(1.0));
+            let left = (sw - dw) / 2.0 + draw_pan_x;
+            let top = (sh - dh) / 2.0 + draw_pan_y;
             let radius = self.corner_radius;
             let image = cached.render_image.clone();
             let key = Arc::as_ptr(&image) as usize;
@@ -606,9 +709,21 @@ impl Render for ImageLightboxView {
                     canvas(
                         |_, _, _| (),
                         move |stage, _, window, _| {
+                            // 直接按本帧实时 `stage.size` 居中与计算 Fit，确保进入/退出全屏、
+                            // 窗口尺寸突变与外框动画完全同帧锁步，杜绝任何 1 帧滞后割裂感
+                            let st_w = f32::from(stage.size.width).max(1.0);
+                            let st_h = f32::from(stage.size.height).max(1.0);
+                            let paint_zoom = if is_fit_lock {
+                                Self::fit_scale_for_stage(nw, nh, st_w, st_h)
+                            } else {
+                                draw_zoom
+                            };
+                            let (pdw, pdh) = ((nw * paint_zoom).max(1.0), (nh * paint_zoom).max(1.0));
+                            let pleft = (st_w - pdw) / 2.0 + draw_pan_x;
+                            let ptop = (st_h - pdh) / 2.0 + draw_pan_y;
                             let rect = Bounds::new(
-                                stage.origin + point(px(left), px(top)),
-                                gpui_kit::size(px(dw), px(dh)),
+                                stage.origin + point(px(pleft), px(ptop)),
+                                gpui_kit::size(px(pdw), px(pdh)),
                             );
                             paint_image_in_rounded_rect(&image, rect, stage, radius, window);
                         },
@@ -695,7 +810,7 @@ impl Render for ImageLightboxView {
                 let tip = locale.text("image_zoom_reset");
                 move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
             })
-            .on_click(cx.listener(|this, _, _, cx| this.reset_fit(cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.reset_fit(window, cx)))
             .child(zoom_pct);
         // 适应窗口 ↔ 原始尺寸
         let (toggle_icon, toggle_tip) = if is_fit && !at_actual {
@@ -731,23 +846,23 @@ impl Render for ImageLightboxView {
                     .child(
                         lb_icon_btn("img-lb-zoom-out", "icons/zoom-out.svg", locale.text("image_zoom_out"), c)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.zoom_by(1.0 / LIGHTBOX_ZOOM_STEP, None, window, cx)
+                                this.zoom_by(1.0 / LIGHTBOX_ZOOM_STEP, None, false, window, cx)
                             })),
                     )
                     .child(pct_btn)
                     .child(
                         lb_icon_btn("img-lb-zoom-in", "icons/zoom-in.svg", locale.text("image_zoom_in"), c)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.zoom_by(LIGHTBOX_ZOOM_STEP, None, window, cx)
+                                this.zoom_by(LIGHTBOX_ZOOM_STEP, None, false, window, cx)
                             })),
                     )
                     .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(c.divider))
                     .child(lb_icon_btn("img-lb-fit-toggle", toggle_icon, toggle_tip, c).on_click(cx.listener(
                         move |this, _, window, cx| {
                             if is_fit && !at_actual {
-                                this.zoom_to(1.0, None, window, cx);
+                                this.zoom_to(1.0, None, false, window, cx);
                             } else {
-                                this.reset_fit(cx);
+                                this.reset_fit(window, cx);
                             }
                         },
                     ))),
@@ -759,7 +874,7 @@ impl Render for ImageLightboxView {
         let stage_events = canvas(
             move |bounds, _, _| stage_slot.set(bounds),
             move |bounds, _, window, _| {
-                // 触控板捏合：窗口层面接住（编辑区的整页缩放在弹窗打开时不处理它）
+                // 触控板捏合：窗口层面接住（1:1 实时跟手不滞后）
                 let weak_p = weak.clone();
                 window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble || !bounds.contains(&ev.position) {
@@ -770,9 +885,9 @@ impl Render for ImageLightboxView {
                         return;
                     }
                     let factor = (1.0 + ev.delta).max(0.2);
-                    let _ = weak_p.update(cx, |this, cx| this.zoom_by(factor, Some(ev.position), window, cx));
+                    let _ = weak_p.update(cx, |this, cx| this.zoom_by(factor, Some(ev.position), true, window, cx));
                 });
-                // 拖动：移出画布也跟手
+                // 拖动：移出画布也跟手，拖过边界施加橡皮筋阻尼，松手弹性回位
                 let weak_m = weak.clone();
                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble {
@@ -782,6 +897,18 @@ impl Render for ImageLightboxView {
                         let Some(mut drag) = this.drag else { return };
                         if ev.pressed_button != Some(MouseButton::Left) {
                             this.drag = None;
+                            let viewport = window.viewport_size();
+                            let zoom = this.effective_zoom(viewport);
+                            this.clamp_pan(zoom, viewport);
+                            if cx.reduce_motion() {
+                                this.anim_pan_x.jump(f32::from(this.pan.x));
+                                this.anim_pan_y.jump(f32::from(this.pan.y));
+                            } else {
+                                this.anim_pan_x
+                                    .animate_to_with(f32::from(this.pan.x), motion::SPRING_ENTER);
+                                this.anim_pan_y
+                                    .animate_to_with(f32::from(this.pan.y), motion::SPRING_ENTER);
+                            }
                             cx.notify();
                             return;
                         }
@@ -792,11 +919,26 @@ impl Render for ImageLightboxView {
                         drag.moved = true;
                         this.drag = Some(drag);
                         let viewport = window.viewport_size();
+                        this.ensure_anim_init(viewport);
                         let zoom = this.effective_zoom(viewport);
                         if this.pannable() {
                             this.zoom.get_or_insert(zoom);
-                            this.pan = drag.start_pan + delta;
-                            this.clamp_pan(zoom, viewport);
+                            let raw_x = f32::from(drag.start_pan.x + delta.x);
+                            let raw_y = f32::from(drag.start_pan.y + delta.y);
+                            let (max_x, max_y) = this.pan_bounds(zoom, viewport);
+                            let damp = |v: f32, limit: f32| {
+                                if v > limit {
+                                    limit + motion::rubber_band(v - limit, 72.0, 0.55)
+                                } else if v < -limit {
+                                    -limit + motion::rubber_band(v + limit, 72.0, 0.55)
+                                } else {
+                                    v
+                                }
+                            };
+                            let (dx, dy) = (damp(raw_x, max_x), damp(raw_y, max_y));
+                            this.pan = point(px(dx), px(dy));
+                            this.anim_pan_x.jump(dx);
+                            this.anim_pan_y.jump(dy);
                         }
                         cx.notify();
                     });
@@ -808,6 +950,25 @@ impl Render for ImageLightboxView {
                     }
                     let _ = weak_u.update(cx, |this, cx| {
                         let Some(drag) = this.drag.take() else { return };
+                        if drag.moved {
+                            let viewport = window.viewport_size();
+                            let zoom = this.effective_zoom(viewport);
+                            let before = this.pan;
+                            this.clamp_pan(zoom, viewport);
+                            if (f32::from(this.pan.x) - f32::from(before.x)).abs() > 0.5
+                                || (f32::from(this.pan.y) - f32::from(before.y)).abs() > 0.5
+                            {
+                                if cx.reduce_motion() {
+                                    this.anim_pan_x.jump(f32::from(this.pan.x));
+                                    this.anim_pan_y.jump(f32::from(this.pan.y));
+                                } else {
+                                    this.anim_pan_x
+                                        .animate_to_with(f32::from(this.pan.x), motion::SPRING_ENTER);
+                                    this.anim_pan_y
+                                        .animate_to_with(f32::from(this.pan.y), motion::SPRING_ENTER);
+                                }
+                            }
+                        }
                         cx.notify();
                         // 在图片外的空白处单击（没拖动）＝关闭
                         if !drag.moved && !drag.on_image && ev.click_count <= 1 && bounds.contains(&ev.position) {
@@ -822,10 +983,9 @@ impl Render for ImageLightboxView {
 
         let image_rect = current_img.as_ref().map(|_| {
             let (nw, nh) = self.natural_size();
-            let (dw, dh) = (nw * zoom, nh * zoom);
+            let (dw, dh) = (nw * draw_zoom, nh * draw_zoom);
             let origin = stage_bounds.origin
-                + point(px((sw - dw) / 2.0), px((sh - dh) / 2.0))
-                + self.pan;
+                + point(px((sw - dw) / 2.0 + draw_pan_x), px((sh - dh) / 2.0 + draw_pan_y));
             Bounds::new(origin, gpui_kit::size(px(dw), px(dh)))
         });
 
@@ -848,29 +1008,36 @@ impl Render for ImageLightboxView {
                             // 双击图片：适应窗口 ↔ 100%（小图适应时已是 100%，改为放大到 2 倍）
                             if this.zoom.is_none() {
                                 let target = if fit >= 0.995 { 2.0 } else { 1.0 };
-                                this.zoom_to(target, Some(ev.position), window, cx);
+                                this.zoom_to(target, Some(ev.position), false, window, cx);
                             } else {
-                                this.reset_fit(cx);
+                                this.reset_fit(window, cx);
                             }
                         }
                         return;
                     }
-                    this.drag = Some(DragState { origin: ev.position, start_pan: this.pan, on_image, moved: false });
+                    let start_pan = point(px(this.anim_pan_x.value()), px(this.anim_pan_y.value()));
+                    this.pan = start_pan;
+                    this.anim_pan_x.jump(f32::from(start_pan.x));
+                    this.anim_pan_y.jump(f32::from(start_pan.y));
+                    this.drag = Some(DragState { origin: ev.position, start_pan, on_image, moved: false });
                     cx.notify();
                 }),
             )
-            // 鼠标滚轮 / Ctrl+滚轮：以指针为中心缩放；触控板双指滑动（精确像素增量）：平移
+            // 鼠标滚轮 / Ctrl+滚轮：以指针为中心果冻弹簧缩放；触控板双指滑动（精确像素增量）：1:1 平移
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                 cx.stop_propagation();
                 let ctrl = ev.modifiers.control || ev.modifiers.platform;
                 match ev.delta {
                     ScrollDelta::Pixels(d) if !ctrl => {
                         let viewport = window.viewport_size();
+                        this.ensure_anim_init(viewport);
                         let zoom = this.effective_zoom(viewport);
                         if this.pannable() {
                             this.zoom.get_or_insert(zoom);
                             this.pan += d;
                             this.clamp_pan(zoom, viewport);
+                            this.anim_pan_x.jump(f32::from(this.pan.x));
+                            this.anim_pan_y.jump(f32::from(this.pan.y));
                             cx.notify();
                         }
                     }
@@ -881,7 +1048,7 @@ impl Render for ImageLightboxView {
                             ScrollDelta::Pixels(p) => f32::from(p.y) / 60.0,
                         };
                         if steps.abs() > 1e-3 {
-                            this.zoom_by(LIGHTBOX_ZOOM_STEP.powf(steps), Some(ev.position), window, cx);
+                            this.zoom_by(LIGHTBOX_ZOOM_STEP.powf(steps), Some(ev.position), false, window, cx);
                         }
                     }
                 }
@@ -904,19 +1071,19 @@ impl Render for ImageLightboxView {
                     }
                     "+" | "=" => {
                         cx.stop_propagation();
-                        this.zoom_by(LIGHTBOX_ZOOM_STEP, None, window, cx);
+                        this.zoom_by(LIGHTBOX_ZOOM_STEP, None, false, window, cx);
                     }
                     "-" | "_" => {
                         cx.stop_propagation();
-                        this.zoom_by(1.0 / LIGHTBOX_ZOOM_STEP, None, window, cx);
+                        this.zoom_by(1.0 / LIGHTBOX_ZOOM_STEP, None, false, window, cx);
                     }
                     "0" => {
                         cx.stop_propagation();
-                        this.reset_fit(cx);
+                        this.reset_fit(window, cx);
                     }
                     "1" => {
                         cx.stop_propagation();
-                        this.zoom_to(1.0, None, window, cx);
+                        this.zoom_to(1.0, None, false, window, cx);
                     }
                     "c" if ctrl => {
                         cx.stop_propagation();
@@ -939,11 +1106,20 @@ pub(in crate::workspace) struct ImageViewer {
     open: motion::Spring,
     /// 0 = 编辑区，1 = 全屏
     full: motion::Spring,
+    /// 等待系统窗口切完 OS 全屏（最多 90ms）后再起跳 `full` 弹簧，避免窗口重排吃掉前半段过渡
+    full_pending: Option<(bool, std::time::Instant)>,
     closing: bool,
     /// 打开时所在的标签：切到别的标签或回到主页就直接收掉
     tab: usize,
     /// 窗口全屏是查看器打开的：退出全屏或关闭查看器时还原
     entered_os_fullscreen: bool,
+}
+
+impl ImageViewer {
+    /// 查看器是否已完全盖住编辑区（可跳过背后正文树渲染，把帧预算全部留给看图缩放与全屏动画）
+    pub(in crate::workspace) fn fully_open(&self) -> bool {
+        !self.closing && self.open.value() >= 0.995 && !self.open.is_moving()
+    }
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -1023,8 +1199,13 @@ impl MarkdownWorkspace {
             load_error: None,
             zoom: None,
             pan: point(px(0.), px(0.)),
+            anim_zoom: motion::Spring::new(1.0, motion::SPRING_POPOVER).with_rest(0.0008),
+            anim_pan_x: motion::Spring::new(0.0, motion::SPRING_POPOVER).with_rest(motion::PIXEL_REST),
+            anim_pan_y: motion::Spring::new(0.0, motion::SPRING_POPOVER).with_rest(motion::PIXEL_REST),
+            anim_ready: false,
             drag: None,
             stage: Rc::new(Cell::new(Bounds::default())),
+            stage_size_override: None,
             fullscreen: false,
             corner_radius: theme::PANEL_RADIUS,
             transparency: None,
@@ -1051,7 +1232,8 @@ impl MarkdownWorkspace {
         self.image_viewer = Some(ImageViewer {
             view,
             open,
-            full: motion::Spring::new(0.0, motion::SPRING_MORPH),
+            full: motion::Spring::new(0.0, motion::SPRING_FULLSCREEN),
+            full_pending: None,
             closing: false,
             tab: self.active_tab,
             entered_os_fullscreen: false,
@@ -1066,6 +1248,7 @@ impl MarkdownWorkspace {
             return;
         }
         v.closing = true;
+        v.full_pending = None;
         // 收起不回弹：干脆退回卡片
         if cx.reduce_motion() {
             v.open.jump(0.0);
@@ -1087,19 +1270,41 @@ impl MarkdownWorkspace {
         if v.closing {
             return;
         }
-        let entering = v.full.target() < 0.5;
+        let entering = match v.full_pending {
+            Some((pending_enter, _)) => !pending_enter,
+            None => v.full.target() < 0.5,
+        };
+        let mut toggled_os = false;
         if entering {
             if !window.is_fullscreen() {
                 window.toggle_fullscreen();
                 v.entered_os_fullscreen = true;
+                toggled_os = true;
             }
-            v.full.animate_to_with(1.0, motion::SPRING_MORPH);
+            if cx.reduce_motion() {
+                v.full_pending = None;
+                v.full.jump(1.0);
+            } else if toggled_os {
+                v.full_pending = Some((true, std::time::Instant::now()));
+            } else {
+                v.full_pending = None;
+                v.full.animate_to_with(1.0, motion::SPRING_FULLSCREEN);
+            }
         } else {
             if v.entered_os_fullscreen {
                 v.entered_os_fullscreen = false;
                 window.toggle_fullscreen();
+                toggled_os = true;
             }
-            v.full.animate_to_with(0.0, motion::SPRING_MORPH);
+            if cx.reduce_motion() {
+                v.full_pending = None;
+                v.full.jump(0.0);
+            } else if toggled_os {
+                v.full_pending = Some((false, std::time::Instant::now()));
+            } else {
+                v.full_pending = None;
+                v.full.animate_to_with(0.0, motion::SPRING_FULLSCREEN);
+            }
         }
         v.view.update(cx, |view, cx| {
             view.fullscreen = entering;
@@ -1120,7 +1325,8 @@ impl MarkdownWorkspace {
             window.request_animation_frame();
         }
         // 专注模式下编辑区铺满窗口，查看器也不要圆角
-        let base_radius = if self.chrome_hidden() { 0.0 } else { theme::PANEL_RADIUS };
+        let chrome_hidden = self.chrome_hidden();
+        let base_radius = if chrome_hidden { 0.0 } else { theme::PANEL_RADIUS };
         let left_doc = self.show_home || self.image_viewer.as_ref().is_some_and(|v| v.tab != self.active_tab);
         let v = self.image_viewer.as_mut()?;
         if left_doc && v.entered_os_fullscreen {
@@ -1136,24 +1342,46 @@ impl MarkdownWorkspace {
             }
             return None;
         }
-        if v.open.is_moving() || v.full.is_moving() {
+        if let Some((entering, started)) = v.full_pending {
+            if window.is_fullscreen() == entering
+                || started.elapsed() >= std::time::Duration::from_millis(90)
+            {
+                v.full_pending = None;
+                v.full.animate_to_with(
+                    if entering { 1.0 } else { 0.0 },
+                    motion::SPRING_FULLSCREEN,
+                );
+            } else {
+                window.request_animation_frame();
+            }
+        }
+        v.open.on_frame_render();
+        v.full.on_frame_render();
+        let morphing = v.open.is_moving() || v.full.is_moving() || v.full_pending.is_some();
+        if morphing {
             window.request_animation_frame();
         }
         let root = self.workspace_root_bounds.get();
         let panel = self.editor_panel_bounds.get();
         let area = self.editor_area_bounds.get();
         let screen = Bounds::new(root.origin, window.viewport_size());
-        // 几何跟着弹簧走（允许轻微冲过头），透明度、圆角另行夹在 0..1
-        let (t, f) = (v.open.value().clamp(0.0, 1.1), v.full.value().clamp(-0.1, 1.1));
+        // 全屏过渡严格贴合窗口边界 [0, 1]，杜绝越出屏幕边缘造成图框割裂；
+        // 展开到编辑区时保留轻微果冻弹入张力
+        let f = v.full.value().clamp(0.0, 1.0);
+        let t_max = if f > 0.01 || chrome_hidden { 1.0 } else { 1.03 };
+        let t = v.open.value().clamp(0.0, t_max);
         // 起点比编辑卡片略收一点，展开时有轻微的放大感
-        let inset = px(10.0 * (1.0 - t));
+        let inset = px(10.0 * (1.0 - t.min(1.0)));
         let start = Bounds::new(
             panel.origin + point(inset, inset),
             gpui_kit::size((panel.size.width - inset * 2.0).max(px(1.)), (panel.size.height - inset * 2.0).max(px(1.))),
         );
         let rect = lerp_bounds(lerp_bounds(start, area, t), screen, f);
-        let radius = base_radius * (1.0 - f.clamp(0.0, 1.0));
-        v.view.update(cx, |view, _| view.corner_radius = radius);
+        let radius = base_radius * (1.0 - f);
+        v.view.update(cx, |view, _| {
+            view.corner_radius = radius;
+            view.stage_size_override = Some(rect.size);
+        });
         Some(
             div()
                 .id("image-viewer-layer")

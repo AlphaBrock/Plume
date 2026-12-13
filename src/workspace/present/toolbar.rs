@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollEvent,
-    StatefulInteractiveElement, Styled, div, px, rgb,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Icon, Selectable, h_flex};
+use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::*;
 
 use crate::ui::motion::{self, Spring};
@@ -139,18 +139,32 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
-    /// 完整按钮行（按钮固定 32×32 与白板一致）
+    /// 完整按钮行（按钮固定 32×32 与白板一致，标注工具组使用 Traveling Lens 滑动指示胶囊）
     fn render_toolbar_buttons(
         &self,
         pal: Palette,
         tool: PresentTool,
         focus: &FocusHandle,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let locale = Self::locale(cx);
         let focus_prev = focus.clone();
         let focus_next = focus.clone();
         let focus_clear = focus.clone();
+        let tool_idx: usize = match tool {
+            PresentTool::Pointer => 0,
+            PresentTool::Pen => 1,
+            PresentTool::Laser => 2,
+            PresentTool::Eraser => 3,
+        };
+        let tool_lens_x = motion::spring_px(
+            "present-tool-lens-x",
+            tool_idx as f32 * (TOOL_BTN_SIZE + TOOL_GAP),
+            motion::LENS_SPRING,
+            window,
+            cx,
+        );
         let tool_button = |id: &'static str, icon: &'static str, tip: &'static str, t: PresentTool, cx: &mut Context<Self>| {
             let focus = focus.clone();
             Button::new(id)
@@ -158,9 +172,12 @@ impl MarkdownWorkspace {
                 .w(px(TOOL_BTN_SIZE))
                 .h(px(TOOL_BTN_SIZE))
                 .p_0()
-                .icon(Icon::default().path(icon))
+                .icon(
+                    Icon::default()
+                        .path(icon)
+                        .text_color(if tool == t { pal.accent } else { pal.text }),
+                )
                 .tooltip(tip)
-                .selected(tool == t)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     window.focus(&focus, cx);
                     let next = if tool == t && t != PresentTool::Pointer {
@@ -171,6 +188,53 @@ impl MarkdownWorkspace {
                     this.set_present_tool(next, cx);
                 }))
         };
+        let tool_group = div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(TOOL_GAP))
+            .child(motion::offset(
+                tool_lens_x,
+                0.0,
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(TOOL_BTN_SIZE))
+                    .h(px(TOOL_BTN_SIZE))
+                    .rounded(px(8.))
+                    .bg(pal.active_bg)
+                    .border_1()
+                    .border_color(pal.subtle_border),
+            ))
+            .child(tool_button(
+                "present-pointer",
+                "icons/mouse-pointer-2.svg",
+                locale.text("present_pointer"),
+                PresentTool::Pointer,
+                cx,
+            ))
+            .child(tool_button(
+                "present-pen",
+                "icons/pencil.svg",
+                locale.text("present_pen"),
+                PresentTool::Pen,
+                cx,
+            ))
+            .child(tool_button(
+                "present-laser",
+                "icons/mouse-pointer-click.svg",
+                locale.text("present_laser"),
+                PresentTool::Laser,
+                cx,
+            ))
+            .child(tool_button(
+                "present-eraser",
+                "icons/eraser.svg",
+                locale.text("present_eraser"),
+                PresentTool::Eraser,
+                cx,
+            ));
         let separator = || div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(pal.subtle_border);
 
         h_flex()
@@ -204,34 +268,7 @@ impl MarkdownWorkspace {
                     })),
             )
             .child(separator())
-            .child(tool_button(
-                "present-pointer",
-                "icons/mouse-pointer-2.svg",
-                locale.text("present_pointer"),
-                PresentTool::Pointer,
-                cx,
-            ))
-            .child(tool_button(
-                "present-pen",
-                "icons/pencil.svg",
-                locale.text("present_pen"),
-                PresentTool::Pen,
-                cx,
-            ))
-            .child(tool_button(
-                "present-laser",
-                "icons/mouse-pointer-click.svg",
-                locale.text("present_laser"),
-                PresentTool::Laser,
-                cx,
-            ))
-            .child(tool_button(
-                "present-eraser",
-                "icons/eraser.svg",
-                locale.text("present_eraser"),
-                PresentTool::Eraser,
-                cx,
-            ))
+            .child(tool_group)
             .child(separator())
             .child(
                 Button::new("present-clear-ink")
@@ -254,12 +291,13 @@ impl MarkdownWorkspace {
         &self,
         pal: Palette,
         layout: ViewportLayout,
-        tool: PresentTool,
-        focus: &FocusHandle,
         scroll_hint_active: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let p = self.presentation.as_ref()?;
+        let tool = p.ink.tool;
+        let focus = p.focus.clone();
         let now = Instant::now();
         let locale = Self::locale(cx);
         let (edge_x, edge_y) = corner_edges(layout.scale);
@@ -340,34 +378,39 @@ impl MarkdownWorkspace {
                 )
             })
             .when(buttons_alpha > 0.01, |d| {
-                d.child(
+                d.child(motion::offset(
+                    buttons_shift,
+                    0.0,
                     div()
                         .absolute()
-                        .left(px(TOOL_INSET + buttons_shift))
+                        .left(px(TOOL_INSET))
                         .top(px(TOOL_INSET))
                         .opacity(buttons_alpha)
-                        .child(self.render_toolbar_buttons(pal, tool, focus, cx)),
-                )
+                        .child(self.render_toolbar_buttons(pal, tool, &focus, window, cx)),
+                ))
             });
 
         let show_intro_hint = intro_active && !scroll_hint_active && layout.canvas_w >= 860.0 && reveal > 0.35;
-        let intro_hint = show_intro_hint.then(|| {
-            let hint_opacity = ((reveal - 0.35) / 0.65).clamp(0.0, 1.0);
-            div()
-                .flex_none()
-                .h(px(34.))
-                .px(px(12.))
-                .rounded(px(10.))
-                .bg(pal.card_surface.opacity(0.92))
-                .border_1()
-                .border_color(pal.panel_border)
-                .shadow(theme::card_shadow(cx))
-                .flex()
-                .items_center()
-                .text_size(px(12.))
-                .text_color(pal.text_muted)
-                .opacity(hint_opacity)
-                .child(locale.text("present_tools_hint"))
+        let intro_hint_presence =
+            motion::overlay_presence("present-tools-hint-presence", show_intro_hint, window, cx);
+        let intro_hint = intro_hint_presence.visible().then(|| {
+            intro_hint_presence.apply(
+                div()
+                    .flex_none()
+                    .h(px(34.))
+                    .px(px(12.))
+                    .rounded(px(10.))
+                    .bg(pal.card_surface.opacity(0.92))
+                    .border_1()
+                    .border_color(pal.panel_border)
+                    .shadow(theme::card_shadow(cx))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(pal.text_muted)
+                    .child(locale.text("present_tools_hint")),
+                motion::PopoverDirection::Right(6.0),
+            )
         });
 
         Some(
@@ -377,7 +420,11 @@ impl MarkdownWorkspace {
                 .bottom(px(edge_y))
                 .items_center()
                 .gap(px(10.))
-                .child(capsule)
+                .child(motion::animate_popover_dir(
+                    capsule,
+                    "present-toolbar-enter",
+                    motion::PopoverDirection::Up(8.0),
+                ))
                 .children(intro_hint)
                 .into_any_element(),
         )

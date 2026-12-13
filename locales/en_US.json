@@ -748,5 +748,7 @@
   "wb_with_background": "White",
   "wb_transparent": "Transparent",
   "wb_export_scale": "Scale",
-  "wb_elements_skipped": "{count} unsupported elements were left out"
+  "wb_elements_skipped": "{count} unsupported elements were left out",
+  "doc_opening": "Opening document…",
+  "wb_loading": "Loading whiteboard canvas…"
 }

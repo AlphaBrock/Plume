@@ -10,12 +10,25 @@ use std::sync::atomic::AtomicBool;
 use gpui_kit::{ScrollHandle, point, px};
 
 use crate::storage::home::HomeSnapshot;
+use crate::ui::motion::ViewDirection;
 use crate::whiteboard::WbError;
 use crate::workspace::types::{HomeTab, PicGoVerifyState, SettingsPage, UpdateCheckState};
+
+fn settings_page_order(page: SettingsPage) -> usize {
+    match page {
+        SettingsPage::General => 0,
+        SettingsPage::Editor => 1,
+        SettingsPage::Image => 2,
+        SettingsPage::Shortcuts => 3,
+        SettingsPage::Storage => 4,
+        SettingsPage::About => 5,
+    }
+}
 
 pub(in crate::workspace) struct HomeSettingsState {
     pub(in crate::workspace) tab: HomeTab,
     pub(in crate::workspace) tab_anim_epoch: u64,
+    pub(in crate::workspace) tab_nav_dir: ViewDirection,
     /// 主页「全部文档」当前浏览的目录
     pub(in crate::workspace) browse_dir: Option<PathBuf>,
     pub(in crate::workspace) snapshot: HomeSnapshot,
@@ -31,6 +44,7 @@ pub(in crate::workspace) struct HomeSettingsState {
     pub(in crate::workspace) settings_page: SettingsPage,
     pub(in crate::workspace) settings_scroll: ScrollHandle,
     pub(in crate::workspace) settings_anim_epoch: u64,
+    pub(in crate::workspace) settings_nav_dir: ViewDirection,
     /// 「关于」页里打开着版本说明详情页
     pub(in crate::workspace) release_notes_open: bool,
     /// 版本说明详情页当前选中的版本下标（`None` 表示查看全部版本时间线）
@@ -52,6 +66,7 @@ impl HomeSettingsState {
         Self {
             tab,
             tab_anim_epoch: 1,
+            tab_nav_dir: ViewDirection::Up,
             browse_dir,
             snapshot: HomeSnapshot::default(),
             snapshot_dirty: false,
@@ -63,6 +78,7 @@ impl HomeSettingsState {
             settings_page: SettingsPage::General,
             settings_scroll: ScrollHandle::new(),
             settings_anim_epoch: 1,
+            settings_nav_dir: ViewDirection::Up,
             release_notes_open: false,
             release_notes_selected: Some(0),
             update_check: UpdateCheckState::Idle,
@@ -76,9 +92,13 @@ impl HomeSettingsState {
         }
     }
 
-    /// 切换主页标签；换了标签才重播切换动画
+    /// 切换主页标签；换了标签才重播切换动画（按上下位置决定滑入方向）
     pub(in crate::workspace) fn select_tab(&mut self, target: HomeTab) {
         if self.tab != target {
+            self.tab_nav_dir = match target {
+                HomeTab::Recent => ViewDirection::Up,
+                HomeTab::AllDocs => ViewDirection::Down,
+            };
             self.tab_anim_epoch = self.tab_anim_epoch.wrapping_add(1);
         }
         self.tab = target;
@@ -185,6 +205,13 @@ impl HomeSettingsState {
         if self.settings_page == SettingsPage::Image && target != SettingsPage::Image {
             self.clear_picgo_verify_result();
         }
+        self.settings_nav_dir = if self.release_notes_open && self.settings_page == target {
+            ViewDirection::Right
+        } else if settings_page_order(target) >= settings_page_order(self.settings_page) {
+            ViewDirection::Up
+        } else {
+            ViewDirection::Down
+        };
         self.settings_page = target;
         self.release_notes_open = false;
         self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
@@ -196,6 +223,7 @@ impl HomeSettingsState {
         if !self.settings_open {
             self.settings_open = true;
             self.release_notes_open = false;
+            self.settings_nav_dir = ViewDirection::Left;
             self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
         }
     }
@@ -213,6 +241,7 @@ impl HomeSettingsState {
             return false;
         }
         self.leave_home();
+        self.tab_nav_dir = ViewDirection::Right;
         self.tab_anim_epoch = self.tab_anim_epoch.wrapping_add(1);
         true
     }
@@ -221,6 +250,7 @@ impl HomeSettingsState {
     pub(in crate::workspace) fn open_release_notes(&mut self) {
         self.release_notes_open = true;
         self.release_notes_selected = Some(0);
+        self.settings_nav_dir = ViewDirection::Left;
         self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
         self.reset_settings_scroll();
     }
@@ -228,6 +258,7 @@ impl HomeSettingsState {
     /// 从版本说明详情页退回「关于」页，滚回顶部
     pub(in crate::workspace) fn close_release_notes(&mut self) {
         self.release_notes_open = false;
+        self.settings_nav_dir = ViewDirection::Right;
         self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
         self.reset_settings_scroll();
     }

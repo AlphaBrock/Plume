@@ -336,7 +336,11 @@ impl MarkdownWorkspace {
                                 ),
                             )
                             .child(items.overflow_y_scrollbar());
-                        motion::animate_popover(card, ("code-lang-anim", block_id), 4.0)
+                        motion::animate_menu_dir(
+                            card,
+                            ("code-lang-anim", block_id),
+                            motion::PopoverDirection::Down(6.0),
+                        )
                     });
 
                 // 标题栏：左边语言图标 + 等宽字体的语言名（点开换语言），
@@ -362,6 +366,10 @@ impl MarkdownWorkspace {
                         if !this.collapsed_code_blocks.remove(&block_id) {
                             this.collapsed_code_blocks.insert(block_id);
                         }
+                        let next_epoch = this
+                            .code_fold_anim
+                            .map_or(1, |(_, ep, _)| ep.wrapping_add(1));
+                        this.code_fold_anim = Some((block_id, next_epoch, std::time::Instant::now()));
                         cx.notify();
                     }));
                 let copy_btn = Clipboard::new(("code-copy-btn", block_id))
@@ -419,50 +427,78 @@ impl MarkdownWorkspace {
                     .border_color(if is_active_code { pal.text_dimmed.opacity(0.45) } else { pal.code_border })
                     .when(!is_active_code, |d| d.hover(move |s| s.border_color(pal.text_dimmed.opacity(0.3))))
                     .overflow_hidden()
-                    .child(if is_folded {
-                        folded_bar(lang_dropdown, fold_btn, copy_btn).into_any_element()
-                    } else {
-                        // 和第一行代码垂直居中对齐（代码上留白 14，行高 1.5 倍字号）
-                        let line_h = (self.font_size() * 0.875 * 1.5).round();
-                        let top = (14.0 + (line_h - CODE_CTRL_H) / 2.0).max(4.0);
-                        // 底板从卡片顶边一直垫到控件下沿：gpui-base 的代码块自己也会在右上角写一个小语言名，
-                        // 只靠控件本身的底色盖不全（会露出 b、h 的头），这里整块盖住
-                        let controls = h_flex()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .pt(px(top))
-                            .pb(px(2.))
-                            .pl(px(4.))
-                            .pr(px(10.))
-                            .items_center()
-                            .gap(px(1.))
-                            .rounded_bl(px(8.))
-                            .bg(pal.code_bg)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            // 悬停/编辑时才出现：折叠、复制，和语言名之间一道竖线隔开
-                            .child(corner(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(1.))
-                                    .child(fold_btn)
-                                    .child(copy_btn)
-                                    .child(div().w(px(1.)).h(px(12.)).mx(px(4.)).bg(pal.text_dimmed.opacity(0.25)))
-                                    .into_any_element(),
-                            ))
-                            .child(
-                                div()
-                                    .font(crate::ui::theme::mono_font())
-                                    .text_color(pal.text_dimmed)
-                                    .child(lang_dropdown),
-                            );
-                        div()
-                            .relative()
-                            .w_full()
-                            .min_w_0()
-                            .child(rendered)
-                            .child(controls)
-                            .into_any_element()
+                    .child({
+                        let fold_anim_epoch = self
+                            .code_fold_anim
+                            .filter(|(id, _, started)| {
+                                *id == block_id
+                                    && started.elapsed() < std::time::Duration::from_millis(320)
+                            })
+                            .map(|(_, ep, _)| ep);
+                        if is_folded {
+                            let bar = folded_bar(lang_dropdown, fold_btn, copy_btn);
+                            if let Some(ep) = fold_anim_epoch {
+                                motion::animate_popover_dir(
+                                    bar,
+                                    ("code-fold-anim", ep as usize),
+                                    motion::PopoverDirection::Up(5.0),
+                                )
+                                .into_any_element()
+                            } else {
+                                bar.into_any_element()
+                            }
+                        } else {
+                            // 和第一行代码垂直居中对齐（代码上留白 14，行高 1.5 倍字号）
+                            let line_h = (self.font_size() * 0.875 * 1.5).round();
+                            let top = (14.0 + (line_h - CODE_CTRL_H) / 2.0).max(4.0);
+                            // 底板从卡片顶边一直垫到控件下沿：gpui-base 的代码块自己也会在右上角写一个小语言名，
+                            // 只靠控件本身的底色盖不全（会露出 b、h 的头），这里整块盖住
+                            let controls = h_flex()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .pt(px(top))
+                                .pb(px(2.))
+                                .pl(px(4.))
+                                .pr(px(10.))
+                                .items_center()
+                                .gap(px(1.))
+                                .rounded_bl(px(8.))
+                                .bg(pal.code_bg)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                // 悬停/编辑时才出现：折叠、复制，和语言名之间一道竖线隔开
+                                .child(corner(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(1.))
+                                        .child(fold_btn)
+                                        .child(copy_btn)
+                                        .child(div().w(px(1.)).h(px(12.)).mx(px(4.)).bg(pal.text_dimmed.opacity(0.25)))
+                                        .into_any_element(),
+                                ))
+                                .child(
+                                    div()
+                                        .font(crate::ui::theme::mono_font())
+                                        .text_color(pal.text_dimmed)
+                                        .child(lang_dropdown),
+                                );
+                            let body = div()
+                                .relative()
+                                .w_full()
+                                .min_w_0()
+                                .child(rendered)
+                                .child(controls);
+                            if let Some(ep) = fold_anim_epoch {
+                                motion::animate_popover_dir(
+                                    body,
+                                    ("code-unfold-anim", ep as usize),
+                                    motion::PopoverDirection::Down(6.0),
+                                )
+                                .into_any_element()
+                            } else {
+                                body.into_any_element()
+                            }
+                        }
                     });
 
                 rendered = card.into_any_element();
@@ -565,7 +601,7 @@ impl MarkdownWorkspace {
                 if link_blk == idx && self.selected_byte_range().is_empty() && self.selected_image.is_none() {
                     let open_url = link_url.clone();
                     let unlink_range = link_range.clone();
-                    item_box = item_box.child(
+                    item_box = item_box.child(motion::animate_popover_dir(
                         h_flex()
                             .mt(px(6.))
                             .child(
@@ -635,7 +671,9 @@ impl MarkdownWorkspace {
                                         })),
                                     ),
                             ),
-                    );
+                        ("lnk-bar-anim", block_id),
+                        motion::PopoverDirection::Down(6.0),
+                    ));
                 }
             }
 
@@ -645,10 +683,15 @@ impl MarkdownWorkspace {
                 && img_addr.block_index() == idx
                 && matches!(img_addr, LeafAddr::Block(_))
             {
-                item_box = item_box.child(
+                let img_anim_key = (block_id as usize)
+                    .wrapping_mul(31)
+                    .wrapping_add(img_piece_idx);
+                item_box = item_box.child(motion::animate_popover_dir(
                     self.image_props_toolbar(img_addr, img_piece_idx, block_id, pal, locale, cx)
                         .mt(px(6.)),
-                );
+                    ("img-props-bar-anim", img_anim_key),
+                    motion::PopoverDirection::Down(6.0),
+                ));
             }
 
         item_box

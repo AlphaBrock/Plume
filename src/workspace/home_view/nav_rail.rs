@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use gpui_kit::{
     AnyElement, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, div, px, transparent_black,
+    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
+    transparent_black,
 };
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -15,6 +16,7 @@ use gpui_kit::prelude::*;
 
 use crate::storage::sidebar;
 use crate::ui::i18n::Locale;
+use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::{menu_key, tool_tip};
 use crate::workspace::MarkdownWorkspace;
@@ -26,10 +28,11 @@ impl MarkdownWorkspace {
         pal: Palette,
         locale: Locale,
         has_active_doc: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.home.settings_open {
-            return self.render_settings_nav_rail(pal, locale, has_active_doc, cx);
+            return self.render_settings_nav_rail(pal, locale, has_active_doc, window, cx);
         }
 
         // ---- 左侧 MicaAlt 毛玻璃导航栏 ----
@@ -57,7 +60,6 @@ impl MarkdownWorkspace {
                     FontWeight::NORMAL
                 })
                 .text_color(if active { pal.text } else { pal.text_muted })
-                .when(active, |d| d.bg(pal.active_bg))
                 .when(!active, |d| {
                     d.hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
                 })
@@ -353,30 +355,64 @@ impl MarkdownWorkspace {
                             })),
                     ),
             )
-            .child(
-                v_flex()
-                    .px(px(10.))
-                    .pb(px(10.))
-                    .gap(px(2.))
-                    .child(nav_item(
-                        "home-tab-all",
-                        "icons/file-text.svg",
-                        locale.text("home_tab_all"),
-                        self.home.snapshot.docs.len(),
-                        self.home.tab == HomeTab::AllDocs,
-                        HomeTab::AllDocs,
-                        cx,
-                    ))
-                    .child(nav_item(
-                        "home-tab-recent",
-                        "icons/clock.svg",
-                        locale.text("home_tab_recent"),
-                        self.home.snapshot.recent_docs.len(),
-                        self.home.tab == HomeTab::Recent,
-                        HomeTab::Recent,
-                        cx,
-                    )),
-            )
+            .child({
+                let active_tab_ix = match self.home.tab {
+                    HomeTab::AllDocs => 0usize,
+                    HomeTab::Recent => 1usize,
+                };
+                // 主页「全部文档 / 最近打开」Traveling Lens 滑动选区胶囊
+                let lens_y = motion::spring_px(
+                    "home-tab-lens-y",
+                    active_tab_ix as f32 * 36.0,
+                    motion::LENS_SPRING,
+                    window,
+                    cx,
+                );
+                div().px(px(10.)).pb(px(10.)).child(
+                    v_flex()
+                        .relative()
+                        .w_full()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(lens_y))
+                                .h(px(34.))
+                                .rounded(px(8.))
+                                .bg(pal.active_bg)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(2.))
+                                        .top(px(9.))
+                                        .w(px(3.))
+                                        .h(px(16.))
+                                        .rounded_full()
+                                        .bg(pal.accent),
+                                ),
+                        )
+                        .child(nav_item(
+                            "home-tab-all",
+                            "icons/file-text.svg",
+                            locale.text("home_tab_all"),
+                            self.home.snapshot.docs.len(),
+                            self.home.tab == HomeTab::AllDocs,
+                            HomeTab::AllDocs,
+                            cx,
+                        ))
+                        .child(nav_item(
+                            "home-tab-recent",
+                            "icons/clock.svg",
+                            locale.text("home_tab_recent"),
+                            self.home.snapshot.recent_docs.len(),
+                            self.home.tab == HomeTab::Recent,
+                            HomeTab::Recent,
+                            cx,
+                        )),
+                )
+            })
             .child(Separator::horizontal().mx(px(12.)))
             .child(
                 h_flex()
@@ -508,6 +544,7 @@ impl MarkdownWorkspace {
         pal: Palette,
         locale: Locale,
         has_active_doc: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let nav_row = |id: &'static str,
@@ -532,7 +569,6 @@ impl MarkdownWorkspace {
                     FontWeight::NORMAL
                 })
                 .text_color(if active { pal.text } else { pal.text_muted })
-                .when(active, |d| d.bg(pal.active_bg))
                 .when(!active, |d| {
                     d.hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
                 })
@@ -551,6 +587,23 @@ impl MarkdownWorkspace {
                 )
                 .child(div().truncate().child(label))
         };
+
+        let active_page_ix = match self.home.settings_page {
+            SettingsPage::General => 0usize,
+            SettingsPage::Editor => 1usize,
+            SettingsPage::Image => 2usize,
+            SettingsPage::Shortcuts => 3usize,
+            SettingsPage::Storage => 4usize,
+            SettingsPage::About => 5usize,
+        };
+        // 设置分类左侧导航 Traveling Lens 滑动选区胶囊
+        let settings_lens_y = motion::spring_px(
+            "settings-nav-lens-y",
+            active_page_ix as f32 * 36.0,
+            motion::LENS_SPRING,
+            window,
+            cx,
+        );
 
         let current_doc_title = self.document_title(locale);
         v_flex()
@@ -604,53 +657,74 @@ impl MarkdownWorkspace {
                     .child(locale.text("settings_title")),
             )
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .px(px(10.))
-                    .gap(px(2.))
-                    .child(nav_row(
-                        "settings-nav-general",
-                        "icons/sliders-horizontal.svg",
-                        locale.text("settings_nav_general"),
-                        SettingsPage::General,
-                        cx,
-                    ))
-                    .child(nav_row(
-                        "settings-nav-editor",
-                        "icons/pen-line.svg",
-                        locale.text("settings_nav_editor"),
-                        SettingsPage::Editor,
-                        cx,
-                    ))
-                    .child(nav_row(
-                        "settings-nav-image",
-                        "icons/image.svg",
-                        locale.text("settings_nav_image"),
-                        SettingsPage::Image,
-                        cx,
-                    ))
-                    .child(nav_row(
-                        "settings-nav-shortcuts",
-                        "icons/keyboard.svg",
-                        locale.text("menu_shortcuts"),
-                        SettingsPage::Shortcuts,
-                        cx,
-                    ))
-                    .child(nav_row(
-                        "settings-nav-storage",
-                        "icons/hard-drive.svg",
-                        locale.text("settings_nav_storage"),
-                        SettingsPage::Storage,
-                        cx,
-                    ))
-                    .child(nav_row(
-                        "settings-nav-about",
-                        "icons/info.svg",
-                        locale.text("settings_nav_about"),
-                        SettingsPage::About,
-                        cx,
-                    )),
+                div().flex_1().min_h_0().px(px(10.)).child(
+                    v_flex()
+                        .relative()
+                        .w_full()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(settings_lens_y))
+                                .h(px(34.))
+                                .rounded(px(8.))
+                                .bg(pal.active_bg)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(2.))
+                                        .top(px(9.))
+                                        .w(px(3.))
+                                        .h(px(16.))
+                                        .rounded_full()
+                                        .bg(pal.accent),
+                                ),
+                        )
+                        .child(nav_row(
+                            "settings-nav-general",
+                            "icons/sliders-horizontal.svg",
+                            locale.text("settings_nav_general"),
+                            SettingsPage::General,
+                            cx,
+                        ))
+                        .child(nav_row(
+                            "settings-nav-editor",
+                            "icons/pen-line.svg",
+                            locale.text("settings_nav_editor"),
+                            SettingsPage::Editor,
+                            cx,
+                        ))
+                        .child(nav_row(
+                            "settings-nav-image",
+                            "icons/image.svg",
+                            locale.text("settings_nav_image"),
+                            SettingsPage::Image,
+                            cx,
+                        ))
+                        .child(nav_row(
+                            "settings-nav-shortcuts",
+                            "icons/keyboard.svg",
+                            locale.text("menu_shortcuts"),
+                            SettingsPage::Shortcuts,
+                            cx,
+                        ))
+                        .child(nav_row(
+                            "settings-nav-storage",
+                            "icons/hard-drive.svg",
+                            locale.text("settings_nav_storage"),
+                            SettingsPage::Storage,
+                            cx,
+                        ))
+                        .child(nav_row(
+                            "settings-nav-about",
+                            "icons/info.svg",
+                            locale.text("settings_nav_about"),
+                            SettingsPage::About,
+                            cx,
+                        )),
+                ),
             )
             .when(has_active_doc, |d| {
                 d.child(self.render_resume_doc_card(pal, locale, current_doc_title, cx))

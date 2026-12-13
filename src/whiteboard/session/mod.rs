@@ -427,6 +427,7 @@ impl WhiteboardSession {
                         }),
                 );
             alert
+                .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .close_button(false)
                 .keyboard(true)
                 .centered()

@@ -256,7 +256,11 @@ impl MarkdownWorkspace {
                                     }),
                             ),
                     );
-                motion::animate_popover(card, ("tbl-resize-anim", block_id), 4.0)
+                motion::animate_menu_dir(
+                    card,
+                    ("tbl-resize-anim", block_id),
+                    motion::PopoverDirection::Down(6.0),
+                )
             });
 
         // 按钮和格式栏、/ 菜单同一套（menu::tool_cell）
@@ -321,7 +325,11 @@ impl MarkdownWorkspace {
                     .position(anchor_pos)
                     .anchor(Anchor::BottomLeft)
                     .snap_to_window_with_margin(px(10.))
-                    .child(bar),
+                    .child(motion::animate_popover_dir(
+                        bar,
+                        ("tbl-float-bar-anim", block_id),
+                        motion::PopoverDirection::Up(6.0),
+                    )),
             )
             .with_priority(1)
             .into_any_element(),
@@ -348,56 +356,103 @@ impl MarkdownWorkspace {
         Some(viewport.top() + px(BAR_H))
     }
 
-    /// 渲染悬停在选区上方的浮动格式微工具条。
-    pub(in crate::workspace) fn render_selection_floating_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.mode != EditorViewMode::Wysiwyg
-            || self.dragging
-            || self.overlay.slash_menu.is_some()
-            || self.selected_image.is_some()
-            || self.image_viewer.is_some()
-            || self.whiteboard_editor.is_some()
-        {
+    /// 渲染悬停在选区上方的浮动格式微工具条（支持进场临界阻尼滑入与退场干脆淡出）。
+    pub(in crate::workspace) fn render_selection_floating_bar(
+        &self,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let active_anchor: Option<(Anchor, gpui_kit::Point<Pixels>, motion::PopoverDirection)> =
+            if self.mode != EditorViewMode::Wysiwyg
+                || self.dragging
+                || self.overlay.slash_menu.is_some()
+                || self.selected_image.is_some()
+                || self.image_viewer.is_some()
+                || self.whiteboard_editor.is_some()
+            {
+                None
+            } else {
+                // 跨块选区：浮动条放在选区开头那一块；表格内跨单元格划选时表格工具条已在上方，避免叠在一起
+                let target = if let Some((start, end)) = self.cross_selection() {
+                    let in_same_table = matches!(
+                        (start.leaf, end.leaf),
+                        (
+                            LeafAddr::TableCell { block: b1, .. },
+                            LeafAddr::TableCell { block: b2, .. }
+                        ) if b1 == b2
+                    );
+                    if in_same_table {
+                        None
+                    } else {
+                        self.doc.leaf_key_for(start.leaf).map(|k| (k, start.offset, false))
+                    }
+                } else {
+                    let sel = self.selected_byte_range();
+                    if sel.is_empty() {
+                        None
+                    } else {
+                        self.cursor_leaf.and_then(|addr| {
+                            // 代码块/Frontmatter 不弹富文本格式条
+                            self.doc.leaf_rich_text(addr)?;
+                            let is_table_header = matches!(addr, LeafAddr::TableCell { row: None, .. });
+                            Some((self.doc.leaf_key_for(addr)?, sel.start, is_table_header))
+                        })
+                    }
+                };
+                target.and_then(|(key, index, below_header_cell)| {
+                    let (pos, line_h) = {
+                        let geoms = self.view_cache.geometries.borrow();
+                        let geom = geoms.get(&key)?;
+                        (geom.position_for_index(index), geom.line_height().max(px(20.)))
+                    };
+                    // 选区滚出编辑区就不画；贴顶时不越过格式栏
+                    let viewport = self.scroll_handle.bounds();
+                    let min_y = if viewport.size.height > px(1.) {
+                        if pos.y < viewport.top() || pos.y > viewport.bottom() {
+                            return None;
+                        }
+                        viewport.top() + px(44.)
+                    } else {
+                        px(48.)
+                    };
+                    Some(if below_header_cell {
+                        (
+                            Anchor::TopLeft,
+                            point(pos.x, pos.y + line_h + px(8.)),
+                            motion::PopoverDirection::Down(6.0),
+                        )
+                    } else {
+                        (
+                            Anchor::BottomLeft,
+                            point(pos.x, (pos.y - px(8.)).max(min_y)),
+                            motion::PopoverDirection::Up(6.0),
+                        )
+                    })
+                })
+            };
+
+        let presence = motion::overlay_presence(
+            "sel-float-bar-presence",
+            active_anchor.is_some(),
+            window,
+            cx,
+        );
+        let last_slot = window.use_keyed_state(
+            "sel-float-bar-last",
+            cx,
+            |_, _| None::<(Anchor, gpui_kit::Point<Pixels>, motion::PopoverDirection)>,
+        );
+        if let Some(cur) = active_anchor {
+            last_slot.update(cx, |s, _| *s = Some(cur));
+        }
+        if !presence.visible() {
+            if last_slot.read(cx).is_some() {
+                last_slot.update(cx, |s, _| *s = None);
+            }
             return None;
         }
-        // 跨块选区：浮动条放在选区开头那一块；表格内跨单元格划选时表格工具条已在上方，避免叠在一起
-        let (key, index, below_header_cell) = if let Some((start, end)) = self.cross_selection() {
-            let in_same_table = matches!(
-                (start.leaf, end.leaf),
-                (
-                    LeafAddr::TableCell { block: b1, .. },
-                    LeafAddr::TableCell { block: b2, .. }
-                ) if b1 == b2
-            );
-            if in_same_table {
-                return None;
-            }
-            (self.doc.leaf_key_for(start.leaf)?, start.offset, false)
-        } else {
-            let sel = self.selected_byte_range();
-            if sel.is_empty() {
-                return None;
-            }
-            let addr = self.cursor_leaf?;
-            // 代码块/Frontmatter 不弹富文本格式条
-            self.doc.leaf_rich_text(addr)?;
-            let is_table_header = matches!(addr, LeafAddr::TableCell { row: None, .. });
-            (self.doc.leaf_key_for(addr)?, sel.start, is_table_header)
-        };
-        let (pos, line_h) = {
-            let geoms = self.view_cache.geometries.borrow();
-            let geom = geoms.get(&key)?;
-            (geom.position_for_index(index), geom.line_height().max(px(20.)))
-        };
-        // 选区滚出编辑区就不画；贴顶时不越过格式栏
-        let viewport = self.scroll_handle.bounds();
-        let min_y = if viewport.size.height > px(1.) {
-            if pos.y < viewport.top() || pos.y > viewport.bottom() {
-                return None;
-            }
-            viewport.top() + px(44.)
-        } else {
-            px(48.)
-        };
+        let (anchor_corner, anchor_pos, pop_dir) =
+            active_anchor.or_else(|| *last_slot.read(cx))?;
         let locale = Self::locale(cx);
 
         let pal = theme::palette(cx);
@@ -409,35 +464,46 @@ impl MarkdownWorkspace {
                 this.apply_inline_format(fmt, window, cx);
             }))
         };
-        let bar = floating_toolbar(cx, false)
-            .child(fmt_btn("sel-bold", "icons/bold.svg", locale.text("tip_bold"), InlineFormat::Bold, cx))
-            .child(fmt_btn("sel-italic", "icons/italic.svg", locale.text("tip_italic"), InlineFormat::Italic, cx))
-            .child(fmt_btn(
-                "sel-strike",
-                "icons/strikethrough.svg",
-                locale.text("tip_strike"),
-                InlineFormat::Strikethrough,
-                cx,
-            ))
-            .child(fmt_btn("sel-code", "icons/code.svg", locale.text("tip_code"), InlineFormat::Code, cx))
-            .child(tool_divider(pal))
-            .child(
-                icon_btn("sel-link", "icons/link.svg", locale.text("tip_link"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_link_dialog(window, cx))),
-            )
-            .child(
-                icon_btn("sel-copy-md", "icons/copy.svg", locale.text("copy_markdown")).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.copy_selection(true, window, cx);
-                        window.push_notification(Notification::success(Self::locale(cx).text("copied_notice")), cx);
-                    },
-                )),
-            );
-
-        let (anchor_corner, anchor_pos) = if below_header_cell {
-            (Anchor::TopLeft, point(pos.x, pos.y + line_h + px(8.)))
+        let bar = if presence.open {
+            floating_toolbar(cx, false)
+                .child(fmt_btn("sel-bold", "icons/bold.svg", locale.text("tip_bold"), InlineFormat::Bold, cx))
+                .child(fmt_btn("sel-italic", "icons/italic.svg", locale.text("tip_italic"), InlineFormat::Italic, cx))
+                .child(fmt_btn(
+                    "sel-strike",
+                    "icons/strikethrough.svg",
+                    locale.text("tip_strike"),
+                    InlineFormat::Strikethrough,
+                    cx,
+                ))
+                .child(fmt_btn("sel-code", "icons/code.svg", locale.text("tip_code"), InlineFormat::Code, cx))
+                .child(tool_divider(pal))
+                .child(
+                    icon_btn("sel-link", "icons/link.svg", locale.text("tip_link"))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_link_dialog(window, cx))),
+                )
+                .child(
+                    icon_btn("sel-copy-md", "icons/copy.svg", locale.text("copy_markdown")).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.copy_selection(true, window, cx);
+                            window.push_notification(Notification::success(Self::locale(cx).text("copied_notice")), cx);
+                        },
+                    )),
+                )
         } else {
-            (Anchor::BottomLeft, point(pos.x, (pos.y - px(8.)).max(min_y)))
+            // 退场淡出期间仅保留视觉外观、不拦截鼠标点击，确保点击正文立刻响应
+            theme::floating_panel(cx)
+                .p(px(4.))
+                .rounded(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(icon_btn("sel-bold-exit", "icons/bold.svg", ""))
+                .child(icon_btn("sel-italic-exit", "icons/italic.svg", ""))
+                .child(icon_btn("sel-strike-exit", "icons/strikethrough.svg", ""))
+                .child(icon_btn("sel-code-exit", "icons/code.svg", ""))
+                .child(tool_divider(pal))
+                .child(icon_btn("sel-link-exit", "icons/link.svg", ""))
+                .child(icon_btn("sel-copy-md-exit", "icons/copy.svg", ""))
         };
 
         Some(
@@ -446,7 +512,7 @@ impl MarkdownWorkspace {
                     .position(anchor_pos)
                     .anchor(anchor_corner)
                     .snap_to_window_with_margin(px(10.))
-                    .child(bar),
+                    .child(presence.apply(bar, pop_dir)),
             )
             .with_priority(1)
             .into_any_element(),
@@ -510,7 +576,11 @@ impl MarkdownWorkspace {
                     .position(point(x, y))
                     .anchor(Anchor::TopLeft)
                     .snap_to_window_with_margin(px(10.))
-                    .child(bar),
+                    .child(motion::animate_popover_dir(
+                        bar,
+                        ("tbl-img-bar-anim", block_id),
+                        motion::PopoverDirection::Down(6.0),
+                    )),
             )
             .with_priority(1)
             .into_any_element(),
