@@ -334,8 +334,12 @@ impl MarkdownWorkspace {
             .collect()
     }
 
-    /// 编辑区右键菜单的内容（打开时按当时有没有选中文字、选中图片生成）。
-    pub(in crate::workspace) fn editor_context_menu_entries(&self, cx: &App) -> Vec<MenuEntry> {
+    /// 编辑区右键菜单的内容（打开时按当时有没有选中文字、选中图片以及右键命中的块生成）。
+    pub(in crate::workspace) fn editor_context_menu_entries(
+        &self,
+        clicked_source_target: Option<(LeafAddr, usize, f32)>,
+        cx: &App,
+    ) -> Vec<MenuEntry> {
         let locale = Self::locale(cx);
         let dark = theme::is_dark(cx);
         let has_sel = self.has_selection() || self.valid_table_sel().is_some();
@@ -456,6 +460,18 @@ impl MarkdownWorkspace {
             MenuEntry::item(locale.text("fmt_divider"), |this, window, cx| this.insert_divider(window, cx))
                 .icon("icons/separator-horizontal.svg", None),
             MenuEntry::separator(),
+            MenuEntry::item(locale.text("ctx_locate_in_source"), move |this, window, cx| {
+                if let Some((addr, disp_off, rel_y)) = clicked_source_target {
+                    this.locate_in_source(addr, disp_off, rel_y, window, cx);
+                } else {
+                    this.set_mode(
+                        crate::workspace::types::EditorViewMode::SourceCode,
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .icon("icons/code-xml.svg", None),
             MenuEntry::item(locale.text("ctx_duplicate_block"), |this, window, cx| {
                 let idx = this.current_block_index();
                 if let Some(n) = this.doc.duplicate_block(idx) {

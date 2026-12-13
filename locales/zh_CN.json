@@ -296,6 +296,7 @@
   "ctx_copy_image": "复制图片",
   "ctx_copy_md": "复制为 Markdown",
   "ctx_paste": "粘贴",
+  "ctx_locate_in_source": "在源码中定位",
   "ctx_duplicate_block": "复制当前块",
   "ctx_move_up": "上移当前块",
   "ctx_move_down": "下移当前块",

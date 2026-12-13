@@ -28,6 +28,7 @@ use crate::workspace::{MarkdownWorkspace, recovered_doc};
 use crate::workspace::substates::{
     DocViewCache, FindState, FootnoteHoverState, HomeSettingsState, MemoryLifecycleState,
     OverlayState, ReclaimTier, SourceModeState, ZoomState,
+    source_beacon_line_decoration_provider,
 };
 use crate::workspace::tabs::{self, DocTab};
 use crate::workspace::types::{EditorViewMode, FORMAT_BAR_HEIGHT, HomeTab, SidebarTab};
@@ -152,8 +153,11 @@ impl MarkdownWorkspace {
         let file_tree_state = cx.new(|cx| TreeState::new(cx));
 
         // 延迟填充源码编辑器（启动在 WYSIWYG / 主页时无需预序列化完整文档，切到源码模式时由 set_mode 填充）
-        // 绑定 Plume 专属 Markdown 源码高亮与整行章节色带装饰器；关闭内置查找条以复用统一浮动查找替换面板
+        // 绑定 Plume 专属 Markdown 源码高亮、整行章节色带与跳转定位信标装饰器；关闭内置查找条以复用统一浮动查找替换面板
         let source_line_kinds = crate::markdown::highlight::SourceLineKinds::new();
+        let source_state_init = SourceModeState::default();
+        let source_beacon_slot = source_state_init.beacon.clone();
+        let mut source_overview_ruler = None;
         let source_editor = cx.new(|cx| {
             let mut ed = EditorState::new(window, cx)
                 .language("markdown")
@@ -170,8 +174,17 @@ impl MarkdownWorkspace {
                 crate::markdown::highlight::markdown_line_decoration_provider(source_line_kinds),
                 cx,
             );
+            let _ = ed.create_line_decorations_collection(
+                source_beacon_line_decoration_provider(source_beacon_slot),
+                cx,
+            );
+            source_overview_ruler = Some(ed.create_overview_ruler_decorations_collection(Vec::new(), cx));
             ed
         });
+        let mut source_state = source_state_init;
+        if let Some(ruler) = source_overview_ruler {
+            source_state.overview_ruler = ruler;
+        }
 
         // Mermaid 源码用轻量代码编辑器（无行号 / 折叠 / 缩进参考线 / 内置查找），套用与代码块同源的 Mermaid 高亮；
         // 高度由卡片按行数给出，和代码块一样随内容自适应
@@ -595,6 +608,7 @@ impl MarkdownWorkspace {
 
                     // 文档本身要等后台解析采用后才变，这里不递增文档版本：
                     // 否则统计、大纲、块索引等按版本缓存的派生数据会逐键对着旧文档白算一遍
+                    this.source.clear_beacon(cx);
                     this.doc.dirty = true;
                     let seq = this.source.note_edit(Instant::now());
                     // 停顿 350ms 同步到大纲/统计；一直在打字时按 `SourceModeState::parse_due` 定时强制解析一次，
@@ -615,6 +629,32 @@ impl MarkdownWorkspace {
                 }
             },
         ));
+
+        // 源码模式大纲实时 Scroll-Spy：仅当滚动或移动光标实际跨越章节标题时才通知工作区刷新，
+        // 同章节内连续滚动/打字零多余重绘，保 120fps+ 帧率。
+        subscriptions.push(cx.observe(&source_editor, |this, ed, cx| {
+            if this.suppress_sync || this.show_home || this.mode != EditorViewMode::SourceCode {
+                return;
+            }
+            let (cur_scroll_y, cur_line) = {
+                let state = ed.read(cx);
+                (state.scroll_y_f64(), state.cursor_position().line as usize)
+            };
+            let prev_scroll = this.source.last_observed_scroll_y.replace(cur_scroll_y);
+            let prev_line = this.source.last_observed_cursor_line.replace(cur_line);
+            let scrolled = (cur_scroll_y - prev_scroll).abs() > 1.0;
+            let cursor_moved = cur_line != prev_line;
+            if scrolled && !cursor_moved {
+                this.outline_prefer_cursor.set(false);
+            } else if cursor_moved && !scrolled {
+                this.outline_prefer_cursor.set(true);
+            }
+            if (scrolled || cursor_moved)
+                && this.outline_followed.get() != this.active_outline_block(cx)
+            {
+                cx.notify();
+            }
+        }));
 
         subscriptions.push(cx.subscribe_in(
             &code_lang_input,
@@ -838,7 +878,7 @@ impl MarkdownWorkspace {
             body_area_bounds: Rc::default(),
             last_recovery_rev: None,
             last_activation_rescan: Cell::new(None),
-            source: SourceModeState::default(),
+            source: source_state,
             overlay: OverlayState::default(),
             tree_scan_gen: 0,
             table_resize_block_id: None,
@@ -910,6 +950,7 @@ impl MarkdownWorkspace {
             format_bar_tween: motion::Spring::new(format_bar_initial_h, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),
             flow_shift_anim: None,
             page_width_anim: None,
+            wysiwyg_jump_beacon: None,
             pending_doc_open: None,
             pending_doc_open_seq: 0,
             pending_doc_cancel_gen: 0,

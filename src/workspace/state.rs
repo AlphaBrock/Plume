@@ -246,8 +246,11 @@ impl MarkdownWorkspace {
             }
             return;
         }
-        let md = self.doc.to_markdown();
-        self.sync_source_editor_with_markdown(md, focus, window, cx);
+        let sync = self
+            .doc
+            .emit_with_source_sync(crate::markdown::richtext::LeafAddr::Block(0), 0, None);
+        self.source.heading_lines = sync.heading_lines;
+        self.sync_source_editor_with_markdown(sync.markdown, focus, window, cx);
     }
 
     /// 处于 WYSIWYG 模式或主页时，清空 `source_editor` 里滞留的旧文档 Rope/高亮缓冲，
@@ -269,6 +272,8 @@ impl MarkdownWorkspace {
                 s.set_value(String::new(), window, cx);
             });
         });
+        self.source.clear_beacon(cx);
+        self.source.heading_lines.clear();
         self.source.synced_key = None;
         self.source.edited_since_sync = false;
     }

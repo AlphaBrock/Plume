@@ -788,6 +788,31 @@ impl MarkdownWorkspace {
                 )
             };
 
+            let jump_beacon_overlay = if presenting {
+                None
+            } else {
+                self.wysiwyg_jump_beacon
+                    .as_ref()
+                    .filter(|b| b.block_id == block_id)
+                    .and_then(|b| {
+                        let intensity = b.intensity_at(std::time::Instant::now());
+                        (intensity > 0.002).then(|| {
+                            let bg_alpha = (if dark { 0.16 } else { 0.11 }) * intensity;
+                            let bar_alpha = (if dark { 0.85 } else { 0.72 }) * intensity;
+                            div()
+                                .absolute()
+                                .left(px(40.))
+                                .right(px(-6.))
+                                .top(px(-3.))
+                                .bottom(px(-3.))
+                                .rounded(px(8.))
+                                .bg(pal.accent.opacity(bg_alpha))
+                                .border_l(px(3.))
+                                .border_color(pal.accent.opacity(bar_alpha))
+                        })
+                    })
+            };
+
             let mut item_box = div()
                 .id(("blk-row", block_id))
                 .group(row_group)
@@ -799,6 +824,7 @@ impl MarkdownWorkspace {
                 .mb(mb)
                 .when(dimmed, |d| d.opacity(block_alpha))
                 .when_some(card_backdrop, |d, c| d.child(c))
+                .when_some(jump_beacon_overlay, |d, b| d.child(b))
                 .when_some(gutter_handle, |d, h| d.child(h))
                 .child(if heading_divider {
                     div()
@@ -1337,7 +1363,7 @@ impl MarkdownWorkspace {
                 if closed
                     || was_cursor_pref
                     || this.playing_video_id.is_some()
-                    || this.outline_followed.get() != this.active_outline_block()
+                    || this.outline_followed.get() != this.active_outline_block(cx)
                 {
                     cx.notify();
                 }
@@ -1349,7 +1375,8 @@ impl MarkdownWorkspace {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    let entries = this.editor_context_menu_entries(cx);
+                    let target = this.wysiwyg_source_target_at_window_y(ev.position.y);
+                    let entries = this.editor_context_menu_entries(target, cx);
                     this.open_context_menu(menu::menu_key("editor", 0), ev.position, entries, cx);
                 }),
             );

@@ -169,7 +169,7 @@ impl MarkdownWorkspace {
     ) -> impl IntoElement {
         let locale = Self::locale(cx);
         let outline = self.doc_outline();
-        let active_section_block = self.active_outline_block();
+        let active_section_block = self.active_outline_block(cx);
 
         if outline.is_empty() {
             return div()

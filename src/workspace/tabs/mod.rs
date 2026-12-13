@@ -315,6 +315,7 @@ impl MarkdownWorkspace {
                     cx.background_executor().spawn(async move { drop(old) }).detach();
                     let synced_key = this.doc_cache_key();
                     this.source.mark_adopted(seq, synced_key, Instant::now());
+                    this.source.heading_lines = this.doc.heading_source_lines();
                     this.refresh_search(cx);
                     cx.notify();
                 }
@@ -373,6 +374,10 @@ impl MarkdownWorkspace {
         self.view_cache.clear_doc();
         self.source.synced_key = None;
         self.source.edited_since_sync = false;
+        self.source.heading_lines.clear();
+        self.source.beacon.borrow_mut().take();
+        self.source.ruler_clear_at = None;
+        self.wysiwyg_jump_beacon = None;
         self.last_math_preview.borrow_mut().clear();
         self.last_mermaid_preview.borrow_mut().clear();
         self.mermaid_avail_w.borrow_mut().clear();
@@ -488,6 +493,7 @@ impl MarkdownWorkspace {
     fn after_doc_swapped(&mut self, focus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.show_home = false;
         self.status_notice = None;
+        self.source.overview_ruler.clear(cx);
         if self.mode != EditorViewMode::Wysiwyg {
             self.sync_source_editor_from_doc(focus_editor, window, cx);
         } else {

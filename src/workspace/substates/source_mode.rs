@@ -1,9 +1,131 @@
-//! 源码模式的同步与后台解析调度状态。
+//! 源码模式的同步、后台解析调度、跳转定位信标与大纲跟随状态。
 //!
-//! 源码编辑器本身（`EditorState` 实体）留在工作区上；这里只放纯数据和调度判断，不依赖 GPUI 就能测。
+//! 源码编辑器本身（`EditorState` 实体）留在工作区上；这里放纯数据和调度判断，不依赖 GPUI 就能测。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+use gpui_kit::component::input::{
+    LineDecoration, LineDecorationProvider, OverviewRulerDecorationCollection,
+};
+use gpui_kit::{App, Hsla, rgb};
+
+use crate::ui::theme;
+
+/// 切入源码 / 切回所见即所得 / 大纲跳转后的目标行信标高亮持续时间（820ms 柔和淡出）。
+pub(in crate::workspace) const JUMP_BEACON_DURATION: Duration = Duration::from_millis(820);
+/// 开启「减弱动态效果」时改用静默定格淡色提示，不做脉冲过渡。
+pub(in crate::workspace) const JUMP_BEACON_REDUCED_DURATION: Duration = Duration::from_millis(450);
+
+/// 统一的跳转信标淡出包络（0..55ms 柔和浮现 → 55..220ms 稳定锁定 → 220..820ms 三次方缓出归零）。
+pub(in crate::workspace) fn jump_beacon_intensity(
+    elapsed: Duration,
+    reduced_motion: bool,
+) -> f32 {
+    if reduced_motion {
+        return if elapsed < JUMP_BEACON_REDUCED_DURATION {
+            0.75
+        } else {
+            0.0
+        };
+    }
+    let secs = elapsed.as_secs_f32();
+    let total = JUMP_BEACON_DURATION.as_secs_f32();
+    if secs < 0.0 || secs >= total {
+        return 0.0;
+    }
+    if secs < 0.055 {
+        (secs / 0.055).clamp(0.0, 1.0)
+    } else if secs < 0.220 {
+        1.0
+    } else {
+        let u = ((secs - 0.220) / (total - 0.220)).clamp(0.0, 1.0);
+        let rem = 1.0 - u;
+        rem * rem * rem
+    }
+}
+
+/// 源码模式切换/跳转后的瞬时目标行与所属块信标状态（共享给 `LineDecorationProvider` 零分配逐帧渲染）。
+#[derive(Clone, Debug)]
+pub(in crate::workspace) struct SourceJumpBeacon {
+    pub(in crate::workspace) target_line: usize,
+    pub(in crate::workspace) block_lines: Range<usize>,
+    pub(in crate::workspace) started: Instant,
+    pub(in crate::workspace) reduced_motion: bool,
+}
+
+impl SourceJumpBeacon {
+    pub(in crate::workspace) fn intensity_at(&self, now: Instant) -> f32 {
+        jump_beacon_intensity(now.saturating_duration_since(self.started), self.reduced_motion)
+    }
+
+    pub(in crate::workspace) fn is_active_at(&self, now: Instant) -> bool {
+        self.intensity_at(now) > 0.002
+    }
+}
+
+/// 源码模式下的跳转信标整行装饰器：
+/// - `target_line` 铺一层高辨识度主题蓝柔和色带，切入瞬间把视线直接吸到对应行；
+/// - 若目标块跨越多行（如代码块、表格、公式、引用），同块其余行铺更轻的底色框出完整上下文；
+/// - 淡出归零后直接返回空切片，空闲零开销。
+struct SourceBeaconLineProvider {
+    beacon: Rc<RefCell<Option<SourceJumpBeacon>>>,
+}
+
+impl LineDecorationProvider for SourceBeaconLineProvider {
+    fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
+        let guard = self.beacon.borrow();
+        let Some(beacon) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let intensity = beacon.intensity_at(Instant::now());
+        if intensity <= 0.002 || rows.is_empty() {
+            return Vec::new();
+        }
+        let dark = theme::is_dark(cx);
+        let accent = Hsla::from(rgb(0x006cca));
+        let start = rows.start.max(beacon.block_lines.start.min(beacon.target_line));
+        let end = rows.end.min(beacon.block_lines.end.max(beacon.target_line + 1));
+        if start >= end {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(end - start);
+        for row in start..end {
+            let alpha = if row == beacon.target_line {
+                (if dark { 0.30 } else { 0.21 }) * intensity
+            } else {
+                (if dark { 0.11 } else { 0.075 }) * intensity
+            };
+            out.push(LineDecoration::new(row).with_background(accent.opacity(alpha)));
+        }
+        out
+    }
+}
+
+/// 构造源码模式跳转定位信标的 `LineDecorationProvider`。
+pub(in crate::workspace) fn source_beacon_line_decoration_provider(
+    beacon: Rc<RefCell<Option<SourceJumpBeacon>>>,
+) -> Rc<dyn LineDecorationProvider> {
+    Rc::new(SourceBeaconLineProvider { beacon })
+}
+
+/// 在已缓存的 `(block_index, source_line)` 标题行表中，用二分查找 `probe_line` 所处的最近章节标题块下标。
+pub(in crate::workspace) fn resolve_source_outline_heading(
+    heading_lines: &[(usize, usize)],
+    probe_line: usize,
+) -> Option<usize> {
+    if heading_lines.is_empty() {
+        return None;
+    }
+    let pos = heading_lines.partition_point(|&(_, line)| line <= probe_line);
+    if pos == 0 {
+        Some(heading_lines[0].0)
+    } else {
+        Some(heading_lines[pos - 1].0)
+    }
+}
 
 #[derive(Default)]
 pub(in crate::workspace) struct SourceModeState {
@@ -25,6 +147,19 @@ pub(in crate::workspace) struct SourceModeState {
     pub(in crate::workspace) edited_since_sync: bool,
     /// 进入源码模式的时间戳：停留超过 6 秒后延迟释放 WYSIWYG 图片 GPU 纹理，既保短时秒切又不常驻显存/系统内存
     pub(in crate::workspace) mode_entered_at: Option<Instant>,
+    /// 源码模式跳转定位信标（与 `EditorState` 的 `LineDecorationProvider` 共享）
+    pub(in crate::workspace) beacon: Rc<RefCell<Option<SourceJumpBeacon>>>,
+    /// 源码编辑器滚动条概览标尺上的定位标记集合（切入源码/跳转后在滚动条上标出目标块位置）
+    pub(in crate::workspace) overview_ruler: OverviewRulerDecorationCollection,
+    /// 概览标尺标记自动清除截止时间（比信标高亮略长，短时滚动也能一眼在滚动条找回原位）
+    pub(in crate::workspace) ruler_clear_at: Option<Instant>,
+    /// 软换行排版完成后对齐滚动的防重入序列号（快速连切/跳转时丢弃过期回调）
+    pub(in crate::workspace) scroll_align_seq: u64,
+    /// 全篇标题块对应的 `(block_index, 0-based source_line)` 缓存（供源码模式大纲 O(log H) 实时 Scroll-Spy）
+    pub(in crate::workspace) heading_lines: Vec<(usize, usize)>,
+    /// 上一次在源码编辑器中观测到的纵向滚动偏移与光标行，用于区分滚动与光标移动以驱动大纲跟随
+    pub(in crate::workspace) last_observed_scroll_y: Cell<f64>,
+    pub(in crate::workspace) last_observed_cursor_line: Cell<usize>,
 }
 
 impl SourceModeState {
@@ -88,6 +223,38 @@ impl SourceModeState {
     /// 取走补跑请求：停顿之后没再输入（序号没变）才需要立刻补一次解析
     pub(in crate::workspace) fn take_rerun(&mut self) -> bool {
         self.parse_pending.take() == Some(self.sync_seq)
+    }
+
+    /// 触发源码模式目标行/目标块定位信标高亮。
+    pub(in crate::workspace) fn trigger_beacon(
+        &mut self,
+        target_line: usize,
+        block_lines: Range<usize>,
+        reduced_motion: bool,
+    ) {
+        let now = Instant::now();
+        *self.beacon.borrow_mut() = Some(SourceJumpBeacon {
+            target_line,
+            block_lines,
+            started: now,
+            reduced_motion,
+        });
+        self.ruler_clear_at = Some(now + Duration::from_millis(2400));
+    }
+
+    /// 立即清除源码模式跳转信标与滚动条标尺标记。
+    pub(in crate::workspace) fn clear_beacon(&mut self, cx: &mut App) {
+        self.beacon.borrow_mut().take();
+        self.ruler_clear_at = None;
+        self.overview_ruler.clear(cx);
+    }
+
+    /// 源码跳转信标当前是否仍在缓出动画期间（供 120fps+ 动画帧驱动与内存调度退让检查）。
+    pub(in crate::workspace) fn beacon_active(&self) -> bool {
+        self.beacon
+            .borrow()
+            .as_ref()
+            .is_some_and(|b| b.is_active_at(Instant::now()))
     }
 }
 
@@ -173,5 +340,30 @@ mod tests {
         assert!(!s.edited_since_sync);
         assert_eq!(s.synced_key, Some((1, 6)));
         assert_eq!(s.unsynced_since, None);
+    }
+
+    #[test]
+    fn jump_beacon_envelope_rises_holds_fades_and_respects_reduce_motion() {
+        assert_eq!(jump_beacon_intensity(Duration::ZERO, false), 0.0);
+        assert!(jump_beacon_intensity(Duration::from_millis(30), false) > 0.4);
+        assert_eq!(jump_beacon_intensity(Duration::from_millis(120), false), 1.0);
+        let mid_fade = jump_beacon_intensity(Duration::from_millis(520), false);
+        assert!(mid_fade > 0.05 && mid_fade < 0.5, "got {mid_fade}");
+        assert_eq!(jump_beacon_intensity(JUMP_BEACON_DURATION, false), 0.0);
+
+        assert!(jump_beacon_intensity(Duration::from_millis(100), true) > 0.5);
+        assert_eq!(jump_beacon_intensity(JUMP_BEACON_REDUCED_DURATION, true), 0.0);
+    }
+
+    #[test]
+    fn resolve_source_outline_heading_finds_nearest_preceding_heading() {
+        let headings = vec![(0, 0), (4, 18), (9, 45), (15, 120)];
+        assert_eq!(resolve_source_outline_heading(&[], 10), None);
+        assert_eq!(resolve_source_outline_heading(&headings, 0), Some(0));
+        assert_eq!(resolve_source_outline_heading(&headings, 17), Some(0));
+        assert_eq!(resolve_source_outline_heading(&headings, 18), Some(4));
+        assert_eq!(resolve_source_outline_heading(&headings, 44), Some(4));
+        assert_eq!(resolve_source_outline_heading(&headings, 45), Some(9));
+        assert_eq!(resolve_source_outline_heading(&headings, 999), Some(15));
     }
 }

@@ -19,5 +19,8 @@ pub(in crate::workspace) use memory_lifecycle::{
     OVERGROWN_GLYPH_ATLAS_BYTES, ReclaimTier,
 };
 pub(in crate::workspace) use overlay::OverlayState;
-pub(in crate::workspace) use source_mode::SourceModeState;
+pub(in crate::workspace) use source_mode::{
+    SourceModeState, jump_beacon_intensity, resolve_source_outline_heading,
+    source_beacon_line_decoration_provider,
+};
 pub(in crate::workspace) use zoom::ZoomState;

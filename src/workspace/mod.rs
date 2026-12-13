@@ -26,7 +26,7 @@ use ops::{block_drag, table_ui};
 use substates::{
     ANIMATION_DEFER_RETRY, DocViewCache, FindState, FootnoteHoverState, HomeSettingsState,
     MAX_ANIMATION_RETRIES, MemoryLifecycleState, OVERGROWN_GLYPH_ATLAS_BYTES, OverlayState,
-    ReclaimTier, SourceModeState, ZoomState,
+    ReclaimTier, SourceModeState, ZoomState, jump_beacon_intensity,
 };
 use tabs::{DocTab, PendingClose};
 use types::{
@@ -286,6 +286,23 @@ pub(in crate::workspace) struct PageWidthAnim {
     pub(in crate::workspace) start_dx: f32,
 }
 
+/// 源码切回所见即所得后的目标块瞬时定位信标（820ms 柔和淡出，纯覆盖层零重排）。
+pub(in crate::workspace) struct WysiwygJumpBeacon {
+    pub(in crate::workspace) block_id: u64,
+    pub(in crate::workspace) started: Instant,
+    pub(in crate::workspace) reduced_motion: bool,
+}
+
+impl WysiwygJumpBeacon {
+    pub(in crate::workspace) fn intensity_at(&self, now: Instant) -> f32 {
+        jump_beacon_intensity(now.saturating_duration_since(self.started), self.reduced_motion)
+    }
+
+    pub(in crate::workspace) fn is_active_at(&self, now: Instant) -> bool {
+        self.intensity_at(now) > 0.002
+    }
+}
+
 /// 异步打开大文档时的过渡占位状态（从主页点击立即切入编辑页并柔和展示载入骨架，告别冷启动停顿硬切）。
 pub(in crate::workspace) struct PendingDocOpen {
     pub(in crate::workspace) seq: u64,
@@ -404,7 +421,8 @@ pub struct MarkdownWorkspace {
     /// 拖动的动画（让位、卡片浮起、空位、落下后的底色），渲染时每帧走一步
     block_motion: RefCell<block_drag::BlockMotion>,
     /// 大纲/编辑滚动补偿与先快后慢平滑滚动缓动器。
-    pending_scroll_leaf: Option<LeafAddr>,
+    /// 延后滚动定位的目标叶子与期望屏幕纵向比例（`None` 表示顶部 32px 留白，用于切回 WYSIWYG 排版后精修）
+    pending_scroll_leaf: Option<(LeafAddr, Option<f32>)>,
     scroll_tween: motion::Spring,
     scroll_anim_target: Option<ScrollAnimTarget>,
     last_anim_scroll_y: Option<f32>,
@@ -494,8 +512,10 @@ pub struct MarkdownWorkspace {
     format_bar_tween: motion::Spring,
     /// 行/块增删时的双向流式亚像素位移动效（回车/插块下移展开、退格/删块上移收拢）
     flow_shift_anim: Option<FlowShiftAnim>,
-    /// 正文页宽切换（标准 / 较宽 / 全宽）物理列宽平滑过渡弹簧
+    /// 正文页宽切换（标准 / 较宽 / 全宽）纯 GPU 亚像素过渡弹簧
     page_width_anim: Option<PageWidthAnim>,
+    /// 源码切回 WYSIWYG 时的目标块瞬时定位信标（柔和淡出，帮助视线一眼落位）
+    wysiwyg_jump_beacon: Option<WysiwygJumpBeacon>,
     /// 后台异步读取与解析文档时的过渡态（防大文档冷启动卡在主页后硬切）
     pending_doc_open: Option<PendingDocOpen>,
     /// 每次发起异步文档打开递增（区分多次请求的 UI 元素键与最新骨架）
@@ -566,6 +586,11 @@ impl MarkdownWorkspace {
             || self.scroll_anim_target.is_some()
             || self.flow_shift_anim.as_ref().is_some_and(|a| a.spring.is_moving())
             || self.page_width_anim.as_ref().is_some_and(|a| a.progress.is_moving())
+            || self.source.beacon_active()
+            || self
+                .wysiwyg_jump_beacon
+                .as_ref()
+                .is_some_and(|b| b.is_active_at(now))
             || self
                 .code_fold_anim
                 .as_ref()
@@ -913,6 +938,40 @@ impl Render for MarkdownWorkspace {
                 window.request_animation_frame();
             } else {
                 self.page_width_anim = None;
+            }
+        }
+        // 源码模式与 WYSIWYG 双向切换的目标行/块定位信标逐帧淡出，结束后零开销归零
+        let now = Instant::now();
+        if self.mode == EditorViewMode::SourceCode && !self.show_home {
+            let source_beacon_alive = self
+                .source
+                .beacon
+                .borrow()
+                .as_ref()
+                .is_some_and(|b| b.is_active_at(now));
+            if source_beacon_alive {
+                window.request_animation_frame();
+            } else if self.source.beacon.borrow().is_some() {
+                self.source.beacon.borrow_mut().take();
+            }
+            if let Some(clear_at) = self.source.ruler_clear_at
+                && now >= clear_at
+            {
+                self.source.ruler_clear_at = None;
+                self.source.overview_ruler.clear(cx);
+            }
+        } else if self.source.beacon.borrow().is_some() || self.source.ruler_clear_at.is_some() {
+            self.source.clear_beacon(cx);
+        }
+        if let Some(beacon) = &self.wysiwyg_jump_beacon {
+            if !self.show_home
+                && self.mode == EditorViewMode::Wysiwyg
+                && self.presentation.is_none()
+                && beacon.is_active_at(now)
+            {
+                window.request_animation_frame();
+            } else {
+                self.wysiwyg_jump_beacon = None;
             }
         }
 

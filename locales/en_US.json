@@ -296,6 +296,7 @@
   "ctx_copy_image": "Copy Image",
   "ctx_copy_md": "Copy as Markdown",
   "ctx_paste": "Paste",
+  "ctx_locate_in_source": "Locate in Source",
   "ctx_duplicate_block": "Duplicate Block",
   "ctx_move_up": "Move Block Up",
   "ctx_move_down": "Move Block Down",

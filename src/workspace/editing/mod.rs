@@ -7,17 +7,21 @@ mod navigation;
 mod pointer_clipboard;
 
 use std::ops::Range;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use gpui_kit::{Context, Window, point, px};
+use gpui_kit::{App, Context, Hsla, Window, point, px, rgb};
 use gpui_kit::base::text::editor_host::Caret;
-use gpui_kit::component::input::Position;
+use gpui_kit::component::input::{
+    BufferPoint, OverviewRulerDecoration, OverviewRulerLane, Position, RopeExt as _,
+};
 
 use crate::markdown::lang;
-use crate::markdown::richtext::{DocPos, LeafAddr, RichBlock, RichDoc, clamp_str_boundary};
+use crate::markdown::richtext::{
+    DocPos, LeafAddr, RichBlock, RichDoc, SourceSyncTarget, clamp_str_boundary,
+};
 use crate::markdown::style as plugins_md;
 use crate::ui::motion;
-use crate::workspace::MarkdownWorkspace;
+use crate::workspace::{MarkdownWorkspace, WysiwygJumpBeacon};
 use crate::workspace::types::{EditorViewMode, FenceMenuState, TableEdit, estimate_block_height};
 
 impl MarkdownWorkspace {
@@ -575,15 +579,130 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
-    /// 选取当前 WYSIWYG 视图中最符合用户关注位置的源码目标 `(md, line, col, total_lines, rel_y)`，
-    /// 全程仅调用一次 `emit_with_source_position()`：
-    /// - 若当前光标在可视视口内，精确定位到光标所在行与列，并保留其在屏幕中的纵向比例 `rel_y`；
-    /// - 若用户滚动浏览到远处（光标在视口外），则定位到当前视口顶部第一个可见块的首行。
-    fn wysiwyg_source_sync_target(&self) -> (String, usize, usize, usize, f32) {
+    /// 估算源码编辑器当前可视高度（像素），优先使用编辑面板实测高度，回退到窗口高度。
+    pub(in crate::workspace) fn source_editor_viewport_height(&self, window: &Window) -> f64 {
+        let panel_h = f64::from(f32::from(self.editor_panel_bounds.get().size.height)) - 28.0;
+        if panel_h > 80.0 {
+            panel_h
+        } else {
+            (f64::from(f32::from(window.viewport_size().height)) - 110.0).max(320.0)
+        }
+    }
+
+    /// 计算第 `idx` 块在当前 WYSIWYG 视口中的相对纵向位置（若该块在视口外返回 `None`）。
+    fn wysiwyg_block_rel_y(&self, idx: usize) -> Option<f32> {
+        let viewport = self.scroll_handle.bounds();
+        let view_h = f32::from(viewport.size.height);
+        if view_h <= 10.0 {
+            return None;
+        }
+        let tops = self.view_cache.block_tops.borrow();
+        let (&top, &bottom) = (tops.get(idx)?, tops.get(idx + 1)?);
+        let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
+        if bottom < scroll_top - 4.0 || top > scroll_top + view_h + 4.0 {
+            return None;
+        }
+        Some(((top - scroll_top) / view_h).clamp(0.12, 0.78))
+    }
+
+    /// 供块级手柄菜单计算该块在屏幕中的相对纵向位置，切入源码后停留在同一视觉高度。
+    pub(in crate::workspace) fn wysiwyg_block_rel_y_for_menu(&self, idx: usize) -> Option<f32> {
+        self.wysiwyg_block_rel_y(idx)
+    }
+
+    /// 根据右键点击的窗口纵坐标命中对应文档块，用于右键菜单「在源码中定位」：
+    /// - 若右键命中在当前光标或选中图片所在块上，沿用精确光标/图片字节偏移；
+    /// - 若右键落在其他块上，则直接定位到被右键点击的那个块并保留点击处的屏幕纵向位置 `rel_y`。
+    pub(in crate::workspace) fn wysiwyg_source_target_at_window_y(
+        &self,
+        win_y: gpui_kit::Pixels,
+    ) -> Option<(LeafAddr, usize, f32)> {
+        let viewport = self.scroll_handle.bounds();
+        let view_top = f32::from(viewport.top());
+        let view_h = f32::from(viewport.size.height);
+        if view_h <= 10.0 || self.doc.blocks.is_empty() {
+            return None;
+        }
+        let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
+        let click_in_view = (f32::from(win_y) - view_top).clamp(0.0, view_h);
+        let rel_y = (click_in_view / view_h).clamp(0.12, 0.78);
+        let doc_y = scroll_top + click_in_view;
+        let tops = self.view_cache.block_tops.borrow();
+        if tops.len() <= 1 {
+            return None;
+        }
+        let max_idx = self.doc.blocks.len().saturating_sub(1);
+        let hit_idx = tops[1..]
+            .partition_point(|&bottom| bottom <= doc_y)
+            .min(max_idx);
+        if let Some((img_addr, img_off)) = self.selected_image
+            && img_addr.block_index() == hit_idx
+        {
+            return Some((img_addr, img_off, rel_y));
+        }
+        if let Some(cur_addr) = self.cursor_leaf
+            && cur_addr.block_index() == hit_idx
+        {
+            return Some((cur_addr, self.cursor_head.index, rel_y));
+        }
+        Some((LeafAddr::Block(hit_idx), 0, rel_y))
+    }
+
+    /// 选取当前 WYSIWYG 视图中最符合用户关注位置的源码同步目标 `(SourceSyncTarget, rel_y)`，
+    /// 全程仅调用一次 `emit_with_source_sync()`：
+    /// 1. 显式指定目标（如右键/块菜单「在源码中定位」）；
+    /// 2. 正在编辑/选中的特殊元素（Mermaid / 视频 / HTML 卡片 / 选中图片）；
+    /// 3. 位于当前视口内的光标（精准保留行列与屏幕纵向比例 `rel_y`）；
+    /// 4. 纯滚轮浏览态（光标在屏外）：取视口黄金阅读焦点带（顶部约 30% 处）对应的块，并按块内纵向进度插值。
+    fn wysiwyg_source_sync_target(
+        &self,
+        explicit: Option<(LeafAddr, usize, f32)>,
+    ) -> (SourceSyncTarget, f32) {
+        if let Some((addr, disp_offset, rel_y)) = explicit {
+            let sync = self.doc.emit_with_source_sync(addr, disp_offset, None);
+            return (sync, rel_y.clamp(0.10, 0.78));
+        }
+
+        // 优先命中正在编辑或选中的媒体/卡片元素
+        for focus_id in [
+            self.editing_mermaid_id,
+            self.editing_video_id,
+            self.editing_html_id,
+            self.playing_video_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(idx) = self.doc.blocks.iter().position(|b| b.id() == focus_id) {
+                let rel_y = self.wysiwyg_block_rel_y(idx).unwrap_or(0.30);
+                let sync = self
+                    .doc
+                    .emit_with_source_sync(LeafAddr::Block(idx), 0, None);
+                return (sync, rel_y);
+            }
+        }
+
         let viewport = self.scroll_handle.bounds();
         let view_top = f32::from(viewport.top());
         let view_h = f32::from(viewport.size.height);
         let view_bottom = view_top + view_h;
+
+        if let Some((img_addr, img_off)) = self.selected_image {
+            let rel_y = self
+                .doc
+                .leaf_key_for(img_addr)
+                .and_then(|key| {
+                    let geoms = self.view_cache.geometries.borrow();
+                    let geom = geoms.get(&key)?;
+                    let y = f32::from(geom.position_for_caret(Caret::new(img_off)).y);
+                    (view_h > 10.0 && y >= view_top - 40.0 && y <= view_bottom + 40.0)
+                        .then(|| ((y - view_top) / view_h).clamp(0.12, 0.78))
+                })
+                .or_else(|| self.wysiwyg_block_rel_y(img_addr.block_index()))
+                .unwrap_or(0.30);
+            let sync = self.doc.emit_with_source_sync(img_addr, img_off, None);
+            return (sync, rel_y);
+        }
 
         if view_h > 10.0 {
             if let Some(addr) = self.cursor_leaf
@@ -593,87 +712,240 @@ impl MarkdownWorkspace {
                 let caret_y = f32::from(geom.position_for_caret(self.cursor_head).y);
                 let lh = f32::from(geom.line_height()).max(18.0);
                 if caret_y + lh >= view_top - 4.0 && caret_y <= view_bottom + 4.0 {
-                    let rel_y = ((caret_y - view_top) / view_h).clamp(0.10, 0.78);
-                    let (md, line, col, total) = self
+                    let rel_y = ((caret_y - view_top) / view_h).clamp(0.12, 0.78);
+                    let sync = self
                         .doc
-                        .emit_with_source_position(addr, self.cursor_head.index);
-                    return (md, line, col, total, rel_y);
+                        .emit_with_source_sync(addr, self.cursor_head.index, None);
+                    return (sync, rel_y);
                 }
             }
 
             let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
+            if scroll_top <= 8.0 {
+                let sync = self
+                    .doc
+                    .emit_with_source_sync(LeafAddr::Block(0), 0, None);
+                return (sync, 0.08);
+            }
             let tops = self.view_cache.block_tops.borrow();
             if tops.len() > 1 {
-                let first_vis = tops
-                    .iter()
-                    .skip(1)
-                    .position(|&bottom| bottom > scroll_top + 16.0)
-                    .unwrap_or(0)
-                    .min(self.doc.blocks.len().saturating_sub(1));
-                let (md, line, col, total) = self
-                    .doc
-                    .emit_with_source_position(LeafAddr::Block(first_vis), 0);
-                return (md, line, col, total, 0.08);
+                const FOCUS_REL_Y: f32 = 0.30;
+                let focus_y = scroll_top + view_h * FOCUS_REL_Y;
+                let max_idx = self.doc.blocks.len().saturating_sub(1);
+                let idx = tops[1..]
+                    .partition_point(|&bottom| bottom <= focus_y)
+                    .min(max_idx);
+                let blk_top = tops.get(idx).copied().unwrap_or(scroll_top);
+                let blk_bottom = tops.get(idx + 1).copied().unwrap_or(blk_top + 28.0);
+                let blk_h = (blk_bottom - blk_top).max(1.0);
+                let block_progress = ((focus_y - blk_top) / blk_h).clamp(0.0, 1.0);
+                let sync = self.doc.emit_with_source_sync(
+                    LeafAddr::Block(idx),
+                    0,
+                    Some(block_progress),
+                );
+                return (sync, FOCUS_REL_Y);
             }
         }
 
         let addr = self.cursor_leaf.unwrap_or(LeafAddr::Block(0));
-        let (md, line, col, total) = self
+        let sync = self
             .doc
-            .emit_with_source_position(addr, self.cursor_head.index);
-        (md, line, col, total, 0.25)
+            .emit_with_source_sync(addr, self.cursor_head.index, None);
+        (sync, 0.28)
     }
 
-    /// 在切入源码模式后将光标与视口滚动同步到 `(target_line, target_col)`：
-    /// - 首帧即通过 `set_scroll_offset` 预设大致纵向偏移，杜绝“先闪到开头再跳过去”；
-    /// - 下一帧待 `Editor` 完成软换行精确排版后做一次精修，确保目标行稳居 `rel_y` 附近。
-    fn scroll_source_editor_to_target(
+    /// 结合软换行后的真实视觉行号 (`DisplayMap`) 与布局行高，将源码编辑器滚动到 `(line, col)` 恰好落在视口 `rel_y` 处。
+    /// 若编辑器已完成布局并精确落位则返回 `true`；尚未完成首次软换行排版时先按当前 `display_map` 粗定位并返回 `false`。
+    fn align_source_scroll_now(
         &self,
+        line: u32,
+        col: u32,
+        rel_y: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let vh = self.source_editor_viewport_height(window);
+        let fallback_lh = f64::from((self.font_size() * 1.65).max(16.0));
+        let rel = f64::from(rel_y.clamp(0.08, 0.78));
+        let mut exact = false;
+        self.source_editor.update(cx, |ed, cx| {
+            let byte_off = ed.text().position_to_offset(&Position::new(line, col));
+            let buf_pt = ed.text().offset_to_point(byte_off);
+            let display_row = ed
+                .display_map()
+                .buffer_pos_to_display_pos(BufferPoint::new(buf_pt.row, buf_pt.column))
+                .row;
+            let lh = match ed.line_height() {
+                Some(h) if f32::from(h) > 4.0 => {
+                    exact = true;
+                    f64::from(f32::from(h))
+                }
+                _ => fallback_lh,
+            };
+            let target_y = -((display_row as f64) * lh - vh * rel).max(0.0);
+            ed.set_scroll_y_f64(target_y, cx);
+        });
+        exact
+    }
+
+    /// 在切入源码模式或源码内跳转后，将光标、软换行感知滚动位置、目标行/块信标高亮与滚动条标尺标记一步到位同步：
+    /// - 首帧立即设置光标并按当前可用 `DisplayMap` 预滚动，避免先闪到开头；
+    /// - 下一帧待 `Editor` 完成软换行排版后用真实 `display_row × line_height` 做像素级精修（不再使用互相覆盖的双 `set_cursor_position`）。
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::workspace) fn scroll_source_editor_to_target(
+        &mut self,
         target_line: usize,
         target_col: usize,
+        block_lines: Range<usize>,
         total_lines: usize,
         rel_y: f32,
+        with_beacon: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let last_line = total_lines.saturating_sub(1);
         let line = target_line.min(last_line) as u32;
         let col = target_col as u32;
-        let view_h = f32::from(window.viewport_size().height).max(400.0);
-        let approx_lh = (self.font_size() * 1.65).max(16.0);
-        let approx_scroll_y = ((target_line as f32 * approx_lh) - view_h * rel_y.clamp(0.08, 0.80)).max(0.0);
+        self.source.scroll_align_seq = self.source.scroll_align_seq.wrapping_add(1);
+        let seq = self.source.scroll_align_seq;
 
-        self.source_editor.update(cx, |ed, cx| {
+        let ruler_range = self.source_editor.update(cx, |ed, cx| {
             ed.set_cursor_position(Position::new(line, col), window, cx);
-            if approx_scroll_y > 1.0 {
-                ed.set_scroll_offset(point(px(0.0), px(-approx_scroll_y)), cx);
-            }
+            let text = ed.text();
+            let max_row = text.lines_len().saturating_sub(1);
+            let start_row = block_lines.start.min(max_row);
+            let end_row = block_lines.end.saturating_sub(1).max(start_row).min(max_row);
+            let start_off = text.line_start_offset(start_row);
+            let end_off = text.line_end_offset(end_row).max(start_off);
+            start_off..end_off
         });
 
+        if with_beacon {
+            self.source
+                .trigger_beacon(target_line.min(last_line), block_lines, cx.reduce_motion());
+            let mark = OverviewRulerDecoration::new(ruler_range)
+                .with_lane(OverviewRulerLane::Full)
+                .with_color(Hsla::from(rgb(0x006cca)).opacity(0.85));
+            self.source.overview_ruler.set(vec![mark], cx);
+            // 2.4 秒后静默清理滚动条标尺标记（即使页面完全静止不重绘也能准时消失）
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(2450))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.source.scroll_align_seq == seq && this.source.ruler_clear_at.is_some() {
+                        this.source.ruler_clear_at = None;
+                        this.source.overview_ruler.clear(cx);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.source.clear_beacon(cx);
+        }
+
+        // 首帧即用现有布局信息先落到准确邻域
+        let _ = self.align_source_scroll_now(line, col, rel_y, window, cx);
+
+        // 下一帧待 `Editor` 完成最新软换行测量后，用精确 `DisplayMap` 视觉行号对齐到 `rel_y`
         let entity = cx.entity().downgrade();
         window.on_next_frame(move |window, cx| {
             let _ = entity.update(cx, |this, cx| {
-                if this.mode != EditorViewMode::SourceCode {
+                if this.mode != EditorViewMode::SourceCode || this.source.scroll_align_seq != seq {
                     return;
                 }
-                let vh = f32::from(window.viewport_size().height).max(400.0);
-                let lh = (this.font_size() * 1.65).max(16.0);
-                let visible_lines = (vh / lh).max(6.0);
-                let lower_pad = ((1.0 - rel_y.clamp(0.08, 0.80)) * visible_lines).round() as usize;
-                let anchor_line = target_line.saturating_add(lower_pad).min(last_line) as u32;
-                this.source_editor.update(cx, |ed, cx| {
-                    if anchor_line > line {
-                        ed.set_cursor_position(Position::new(anchor_line, 0), window, cx);
-                    }
-                    ed.set_cursor_position(Position::new(line, col), window, cx);
-                });
+                let exact = this.align_source_scroll_now(line, col, rel_y, window, cx);
                 cx.notify();
+                if !exact {
+                    let retry = cx.entity().downgrade();
+                    window.on_next_frame(move |window, cx| {
+                        let _ = retry.update(cx, |this, cx| {
+                            if this.mode != EditorViewMode::SourceCode
+                                || this.source.scroll_align_seq != seq
+                            {
+                                return;
+                            }
+                            let _ = this.align_source_scroll_now(line, col, rel_y, window, cx);
+                            cx.notify();
+                        });
+                    });
+                }
             });
         });
     }
 
-    pub(in crate::workspace) fn set_mode(&mut self, next: EditorViewMode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == next {
+    /// 选取当前源码视图中用户正在关注的位置 `(line, col, rel_y)`：
+    /// - 若源码光标位于当前可视视觉行范围内，保留精确 `(line, col)` 与屏幕纵向比例 `rel_y`；
+    /// - 若用户在源码模式里只滚轮浏览而未移动光标，则按视口黄金阅读带（约 30% 处）对应的源码行定位。
+    fn source_wysiwyg_sync_target(&self, window: &Window, cx: &App) -> (usize, usize, f32) {
+        let ed = self.source_editor.read(cx);
+        let pos = ed.cursor_position();
+        let cursor_line = pos.line as usize;
+        let cursor_col = pos.character as usize;
+        let vh = self.source_editor_viewport_height(window);
+        let lh = ed
+            .line_height()
+            .map(|h| f64::from(f32::from(h)))
+            .filter(|&h| h > 4.0)
+            .unwrap_or_else(|| f64::from((self.font_size() * 1.65).max(16.0)));
+        let vis_drows = (vh / lh).max(4.0);
+        let top_drow = (-ed.scroll_y_f64()).max(0.0) / lh;
+        let byte_off = ed.cursor();
+        let buf_pt = ed.text().offset_to_point(byte_off);
+        let cursor_drow = ed
+            .display_map()
+            .buffer_pos_to_display_pos(BufferPoint::new(buf_pt.row, buf_pt.column))
+            .row as f64;
+
+        if cursor_drow >= top_drow - 0.5 && cursor_drow <= top_drow + vis_drows + 0.5 {
+            let rel_y = (((cursor_drow - top_drow) / vis_drows) as f32).clamp(0.12, 0.78);
+            return (cursor_line, cursor_col, rel_y);
+        }
+
+        if top_drow < 0.25 {
+            return (0, 0, 0.08);
+        }
+        const FOCUS_REL_Y: f32 = 0.30;
+        let focus_drow = (top_drow + vis_drows * f64::from(FOCUS_REL_Y)).floor() as usize;
+        let focus_line = ed.display_map().display_row_to_buffer_line(focus_drow);
+        (focus_line, 0, FOCUS_REL_Y)
+    }
+
+    /// 右键菜单 / 块手柄菜单「在源码中定位」：直接切入源码模式并精准落位、闪烁高亮该块对应的源码行。
+    pub(in crate::workspace) fn locate_in_source(
+        &mut self,
+        addr: LeafAddr,
+        disp_offset: usize,
+        rel_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_mode_with_target(
+            EditorViewMode::SourceCode,
+            Some((addr, disp_offset, rel_y)),
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::workspace) fn set_mode(
+        &mut self,
+        next: EditorViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_mode_with_target(next, None, window, cx);
+    }
+
+    fn set_mode_with_target(
+        &mut self,
+        next: EditorViewMode,
+        explicit_source_target: Option<(LeafAddr, usize, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode == next && explicit_source_target.is_none() {
             return;
         }
         self.close_whiteboard_editor_if_open(window, cx);
@@ -681,26 +953,31 @@ impl MarkdownWorkspace {
         self.cancel_smooth_scroll();
         let was_wysiwyg = self.mode == EditorViewMode::Wysiwyg;
         if was_wysiwyg && next != EditorViewMode::Wysiwyg {
-            let (md, target_line, target_col, total_lines, rel_y) =
-                self.wysiwyg_source_sync_target();
+            let (sync, rel_y) = self.wysiwyg_source_sync_target(explicit_source_target);
             self.close_inline_video_runtime();
             self.editing_video_id = None;
             self.editing_mermaid_id = None;
+            self.editing_html_id = None;
             self.selected_image = None;
             self.ime_marked_range = None;
-            self.sync_source_editor_with_markdown(md, true, window, cx);
+            self.wysiwyg_jump_beacon = None;
+            self.source.heading_lines = sync.heading_lines;
+            self.sync_source_editor_with_markdown(sync.markdown, true, window, cx);
             self.mode = next;
             self.source.mode_entered_at = Some(Instant::now());
             self.scroll_source_editor_to_target(
-                target_line,
-                target_col,
-                total_lines,
+                sync.line,
+                sync.col,
+                sync.block_lines,
+                sync.total_lines,
                 rel_y,
+                true,
                 window,
                 cx,
             );
         } else if !was_wysiwyg && next == EditorViewMode::Wysiwyg {
-            let src_line = self.source_editor.read(cx).cursor_position().line as usize;
+            let (src_line, src_col, rel_y) = self.source_wysiwyg_sync_target(window, cx);
+            self.source.clear_beacon(cx);
             if self.source.edited_since_sync {
                 let raw = self.source_editor.read(cx).text().to_string();
                 let was_dirty = self.doc.dirty;
@@ -712,13 +989,25 @@ impl MarkdownWorkspace {
             }
             // 后台解析可能已把源码采用进文档（此时上面跳过），所见即所得的几何缓存一律作废
             self.view_cache.geometries.borrow_mut().clear();
-            let target_block = self.doc.block_index_for_source_line(src_line);
-            let target_addr = LeafAddr::Block(target_block);
-            self.place_caret(target_addr, Caret::new(0), false);
+            let (target_addr, disp_off) =
+                self.doc.wysiwyg_target_for_source_position(src_line, src_col);
+            let max_len = self.doc.leaf_rendered_text(target_addr).len();
+            let safe_off = clamp_str_boundary(
+                &self.doc.leaf_rendered_text(target_addr),
+                disp_off.min(max_len),
+            );
+            self.place_caret(target_addr, Caret::new(safe_off), false);
+            if let Some(bid) = self.doc.blocks.get(target_addr.block_index()).map(RichBlock::id) {
+                self.wysiwyg_jump_beacon = Some(WysiwygJumpBeacon {
+                    block_id: bid,
+                    started: Instant::now(),
+                    reduced_motion: cx.reduce_motion(),
+                });
+            }
             self.mode = next;
             self.source.mode_entered_at = None;
             window.focus(&self.focus_handle, cx);
-            self.scroll_to_leaf(target_addr, window, cx);
+            self.scroll_to_leaf_at_rel_y(target_addr, rel_y, window, cx);
         } else {
             self.mode = next;
         }

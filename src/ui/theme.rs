@@ -241,11 +241,16 @@ pub fn apply(cx: &mut App) {
         theme.tokens.tab_active = theme.background.into();
         theme.tab_active_foreground = theme.foreground;
         theme.tab_foreground = theme.muted_foreground;
-        // 让源码模式行号槽与编辑器底色严丝合缝，同时同步代码高亮调色板
+        // 让源码模式行号槽与编辑器底色严丝合缝，定制清晰克制的当前行底色，并同步代码高亮调色板
         let editor_bg = theme.background;
         let mut hl = (*theme.highlight_theme).clone();
         hl.style.editor_background = Some(editor_bg);
         hl.style.editor_gutter_background = Some(editor_bg);
+        hl.style.editor_active_line = Some(if dark {
+            Hsla::from(rgb(0xffffff)).opacity(0.055)
+        } else {
+            Hsla::from(rgb(ACCENT)).opacity(0.055)
+        });
         crate::markdown::highlight::apply_to_highlight_theme(&mut hl, dark);
         theme.highlight_theme = Arc::new(hl);
 

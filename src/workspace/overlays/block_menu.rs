@@ -481,6 +481,22 @@ impl MarkdownWorkspace {
             )
             .child(
                 action_row(
+                    "bm-locate-source",
+                    "icons/code-xml.svg",
+                    locale.text("ctx_locate_in_source"),
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.overlay.block_menu = None;
+                    let rel_y = this
+                        .wysiwyg_block_rel_y_for_menu(idx)
+                        .unwrap_or(0.30);
+                    this.locate_in_source(LeafAddr::Block(idx), 0, rel_y, window, cx);
+                })),
+            )
+            .child(
+                action_row(
                     "bm-dup",
                     "icons/copy-plus.svg",
                     locale.text("ctx_duplicate_block"),

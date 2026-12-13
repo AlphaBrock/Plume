@@ -10,7 +10,7 @@ use gpui_kit::{
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Sizable};
-use gpui_kit::component::input::Position;
+use gpui_kit::component::input::{BufferPoint, RopeExt as _};
 use gpui_kit::prelude::*;
 
 use crate::markdown::richtext::LeafAddr;
@@ -19,28 +19,58 @@ use crate::platform;
 use crate::storage::PageWidth;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
+use crate::workspace::substates::resolve_source_outline_heading;
 use crate::workspace::{MarkdownWorkspace, ScrollAnimTarget};
 use crate::workspace::types::{EditorViewMode, lucide_icon};
 
 impl MarkdownWorkspace {
     // ---- 精准滚动定位、真实打字机居中与大纲 Scroll-Spy ----
 
-    pub(in crate::workspace) fn try_scroll_to_leaf(&self, addr: LeafAddr) -> bool {
+    /// 尝试按目标屏幕纵向比例 `rel_y`（`None` 时沿用顶部 32px 留白）将 `addr` 精确滚入 WYSIWYG 视口。
+    pub(in crate::workspace) fn try_scroll_to_leaf_at_rel_y(
+        &self,
+        addr: LeafAddr,
+        rel_y: Option<f32>,
+    ) -> bool {
         let Some(leaf_key) = self.doc.leaf_key_for(addr) else {
             return false;
         };
         let viewport = self.scroll_handle.bounds();
-        if viewport.size.height <= px(1.0) {
+        let view_h = f32::from(viewport.size.height);
+        if view_h <= 1.0 {
             return false;
         }
         let geoms = self.view_cache.geometries.borrow();
         let Some(geom) = geoms.get(&leaf_key) else {
-            // 块不在画的范围里（虚拟化）：先按记下的块位置滚过去，下一帧排版好再精确对齐
-            self.scroll_to_block_top(addr, false);
+            // 块不在画的范围里（虚拟化）：先按记下的块位置滚到目标纵向比例附近，下一帧排版好再精确对齐
+            if let Some(ry) = rel_y {
+                let idx = addr.block_index();
+                let tops = self.view_cache.block_tops.borrow();
+                if let Some(&top) = tops.get(idx) {
+                    let want = (top - view_h * ry.clamp(0.08, 0.78)).max(0.0);
+                    let max_y = f32::from(self.scroll_handle.max_offset().y.abs())
+                        .max(tops.last().copied().unwrap_or(0.0));
+                    let current = self.scroll_handle.offset();
+                    self.scroll_handle
+                        .set_offset(Point::new(current.x, px(-want.clamp(0.0, max_y))));
+                } else {
+                    self.scroll_to_block_top(addr, false);
+                }
+            } else {
+                self.scroll_to_block_top(addr, false);
+            }
             return false;
         };
-        let target_top = viewport.top() + px(32.0);
-        let delta = geom.bounds().top() - target_top;
+        let target_y_in_win = match rel_y {
+            Some(ry) => viewport.top() + px(view_h * ry.clamp(0.08, 0.78)),
+            None => viewport.top() + px(32.0),
+        };
+        let current_y_in_win = if rel_y.is_some() && self.cursor_leaf == Some(addr) {
+            geom.position_for_caret(self.cursor_head).y
+        } else {
+            geom.bounds().top()
+        };
+        let delta = current_y_in_win - target_y_in_win;
         let current = self.scroll_handle.offset();
         let max_y = self.scroll_handle.max_offset().y.abs();
         let next_y = (current.y - delta).clamp(-max_y, px(0.0));
@@ -187,27 +217,53 @@ impl MarkdownWorkspace {
         }
     }
 
-    pub(in crate::workspace) fn scroll_to_leaf(&mut self, addr: LeafAddr, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == EditorViewMode::Wysiwyg && self.try_scroll_to_leaf(addr) {
+    pub(in crate::workspace) fn scroll_to_leaf(
+        &mut self,
+        addr: LeafAddr,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_to_leaf_inner(addr, None, window, cx);
+    }
+
+    /// 切回 WYSIWYG 模式时将目标块/光标保持在源码模式对应的同一屏幕纵向比例 `rel_y` 处。
+    pub(in crate::workspace) fn scroll_to_leaf_at_rel_y(
+        &mut self,
+        addr: LeafAddr,
+        rel_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_to_leaf_inner(addr, Some(rel_y), window, cx);
+    }
+
+    fn scroll_to_leaf_inner(
+        &mut self,
+        addr: LeafAddr,
+        rel_y: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode == EditorViewMode::Wysiwyg && self.try_scroll_to_leaf_at_rel_y(addr, rel_y) {
             self.pending_scroll_leaf = None;
             return;
         }
-        self.pending_scroll_leaf = Some(addr);
+        self.pending_scroll_leaf = Some((addr, rel_y));
         let entity = cx.entity().downgrade();
         window.on_next_frame(move |window, cx| {
             let _ = entity.update(cx, |this, cx| {
-                let Some(pending) = this.pending_scroll_leaf else {
+                let Some((pending, pending_rel)) = this.pending_scroll_leaf else {
                     return;
                 };
-                if this.try_scroll_to_leaf(pending) {
+                if this.try_scroll_to_leaf_at_rel_y(pending, pending_rel) {
                     this.pending_scroll_leaf = None;
                     cx.notify();
                 } else {
                     let retry = cx.entity().downgrade();
                     window.on_next_frame(move |_, cx| {
                         let _ = retry.update(cx, |this, cx| {
-                            if let Some(p2) = this.pending_scroll_leaf.take()
-                                && this.try_scroll_to_leaf(p2)
+                            if let Some((p2, rel2)) = this.pending_scroll_leaf.take()
+                                && this.try_scroll_to_leaf_at_rel_y(p2, rel2)
                             {
                                 cx.notify();
                             }
@@ -384,10 +440,19 @@ impl MarkdownWorkspace {
         }
         self.overlay.slash_menu = None;
         if self.mode != EditorViewMode::Wysiwyg {
-            let line = self.doc.block_start_line(target_idx) as u32;
-            self.source_editor.update(cx, |ed, cx| {
-                ed.set_cursor_position(Position::new(line, 0), window, cx);
-            });
+            let range = self.doc.block_source_line_range(target_idx);
+            let total_lines = self.source_editor.read(cx).text().lines_len().max(1);
+            self.outline_prefer_cursor.set(true);
+            self.scroll_source_editor_to_target(
+                range.start,
+                0,
+                range,
+                total_lines,
+                0.20,
+                true,
+                window,
+                cx,
+            );
             cx.notify();
             return;
         }
@@ -471,14 +536,46 @@ impl MarkdownWorkspace {
         }
     }
 
-    /// Scroll-Spy：优先追踪视口顶部 96px 以内的最后一个标题（包括滚回最顶部 `scroll_y == 0` 时，
-    /// 绝不误回退到停留在文末的离屏光标）；仅当用户刚点击/编辑且光标仍在当前视口内时跟随光标所在章节。
-    /// 直接遍历标题块索引，不触发 `doc.outline()` 的标题解析与堆分配。
-    pub(in crate::workspace) fn active_outline_block(&self) -> Option<usize> {
+    /// Scroll-Spy：
+    /// - WYSIWYG 模式：优先追踪视口顶部 96px 以内的最后一个标题；仅当用户刚点击/编辑且光标仍在视口内时跟随光标。
+    /// - 源码模式：复用已缓存的 `source.heading_lines`（O(log H) 零分配），按当前滚动视觉行或可视光标行实时高亮对应章节。
+    pub(in crate::workspace) fn active_outline_block(&self, cx: &gpui_kit::App) -> Option<usize> {
         let index = self.doc_block_index();
         let heading_indices = &index.headings;
         if heading_indices.is_empty() {
             return None;
+        }
+        if self.mode == EditorViewMode::SourceCode {
+            if !self.source.heading_lines.is_empty() {
+                let ed = self.source_editor.read(cx);
+                let scroll_y = ed.scroll_y_f64();
+                let lh = ed
+                    .line_height()
+                    .map(|h| f64::from(f32::from(h)))
+                    .filter(|&h| h > 4.0)
+                    .unwrap_or_else(|| f64::from((self.font_size() * 1.65).max(16.0)));
+                let panel_h = f64::from(f32::from(self.editor_panel_bounds.get().size.height)) - 28.0;
+                let vh = if panel_h > 80.0 { panel_h } else { 600.0 };
+                let top_drow = (-scroll_y).max(0.0) / lh;
+                let vis_drows = (vh / lh).max(4.0);
+                let cursor_line = ed.cursor_position().line as usize;
+                let buf_pt = ed.text().offset_to_point(ed.cursor());
+                let cursor_drow = ed
+                    .display_map()
+                    .buffer_pos_to_display_pos(BufferPoint::new(buf_pt.row, buf_pt.column))
+                    .row as f64;
+                let cursor_visible =
+                    cursor_drow >= top_drow - 0.5 && cursor_drow <= top_drow + vis_drows + 0.5;
+                let probe_line = if self.outline_prefer_cursor.get() && cursor_visible {
+                    cursor_line
+                } else if scroll_y >= -2.0 {
+                    0
+                } else {
+                    let probe_drow = (top_drow + (96.0 / lh).min(4.0)).floor() as usize;
+                    ed.display_map().display_row_to_buffer_line(probe_drow)
+                };
+                return resolve_source_outline_heading(&self.source.heading_lines, probe_line);
+            }
         }
         let cur_block = self.current_block_index();
         if self.mode == EditorViewMode::Wysiwyg {

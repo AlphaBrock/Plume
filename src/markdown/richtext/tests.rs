@@ -717,6 +717,109 @@ fn source_position_and_block_index_round_trip_across_blocks() {
 }
 
 #[test]
+fn source_sync_preserves_markdown_prefixes_table_columns_block_progress_and_reverse_roundtrip() {
+    let md = concat!(
+        "## Section **Alpha**\n\n",
+        "> - [x] Finish report\n\n",
+        "```rust\n",
+        "line0\n",
+        "line1\n",
+        "line2\n",
+        "line3\n",
+        "```\n\n",
+        "| Col1 | Col2 | Col3 |\n",
+        "| --- | --- | --- |\n",
+        "| left | mid value | right |\n",
+        "| a\\|b | second | end |\n\n",
+        "### Tail Heading\n",
+    );
+    let doc = RichDoc::from_markdown(md, None);
+    let emitted = doc.to_markdown();
+    let lines: Vec<&str> = emitted.split('\n').collect();
+
+    // 1. 标题前缀 `## ` 计入列号，且双向反查还原到同一字符
+    let h_idx = 0;
+    let h_disp = "Section ".len();
+    let h_sync = doc.emit_with_source_sync(LeafAddr::Block(h_idx), h_disp, None);
+    assert_eq!(lines[h_sync.line], "## Section **Alpha**");
+    assert_eq!(
+        &lines[h_sync.line][..h_sync.col],
+        "## Section ",
+        "heading col should include `## ` prefix"
+    );
+    let (rev_addr, rev_off) = doc.wysiwyg_target_for_source_position(h_sync.line, h_sync.col);
+    assert_eq!(rev_addr, LeafAddr::Block(h_idx));
+    assert_eq!(rev_off, h_disp);
+
+    // 2. 引用内任务列表 `> - [x] ` 前缀计入列号并精确往返
+    let task_idx = doc
+        .blocks
+        .iter()
+        .position(|b| matches!(b, RichBlock::TaskListItem { .. }))
+        .unwrap();
+    let task_disp = "Finish ".len();
+    let task_sync = doc.emit_with_source_sync(LeafAddr::Block(task_idx), task_disp, None);
+    assert_eq!(lines[task_sync.line], "> - [x] Finish report");
+    assert_eq!(&lines[task_sync.line][..task_sync.col], "> - [x] Finish ");
+    let (rev_task_addr, rev_task_off) =
+        doc.wysiwyg_target_for_source_position(task_sync.line, task_sync.col);
+    assert_eq!(rev_task_addr, LeafAddr::Block(task_idx));
+    assert_eq!(rev_task_off, task_disp);
+
+    // 3. 多行代码块在无光标滚动阅读态按 block_progress 插值落到内部行，并给出准确 block_lines 区间
+    let code_idx = doc
+        .blocks
+        .iter()
+        .position(|b| matches!(b, RichBlock::CodeBlock { .. }))
+        .unwrap();
+    let code_mid = doc.emit_with_source_sync(LeafAddr::Block(code_idx), 0, Some(0.5));
+    assert_eq!(code_mid.block_lines.len(), 6); // ``` + 4 lines + ```
+    assert!(
+        code_mid.line > code_mid.block_lines.start && code_mid.line < code_mid.block_lines.end,
+        "mid progress should land inside code block: {:?}",
+        code_mid.line
+    );
+
+    // 4. 表格单元格精确列与单元格内偏移映射（含转义管道符 `a\|b`）
+    let tbl_idx = doc
+        .blocks
+        .iter()
+        .position(|b| matches!(b, RichBlock::Table { .. }))
+        .unwrap();
+    let tbl_addr = LeafAddr::TableCell {
+        block: tbl_idx,
+        row: Some(0),
+        col: 1,
+    };
+    let tbl_sync = doc.emit_with_source_sync(tbl_addr, "mid ".len(), None);
+    assert_eq!(lines[tbl_sync.line], "| left | mid value | right |");
+    assert_eq!(&lines[tbl_sync.line][..tbl_sync.col], "| left | mid ");
+    let (rev_tbl_addr, rev_tbl_off) =
+        doc.wysiwyg_target_for_source_position(tbl_sync.line, tbl_sync.col);
+    assert_eq!(rev_tbl_addr, tbl_addr);
+    assert_eq!(rev_tbl_off, "mid ".len());
+
+    // 含 `\|` 的第 2 行第 1 列（`second`）不能被转义管道符错位
+    let esc_addr = LeafAddr::TableCell {
+        block: tbl_idx,
+        row: Some(1),
+        col: 1,
+    };
+    let esc_sync = doc.emit_with_source_sync(esc_addr, 0, None);
+    assert_eq!(lines[esc_sync.line], "| a\\|b | second | end |");
+    assert_eq!(&lines[esc_sync.line][..esc_sync.col], "| a\\|b | ");
+    let (rev_esc_addr, rev_esc_off) =
+        doc.wysiwyg_target_for_source_position(esc_sync.line, esc_sync.col);
+    assert_eq!(rev_esc_addr, esc_addr);
+    assert_eq!(rev_esc_off, 0);
+
+    // 5. 全篇标题行索引准确对应源码行号
+    assert_eq!(h_sync.heading_lines.len(), 2);
+    assert_eq!(lines[h_sync.heading_lines[0].1], "## Section **Alpha**");
+    assert_eq!(lines[h_sync.heading_lines[1].1], "### Tail Heading");
+}
+
+#[test]
 fn cached_text_facts_follow_source_edits() {
     let mut rt = RichText::from_markdown("see [^a] and [^ A ] but not [^a]: def");
     assert_eq!(rt.count_footnote_refs("a"), 2);
