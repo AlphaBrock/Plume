@@ -89,7 +89,7 @@ Switch between multiple local workspaces from the Home dashboard (grid/list view
 | Platform | Package | Requirements |
 | :--- | :--- | :--- |
 | **Windows** (x64 Installer) | [Plume-Setup-0.5.0-x64.exe](https://github.com/AlphaBrock/Plume/releases/latest) | Windows 10 / 11 or Windows Server 2016+ |
-| **Windows** (Hot-update Binary) | [Plume.exe + SHA-256](https://github.com/AlphaBrock/Plume/releases/latest) | Used automatically by in-app hot updates |
+| **Windows** (Hot-update Package) | [Plume-*-windows-x64.zip + SHA-256](https://github.com/AlphaBrock/Plume/releases/latest) | Zipped `Plume.exe`, downloaded and unpacked automatically by in-app hot updates |
 
 - Run the installer to set up Plume with optional Explorer context menu (**Open with Plume**) and `.md` file associations; uninstalling never touches your Markdown files.
 - If Windows SmartScreen appears on first launch, click **More info -> Run anyway**.

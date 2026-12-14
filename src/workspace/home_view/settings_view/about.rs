@@ -399,11 +399,12 @@ impl MarkdownWorkspace {
                         } else {
                             None
                         };
-                        platform::updater::verify_downloaded_binary(
-                            &bytes,
+                        // zip 资产在此解压出 Plume.exe；摘要校验针对下载到的原始文件
+                        platform::updater::unpack_downloaded_update(
+                            bytes,
+                            exe_name.as_deref(),
                             expected_sha.as_deref(),
-                        )?;
-                        Ok(bytes)
+                        )
                     }
                     #[cfg(not(windows))]
                     {

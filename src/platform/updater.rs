@@ -1,8 +1,8 @@
 //! 方案 A：状态无损无缝热切换（Live Handoff Hot-Update）核心引擎。
 //!
 //! 工作流：
-//! 1. 解析 GitHub Releases 最新版本及可热更新的独立 `Plume.exe` / `.sha256` 资产；
-//! 2. 后台流式下载新二进制并执行 PE 头部与纯 Rust SHA-256 完整性校验；
+//! 1. 解析 GitHub Releases 最新版本及可热更新资产（优先 `Plume-<ver>-windows-<arch>.zip`，兼容旧版裸 `Plume.exe`）与 `.sha256` 校验资产；
+//! 2. 后台流式下载更新包，执行纯 Rust SHA-256 校验，zip 包解压出 `Plume.exe` 并核对 CRC-32 与 PE 头部；
 //! 3. 将当前所有打开标签页（含未保存正文、光标、滚动、窗口几何与界面状态）写入临时 `HotHandoffSnapshot`；
 //! 4. 利用 NTFS 允许重命名运行中 exe 的特性执行原子换壳（`Plume.exe` → `Plume.exe.old`，写入新 `Plume.exe`）；
 //! 5. 拉起新版本 `Plume.exe --hot-handoff <snapshot> --handoff-token <token>` 并监听一次性命名管道等待 `READY`；
@@ -149,6 +149,20 @@ fn is_hot_updatable_exe_name(name: &str) -> bool {
     lower == "plume.exe" || lower.starts_with("plume")
 }
 
+/// 发版工作流上传的压缩热更新包（`Plume-<ver>-windows-<arch>.zip`，内含 `Plume.exe`）。
+fn is_hot_update_zip_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".zip")
+        && lower.starts_with("plume")
+        && !lower.contains("setup")
+        && !lower.contains("installer")
+}
+
+/// 可用于一键热更新的资产：压缩包优先，兼容旧版本 Release 只有裸 `Plume.exe` 的情况。
+fn is_hot_update_asset_name(name: &str) -> bool {
+    is_hot_update_zip_name(name) || is_hot_updatable_exe_name(name)
+}
+
 fn is_exact_sha256_asset_name(name: &str, exe_name: Option<&str>) -> bool {
     let Some(exe) = exe_name else {
         return false;
@@ -200,7 +214,8 @@ fn build_release_outcome(
         Some(Ordering::Greater) => {
             let exe_asset = assets
                 .iter()
-                .find(|a| a.name.eq_ignore_ascii_case("Plume.exe"))
+                .find(|a| is_hot_update_zip_name(&a.name))
+                .or_else(|| assets.iter().find(|a| a.name.eq_ignore_ascii_case("Plume.exe")))
                 .or_else(|| assets.iter().find(|a| is_hot_updatable_exe_name(&a.name)));
             let exe_name = exe_asset.map(|a| a.name.clone());
             // 优先精确匹配 `<exe>.sha256`（避免字母序靠前的 `Plume-Setup-*.exe.sha256` 抢占），再回退到通用清单文件
@@ -330,7 +345,7 @@ where
                         {
                             let html = String::from_utf8_lossy(&html_bytes);
                             let assets = parse_github_expanded_assets(&tag, &html);
-                            if assets.iter().any(|a| is_hot_updatable_exe_name(&a.name)) {
+                            if assets.iter().any(|a| is_hot_update_asset_name(&a.name)) {
                                 return build_release_outcome(
                                     &tag,
                                     Some(html_url),
@@ -506,6 +521,129 @@ pub fn verify_downloaded_binary(
         }
     }
     Ok(())
+}
+
+/// 热更新包解压后可执行文件的大小上限（当前 Release 版约 55 MB，留足余量）。
+pub const MAX_UPDATE_EXE_BYTES: usize = 256 * 1024 * 1024;
+
+/// 校验并展开下载到的热更新资产，返回待换壳的 `Plume.exe` 字节：
+/// 1. 有校验摘要时先对下载到的原始文件（zip 或裸 exe）做 SHA-256 校验；
+/// 2. zip 资产从中心目录取出 `Plume.exe` 解压并核对 CRC-32；
+/// 3. 最终产物必须是合法 PE（`MZ`）。
+pub fn unpack_downloaded_update(
+    bytes: Vec<u8>,
+    asset_name: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            return Err(format!("SHA-256 mismatch (expected {expected}, got {actual})"));
+        }
+    }
+    let exe = if asset_name.is_some_and(is_hot_update_zip_name) {
+        extract_exe_from_zip(&bytes, MAX_UPDATE_EXE_BYTES)?
+    } else {
+        bytes
+    };
+    verify_downloaded_binary(&exe, None)?;
+    Ok(exe)
+}
+
+fn le_u16(b: &[u8], at: usize) -> Option<u16> {
+    b.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn le_u32(b: &[u8], at: usize) -> Option<u32> {
+    b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// 从 zip 中取出 `Plume.exe`（不区分大小写，允许位于子目录）。
+/// 以中心目录记录的大小与偏移为准（兼容带数据描述符的归档），仅支持 STORE / DEFLATE，拒绝 zip64 与加密条目。
+pub fn extract_exe_from_zip(zip: &[u8], max_len: usize) -> Result<Vec<u8>, String> {
+    const EOCD_SIG: u32 = 0x0605_4b50;
+    const CEN_SIG: u32 = 0x0201_4b50;
+    const LOC_SIG: u32 = 0x0403_4b50;
+    let bad = |what: &str| format!("invalid update package: {what}");
+
+    // 末尾目录记录（EOCD）最短 22 字节，其后最多跟 65535 字节注释
+    if zip.len() < 22 {
+        return Err(bad("too small"));
+    }
+    let search_from = zip.len().saturating_sub(22 + 0xFFFF);
+    let eocd = (search_from..=zip.len() - 22)
+        .rev()
+        .find(|&i| le_u32(zip, i) == Some(EOCD_SIG))
+        .ok_or_else(|| bad("end of central directory not found"))?;
+    let entries = le_u16(zip, eocd + 10).ok_or_else(|| bad("truncated EOCD"))?;
+    let cd_size = le_u32(zip, eocd + 12).ok_or_else(|| bad("truncated EOCD"))?;
+    let cd_offset = le_u32(zip, eocd + 16).ok_or_else(|| bad("truncated EOCD"))?;
+    if entries == 0xFFFF || cd_size == u32::MAX || cd_offset == u32::MAX {
+        return Err(bad("zip64 archives are not supported"));
+    }
+
+    let mut pos = cd_offset as usize;
+    for _ in 0..entries {
+        if le_u32(zip, pos) != Some(CEN_SIG) {
+            return Err(bad("corrupt central directory"));
+        }
+        let field = |off: usize| le_u16(zip, pos + off).ok_or_else(|| bad("truncated entry"));
+        let field32 = |off: usize| le_u32(zip, pos + off).ok_or_else(|| bad("truncated entry"));
+        let flags = field(8)?;
+        let method = field(10)?;
+        let crc = field32(16)?;
+        let comp_len = field32(20)?;
+        let raw_len = field32(24)?;
+        let name_len = field(28)? as usize;
+        let extra_len = field(30)? as usize;
+        let comment_len = field(32)? as usize;
+        let local_offset = field32(42)?;
+        let name_bytes = zip
+            .get(pos + 46..pos + 46 + name_len)
+            .ok_or_else(|| bad("truncated entry name"))?;
+        pos += 46 + name_len + extra_len + comment_len;
+
+        let name = String::from_utf8_lossy(name_bytes);
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(&name);
+        if !base.eq_ignore_ascii_case("Plume.exe") {
+            continue;
+        }
+        if flags & 1 != 0 {
+            return Err(bad("encrypted entry"));
+        }
+        if comp_len == u32::MAX || raw_len == u32::MAX || local_offset == u32::MAX {
+            return Err(bad("zip64 archives are not supported"));
+        }
+        if raw_len as usize > max_len {
+            return Err(bad("executable is too large"));
+        }
+
+        let loc = local_offset as usize;
+        if le_u32(zip, loc) != Some(LOC_SIG) {
+            return Err(bad("corrupt local header"));
+        }
+        let loc_name = le_u16(zip, loc + 26).ok_or_else(|| bad("truncated local header"))? as usize;
+        let loc_extra = le_u16(zip, loc + 28).ok_or_else(|| bad("truncated local header"))? as usize;
+        let data_start = loc + 30 + loc_name + loc_extra;
+        let data = zip
+            .get(data_start..data_start + comp_len as usize)
+            .ok_or_else(|| bad("truncated entry data"))?;
+
+        let out = match method {
+            0 => data.to_vec(),
+            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, max_len)
+                .map_err(|e| bad(&format!("inflate failed ({:?})", e.status)))?,
+            m => return Err(bad(&format!("unsupported compression method {m}"))),
+        };
+        if out.len() != raw_len as usize {
+            return Err(bad("size mismatch"));
+        }
+        if crate::export::docx::zip_writer::crc32(&out) != crc {
+            return Err(bad("CRC-32 mismatch"));
+        }
+        return Ok(out);
+    }
+    Err(bad("Plume.exe not found in archive"))
 }
 
 /// 启动时自动清理上一次热更新遗留的 `Plume.exe.old` 备份文件。
@@ -1119,5 +1257,150 @@ mod tests {
             urls.iter().all(|u| !u.contains("api.github.com")),
             "live WinHTTP check must succeed via github.com without touching api.github.com: {urls:?}"
         );
+    }
+
+    fn fake_exe(len: usize) -> Vec<u8> {
+        let mut exe = b"MZ".to_vec();
+        exe.extend((0..len).map(|i| (i * 31 % 251) as u8));
+        exe
+    }
+
+    #[test]
+    fn zip_extraction_finds_plume_exe_in_stored_and_deflated_entries() {
+        use crate::export::docx::zip_writer::ZipWriter;
+        let exe = fake_exe(200_000);
+
+        let mut deflated = ZipWriter::new();
+        deflated.add_deflated("README.txt", b"hello");
+        deflated.add_deflated("Plume-0.5.1/Plume.exe", &exe);
+        assert_eq!(extract_exe_from_zip(&deflated.finish(), MAX_UPDATE_EXE_BYTES).unwrap(), exe);
+
+        let mut stored = ZipWriter::new();
+        stored.add_stored("plume.EXE", &exe);
+        assert_eq!(extract_exe_from_zip(&stored.finish(), MAX_UPDATE_EXE_BYTES).unwrap(), exe);
+    }
+
+    #[test]
+    fn zip_extraction_rejects_missing_oversized_and_corrupt_archives() {
+        use crate::export::docx::zip_writer::ZipWriter;
+        let exe = fake_exe(4096);
+
+        let mut other = ZipWriter::new();
+        other.add_deflated("Other.exe", &exe);
+        assert!(extract_exe_from_zip(&other.finish(), MAX_UPDATE_EXE_BYTES).is_err());
+
+        let mut ok = ZipWriter::new();
+        ok.add_stored("Plume.exe", &exe);
+        let bytes = ok.finish();
+        assert!(extract_exe_from_zip(&bytes, 1024).is_err());
+
+        // 改坏一个数据字节：CRC-32 必须拦下
+        let mut corrupt = bytes.clone();
+        let data_at = 30 + "Plume.exe".len() + 100;
+        corrupt[data_at] ^= 0xFF;
+        assert!(extract_exe_from_zip(&corrupt, MAX_UPDATE_EXE_BYTES).is_err());
+
+        assert!(extract_exe_from_zip(b"not a zip at all, definitely not", MAX_UPDATE_EXE_BYTES).is_err());
+    }
+
+    #[test]
+    fn unpack_checks_zip_digest_then_extracted_pe() {
+        use crate::export::docx::zip_writer::ZipWriter;
+        let exe = fake_exe(4096);
+        let mut w = ZipWriter::new();
+        w.add_deflated("Plume.exe", &exe);
+        let zip = w.finish();
+        let digest = sha256_hex(&zip);
+        let name = Some("Plume-0.5.1-windows-x64.zip");
+
+        assert_eq!(unpack_downloaded_update(zip.clone(), name, Some(&digest)).unwrap(), exe);
+        assert!(unpack_downloaded_update(zip.clone(), name, Some(&sha256_hex(&exe))).is_err());
+
+        let mut not_pe = ZipWriter::new();
+        not_pe.add_deflated("Plume.exe", &[0u8; 4096]);
+        assert!(unpack_downloaded_update(not_pe.finish(), name, None).is_err());
+
+        // 旧版 Release 的裸 exe 资产照常通过
+        assert_eq!(unpack_downloaded_update(exe.clone(), Some("Plume.exe"), None).unwrap(), exe);
+    }
+
+    #[test]
+    fn release_parser_prefers_zip_package_and_its_checksum_line() {
+        let json = br#"{
+          "tag_name": "v0.5.1",
+          "html_url": "https://github.com/AlphaBrock/Plume/releases/tag/v0.5.1",
+          "assets": [
+            {"name": "Plume-Setup-0.5.1-x64.exe", "browser_download_url": "https://example.com/setup.exe", "size": 15000000},
+            {"name": "Plume-0.5.1-windows-x64.zip", "browser_download_url": "https://example.com/p.zip", "size": 19000000},
+            {"name": "Plume-0.5.1-windows-x64.zip.sha256", "browser_download_url": "https://example.com/p.zip.sha256", "size": 96},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt", "size": 300}
+          ]
+        }"#;
+        match parse_github_release(200, json, "0.5.0") {
+            ReleaseCheckOutcome::Available(info) => {
+                assert_eq!(info.exe_asset_name.as_deref(), Some("Plume-0.5.1-windows-x64.zip"));
+                assert_eq!(info.sha256_asset_url.as_deref(), Some("https://example.com/p.zip.sha256"));
+                assert_eq!(info.expected_size, Some(19000000));
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+
+        let zip_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let exe_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let sums = format!(
+            "{exe_digest}  Plume-Setup-0.5.1-x64.exe\n{zip_digest}  Plume-0.5.1-windows-x64.zip\n{exe_digest}  Plume.exe\n"
+        );
+        assert_eq!(
+            parse_sha256_text(&sums, Some("Plume-0.5.1-windows-x64.zip")).as_deref(),
+            Some(zip_digest)
+        );
+    }
+
+    #[test]
+    fn web_channel_picks_zip_only_release_without_touching_api() {
+        let mut requested_urls = Vec::new();
+        let outcome = check_github_release_update("0.5.0", |url, _| {
+            requested_urls.push(url.to_string());
+            if url == GITHUB_LATEST_RELEASE_WEB_URL {
+                return Ok((200, br#"{"tag_name":"v0.5.1"}"#.to_vec()));
+            }
+            if url == "https://github.com/AlphaBrock/Plume/releases/expanded_assets/v0.5.1" {
+                let html = r#"
+                    <a href="/AlphaBrock/Plume/releases/download/v0.5.1/Plume-Setup-0.5.1-x64.exe">Setup</a>
+                    <a href="/AlphaBrock/Plume/releases/download/v0.5.1/Plume-0.5.1-windows-x64.zip">zip</a>
+                    <a href="/AlphaBrock/Plume/releases/download/v0.5.1/Plume-0.5.1-windows-x64.zip.sha256">sha</a>
+                    <a href="/AlphaBrock/Plume/releases/download/v0.5.1/SHA256SUMS.txt">sums</a>
+                "#;
+                return Ok((200, html.as_bytes().to_vec()));
+            }
+            Ok((403, br#"{"message":"API rate limit exceeded"}"#.to_vec()))
+        });
+        let base = "https://github.com/AlphaBrock/Plume/releases/download/v0.5.1";
+        match outcome {
+            ReleaseCheckOutcome::Available(info) => {
+                assert_eq!(
+                    info.exe_asset_url.as_deref(),
+                    Some(format!("{base}/Plume-0.5.1-windows-x64.zip").as_str())
+                );
+                assert_eq!(
+                    info.sha256_asset_url.as_deref(),
+                    Some(format!("{base}/Plume-0.5.1-windows-x64.zip.sha256").as_str())
+                );
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+        assert!(requested_urls.iter().all(|u| !u.contains("api.github.com")), "{requested_urls:?}");
+    }
+
+    /// 手动校验发版工作流真实产出的 zip：`PLUME_UPDATE_ZIP=<path> cargo test -- --ignored real_release_zip`
+    #[test]
+    #[ignore]
+    fn real_release_zip_extracts() {
+        let path = std::env::var("PLUME_UPDATE_ZIP").expect("set PLUME_UPDATE_ZIP");
+        let zip = std::fs::read(&path).unwrap();
+        let exe = unpack_downloaded_update(zip, Some("Plume-0.0.0-windows-x64.zip"), None).unwrap();
+        if let Ok(expect) = std::env::var("PLUME_UPDATE_EXE") {
+            assert_eq!(exe, std::fs::read(expect).unwrap());
+        }
     }
 }

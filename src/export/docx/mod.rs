@@ -10,7 +10,7 @@ mod math_omml;
 mod media;
 mod ooxml_parts;
 mod xml;
-mod zip_writer;
+pub(crate) mod zip_writer;
 
 use std::path::Path;
 

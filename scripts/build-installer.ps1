@@ -179,15 +179,25 @@ for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
 $InstallerPath = Join-Path $OutDir "Plume-Setup-$AppVersion-x64.exe"
 $DistExePath = Join-Path $OutDir "Plume.exe"
 $DistShaPath = Join-Path $OutDir "Plume.exe.sha256"
+$DistZipName = "Plume-$AppVersion-windows-x64.zip"
+$DistZipPath = Join-Path $OutDir $DistZipName
+$DistZipShaPath = "$DistZipPath.sha256"
 $DistNotesEn = Join-Path $OutDir "RELEASE_NOTES.md"
 $DistNotesZh = Join-Path $OutDir "RELEASE_NOTES.zh-CN.md"
 
 Copy-Item -Force -Path $ExePath -Destination $DistExePath
 $ExeHash = (Get-FileHash -Path $DistExePath -Algorithm SHA256).Hash.ToLowerInvariant()
 Set-Content -Path $DistShaPath -Value "$ExeHash  Plume.exe" -NoNewline -Encoding ascii
+
+# 热更新包：压缩后的 Plume.exe（应用内一键热更新下载这个 zip，解压出 Plume.exe 换壳）
+if (Test-Path -LiteralPath $DistZipPath) { Remove-Item -LiteralPath $DistZipPath -Force }
+Compress-Archive -LiteralPath $DistExePath -DestinationPath $DistZipPath -CompressionLevel Optimal
+$ZipHash = (Get-FileHash -Path $DistZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+Set-Content -Path $DistZipShaPath -Value "$ZipHash  $DistZipName" -NoNewline -Encoding ascii
 [System.IO.File]::WriteAllText($DistNotesEn, $EnRelease.Notes, [System.Text.UTF8Encoding]::new($false))
 [System.IO.File]::WriteAllText($DistNotesZh, $ZhRelease.Notes, [System.Text.UTF8Encoding]::new($false))
 
 Write-Host "Installer built successfully: $InstallerPath" -ForegroundColor Green
 Write-Host "Hot-update binary & checksum: $DistExePath ($ExeHash)" -ForegroundColor Green
+Write-Host "Hot-update package & checksum: $DistZipPath ($ZipHash)" -ForegroundColor Green
 Write-Host "Release notes extracted: $DistNotesEn, $DistNotesZh" -ForegroundColor Green

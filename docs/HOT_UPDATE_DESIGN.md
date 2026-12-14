@@ -44,8 +44,8 @@ Plume 基于 Rust + GPUI（DirectX 11 / DirectComposition GPU 渲染），与 El
   ├─ 网络/解析错误 ──▶ [Failed]
   └─ 发现新版本 ────▶ [Available { version, html_url, exe_url?, sha256_url?, expected_size? }]
                          │
-                         ├─ 仅含安装器（无裸 Plume.exe 资产）──▶ 按钮「前往下载」打开 Release 页
-                         └─ 含 Plume.exe 资产 ──▶ 按钮「一键热更新」
+                         ├─ 仅含安装器（无 zip / 裸 Plume.exe 资产）──▶ 按钮「前往下载」打开 Release 页
+                         └─ 含热更新 zip（或旧版裸 Plume.exe）资产 ──▶ 按钮「一键热更新」
                                                     │
                                                     ▼
                                               [Downloading { downloaded, total }]
@@ -53,12 +53,14 @@ Plume 基于 Rust + GPUI（DirectX 11 / DirectComposition GPU 渲染），与 El
                                                     │
                                                     ▼
                                               [Installing]
-                                                1. 校验 PE 魔数 ("MZ") + 可选 SHA-256 强校验
+                                                1. 校验下载文件 SHA-256 → zip 解压出 Plume.exe（CRC-32）→ 校验 PE 魔数 ("MZ")
                                                 2. 序列化全工作区 HotHandoffSnapshot 到磁盘
                                                 3. NTFS 原子换壳：Plume.exe -> Plume.exe.old，staging -> Plume.exe
                                                 4. 创建每用户一次性命名管道 \\.\pipe\Plume.HotHandoff.<user>.<token>
                                                 5. 拉起新进程：Plume.exe --hot-handoff <snapshot> --handoff-token <token>
                                                 6. 等待新进程窗口首帧与状态还原后回传 READY（超时 12 秒）
+                                                   （还原与通知须在 open_window 返回、Root 挂载之后执行，
+                                                    在 build 闭包里弹通知会让新进程 panic，v0.5.0 即因此必然回滚）
                                                     │
                                                     ├─ 收到 READY ──▶ 提交换壳，跳过关闭拦截，旧进程静默退出
                                                     └─ 超时/启动失败 ──▶ SwapGuard 自动将 .old 回滚为 Plume.exe，
@@ -95,9 +97,12 @@ GitHub Release（`https://github.com/AlphaBrock/Plume/releases`）沿用语义�
 
 | 资产文件名示例 | 用途 |
 | :--- | :--- |
-| `Plume.exe` 或 `Plume-v0.3.2-windows-x64.exe`（不含 `setup`/`installer`） | 方案 A 直接热更新二进制目标 |
-| `Plume.exe.sha256` / `SHA256SUMS.txt` | 可选强完整性校验文件（标准 `sha256sum` 格式，纯 Rust SHA-256 校验，零外部依赖） |
+| `Plume-<版本>-windows-x64.zip`（内含 `Plume.exe`） | 方案 A 热更新包（v0.5.0 之后的版本）：下载后校验 zip 的 SHA-256，从中心目录取出 `Plume.exe`，经 `miniz_oxide` 解压并核对 CRC-32 与 PE 头部 |
+| `Plume.exe` 或 `Plume-v0.3.2-windows-x64.exe`（不含 `setup`/`installer`） | 旧版 Release 的裸二进制资产；客户端仍兼容，但发版流程已不再上传 |
+| `<资产名>.sha256` / `SHA256SUMS.txt` | 强完整性校验文件（标准 `sha256sum` 格式，纯 Rust SHA-256 校验，零外部依赖）；`SHA256SUMS.txt` 同时列出安装器、zip 与 zip 内 `Plume.exe` 的摘要 |
 | `Plume-Setup-v0.3.2-x64.exe` | 首次安装器（若某版本仅上传安装器未上传独立 exe，界面自动退化为「前往下载」） |
+
+> **旧客户端兼容**：v0.5.0 及更早版本只识别裸 `Plume.exe` 资产。发版改为只上传 zip 后，这些版本检查更新时会退化为「前往下载」，需手动安装一次新版本，之后即可继续一键热更新。
 
 > **权限说明**：Plume 默认采用 Per-User 安装路径（`%LOCALAPPDATA%\Programs\Plume\Plume.exe`），普通用户即具备目录写权限，方案 A 热更新**无需触发 UAC 管理员提权弹窗**。若用户手工拷贝到了 `C:\Program Files` 等只读目录，重命名探测阶段会立即安全报错并提示改用下载页或手动替换，不会破坏原安装目录。
 

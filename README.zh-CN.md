@@ -89,7 +89,7 @@
 | 平台 | 安装包 | 系统要求 |
 | :--- | :--- | :--- |
 | **Windows**（x64 安装程序） | [Plume-Setup-0.5.0-x64.exe](https://github.com/AlphaBrock/Plume/releases/latest) | Windows 10 / 11 或 Windows Server 2016+ |
-| **Windows**（热更新单文件） | [Plume.exe + SHA-256](https://github.com/AlphaBrock/Plume/releases/latest) | 供应用内无感热更新自动下载校验 |
+| **Windows**（热更新包） | [Plume-*-windows-x64.zip + SHA-256](https://github.com/AlphaBrock/Plume/releases/latest) | 压缩的 `Plume.exe`，供应用内热更新自动下载、校验并解压 |
 
 - 运行安装程序即可安装，支持可选注册资源管理器右键菜单（「使用 Plume 打开」）与 `.md` 文件关联；卸载不会删除你的 Markdown 文档。
 - 首次运行如出现 Windows SmartScreen 提示，点击「更多信息 -> 仍要运行」即可。

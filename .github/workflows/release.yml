@@ -168,9 +168,12 @@ jobs:
           $setupPath = Join-Path $distDir $setupName
           $exePath = Join-Path $distDir "Plume.exe"
           $exeShaPath = Join-Path $distDir "Plume.exe.sha256"
+          $zipName = "Plume-$ver-windows-$arch.zip"
+          $zipPath = Join-Path $distDir $zipName
+          $zipShaPath = "$zipPath.sha256"
           $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
 
-          foreach ($path in @($setupPath, $exePath, $exeShaPath)) {
+          foreach ($path in @($setupPath, $exePath, $exeShaPath, $zipPath, $zipShaPath)) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
               throw "Required build output not found: $path"
             }
@@ -189,19 +192,34 @@ jobs:
             throw "$setupName ProductVersion mismatch: expected '$ver', got '$setupProductVer'"
           }
 
-          # 校验 Plume.exe.sha256 并生成汇总 SHA256SUMS.txt（供安装器校验与热更新回退）
+          # 校验 Plume.exe.sha256 并生成汇总 SHA256SUMS.txt（供安装器校验与热更新回退）；裸 exe 不再上传，只用于核对 zip 内容
           $exeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
           $recordedSha = (Get-Content -LiteralPath $exeShaPath -Raw).Trim()
           if ($recordedSha -ne "$exeHash  Plume.exe") {
             throw "Plume.exe.sha256 content mismatch: got '$recordedSha'"
           }
 
+          # 热更新 zip：摘要文件须与实际内容一致，且解压出的 Plume.exe 与构建产物逐字节相同
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $recordedZipSha = (Get-Content -LiteralPath $zipShaPath -Raw).Trim()
+          if ($recordedZipSha -ne "$zipHash  $zipName") {
+            throw "$zipName.sha256 content mismatch: got '$recordedZipSha'"
+          }
+          $unzipDir = Join-Path $env:RUNNER_TEMP "plume-zip-check"
+          if (Test-Path -LiteralPath $unzipDir) { Remove-Item -LiteralPath $unzipDir -Recurse -Force }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $unzipDir
+          $unzippedHash = (Get-FileHash -LiteralPath (Join-Path $unzipDir "Plume.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($unzippedHash -ne $exeHash) {
+            throw "$zipName does not contain the built Plume.exe (got $unzippedHash, expected $exeHash)"
+          }
+
+          # SHA256SUMS.txt 同时列出 zip 内的 Plume.exe 摘要，便于手动解压后自行核对
           $setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sumsContent = "$setupHash  $setupName`n$exeHash  Plume.exe`n"
+          $sumsContent = "$setupHash  $setupName`n$zipHash  $zipName`n$exeHash  Plume.exe`n"
           [System.IO.File]::WriteAllText($sumsPath, $sumsContent, [System.Text.UTF8Encoding]::new($false))
 
           Write-Host "Verified release artifacts for v${ver}:"
-          Get-Item -LiteralPath $setupPath, $exePath, $exeShaPath, $sumsPath |
+          Get-Item -LiteralPath $setupPath, $zipPath, $zipShaPath, $exePath, $sumsPath |
             Select-Object Name, Length |
             Format-Table -AutoSize
           Write-Host "SHA256SUMS.txt:`n$sumsContent"
@@ -213,8 +231,8 @@ jobs:
           name: build-${{ matrix.os_name }}
           path: |
             dist/Plume-Setup-${{ env.BUILD_VERSION }}-${{ matrix.asset_arch }}.exe
-            dist/Plume.exe
-            dist/Plume.exe.sha256
+            dist/Plume-${{ env.BUILD_VERSION }}-windows-${{ matrix.asset_arch }}.zip
+            dist/Plume-${{ env.BUILD_VERSION }}-windows-${{ matrix.asset_arch }}.zip.sha256
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
