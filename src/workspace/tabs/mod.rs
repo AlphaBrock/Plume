@@ -522,6 +522,7 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn switch_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        crate::platform::bench_log::input("tab");
         self.switch_tab_with_focus(ix, true, window, cx);
     }
 

@@ -852,6 +852,7 @@ impl Focusable for MarkdownWorkspace {
 
 impl Render for MarkdownWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        platform::bench_log::frame_begin();
         self.observe_render_memory_signals(window, cx);
         if self.show_home {
             image_cache::release_all_gpu_textures();
@@ -1505,6 +1506,10 @@ impl Render for MarkdownWorkspace {
             .children(whiteboard_overlay)
             .when_some(command_palette_overlay, |d, ov| d.child(ov))
             .children(app_menu_overlay)
+            // 基准模式：最后画的元素，paint 时记下这一帧的耗时
+            .when(platform::bench_log::enabled(), |d| {
+                d.child(canvas(|_, _, _| (), |_, _, _, _| platform::bench_log::frame_end()).absolute().size_0())
+            })
     }
 }
 

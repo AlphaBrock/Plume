@@ -36,7 +36,7 @@
 
 **📁 Local-first `.md` with byte-preserving saves.** Zero accounts, zero cloud lock-in, and no proprietary storage layer. Workspaces map directly to folders on disk, and unedited Markdown blocks serialize back byte-for-byte so Git diffs stay clean and reviewable.
 
-**⚡ Native Rust + GPUI rendering pipeline.** Built directly on [GPUI](https://github.com/zed-industries/zed) (`gpui-kit`) with no Electron runtime. Directory scans, Markdown AST parsing, system font warmup, and image/SVG rasterization execute off the UI thread — typing in a 1 MB (9,551-block) document measures `0.54 ms` P50 (`0.66 ms` P99), leaving ample headroom inside a 120 Hz `8.33 ms` frame budget.
+**⚡ Native Rust + GPUI rendering pipeline.** Built directly on [GPUI](https://github.com/zed-industries/zed) (`gpui-kit`) with no Electron runtime. Directory scans, Markdown AST parsing, system font warmup, and image/SVG rasterization execute off the UI thread — the edit work for one keystroke in a 1 MB (9,551-block) document takes `0.55 ms` P50 (`0.70 ms` P99), and key-to-screen latency measured end to end is `6.0 ms` P50 (`8.5 ms` P95).
 
 **✍️ End-to-end authoring and publishing.** Switch seamlessly between live WYSIWYG and syntax-highlighted source mode (`Ctrl+/`), render offline LaTeX math, Mermaid diagrams, and WYSIWYG HTML blocks inline with pure-Rust engines, and export directly to self-contained HTML, ISO 32000-1 bookmarked PDF, or OOXML Word (`.docx`) with native OMML equations.
 
@@ -101,26 +101,29 @@ End-to-end results from launching the real `Plume.exe` (median of 5 runs, timed 
 
 | Scenario | Documents ready | CPU time to settle | Steady memory (Private) | Peak working set | GPU (dedicated) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Empty window | **319 ms** | 0.41 s | 75 MB | 68 MB | 40 MB |
-| 1 small file (10 KB) | **373 ms** | 0.44 s | 91 MB | 100 MB | 44 MB |
-| 1 large file (1 MB) | **506 ms** | 2.09 s | 109 MB | 158 MB | 44 MB |
-| 20 small files (20 × 10 KB) | **822 ms** | 0.89 s | 101 MB | 124 MB | 44 MB |
-| 10 large files (10 × 1 MB) | **2.11 s** | 5.47 s | 213 MB | 341 MB | 44 MB |
+| Empty window | **305 ms** | 0.38 s | 67 MB | 69 MB | 33 MB |
+| 1 small file (10 KB) | **365 ms** | 0.50 s | 90 MB | 100 MB | 44 MB |
+| 1 large file (1 MB) | **496 ms** | 2.08 s | 108 MB | 173 MB | 44 MB |
+| 1 very large file (5 MB) | **1.19 s** | 9.84 s | 150 MB | 209 MB | 44 MB |
+| 20 small files (20 × 10 KB) | **786 ms** | 0.97 s | 98 MB | 128 MB | 44 MB |
+| 10 large files (10 × 1 MB) | **2.13 s** | 5.38 s | 130 MB | 267 MB | 44 MB |
 
 | Operation (in-process, [`src/tests/perf_tests.rs`](src/tests/perf_tests.rs)) | P50 | P99 |
 | :--- | ---: | ---: |
-| ⌨️ Typing in 1 MB doc (9,551 blocks + 36-block virtual viewport) | **0.54 ms** | 0.66 ms |
-| 📄 1 MB document parse (9,551 blocks) | **168 ms** | 191 ms |
-| 📑 Cold restore of 200 tabs (lazy: 1 active + 199 placeholders) | **7.07 ms** | 11.76 ms |
-| 🌲 Directory scan (3,000 `.md` / 150 dirs + 1,000 noise files) | **14.35 ms** | 15.24 ms |
+| ⌨️ Typing in 1 MB doc (9,551 blocks + 36-block virtual viewport) | **0.55 ms** | 0.70 ms |
+| 📄 1 MB document parse (9,551 blocks) | **155 ms** | 162 ms |
+| 📑 Cold restore of 200 tabs (lazy: 1 active + 199 placeholders) | **5.86 ms** | 15.34 ms |
+| 🌲 Directory scan (3,000 `.md` / 150 dirs + 1,000 noise files) | **13.57 ms** | 14.93 ms |
 
 | | |
 | :--- | :--- |
 | Windows installer | ~14.3 MB |
-| Idle CPU | 1–3% of one core on a quiet machine; no child processes for text documents |
+| Key to screen | 1 MB document: P50 6.0 ms / P95 8.5 ms; no scroll frame over 16.7 ms (measured end to end) |
+| Minimized / all tabs closed | Working set trims to 2–20 MB; 10 × 1 MB falls back to 94 MB Private after closing |
+| Idle CPU | About 2–4% of one core (180 Hz display, mostly GPUI's empty per-vsync wakeups; see the benchmark report); no child processes |
 | Runtime | Native Rust + GPUI, no Electron |
 
-<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / RTX 4070 SUPER, Windows 11 Build 26100, Release build (`Thin LTO`) based on `3883cec` with the fixes from the benchmark report. Reproduce with `pwsh -File scripts/benchmark.ps1` and `cargo test --release perf_benchmark_suite -- --ignored --nocapture`.</sub>
+<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / RTX 4070 SUPER, Windows 11 Build 26100, Release build (`Thin LTO`) measured on 2026-12-14 at `b4958c6`. Reproduce with `pwsh -File scripts/benchmark.ps1` and `cargo test --release perf_benchmark_suite -- --ignored --nocapture`.</sub>
 
 ## Build from source
 

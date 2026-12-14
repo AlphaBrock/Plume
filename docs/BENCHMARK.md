@@ -5,6 +5,8 @@
 > Hardware: Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / NVIDIA GeForce RTX 4070 SUPER · OS: Windows 11 IoT Enterprise LTSC (Build 26100)
 >
 > Latest rerun (2026-12-14, v0.5.0 feature set on a 15W UMA laptop): see [Part 3: 2026-12-14 rerun](#part-3-2026-12-14-rerun-v050-uma-laptop).
+>
+> Latest A/B rerun on the same desktop with extended metrics (typing latency, frame time, idle wakeups, minimized, recovery after closing tabs): see [Part 4: 2026-12-14 rerun (desktop A/B)](#part-4-2026-12-14-rerun-desktop-ab-extended-metrics).
 
 This report has two parts:
 
@@ -215,6 +217,181 @@ Test process starts at 9.20 MB RSS (3.59 MB Private); peak working set over the 
 | ```` ``` ```` 58-language fuzzy filter (600 queries) | < 0.01 ms | < 0.01 ms | < 0.01 ms | 0.01 ms | 74.81 MB (+0.00 MB) |
 | 59 language SVG icons rasterized (48 × 48) | cold 5.70 ms (0.10 ms each) · warm 0.004 ms | | | | 75.16 MB (+0.35 MB) |
 
+## Part 4: 2026-12-14 rerun (desktop A/B, extended metrics)
+
+> Date: 2026-12-14 · Current build `b4958c6` (v0.5.x, plus this round's benchmark instrumentation) against the 2026-12-08 post-fix baseline `bb648e8` · Release build (`Thin LTO`) · Full per-run data: [`benchmark-results-2026-12-14-desktop.json`](benchmark-results-2026-12-14-desktop.json)
+>
+> Same hardware as Part 1: Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / RTX 4070 SUPER, **180 Hz** display · Windows 11 IoT Enterprise LTSC (Build 26100)
+
+Part 3 ran on a different laptop and can't be compared with Part 1 directly. This round goes back to the Part 1 desktop and runs the 2026-12-08 post-fix build and the current build **alternately, run by run** (1 warm-up + 5 runs per scenario; tables show medians), so both see the same machine conditions.
+
+- **Baseline reproduces:** the baseline build's numbers in this round closely match the 2026-12-08 report (10 × 1 MB steady Private 212.7 MB vs 213.0 MB, documents ready 2,155 ms vs 2,111 ms), so the two sessions are comparable.
+- **Machine load:** an IDE, a browser and other programs were open. The script records the rest of the system's load in every measurement window: about 10–11% of the whole machine throughout (about 1.7 of 16 logical cores), the same for both builds.
+
+### New metrics
+
+This round extends the metrics along the lines commonly used to evaluate desktop apps, with the focus on low overhead. Besides load time and steady memory, it now measures CPU during interaction, frame time, input latency, idle wakeups, and whether resources drop back after minimizing or closing tabs.
+
+| Phase / metric | Definition | Why |
+| :--- | :--- | :--- |
+| Idle wakeups | Context switches per second across all of the process's threads over 20 s of foreground idle (`Win32_PerfRawData_PerfProc_Thread`) | Every wakeup pulls the CPU out of a low-power state, which makes this one of the main battery-life indicators. Idle CPU percentages are tiny and quantized to the 15.6 ms clock tick, so they hide differences |
+| Idle redraws | Frames drawn per second while idle | Nothing should be redrawn when nothing changes |
+| Typing latency | Click at the end of the H1, then post 100 `WM_CHAR`s, one every 100 ms; time from posting a character to the end of `paint` of the frame that shows it (P50 / P95 / max, plus P99 pooled over 5 runs) | The editor's most important perceived metric. It includes time spent queued, so it grows honestly when the UI thread is busy |
+| Typing CPU / memory | Average CPU (percent of one core) over the 10 s of typing, and the change in Private | Cost of sustained input |
+| Frame time | For every frame, the app logs the time from the start of the workspace `render` to the end of the last element's `paint` (UI thread only; excludes GPU submission and waiting for vsync). Reported while scrolling as P50 / P95 / P99 and the share of frames over 16.7 ms | CPU percentage only gives the total; frame time shows whether anything stutters |
+| Scroll frame rate | Frames drawn per second while scrolling | Multiplied by frame time, this is the CPU cost of scrolling |
+| Tab-switch latency | In multi-file scenarios, click back and forth between two tabs 20 times (every 400 ms); time from posting the click to the new tab being painted | The core action with many documents open |
+| Minimized | 3 s after minimizing, then 15 s idle: CPU, wakeups, frame rate, Private, working set | An app in the background should cost almost nothing |
+| Close all tabs | In multi-file scenarios, middle-click every tab closed, return to the home view and idle 15 s: Private, working set, shared GPU memory, handles, GDI objects | Checks that resources drop back and nothing leaks |
+| Resource counts | Threads, handles, GDI / USER objects, bytes read from disk during load | Handle-type leaks and I/O overhead |
+| Rich-content scenario | New single file: 30 sections, each with a Mermaid diagram, a display formula and two inline formulas, a code block and a table, plus a 1200 × 675 local image every other section | The existing test documents are text-only, so diagram, math and image rendering and caching were never measured |
+| Reliability | If CPU doesn't settle within 120 s the run is flagged as timed out instead of recording a fake settle time | The previous round's regression showed up exactly as timeouts |
+
+Typing latency, frame time and tab-switch latency rely on in-app instrumentation (`frame` / `input` / `input_paint` events under `PLUME_BENCH_LOG`; without that variable the calls return immediately). The baseline build doesn't have them, so they show as "—". Idle windows went from 10 s to 20 s, which halves CPU quantization error from 0.16% to 0.08%.
+
+### Summary
+
+| Scenario | Documents ready | CPU settled | Steady Private | Peak Private | Minimized Private / WS | Typing latency P50 / P95 | Scroll frame time P99 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty window | 305 → **305 ms** | 0.9 → 0.9 s | 74.3 → **66.6 MB** | 84 → 84 MB | 74 / 66 → **66 / 2 MB** | — | — |
+| 1 small file (10 KB) | 366 → **365 ms** | 3.0 → **1.5 s** | 90.2 → 90.2 MB | 117 → 116 MB | 92 / 84 → **83 / 3 MB** | **4.7 / 7.1 ms** | 5.3 ms |
+| 1 large file (1 MB) | 501 → **496 ms** | 6.0 → **3.4 s** | 108.3 → 107.5 MB | 172 → 185 MB | 111 / 100 → **102 / 6 MB** | **6.0 / 8.5 ms** | 3.7 ms |
+| 1 very large file (5 MB) | 1,174 → 1,188 ms | 15.8 → **10.3 s** | 152.1 → 150.3 MB | 215 → 224 MB | 169 / 156 → **160 / 20 MB** | **12.6 / 15.4 ms** | 4.0 ms |
+| 1 rich-content file | 376 → 379 ms | 1.2 → 1.2 s | 103.5 → 101.4 MB | 140 → 138 MB | 111 / 97 → **91 / 3 MB** | **4.9 / 7.1 ms** | 2.8 ms |
+| 20 small files (20 × 10 KB) | 775 → 786 ms | 3.5 → 4.0 s | 101.3 → **97.9 MB** | 146 → 148 MB | 101 / 91 → **88 / 3 MB** | — | 5.5 ms |
+| 10 large files (10 × 1 MB) | 2,155 → 2,131 ms | 5.1 → 5.6 s | 212.7 → **129.5 MB** | 346 → **282 MB** | 215 / 212 → **104 / 7 MB** | — | 3.6 ms |
+
+Left of each arrow is the 2026-12-08 baseline; right is the current build.
+
+- **Memory is better across the board:**
+  - **Many large documents:** 10 × 1 MB steady Private is 39% lower (213 → 130 MB) and peak is 19% lower (346 → 282 MB).
+  - **Minimized:** the working set shrinks from 66–212 MB to 2–20 MB, and Private drops by 9–111 MB.
+  - **After closing all tabs:** Private falls back to 91–94 MB (baseline 100–106 MB) with a working set of only 4–7 MB.
+- **Loading is unchanged:** first frame and documents-ready match the baseline within noise. CPU settles faster after opening a single file: 1 MB from 6.0 s to 3.4 s, 5 MB from 15.8 s to 10.3 s.
+- **Interaction is smooth:**
+  - **Typing:** in 10 KB to 1 MB documents, key-to-screen P95 is 7–8.5 ms; the slowest of all 1,500 keystrokes across 5 runs took 12.1 ms.
+  - **Tab switching:** P50 is 12.6 ms (20 × 10 KB) and 17.2 ms (10 × 1 MB).
+  - **Scrolling:** no frame in any scenario exceeded 16.7 ms; P99 frame time stays under 6 ms.
+- **CPU doubles during interaction:** typing, scrolling and switching tabs cost 2–4× the baseline's CPU, because the new motion system keeps drawing frames at close to the display's refresh rate; see Issue 1 below. This is the main regression of this round.
+- **Idle and minimized aren't frugal enough:** true of both builds; see Issues 2 and 3.
+
+### Load
+
+| Scenario | Window visible | First frame | Documents ready | CPU settled | CPU time to settle | Disk read during load |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty window | 301 → 295 ms | 305 → 305 ms | 305 → 305 ms | 0.9 → 0.9 s | 0.41 → 0.38 s | 0.4 MB |
+| 1 small file (10 KB) | 303 → 285 ms | 366 → 365 ms | 366 → 365 ms | 3.0 → **1.5 s** | 0.52 → 0.50 s | 0.5 MB |
+| 1 large file (1 MB) | 300 → 285 ms | 309 → 298 ms | 501 → 496 ms | 6.0 → **3.4 s** | 2.13 → 2.08 s | 1.4 MB |
+| 1 very large file (5 MB) | 300 → 296 ms | 305 → 310 ms | 1,174 → 1,188 ms | 15.8 → **10.3 s** | 9.81 → 9.84 s | 5.4 MB |
+| 1 rich-content file | 297 → 301 ms | 376 → 379 ms | 376 → 379 ms | 1.2 → 1.2 s | 0.50 → 0.52 s | 0.4 MB |
+| 20 small files (20 × 10 KB) | 277 → 294 ms | 403 → 417 ms | 775 → 786 ms | 3.5 → 4.0 s | 0.83 → 0.97 s | 0.8 MB |
+| 10 large files (10 × 1 MB) | 306 → 296 ms | 310 → 312 ms | 2,155 → 2,131 ms | 5.1 → 5.6 s | 5.34 → 5.38 s | 10.7 MB |
+
+Disk reads equal the document size plus about 0.4 MB of program start-up reads, so there is no extra I/O. Neither build hit the 120 s timeout in any run.
+
+### Idle and minimized
+
+| Scenario | Foreground idle CPU | Foreground idle wakeups | Foreground idle redraws | Minimized CPU | Minimized wakeups |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Empty window | 2.31 → 2.39% | 676 → 664 /s | 0 fps | 6.55 → 6.77% | 752 → 747 /s |
+| 1 small file (10 KB) | 3.24 → 2.31% | 668 → 660 /s | 0 fps | 6.87 → 7.43% | 750 → 769 /s |
+| 1 large file (1 MB) | 3.69 → 3.47% | 686 → 679 /s | 1.9 fps | 7.24 → 7.47% | 754 → 752 /s |
+| 1 very large file (5 MB) | 4.47 → 4.23% | 675 → 679 /s | 1.9 fps | 6.45 → 6.87% | 754 → 777 /s |
+| 1 rich-content file | 2.77 → 2.76% | 675 → 669 /s | 0 fps | 6.45 → 6.56% | 757 → 758 /s |
+| 20 small files (20 × 10 KB) | 3.70 → 4.32% | 710 → 682 /s | 1.9 fps | 5.55 → 7.52% | 788 → 746 /s |
+| 10 large files (10 × 1 MB) | 3.47 → 3.94% | 687 → 686 /s | 1.9 fps | 6.17 → 6.28% | 760 → 755 /s |
+
+CPU is percent of one core. Only the current build reports redraws: 1.9 fps is the caret blinking (it toggles every 530 ms) when the editor has focus, with no other redraws.
+
+### Interaction: typing, scrolling, switching tabs
+
+| Scenario | Typing CPU | Typing latency P50 / P95 / per-run max | Typing frame time P95 | Scroll CPU | Scroll frame rate | Scroll frame time P50 / P95 / P99 | Tab-switch CPU | Tab-switch latency P50 / P95 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 small file (10 KB) | 7.4 → **32.7%** | 4.7 / 7.1 / 8.0 ms | 1.7 ms | 17.0 → **35.8%** | 114 | 2.1 / 3.9 / 5.3 ms | — | — |
+| 1 large file (1 MB) | 9.0 → **35.8%** | 6.0 / 8.5 / 9.2 ms | 2.8 ms | 15.8 → **25.2%** | 113 | 1.5 / 2.8 / 3.7 ms | — | — |
+| 1 very large file (5 MB) | 15.8 → **49.1%** | 12.6 / 15.4 / 19.5 ms | 9.0 ms | 16.4 → **31.6%** | 112 | 2.0 / 3.1 / 4.0 ms | — | — |
+| 1 rich-content file | 7.2 → **33.7%** | 4.9 / 7.1 / 7.9 ms | 1.6 ms | 18.2 → **37.2%** | 150 | 1.6 / 2.0 / 2.8 ms | — | — |
+| 20 small files (20 × 10 KB) | — | — | — | 18.4 → **35.4%** | 114 | 2.4 / 4.3 / 5.5 ms | 8.3 → **45.8%** | 12.6 / 17.5 ms |
+| 10 large files (10 × 1 MB) | — | — | — | 14.8 → **29.9%** | 114 | 1.6 / 2.6 / 3.6 ms | 23.2 → **47.1%** | 17.2 / 24.2 ms |
+
+- **Latency:** the table shows each run's percentiles (and per-run maximum), then the median over 5 runs. P99 and maximum pooled over all 5 runs:
+  - **Typing:** P99 / max are 7.7 / 12.1 ms (10 KB), 9.2 / 9.9 ms (1 MB) and 7.7 / 8.6 ms (rich content). For 5 MB they are 42.8 / 63.5 ms: one run's P50 rose to 28 ms (cause not identified, possibly interference from other load on the machine); the other 4 runs all had P95 within 15.6 ms and a maximum no higher than 19.7 ms.
+  - **Tab switching:** P99 / max are 21.0 / 98.2 ms for 20 × 10 KB (98 ms was a single click; every other click in that run stayed under 20 ms) and 27.5 / 28.4 ms for 10 × 1 MB.
+- **Time inside the app:** the part of typing latency from the app receiving the character to finishing that frame has a P50 of 4.5 ms (10 KB), 5.8 ms (1 MB) and 12.5 ms (5 MB). The remaining under 0.3 ms is queueing.
+- **Dropped frames:** in all 6 scenarios with documents, no frame exceeded 16.7 ms while scrolling.
+
+### Memory
+
+| Scenario | Steady Private | Steady working set | Peak Private | Peak working set | Private after scrolling | Private growth after typing 100 chars | GPU dedicated / shared |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty window | 74.3 → **66.6 MB** | 66.1 → **2.5 MB** | 84.3 → 84.3 MB | 68.5 → 68.8 MB | — | — | 40.3 / 1.0 → **32.9 / 0.9 MB** |
+| 1 small file (10 KB) | 90.2 → 90.2 MB | 81.6 → 82.1 MB | 116.5 → 116.1 MB | 100.1 → 100.4 MB | 94.0 → 94.4 MB | +1.8 → +0.8 MB | 44.4 / 1.1 MB |
+| 1 large file (1 MB) | 108.3 → 107.5 MB | 96.3 → 97.1 MB | 172.2 → **185.4 MB** | 158.3 → 172.8 MB | 112.4 → 111.7 MB | +4.3 → +5.7 MB | 44.4 / 2.3 → 1.5 MB |
+| 1 very large file (5 MB) | 152.1 → 150.3 MB | 138.5 → 137.7 MB | 215.2 → **223.5 MB** | 199.9 → 209.2 MB | 172.1 → 171.3 MB | **+20.7 → +24.0 MB** | 44.4 / 2.3 → 1.5 MB |
+| 1 rich-content file | 103.5 → 101.4 MB | 91.1 → 90.8 MB | 140.4 → 138.3 MB | 119.8 → 119.9 MB | 115.9 → 117.5 MB | +0.6 → +1.3 MB | 48.4 → 47.8 / 1.2 → 1.1 MB |
+| 20 small files (20 × 10 KB) | 101.3 → **97.9 MB** | 90.8 → 88.5 MB | 145.6 → 148.3 MB | 124.5 → 128.0 MB | 101.8 → 100.1 MB | — | 44.4 / 1.8 → 1.3 MB |
+| 10 large files (10 × 1 MB) | 212.7 → **129.5 MB** | 203.1 → **121.3 MB** | 346.1 → **281.7 MB** | 329.5 → **267.3 MB** | 212.5 → **129.5 MB** | — | 44.4 / 2.3 → 1.4 MB |
+
+| Scenario | Private when minimized | Working set when minimized | Private after closing all tabs | Working set after closing | Shared GPU after closing |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Empty window | 74.3 → **65.6 MB** | 66.1 → **2.0 MB** | — | — | — |
+| 1 small file (10 KB) | 92.1 → **82.7 MB** | 84.1 → **2.6 MB** | — | — | — |
+| 1 large file (1 MB) | 111.3 → **101.9 MB** | 99.8 → **6.4 MB** | — | — | — |
+| 1 very large file (5 MB) | 169.0 → **159.5 MB** | 156.2 → **20.2 MB** | — | — | — |
+| 1 rich-content file | 111.2 → **90.6 MB** | 97.4 → **3.1 MB** | — | — | — |
+| 20 small files (20 × 10 KB) | 100.8 → **88.2 MB** | 91.2 → **3.0 MB** | 100.4 → **91.3 MB** | 98.0 → **7.2 MB** | 2.3 → 1.1 MB |
+| 10 large files (10 × 1 MB) | 215.1 → **103.6 MB** | 211.9 → **7.4 MB** | 105.6 → **94.2 MB** | 103.8 → **3.7 MB** | 2.4 → 1.0 MB |
+
+- **Working set vs Private:** the current build's memory lifecycle actively trims the working set when idle, minimized or back on the home view, so the working set is often just a few MB. Private is the committed memory the process actually holds and reflects the real cost better, so go by Private.
+- **Resource counts:** 43–58 threads, 536–575 handles, 58 GDI objects and 25–28 USER objects, identical between builds, with no child processes in any scenario.
+  - **GDI objects:** after closing all tabs this becomes 93 (same in both builds). Each run did only one close cycle, so it's not yet clear whether it grows with repetition.
+
+### Issues found
+
+1. **CPU during interaction is 2–4× the baseline: animations keep drawing frames at close to the refresh rate.**
+   - **Symptom:** CPU while typing rose from 7–16% to 33–49%, while scrolling from 15–18% to 25–37%, and while switching tabs from 8–23% to 46–47%.
+   - **Cause:** individual frames are cheap: typing frame time P95 is only 1.6–2.8 ms (9 ms for 5 MB), and scrolling P50 only 1.5–2.4 ms. The cost is in the number of frames. Measured on its own, each keystroke draws about 20 frames, a sustained ~160 fps while typing. The 2026-12-08 baseline has no frame instrumentation, so its frames can't be counted directly, but it used only 7–9% CPU while typing, which at the same cost per frame works out to one or two frames per key. Scrolling runs at 112–150 fps. At about 2 ms per frame, 160 fps comes to almost exactly 32% of one core. The most likely source is the 120 fps+ motion introduced in v0.5: sub-pixel caret gliding (`SPRING_CARET`), smooth scrolling and tab-switch animations.
+   - **Ruling out the instrumentation:** the baseline has no instrumentation, so to rule out the cost of logging every frame, typing was measured 3 times each on the current build with `PLUME_BENCH_LOG` off and on: 32–34% off, 29–36% on, no difference.
+   - **Suggestions:**
+     - **Caret glide:** while typing, the caret only moves one character width, so the glide is barely visible. Enable it only for jumps (clicks, moving across lines), or place the caret directly while typing.
+     - **Cap the animation frame rate:** limiting animations to 60–90 fps would save more than half on a 180 Hz display.
+     - **Partial redraw:** an animation only needs to redraw the element around the caret, not rebuild the whole workspace every frame.
+2. **About 670 wakeups per second and 2.3–4.5% of one core while idle, caused by GPUI's VSync thread.**
+   - **Symptom:** identical in both builds. In foreground idle not a single frame is drawn, yet the process wakes about 670 times a second, mostly on the UI thread.
+   - **Diagnosis:** a diagnostic build counted the messages and tasks the UI thread handles: 901 `WM_PAINT`s in 5 seconds, exactly 180 per second, matching the refresh rate. Plume's own tasks are only about 10 per second (caret blink and the autosave check every 2 seconds). The VSync thread in `gpui-pre-windows` (`begin_vsync_thread` in `platform.rs`) calls `RedrawWindow` on every window after every vsync, so the UI thread handles a `WM_PAINT` each time with nothing to draw.
+   - **Impact:** the cost scales with refresh rate: three times as much on a 180 Hz display as at 60 Hz. The Part 3 laptop (refresh rate not recorded) idled at 0.9–2.5%, lower than the 2.3–4.5% here, which points the same way.
+   - **Suggestion:** change the vendored `gpui-pre-windows` to invalidate only when a frame is pending (the window is marked dirty or an animation requested one), and park the VSync thread otherwise. That is an engine-level change that needs its own validation, so it wasn't made in this round.
+3. **CPU is higher when minimized than in foreground idle.**
+   - **Symptom:** identical in both builds. Minimized, the process uses 5.6–7.5% of one core with about 750 wakeups/s, compared with 2.3–4.5% and about 670/s in foreground idle, while drawing essentially no frames (median 0 fps).
+   - **Working theory:** the VSync thread keeps running when the window can't present, and its wait may degrade into `Sleep` polling (the fallback in `vsync.rs` when `DwmFlush` returns early). This isn't confirmed yet. A background window should cost almost nothing; fixing this together with Issue 2 (stop the VSync loop while the window is minimized or fully covered) is the suggestion.
+4. **Typing in very large documents: memory growth and higher latency.**
+   - **Memory:** typing 100 characters in the 5 MB document adds about 21–24 MB of Private (in both builds), roughly 0.2 MB per character; about 0.05 MB per character in the 1 MB document, and essentially nothing in the 10 KB one. The growth scales with document size, which suggests undo history, or something else, copies a structure proportional to the document on each keystroke. This needs further investigation.
+   - **Latency:** in the 5 MB document typing latency P50 is 12.6 ms and frame time P95 is 9 ms, clearly above the 1 MB document (6.0 ms / 2.8 ms), so each keystroke still does work proportional to document size.
+5. **Peak Private for single large documents is slightly higher.** 1 MB rose from 172 MB to 185 MB (+8%) and 5 MB from 215 MB to 224 MB (+4%). Steady memory is unchanged, so this is probably extra temporary allocation during load. In the multi-file scenario the peak went down by 19% instead.
+
+### In-process micro-benchmarks (2026-12-14, `i5-12600KF`, current build)
+
+The test process started at 9.30 MB RSS (3.24 MB Private) and peaked at a 129.82 MB working set (final RSS 78.55 MB / Private 58.32 MB). Same machine as Part 2, so the numbers compare directly.
+
+| Scenario | Avg | P50 | P95 | P99 | Memory (RSS / delta) | P50 vs 2026-12-08 |
+| :--- | ---: | ---: | ---: | ---: | :--- | ---: |
+| Directory scan (500 md / 50 dirs + 300 noise) | 3.86 ms | **3.84 ms** | 4.28 ms | 4.60 ms | 10.86 MB (+1.12 MB) | 4.54 → 3.84 ms |
+| Directory scan (3,000 md / 150 dirs + 1,000 noise) | 13.74 ms | **13.57 ms** | 14.88 ms | 14.93 ms | 30.00 MB (+3.53 MB) | 14.35 → 13.57 ms |
+| Home summary scan (200 docs / 30 subdirs / 12 recent) | 15.17 ms | **14.81 ms** | 17.27 ms | 21.11 ms | 26.38 MB | 17.36 → 14.81 ms |
+| Cold restore of 200 tabs (lazy: 1 active + 199 placeholders) | 6.28 ms | **5.86 ms** | 7.43 ms | 15.34 ms | 27.90 MB (+1.52 MB) | 7.07 → 5.86 ms |
+| Open 200 tabs one by one and keep them loaded (6–60 KB mix, 40,160 blocks) | 3.83 ms/doc | **3.10 ms** | 8.01 ms | 8.51 ms | 78.78 MB (+50.88 MB) | 3.43 → 3.10 ms |
+| External-change check on 200 tabs (200 `stat` calls) | 4.85 ms | **4.84 ms** | 5.12 ms | 5.13 ms | +0.00 MB | 5.47 → 4.84 ms |
+| 100 KB document parse (960 blocks) | 15.27 ms | **15.22 ms** | 15.79 ms | 16.04 ms | 68.44 MB | 17.63 → 15.22 ms |
+| 100 KB single-key edit + virtual viewport build (36 blocks) | 0.09 ms | **0.07 ms** | 0.08 ms | 0.09 ms | +0.02 MB | 0.08 → 0.07 ms |
+| 500 KB document parse (4,744 blocks) | 86.99 ms | **86.91 ms** | 91.39 ms | 97.42 ms | 97.81 MB (+29.36 MB) | 95.26 → 86.91 ms |
+| 500 KB single-key edit + virtual viewport build (36 blocks) | 0.31 ms | **0.27 ms** | 0.40 ms | 0.60 ms | +0.22 MB | 0.28 → 0.27 ms |
+| 1 MB document parse (9,551 blocks) | 155.39 ms | **154.55 ms** | 160.00 ms | 161.85 ms | 80.62 MB | 167.85 → 154.55 ms |
+| 1 MB single-key edit + virtual viewport build (36 blocks) | 0.60 ms | **0.55 ms** | 0.63 ms | 0.70 ms | +0.28 MB | 0.54 → 0.55 ms |
+| ```` ``` ```` fuzzy filter over 58 languages (600 queries) | < 0.01 ms | < 0.01 ms | < 0.01 ms | < 0.01 ms | +0.00 MB | — |
+| Rasterize 59 language SVG icons (48 × 48) | cold 4.97 ms (0.08 ms/icon) · warm 0.003 ms | | | | +0.36 MB | — |
+
+Every scenario is on par with or faster than 2026-12-08 (up to 17% faster). These measure the data structures and algorithms alone, without a window or rendering, so the interaction CPU issue found end to end above doesn't show up here.
+
 ## Reproduce
 
 ```powershell
@@ -223,12 +400,22 @@ pwsh -File scripts/benchmark.ps1 -Runs 5
 ```
 
 - **Optional parameters:**
-  - `-Only single-large,multi-large` runs only some scenarios.
-  - `-Exe` picks another build to measure.
-  - `-FixtureDir` reuses an existing set of test documents (useful for A/B runs).
-  - `-IdleSeconds` sets the idle period and `-ScrollTicks` the number of wheel ticks.
+  - `-Only single-large,multi-large` runs only some scenarios (names: `baseline`, `single-small`, `single-large`, `single-huge`, `single-media`, `multi-small`, `multi-large`).
+  - `-Exe a.exe,b.exe -Label old,new` compares several builds, alternating run by run.
+  - `-FixtureDir` reuses an existing set of test documents.
+  - `-IdleSeconds` (default 30) and `-MinimizedSeconds` (default 20) set the foreground and minimized idle periods; `-TypeChars` and `-TypeIntervalMs` the number of typed characters and their spacing; `-ScrollTicks` the number of wheel ticks; `-TabSwitches` the number of tab switches.
   - `-OutDir` sets the output directory. The default is `%TEMP%\plume-bench`, which holds the test documents and `results.json`.
-- **While measuring:** don't minimize or fully cover the window, and avoid other heavy work such as compiling.
+- **This round's parameters:** to shorten the total time, Part 4 set the idle periods to 20 s foreground and 15 s minimized; everything else used the defaults.
+
+The A/B in Part 4 used this command (the 2026-12-08 baseline is a Release build of `bb648e8`):
+
+```powershell
+pwsh -File scripts/benchmark.ps1 -Exe plume-1208.exe,Plume.exe -Label base1208,new -Runs 5 -IdleSeconds 20 -MinimizedSeconds 15
+```
+
+- **Duration:** with default parameters each run of a scenario takes about 1.5 minutes, so 7 scenarios × 6 runs take about an hour; an A/B of two builds takes twice as long.
+- **While measuring:** the script posts clicks, keystrokes and wheel messages to the test window (it doesn't move the real mouse or take keyboard focus), but the window must stay visible: don't minimize or fully cover it, and avoid other heavy work such as compiling.
+- **Coordinates:** typing and tab switching click fixed positions in the default window size (scaled by DPI). If the default window size or tab bar layout changes, adjust the coordinates in the script.
 
 ```powershell
 cargo test --release perf_benchmark_suite -- --ignored --nocapture

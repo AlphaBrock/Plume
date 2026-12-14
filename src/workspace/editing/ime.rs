@@ -80,6 +80,7 @@ impl EntityInputHandler for MarkdownWorkspace {
         if !text.is_empty() && text.chars().all(char::is_control) {
             return;
         }
+        crate::platform::bench_log::input("type");
         // 打字时取消单元格选区，字落在光标所在格
         self.table_ui.sel = None;
         // 有跨块选区时输入先替换掉整个选区

@@ -36,7 +36,7 @@
 
 **📁 本地优先，逐字节无损往返。** 无需账号、不依赖云端，也不引入私有数据库。所有工作区直接对应磁盘目录，未编辑的 Markdown 块在保存时按原字节写回，确保 Git diff 干净可控，可与任意版本控制或同步工具无缝协同。
 
-**⚡ 原生 Rust + GPUI 渲染管线。** 基于 [GPUI](https://github.com/zed-industries/zed)（`gpui-kit`）直接通过 GPU 绘制，摒弃 Electron 壳层开销；目录扫描、Markdown 解析、字体库预热与图片/SVG 光栅化全部异步移出主线程。实测 1 MB（9,551 块）大文档下连续输入 P50 仅 `0.54 ms`（P99 `0.66 ms`），在 120 Hz 高刷屏 `8.33 ms` 帧预算内依然游刃有余。
+**⚡ 原生 Rust + GPUI 渲染管线。** 基于 [GPUI](https://github.com/zed-industries/zed)（`gpui-kit`）直接通过 GPU 绘制，摒弃 Electron 壳层开销；目录扫描、Markdown 解析、字体库预热与图片/SVG 光栅化全部异步移出主线程。实测 1 MB（9,551 块）大文档下单次按键的编辑处理 P50 仅 `0.55 ms`（P99 `0.70 ms`），端到端从按键到上屏 P50 `6.0 ms`（P95 `8.5 ms`）。
 
 **✍️ 写作、渲染与交付一体化。** 支持所见即所得与语法高亮源码双模式一键切换（`Ctrl+/`），以纯 Rust 引擎离线渲染 LaTeX 公式、Mermaid 图表与所见即所得 HTML 块，并可直接输出带原生目录结构的单文件 HTML、ISO 32000-1 书签 PDF 与含 OMML 原生公式的 Word（`.docx`）。
 
@@ -101,26 +101,29 @@
 
 | 场景 | 文档就绪 | 加载 CPU 时间 | 稳态内存（Private） | 峰值工作集 | GPU 显存（专用） |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 空启动 | **319 ms** | 0.41 s | 75 MB | 68 MB | 40 MB |
-| 单文件 · 小（10 KB） | **373 ms** | 0.44 s | 91 MB | 100 MB | 44 MB |
-| 单文件 · 大（1 MB） | **506 ms** | 2.09 s | 109 MB | 158 MB | 44 MB |
-| 多文件 · 小（20 × 10 KB） | **822 ms** | 0.89 s | 101 MB | 124 MB | 44 MB |
-| 多文件 · 大（10 × 1 MB） | **2.11 s** | 5.47 s | 213 MB | 341 MB | 44 MB |
+| 空启动 | **305 ms** | 0.38 s | 67 MB | 69 MB | 33 MB |
+| 单文件 · 小（10 KB） | **365 ms** | 0.50 s | 90 MB | 100 MB | 44 MB |
+| 单文件 · 大（1 MB） | **496 ms** | 2.08 s | 108 MB | 173 MB | 44 MB |
+| 单文件 · 超大（5 MB） | **1.19 s** | 9.84 s | 150 MB | 209 MB | 44 MB |
+| 多文件 · 小（20 × 10 KB） | **786 ms** | 0.97 s | 98 MB | 128 MB | 44 MB |
+| 多文件 · 大（10 × 1 MB） | **2.13 s** | 5.38 s | 130 MB | 267 MB | 44 MB |
 
 | 操作（进程内，[`src/tests/perf_tests.rs`](src/tests/perf_tests.rs)） | P50 | P99 |
 | :--- | ---: | ---: |
-| ⌨️ 1 MB 大文档单键编辑（9,551 块 + 36 块虚拟视口） | **0.54 ms** | 0.66 ms |
-| 📄 1 MB 大文档解析（9,551 块） | **168 ms** | 191 ms |
-| 📑 200 标签冷启动恢复（延迟：1 活动 + 199 占位） | **7.07 ms** | 11.76 ms |
-| 🌲 目录树扫描（3,000 `.md` / 150 目录 + 1,000 噪声） | **14.35 ms** | 15.24 ms |
+| ⌨️ 1 MB 大文档单键编辑（9,551 块 + 36 块虚拟视口） | **0.55 ms** | 0.70 ms |
+| 📄 1 MB 大文档解析（9,551 块） | **155 ms** | 162 ms |
+| 📑 200 标签冷启动恢复（延迟：1 活动 + 199 占位） | **5.86 ms** | 15.34 ms |
+| 🌲 目录树扫描（3,000 `.md` / 150 目录 + 1,000 噪声） | **13.57 ms** | 14.93 ms |
 
 | | |
 | :--- | :--- |
 | Windows 安装包 | 约 14.3 MB |
-| 空闲 CPU | 安静机器上单核 1–3%；纯文本文档不产生子进程 |
+| 按键上屏 | 1 MB 文档 P50 6.0 ms / P95 8.5 ms；滚动无超过 16.7 ms 的帧（端到端实测） |
+| 最小化 / 关闭全部标签 | 工作集收缩到 2–20 MB；10 × 1 MB 关闭后 Private 回落到 94 MB |
+| 空闲 CPU | 单核约 2–4%（180 Hz 显示器，主要来自 GPUI 每次垂直同步的空唤醒，见基准报告）；不产生子进程 |
 | 运行时 | 原生 Rust + GPUI，无 Electron |
 
-<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / RTX 4070 SUPER，Windows 11 Build 26100，Release 构建（`Thin LTO`），基于 `3883cec` 并包含基准报告中的修复。复现命令：`pwsh -File scripts/benchmark.ps1` 与 `cargo test --release perf_benchmark_suite -- --ignored --nocapture`。</sub>
+<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / RTX 4070 SUPER，Windows 11 Build 26100，Release 构建（`Thin LTO`），2026-12-14 基于 `b4958c6` 测得。复现命令：`pwsh -File scripts/benchmark.ps1` 与 `cargo test --release perf_benchmark_suite -- --ignored --nocapture`。</sub>
 
 ## 从源码构建
 
