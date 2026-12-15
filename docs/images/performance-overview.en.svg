@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="root" viewBox="0 0 880 634" width="880" height="634" role="img" aria-label="Plume performance at a glance">
+
+<style>
+  .root { --surface:#ffffff; --tile:#f5f6f8; --text:#191919; --text2:#666666; --rule:#d9d9d9; --bar:#257de0; }
+  @media (prefers-color-scheme: dark) {
+    .root { --surface:#191919; --tile:#232427; --text:#efefef; --text2:#9c9c9c; --rule:#383838; --bar:#338ced; }
+  }
+  text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: var(--text); }
+  .t2 { fill: var(--text2); }
+  .title { font-size: 18px; font-weight: 600; }
+  .sub { font-size: 12px; }
+  .big { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .tl { font-size: 11.5px; }
+  .ptitle { font-size: 13px; font-weight: 600; }
+  .lbl { font-size: 12px; }
+  .num { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .small { font-size: 11px; }
+  .bg { fill: var(--surface); }
+  .tile { fill: var(--tile); }
+  .bar { fill: var(--bar); }
+  .base { stroke: var(--rule); stroke-width: 1; }
+  .ref { stroke: var(--text2); stroke-width: 1.5; stroke-dasharray: 6 4; fill: none; }
+</style>
+
+<rect class="bg" width="880" height="634" rx="8"/>
+<text class="title" x="20" y="34">Plume performance at a glance</text>
+<text class="sub t2" x="20" y="56">Release build measured end to end by launching the real Plume.exe. Lower is better everywhere.</text>
+<rect class="tile" x="20.0" y="76" width="160.0" height="86" rx="8"/>
+<text class="big" x="34.0" y="110">305 ms</text>
+<text class="tl" x="34.0" y="132">Start to first frame</text>
+<text class="tl t2" x="34.0" y="148">empty window</text>
+<rect class="tile" x="190.0" y="76" width="160.0" height="86" rx="8"/>
+<text class="big" x="204.0" y="110">67 MB</text>
+<text class="tl" x="204.0" y="132">Steady memory</text>
+<text class="tl t2" x="204.0" y="148">empty window, Private</text>
+<rect class="tile" x="360.0" y="76" width="160.0" height="86" rx="8"/>
+<text class="big" x="374.0" y="110">9.5 ms</text>
+<text class="tl" x="374.0" y="132">Key to screen</text>
+<text class="tl t2" x="374.0" y="148">1 MB document, P50</text>
+<rect class="tile" x="530.0" y="76" width="160.0" height="86" rx="8"/>
+<text class="big" x="544.0" y="110">0.04 %</text>
+<text class="tl" x="544.0" y="132">Idle CPU</text>
+<text class="tl t2" x="544.0" y="148">empty window, one core</text>
+<rect class="tile" x="700.0" y="76" width="160.0" height="86" rx="8"/>
+<text class="big" x="714.0" y="110">15.7 MB</text>
+<text class="tl" x="714.0" y="132">Windows installer</text>
+<text class="tl t2" x="714.0" y="148">no Electron runtime</text>
+<text class="ptitle" x="20.0" y="192">Documents ready after launch (ms)</text>
+<text class="lbl t2" x="20.0" y="218">Empty window</text>
+<path class="bar" d="M112.0,206.0 H144.8 Q148.8,206.0 148.8,210.0 V216.0 Q148.8,220.0 144.8,220.0 H112.0 Z"><title>Empty window: 305</title></path>
+<text class="num" x="154.8" y="218">305</text>
+<text class="lbl t2" x="20.0" y="242">1 × 10 KB</text>
+<path class="bar" d="M112.0,230.0 H152.0 Q156.0,230.0 156.0,234.0 V240.0 Q156.0,244.0 152.0,244.0 H112.0 Z"><title>1 × 10 KB: 365</title></path>
+<text class="num" x="162.0" y="242">365</text>
+<text class="lbl t2" x="20.0" y="266">1 × 1 MB</text>
+<path class="bar" d="M112.0,254.0 H167.8 Q171.8,254.0 171.8,258.0 V264.0 Q171.8,268.0 167.8,268.0 H112.0 Z"><title>1 × 1 MB: 496</title></path>
+<text class="num" x="177.8" y="266">496</text>
+<text class="lbl t2" x="20.0" y="290">1 × 5 MB</text>
+<path class="bar" d="M112.0,278.0 H251.3 Q255.3,278.0 255.3,282.0 V288.0 Q255.3,292.0 251.3,292.0 H112.0 Z"><title>1 × 5 MB: 1,188</title></path>
+<text class="num" x="261.3" y="290">1,188</text>
+<text class="lbl t2" x="20.0" y="314">20 × 10 KB</text>
+<path class="bar" d="M112.0,302.0 H202.8 Q206.8,302.0 206.8,306.0 V312.0 Q206.8,316.0 202.8,316.0 H112.0 Z"><title>20 × 10 KB: 786</title></path>
+<text class="num" x="212.8" y="314">786</text>
+<text class="lbl t2" x="20.0" y="338">10 × 1 MB</text>
+<path class="bar" d="M112.0,326.0 H365.0 Q369.0,326.0 369.0,330.0 V336.0 Q369.0,340.0 365.0,340.0 H112.0 Z"><title>10 × 1 MB: 2,131</title></path>
+<text class="num" x="375.0" y="338">2,131</text>
+<line class="base" x1="112.0" y1="202" x2="112.0" y2="344"/>
+<text class="ptitle" x="455.0" y="192">Steady memory, Private (MB)</text>
+<text class="lbl t2" x="455.0" y="218">Empty window</text>
+<path class="bar" d="M547.0,206.0 H654.9 Q658.9,206.0 658.9,210.0 V216.0 Q658.9,220.0 654.9,220.0 H547.0 Z"><title>Empty window: 67</title></path>
+<text class="num" x="664.9" y="218">67</text>
+<text class="lbl t2" x="455.0" y="242">1 × 10 KB</text>
+<path class="bar" d="M547.0,230.0 H696.1 Q700.1,230.0 700.1,234.0 V240.0 Q700.1,244.0 696.1,244.0 H547.0 Z"><title>1 × 10 KB: 91</title></path>
+<text class="num" x="706.1" y="242">91</text>
+<text class="lbl t2" x="455.0" y="266">1 × 1 MB</text>
+<path class="bar" d="M547.0,254.0 H723.4 Q727.4,254.0 727.4,258.0 V264.0 Q727.4,268.0 723.4,268.0 H547.0 Z"><title>1 × 1 MB: 107</title></path>
+<text class="num" x="733.4" y="266">107</text>
+<text class="lbl t2" x="455.0" y="290">1 × 5 MB</text>
+<path class="bar" d="M547.0,278.0 H800.0 Q804.0,278.0 804.0,282.0 V288.0 Q804.0,292.0 800.0,292.0 H547.0 Z"><title>1 × 5 MB: 153</title></path>
+<text class="num" x="810.0" y="290">153</text>
+<text class="lbl t2" x="455.0" y="314">20 × 10 KB</text>
+<path class="bar" d="M547.0,302.0 H706.9 Q710.9,302.0 710.9,306.0 V312.0 Q710.9,316.0 706.9,316.0 H547.0 Z"><title>20 × 10 KB: 98</title></path>
+<text class="num" x="716.9" y="314">98</text>
+<text class="lbl t2" x="455.0" y="338">10 × 1 MB</text>
+<path class="bar" d="M547.0,326.0 H760.8 Q764.8,326.0 764.8,330.0 V336.0 Q764.8,340.0 760.8,340.0 H547.0 Z"><title>10 × 1 MB: 130</title></path>
+<text class="num" x="770.8" y="338">130</text>
+<line class="base" x1="547.0" y1="202" x2="547.0" y2="344"/>
+<text class="ptitle" x="20.0" y="396">Key to screen while typing, P50 (ms)</text>
+<text class="lbl t2" x="20.0" y="422">Rich content</text>
+<path class="bar" d="M112.0,410.0 H192.6 Q196.6,410.0 196.6,414.0 V420.0 Q196.6,424.0 192.6,424.0 H112.0 Z"><title>Rich content: 5.5</title></path>
+<text class="num" x="202.6" y="422">5.5</text>
+<text class="lbl t2" x="20.0" y="446">1 × 10 KB</text>
+<path class="bar" d="M112.0,434.0 H228.0 Q232.0,434.0 232.0,438.0 V444.0 Q232.0,448.0 228.0,448.0 H112.0 Z"><title>1 × 10 KB: 7.8</title></path>
+<text class="num" x="238.0" y="446">7.8</text>
+<text class="lbl t2" x="20.0" y="470">1 × 1 MB</text>
+<path class="bar" d="M112.0,458.0 H254.2 Q258.2,458.0 258.2,462.0 V468.0 Q258.2,472.0 254.2,472.0 H112.0 Z"><title>1 × 1 MB: 9.5</title></path>
+<text class="num" x="264.2" y="470">9.5</text>
+<text class="lbl t2" x="20.0" y="494">1 × 5 MB</text>
+<path class="bar" d="M112.0,482.0 H363.5 Q367.5,482.0 367.5,486.0 V492.0 Q367.5,496.0 363.5,496.0 H112.0 Z"><title>1 × 5 MB: 16.6</title></path>
+<text class="num" x="373.5" y="494">16.6</text>
+<line class="base" x1="112.0" y1="406" x2="112.0" y2="500"/>
+<line class="ref" x1="369.0" y1="404" x2="369.0" y2="518"/>
+<text class="small t2" x="363.0" y="516" text-anchor="end">16.7 ms = one 60 Hz frame</text>
+<text class="ptitle" x="455.0" y="396">Idle CPU (% of one core)</text>
+<text class="lbl t2" x="455.0" y="422">Empty window</text>
+<path class="bar" d="M547.0,410.0 H547.3 Q551.3,410.0 551.3,414.0 V420.0 Q551.3,424.0 547.3,424.0 H547.0 Z"><title>Empty window: 0.04</title></path>
+<text class="num" x="557.3" y="422">0.04</text>
+<text class="lbl t2" x="455.0" y="446">1 × 10 KB</text>
+<path class="bar" d="M547.0,434.0 H567.8 Q571.8,434.0 571.8,438.0 V444.0 Q571.8,448.0 567.8,448.0 H547.0 Z"><title>1 × 10 KB: 0.23</title></path>
+<text class="num" x="577.8" y="446">0.23</text>
+<text class="lbl t2" x="455.0" y="470">1 × 1 MB</text>
+<path class="bar" d="M547.0,458.0 H746.0 Q750.0,458.0 750.0,462.0 V468.0 Q750.0,472.0 746.0,472.0 H547.0 Z"><title>1 × 1 MB: 1.88</title></path>
+<text class="num" x="756.0" y="470">1.88</text>
+<text class="lbl t2" x="455.0" y="494">1 × 5 MB</text>
+<path class="bar" d="M547.0,482.0 H763.3 Q767.3,482.0 767.3,486.0 V492.0 Q767.3,496.0 763.3,496.0 H547.0 Z"><title>1 × 5 MB: 2.04</title></path>
+<text class="num" x="773.3" y="494">2.04</text>
+<text class="lbl t2" x="455.0" y="518">20 × 10 KB</text>
+<path class="bar" d="M547.0,506.0 H800.0 Q804.0,506.0 804.0,510.0 V516.0 Q804.0,520.0 800.0,520.0 H547.0 Z"><title>20 × 10 KB: 2.38</title></path>
+<text class="num" x="810.0" y="518">2.38</text>
+<text class="lbl t2" x="455.0" y="542">10 × 1 MB</text>
+<path class="bar" d="M547.0,530.0 H722.3 Q726.3,530.0 726.3,534.0 V540.0 Q726.3,544.0 722.3,544.0 H547.0 Z"><title>10 × 1 MB: 1.66</title></path>
+<text class="num" x="732.3" y="542">1.66</text>
+<line class="base" x1="547.0" y1="406" x2="547.0" y2="548"/>
+<line class="base" x1="20" y1="578" x2="860" y2="578"/>
+<text class="small t2" x="20" y="594">i5-12600KF / RTX 4070 SUPER / 180 Hz, Windows 11. Load from the 2026-12-14 run (median of 5), the rest from the 2026-12-15 run.</text>
+<text class="small t2" x="20" y="610">Rich content: 30 sections with Mermaid, math, code, tables and images. Full method in docs/BENCHMARK.md.</text>
+</svg>
