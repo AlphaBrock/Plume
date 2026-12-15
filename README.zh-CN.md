@@ -36,7 +36,7 @@
 
 **📁 本地优先，逐字节无损往返。** 无需账号、不依赖云端，也不引入私有数据库。所有工作区直接对应磁盘目录，未编辑的 Markdown 块在保存时按原字节写回，确保 Git diff 干净可控，可与任意版本控制或同步工具无缝协同。
 
-**⚡ 原生 Rust + GPUI 渲染管线。** 基于 [GPUI](https://github.com/zed-industries/zed)（`gpui-kit`）直接通过 GPU 绘制，摒弃 Electron 壳层开销；目录扫描、Markdown 解析、字体库预热与图片/SVG 光栅化全部异步移出主线程。实测 1 MB（9,551 块）大文档下单次按键的编辑处理 P50 仅 `0.55 ms`（P99 `0.70 ms`），端到端从按键到上屏 P50 `6.0 ms`（P95 `8.5 ms`）。
+**⚡ 原生 Rust + GPUI 渲染管线。** 基于 [GPUI](https://github.com/zed-industries/zed)（`gpui-kit`）直接通过 GPU 绘制，摒弃 Electron 壳层开销；目录扫描、Markdown 解析、字体库预热与图片/SVG 光栅化全部异步移出主线程。实测 1 MB（9,551 块）大文档下单次按键的编辑处理 P50 仅 `0.55 ms`（P99 `0.70 ms`），端到端从按键到上屏 P50 `9.5 ms`（P95 `14.9 ms`；两次按键之间进程完全空闲、CPU 会进入低功耗状态，见基准报告第五部分）。
 
 **✍️ 写作、渲染与交付一体化。** 支持所见即所得与语法高亮源码双模式一键切换（`Ctrl+/`），以纯 Rust 引擎离线渲染 LaTeX 公式、Mermaid 图表与所见即所得 HTML 块，并可直接输出带原生目录结构的单文件 HTML、ISO 32000-1 书签 PDF 与含 OMML 原生公式的 Word（`.docx`）。
 
@@ -118,12 +118,12 @@
 | | |
 | :--- | :--- |
 | Windows 安装包 | 约 14.3 MB |
-| 按键上屏 | 1 MB 文档 P50 6.0 ms / P95 8.5 ms；滚动无超过 16.7 ms 的帧（端到端实测） |
+| 按键上屏 | 1 MB 文档 P50 9.5 ms / P95 14.9 ms，打字 CPU 单核约 12%；滚动无超过 16.7 ms 的帧（端到端实测） |
 | 最小化 / 关闭全部标签 | 工作集收缩到 2–20 MB；10 × 1 MB 关闭后 Private 回落到 94 MB |
-| 空闲 CPU | 单核约 2–4%（180 Hz 显示器，主要来自 GPUI 每次垂直同步的空唤醒，见基准报告）；不产生子进程 |
+| 空闲 CPU | 单核约 0.04–2.4%，最小化后 0.05–1.2%（180 Hz 显示器；没有内容要画时不再随垂直同步唤醒，见基准报告第五部分）；不产生子进程 |
 | 运行时 | 原生 Rust + GPUI，无 Electron |
 
-<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / RTX 4070 SUPER，Windows 11 Build 26100，Release 构建（`Thin LTO`），2026-12-14 基于 `b4958c6` 测得。复现命令：`pwsh -File scripts/benchmark.ps1` 与 `cargo test --release perf_benchmark_suite -- --ignored --nocapture`。</sub>
+<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / RTX 4070 SUPER，Windows 11 Build 26100，Release 构建（`Thin LTO`），2026-12-14 基于 `b4958c6` 测得；按键上屏与空闲 CPU 为 2026-12-15 复测。复现命令：`pwsh -File scripts/benchmark.ps1` 与 `cargo test --release perf_benchmark_suite -- --ignored --nocapture`。</sub>
 
 ## 从源码构建
 

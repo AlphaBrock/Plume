@@ -36,7 +36,7 @@
 
 **📁 Local-first `.md` with byte-preserving saves.** Zero accounts, zero cloud lock-in, and no proprietary storage layer. Workspaces map directly to folders on disk, and unedited Markdown blocks serialize back byte-for-byte so Git diffs stay clean and reviewable.
 
-**⚡ Native Rust + GPUI rendering pipeline.** Built directly on [GPUI](https://github.com/zed-industries/zed) (`gpui-kit`) with no Electron runtime. Directory scans, Markdown AST parsing, system font warmup, and image/SVG rasterization execute off the UI thread — the edit work for one keystroke in a 1 MB (9,551-block) document takes `0.55 ms` P50 (`0.70 ms` P99), and key-to-screen latency measured end to end is `6.0 ms` P50 (`8.5 ms` P95).
+**⚡ Native Rust + GPUI rendering pipeline.** Built directly on [GPUI](https://github.com/zed-industries/zed) (`gpui-kit`) with no Electron runtime. Directory scans, Markdown AST parsing, system font warmup, and image/SVG rasterization execute off the UI thread — the edit work for one keystroke in a 1 MB (9,551-block) document takes `0.55 ms` P50 (`0.70 ms` P99), and key-to-screen latency measured end to end is `9.5 ms` P50 (`14.9 ms` P95; the process is fully idle between keys and the CPU drops into a low-power state, see Part 5 of the benchmark report).
 
 **✍️ End-to-end authoring and publishing.** Switch seamlessly between live WYSIWYG and syntax-highlighted source mode (`Ctrl+/`), render offline LaTeX math, Mermaid diagrams, and WYSIWYG HTML blocks inline with pure-Rust engines, and export directly to self-contained HTML, ISO 32000-1 bookmarked PDF, or OOXML Word (`.docx`) with native OMML equations.
 
@@ -118,12 +118,12 @@ End-to-end results from launching the real `Plume.exe` (median of 5 runs, timed 
 | | |
 | :--- | :--- |
 | Windows installer | ~14.3 MB |
-| Key to screen | 1 MB document: P50 6.0 ms / P95 8.5 ms; no scroll frame over 16.7 ms (measured end to end) |
+| Key to screen | 1 MB document: P50 9.5 ms / P95 14.9 ms at about 12% of one core while typing; no scroll frame over 16.7 ms (measured end to end) |
 | Minimized / all tabs closed | Working set trims to 2–20 MB; 10 × 1 MB falls back to 94 MB Private after closing |
-| Idle CPU | About 2–4% of one core (180 Hz display, mostly GPUI's empty per-vsync wakeups; see the benchmark report); no child processes |
+| Idle CPU | About 0.04–2.4% of one core, 0.05–1.2% when minimized (180 Hz display; no more per-vsync wakeups when there is nothing to draw, see Part 5 of the benchmark report); no child processes |
 | Runtime | Native Rust + GPUI, no Electron |
 
-<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / RTX 4070 SUPER, Windows 11 Build 26100, Release build (`Thin LTO`) measured on 2026-12-14 at `b4958c6`. Reproduce with `pwsh -File scripts/benchmark.ps1` and `cargo test --release perf_benchmark_suite -- --ignored --nocapture`.</sub>
+<sub>Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / RTX 4070 SUPER, Windows 11 Build 26100, Release build (`Thin LTO`) measured on 2026-12-14 at `b4958c6`; key to screen and idle CPU from the 2026-12-15 rerun. Reproduce with `pwsh -File scripts/benchmark.ps1` and `cargo test --release perf_benchmark_suite -- --ignored --nocapture`.</sub>
 
 ## Build from source
 

@@ -7,6 +7,8 @@
 > Latest rerun (2026-12-14, v0.5.0 feature set on a 15W UMA laptop): see [Part 3: 2026-12-14 rerun](#part-3-2026-12-14-rerun-v050-uma-laptop).
 >
 > Latest A/B rerun on the same desktop with extended metrics (typing latency, frame time, idle wakeups, minimized, recovery after closing tabs): see [Part 4: 2026-12-14 rerun (desktop A/B)](#part-4-2026-12-14-rerun-desktop-ab-extended-metrics).
+>
+> Rerun after fixing the idle wakeups and interaction CPU found in Part 4: see [Part 5: 2026-12-15 rerun](#part-5-2026-12-15-rerun-demand-driven-frames-and-caret-snap-on-typing).
 
 This report has two parts:
 
@@ -349,6 +351,7 @@ CPU is percent of one core. Only the current build reports redraws: 1.9 fps is t
 ### Issues found
 
 1. **CPU during interaction is 2–4× the baseline: animations keep drawing frames at close to the refresh rate.**
+   - **Status (2026-12-15):** partly fixed; see [Part 5](#part-5-2026-12-15-rerun-demand-driven-frames-and-caret-snap-on-typing). Typing CPU is back to the baseline level; scrolling and tab-switching CPU fell by about a quarter but are still above the baseline.
    - **Symptom:** CPU while typing rose from 7–16% to 33–49%, while scrolling from 15–18% to 25–37%, and while switching tabs from 8–23% to 46–47%.
    - **Cause:** individual frames are cheap: typing frame time P95 is only 1.6–2.8 ms (9 ms for 5 MB), and scrolling P50 only 1.5–2.4 ms. The cost is in the number of frames. Measured on its own, each keystroke draws about 20 frames, a sustained ~160 fps while typing. The 2026-12-08 baseline has no frame instrumentation, so its frames can't be counted directly, but it used only 7–9% CPU while typing, which at the same cost per frame works out to one or two frames per key. Scrolling runs at 112–150 fps. At about 2 ms per frame, 160 fps comes to almost exactly 32% of one core. The most likely source is the 120 fps+ motion introduced in v0.5: sub-pixel caret gliding (`SPRING_CARET`), smooth scrolling and tab-switch animations.
    - **Ruling out the instrumentation:** the baseline has no instrumentation, so to rule out the cost of logging every frame, typing was measured 3 times each on the current build with `PLUME_BENCH_LOG` off and on: 32–34% off, 29–36% on, no difference.
@@ -357,11 +360,13 @@ CPU is percent of one core. Only the current build reports redraws: 1.9 fps is t
      - **Cap the animation frame rate:** limiting animations to 60–90 fps would save more than half on a 180 Hz display.
      - **Partial redraw:** an animation only needs to redraw the element around the caret, not rebuild the whole workspace every frame.
 2. **About 670 wakeups per second and 2.3–4.5% of one core while idle, caused by GPUI's VSync thread.**
+   - **Status (2026-12-15):** fixed; see [Part 5](#part-5-2026-12-15-rerun-demand-driven-frames-and-caret-snap-on-typing).
    - **Symptom:** identical in both builds. In foreground idle not a single frame is drawn, yet the process wakes about 670 times a second, mostly on the UI thread.
    - **Diagnosis:** a diagnostic build counted the messages and tasks the UI thread handles: 901 `WM_PAINT`s in 5 seconds, exactly 180 per second, matching the refresh rate. Plume's own tasks are only about 10 per second (caret blink and the autosave check every 2 seconds). The VSync thread in `gpui-pre-windows` (`begin_vsync_thread` in `platform.rs`) calls `RedrawWindow` on every window after every vsync, so the UI thread handles a `WM_PAINT` each time with nothing to draw.
    - **Impact:** the cost scales with refresh rate: three times as much on a 180 Hz display as at 60 Hz. The Part 3 laptop (refresh rate not recorded) idled at 0.9–2.5%, lower than the 2.3–4.5% here, which points the same way.
    - **Suggestion:** change the vendored `gpui-pre-windows` to invalidate only when a frame is pending (the window is marked dirty or an animation requested one), and park the VSync thread otherwise. That is an engine-level change that needs its own validation, so it wasn't made in this round.
 3. **CPU is higher when minimized than in foreground idle.**
+   - **Status (2026-12-15):** fixed; see [Part 5](#part-5-2026-12-15-rerun-demand-driven-frames-and-caret-snap-on-typing).
    - **Symptom:** identical in both builds. Minimized, the process uses 5.6–7.5% of one core with about 750 wakeups/s, compared with 2.3–4.5% and about 670/s in foreground idle, while drawing essentially no frames (median 0 fps).
    - **Working theory:** the VSync thread keeps running when the window can't present, and its wait may degrade into `Sleep` polling (the fallback in `vsync.rs` when `DwmFlush` returns early). This isn't confirmed yet. A background window should cost almost nothing; fixing this together with Issue 2 (stop the VSync loop while the window is minimized or fully covered) is the suggestion.
 4. **Typing in very large documents: memory growth and higher latency.**
@@ -391,6 +396,88 @@ The test process started at 9.30 MB RSS (3.24 MB Private) and peaked at a 129.82
 | Rasterize 59 language SVG icons (48 × 48) | cold 4.97 ms (0.08 ms/icon) · warm 0.003 ms | | | | +0.36 MB | — |
 
 Every scenario is on par with or faster than 2026-12-08 (up to 17% faster). These measure the data structures and algorithms alone, without a window or rendering, so the interaction CPU issue found end to end above doesn't show up here.
+
+## Part 5: 2026-12-15 rerun: demand-driven frames and caret snap on typing
+
+> Date: 2026-12-15 · Before: `fd80163`; after: `fd80163` plus the changes in this part · Release build (`Thin LTO`) · 1 warm-up + **2 runs** per scenario, alternating builds, medians shown · Full per-run data: [`benchmark-results-2026-12-15-desktop-frame-pacing.json`](benchmark-results-2026-12-15-desktop-frame-pacing.json)
+>
+> Same hardware as Part 4 (i5-12600KF / RTX 4070 SUPER / **180 Hz** display) and the same parameters: 20 s foreground idle, 15 s minimized. For this run the script temporarily turned off Windows execution-speed throttling (`ProcessPowerThrottling`) for both builds; it was later found to make no clear difference and was removed from the script.
+
+This part fixes issues 1–3 from Part 4: frames drawn at close to the refresh rate during interaction, and the VSync thread waking the UI thread about 700 times a second while idle or minimized.
+
+![Change per metric, before → after](images/benchmark-2026-12-15-summary.en.svg)
+
+- **Idle and background:** foreground idle wakeups drop about 80% (about 690 → 120–170 per second), and minimized CPU drops about 95% (4–6% → 0.05–1.2%).
+- **Interaction:** typing CPU drops by about two thirds (30–49% → 6–17%); scrolling and tab-switching CPU drop by about a quarter.
+- **Memory:** unchanged.
+- **Cost:** typing latency rises by about 3 ms at P50 and about 6 ms at P95, because the CPU drops into a low-power state between keys. See [Typing latency](#typing-latency-a-power-versus-latency-trade-off) below.
+
+### What changed
+
+1. **Demand-driven frames (`vendor/gpui-pre-windows`):**
+   - **Before:** after every vertical blank, the VSync thread called `RedrawWindow` on every window, whether or not there was anything to draw.
+   - **Now:** a frame goes out only when a window is dirty, an animation requests one, or a touchpad gesture is in progress. With no demand, the VSync thread sleeps and wakes every 100 ms to check whether windows are presentable (minimized, occluded). This implements the `frame_waker` / `schedule_frame` hooks that GPUI core already had but the Windows backend did not.
+   - **Immediate first frame:** a request more than 20 ms after the previous frame (usually a key press or click) is drawn at once instead of waiting for the vertical blank. Continuous animation frames follow the vertical blank.
+   - **Animation frame cap:** at least 7.5 ms between two frames of the same window (about 133 fps at most; 90 fps in practice on a 180 Hz display).
+   - **Precise waits:** when `DwmFlush` returns early, the fallback wait now uses a high-resolution waitable timer instead of `Sleep`, which the 15.6 ms Windows timer granularity could stretch.
+2. **Caret snaps on typing (`src/ui/wysiwyg.rs` and others):** after typing, IME input, delete or paste, the caret jumps straight to its new position instead of gliding. Each key now draws 1 frame instead of about 20. Arrow keys and clicks still glide.
+
+### Results by scenario
+
+![Per scenario: before vs after](images/benchmark-2026-12-15-detail.en.svg)
+
+| Scenario | Idle CPU | Idle wakeups (/s) | Minimized CPU | Minimized wakeups (/s) | Typing CPU | Scrolling CPU | Tab-switch CPU |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty start | 1.16 → **0.04%** | 639 → **122** | 3.86 → **0.05%** | 747 → **145** | — | — | — |
+| Single · small (10 KB) | 3.08 → **0.23%** | 679 → **126** | 4.41 → **1.23%** | 751 → **146** | 29.7 → **9.1%** | 39.7 → **26.3%** | — |
+| Single · large (1 MB) | 4.34 → **1.88%** | 698 → **153** | 6.25 → **0.20%** | 770 → **147** | 31.7 → **11.9%** | 24.6 → **21.1%** | — |
+| Single · very large (5 MB) | 5.54 → **2.04%** | 701 → **169** | 5.44 → **0.30%** | 791 → **145** | 48.5 → **16.8%** | 34.0 → **26.5%** | — |
+| Single · rich content | 3.14 → **0.54%** | 690 → **125** | 5.90 → **0.31%** | 764 → **149** | 32.3 → **5.7%** | 35.6 → **23.9%** | — |
+| Multi · small (20 × 10 KB) | 5.18 → **2.38%** | 700 → **147** | 4.87 → **0.87%** | 797 → **147** | — | 37.9 → **28.3%** | 43.9 → **32.3%** |
+| Multi · large (10 × 1 MB) | 4.43 → **1.66%** | 692 → **148** | 4.53 → **0.67%** | 790 → **146** | — | 29.2 → **22.0%** | 42.8 → **34.1%** |
+
+| Scenario | Typing latency P50 / P95 | Scroll fps | Scroll frame time P95 / P99 | Tab-switch latency P50 / P95 | CPU settles | Steady Private |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Single · small (10 KB) | 4.5 / 6.9 → 7.8 / 12.6 ms | 113 → 63 | 5.1 / 6.9 → 6.0 / 7.8 ms | — | 1.4 → **0.9 s** | 90.9 → 91.1 MB |
+| Single · large (1 MB) | 5.8 / 8.2 → 9.5 / 14.9 ms | 115 → 77 | 2.8 / 3.8 → 2.7 / 3.6 ms | — | 20.1 → **4.3 s** | 106.1 → 107.3 MB |
+| Single · very large (5 MB) | 12.3 / 14.5 → 16.6 / 24.5 ms | 117 → 76 | 3.3 / 4.7 → 3.7 / 4.5 ms | — | 16.6 → 15.7 s | 150.4 → 152.9 MB |
+| Single · rich content | 4.5 / 7.0 → 5.5 / 11.7 ms | 149 → 79 | 2.2 / 3.3 → 3.1 / 4.3 ms | — | 5.2 → **0.7 s** | 102.3 → 101.9 MB |
+| Multi · small (20 × 10 KB) | — | 113 → 62 | 5.3 / 6.8 → 6.5 / 7.8 ms | 11.0 / 14.0 → 12.3 / 17.6 ms | 4.5 → **1.2 s** | 97.6 → 97.5 MB |
+| Multi · large (10 × 1 MB) | — | 116 → 76 | 3.0 / 4.0 → 2.8 / 3.4 ms | 17.5 / 23.9 → 16.3 / 26.3 ms | 7.6 → **5.5 s** | 129.6 → 129.6 MB |
+
+- **CPU settles sooner:** the time until CPU stays below 2% of one core for 750 ms after loading is much shorter; for the 1 MB document it falls from 20 s to 4 s. Previously every vertical blank meant one `WM_PAINT`, so the CPU never really went quiet.
+- **Lower scroll fps is expected:** the test scrolls one notch every 20 ms (50 per second), the new build only draws when something changes, and animation frames are capped at 90 fps on a 180 Hz display. Frame time P99 stays within 7.8 ms, and no frame exceeds 16.7 ms.
+- **Startup:** load times match between the builds (for example, 1 MB document ready at 559 → 546 ms). In one empty-start run the window took 4.3 s to appear, which skews that row's 2-run median, so it is not shown. Launching the fixed build's empty start 230 more times (and the old build's 30 times) gave a first frame within 571 ms every time; the delay did not recur.
+
+### Typing latency: a power versus latency trade-off
+
+Typing latency is longer after the fix. Several rounds of investigation point not at the code but at the CPU dropping into a low-power state between keys:
+
+- **Symptom:** the fixed build renders the frame for a key press in 2 ms on some keys and 8–10 ms on others; before the fix the same frame took a steady 1.6–3 ms. The wait from key press to the start of rendering actually fell from about 2.8 ms to about 0.2–1 ms. The benchmark's typing frame time P95 (9–22 ms after, 1.5–8.6 ms before) is not a like-for-like comparison: before the fix each key drew about 20 frames, most of them cheap caret-glide frames.
+- **Ruled out:**
+  - **Not slower code:** with a lowest-priority spinning process keeping the CPU awake, single-frame render P50 on the 1 MB document is 3.1–4.3 ms for the fixed build (4 interleaved runs, all fast) and 3.0 ms before. Without the spinner, 4 runs gave 3.5, 6.5, 7.1 and 15.6 ms.
+  - **Not page faults:** both builds take the same number of page faults while typing 30 characters (1,000–1,400).
+  - **Not the memory trim after losing focus:** idling 20 s first (longer than the 12 s blur trim) gives the same result as 6 s.
+  - **Not background-window throttling (EcoQoS):** with execution-speed throttling turned off for the test process (`SetProcessInformation(ProcessPowerThrottling)`), the fixed build is still fast on some keys and slow on others.
+  - **Not scheduling onto E-cores:** restricting the process to the P-cores gives the same result.
+- **Cause:** before the fix, each key drew about 20 frames, so the process held about 30% CPU while typing and the CPU stayed busy. After the fix the process is fully idle between keys, the CPU drops into a low-power state (a lower clock or a deeper idle state), and some frames start before it is back to full speed. Which of these states it is has not been narrowed down.
+- **Foreground check:** with the window really in the foreground and focused, the result is the same (10 KB document, 40 characters, one valid run per build):
+
+| Foreground typing | Key to painted P50 / P90 / max | Frame render P50 / P90 | Typing CPU |
+| :--- | ---: | ---: | ---: |
+| Before | 4.0 / 5.6 / 6.1 ms | 1.6 / 1.9 ms | 29% |
+| After | 7.2 / 12.0 / 14.9 ms | 5.9 / 10.3 ms | 9% |
+
+- **Conclusion:** each character appears about 3 ms later on average and occasionally 6–9 ms later (one frame is about 5.5 ms on a 180 Hz display, so sometimes one frame later), in exchange for about two thirds less typing CPU. Getting the latency back would mean drawing extra frames to keep the CPU busy, which is exactly the overhead this part removes, so the trade-off is accepted.
+- **Effect on the CPU figures:** until the CPU is back to full speed the same work takes longer, so the fixed build's typing and scrolling CPU percentages read high. With the CPU kept busy, the fixed build's typing CPU is about 3%.
+
+### Remaining issues
+
+1. **About 120–170 idle wakeups per second remain and have not been fully attributed.** 10 per second are the VSync thread's presentability checks and about 2 are the caret blink; the threads behind the rest are not yet known. Foreground idle CPU in the large-document and multi-file scenarios is still 1.7–2.4% and also needs a closer look.
+2. **The scrollbar fade still draws extra frames while scrolling.** A single notch draws about 9 frames, most from the scrollbar fade-in/out hard-coded in the `gpui-component` theme (300 ms in, 500 ms out), which is upstream code.
+3. **Needs manual checking:** touchpad scrolling, inertia and pinch zoom (DirectManipulation requests frames during gestures and inertia), and a window that is fully covered and then uncovered; automated tests cannot simulate these. Typing while minimized and seeing the text after restoring, and correct layout after resizing, were both verified.
+4. **Scrolling and tab-switching CPU are still above the 12-08 baseline.** In Part 4 the baseline build used 15–18% while scrolling and 8–23% while switching tabs; after this fix they are 21–28% and 32–34%. Nothing in this part targeted tab switching, and its extra cost has not been traced yet.
+5. **Memory growth while typing in very large documents** (Part 4, issue 4) is out of scope here and unchanged.
 
 ## Reproduce
 
