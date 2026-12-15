@@ -4,6 +4,27 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.5.1] - 2026-12-15
+
+### Added
+
+- **Accurate Source Mode Position Sync**: Switching between WYSIWYG and Source mode now keeps the same visual position even with soft-wrapped lines, tables, nested lists, and media cards, and the target line or block flashes briefly so you can find it. Added **Locate in Source** to the editor context menu and block handle menu, and the outline follows the scroll position in Source mode.
+- **Table Select All**: `Ctrl+A` in a table now selects the current cell first, then the whole table, then the whole document.
+
+### Improved & Performance
+
+- **Frames Only When Needed**: Plume no longer redraws on every vertical blank. Frames are drawn only when something changes or an animation is running, and typing moves the caret directly instead of animating it. Idle wakeups drop about 80%, minimized CPU drops about 95% (to 0.05–1.2% of one core), and typing CPU drops by about two thirds.
+- **Lower Idle CPU in Large Documents**: The caret blink no longer redraws the whole window many times a second, and the outline no longer copies every heading on each frame.
+- **Memory Reclaimed Without Stutter**: Memory and GPU resources are reclaimed on scroll, document switch, and idle without interrupting animations. Media caches shrink on integrated-GPU and low-RAM machines, GPU buffers and glyph atlases are trimmed, and the swap chain is suspended while the window is minimized.
+- **Smaller Hot Updates**: Updates now download a zipped `Plume.exe` and unpack it in the updater.
+- **Page Width Transition**: Switching page width glides smoothly without stray guide lines.
+- **README & Benchmark Report**: Rewrote both READMEs with screenshots, a performance overview chart, and a list of features not supported yet, and added the 2026-12-14 and 2026-12-15 runs to the benchmark report.
+
+### Fixed
+
+- Fixed SVGs that use CSS custom properties (`var(--…)`) rendering their fills black.
+- Fixed a crash in the new process after a hot update caused by restoring the handed-off tabs before the window was ready.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added
