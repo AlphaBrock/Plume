@@ -42,6 +42,9 @@ use gpui::*;
 struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
+    /// Set when the window wants a frame; the vsync thread clears it when it invalidates the
+    /// window. Shared with [`WindowsWindowState::frame_requested`].
+    frame_requested: Arc<AtomicBool>,
     /// Whether the window was presentable at the last vsync. Only the vsync
     /// thread uses it.
     presentable: AtomicBool,
@@ -445,9 +448,36 @@ impl WindowsPlatform {
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
+                // When each window was last invalidated, for the animation frame-rate cap.
+                let mut last_delivered: Vec<(isize, std::time::Instant)> = Vec::new();
+                // When any window was last invalidated: frames closer together than
+                // `CONTINUOUS_FRAME_WINDOW` are an animation and follow vsync.
+                let mut last_any_delivery: Option<std::time::Instant> = None;
                 loop {
-                    let signal_source = vsync_provider.wait_for_vsync();
-                    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+                    // Park until a window asks for a frame. Without demand, wake only now and
+                    // then to notice presentability changes, a lost device and a stop request,
+                    // instead of waking the UI thread with an empty `WM_PAINT` every vsync.
+                    let demand = wait_for_frame_demand(IDLE_VSYNC_POLL_INTERVAL);
+                    let continuous = last_any_delivery
+                        .is_some_and(|at| at.elapsed() < CONTINUOUS_FRAME_WINDOW);
+                    let (signal_source, signal_at) = if demand && continuous {
+                        // Continuous frames (animations, a burst of input) follow vsync.
+                        let signal_source = vsync_provider.wait_for_vsync();
+                        (
+                            signal_source,
+                            PlatformFrameSignal::capture(scheduler::Instant::now),
+                        )
+                    } else if demand {
+                        // A frame after a pause (typically input) goes out at once: waiting
+                        // here would add up to a vsync, and on a quiet desktop `DwmFlush`
+                        // returns early and falls back to waiting a whole refresh interval.
+                        (
+                            FrameRequestSource::LocalSchedule,
+                            PlatformFrameSignal::capture(scheduler::Instant::now),
+                        )
+                    } else {
+                        (FrameRequestSource::LocalSchedule, None)
+                    };
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
@@ -466,9 +496,20 @@ impl WindowsPlatform {
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
-                    for hwnd in all_windows.read().iter() {
+                    let now = std::time::Instant::now();
+                    let mut deferred = false;
+                    let windows = all_windows.read();
+                    last_delivered.retain(|(raw, _)| {
+                        windows.iter().any(|window| window.as_raw().0 as isize == *raw)
+                    });
+                    for hwnd in windows.iter() {
                         let presentable = is_window_presentable(hwnd.as_raw());
-                        if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
+                        let was_presentable = hwnd.presentable.swap(presentable, Ordering::Relaxed);
+                        if presentable && !was_presentable {
+                            // Shown again (restored, uncloaked): draw whatever changed meanwhile.
+                            hwnd.frame_requested.store(true, Ordering::Release);
+                        }
+                        if was_presentable != presentable {
                             unsafe {
                                 PostMessageW(
                                     Some(hwnd.as_raw()),
@@ -479,6 +520,30 @@ impl WindowsPlatform {
                             }
                             .log_err();
                         }
+                        if !hwnd.frame_requested.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        // Cap back-to-back frames at about 120 per second: on a display faster
+                        // than that every second vsync is skipped (90 fps at 180 Hz), which
+                        // halves the cost of animations there. A frame after a pause is never
+                        // held back, so input still reaches the screen at once.
+                        let raw = hwnd.as_raw().0 as isize;
+                        let slot = last_delivered.iter().position(|(r, _)| *r == raw);
+                        if let Some(index) = slot
+                            && now.saturating_duration_since(last_delivered[index].1)
+                                < MIN_FRAME_INTERVAL
+                        {
+                            deferred = true;
+                            continue;
+                        }
+                        if !hwnd.frame_requested.swap(false, Ordering::AcqRel) {
+                            continue;
+                        }
+                        match slot {
+                            Some(index) => last_delivered[index].1 = now,
+                            None => last_delivered.push((raw, now)),
+                        }
+                        last_any_delivery = Some(now);
                         if let Some(signal_at) = signal_at {
                             if presentable {
                                 hwnd.frame_signal.record(signal_at, signal_source);
@@ -494,11 +559,28 @@ impl WindowsPlatform {
                                 .log_err();
                         }
                     }
+                    drop(windows);
+                    if deferred {
+                        // Held back by the cap: come round again at the next vsync.
+                        rearm_frame_demand();
+                    }
                 }
             })
             .unwrap();
     }
 }
+
+/// How often the parked vsync thread checks presentability, device loss and stop requests while
+/// no window wants a frame.
+const IDLE_VSYNC_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The shortest gap between two frames of one window, which caps continuous frames at about
+/// 120 per second. A little under 1/120 s so a 120 Hz display isn't cut to 60 by vsync jitter.
+const MIN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(7_500);
+
+/// Frame requests within this long of the previous frame count as continuous (an animation) and
+/// wait for vsync; later ones, such as a keystroke after a pause, are delivered at once.
+const CONTINUOUS_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_millis(20);
 
 fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
     // `Start-Process` accepts a single native command line, so quote each argument according to
@@ -766,6 +848,7 @@ impl Platform for WindowsPlatform {
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
+            frame_requested: window.state.frame_requested.clone(),
             presentable: AtomicBool::new(false),
         });
 

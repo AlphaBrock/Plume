@@ -623,6 +623,7 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn paste_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.caret_motion.borrow_mut().snap_next_move();
         self.delete_cross_selection();
         let Some(addr) = self.cursor_leaf else {
             return;

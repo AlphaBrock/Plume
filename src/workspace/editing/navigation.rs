@@ -358,6 +358,7 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.caret_motion.borrow_mut().snap_next_move();
         let prev_blocks = self.doc.blocks.len();
         if self.delete_cross_selection() {
             let removed = prev_blocks.saturating_sub(self.doc.blocks.len());
@@ -557,6 +558,7 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn handle_wysiwyg_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.caret_motion.borrow_mut().snap_next_move();
         let prev_blocks = self.doc.blocks.len();
         if self.delete_cross_selection() {
             let removed = prev_blocks.saturating_sub(self.doc.blocks.len());

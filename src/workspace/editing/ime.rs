@@ -81,6 +81,7 @@ impl EntityInputHandler for MarkdownWorkspace {
             return;
         }
         crate::platform::bench_log::input("type");
+        self.caret_motion.borrow_mut().snap_next_move();
         // 打字时取消单元格选区，字落在光标所在格
         self.table_ui.sel = None;
         // 有跨块选区时输入先替换掉整个选区
@@ -244,6 +245,8 @@ impl EntityInputHandler for MarkdownWorkspace {
         if self.show_home || self.mode != EditorViewMode::Wysiwyg {
             return;
         }
+        // 输入法组合中每次更新拼音都会移动光标，同打字一样直接落位
+        self.caret_motion.borrow_mut().snap_next_move();
         let range_utf16 = if self.delete_cross_selection() {
             None
         } else {

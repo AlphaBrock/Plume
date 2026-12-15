@@ -32,6 +32,8 @@ pub struct CaretMotion {
     alpha: motion::Spring,
     last_blink_on: bool,
     last_tab_id: u64,
+    /// 在这个时刻之前的下一次光标位置变化直接落位、不滑行（见 [`CaretMotion::snap_next_move`]）
+    snap_until: Option<std::time::Instant>,
 }
 
 impl Default for CaretMotion {
@@ -43,6 +45,7 @@ impl Default for CaretMotion {
             alpha: motion::Spring::new(1.0, motion::SPRING_BLINK),
             last_blink_on: true,
             last_tab_id: 0,
+            snap_until: None,
         }
     }
 }
@@ -59,6 +62,15 @@ impl CaretMotion {
     pub fn snap_full_brightness(&mut self) {
         self.alpha.jump(1.0);
         self.last_blink_on = true;
+    }
+
+    /// 编辑文字（输入、输入法组合、删除、粘贴）引起的下一次光标移动直接落位。
+    ///
+    /// 打字时光标每次只前进一个字宽，滑行几乎看不出来，却要为每个键连画约 20 帧整个工作区
+    /// （180 Hz 屏上持续 ~160 帧/秒，单核 30%+）。方向键、点击、撤销仍然滑行。
+    /// 编辑没有移动光标时，这个请求 150 ms 后作废，不会让之后的方向键也跳过滑行。
+    pub fn snap_next_move(&mut self) {
+        self.snap_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
     }
 }
 
@@ -218,13 +230,28 @@ impl<V: EntityInputHandler + 'static> Element for WysiwygSurface<V> {
                     if self.caret_blink_on != m.last_blink_on {
                         m.last_blink_on = self.caret_blink_on;
                         // 静置闪烁保持原生干脆切换（约 1.9fps），避免 `SPRING_BLINK` 每次闪烁连续请求 ~40 帧
-                        // 全工作区重绘导致大文档空闲 CPU 飙升至 15–20%；打字与方向键移标仍保留 120fps+ 亚像素滑行。
+                        // 全工作区重绘导致大文档空闲 CPU 飙升至 15–20%；方向键、点击移标仍保留亚像素滑行（打字、删除直接落位，见 `CaretMotion::snap_next_move`）。
                         m.alpha.jump(if self.caret_blink_on { 1.0 } else { 0.0 });
                     }
 
+                    // 光标目标变了才消费「直接落位」：编辑后的布局可能晚一帧才给出新位置
+                    let target_moved = match (&m.x, &m.y, &m.h) {
+                        (Some(sx), Some(sy), Some(sh)) => {
+                            (sx.target() - tx).abs() > 0.25
+                                || (sy.target() - ty).abs() > 0.25
+                                || (sh.target() - target_h).abs() > 0.25
+                        }
+                        _ => true,
+                    };
+                    let snap = target_moved
+                        && m.snap_until.is_some_and(|until| std::time::Instant::now() < until);
+                    if target_moved {
+                        m.snap_until = None;
+                    }
                     let far_jump = match (&m.x, &m.y) {
                         (Some(sx), Some(sy)) => {
                             reduce
+                                || snap
                                 || (ty - sy.value()).abs() > view_h * 0.45
                                 || (tx - sx.value()).abs() > 800.0
                         }
