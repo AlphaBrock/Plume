@@ -974,8 +974,11 @@ pub fn upgrade_browser_svg(
     Ok(())
 }
 
+mod css_vars;
 mod decode;
 mod fetch;
+
+pub(crate) use css_vars::resolve_css_vars;
 
 pub use decode::{
     decode_base64_str, decode_image_bytes, decode_png_with_logical_size, encode_base64,

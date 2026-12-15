@@ -135,7 +135,9 @@ fn svg_options(data: &[u8]) -> usvg::Options<'static> {
 }
 
 pub fn parse_svg(data: &[u8]) -> Option<usvg::Tree> {
-    usvg::Tree::from_data(data, &svg_options(data)).ok()
+    // usvg 不认 CSS 自定义属性，先把 `var(--x)` 换成实际值，否则对应的填充会变黑
+    let data = crate::media::image_cache::resolve_css_vars(data);
+    usvg::Tree::from_data(&data, &svg_options(&data)).ok()
 }
 
 /// SVG 自己声明的宽高。

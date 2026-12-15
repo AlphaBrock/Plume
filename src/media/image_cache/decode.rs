@@ -110,7 +110,9 @@ fn rasterize_svg_with_options(
     options: &usvg::Options<'_>,
     apply_dark_scene_invert: bool,
 ) -> Result<(CachedImage, f32, f32), String> {
-    let tree = usvg::Tree::from_data(svg_bytes, options).map_err(|e| e.to_string())?;
+    // usvg 不认 CSS 自定义属性，先把 `var(--x)` 换成实际值，否则对应的填充会变黑
+    let resolved = super::resolve_css_vars(svg_bytes);
+    let tree = usvg::Tree::from_data(&resolved, options).map_err(|e| e.to_string())?;
     let raw_w = tree.size().width().max(1.0);
     let raw_h = tree.size().height().max(1.0);
     let fit = if raw_w > max_width {
