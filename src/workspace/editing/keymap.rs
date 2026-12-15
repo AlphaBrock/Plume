@@ -706,21 +706,20 @@ impl MarkdownWorkspace {
                     return;
                 }
                 "a" => {
-                    if let Some((start_leaf, start_off, end_leaf, end_off)) =
-                        select_all_target(
-                            &self.doc,
-                            self.cursor_leaf,
-                            self.anchor_leaf,
-                            (self.cursor_anchor, self.cursor_head.index),
-                        )
-                    {
-                        self.place_caret(start_leaf, Caret::new(start_off), false);
-                        if start_leaf != end_leaf || start_off != end_off {
-                            self.place_caret(end_leaf, Caret::new(end_off), true);
+                    match select_all_target(
+                        &self.doc,
+                        self.cursor_leaf,
+                        self.anchor_leaf,
+                        (self.cursor_anchor, self.cursor_head.index),
+                    ) {
+                        Some(SelectAll::Text(start_leaf, start_off, end_leaf, end_off)) => {
+                            self.select_text_range(start_leaf, start_off, end_leaf, end_off);
                         }
-                        cx.stop_propagation();
-                        cx.notify();
+                        Some(SelectAll::Table(idx)) => self.select_whole_table(idx),
+                        None => return,
                     }
+                    cx.stop_propagation();
+                    cx.notify();
                     return;
                 }
                 "home" | "end" => {
@@ -831,9 +830,44 @@ impl MarkdownWorkspace {
     }
 }
 
-/// 计算 WYSIWYG 模式 `Ctrl+A` 的全选起止范围：
-/// - 光标位于代码块、公式块或源码 HTML 块内（且当前非跨块选区）时，第一次只选块内全文；
-///   块内已经全选时再按一次扩大到整篇文档（同 Typora）；空块里始终留在块内。
+impl MarkdownWorkspace {
+    /// 选中一段文字（起点落在 `start_leaf`，光标停在 `end_leaf`），同时取消单元格选区
+    pub(in crate::workspace) fn select_text_range(
+        &mut self,
+        start_leaf: LeafAddr,
+        start_off: usize,
+        end_leaf: LeafAddr,
+        end_off: usize,
+    ) {
+        self.table_ui.sel = None;
+        self.place_caret(start_leaf, Caret::new(start_off), false);
+        if start_leaf != end_leaf || start_off != end_off {
+            self.place_caret(end_leaf, Caret::new(end_off), true);
+        }
+    }
+
+    /// 全选整篇文档
+    pub(in crate::workspace) fn select_whole_document(&mut self) {
+        if let Some(SelectAll::Text(start_leaf, start_off, end_leaf, end_off)) = whole_document(&self.doc) {
+            self.select_text_range(start_leaf, start_off, end_leaf, end_off);
+        }
+    }
+}
+
+/// `Ctrl+A` 这一次要选中的东西
+#[derive(Debug, PartialEq, Eq)]
+enum SelectAll {
+    /// 一段文字：(起点叶子, 起点偏移, 终点叶子, 终点偏移)
+    Text(LeafAddr, usize, LeafAddr, usize),
+    /// 这张表（块下标）的全部单元格
+    Table(usize),
+}
+
+/// 计算 WYSIWYG 模式 `Ctrl+A` 这一次选中的范围，逐级扩大：
+/// - 代码块、公式块或源码 HTML 块：第一次只选块内全文；块内已经全选时再按一次扩大到整篇文档（同 Typora）；
+///   空块里始终留在块内。
+/// - 表格单元格：第一次只选当前格子的文字；格子已经全选或是空格子时选中整张表。
+///   整张表选中后那一级由单元格选区处理（`table_ui_key`），再按一次扩大到整篇文档。
 /// - 其余普通正文块或已有跨块选区时，全选整篇文档。
 ///
 /// `selection` 是同一叶子内的 `(锚点偏移, 光标偏移)`。
@@ -842,26 +876,39 @@ fn select_all_target(
     cursor_leaf: Option<LeafAddr>,
     anchor_leaf: Option<LeafAddr>,
     selection: (usize, usize),
-) -> Option<(LeafAddr, usize, LeafAddr, usize)> {
+) -> Option<SelectAll> {
     let is_cross = anchor_leaf.is_some_and(|a| Some(a) != cursor_leaf);
-    if !is_cross
-        && let Some(addr @ LeafAddr::Block(idx)) = cursor_leaf
-        && matches!(
-            doc.blocks.get(idx),
-            Some(RichBlock::CodeBlock { .. } | RichBlock::MathBlock { .. } | RichBlock::HtmlBlock { .. })
-        )
-    {
+    if !is_cross && let Some(addr) = cursor_leaf {
         let len = doc.leaf_rendered_text(addr).len();
         let (a, b) = selection;
-        let whole_block_selected = len > 0 && a.min(b) == 0 && a.max(b) >= len;
-        if !whole_block_selected {
-            return Some((addr, 0, addr, len));
+        let whole_leaf_selected = len > 0 && a.min(b) == 0 && a.max(b) >= len;
+        match addr {
+            LeafAddr::Block(idx)
+                if matches!(
+                    doc.blocks.get(idx),
+                    Some(RichBlock::CodeBlock { .. } | RichBlock::MathBlock { .. } | RichBlock::HtmlBlock { .. })
+                ) && !whole_leaf_selected =>
+            {
+                return Some(SelectAll::Text(addr, 0, addr, len));
+            }
+            LeafAddr::TableCell { block, .. } => {
+                return Some(if len > 0 && !whole_leaf_selected {
+                    SelectAll::Text(addr, 0, addr, len)
+                } else {
+                    SelectAll::Table(block)
+                });
+            }
+            _ => {}
         }
     }
+    whole_document(doc)
+}
+
+fn whole_document(doc: &RichDoc) -> Option<SelectAll> {
     let leaves = doc.ordered_leaves();
     let (&(_, first), &(_, last)) = (leaves.first()?, leaves.last()?);
     let len = doc.leaf_rendered_text(last).len();
-    Some((first, 0, last, len))
+    Some(SelectAll::Text(first, 0, last, len))
 }
 
 #[cfg(test)]
@@ -886,7 +933,7 @@ mod tests {
         // 光标在代码块内：Ctrl+A 仅全选代码块正文
         assert_eq!(
             select_all_target(&doc, Some(code_addr), None, (0, 0)),
-            Some((code_addr, 0, code_addr, code_len))
+            Some(SelectAll::Text(code_addr, 0, code_addr, code_len))
         );
 
         // 光标在普通段落内：Ctrl+A 全选整篇文档
@@ -896,7 +943,7 @@ mod tests {
         let last_len = doc.leaf_rendered_text(last).len();
         assert_eq!(
             select_all_target(&doc, Some(first), None, (0, 0)),
-            Some((first, 0, last, last_len))
+            Some(SelectAll::Text(first, 0, last, last_len))
         );
 
         // 空代码块内同样留守块内，不误选整篇文档
@@ -909,20 +956,57 @@ mod tests {
         let empty_addr = LeafAddr::Block(empty_idx);
         assert_eq!(
             select_all_target(&empty_doc, Some(empty_addr), None, (0, 0)),
-            Some((empty_addr, 0, empty_addr, 0))
+            Some(SelectAll::Text(empty_addr, 0, empty_addr, 0))
         );
 
         // 代码块内已全选（正选或反选）时再按 Ctrl+A：扩大到整篇文档
         for selection in [(0, code_len), (code_len, 0)] {
             assert_eq!(
                 select_all_target(&doc, Some(code_addr), None, selection),
-                Some((first, 0, last, last_len))
+                Some(SelectAll::Text(first, 0, last, last_len))
             );
         }
         // 只选了一部分：仍先全选代码块
         assert_eq!(
             select_all_target(&doc, Some(code_addr), None, (1, code_len)),
-            Some((code_addr, 0, code_addr, code_len))
+            Some(SelectAll::Text(code_addr, 0, code_addr, code_len))
         );
+    }
+
+    #[test]
+    fn ctrl_a_in_table_cell_selects_cell_then_whole_table() {
+        let doc = RichDoc::from_markdown("Intro\n\n| A | B |\n| --- | --- |\n| hello |  |\n\nOutro\n", None);
+        let table_idx = doc
+            .blocks
+            .iter()
+            .position(|b| matches!(b, RichBlock::Table { .. }))
+            .expect("table present");
+        let cell = LeafAddr::TableCell { block: table_idx, row: Some(0), col: 0 };
+        let cell_len = doc.leaf_rendered_text(cell).len();
+        assert_eq!(cell_len, "hello".len());
+
+        // 第一次：只选当前格子的文字（光标在中间或只选了一部分都一样）
+        for selection in [(0, 0), (2, 2), (1, 3)] {
+            assert_eq!(
+                select_all_target(&doc, Some(cell), None, selection),
+                Some(SelectAll::Text(cell, 0, cell, cell_len))
+            );
+        }
+        // 格子已经全选（正选或反选）：选中整张表
+        for selection in [(0, cell_len), (cell_len, 0)] {
+            assert_eq!(
+                select_all_target(&doc, Some(cell), None, selection),
+                Some(SelectAll::Table(table_idx))
+            );
+        }
+        // 空格子没有文字可选，直接选中整张表
+        let empty = LeafAddr::TableCell { block: table_idx, row: Some(0), col: 1 };
+        assert_eq!(
+            select_all_target(&doc, Some(empty), None, (0, 0)),
+            Some(SelectAll::Table(table_idx))
+        );
+        // 已经是跨格子的文字选区：照旧全选整篇文档
+        let header = LeafAddr::TableCell { block: table_idx, row: None, col: 0 };
+        assert_eq!(select_all_target(&doc, Some(cell), Some(header), (0, 2)), whole_document(&doc));
     }
 }

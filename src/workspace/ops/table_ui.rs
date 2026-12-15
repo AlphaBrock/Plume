@@ -69,6 +69,11 @@ impl CellSel {
         }
     }
 
+    /// 选区是否已经覆盖整张表
+    pub(crate) fn covers_all(&self, nrows: usize, ncols: usize) -> bool {
+        self.rect(nrows, ncols) == (0..nrows, 0..ncols)
+    }
+
     /// 行把手/列把手方向上选中的区间
     fn line_span(&self, cols: bool) -> Range<usize> {
         if cols {
@@ -775,6 +780,27 @@ impl MarkdownWorkspace {
         false
     }
 
+    /// 选中整张表的所有单元格；光标留在原处，原来的文字选区收起
+    pub(in crate::workspace) fn select_whole_table(&mut self, idx: usize) {
+        let Some(RichBlock::Table { headers, rows, .. }) = self.doc.blocks.get(idx) else {
+            return;
+        };
+        let (nrows, ncols) = (rows.len() + 1, headers.len());
+        if ncols == 0 {
+            return;
+        }
+        let block_id = self.doc.blocks[idx].id();
+        if let Some(addr) = self.cursor_leaf {
+            self.place_caret(addr, self.cursor_head, false);
+        }
+        self.table_ui.sel = Some(CellSel {
+            block_id,
+            kind: SelKind::Range,
+            anchor: (0, 0),
+            head: (nrows - 1, ncols - 1),
+        });
+    }
+
     /// Shift 点同一张表的另一个格子：从光标所在格（或已有区域的起点）到这里选成矩形
     pub(in crate::workspace) fn table_shift_click(&mut self, prev: Option<CellSel>, addr: LeafAddr) -> bool {
         let LeafAddr::TableCell { block, row, col } = addr else {
@@ -834,14 +860,13 @@ impl MarkdownWorkspace {
                 true
             }
             ("a", true) => {
-                // 区域选择时 Ctrl+A 先选满整张表
-                if let Some((_, sel, nrows, ncols)) = self.valid_table_sel() {
-                    self.table_ui.sel = Some(CellSel {
-                        block_id: sel.block_id,
-                        kind: SelKind::Range,
-                        anchor: (0, 0),
-                        head: (nrows - 1, ncols - 1),
-                    });
+                // 区域选择时 Ctrl+A 先选满整张表，整张表已经选满再按一次就全选整篇文档
+                if let Some((idx, sel, nrows, ncols)) = self.valid_table_sel() {
+                    if sel.covers_all(nrows, ncols) {
+                        self.select_whole_document();
+                    } else {
+                        self.select_whole_table(idx);
+                    }
                     cx.notify();
                 }
                 true
@@ -942,6 +967,20 @@ mod tests {
 
     fn at(x: f32, y: f32) -> Point<Pixels> {
         point(px(x), px(y))
+    }
+
+    #[test]
+    fn covers_all_only_when_every_cell_is_selected() {
+        let range = |anchor, head| CellSel { block_id: 1, kind: SelKind::Range, anchor, head };
+        // 3 行（含表头）× 2 列
+        assert!(range((0, 0), (2, 1)).covers_all(3, 2));
+        assert!(range((2, 1), (0, 0)).covers_all(3, 2));
+        assert!(!range((0, 0), (1, 1)).covers_all(3, 2));
+        assert!(!range((0, 0), (2, 0)).covers_all(3, 2));
+        // 选满全部行或全部列的把手选区也算整张表
+        assert!(CellSel::line(1, false, 0, 2).covers_all(3, 2));
+        assert!(CellSel::line(1, true, 1, 0).covers_all(3, 2));
+        assert!(!CellSel::line(1, false, 1, 2).covers_all(3, 2));
     }
 
     #[test]
