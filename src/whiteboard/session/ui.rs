@@ -54,6 +54,8 @@ const FONT_TILE_WIDTH: f32 = 80.;
 const TOOL_SIZE: f32 = 32.;
 const TOOL_GAP: f32 = 2.;
 const TOOL_INSET: f32 = 4.;
+/// 右上评论按钮（内边距 4 + 按钮 32 + 4）占的宽度，顶栏右侧要让出来
+const COMMENT_BUTTON_RESERVE: f32 = TOOL_SIZE + TOOL_INSET * 2.;
 const OPACITY_INPUT_WIDTH: f32 = 68.;
 /// 选中块滑过去的弹簧：跟手、冲过头一点点
 const SNAPPY: SpringConfig = SpringConfig::new(520., 36., 1.);
@@ -228,7 +230,7 @@ impl WhiteboardSession {
             .collect();
         let indicator = div()
             .absolute()
-            .top(px(TOOL_INSET))
+            .top_0()
             .size(px(TOOL_SIZE))
             .rounded(px(6.))
             .bg(pal.active_bg)
@@ -237,25 +239,40 @@ impl WhiteboardSession {
                 SpringAnimation::new(SNAPPY).to(selected.unwrap_or(0) as f32),
                 move |block, slot| {
                     block
-                        .left(px(TOOL_INSET + slot.clamp(0., last) * (TOOL_SIZE + TOOL_GAP)))
+                        .left(px(slot.clamp(0., last) * (TOOL_SIZE + TOOL_GAP)))
                         .when(selected.is_none(), |block| block.invisible())
                 },
             );
-        theme::floating_panel(cx)
-            .occlude()
+        // 窗口窄到放不下整排工具时，面板跟着变窄、里面横向滚动（滚轮即可），不去盖住两边的栏
+        let row = div()
             .relative()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(TOOL_GAP))
+            .child(indicator)
+            .children(buttons);
+        theme::floating_panel(cx)
+            .occlude()
+            .flex()
+            .flex_shrink_1()
+            .min_w(px(TOOL_SIZE * 3. + TOOL_GAP * 2. + TOOL_INSET * 2.))
             .p(px(TOOL_INSET))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(indicator)
-            .children(buttons)
+            .child(
+                div()
+                    .id("wb-toolbar-scroll")
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .child(row),
+            )
             .into_any_element()
     }
 
     /// 顶部一行：左边文件栏，中间工具栏（两侧等宽，窗口够宽时正好居中）。
+    /// 变窄时左边至少留住文件栏、右边至少让出评论按钮，工具栏先被挤偏、再变窄滚动，三者互不遮挡。
     pub(super) fn render_top_bars(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
             .absolute()
@@ -264,9 +281,10 @@ impl WhiteboardSession {
             .right(px(12.))
             .items_center()
             .gap(px(8.))
-            .child(div().flex_1().min_w_0().flex().child(self.render_file_bar(pal, locale, cx)))
+            // 不设 min_w_0：最窄就是文件栏本身的宽度
+            .child(div().flex_1().flex().child(self.render_file_bar(pal, locale, cx)))
             .child(self.render_toolbar(pal, locale, cx))
-            .child(div().flex_1().min_w_0())
+            .child(div().flex_1().min_w(px(COMMENT_BUTTON_RESERVE)))
             .into_any_element()
     }
 
