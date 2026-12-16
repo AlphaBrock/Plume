@@ -34,7 +34,7 @@ use crate::workspace::{MarkdownWorkspace, ops};
 use crate::workspace::present::SlideFrame;
 use crate::workspace::types::{
     DetailsSpan, MeasureCache, MeasureKey, Measured, PlanKey, PlanMemo, ResizeAnchor,
-    ViewportAnchor, block_has_async_content, estimate_block_height, flow_margins, quote_edges,
+    RULE_ROW_HEIGHT, ViewportAnchor, block_has_async_content, estimate_block_height, flow_margins, quote_edges,
     virtualization_disabled,
 };
 
@@ -547,7 +547,19 @@ impl MarkdownWorkspace {
                     let is_rule = matches!(block, RichBlock::ThematicBreak { .. });
                     let flow = FlowPosition::at(&[&node], 0, is_rule || idx + 1 == total);
                     let el = node.render_with_id(("rich-blk", block_id), flow, &rcx, window, cx);
-                    if matches!(block, RichBlock::Paragraph { content, .. } if is_sub_caption_paragraph(content.src()))
+                    if is_rule {
+                        // 分割线本身只有一两像素高：行撑到和左侧手柄一样高、线居中，
+                        // 否则手柄大半悬在行外，鼠标移上去就离开了悬停区，手柄消失点不到（还会压住下一块）
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .h(px(RULE_ROW_HEIGHT))
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .child(el)
+                            .into_any_element()
+                    } else if matches!(block, RichBlock::Paragraph { content, .. } if is_sub_caption_paragraph(content.src()))
                     {
                         let caption_size = (font_size * 0.86).max(12.0).round();
                         let caption_lh = (line_height * 0.88).max(18.0).round();

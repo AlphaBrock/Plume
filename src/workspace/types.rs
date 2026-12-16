@@ -874,6 +874,11 @@ pub(super) fn flow_margins(doc: &RichDoc, i: usize) -> (f32, f32) {
     (mt, mb)
 }
 
+/// 分割线行的高度：与左侧块手柄（24px + 边框）同高，让手柄整个落在行内
+pub(super) const RULE_ROW_HEIGHT: f32 = 26.0;
+/// 分割线上下外边距：原先 20px 外边距 + 约 2px 的线，现在行本身撑高后相应扣掉
+const RULE_MARGIN: f32 = 20.0 - (RULE_ROW_HEIGHT - 2.0) / 2.0;
+
 pub(super) fn block_margins(block: &RichBlock) -> (f32, f32) {
     if block.video_src().is_some() {
         return (8.0, 10.0);
@@ -888,7 +893,8 @@ pub(super) fn block_margins(block: &RichBlock) -> (f32, f32) {
         | RichBlock::OrderedListItem { .. }
         | RichBlock::TaskListItem { .. } => (2.0, 2.0),
         RichBlock::CodeBlock { .. } | RichBlock::Table { .. } => (8.0, 10.0),
-        RichBlock::ThematicBreak { .. } => (20.0, 20.0),
+        // 行高 RULE_ROW_HEIGHT（线居中）已经占掉一部分间距，上下各少 (行高 - 2) / 2，视觉间距不变
+        RichBlock::ThematicBreak { .. } => (RULE_MARGIN, RULE_MARGIN),
         _ => (4.0, 8.0),
     }
 }
