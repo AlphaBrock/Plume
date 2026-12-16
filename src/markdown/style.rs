@@ -460,6 +460,16 @@ pub fn render_image_placeholder(
         .into_any_element()
 }
 
+/// 基线压在盒子底边的行内元素（内容贴顶、底边落在正文基线上，用于上标、脚注胶囊等）。
+///
+/// GPUI 布局会把盒子高度取整到物理像素（如 125% 缩放下 18.72px → 18.55px），而 gpui-base 要求
+/// 基线不超过量得的高度，否则整个元素被丢弃、退回成纯文字——脚注胶囊就这样变成了普通的「1」。
+/// 所以盒子比基线多留 1px：取整误差最多半个物理像素，基线永远落在盒子里，多出的 1px 只是基线下方的空白。
+fn bottom_baseline(content: impl IntoElement, baseline: Pixels) -> InlineElement {
+    let el = div().h(baseline + px(1.)).child(content);
+    InlineElement::new(el).with_baseline(baseline)
+}
+
 struct InlineAtomPlugin {
     name: &'static str,
 }
@@ -522,19 +532,17 @@ impl MarkdownPlugin for InlineAtomPlugin {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg).border_color(hover_border))
                     .child(shown);
-                let wrap = div().h(pill_h + lift).child(pill);
-                Some(InlineElement::new(wrap).with_baseline(pill_h + lift))
+                Some(bottom_baseline(pill, pill_h + lift))
             }
             SUP_NODE => {
                 // 盒子比小字高出一截、字贴顶，基线落在盒子底部：小字就被抬高
                 let lift = size * 0.34;
                 let el = div()
-                    .h(small + lift)
                     .text_size(small)
                     .line_height(small)
                     .text_color(context.text_style().color)
                     .child(text);
-                Some(InlineElement::new(el).with_baseline(small + lift))
+                Some(bottom_baseline(el, small + lift))
             }
             SUB_NODE => {
                 let el = div()
@@ -558,7 +566,7 @@ impl MarkdownPlugin for InlineAtomPlugin {
                 if spec.compact {
                     Some(InlineElement::new(el))
                 } else {
-                    Some(InlineElement::new(el).with_baseline(px(spec.height.max(20.0))))
+                    Some(bottom_baseline(el, px(spec.height.max(20.0))))
                 }
             }
             _ => {
