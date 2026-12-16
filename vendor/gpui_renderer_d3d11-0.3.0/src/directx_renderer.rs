@@ -1022,20 +1022,43 @@ impl D3D11Renderer {
     }
 
     /// Suspends GPU backing allocations while the window is minimized (`IsIconic`):
-    /// shrinks the triple-buffered swapchain and depth stencil to 1×1, evicts glyph atlas pages,
-    /// shrinks overgrown instance buffers, flushes D3D11, and calls `IDXGIDevice3::Trim()`.
+    /// shrinks the triple-buffered swapchain and depth stencil to 1×1, evicts glyph atlas pages
+    /// and image tiles, shrinks overgrown instance buffers, flushes D3D11, and calls
+    /// `IDXGIDevice3::Trim()`.
     /// Triple buffering (`BUFFER_COUNT = 3`) is preserved untouched while the window is visible.
+    /// Plume patch: drops image tiles from the atlas (see `DirectXAtlas::release_image_tiles`).
+    /// Render targets and SRVs are unbound first, as in `trim_memory`, so the immediate context
+    /// holds no hidden references to the released textures.
+    fn release_image_tiles(&mut self) {
+        let Some(devices) = self.devices.as_ref() else {
+            return;
+        };
+        unsafe {
+            devices.device_context.OMSetRenderTargets(None, None);
+            let empty_srvs: [Option<ID3D11ShaderResourceView>; 4] = [None, None, None, None];
+            devices
+                .device_context
+                .VSSetShaderResources(0, Some(&empty_srvs));
+            devices
+                .device_context
+                .PSSetShaderResources(0, Some(&empty_srvs));
+        }
+        self.atlas.release_image_tiles();
+    }
+
     pub fn suspend_for_minimize(&mut self) -> Result<bool> {
         if self.devices.is_none() {
             return Ok(false);
         }
         if self.minimized_suspended {
+            self.release_image_tiles();
             self.trim_memory(Some(0), true, true);
             return Ok(false);
         }
         if self.width > 1 || self.height > 1 {
             self.pre_minimize_size = Some((self.width, self.height));
         }
+        self.release_image_tiles();
         self.trim_memory(Some(0), true, true);
         self.try_resize(size(DevicePixels(1), DevicePixels(1)))?;
         if let Some(devices) = self.devices.as_ref() {

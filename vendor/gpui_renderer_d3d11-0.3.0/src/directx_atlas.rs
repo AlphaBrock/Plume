@@ -131,6 +131,31 @@ impl DirectXAtlas {
         true
     }
 
+    /// Plume patch: removes every image tile (`AtlasKey::Image`) and flushes so the freed
+    /// textures go back to the OS. Called when the window is minimized.
+    ///
+    /// GPUI 0.3.0 defers `Window::drop_image` for images painted in the last frame until a
+    /// later frame finishes, and a minimized window draws no frames, so images on screen at
+    /// minimize time stayed resident (about 6 MB for one 1200×675 picture). Painting looks
+    /// tiles up with `get_or_insert_with`, so the next visible frame uploads them again; the
+    /// forced redraw on restore (glyph pages are cleared at the same time) repaints every view.
+    /// Returns `true` when any tile was removed.
+    pub(crate) fn release_image_tiles(&self) -> bool {
+        let mut lock = self.state.lock();
+        let mut removed = false;
+        lock.remove_where(|key| {
+            let is_image = matches!(key, AtlasKey::Image(_));
+            removed |= is_image;
+            is_image
+        });
+        if removed {
+            unsafe {
+                lock.backend.device_context.Flush();
+            }
+        }
+        removed
+    }
+
     pub(crate) fn handle_device_lost(
         &self,
         device: &ID3D11Device,
@@ -728,6 +753,82 @@ mod tests {
             atlas.get_texture_view(icon_tile.texture_id).is_some(),
             "small icon texture remains alive"
         );
+    }
+
+    #[test]
+    fn test_release_image_tiles_frees_images_and_keeps_glyphs() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let glyph_key = AtlasKey::Glyph(gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0),
+            glyph_id: gpui::GlyphId(7),
+            font_size: gpui::px(16.0),
+            subpixel_variant: gpui::Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let glyph_tile = atlas
+            .get_or_insert_with(glyph_key, &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(16),
+                        height: DevicePixels(16),
+                    },
+                    Cow::Owned(vec![0u8; 16 * 16]),
+                )))
+            })
+            .unwrap()
+            .unwrap();
+        // One small image in a shared page and one large image in a dedicated texture.
+        let small_key = make_image_key(1);
+        let large_key = make_image_key(2);
+        let small = insert_tile(
+            &atlas,
+            small_key.clone(),
+            Size {
+                width: DevicePixels(32),
+                height: DevicePixels(32),
+            },
+        );
+        let large = insert_tile(
+            &atlas,
+            large_key.clone(),
+            Size {
+                width: DevicePixels(1200),
+                height: DevicePixels(675),
+            },
+        );
+        assert!(!atlas.take_glyphs_invalidated());
+
+        assert!(atlas.release_image_tiles());
+        assert!(atlas.get_texture_view(small.texture_id).is_none());
+        assert!(atlas.get_texture_view(large.texture_id).is_none());
+        assert!(
+            atlas.get_texture_view(glyph_tile.texture_id).is_some(),
+            "glyph pages are handled by clear_glyph_atlases, not image release"
+        );
+        assert!(
+            !atlas.take_glyphs_invalidated(),
+            "removing images must not invalidate the window glyph cache"
+        );
+
+        // Nothing left to release; a later paint simply uploads the image again.
+        assert!(!atlas.release_image_tiles());
+        let again = insert_tile(
+            &atlas,
+            large_key,
+            Size {
+                width: DevicePixels(1200),
+                height: DevicePixels(675),
+            },
+        );
+        assert!(atlas.get_texture_view(again.texture_id).is_some());
+        // GPUI's image cache may still remove a key the renderer already released.
+        atlas.remove(&small_key);
     }
 
     #[test]
