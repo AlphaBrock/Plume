@@ -188,3 +188,43 @@ pub(crate) fn windows_build_number() -> u32 {
     }
     version.dwBuildNumber
 }
+
+static UI_SCALE_SPEC: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Encoded UI scale preference:
+/// - `0`: Follow OS DPI (`1.0 × os_scale`)
+/// - `1`: Smart high-DPI adaptation (native for `<= 125%`, dampens excess above `125%`)
+/// - `70..=150`: Percentage multiplier relative to OS DPI (`pct / 100.0 × os_scale`)
+pub(crate) fn set_ui_scale_spec(spec: u32) {
+    UI_SCALE_SPEC.store(spec, std::sync::atomic::Ordering::Release);
+}
+
+fn load_ui_scale_spec() -> u32 {
+    let raw = UI_SCALE_SPEC.load(std::sync::atomic::Ordering::Acquire);
+    if raw != u32::MAX {
+        return raw;
+    }
+    let parsed = std::env::var("PLUME_UI_SCALE_SPEC")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    UI_SCALE_SPEC.store(parsed, std::sync::atomic::Ordering::Release);
+    parsed
+}
+
+pub(crate) fn effective_ui_scale(os_scale: f32) -> f32 {
+    let os = os_scale.clamp(0.75, 4.0);
+    match load_ui_scale_spec() {
+        0 => os,
+        1 => {
+            if os <= 1.25 {
+                os
+            } else {
+                (1.25 + (os - 1.25) * 0.5).clamp(0.75, 3.0)
+            }
+        }
+        pct @ 70..=150 => (os * (pct as f32 / 100.0)).clamp(0.75, 3.0),
+        _ => os,
+    }
+}

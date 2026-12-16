@@ -30,6 +30,9 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_GPUI_FORCE_UPDATE_WIN
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
 pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
+/// Plume patch: posted by Plume (`src/platform/windows.rs`) with the new UI scale spec in
+/// `wparam`. A fixed value, clear of the messages above, because the app hard-codes it.
+pub(crate) const WM_GPUI_UI_SCALE_CHANGED: u32 = WM_USER + 12;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -105,6 +108,7 @@ impl WindowsWindowInner {
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
+            WM_GPUI_UI_SCALE_CHANGED => self.handle_ui_scale_changed_msg(handle, wparam),
             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
             WM_PAINT => self.handle_paint_msg(handle),
@@ -905,7 +909,7 @@ impl WindowsWindowInner {
         let new_dpi = wparam.loword() as f32;
 
         let is_maximized = self.state.is_maximized();
-        let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
+        let new_scale_factor = effective_ui_scale(new_dpi / USER_DEFAULT_SCREEN_DPI as f32);
         self.state.scale_factor.set(new_scale_factor);
         self.state.border_offset.update(handle).log_err();
 
@@ -967,6 +971,33 @@ impl WindowsWindowInner {
             }
         }
 
+        Some(0)
+    }
+
+    fn handle_ui_scale_changed_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+        set_ui_scale_spec(wparam.0 as u32);
+        let monitor_dpi = unsafe { GetDpiForWindow(handle) } as f32;
+        let os_scale = if monitor_dpi > 0.0 {
+            monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
+        } else {
+            1.0
+        };
+        let new_scale_factor = effective_ui_scale(os_scale);
+        self.state.scale_factor.set(new_scale_factor);
+        self.state.border_offset.update(handle).log_err();
+        self.state
+            .direct_manipulation
+            .set_scale_factor(new_scale_factor);
+        let mut rect = RECT::default();
+        if unsafe { GetClientRect(handle, &mut rect) }.is_ok() {
+            let width = (rect.right - rect.left).max(1);
+            let height = (rect.bottom - rect.top).max(1);
+            let device_size = size(DevicePixels(width), DevicePixels(height));
+            self.handle_size_change(device_size, new_scale_factor, false);
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(handle), None, false);
+        }
         Some(0)
     }
 
