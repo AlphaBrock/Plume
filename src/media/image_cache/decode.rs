@@ -249,6 +249,27 @@ pub(super) fn scaled_decode_dims_max(width: u32, height: u32, max_width: u32) ->
     Some((tw, th))
 }
 
+/// 把解好的图缩到 `target`（为 `None` 时不缩）并转成 RGBA。
+///
+/// 8 位 RGB / RGBA 用 Catmull-Rom 高质量缩小（细字比 `thumbnail` 的盒式平均清楚，且不像 `resize` 那样要整张 f32 中间图）；
+/// 其他像素格式（灰度、16 位等）照旧用 `thumbnail_exact`。用 exact 保证像素宽正好等于目标宽
+/// （`thumbnail` 按高度取整后宽度可能少几像素，低于列宽会让图片固有宽度变窄）。
+fn shrink_to_rgba(dyn_img: image::DynamicImage, target: Option<(u32, u32)>) -> RgbaImage {
+    let Some((tw, th)) = target else {
+        return dyn_img.into_rgba8();
+    };
+    let (sw, sh) = (dyn_img.width(), dyn_img.height());
+    let shrunk = match &dyn_img {
+        image::DynamicImage::ImageRgb8(img) => super::resample::downscale(img.as_raw(), 3, sw, sh, tw, th),
+        image::DynamicImage::ImageRgba8(img) => super::resample::downscale(img.as_raw(), 4, sw, sh, tw, th),
+        _ => None,
+    };
+    match shrunk.and_then(|px| RgbaImage::from_raw(tw, th, px)) {
+        Some(img) => img,
+        None => dyn_img.thumbnail_exact(tw, th).into_rgba8(),
+    }
+}
+
 /// 将任意支持的图片字节流（PNG/JPEG/GIF/WebP/BMP/ICO/SVG）解码为 `CachedImage`（宽度上限 1600px，
 /// 供粘贴、导出、复制等需要清晰原图的场合）。
 pub fn decode_image_bytes(bytes: &[u8], hint: Option<&str>) -> Result<CachedImage, String> {
@@ -321,16 +342,12 @@ pub(super) fn decode_image_bytes_max(
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(192 * 1024 * 1024);
     reader.limits(limits);
-    let mut dyn_img = reader.decode().map_err(|e| e.to_string())?;
+    let dyn_img = reader.decode().map_err(|e| e.to_string())?;
     let (src_w, src_h) = (dyn_img.width(), dyn_img.height());
     // 逻辑尺寸沿用 1600px 上限的结果（与旧版布局一致），像素只解到显示需要的宽度
     let (logical_w, logical_h) = scaled_decode_dims(src_w, src_h).unwrap_or((src_w, src_h));
-    if let Some((tw, th)) = scaled_decode_dims_max(src_w, src_h, max_width) {
-        // 一次从原图缩到目标尺寸，并尽早释放全尺寸缓冲；用 exact 保证像素宽正好等于目标宽
-        // （`thumbnail` 按高度取整后宽度可能少几像素，低于列宽会让图片固有宽度变窄）
-        dyn_img = dyn_img.thumbnail_exact(tw, th);
-    }
-    let rgba_img = dyn_img.into_rgba8();
+    // 一次从原图缩到目标尺寸，并尽早释放全尺寸缓冲；像素宽正好等于目标宽
+    let rgba_img = shrink_to_rgba(dyn_img, scaled_decode_dims_max(src_w, src_h, max_width));
     let (w, h) = (rgba_img.width(), rgba_img.height());
     let render_image = rgba_vec_to_render_image(rgba_img.into_raw(), w, h)
         .ok_or_else(|| "RenderImage failed".to_string())?;
@@ -468,12 +485,9 @@ pub(super) fn decode_image_bytes_viewer(bytes: &[u8], hint: Option<&str>) -> Opt
         limits.max_image_height = Some(16_384);
         limits.max_alloc = Some(192 * 1024 * 1024);
         reader.limits(limits);
-        let mut dyn_img = reader.decode().map_err(|e| e.to_string())?;
+        let dyn_img = reader.decode().map_err(|e| e.to_string())?;
         let (src_w, src_h) = (dyn_img.width(), dyn_img.height());
-        if let Some((tw, th)) = viewer_decode_dims(src_w, src_h) {
-            dyn_img = dyn_img.thumbnail_exact(tw, th);
-        }
-        let rgba_img = dyn_img.into_rgba8();
+        let rgba_img = shrink_to_rgba(dyn_img, viewer_decode_dims(src_w, src_h));
         let (w, h) = (rgba_img.width(), rgba_img.height());
         let render_image = rgba_vec_to_render_image(rgba_img.into_raw(), w, h)
             .ok_or_else(|| "RenderImage failed".to_string())?;

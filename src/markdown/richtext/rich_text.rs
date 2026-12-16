@@ -1051,6 +1051,22 @@ fn atom_node(
                     ((h as f32).min(520.0) * z).round(),
                 )))
             });
+            // 告诉图片缓存这张图实际画多宽，按这个宽度解码，GPU 才能一比一地画、不再缩小发虚。
+            // 没写宽度时图片撑满正文列（原图更小时缓存不会放大重解）；只写了高度的宽度由宽高比决定，先不管
+            if let (Some(base_dir), Some(_), None) = (image_base_dir, ready_logical_w, board_width) {
+                let content_w = crate::media::image_cache::content_width();
+                let shown_w = match (img_width, img_height) {
+                    (Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(w))), _) => {
+                        let w = f32::from(w);
+                        Some(content_w.map_or(w, |c| w.min(c)))
+                    }
+                    (None, None) => content_w,
+                    _ => None,
+                };
+                if let Some(w) = shown_w {
+                    crate::media::image_cache::fit_display_width(url, base_dir, w);
+                }
+            }
             let mut node = ImageNode::default();
             node.url = SharedUri::from(url.clone());
             node.alt = (!alt.is_empty()).then(|| SharedString::from(alt.clone()));

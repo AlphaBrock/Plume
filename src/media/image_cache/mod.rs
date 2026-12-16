@@ -62,6 +62,48 @@ pub fn set_display_column(column_logical_width: f32, scale_factor: f32) {
     let min_w = (col.ceil() as u32).min(MAX_DECODE_WIDTH);
     let target = ((col * scale).ceil() as u32).clamp(min_w, MAX_DECODE_WIDTH);
     DISPLAY_DECODE_WIDTH.store(target, Ordering::Relaxed);
+    DISPLAY_SCALE.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+/// 当前窗口缩放（`set_display_column` 每帧更新），把逻辑显示宽换成设备像素用。
+static DISPLAY_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
+/// 正文块实际可用的内容宽度（逻辑像素，已扣掉内边距与块手柄区；0 表示未知）。
+static CONTENT_WIDTH: AtomicU32 = AtomicU32::new(0);
+
+/// 编辑区每帧调用：登记正文块实际可用的内容宽度（视口比最大列宽窄时，它比最大列宽小）。
+pub fn set_content_width(logical_width: f32) {
+    let w = if logical_width.is_finite() { logical_width.max(0.0) } else { 0.0 };
+    CONTENT_WIDTH.store(w.to_bits(), Ordering::Relaxed);
+}
+
+/// 正文块实际可用的内容宽度（逻辑像素）；还没登记时为 `None`。
+pub fn content_width() -> Option<f32> {
+    let w = f32::from_bits(CONTENT_WIDTH.load(Ordering::Relaxed));
+    (w >= 1.0).then_some(w)
+}
+
+fn display_scale() -> f32 {
+    let s = f32::from_bits(DISPLAY_SCALE.load(Ordering::Relaxed));
+    if s.is_finite() { s.max(1.0) } else { 1.0 }
+}
+
+/// 逻辑宽度在屏幕上实际占多少设备像素：与 GPUI 布局取整一致（四舍五入，正好 .5 时向零取整），
+/// 例如 150% 缩放下 773px → 1159.5 → 1159。解码宽度差一个像素，GPU 也会整张图做亚像素重采样而发虚。
+pub(crate) fn device_px(logical_width: f32) -> u32 {
+    ((logical_width * display_scale()).abs() - 0.5).ceil().max(1.0) as u32
+}
+
+/// 已按显示宽度解码好的光栅图该画多大（逻辑像素）：直接用纹理像素 ÷ 缩放，宽高都一个纹素对一个屏幕像素。
+/// 纹理还没换成这个宽度（正在后台重解）、或是 2× 光栅的 SVG 时返回 `None`，照常按算出的尺寸画。
+pub fn pixel_exact_size(img: &CachedImage, logical_width: f32) -> Option<(f32, f32)> {
+    if img.has_embedded_scene || img.width as f32 > img.logical_width + 0.5 {
+        return None;
+    }
+    if img.width.abs_diff(device_px(logical_width)) > 2 {
+        return None;
+    }
+    let scale = display_scale();
+    Some((img.width as f32 / scale, img.height as f32 / scale))
 }
 
 /// 当前界面是否为深色模式：供内嵌 Excalidraw 白板数据的 SVG 光栅化时决定是否做 Excalidraw 风格反色。
@@ -278,6 +320,9 @@ struct ImageStore {
     gpu_release_pending: Vec<String>,
     /// 缓存中是否存在至少一张仍标记为常驻 GPU 的图片（切去主页/源码模式后 O(1) 跳过重复遍历）。
     any_gpu_resident: bool,
+    /// 按实际显示宽度解码的目标像素宽（`fit_display_width` 登记）：重新加载时直接按它解码，
+    /// 也不再被「按最大列宽补解」的逻辑拉回去。值为 `(登记时的帧代际, 像素宽)`。
+    fit_widths: HashMap<String, (u64, u32)>,
 }
 
 impl ImageStore {
@@ -375,6 +420,8 @@ impl ImageStore {
         self.order.clear();
         self.order.shrink_to_fit();
         self.entries.shrink_to_fit();
+        self.fit_widths.clear();
+        self.fit_widths.shrink_to_fit();
         self.gpu_release_pending.clear();
         self.gpu_release_pending.shrink_to_fit();
         self.any_gpu_resident = false;
@@ -977,6 +1024,7 @@ pub fn upgrade_browser_svg(
 mod css_vars;
 mod decode;
 mod fetch;
+mod resample;
 
 pub(crate) use css_vars::resolve_css_vars;
 
@@ -986,7 +1034,8 @@ pub use decode::{
     rasterize_svg_bytes_for_display,
 };
 pub use fetch::{
-    ImageLookup, cached_image_has_embedded_scene, cached_image_is_full, get_cached_image,
+    ImageLookup, cached_image_has_embedded_scene, cached_image_is_full, fit_display_width,
+    get_cached_image,
     is_image_loading_or_reloading, load_image_full, load_image_original, lookup_image_or_load,
     read_source_bytes, reload_image, resolve_image_source, seed_cached_image,
 };

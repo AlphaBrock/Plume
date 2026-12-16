@@ -117,7 +117,7 @@ fn spawn_reload_with_notify(
         if !is_entry_pending(&key_owned) {
             return;
         }
-        let res = load_for_display(&norm_owned, base_owned.as_deref());
+        let res = load_for_display(&key_owned, &norm_owned, base_owned.as_deref());
         let outcome = match &res {
             Ok(_) => Ok(()),
             Err(err) => Err(err.clone()),
@@ -129,12 +129,22 @@ fn spawn_reload_with_notify(
     });
 }
 
-/// 按当前显示解码宽度加载任意来源的图片（data: / 远程 / 本地）。
+/// 这张图该解到多宽：登记过实际显示宽度（[`fit_display_width`]）就按它，否则按当前正文列最大宽。
+fn decode_width_for(key: &str) -> u32 {
+    store()
+        .lock()
+        .ok()
+        .and_then(|s| s.fit_widths.get(key).map(|&(_, w)| w))
+        .unwrap_or_else(display_decode_width)
+}
+
+/// 按显示解码宽度加载任意来源的图片（data: / 远程 / 本地）。
 fn load_for_display(
+    key: &str,
     norm: &str,
     base_dir: Option<&Path>,
 ) -> Result<(CachedImage, Option<Vec<u8>>), String> {
-    let max_w = display_decode_width();
+    let max_w = decode_width_for(key);
     if norm.starts_with("data:") {
         decode_data_uri_max(norm, max_w).map(|img| (img, None))
     } else if is_remote_uri(norm) {
@@ -367,7 +377,10 @@ pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLook
         if let Some(status) = hit {
             s.touch_entry(&key);
             // 窗口移到更高缩放的屏幕或切到宽版后，按屏幕少解了像素的图在后台按新宽度重解（期间照常显示旧图）
-            if let ImageLookup::Ready(img) = &status {
+            // 已按实际显示宽度解码的图由 `fit_display_width` 负责，这里不再按最大列宽把它拉大
+            if let ImageLookup::Ready(img) = &status
+                && !s.fit_widths.contains_key(&key)
+            {
                 let needed = display_decode_width();
                 if img.is_display_reduced() && needed > img.width + 16 {
                     let img = img.clone();
@@ -410,7 +423,7 @@ pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLook
             }
             let res = {
                 let _permit = DecodePermit::acquire();
-                decode_data_uri_max(&uri_owned, display_decode_width())
+                decode_data_uri_max(&uri_owned, decode_width_for(&key))
             };
             let mut inserted = false;
             if let Ok(mut s) = store().lock() {
@@ -434,7 +447,7 @@ pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLook
             if !is_entry_pending(&key) {
                 return;
             }
-            let res = load_for_display(&norm_owned, base_owned.as_deref());
+            let res = load_for_display(&key, &norm_owned, base_owned.as_deref());
             finish_display_load(key, res);
         });
         return ImageLookup::Loading;
@@ -446,10 +459,58 @@ pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLook
         if !is_entry_pending(&key) {
             return;
         }
-        let res = fetch_and_decode_remote(&url_owned, display_decode_width());
+        let res = fetch_and_decode_remote(&url_owned, decode_width_for(&key));
         finish_display_load(key, res);
     });
     ImageLookup::Loading
+}
+
+/// 渲染时报告这张图实际画多宽（逻辑像素）：光栅图按这个宽度 × 窗口缩放重新解码，让 GPU 一个纹素对一个屏幕像素地画。
+///
+/// 以前统一按「正文列最大宽 × 缩放」解码，视口比最大列窄、HTML 卡片有内边距、表格或写了 `width` 的图，
+/// 纹理都比实际显示宽，再由 GPU 双线性缩小，细字会发虚、起锯齿。按实际宽度解码既更清晰，也只存屏幕上用得到的像素。
+///
+/// - 同一帧里同一张图画在几处时取最大宽度；
+/// - 不超过原图（1600px 上限下的逻辑宽）：原图本来就小的不放大重解；
+/// - SVG（按 2× 光栅）与内嵌白板场景的图不处理；
+/// - 正在加载或重解时不重复派发，后台解完后照常显示旧图，不闪占位。
+pub fn fit_display_width(raw_uri: &str, base_dir: Option<&Path>, logical_width: f32) {
+    if !logical_width.is_finite() || logical_width < 1.0 {
+        return;
+    }
+    let norm = normalize_uri(raw_uri);
+    if norm.is_empty() {
+        return;
+    }
+    let key = cache_key_for(&norm, base_dir);
+    let want = super::device_px(logical_width);
+    let Ok(mut s) = store().lock() else {
+        return;
+    };
+    let Some(CacheEntry::Ready(img)) = s.entries.get(&key).map(|st| &st.entry) else {
+        return;
+    };
+    let img = img.clone();
+    // 像素比逻辑尺寸多的是 2× 光栅的 SVG，与内嵌白板场景的图一样不按显示宽重解
+    if img.has_embedded_scene || img.width as f32 > img.logical_width + 0.5 {
+        return;
+    }
+    let source_w = (img.logical_width.round() as u32).clamp(1, MAX_DECODE_WIDTH);
+    let mut target = want.clamp(1, source_w);
+    let frame = s.render_gen;
+    if let Some(&(prev_gen, prev_w)) = s.fit_widths.get(&key)
+        && prev_gen == frame
+    {
+        target = target.max(prev_w);
+    }
+    s.fit_widths.insert(key.clone(), (frame, target));
+    // 差一两个像素看不出来，也免得窗口缩放时反复重解
+    if img.width.abs_diff(target) <= 2 {
+        return;
+    }
+    s.insert(key.clone(), CacheEntry::Reloading(img));
+    drop(s);
+    spawn_reload(key, norm, base_dir.map(Path::to_path_buf));
 }
 
 fn is_entry_pending(key: &str) -> bool {

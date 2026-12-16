@@ -165,6 +165,10 @@ impl MarkdownWorkspace {
             Some(s) => (s.canvas_w, s.canvas_h),
             None => (f32::from(viewport.size.width), f32::from(viewport.size.height)),
         };
+        // 正文块实际可用宽度：图片按它解码，视口比最大列宽窄时不会多解用不到的像素
+        image_cache::set_content_width(
+            (if view_w > 1.0 { view_w.min(col_max_w_f32) } else { col_max_w_f32 }) - chrome_w,
+        );
         let effective_view_h = if view_h > 1.0 {
             view_h
         } else {

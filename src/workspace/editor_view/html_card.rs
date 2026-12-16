@@ -1303,6 +1303,9 @@ impl MarkdownWorkspace {
                     cached.logical_height,
                     max_w,
                 );
+                // 按实际显示宽度解码，GPU 一比一地画（`width="100%"` 的大图以前按最大列宽解码再缩小，细字发虚）
+                image_cache::fit_display_width(&url, hctx.base_dir, dw);
+                let (dw, dh) = image_cache::pixel_exact_size(&cached, dw).unwrap_or((dw, dh));
                 let mut el = img(ImageSource::Render(cached.render_image.clone()))
                     .flex_none()
                     .w(px(dw))
