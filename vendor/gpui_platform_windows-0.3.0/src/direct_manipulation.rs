@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui::*;
@@ -18,6 +19,11 @@ use crate::*;
 /// visual output.
 const DEFAULT_VIEWPORT_SIZE: i32 = 1000;
 
+/// How long after a touchpad contact frames keep coming even if Direct Manipulation hasn't
+/// reported a running gesture yet: it only reports status changes when it is updated, once a
+/// frame.
+const CONTACT_FRAME_GRACE: Duration = Duration::from_millis(300);
+
 pub(crate) struct DirectManipulationHandler {
     manager: IDirectManipulationManager,
     update_manager: IDirectManipulationUpdateManager,
@@ -26,6 +32,10 @@ pub(crate) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    /// Whether the viewport is running a gesture or its inertia.
+    gesture_active: Rc<Cell<bool>>,
+    /// When the last touchpad contact started.
+    contact_at: Cell<Option<Instant>>,
 }
 
 impl DirectManipulationHandler {
@@ -65,12 +75,14 @@ impl DirectManipulationHandler {
 
             let scale_factor = Rc::new(Cell::new(scale_factor));
             let pending_events = Rc::new(RefCell::new(Vec::new()));
+            let gesture_active = Rc::new(Cell::new(false));
 
             let event_handler: IDirectManipulationViewportEventHandler =
                 DirectManipulationEventHandler::new(
                     window,
                     Rc::clone(&scale_factor),
                     Rc::clone(&pending_events),
+                    Rc::clone(&gesture_active),
                 )
                 .into();
 
@@ -86,6 +98,8 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
+                gesture_active,
+                contact_at: Cell::new(None),
             })
         }
     }
@@ -101,8 +115,19 @@ impl DirectManipulationHandler {
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
                 self.viewport.SetContact(pointer_id).log_err();
+                self.contact_at.set(Some(Instant::now()));
             }
         }
+    }
+
+    /// Whether Direct Manipulation needs updating every frame: a touchpad
+    /// gesture or its inertia is running, or a contact has just started.
+    pub fn needs_frames(&self) -> bool {
+        self.gesture_active.get()
+            || self
+                .contact_at
+                .get()
+                .is_some_and(|at| at.elapsed() < CONTACT_FRAME_GRACE)
     }
 
     pub fn update(&self) {
@@ -143,6 +168,7 @@ struct DirectManipulationEventHandler {
     last_y_offset: Cell<f32>,
     scroll_phase: Cell<TouchPhase>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    gesture_active: Rc<Cell<bool>>,
 }
 
 impl DirectManipulationEventHandler {
@@ -150,6 +176,7 @@ impl DirectManipulationEventHandler {
         window: HWND,
         scale_factor: Rc<Cell<f32>>,
         pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+        gesture_active: Rc<Cell<bool>>,
     ) -> Self {
         Self {
             window,
@@ -160,6 +187,7 @@ impl DirectManipulationEventHandler {
             last_y_offset: Cell::new(0.0),
             scroll_phase: Cell::new(TouchPhase::Started),
             pending_events,
+            gesture_active,
         }
     }
 
@@ -214,6 +242,9 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
         if current == previous {
             return Ok(());
         }
+        self.gesture_active.set(
+            current == DIRECTMANIPULATION_RUNNING || current == DIRECTMANIPULATION_INERTIA,
+        );
 
         // A new gesture interrupted inertia, so end the old sequence.
         if current == DIRECTMANIPULATION_RUNNING && previous == DIRECTMANIPULATION_INERTIA {

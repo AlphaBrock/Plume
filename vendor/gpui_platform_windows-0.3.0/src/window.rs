@@ -58,6 +58,9 @@ pub struct WindowsWindowState {
 
     pub callbacks: Callbacks,
     pub frame_signal: Arc<PlatformFrameSignal>,
+    /// Set to ask the vsync thread for a frame (see [`request_vsync_frame`]); shared with the
+    /// platform's `TrackedWindow`.
+    pub frame_requested: Arc<AtomicBool>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
@@ -177,6 +180,7 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            frame_requested: Arc::new(AtomicBool::new(false)),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -1064,6 +1068,14 @@ impl PlatformWindow for WindowsWindow {
             .callbacks
             .appearance_changed
             .set(Some(callback));
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        Some(frame_waker(&self.state.frame_requested))
+    }
+
+    fn schedule_frame(&self) {
+        request_vsync_frame(&self.state.frame_requested);
     }
 
     fn draw(&self, scene: &Scene) {
