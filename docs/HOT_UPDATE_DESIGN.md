@@ -1,6 +1,6 @@
 # Plume 热更新架构调研与设计方案
 
-> 版本基线：Plume v0.3.1+（Rust 2024 + GPUI 0.3 / gpui-kit 0.12，目标平台 Windows 10/11 及 Windows Server 2016+）
+> 版本基线：Plume v0.3.1+（Rust 2024 + GPUI 0.3 / gpui-kit 0.12，目标平台 Windows 10/11 及 Windows Server 2016+）；升级到 gpui-kit 1.0 后后端换成官方 GPUI 0.3.0，交接协议是 Plume 自己的 serde 结构，不随之变化，但跨版本热更新需实测
 >
 > 当前决策：**先落地 方案 A（状态无损无缝热切换 / Live Handoff）**，并在架构层面预留向 **方案 C（混合分层热更新：资源层进程内零重启热加载 + 核心层方案 A）** 平滑演进的边界。
 

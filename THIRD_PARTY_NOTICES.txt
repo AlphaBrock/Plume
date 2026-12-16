@@ -6,8 +6,11 @@ This application includes components from the following open-source projects:
    License: Apache-2.0
    Source: https://github.com/longbridge/gpui-kit
 
-2. gpui-pre / gpui-pre-windows (patched for Windows Server 2016 compatibility)
-   License: Apache-2.0
+2. GPUI: gpui / gpui_platform / gpui_platform_windows / gpui_renderer_d3d11
+   (gpui_platform_windows and gpui_renderer_d3d11 0.3.0 vendored in vendor/ and patched
+   for Windows Server 2016 compatibility, GPU memory reclaim, on-demand frames and UI scale)
+   License: Apache-2.0 (full text: vendor/gpui_platform_windows-0.3.0/LICENSE-APACHE)
+   Source: https://github.com/zed-industries/gpui
 
 3. syntect / two-face (via gpui-kit syntect feature)
    License: MIT OR Apache-2.0
