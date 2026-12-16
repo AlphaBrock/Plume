@@ -9,6 +9,8 @@
 > Latest A/B rerun on the same desktop with extended metrics (typing latency, frame time, idle wakeups, minimized, recovery after closing tabs): see [Part 4: 2026-12-14 rerun (desktop A/B)](#part-4-2026-12-14-rerun-desktop-ab-extended-metrics).
 >
 > Rerun after fixing the idle wakeups and interaction CPU found in Part 4: see [Part 5: 2026-12-15 rerun](#part-5-2026-12-15-rerun-demand-driven-frames-and-caret-snap-on-typing).
+>
+> Same-machine A/B of the gpui-kit 1.0 upgrade (official GPUI 0.3.0 backend) before merging: see [Part 6: 2026-12-17 rerun](#part-6-2026-12-17-rerun-gpui-kit-10-upgrade-ab-uma-laptop). No performance regression.
 
 This report has two parts:
 
@@ -478,6 +480,156 @@ Typing latency is longer after the fix. Several rounds of investigation point no
 3. **Needs manual checking:** touchpad scrolling, inertia and pinch zoom (DirectManipulation requests frames during gestures and inertia), and a window that is fully covered and then uncovered; automated tests cannot simulate these. Typing while minimized and seeing the text after restoring, and correct layout after resizing, were both verified.
 4. **Scrolling and tab-switching CPU are still above the 12-08 baseline.** In Part 4 the baseline build used 15–18% while scrolling and 8–23% while switching tabs; after this fix they are 21–28% and 32–34%. Nothing in this part targeted tab switching, and its extra cost has not been traced yet.
 5. **Memory growth while typing in very large documents** (Part 4, issue 4) is out of scope here and unchanged.
+
+## Part 6: 2026-12-17 rerun: gpui-kit 1.0 upgrade A/B (UMA laptop)
+
+> Date: 2026-12-17 · `main@87bb234` (v0.5.2, gpui-kit 0.12 / gpui-pre 0.3.15) against the upgrade branch `claude/gpui-kit-1-0-d90d92@ed7a142` (gpui-kit 1.0 / official GPUI 0.3.0 + vendored patches P1–P11) · Release build (`Thin LTO`) · 1 warm-up + 5 runs per scenario, alternating builds; the 3 scenarios whose result was unclear were rerun with 1 warm-up + 8 runs · Full data: [`benchmark-results-2026-12-17-gpui-kit-1.0-full.json`](benchmark-results-2026-12-17-gpui-kit-1.0-full.json)
+>
+> Hardware: Surface Laptop 5, 12th Gen Intel Core i7-1255U (10C/12T) / 15.8 GB RAM / Intel Iris Xe (UMA shared memory) / internal display 2496 × 1664 @ **59 Hz**, 150% scaling · Windows 11 Home (Build 26300) · on AC power, Balanced power plan · same machine as Part 3
+
+The upgrade branch replaces the GPUI backend `gpui-pre 0.3.15` with the official `gpui 0.3.0` and ports Plume's Windows patches into `vendor/gpui_platform_windows-0.3.0` and `vendor/gpui_renderer_d3d11-0.3.0` (patch list in section 2 of [`GPUI_KIT_1.0_UPGRADE_PLAN.md`](GPUI_KIT_1.0_UPGRADE_PLAN.md)). Before merging, this round ran both builds on one machine, alternating run by run, across every scenario, to decide whether anything regressed.
+
+**Verdict: no performance regression.** Across all 7 scenarios and 50-odd metrics, the upgrade branch is not worse on any metric beyond run-to-run noise. Memory and GPU memory while minimized are clearly lower, and the branch does not have main's growth of about 3 MB per minimize/restore cycle.
+
+- **Demand-driven frames (P6) preserved:** both builds draw the same number of frames when idle in the foreground (0 or about 1.8 fps depending on the scenario) and when minimized (0 in every scenario); idle wakeups and idle / minimized CPU are within noise.
+- **Startup (P10) preserved:** window shown and first frame match main in every scenario (the ~100 ms regression measured before the fix in the plan's §5.1 A/B is gone).
+- **Minimized reclaim (P5 / P11) better:** private memory while minimized is 4–6 MB lower in every scenario with a document open; GPU shared memory while minimized drops from 16.9 to **12.8 MB** in the rich-media and multi-file scenarios.
+- **Interaction:** typing latency, scroll frame time, tab-switch latency and interaction CPU are all within noise; scroll frame time P95 is slightly lower almost everywhere.
+- **Micro-benchmarks:** all 14 items within noise (they measure Plume's own parsing and scanning code, which the GPUI upgrade does not touch).
+
+### Method
+
+- **Builds:** both built on this machine with `cargo build --release`. main was checked out at `87bb234` in a temporary `git worktree`, built there and copied to `Plume-main.exe`; after building, the strings in each exe were checked to confirm the linked backend (main has only `gpui-pre`, the branch only the official `gpui_platform_windows`).
+- **End-to-end:** `scripts/benchmark.ps1` (identical to main's, unmodified). Pass 1 ran all 7 scenarios with 1 warm-up + 5 runs each; pass 2 reran the 3 scenarios where the difference in pass 1 was about as large as the run-to-run spread (single small, single large, multi small) with 1 warm-up + 8 runs.
+  ```powershell
+  pwsh -File scripts/benchmark.ps1 -Exe Plume-main.exe,Plume.exe -Label main,gpui-kit-1.0 -Runs 5 -IdleSeconds 20 -MinimizedSeconds 15
+  pwsh -File scripts/benchmark.ps1 -Exe Plume-main.exe,Plume.exe -Label main,gpui-kit-1.0 -Runs 8 -IdleSeconds 20 -MinimizedSeconds 15 -Only single-small,single-large,multi-small
+  ```
+- **Extra probes (things the script does not cover):** GPU shared memory while minimized (the script samples GPU memory only in the foreground), memory across repeated minimize/restore cycles, the time of the private-memory peak in the rich-media document sampled every 5–10 ms, and per-frame milestones while loading many files. Each probe's method is in the `Method` field of its JSON section.
+- **Noise rule:** tables show medians; **bold** means the per-run min–max ranges of the two builds do not overlap (a difference beyond noise). Everything else is within the run-to-run spread.
+- **Environment:** the user's other programs (chat client, cloud sync and so on) were left running. The script's ambient-load reading was about 12–27% of the machine in pass 1 and 5–20% in pass 2, affecting both builds equally.
+- **Script caveat:** `MinWsMB` in `results.json` is the working set while minimized: the foreground-idle "minimum working set" is written to the same key and overwritten by the minimized phase. The `minWS` in the per-run console line is the same value.
+
+### Load
+
+| Scenario | Window shown | First frame | Docs ready | Load CPU time |
+| :--- | ---: | ---: | ---: | ---: |
+| Empty start | 161 → 157 ms | 218 → 214 ms | 218 → 214 ms | 250 → 219 ms |
+| Single · small (10 KB) | 263 → 263 ms | 366 → 374 ms | 366 → 374 ms | 406 → 406 ms |
+| Single · large (1 MB) | 247 → 155 ms | 282 → 204 ms | 576 → 556 ms | 2,781 → 3,188 ms |
+| Single · huge (5 MB) | 171 → 183 ms | 209 → 220 ms | 1,720 → 1,748 ms | 16,609 → 16,547 ms |
+| Single · rich media | 156 → 157 ms | 322 → 320 ms | 322 → 320 ms | 484 → 484 ms |
+| Multi · small (20 × 10 KB) | 185 → 156 ms | 357 → 334 ms | 800 → 830 ms | 1,031 → 984 ms |
+| Multi · large (10 × 1 MB) | **231 → 154 ms** | **250 → 205 ms** | 3,468 → 3,318 ms | 8,969 → 8,625 ms |
+| *Pass 2 (8 runs)* | | | | |
+| Single · small (10 KB) | 157 → 166 ms | 310 → 318 ms | 310 → 318 ms | 390 → 359 ms |
+| Single · large (1 MB) | 164 → 174 ms | 211 → 206 ms | 537 → 559 ms | 3,375 → 3,203 ms |
+| Multi · small (20 × 10 KB) | 161 → 206 ms | 341 → 365 ms | 834 → 881 ms | 954 → 992 ms |
+
+- The window-shown and first-frame differences change direction between the passes (single large window shown 247 → 155 vs 164 → 174, load CPU +15% vs −5%): run-to-run noise.
+- **Multi · small docs-ready was a little slower in both passes (+30 ms, +47 ms). Investigated: not a regression.** Over the 13 pairs from both passes the median is 822 → 854 ms (+4%). Keeping the full milestone log of 10 more launch pairs shows that the 20 files are put into tabs in batches as their background parses finish, one batch per frame. **The cost per batch is the same on both builds (about 30 ms)** and the per-frame cost during loading is P50 16.4 → 16.0 ms. The total depends on how many batches the 20 files arrive in (7 to 19, on both builds), and runs with many batches also have slower frames (about 17 ms against 6–8 ms with few batches). That distribution is the same on both sides (slow runs: main 6 of 10, branch 7 of 10); the median gap comes from which build drew more slow runs, not from slower rendering.
+
+### Idle and minimized
+
+| Scenario | Idle CPU | Idle fps | Idle wakeups (/s) | Minimized CPU | Minimized fps | Minimized wakeups (/s) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty start | 0.15 → 0.23% | 0 → 0 | 49 → 48 | 0.21 → 0.21% | 0 → 0 | 66 → 66 |
+| Single · small (10 KB) | 0.16 → 0.08% | 0 → 0 | 49 → 50 | 0.21 → 0.31% | 0 → 0 | 70 → 63 |
+| Single · large (1 MB) | 0.93 → 0.78% | 1.8 → 1.8 | 103 → 102 | 0.31 → 0.21% | 0 → 0 | 69 → 64 |
+| Single · huge (5 MB) | 1.40 → 1.17% | 1.8 → 1.8 | 95 → 95 | 0.21 → 0.10% | 0 → 0 | 62 → 58 |
+| Single · rich media | 0.16 → 0.08% | 0 → 0 | 45 → 48 | 0.10 → 0.21% | 0 → 0 | 68 → 64 |
+| Multi · small (20 × 10 KB) | 1.24 → 1.24% | 1.8 → 1.8 | 96 → 95 | 0.31 → 0.21% | 0 → 0 | 65 → 58 |
+| Multi · large (10 × 1 MB) | 1.01 → 1.01% | 1.8 → 1.8 | 93 → 92 | 0.21 → 0.10% | 0 → 0 | 63 → 65 |
+
+The idle 1.8 fps is the editor caret blinking (Part 3 changed the idle blink to a plain toggle at about 1.9 fps); both builds match in every scenario.
+
+### Interaction: typing, scrolling, switching tabs
+
+| Scenario | Typing CPU | Typing latency P50 / P95 / P99 (pooled) | Scroll CPU | Scroll frame time P95 | Tab-switch latency P50 | Tab-switch CPU |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Single · small (10 KB) | 3.8 → 4.2% | 3.3 / 5.3 / 6.2 → 3.0 / 5.1 / 13.1 ms | 22.4 → 21.3% | 4.79 → 4.56 ms | — | — |
+| Single · large (1 MB) | 6.4 → 6.6% | 4.9 / 7.5 / 8.7 → 5.1 / 7.6 / 13.7 ms | 17.9 → 17.6% | 3.23 → 3.11 ms | — | — |
+| Single · huge (5 MB) | 16.6 → 17.1% | 16.5 / 19.9 / 32.8 → 16.7 / 19.6 / 33.0 ms | 25.6 → 25.6% | 4.83 → 4.69 ms | — | — |
+| Single · rich media | 4.5 → 4.5% | 3.6 / 4.9 / 5.8 → 3.5 / 5.2 / 6.0 ms | 25.3 → 22.9% | 4.31 → 4.34 ms | — | — |
+| Multi · small (20 × 10 KB) | — | — | 28.4 → 25.7% | 6.53 → 5.89 ms | 15.8 → 15.7 ms | 33.4 → 31.8% |
+| Multi · large (10 × 1 MB) | — | — | 21.6 → 20.2% | 4.04 → 3.71 ms | 22.4 → 21.7 ms | 45.3 → 44.9% |
+| *Pass 2 (8 runs)* | | | | | | |
+| Single · small (10 KB) | 5.6 → 5.3% | 4.6 / 7.6 / 8.6 → 4.1 / 7.0 / 7.8 ms | 26.5 → 25.0% | 6.76 → 6.15 ms | — | — |
+| Single · large (1 MB) | 8.0 → 7.7% | 6.7 / 10.4 / 11.9 → 6.5 / 10.1 / 11.4 ms | 21.8 → 20.5% | 4.46 → 4.38 ms | — | — |
+| Multi · small (20 × 10 KB) | — | — | 30.6 → 28.3% | 7.46 → 7.12 ms | 15.0 → 17.1 ms | 35.1 → 34.7% |
+
+- **The higher typing P99 in pass 1 comes from single disturbed runs:** in single small and single large, one branch run each reached a typing P95 of 13 ms (the same single-large run was also abnormal while idle: 4 fps and 4 MB more private memory, so something else was active on the machine); main also had one run with a 17.7 ms maximum. Pass 2, with 8 runs each, did not reproduce it, and the branch's P50 / P95 / P99 are slightly below main's.
+- **Tab-switch P50** went 15.8 → 15.7 in pass 1 and 15.0 → 17.1 ms in pass 2, in opposite directions; P95 was level or slightly lower in both passes (25.1 → 24.0, 24.1 → 23.9 ms): noise.
+- Typing latency in pass 2 is about 1.5 ms higher than pass 1 on both builds. Ambient load was lower in pass 2, so the CPU most likely dropped into deeper low-power states between keystrokes (analyzed in Part 5, [Typing latency](#typing-latency-a-power-versus-latency-trade-off)); it affects both builds the same way.
+- Scroll frame rate is the same on both builds (45–53 fps for wheel input at 50 ticks per second), and no frame exceeded 16.7 ms.
+
+### Memory and GPU memory
+
+| Scenario | Steady private | GPU shared | Private while minimized | Peak private | Private after closing all tabs |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Empty start | **60.6 → 60.8 MB** | 45.0 → 45.0 MB | 59.3 → 59.5 MB | 82.9 → 83.0 MB | — |
+| Single · small (10 KB) | 88.3 → 88.1 MB | 61.5 → 61.1 MB | **76.5 → 72.3 MB** | 113.7 → 113.3 MB | — |
+| Single · large (1 MB) | 105.0 → 104.8 MB | 61.1 → 61.1 MB | 94.9 → 90.8 MB | 180.1 → 179.1 MB | — |
+| Single · huge (5 MB) | 147.3 → 147.2 MB | 61.1 → 61.1 MB | **152.4 → 148.3 MB** | 204.5 → 204.2 MB | — |
+| Single · rich media | 105.7 → 105.6 MB | 69.7 → 69.7 MB | **90.9 → 85.9 MB** | **147.3 → 150.7 MB** | — |
+| Multi · small (20 × 10 KB) | 95.7 → 95.5 MB | 61.5 → 61.4 MB | **81.7 → 77.5 MB** | 141.9 → 141.1 MB | **88.4 → 87.8 MB** |
+| Multi · large (10 × 1 MB) | 126.9 → 127.1 MB | 61.1 → 61.1 MB | **95.0 → 89.2 MB** | 308.6 → 307.7 MB | **88.6 → 84.4 MB** |
+
+GPU shared memory while minimized (extra probe: minimize 3 s after loading, sample 8 s later; 1 warm-up + 5 alternating runs, medians):
+
+| Scenario | Foreground private / GPU shared | Minimized private / GPU shared | 3 s after restore private / GPU shared |
+| :--- | ---: | ---: | ---: |
+| Empty start | 72.5 / 45.0 → 72.6 / 45.0 MB | 59.5 / 12.2 → 59.6 / 12.2 MB | 72.8 / 35.8 → 72.9 / 35.8 MB |
+| Single · rich media | 130.4 / 69.7 → 129.8 / 69.8 MB | 84.0 / 16.9 → **79.4 / 12.8 MB** | 128.0 / 72.4 → 127.6 / 70.0 MB |
+| Multi · large (10 × 1 MB) | 152.5 / 61.2 → 152.5 / 61.2 MB | 95.9 / 16.8 → **91.2 / 12.7 MB** | 116.0 / 61.3 → 112.0 / 57.5 MB |
+
+- **Empty-start steady private +0.2 MB** (60.6 → 60.8; each build barely varies over its 5 runs, so the ranges do not overlap): negligible. Disk reads during load are also 0.1 MB higher (for example 0.3 → 0.4 MB); the branch's exe is about 1.4 MB larger, which is probably what the extra reads are. Also negligible.
+- **The +3.4 MB rich-media peak private is a one-time cost of P11, not a regression; main is the one that keeps growing:**
+  - Sampling private memory every 5–10 ms shows the same load peak on both builds (146–147 MB, about 550 ms after start) and the same scroll peak (about 128.5 MB). The difference appears on minimize → restore: P11 drops image textures when the window is minimized, so restoring re-uploads the images on screen. The peak right after restore is 143.3 → 147.0 MB, and 3 s later 131.0 → 134.5 MB. The script reads "peak private" after its minimize → restore step, so it records this.
+  - Minimizing and restoring 8 times in a row (rich-media document, scrolled to the end first): **main grows by about 3 MB each cycle**, private after restore climbing from 130.8 to 151–155 MB and GPU shared memory ending at 83 MB. **The branch stops growing after the first cycle**, staying at 134–135.5 MB after restore with 61 MB of GPU shared memory. From the second minimize on, main is already higher, and the gap widens with every cycle.
+
+  | Nth minimize → restore (private 4 s after restore) | 1 | 2 | 4 | 8 | Final GPU shared |
+  | :--- | ---: | ---: | ---: | ---: | ---: |
+  | main (two runs) | 130.8 / 130.8 | 134.3 / 134.8 | 140.4 / 140.4 | 151.1 / 155.5 | 83.2 / 83.3 MB |
+  | branch (two runs) | 133.4 / 134.2 | 134.4 / 134.9 | 134.5 / 135.1 | 134.5 / 134.9 | 60.6 / 61.1 MB |
+
+### In-process micro-benchmarks (2026-12-17, `i7-1255U`)
+
+`cargo test --release perf_benchmark_suite -- --ignored --nocapture`, 5 runs per build, alternating; the table shows the median of the 5 P50s [min–max]:
+
+| Scenario | main | branch | Difference |
+| :--- | ---: | ---: | ---: |
+| Directory tree scan (500 md / 50 dirs + 300 noise) | 4.16 ms [3.61–4.40] | 4.43 ms [3.58–4.97] | +6.5% (noise) |
+| Directory tree scan (3,000 md / 150 dirs + 1,000 noise) | 13.99 ms [12.24–14.53] | 14.46 ms [13.81–14.59] | +3.4% (noise) |
+| Home summary scan (200 docs / 30 subdirs / 12 recent) | 15.84 ms [13.35–18.52] | 15.53 ms [15.01–17.24] | −2.0% |
+| 200-tab cold restore (1 active + 199 placeholders) | 6.03 ms [5.31–6.28] | 5.92 ms [5.00–6.69] | −1.8% |
+| 200 tabs opened one by one and kept resident | 3.09 ms [2.88–3.15] | 2.99 ms [2.89–3.14] | −3.2% |
+| 200-tab external change probe | 4.30 ms [4.05–5.35] | 4.21 ms [4.13–5.48] | −2.1% |
+| 100 KB document parse (960 blocks) | 16.22 ms [14.83–16.54] | 15.28 ms [14.57–17.39] | −5.8% |
+| 100 KB single keystroke + virtual viewport build | 0.07 ms | 0.07 ms | 0 |
+| 500 KB document parse (4,744 blocks) | 93.81 ms [86.14–96.56] | 92.96 ms [91.60–96.04] | −0.9% |
+| 500 KB single keystroke + virtual viewport build | 0.25 ms | 0.26 ms | +4.0% (noise) |
+| 1 MB document parse (9,551 blocks) | 170.13 ms [164.25–172.12] | 167.01 ms [166.35–171.54] | −1.8% |
+| 1 MB single keystroke + virtual viewport build | 0.52 ms | 0.50 ms | −3.8% |
+| ```` ``` ```` 58-language fuzzy filter | < 0.01 ms | < 0.01 ms | — |
+| 59 language SVG icons rasterized (cold) | 5.35 ms | 4.84 ms | −9.5% (noise) |
+| Test process peak working set | 120.7 MB | 115.6 MB | −4.2% (noise) |
+
+All 14 items are within noise: every item's ranges overlap.
+
+### Against earlier data
+
+This is the same laptop as Part 3 (2026-12-14, v0.5.0). The numbers are only a sanity check, since main has since gained demand-driven frames and other changes:
+
+- Empty-start first frame was 199 ms on 12-14 against 214–218 ms for both builds now, and 1 MB docs ready 433 ms against 537–576 ms. The two builds agree in this round; the gap comes from code versions and conditions, not from the upgrade.
+- Foreground idle CPU was 0.94–2.5% on 12-14 against 0.1–1.4% now: Part 5's demand-driven frames, kept by both builds.
+- The two regressions measured before the fixes in the same-machine A/B of [the upgrade plan, §5.1](GPUI_KIT_1.0_UPGRADE_PLAN.md): single small / rich media first frame +96 ms and +97 ms, now +8 ms and −3 ms (noise); rich-media private while minimized 93.4 → 101.0 MB, now 90.9 → 85.9 MB. Both the P10 and P11 fixes are effective.
+
+### Still to verify on real hardware
+
+- **Frame pacing on 120 Hz and faster displays:** this machine runs at 59 Hz, so it cannot show the animation frame cap (at least 7.5 ms between two frames of one window) or typing latency and scroll frame rate on a high-refresh display. Run the same A/B on the 180 Hz desktop used in Parts 4 and 5 and compare against [`benchmark-results-2026-12-15-desktop-frame-pacing.json`](benchmark-results-2026-12-15-desktop-frame-pacing.json).
+- **Dedicated GPU memory release:** this machine has integrated graphics, so only GPU shared memory is visible; whether dedicated VRAM drops the same way when minimized needs measuring on a discrete GPU.
+- **Touchpad inertial scrolling (P7):** the script only posts wheel messages and cannot exercise DirectManipulation gestures.
 
 ## Reproduce
 
