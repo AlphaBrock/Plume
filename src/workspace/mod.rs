@@ -383,6 +383,10 @@ pub struct MarkdownWorkspace {
     whiteboard_editor: Option<ops::whiteboard_ops::ActiveWhiteboard>,
     /// 刚收尾、正在淡出的白板编辑层
     whiteboard_leaving: Option<ops::whiteboard_ops::LeavingWhiteboard>,
+    /// 从白板跳去设置中心下载手写体时记下的来处，设置页凭它显示「返回白板」
+    whiteboard_return: Option<ops::whiteboard_ops::WhiteboardReturn>,
+    /// 最近一次白板写回落到的 `(标签, 块)`：收尾时据此知道新建的白板写进了哪一块
+    whiteboard_last_write: Option<(u64, u64)>,
     /// 远程图床/磁盘白板异步拉取期间的即时加载过渡层
     whiteboard_loading: Option<ops::whiteboard_ops::LoadingWhiteboard>,
     whiteboard_loading_gen: u64,

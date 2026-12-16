@@ -908,10 +908,21 @@ impl MarkdownWorkspace {
         } else {
             locale.text("settings_wb_hand_font_download").to_string()
         };
+        // 从白板跳过来的：装好字体后主按钮就是「返回白板」，没装也能随时回去
+        let wb_return = self.whiteboard_return.is_some().then(|| {
+            let btn = action_button("set-wb-font-return")
+                .icon(Icon::default().path("icons/arrow-left.svg"))
+                .label(locale.text("settings_wb_return"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.return_to_whiteboard(window, cx);
+                }));
+            if wb_installed { btn.primary() } else { btn.outline() }
+        });
         let wb_font_controls: AnyElement = if wb_installed {
             h_flex()
                 .items_center()
                 .gap(px(8.))
+                .children(wb_return)
                 .child(
                     action_button("set-wb-font-open-dir")
                         .outline()
@@ -992,6 +1003,7 @@ impl MarkdownWorkspace {
                     )
                 })
                 .when(!wb_downloading, |row| row.child(import_btn))
+                .children(wb_return)
                 .into_any_element()
         };
         let wb_storage_desc = if self.is_picgo_upload_enabled() {
@@ -1088,9 +1100,7 @@ impl MarkdownWorkspace {
                         crate::media::whiteboard_engine::clear_memory_caches();
                         this.last_whiteboard_preview.borrow_mut().clear();
                         window.push_notification(
-                            Notification::success(
-                                Self::locale(cx).text("settings_wb_hand_font_installed_notice"),
-                            ),
+                            Notification::success(this.wb_font_installed_notice(cx)),
                             cx,
                         );
                     }
@@ -1107,6 +1117,16 @@ impl MarkdownWorkspace {
             });
         })
         .detach();
+    }
+
+    /// 字体装好的提示：从白板过来的顺带告诉用户可以点按钮回去
+    fn wb_font_installed_notice(&self, cx: &Context<Self>) -> String {
+        let locale = Self::locale(cx);
+        if self.whiteboard_return.is_some() {
+            locale.text("settings_wb_hand_font_installed_return_notice").to_string()
+        } else {
+            locale.text("settings_wb_hand_font_installed_notice").to_string()
+        }
     }
 
     fn import_local_whiteboard_hand_font(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1137,9 +1157,7 @@ impl MarkdownWorkspace {
                         crate::media::whiteboard_engine::clear_memory_caches();
                         this.last_whiteboard_preview.borrow_mut().clear();
                         window.push_notification(
-                            Notification::success(
-                                Self::locale(cx).text("settings_wb_hand_font_installed_notice"),
-                            ),
+                            Notification::success(this.wb_font_installed_notice(cx)),
                             cx,
                         );
                     }

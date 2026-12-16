@@ -485,6 +485,7 @@ impl MarkdownWorkspace {
         self.show_home = open;
         if !open {
             self.home.leave_home();
+            self.whiteboard_return = None;
         }
         if open {
             self.memory.note_entered_home();
@@ -509,6 +510,8 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.close_whiteboard_editor_if_open(window, cx);
+        // 从白板过来的路径在这之后重新记下；别的入口打开设置不显示「返回白板」
+        self.whiteboard_return = None;
         self.cancel_pending_doc_open();
         self.close_transient_overlays();
         self.cancel_smooth_scroll();
@@ -530,6 +533,7 @@ impl MarkdownWorkspace {
     }
 
     pub(super) fn close_settings_page(&mut self, cx: &mut Context<Self>) {
+        self.whiteboard_return = None;
         if self.home.close_settings() {
             self.home.ensure_browse_dir(self.folder_root.as_ref());
             self.refresh_home_data(cx);

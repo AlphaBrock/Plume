@@ -53,6 +53,22 @@ pub(in crate::workspace) struct ActiveWhiteboard {
     started: bool,
     /// 是否由异步加载过渡层无缝接管（已在位，仅做原地交叉淡入不再重复上移）
     from_loading: bool,
+    /// 这块白板从哪儿打开的：从白板跳去设置下载手写体后，凭它回到同一块白板
+    origin: WhiteboardReturn,
+}
+
+/// 从设置中心「返回白板」要回到哪里。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::workspace) enum WhiteboardReturn {
+    /// 白板草稿（`from_home`：是不是从主页打开的）
+    Scratch { from_home: bool },
+    /// 文档里的白板：按稳定块 ID 依次找（白板写回或图床上传后块 ID 会变，新的排在前面）；
+    /// 找不到且是新建的白板（`new_after` 为插入位置）时就在原处再新建一块
+    Doc {
+        tab_id: u64,
+        blocks: Vec<u64>,
+        new_after: Option<Option<u64>>,
+    },
 }
 
 impl ActiveWhiteboard {
@@ -230,7 +246,11 @@ impl MarkdownWorkspace {
             );
         }
         cx.notify();
-        written_block.map(|block_id| (written_tab, block_id))
+        let written = written_block.map(|block_id| (written_tab, block_id));
+        if written.is_some() {
+            self.whiteboard_last_write = written;
+        }
+        written
     }
 
     /// 新建白板入口（`/` 斜杠菜单、工具栏、命令面板）：
@@ -244,14 +264,21 @@ impl MarkdownWorkspace {
             return;
         }
         let cur_idx = self.current_block_index();
+        let after_block_id = self.doc.blocks.get(cur_idx).map(RichBlock::id);
         let target = WhiteboardTarget::NewAfter {
             tab_id: self.active_tab_id(),
-            after_block_id: self.doc.blocks.get(cur_idx).map(RichBlock::id),
+            after_block_id,
+        };
+        let origin = WhiteboardReturn::Doc {
+            tab_id: self.active_tab_id(),
+            blocks: Vec::new(),
+            new_after: Some(after_block_id),
         };
         self.close_transient_overlays();
         self.open_whiteboard_session_with(
             Vec::new(),
             SceneExtras::default(),
+            origin,
             window,
             cx,
             move |this, outcome, window, cx| {
@@ -292,7 +319,8 @@ impl MarkdownWorkspace {
             },
         };
         self.close_transient_overlays();
-        self.open_whiteboard_session_with(elements, extras, window, cx, move |_, outcome, window, cx| {
+        let origin = WhiteboardReturn::Scratch { from_home: self.show_home };
+        self.open_whiteboard_session_with(elements, extras, origin, window, cx, move |_, outcome, window, cx| {
             let (Some(elements), Some(path)) = (outcome.saved_elements, path) else {
                 return;
             };
@@ -340,10 +368,16 @@ impl MarkdownWorkspace {
             tab_id: self.active_tab_id(),
             block_id,
         };
+        let origin = WhiteboardReturn::Doc {
+            tab_id: self.active_tab_id(),
+            blocks: vec![block_id],
+            new_after: None,
+        };
         self.close_transient_overlays();
         self.open_whiteboard_session_with(
             elements,
             extras,
+            origin,
             window,
             cx,
             move |this, outcome, window, cx| {
@@ -443,9 +477,15 @@ impl MarkdownWorkspace {
                             .whiteboard_loading
                             .as_ref()
                             .is_some_and(|l| l.seq == load_gen && !l.closing);
+                        let origin = WhiteboardReturn::Doc {
+                            tab_id,
+                            blocks: vec![block_id],
+                            new_after: None,
+                        };
                         this.open_whiteboard_session_internal(
                             loaded.elements,
                             loaded.extras,
+                            origin,
                             from_loading,
                             window,
                             cx,
@@ -642,18 +682,111 @@ impl MarkdownWorkspace {
         }
         if let (Some(on_done), Some(outcome)) = (active.on_done.take(), outcome) {
             let open_settings = outcome.open_font_settings;
+            self.whiteboard_last_write = None;
             on_done(self, outcome, window, cx);
             if open_settings {
+                // 记下回来的路：刚写回的块排在最前（新建的白板写回后才有块 ID）
+                let mut origin = active.origin;
+                if let (WhiteboardReturn::Doc { tab_id, blocks, .. }, Some((tab, block))) =
+                    (&mut origin, self.whiteboard_last_write.take())
+                    && *tab_id == tab
+                    && !blocks.contains(&block)
+                {
+                    blocks.insert(0, block);
+                }
                 self.open_settings_page(Some(SettingsPage::Editor), window, cx);
+                self.whiteboard_return = Some(origin);
+                // 手写字体在「编辑器」页最后一节，直接滚过去
+                self.home.settings_scroll.scroll_to_bottom();
             }
         }
         cx.notify();
     }
 
+    /// 设置中心「返回白板」：回到原来的标签（或主页），重新打开刚才那块白板。
+    pub(in crate::workspace) fn return_to_whiteboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ret) = self.whiteboard_return.take() else {
+            return;
+        };
+        match ret {
+            WhiteboardReturn::Scratch { from_home } => {
+                if from_home || self.tabs.is_empty() {
+                    self.close_settings_page(cx);
+                } else {
+                    self.toggle_home_page(false, window, cx);
+                }
+                self.open_scratch_whiteboard(window, cx);
+            }
+            WhiteboardReturn::Doc { tab_id, blocks, new_after } => {
+                let Some(ix) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                    self.close_settings_page(cx);
+                    window.push_notification(
+                        Notification::info(Self::locale(cx).text("wb_return_doc_closed")),
+                        cx,
+                    );
+                    return;
+                };
+                self.toggle_home_page(false, window, cx);
+                if ix != self.active_tab {
+                    self.switch_tab(ix, window, cx);
+                }
+                self.reopen_whiteboard_from(&blocks, new_after, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 按候选块 ID 找回白板并打开：内联白板块直接编辑，白板图片走图片编辑；
+    /// 都找不到时，新建的白板在原处再新建一块，其余只滚到原位置附近。
+    fn reopen_whiteboard_from(
+        &mut self,
+        blocks: &[u64],
+        new_after: Option<Option<u64>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for &id in blocks {
+            let Some(idx) = self.doc.blocks.iter().position(|b| b.id() == id) else {
+                continue;
+            };
+            match &self.doc.blocks[idx] {
+                block @ RichBlock::CodeBlock { .. } if block.is_whiteboard() => {
+                    self.scroll_to_block_top(LeafAddr::Block(idx), true);
+                    self.open_whiteboard_block_editor(id, window, cx);
+                    return;
+                }
+                RichBlock::Paragraph { content, .. } => {
+                    if let Some((alt, url)) = content.sole_image() {
+                        let (alt, url) = (alt.to_string(), url.to_string());
+                        self.scroll_to_block_top(LeafAddr::Block(idx), true);
+                        self.open_excalidraw_svg_image_editor(id, alt, url, window, cx);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(after) = new_after {
+            // 新建后还没画就去下载字体的白板：回到原插入点再新建一块
+            if let Some(idx) = after.and_then(|id| self.doc.blocks.iter().position(|b| b.id() == id)) {
+                self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
+                self.scroll_to_block_top(LeafAddr::Block(idx), true);
+            }
+            self.insert_whiteboard(window, cx);
+            return;
+        }
+        window.push_notification(
+            Notification::info(Self::locale(cx).text("wb_return_board_missing")),
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn open_whiteboard_session_with<F>(
         &mut self,
         initial_elements: Vec<Element>,
         extras: SceneExtras,
+        origin: WhiteboardReturn,
         window: &mut Window,
         cx: &mut Context<Self>,
         on_done: F,
@@ -661,13 +794,15 @@ impl MarkdownWorkspace {
         F: FnOnce(&mut Self, SessionOutcome, &mut Window, &mut Context<Self>) + 'static,
     {
         self.cancel_whiteboard_loading(cx);
-        self.open_whiteboard_session_internal(initial_elements, extras, false, window, cx, on_done);
+        self.open_whiteboard_session_internal(initial_elements, extras, origin, false, window, cx, on_done);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_whiteboard_session_internal<F>(
         &mut self,
         initial_elements: Vec<Element>,
         extras: SceneExtras,
+        origin: WhiteboardReturn,
         from_loading: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -716,6 +851,7 @@ impl MarkdownWorkspace {
             open,
             started: reduce,
             from_loading,
+            origin,
         });
         cx.notify();
     }
@@ -1065,13 +1201,30 @@ impl MarkdownWorkspace {
             .original_image
             .as_ref()
             .map(|(block_id, old_url)| (*block_id, old_url.as_str()));
-        let (is_active, finish) = match self.tab_doc_mut_by_id(pending.tab_id) {
-            Some((is_active, doc)) => (
-                is_active,
-                doc.finish_whiteboard_upload(pending.block_id, &pending.code, original, &pending.alt, &url),
-            ),
-            None => (false, WhiteboardUploadFinish::Superseded),
+        let (is_active, finish, replaced_by) = match self.tab_doc_mut_by_id(pending.tab_id) {
+            Some((is_active, doc)) => {
+                let pos = doc.blocks.iter().position(|b| b.id() == pending.block_id);
+                let finish =
+                    doc.finish_whiteboard_upload(pending.block_id, &pending.code, original, &pending.alt, &url);
+                // 上传完成后白板换成了图片：原图片所在块，或替换内联块的新段落
+                let replaced_by = match finish {
+                    WhiteboardUploadFinish::ImageUpdated => pending.original_image.as_ref().map(|(id, _)| *id),
+                    WhiteboardUploadFinish::Replaced => pos.and_then(|p| doc.blocks.get(p)).map(RichBlock::id),
+                    WhiteboardUploadFinish::Superseded => None,
+                };
+                (is_active, finish, replaced_by)
+            }
+            None => (false, WhiteboardUploadFinish::Superseded, None),
         };
+        // 正等着从设置中心返回这块白板：换成新块 ID，返回时打开上传后的图片
+        if let (Some(WhiteboardReturn::Doc { tab_id, blocks, .. }), Some(new_id)) =
+            (self.whiteboard_return.as_mut(), replaced_by)
+            && *tab_id == pending.tab_id
+            && blocks.contains(&pending.block_id)
+            && !blocks.contains(&new_id)
+        {
+            blocks.insert(0, new_id);
+        }
         let locale = Self::locale(cx);
         if finish == WhiteboardUploadFinish::Superseded {
             window.push_notification(Notification::info(locale.text("wb_upload_superseded")), cx);

@@ -864,6 +864,8 @@ impl MarkdownWorkspace {
             image_viewer: None,
             whiteboard_editor: None,
             whiteboard_leaving: None,
+            whiteboard_return: None,
+            whiteboard_last_write: None,
             whiteboard_loading: None,
             whiteboard_loading_gen: 0,
             whiteboard_upload_tabs: HashMap::new(),

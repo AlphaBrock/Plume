@@ -539,6 +539,7 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.close_whiteboard_editor_if_open(window, cx);
+        self.whiteboard_return = None;
         if cancel_pending {
             self.cancel_pending_doc_open();
         }
