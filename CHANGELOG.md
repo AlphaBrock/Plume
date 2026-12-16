@@ -4,6 +4,23 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.5.2] - 2026-12-16
+
+### Added
+
+- **More Insert Items in the Context Menu**: The editor's right-click menu now offers link, footnote, image, table, code block, math, Mermaid, callouts and divider, with a **More** submenu for quotes, lists, tasks, table of contents, emoji, whiteboard and HTML block.
+- **Back to Whiteboard**: After following the missing-handwriting-font hint from a whiteboard, Settings scrolls straight to the font section and shows a **Back to whiteboard** button that reopens the same board once the font is installed.
+
+### Improved & Performance
+
+- **Sharper Images Without More Memory**: Images are now decoded at exactly the width they are shown at, in device pixels, using a high-quality Catmull-Rom filter, and drawn without a second resample. Text in screenshots stays crisp, and textures are never larger than what is on screen, so memory use does not grow and often drops.
+
+### Fixed
+
+- Fixed footnote references and superscripts sometimes rendering as plain text instead of a styled pill.
+- Fixed SVGs that use CSS custom properties (`var(--…)`) still exporting with black fills in Word (.docx) documents.
+- Fixed the whiteboard's file bar, tool bar and comments button overlapping in narrow windows; the tool bar now scrolls horizontally when space runs out.
+
 ## [0.5.1] - 2026-12-15
 
 ### Added
