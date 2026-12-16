@@ -76,6 +76,9 @@ pub struct WindowsWindowState {
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
     pub force_render_pending: Cell<bool>,
+    /// Set when the window's swapchain was shrunk to 1×1 while minimized, so the
+    /// restore `WM_SIZE` forces a swapchain resize and full redraw.
+    pub minimized_suspended: Cell<bool>,
 
     pub click_state: ClickState,
     pub current_cursor: Cell<Option<HCURSOR>>,
@@ -183,6 +186,7 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
+            minimized_suspended: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
@@ -1527,6 +1531,77 @@ pub(crate) fn window_from_hwnd(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
     } else {
         None
     }
+}
+
+fn owned_window_on_current_thread(hwnd_raw: isize) -> Option<(HWND, Rc<WindowsWindowInner>)> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if hwnd.is_invalid() {
+        return None;
+    }
+    let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    let current_tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    if owner_tid == 0 || owner_tid != current_tid {
+        return None;
+    }
+    let inner = window_from_hwnd(hwnd)?;
+    Some((hwnd, inner))
+}
+
+/// Trims Direct3D11/DXGI GPU memory for the given GPUI window on the UI thread.
+/// Safe to invoke at quiet windows: skips if a draw is currently in progress.
+/// Returns `true` if glyph atlas pages were evicted (a forced repaint is armed automatically).
+pub fn trim_window_gpu_memory(
+    hwnd_raw: isize,
+    clear_glyph_min_bytes: Option<usize>,
+    shrink_buffers: bool,
+    drop_depth: bool,
+) -> bool {
+    let Some((_hwnd, inner)) = owned_window_on_current_thread(hwnd_raw) else {
+        return false;
+    };
+    let Some(_guard) = inner.state.draw_coordinator.try_begin_draw() else {
+        return false;
+    };
+    let Ok(mut renderer) = inner.state.renderer.try_borrow_mut() else {
+        return false;
+    };
+    let cleared_glyphs = renderer.trim_memory(clear_glyph_min_bytes, shrink_buffers, drop_depth);
+    if cleared_glyphs {
+        inner.state.force_render_pending.set(true);
+    }
+    cleared_glyphs
+}
+
+/// Suspends heavy GPU buffers (swapchain + depth stencil shrunk to 1×1, glyph atlases cleared,
+/// buffers shrunk, DXGI trimmed) while the window is minimized (`IsIconic`).
+/// If the window is merely hidden/cloaked (e.g. another virtual desktop) rather than iconic,
+/// trims atlases/buffers/depth/DXGI without shrinking the swapchain.
+pub fn suspend_window_gpu_for_minimize(hwnd_raw: isize) -> bool {
+    let Some((hwnd, inner)) = owned_window_on_current_thread(hwnd_raw) else {
+        return false;
+    };
+    let Some(_guard) = inner.state.draw_coordinator.try_begin_draw() else {
+        return false;
+    };
+    let Ok(mut renderer) = inner.state.renderer.try_borrow_mut() else {
+        return false;
+    };
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        if renderer.suspend_for_minimize().unwrap_or(false) {
+            inner.state.minimized_suspended.set(true);
+            inner.state.force_render_pending.set(true);
+            return true;
+        }
+        return false;
+    }
+    if renderer.trim_memory(Some(0), true, true) {
+        inner.state.force_render_pending.set(true);
+        return true;
+    }
+    false
 }
 
 fn get_module_handle() -> HMODULE {

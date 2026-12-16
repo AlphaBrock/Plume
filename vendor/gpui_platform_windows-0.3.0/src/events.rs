@@ -54,7 +54,7 @@ impl DrawCoordinator {
         }
     }
 
-    fn try_begin_draw(&self) -> Option<DrawWindowGuard<'_>> {
+    pub(crate) fn try_begin_draw(&self) -> Option<DrawWindowGuard<'_>> {
         // This only covers the `draw_window` span (which extends past the GPUI
         // draw, through presentation and IME updates). Requests that arrive
         // re-entrantly during GPUI-initiated draws (e.g. key dispatch or
@@ -69,7 +69,7 @@ impl DrawCoordinator {
     }
 }
 
-struct DrawWindowGuard<'a> {
+pub(crate) struct DrawWindowGuard<'a> {
     coordinator: &'a DrawCoordinator,
 }
 
@@ -98,7 +98,7 @@ impl WindowsWindowInner {
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
-            WM_SIZE => self.handle_size_msg(wparam, lparam),
+            WM_SIZE => self.handle_size_msg(handle, wparam, lparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
@@ -223,7 +223,12 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+    fn handle_size_msg(
+        self: &Rc<Self>,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
         // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
@@ -243,16 +248,33 @@ impl WindowsWindowInner {
 
         let scale_factor = self.state.scale_factor.get();
         let mut should_resize_renderer = false;
+        let mut restored_from_suspended = false;
         if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
             self.state
                 .callbacks
                 .request_frame
                 .set(Some(restore_from_minimized));
+            if self.state.minimized_suspended.take() {
+                should_resize_renderer = true;
+                restored_from_suspended = true;
+                self.state.force_render_pending.set(true);
+            }
         } else {
             should_resize_renderer = true;
         }
 
         self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+        if restored_from_suspended {
+            unsafe {
+                PostMessageW(
+                    Some(handle),
+                    WM_GPUI_FORCE_UPDATE_WINDOW,
+                    WPARAM::default(),
+                    LPARAM::default(),
+                )
+                .log_err();
+            }
+        }
         Some(0)
     }
 

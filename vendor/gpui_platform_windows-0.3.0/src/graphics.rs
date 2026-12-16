@@ -77,6 +77,19 @@ mod unavailable {
         pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
             match *self {}
         }
+
+        pub(crate) fn trim_memory(
+            &mut self,
+            _clear_glyph_min_bytes: Option<usize>,
+            _shrink_buffers: bool,
+            _drop_depth: bool,
+        ) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn suspend_for_minimize(&mut self) -> Result<bool> {
+            match *self {}
+        }
     }
 }
 pub(crate) const WINDOWING_REQUIRES_D3D11: &str = "Windows windowing requires the `d3d11` feature";

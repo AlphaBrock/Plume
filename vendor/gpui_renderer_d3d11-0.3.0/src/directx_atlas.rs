@@ -29,8 +29,22 @@ const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
-fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
-    size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
+fn is_dedicated_size(size: Size<DevicePixels>, kind: AtlasTextureKind) -> bool {
+    size.width.0 > DEDICATED_TEXTURE_THRESHOLD
+        || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
+        || is_plume_dedicated_polychrome_size(size, kind)
+}
+
+/// Plume patch: 彩色大图（正文截图、Mermaid、大图公式等）使用精确尺寸的独占纹理，
+/// 避免被列宽解码图装入 1024×1024（4MB）共享页并与常驻 UI 图标混排，导致离屏/关文档后无法销毁 D3D11 纹理。
+/// 小图标与细长徽章/短行内公式（例如 280×24）仍留在共享图集，减少纹理切换开销。
+fn is_plume_dedicated_polychrome_size(size: Size<DevicePixels>, kind: AtlasTextureKind) -> bool {
+    if kind != AtlasTextureKind::Polychrome {
+        return false;
+    }
+    let w = size.width.0;
+    let h = size.height.0;
+    w >= 512 || h >= 512 || (w >= 256 && h >= 64) || (h >= 256 && w >= 64)
 }
 
 pub(crate) struct DirectXAtlas {
@@ -85,6 +99,36 @@ impl DirectXAtlas {
         let lock = self.state.lock();
         let texture = lock.backend.texture(id)?;
         Some(texture.view.clone())
+    }
+
+    /// Total GPU texture bytes currently held by Monochrome and Subpixel glyph/icon atlas pages.
+    #[cfg(test)]
+    pub(crate) fn glyph_atlas_bytes(&self) -> usize {
+        self.state.lock().backend.glyph_atlas_bytes()
+    }
+
+    /// Plume patch: reclaims Monochrome and Subpixel atlas pages when their total size is at
+    /// least `min_bytes`. Polychrome image/emoji textures are left untouched. Returns `true` when
+    /// any pages were released (callers must schedule a forced render on the next visible frame
+    /// so cached views repopulate tiles instead of replaying removed texture IDs). Removing glyph
+    /// keys marks the atlas's glyph invalidation flag, so GPUI drops its per-window glyph cache.
+    pub(crate) fn clear_glyph_atlases(&self, min_bytes: usize) -> bool {
+        let mut lock = self.state.lock();
+        let current_bytes = lock.backend.glyph_atlas_bytes();
+        if current_bytes == 0 || current_bytes < min_bytes {
+            return false;
+        }
+        lock.remove_where(|key| {
+            matches!(
+                key.texture_kind(),
+                AtlasTextureKind::Monochrome | AtlasTextureKind::Subpixel
+            )
+        });
+        lock.backend.compact_empty_glyph_lists();
+        unsafe {
+            lock.backend.device_context.Flush();
+        }
+        true
     }
 
     pub(crate) fn handle_device_lost(
@@ -165,7 +209,16 @@ impl AtlasBackend for DirectXAtlasTextures {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
-                textures.free_list.push(texture.id.index as usize);
+                let idx = texture.id.index as usize;
+                let should_flush = id.kind == AtlasTextureKind::Polychrome;
+                drop(texture);
+                textures.free_list.push(idx);
+                if should_flush {
+                    // Plume patch: 立即冲刷 D3D11 延迟销毁队列，使释放的图片纹理显存/共享系统内存尽快归还操作系统。
+                    unsafe {
+                        self.device_context.Flush();
+                    }
+                }
             } else {
                 *texture_slot = Some(texture);
             }
@@ -192,7 +245,7 @@ impl DirectXAtlasTextures {
         {
             return None;
         }
-        let dedicated = is_dedicated_size(size);
+        let dedicated = is_dedicated_size(size, texture_kind);
         if !dedicated {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -200,9 +253,9 @@ impl DirectXAtlasTextures {
                 AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
             };
 
+            // Plume patch: 从最旧纹理页开始顺序分配：常驻小图标/字形紧凑留在前几页，避免钉死后续为大图新开的临时纹理页。
             if let Some(tile) = textures
                 .iter_mut()
-                .rev()
                 .filter(|texture| !texture.dedicated && texture.is_image == is_image)
                 .find_map(|texture| texture.allocate(size))
             {
@@ -317,6 +370,25 @@ impl DirectXAtlasTextures {
             AtlasTextureKind::Subpixel => &self.subpixel_textures,
         };
         textures.textures.get(id.index as usize)?.as_ref()
+    }
+
+    fn glyph_atlas_bytes(&self) -> usize {
+        self.monochrome_textures
+            .textures
+            .iter()
+            .flatten()
+            .chain(self.subpixel_textures.textures.iter().flatten())
+            .map(|t| t.byte_size)
+            .sum()
+    }
+
+    fn compact_empty_glyph_lists(&mut self) {
+        if self.monochrome_textures.textures.iter().all(Option::is_none) {
+            self.monochrome_textures = AtlasTextureList::default();
+        }
+        if self.subpixel_textures.textures.iter().all(Option::is_none) {
+            self.subpixel_textures = AtlasTextureList::default();
+        }
     }
 }
 
@@ -462,26 +534,40 @@ mod tests {
             width: DevicePixels(64),
             height: DevicePixels(64),
         };
-        let medium = Size {
-            width: DevicePixels(500),
-            height: DevicePixels(500),
+        // 240×240 位于共享图集阈值以内，1024×1024 页可排下多块，右侧余量容纳 keeper。
+        let tile_size = Size {
+            width: DevicePixels(240),
+            height: DevicePixels(240),
         };
 
-        let keeper_key = make_image_key(1);
-        let medium_key_a = make_image_key(2);
-        let medium_key_b = make_image_key(3);
-        let medium_key_c = make_image_key(4);
+        let keeper_tile = insert_tile(&atlas, make_image_key(1), small);
+        let mut on_first_page = Vec::new();
+        let mut spilled_key = None;
+        for i in 0..32 {
+            let key = make_image_key(100 + i);
+            let t = insert_tile(&atlas, key.clone(), tile_size);
+            if t.texture_id == keeper_tile.texture_id {
+                on_first_page.push(key);
+            } else {
+                spilled_key = Some(key);
+                break;
+            }
+        }
+        assert!(
+            !on_first_page.is_empty() && spilled_key.is_some(),
+            "first shared page should hold multiple 240x240 tiles before spilling to a second page"
+        );
+        atlas.remove(&spilled_key.unwrap());
+        // 释放第 0 页上的全部 240×240 块（仅保留 keeper_tile 钉住第 0 页），确保回收的空间可供后续复用
+        for key in &on_first_page {
+            atlas.remove(key);
+        }
 
-        let keeper_tile = insert_tile(&atlas, keeper_key, small);
-        let tile_a = insert_tile(&atlas, medium_key_a.clone(), medium);
-        let tile_b = insert_tile(&atlas, medium_key_b, medium);
-        assert_eq!(keeper_tile.texture_id, tile_a.texture_id);
-        assert_eq!(keeper_tile.texture_id, tile_b.texture_id);
-
-        atlas.remove(&medium_key_a);
-
-        let tile_c = insert_tile(&atlas, medium_key_c, medium);
-        assert_eq!(tile_c.texture_id, keeper_tile.texture_id);
+        let reused_tile = insert_tile(&atlas, make_image_key(200), tile_size);
+        assert_eq!(
+            reused_tile.texture_id, keeper_tile.texture_id,
+            "removed shared-page tile space must be reusable without allocating a new page"
+        );
     }
 
     #[test]
@@ -536,5 +622,199 @@ mod tests {
         if replacement.texture_id == keeper_tile.texture_id {
             assert_ne!(replacement.bounds.origin, keeper_tile.bounds.origin);
         }
+    }
+
+    #[test]
+    fn test_column_width_image_gets_dedicated_polychrome_texture_and_frees_immediately() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        // 1× 屏按正文列宽解码后的 820×487 截图必须走独占纹理，关文档/离屏即刻释放，不被 16×16 图标钉死
+        let column_shot = Size {
+            width: DevicePixels(820),
+            height: DevicePixels(487),
+        };
+        let icon = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        let badge = Size {
+            width: DevicePixels(280),
+            height: DevicePixels(24),
+        };
+
+        let shot_key = make_image_key(20);
+        let icon_key = make_image_key(21);
+        let badge_key = make_image_key(22);
+
+        let shot_tile = insert_tile(&atlas, shot_key.clone(), column_shot);
+        let icon_tile = insert_tile(&atlas, icon_key, icon);
+        let badge_tile = insert_tile(&atlas, badge_key, badge);
+
+        assert_ne!(
+            shot_tile.texture_id, icon_tile.texture_id,
+            "column-width document image must not share a 4MB page with persistent UI icons"
+        );
+        assert_eq!(
+            icon_tile.texture_id, badge_tile.texture_id,
+            "thin badges and small icons should keep sharing the polychrome atlas page"
+        );
+
+        atlas.remove(&shot_key);
+        assert!(
+            atlas.get_texture_view(shot_tile.texture_id).is_none(),
+            "dropping column-width image must immediately destroy its dedicated D3D11 texture"
+        );
+        assert!(atlas.get_texture_view(icon_tile.texture_id).is_some());
+    }
+
+    #[test]
+    fn test_mid_size_image_gets_dedicated_texture() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        // 400×300 低于上游 512px 阈值，但按 Plume 规则仍应独占纹理，不与常驻图标混排
+        let mid = Size {
+            width: DevicePixels(400),
+            height: DevicePixels(300),
+        };
+        let icon = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        let mid_key = make_image_key(30);
+        let mid_tile = insert_tile(&atlas, mid_key.clone(), mid);
+        let icon_tile = insert_tile(&atlas, make_image_key(31), icon);
+        assert_ne!(mid_tile.texture_id, icon_tile.texture_id);
+
+        atlas.remove(&mid_key);
+        assert!(atlas.get_texture_view(mid_tile.texture_id).is_none());
+        assert!(atlas.get_texture_view(icon_tile.texture_id).is_some());
+    }
+
+    #[test]
+    fn test_dedicated_large_polychrome_texture_is_freed_despite_small_icons() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let small = Size {
+            width: DevicePixels(32),
+            height: DevicePixels(32),
+        };
+        let huge = Size {
+            width: DevicePixels(1600),
+            height: DevicePixels(1200),
+        };
+
+        let huge_key = make_image_key(10);
+        let icon_key = make_image_key(11);
+
+        let huge_tile = insert_tile(&atlas, huge_key.clone(), huge);
+        let icon_tile = insert_tile(&atlas, icon_key, small);
+        assert_ne!(
+            huge_tile.texture_id, icon_tile.texture_id,
+            "small persistent icons must not share a dedicated oversized image texture"
+        );
+
+        atlas.remove(&huge_key);
+        assert!(
+            atlas.get_texture_view(huge_tile.texture_id).is_none(),
+            "dropping oversized image must immediately free its dedicated D3D11 texture"
+        );
+        assert!(
+            atlas.get_texture_view(icon_tile.texture_id).is_some(),
+            "small icon texture remains alive"
+        );
+    }
+
+    #[test]
+    fn test_clear_glyph_atlases_drops_glyphs_without_touching_polychrome() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let glyph_size = Size {
+            width: DevicePixels(24),
+            height: DevicePixels(24),
+        };
+        let subpixel_key = AtlasKey::Glyph(gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0),
+            glyph_id: gpui::GlyphId(42),
+            font_size: gpui::px(16.0),
+            subpixel_variant: gpui::Point::default(),
+            scale_factor: 1.5,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        });
+        let mono_key = AtlasKey::Glyph(gpui::RenderGlyphParams {
+            font_id: gpui::FontId(0),
+            glyph_id: gpui::GlyphId(43),
+            font_size: gpui::px(16.0),
+            subpixel_variant: gpui::Point::default(),
+            scale_factor: 1.5,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let img_key = make_image_key(99);
+
+        let subpixel_tile = atlas
+            .get_or_insert_with(subpixel_key.clone(), &mut || {
+                Ok(Some((glyph_size, Cow::Owned(vec![0u8; 24 * 24 * 4]))))
+            })
+            .unwrap()
+            .unwrap();
+        let mono_tile = atlas
+            .get_or_insert_with(mono_key.clone(), &mut || {
+                Ok(Some((glyph_size, Cow::Owned(vec![0u8; 24 * 24]))))
+            })
+            .unwrap()
+            .unwrap();
+        let img_tile = insert_tile(
+            &atlas,
+            img_key,
+            Size {
+                width: DevicePixels(32),
+                height: DevicePixels(32),
+            },
+        );
+        // Inserting glyphs does not invalidate the window glyph cache.
+        assert!(!atlas.take_glyphs_invalidated());
+
+        // 1 Subpixel 1024x1024x4 (4MB) + 1 Monochrome 1024x1024x1 (1MB) = 5MB
+        let bytes = atlas.glyph_atlas_bytes();
+        assert_eq!(bytes, 5 * 1024 * 1024);
+
+        // Threshold above current bytes must be a no-op
+        assert!(!atlas.clear_glyph_atlases(bytes + 1));
+        assert!(atlas.get_texture_view(subpixel_tile.texture_id).is_some());
+        assert!(!atlas.take_glyphs_invalidated());
+
+        // Clearing with threshold <= current bytes drops glyph pages only
+        assert!(atlas.clear_glyph_atlases(bytes));
+        assert_eq!(atlas.glyph_atlas_bytes(), 0);
+        assert!(atlas.get_texture_view(subpixel_tile.texture_id).is_none());
+        assert!(atlas.get_texture_view(mono_tile.texture_id).is_none());
+        assert!(
+            atlas.get_texture_view(img_tile.texture_id).is_some(),
+            "polychrome textures must survive glyph atlas eviction"
+        );
+        assert!(
+            atlas.take_glyphs_invalidated(),
+            "evicting glyphs must tell GPUI to drop its per-window glyph cache"
+        );
+
+        // Re-inserting cleared glyph keys works cleanly
+        let reloaded = atlas
+            .get_or_insert_with(subpixel_key, &mut || {
+                Ok(Some((glyph_size, Cow::Owned(vec![0u8; 24 * 24 * 4]))))
+            })
+            .unwrap()
+            .unwrap();
+        assert!(atlas.get_texture_view(reloaded.texture_id).is_some());
     }
 }
