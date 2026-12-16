@@ -2,7 +2,10 @@ use std::{
     borrow::Cow,
     ffi::{c_uint, c_void},
     mem::ManuallyDrop,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
@@ -22,6 +25,20 @@ use windows::{
 use windows_numerics::Vector2;
 
 use gpui::*;
+
+/// Plume patch: set when Windows broadcasts `WM_FONTCHANGE` (a font was installed or removed).
+///
+/// Upstream re-fetches the system font collection with `checkForUpdates = true` on every family
+/// it cannot find, which rescans the font folders (~80 ms the first time on a typical machine).
+/// gpui-component 1.0 resolves a deliberately missing family at start-up to probe which
+/// monospace fonts exist, so every launch paid that rescan. The collection created at start-up
+/// is already current, so only rescan once the system has said the fonts changed.
+static SYSTEM_FONTS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Plume patch: called from the window procedure on `WM_FONTCHANGE`.
+pub(crate) fn mark_system_fonts_changed() {
+    SYSTEM_FONTS_CHANGED.store(true, Ordering::Release);
+}
 
 pub(crate) struct FontRenderingParams {
     gamma_ratios: [f32; 4],
@@ -301,7 +318,8 @@ impl DirectWriteState {
         };
 
         let mut font_id = select_font(self, font);
-        if font_id.is_none() {
+        // Plume patch: rescan only after `WM_FONTCHANGE` (see `SYSTEM_FONTS_CHANGED`).
+        if font_id.is_none() && SYSTEM_FONTS_CHANGED.swap(false, Ordering::AcqRel) {
             // try updating system fonts and reselect
             let mut collection = None;
             let font_collection_updated = unsafe {
