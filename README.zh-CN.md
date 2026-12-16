@@ -179,7 +179,7 @@ Plume/
 ├── docs/              # 设计文档与性能基准报告
 ├── installer/         # Inno Setup 脚本
 ├── scripts/           # 打包与基准测试脚本
-└── vendor/            # 打过补丁的 gpui-pre-windows 与 markdown-rs
+└── vendor/            # 打过补丁的 GPUI Windows 平台层（gpui_platform_windows、gpui_renderer_d3d11）与 markdown-rs
 ```
 
 </details>

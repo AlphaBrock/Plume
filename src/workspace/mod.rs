@@ -156,7 +156,7 @@ pub fn open(
     let opened_first_file = first_file.is_some();
     let has_handoff = handoff.is_some();
 
-    let result = gpui_kit::open_window(options, cx, move |window, cx| {
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title(locale.text("window_title"));
         platform::set_window_icon(window);
         platform::set_dark_frame(window, dark);
@@ -173,7 +173,7 @@ pub fn open(
         if let Some(path) = deferred_first {
             entity.update(cx, |this, cx| this.open_file_from_path(path, window, cx));
         }
-        // 热交接的状态还原放到窗口建好之后（见下方 Ok 分支）：此闭包运行时 gpui-kit 的 Root 还没挂上，
+        // 热交接的状态还原放到窗口建好之后（见下方异步任务）：此闭包运行时 gpui-kit 的 Root 还没挂上，
         // 在这里弹通知会因窗口状态缺失直接 panic，新进程起不来、旧进程等不到 READY 只能回滚
         if !has_handoff && !extra_files.is_empty() {
             entity.update(cx, |this, cx| {
@@ -192,70 +192,74 @@ pub fn open(
         entity
     });
 
-    match result {
-        Ok((handle, entity)) => {
-            let is_glass = theme::is_glass(cx);
-            let _ = handle.update(cx, |_, window, cx| {
-                gpui_kit::base::Root::update(window, cx, |root, _, _| {
-                    if is_glass {
-                        root.style().background = Some(transparent_black().into());
-                    }
-                    root.style().text.font_family = Some(platform::UI_FONT.into());
-                    root.style().text.font_fallbacks = Some(theme::ui_fallbacks());
-                });
-            });
-
-            if let Some((snap, token)) = handoff {
-                let entity = entity.clone();
-                let _ = handle.update(cx, |_, window, cx| {
-                    let upgraded_to = snap.to_version.clone();
-                    entity.update(cx, |this, cx| {
-                        this.restore_hot_handoff(snap, window, cx);
-                    });
-                    let notice =
-                        locale.format("settings_hot_updated_notice", "version", &upgraded_to);
-                    window.push_notification(Notification::success(notice), cx);
-                    platform::bring_window_to_front(window);
-                    window.activate_window();
-                    if let Some(tok) = token {
-                        // 等待首帧调度完成后通过命名管道通知旧进程安全退出，实现视觉零空窗切换
-                        window.on_next_frame(move |_, cx| {
-                            cx.background_executor()
-                                .spawn(async move {
-                                    let _ = platform::updater::signal_handoff_ready(&tok);
-                                })
-                                .detach();
-                        });
-                    }
-                });
+    // gpui-kit 1.0 起 open_window 返回 Task：窗口与 Root 在任务完成后才就绪，
+    // Root 样式、热交接还原与单实例管道监听都要等它完成再按原顺序执行
+    cx.spawn(async move |cx| {
+        let (handle, entity) = match opening.await {
+            Ok(opened) => opened,
+            Err(error) => {
+                eprintln!("failed to open Plume window: {error}");
+                return;
             }
+        };
+        let is_glass = cx.update(|cx| theme::is_glass(cx));
+        let _ = handle.update(cx, |_, window, cx| {
+            gpui_kit::base::Root::update(window, cx, |root, _, _| {
+                if is_glass {
+                    root.style().background = Some(transparent_black().into());
+                }
+                root.style().text.font_family = Some(platform::UI_FONT.into());
+                root.style().text.font_fallbacks = Some(theme::ui_fallbacks());
+            });
+        });
 
-            // 监听单实例命名管道：后续从资源管理器双击或右键打开的 .md 文件直接在已有窗口新标签打开并置前
-            let weak = entity.downgrade();
-            cx.spawn(async move |cx| {
-                use futures::StreamExt as _;
-                while let Some(paths) = external_open_rx.next().await {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        platform::bring_window_to_front(window);
-                        window.activate_window();
-                        let _ = weak.update(cx, |this, cx| {
-                            for path in paths {
-                                if path.is_dir() {
-                                    this.switch_workspace(path, cx);
-                                } else if path.is_file() {
-                                    this.open_file_from_path(path, window, cx);
-                                }
-                            }
-                        });
+        if let Some((snap, token)) = handoff {
+            let entity = entity.clone();
+            let _ = handle.update(cx, |_, window, cx| {
+                let upgraded_to = snap.to_version.clone();
+                entity.update(cx, |this, cx| {
+                    this.restore_hot_handoff(snap, window, cx);
+                });
+                let notice = locale.format("settings_hot_updated_notice", "version", &upgraded_to);
+                window.push_notification(Notification::success(notice), cx);
+                platform::bring_window_to_front(window);
+                window.activate_window();
+                if let Some(tok) = token {
+                    // 等待首帧调度完成后通过命名管道通知旧进程安全退出，实现视觉零空窗切换
+                    window.on_next_frame(move |_, cx| {
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = platform::updater::signal_handoff_ready(&tok);
+                            })
+                            .detach();
                     });
                 }
-            })
-            .detach();
+            });
         }
-        Err(error) => {
-            eprintln!("failed to open Plume window: {error}");
-        }
-    }
+
+        // 监听单实例命名管道：后续从资源管理器双击或右键打开的 .md 文件直接在已有窗口新标签打开并置前
+        let weak = entity.downgrade();
+        cx.spawn(async move |cx| {
+            use futures::StreamExt as _;
+            while let Some(paths) = external_open_rx.next().await {
+                let _ = handle.update(cx, |_, window, cx| {
+                    platform::bring_window_to_front(window);
+                    window.activate_window();
+                    let _ = weak.update(cx, |this, cx| {
+                        for path in paths {
+                            if path.is_dir() {
+                                this.switch_workspace(path, cx);
+                            } else if path.is_file() {
+                                this.open_file_from_path(path, window, cx);
+                            }
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+    })
+    .detach();
 }
 
 /// 全文脚注引用索引：ASCII 小写标签 → 引用它的叶子（文档顺序）。

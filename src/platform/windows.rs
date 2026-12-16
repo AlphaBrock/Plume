@@ -1195,7 +1195,7 @@ pub fn trim_window_gpu_memory(
     let Some(h) = hwnd(window) else {
         return false;
     };
-    gpui_windows::trim_window_gpu_memory(
+    gpui_platform_windows::trim_window_gpu_memory(
         h.0 as isize,
         clear_glyph_min_bytes,
         shrink_buffers,
@@ -1204,13 +1204,13 @@ pub fn trim_window_gpu_memory(
 }
 
 /// 窗口最小化挂起 GPU 资源：若窗口确为最小化（`IsIconic`），将三缓冲交换链与深度缓冲缩至 1×1、
-/// 清空字形图集与膨胀缓冲并调用 `IDXGIDevice3::Trim()`；恢复时由 `gpui-pre-windows` 自动重建并强制重绘。
+/// 清空字形图集与膨胀缓冲并调用 `IDXGIDevice3::Trim()`；恢复时由 `gpui_platform_windows`（vendor 补丁）自动重建并强制重绘。
 /// 可见状态下始终保留 `BUFFER_COUNT = 3`，不损害 120fps+ 动画与高刷同步。
 pub fn suspend_window_gpu_for_minimize(window: &Window) -> bool {
     let Some(h) = hwnd(window) else {
         return false;
     };
-    gpui_windows::suspend_window_gpu_for_minimize(h.0 as isize)
+    gpui_platform_windows::suspend_window_gpu_for_minimize(h.0 as isize)
 }
 
 /// 系统总物理内存（MB），进程内只查询一次。

@@ -179,7 +179,7 @@ Plume/
 ├── docs/              # Design notes and the benchmark report
 ├── installer/         # Inno Setup script
 ├── scripts/           # Packaging and benchmark scripts
-└── vendor/            # Patched gpui-pre-windows and markdown-rs
+└── vendor/            # Patched GPUI Windows crates (gpui_platform_windows, gpui_renderer_d3d11) and markdown-rs
 ```
 
 </details>

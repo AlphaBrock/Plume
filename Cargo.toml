@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 # 不启用 gpui-kit 的 syntect（其内置 LazyLock<SyntaxSet> 永不释放且附带冗余 default-syntaxes）；
 # 由 Plume 统一维护单实例可按需加载、空闲/关文档即时释放的 syntect + two-face 高亮引擎
-gpui-kit = { version = "=0.12.0" }
+gpui-kit = { version = "~1.0" }
 anyhow = "1"
 bytes = "1"
 futures = "0.3"
@@ -33,7 +33,8 @@ two-face = { version = "0.4", default-features = false, features = ["syntect-fan
 emojis = "0.9"
 
 [target.'cfg(windows)'.dependencies]
-gpui-pre-windows = "0.3.15"
+# 直接依赖只为调用补丁导出的 trim_window_gpu_memory 等函数；版本必须与 gpui-kit 锁定的官方 GPUI 后端一致
+gpui_platform_windows = "=0.3.0"
 webview2-com = "0.39.1"
 
 [target.'cfg(windows)'.dependencies.windows]
@@ -75,9 +76,10 @@ opt-level = 2
 strip = true
 lto = "thin"
 
-# 让 GPUI 能在 Windows Server 2016 / 1607 上运行并修复 PopUp 窗口样式
+# 让 GPUI 能在 Windows Server 2016 / 1607 上运行、修复 PopUp 窗口样式，并加入按需出帧、显存回收与 UI 缩放
 [patch.crates-io]
-gpui-pre-windows = { path = "vendor/gpui-pre-windows-0.3.15" }
+gpui_platform_windows = { path = "vendor/gpui_platform_windows-0.3.0" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11-0.3.0" }
 # markdown-rs 1.0.0 的 EditMap 每次加编辑都线性扫描，GFM 表格多的大文档解析退化为平方级（5MB 约 110s）；
 # 只在 src/util/edit_map.rs 加了位置索引，解析结果与上游逐字节一致
 markdown = { path = "vendor/markdown-1.0.0" }
