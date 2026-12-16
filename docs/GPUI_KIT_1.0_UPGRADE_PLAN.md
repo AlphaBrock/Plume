@@ -4,7 +4,7 @@
 >
 > 目标：`gpui-kit ~1.0`（后端官方 `gpui =0.3.0`，Windows 平台层 `gpui_platform_windows` + `gpui_renderer_d3d11` `=0.3.0`），**保留 Plume 现有全部 Windows 平台补丁的行为**。
 >
-> 状态：方案阶段，尚未动代码。
+> 状态：已在分支 `claude/gpui-kit-1-0-d90d92` 实施（2026-12-16），自动验证全部通过；真机回归项见第 5 节"待人工验证"。
 
 ---
 
@@ -89,6 +89,19 @@ warning: patch `gpui-pre-windows v0.3.15 (...vendor/gpui-pre-windows-0.3.15)` wa
 - **确认了"两套 GPUI 运行时"风险**：`gpui-pre-windows = "0.3.15"` 是 caret 依赖，被解析成了 crates.io 上未打补丁的 `0.3.16`，它又带进了完整的 `gpui-pre 0.3.16` 与 `gpui-pre-d3d11 0.3.16`，与 gpui-kit 使用的官方 `gpui 0.3.0` 并存。只改版本号就能编译通过的话，会悄悄丢掉所有 Windows 补丁、多编译一整套 GPUI、并且 `gpui_windows::*` 调用操作的根本不是实际渲染窗口的那套运行时。3.1 节必须把直接依赖换成 `gpui_platform_windows =0.3.0`，不能保留 `gpui-pre-windows`。
 - 解析出的后端版本：`gpui v0.3.0`、`gpui_platform_windows v0.3.0`、`gpui_renderer_d3d11 v0.3.0`、`gpui-kit v1.0.0`；同时 `wgpu` 30 → 31、`taffy` 0.15 → 0.16 随之升级。
 
+### 3.3.1 实施结果（2026-12-16）
+
+在分支 `claude/gpui-kit-1-0-d90d92` 上按第 4 节分步提交（原版 crate → P1–P4 → P5+P9 → P6+P7 → P8 → Plume 侧迁移 → 删除旧补丁）。
+
+- **补丁平移方式**：先用 `diff -r -u --strip-trailing-cr` 得出旧补丁相对原版 `gpui-pre-windows 0.3.15` 的精确改动，把文件路径映射到新的两个 crate 后逐组用 `patch` 套用，失败或有 fuzz 的块手工核对。旧补丁新增的 980 行中，除下列有意改写的地方外，全部原样出现在新 vendor 代码里。
+- **与旧补丁不同、需要审阅的地方**：
+  - **图集（P5）**：官方 0.3.0 自己加了独占纹理（任一边 > 512px，任何类型）、`is_image` 分页、`remove_where` 与"字形失效"标志（窗口级字形缓存据此清空）。新补丁保留官方逻辑，在其上叠加 Plume 的彩色图片阈值（≥512，或 ≥256×64），保留"从最旧页开始分配"和释放图片纹理即 `Flush`；`clear_glyph_atlases` 改用 `AtlasState::remove_where` 实现，不再自己维护 `non_polychrome_keys` 集合——这样移除字形会自动置位失效标志，官方新增的窗口字形缓存不会继续引用已删除的纹理。官方的"图块空间复用"测试用 500×500 图片，在 Plume 阈值下会走独占纹理，因此换成旧补丁的 240×240 版本；新增一个 400×300 走独占纹理的测试。
+  - **渲染器（P5/P9）**：官方把 `resize` 拆成不返回错误的 `resize` 与内部的 `try_resize`，补丁里的 resize 调用改用 `try_resize`；`pre_draw` 的签名随字体参数变化手工合并。官方新增的"不透明四边形"深度预通道每帧都用深度缓冲，补丁的"空闲丢弃深度缓冲、下次绘制前重建"逻辑在 `pre_draw` 开头执行，早于该通道。`trim_memory` / `suspend_for_minimize` 改为 `pub`，平台层通过 `graphics.rs` 的 `GraphicsRenderer` 别名调用；未启用 `d3d11` feature 时的占位 `GraphicsRenderer` 也补了同名方法，保证 crate 在该配置下仍可编译。
+  - **UI 缩放消息（P8）**：官方把自定义消息重新编号为 `WM_USER + 1..8`，`WM_GPUI_UI_SCALE_CHANGED` 保持 Plume 应用侧硬编码的 `WM_USER + 12`（不再跟随链式定义），与官方消息不冲突。
+  - **字体参数（P1）**：`get_font_info` 的 `IDWriteFactory5` 在官方版本里移到了 `direct_write.rs` 的 `system_font_rendering_params`，同样降为 `IDWriteFactory4`。
+  - **vsync 线程（P6）**：官方把 `scheduler::` 改名为 `gpui_scheduler::`，其余与旧补丁一致；GPUI 核心里调用 `frame_waker` / `schedule_frame` 的代码与 `gpui-pre 0.3.15` 逐行相同。
+- **Plume 侧**：编译错误与试编译一致，只有 3.3 列出的 4 处；修完后没有再出现借用检查错误。`open_window` 之后的 Root 样式、热交接还原与单实例管道监听整段移入 `cx.spawn`，顺序不变。
+
 ### 3.4 只改行为、需要人工回归的点
 
 - 输入框变只读/禁用时清空撤销历史（查找框、重命名框等）。
@@ -98,7 +111,7 @@ warning: patch `gpui-pre-windows v0.3.15 (...vendor/gpui-pre-windows-0.3.15)` wa
 
 ## 4. 实施步骤
 
-在新分支 `chore/gpui-kit-1.0` 上进行，每一步单独提交，便于二分定位与回滚。
+在新分支上进行（实际分支：`claude/gpui-kit-1-0-d90d92`），每一步单独提交，便于二分定位与回滚。
 
 | 阶段 | 内容 | 完成标志 |
 |---|---|---|
@@ -114,25 +127,66 @@ warning: patch `gpui-pre-windows v0.3.15 (...vendor/gpui-pre-windows-0.3.15)` wa
 
 ## 5. 验证清单
 
-**自动**
-- `cargo check` / `cargo clippy --all-targets` / `cargo test`（含 vendor crate 的测试）。
-- `cargo tree -i gpui-pre` 无结果；`cargo tree -d` 中不出现两个版本的 `gpui`。
+### 5.1 已自动验证（2026-12-16，Windows 11 Home / i7-1255U / Iris Xe 核显 60Hz / 16GB）
+
+- ✅ `cargo check`：通过，无警告。
+- ✅ `cargo clippy --all-targets`：24 条警告，与 `main@87bb234` 用同一工具链跑出的结果逐行相同，**没有新增警告**（均为早已存在的白板、图片重采样等代码的 lint）。
+- ✅ `cargo test`：Plume 616 通过、9 忽略；vendor crate：`gpui_renderer_d3d11` 7 个图集测试（含旧补丁的独占纹理、字形图集回收测试，以及官方的超大图块、小图块频繁增删测试）、`gpui_platform_windows` 26 个测试全部通过。图集测试在真实的 WARP D3D11 设备上运行（临时改成设备创建失败即报错验证过，不是空跑）。
+- ✅ `cargo tree -i gpui-pre` 无结果；`cargo tree -d` 中没有重复的 `gpui*` crate；`[patch.crates-io]` 两个新路径都被使用，无 "patch was not used" 警告。
+- ✅ **启动与运行（release 构建，独立 `APPDATA` / `USERNAME`，不影响本机已有的 Plume）**：与同机 `main@87bb234` 的 release 构建逐项对比：
+
+  | 项目 | main（gpui-kit 0.12） | 本分支（gpui-kit 1.0） |
+  |---|---|---|
+  | 首帧（距进程创建） | 286 ms | 331–414 ms（首次冷启动 414，之后 331–354） |
+  | 空闲 5 秒内工作区出帧数 | 0 | 0 |
+  | 空闲 CPU（5 秒平均，单核百分比） | 0–0.6% | 0–0.6% |
+  | 主页 Private / GPU 共享内存 | 77.1 MB / 45.0 MB | 77.6 MB / 45.0 MB |
+  | 最小化 6 秒后 Private / GPU 共享内存 | 64.2 MB / 12.2 MB | 64.6 MB / 12.2 MB |
+  | 恢复后 GPU 共享内存、画面 | 35.6 MB，完整 | 35.8 MB，完整（截图核对） |
+
+  结论：按需出帧（P6）仍然生效（空闲不出帧）；最小化挂起（P5）与恢复重绘（P9）行为与旧补丁一致，进程存活、恢复后画面完整。首帧单次测量略慢，次数太少不足以下结论，见下方 A/B。
+- ✅ **`PLUME_GPUI_LEGACY_DWRITE=1`**（Server 2016 字体路径）：可启动，首帧 341 ms，界面截图与默认路径一致，空闲不出帧。
+- ✅ **UI 缩放启动值（P8）**：分别写入 `ui_scale` = `system` / `auto` / `compact80` 的设置文件启动，截图中界面按 1.5× / 1.375× / 1.2× 渲染（本机系统缩放 150%），说明 `PLUME_UI_SCALE_SPEC` → `effective_ui_scale` 链路生效。运行时切换走的 `WM_GPUI_UI_SCALE_CHANGED` 未自动验证。
+- ⚠️ **A/B 基准**（`scripts/benchmark.ps1 -Runs 2 -IdleSeconds 15 -MinimizedSeconds 10 -Only single-small,single-media`，同一台 i7-1255U / Iris Xe / 59 Hz 笔记本，main@87bb234 与本分支均为 release 构建，下表为两次运行中位数；原始数据见 `docs/benchmark-results-2026-12-16-gpui-kit-1.0-ab.json`）：
+
+  | 指标 | single-small main | single-small 新 | single-media main | single-media 新 |
+  |---|---|---|---|---|
+  | 窗口出现 (ms) | 170.5 | 287.5 | 216.5 | 319.0 |
+  | 首帧 (ms) | 319.9 | 415.5 | 397.3 | 494.0 |
+  | 加载 CPU (ms) | 461 | 500 | 500 | 609.5 |
+  | 空闲 CPU (%) / 空闲帧率 | 0.26 / 0 | 0.05 / 0 | 0.05 / 0 | 0.0 / 0 |
+  | 私有内存 (MB) | 87.2 | 93.1 | 108.6 | 108.7 |
+  | 工作集 (MB) | 64.9 | 128.4 | 137.1 | 137.5 |
+  | GPU 共享内存 (MB) | 55.5 | 61.2 | 70.1 | 69.9 |
+  | 输入延迟 P50 / P95 (ms) | 3.46 / 5.04 | 2.89 / 4.46 | 3.10 / 5.20 | 3.52 / 4.89 |
+  | 滚动帧耗时 P95 (ms) | 6.36 | 3.60 | 3.58 | 4.43 |
+  | 最小化 CPU (%) / 帧率 | 0.15 / 0 | 0.08 / 0 | 0.08 / 0 | 0.16 / 0 |
+  | 最小化私有内存 (MB) | 81.7 | 81.1 | 93.4 | 101.0 |
+  | 峰值私有内存 (MB) | 117.4 | 118.2 | 151.0 | 152.2 |
+
+  结论与**未解决的回退**（仅两次运行、笔记本环境噪声大，需在台式机上复测确认）：
+  - 空闲与最小化均不出帧、CPU 接近 0，按需出帧与最小化挂起没有退化；输入延迟、滚动帧耗时处于同一量级（两边互有胜负）。
+  - **启动变慢**：窗口出现与首帧两个场景都慢约 100 ms（+80~115 ms），加载 CPU 也略高。原因未排查，推测在 GPUI 0.3.0 核心（窗口创建 / 首帧路径），不在 Plume 补丁内。
+  - **single-small 工作集翻倍**（64.9 → 128.4 MB），但私有内存只多 ~6 MB，说明多出来的主要是共享/映射页；single-media 场景两边相同。原因未排查。
+  - **single-media 最小化后私有内存多 ~7 MB**（93.4 → 101.0 MB；单次数据 main 91–96，新 99–103）。可能与 gpui 0.3.0 新图集策略（>512 px 一律独立纹理、glyph 失效机制）或 `trim_memory` 阈值未针对新图集重新调优有关，未排查。
+  - 滚动 FPS 列受笔记本后台负载影响波动很大（同一构建两次可差一倍），未列入表格。
+
+### 5.2 待人工验证（真机）
 
 **Windows 11 真机**
 - 冷启动、打开大文档、标签切换、所见即所得编辑、源码模式、白板、导出（HTML / DOCX / PDF）、Mermaid、公式。
-- 空闲 CPU 与帧节奏：与阶段 0 基线对比（重点 `benchmark-results-*-frame-pacing.json` 的指标），按需出帧必须仍然生效：空闲窗口不应每个 vsync 收到 `WM_PAINT`。
-- 120Hz 及以上显示器下滚动、动画、光标闪烁帧率不降。
-- 触控板双指滚动与惯性。
-- 最小化 → 恢复：显存/共享内存回落、恢复后画面完整无残影。
-- 长时间编辑后图集回收：字形重新填充无闪烁、无缺字。
-- UI 缩放：设置页逐档切换（跟随系统 / 智能 / 70%–150%），多显示器不同 DPI 间拖动窗口。
-- PopUp 窗口（菜单、浮层）样式正确，无标题栏闪现。
-- 热更新交接：用 v0.5.2 热更新到新版本，确认状态快照还原正常（交接协议是 Plume 自己的 serde 结构，理论不受影响，但新进程换了 GPUI 运行时，必须实测）。
+- **120Hz 及以上显示器的帧节奏**：本机是 60Hz 核显，无法验证"连续帧每窗口 7.5ms 上限 / 180Hz 下跳帧到 90fps"。需在 180Hz 台式机上用 `scripts/benchmark.ps1` 与 `docs/benchmark-results-2026-12-15-desktop-frame-pacing.json` 对比（重点：空闲唤醒、打字延迟、滚动帧耗时与 FPS）。
+- 触控板双指滚动与惯性（P7，本机无法自动模拟 Direct Manipulation 手势）。
+- 最小化 → 恢复：在独显机器上确认显存回落；恢复后画面完整无残影（本机已自动验证进程存活与恢复后截图，见 5.1）。
+- 长时间编辑后图集回收：字形重新填充无闪烁、无缺字（回收逻辑改用 `remove_where`，需重点看）。
+- UI 缩放：设置页逐档运行时切换（跟随系统 / 智能 / 70%–150%，走 `WM_GPUI_UI_SCALE_CHANGED`），多显示器不同 DPI 间拖动窗口。本机只自动验证了启动时 `PLUME_UI_SCALE_SPEC` 生效。
+- PopUp 窗口（菜单、浮层）样式正确，无标题栏闪现（P4 代码已平移，未在运行中打开菜单核对）。
+- 热更新交接：用 v0.5.2 热更新到新版本，确认状态快照还原正常（`open_window` 之后的还原逻辑已移入异步任务，需实测 READY 信号与零空窗切换）。
+- 图片下载与更新检查（`WinHttpClient` 实现的 `HttpClient` trait 换成了官方 `gpui` 版本，编译通过但未实测网络）。
 - 3.4 节的行为变化逐项回归。
 
 **Windows Server 2016 / 1607**
-- 真机或虚拟机启动、编辑、字体显示（内存字体不可用时回退系统字体）。
-- 没有条件时至少在 Windows 11 上用 `PLUME_GPUI_LEGACY_DWRITE=1` 走一遍旧路径。
+- 真机或虚拟机启动、编辑、字体显示（内存字体不可用时回退系统字体）；DXGI 1.2（`IDXGIFactory2`）与无 ICU 路径没有测试环境。本机只验证了 `PLUME_GPUI_LEGACY_DWRITE=1` 可启动并正常出帧（见 5.1）。
 
 ## 6. 风险与回滚
 
