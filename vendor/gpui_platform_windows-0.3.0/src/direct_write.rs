@@ -54,7 +54,7 @@ impl From<&FontRenderingParams> for gpui_renderer_d3d11::FontRenderingParams {
 pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
     static PARAMS: OnceLock<FontRenderingParams> = OnceLock::new();
     PARAMS.get_or_init(|| unsafe {
-        let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+        let factory: IDWriteFactory4 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
         let params: IDWriteRenderingParams1 =
             factory.CreateRenderingParams().unwrap().cast().unwrap();
         FontRenderingParams {
@@ -82,11 +82,17 @@ pub(crate) struct DirectWriteTextSystem {
     state: RwLock<DirectWriteState>,
 }
 
+/// Plume patch: `IDWriteFactory5` needs Windows 10 1703, so loading fonts from memory is
+/// optional. Without it the text system still works with system fonts on Windows Server 2016.
+struct InMemoryFonts {
+    loader: IDWriteInMemoryFontFileLoader,
+    builder: IDWriteFontSetBuilder1,
+}
+
 struct DirectWriteComponents {
     locale: HSTRING,
-    factory: IDWriteFactory5,
-    in_memory_loader: IDWriteInMemoryFontFileLoader,
-    builder: IDWriteFontSetBuilder1,
+    factory: IDWriteFactory4,
+    in_memory_fonts: Option<InMemoryFonts>,
     text_renderer: TextRendererWrapper,
     system_ui_font_name: SharedString,
     system_subpixel_rendering: bool,
@@ -94,10 +100,12 @@ struct DirectWriteComponents {
 
 impl Drop for DirectWriteComponents {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self
-                .factory
-                .UnregisterFontFileLoader(&self.in_memory_loader);
+        if let Some(in_memory_fonts) = &self.in_memory_fonts {
+            unsafe {
+                let _ = self
+                    .factory
+                    .UnregisterFontFileLoader(&in_memory_fonts.loader);
+            }
         }
     }
 }
@@ -115,15 +123,33 @@ struct DirectWriteState {
     index_converter: StringIndexConverter,
 }
 
+fn create_in_memory_fonts(factory: &IDWriteFactory4) -> Result<Option<InMemoryFonts>> {
+    // Test switch: takes the Windows Server 2016 code path on a newer system.
+    if std::env::var_os("PLUME_GPUI_LEGACY_DWRITE").is_some() {
+        return Ok(None);
+    }
+    let Ok(factory) = factory.cast::<IDWriteFactory5>() else {
+        return Ok(None);
+    };
+    unsafe {
+        let loader = factory.CreateInMemoryFontFileLoader()?;
+        factory.RegisterFontFileLoader(&loader)?;
+        let builder = factory.CreateFontSetBuilder()?;
+        Ok(Some(InMemoryFonts { loader, builder }))
+    }
+}
+
+fn create_empty_font_collection(factory: &IDWriteFactory4) -> Result<IDWriteFontCollection1> {
+    unsafe {
+        let font_set = factory.CreateFontSetBuilder()?.CreateFontSet()?;
+        Ok(factory.CreateFontCollectionFromFontSet(&font_set)?)
+    }
+}
+
 impl DirectWriteTextSystem {
     pub(crate) fn new() -> Result<Self> {
-        let factory: IDWriteFactory5 = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        // The `IDWriteInMemoryFontFileLoader` here is supported starting from
-        // Windows 10 Creators Update, which consequently requires the entire
-        // `DirectWriteTextSystem` to run on `win10 1703`+.
-        let in_memory_loader = unsafe { factory.CreateInMemoryFontFileLoader()? };
-        unsafe { factory.RegisterFontFileLoader(&in_memory_loader)? };
-        let builder = unsafe { factory.CreateFontSetBuilder()? };
+        let factory: IDWriteFactory4 = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let in_memory_fonts = create_in_memory_fonts(&factory)?;
         let mut locale = [0u16; LOCALE_NAME_MAX_LENGTH as usize];
         unsafe { GetUserDefaultLocaleName(&mut locale) };
         let locale = HSTRING::from_wide(&locale);
@@ -134,8 +160,7 @@ impl DirectWriteTextSystem {
         let components = DirectWriteComponents {
             locale,
             factory,
-            in_memory_loader,
-            builder,
+            in_memory_fonts,
             text_renderer,
             system_ui_font_name,
             system_subpixel_rendering,
@@ -148,12 +173,11 @@ impl DirectWriteTextSystem {
                 .GetSystemFontCollection(false, &mut result, false)?;
             result.context("Failed to get system font collection")?
         };
-        let custom_font_set = unsafe { components.builder.CreateFontSet()? };
-        let custom_font_collection = unsafe {
-            components
-                .factory
-                .CreateFontCollectionFromFontSet(&custom_font_set)?
-        };
+        let custom_font_collection = create_empty_font_collection(&components.factory)
+            .unwrap_or_else(|error| {
+                log::warn!("Falling back to system fonts for custom fonts: {error:#}");
+                system_font_collection.clone()
+            });
 
         Ok(Self {
             components,
@@ -302,33 +326,36 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         fonts: Vec<Cow<'static, [u8]>>,
     ) -> Result<()> {
+        let Some(in_memory_fonts) = &components.in_memory_fonts else {
+            anyhow::bail!("Loading fonts from memory requires Windows 10 1703 or later");
+        };
         for font_data in fonts {
             match font_data {
                 Cow::Borrowed(data) => unsafe {
-                    let font_file = components
-                        .in_memory_loader
+                    let font_file = in_memory_fonts
+                        .loader
                         .CreateInMemoryFontFileReference(
                             &components.factory,
                             data.as_ptr().cast(),
                             data.len() as _,
                             None,
                         )?;
-                    components.builder.AddFontFile(&font_file)?;
+                    in_memory_fonts.builder.AddFontFile(&font_file)?;
                 },
                 Cow::Owned(data) => unsafe {
-                    let font_file = components
-                        .in_memory_loader
+                    let font_file = in_memory_fonts
+                        .loader
                         .CreateInMemoryFontFileReference(
                             &components.factory,
                             data.as_ptr().cast(),
                             data.len() as _,
                             None,
                         )?;
-                    components.builder.AddFontFile(&font_file)?;
+                    in_memory_fonts.builder.AddFontFile(&font_file)?;
                 },
             }
         }
-        let set = unsafe { components.builder.CreateFontSet()? };
+        let set = unsafe { in_memory_fonts.builder.CreateFontSet()? };
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
 
@@ -337,7 +364,7 @@ impl DirectWriteState {
 
     fn generate_font_fallbacks(
         fallbacks: &FontFallbacks,
-        factory: &IDWriteFactory5,
+        factory: &IDWriteFactory4,
         system_font_collection: &IDWriteFontCollection1,
     ) -> Result<Option<IDWriteFontFallback>> {
         let fallback_list = fallbacks.fallback_list();
@@ -394,7 +421,7 @@ impl DirectWriteState {
     }
 
     unsafe fn generate_font_features(
-        factory: &IDWriteFactory5,
+        factory: &IDWriteFactory4,
         font_features: &FontFeatures,
     ) -> Result<IDWriteTypography> {
         let direct_write_features = unsafe { factory.CreateTypography()? };
@@ -411,7 +438,7 @@ impl DirectWriteState {
             style,
         }: &Font,
         collection: &IDWriteFontCollection1,
-        factory: &IDWriteFactory5,
+        factory: &IDWriteFactory4,
         system_font_collection: &IDWriteFontCollection1,
         system_ui_font_name: &SharedString,
     ) -> Option<FontInfo> {
@@ -1877,7 +1904,7 @@ fn get_system_ui_font_name() -> SharedString {
 fn is_color_glyph(
     font_face: &IDWriteFontFace3,
     glyph_id: GlyphId,
-    factory: &IDWriteFactory5,
+    factory: &IDWriteFactory4,
 ) -> bool {
     let glyph_run = DWRITE_GLYPH_RUN {
         fontFace: ManuallyDrop::new(Some(unsafe { std::ptr::read(&****font_face) })),
