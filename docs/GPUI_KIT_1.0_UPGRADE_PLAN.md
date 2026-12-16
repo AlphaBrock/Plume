@@ -33,6 +33,7 @@
 | P8 | **UI 缩放度**：`effective_ui_scale`（跟随系统 / 智能高 DPI / 70–150%），`WM_GPUI_UI_SCALE_CHANGED`（`WM_USER + 12`）运行时切换，`PLUME_UI_SCALE_SPEC` 初始值 | `util.rs`、`events.rs`、`window.rs` | `gpui_platform_windows` | 需要（Plume 设置页依赖） |
 | P9 | **最小化恢复**：`WM_SIZE` 识别从挂起状态恢复，强制 resize 交换链并重绘 | `events.rs`、`window.rs` | `gpui_platform_windows` | 需要（P5 的配套） |
 | P10 | **（升级后新增）缺失字体不重扫系统字体**：找不到字体族时，只有收到 `WM_FONTCHANGE` 之后才带 `checkForUpdates` 重取系统字体集合，详见 3.3.2 | — | `gpui_platform_windows/src/direct_write.rs`、`events.rs` | 需要（gpui-component 1.0 启动时必然触发） |
+| P11 | **（升级后新增）最小化时释放图片纹理**：`suspend_for_minimize` 把图集里的图片图块全部移除并 `Flush`，详见 3.3.3 | — | `gpui_renderer_d3d11/src/directx_atlas.rs`、`directx_renderer.rs` | 需要（GPUI 0.3.0 推迟了 `drop_image`） |
 
 另：`Cargo.toml` 多开了 `Win32_Graphics_Dxgi` feature（P5 用到 `IDXGIDevice3`），迁移时加到 `gpui_renderer_d3d11` 的 `windows` 依赖上。
 
@@ -115,6 +116,23 @@ A/B 基准里的两项回退经排查结论如下：
   - **修复（P10）**：系统字体集合是启动时新建的，本来就是最新的。改为只在 Windows 广播 `WM_FONTCHANGE`（安装或删除字体）之后，下一次找不到字体族时才重扫一次。修复后解析不存在字体族约 0.4 ms，`gpui_kit::init` 回到约 3 ms。两边各 6 次交替启动的中位数：窗口出现 main 145 ms / 新分支 146 ms，首帧 317 ms / 305 ms，已与 main 持平。
   - 代价：如果安装字体的程序没有广播 `WM_FONTCHANGE`，运行中新装的字体要重启 Plume 才能用上。GPUI 本身也会把"找不到"的结果缓存起来，所以对已经查过的字体族，原来的重扫本来也不起作用。
 
+### 3.3.3 最小化后私有内存多约 7 MB 的排查（2026-12-16）
+
+- **原因：GPUI 0.3.0 推迟了图片纹理的释放，而最小化的窗口不再出帧**。
+  - 旧 `gpui-pre 0.3.15` 的 `Window::drop_image` 立即从图集移除图片。GPUI 0.3.0 新增了窗口级 `WindowImageAtlasCache`：图片如果出现在上一帧或正在构建的一帧里，`drop_image` 只给它打上"不活跃时回收"的标记，等以后某一帧画完（`finish_frame`）发现它没再被画，才真正移除。
+  - Plume 最小化时会释放图片（`ReclaimTier::WindowMinimize` → `drain_dropped_images` → `drop_image`），但最小化前屏幕上正显示的图片都在上一帧里。窗口最小化后不再出帧，这些图片纹理就一直留在图集里，直到恢复窗口。
+  - 测试文档里的 1200×675 图片按 RGBA 计约 3.2 MB 一份，加上 Mermaid、公式等渲染出的图片，正好对上多出来的内存。
+- **修复（P11）**：渲染器的 `suspend_for_minimize` 先解绑 SRV，再用 `AtlasState::remove_where` 移除全部 `AtlasKey::Image` 图块并 `Flush`。字形页本来就在同一时刻清空，恢复窗口时已有的强制重绘（P9）会把所有视图重画一遍；`paint_image` 通过 `get_or_insert_with` 查图集，缺了就从 `RenderImage` 重新上传。GPUI 的图片缓存之后再移除一个已经不存在的键是空操作。新增单元测试 `test_release_image_tiles_frees_images_and_keeps_glyphs`。
+- **验证**（media 文档，启动 → 最小化 6 秒 → 恢复，各 3 次）：
+
+  | 构建 | 最小化后私有内存 (MB) | 最小化后 GPU 共享内存 (MB) |
+  |---|---|---|
+  | main | 84.2 / 89.5 / 89.4 | 16.9 / 17.3 / 17.3 |
+  | 新分支，未修复 | 99.7 / 95.5 / 95.8 | 24.0 / 23.9 / 23.9 |
+  | 新分支，已修复 | 88.7 / 84.3 / 84.8 | 13.2 / 12.8 / 13.2 |
+
+  修复后比 main 还略低；恢复后截图里图片、Mermaid 与公式都正常显示，GPU 共享内存回到约 60 MB。
+
 ### 3.4 只改行为、需要人工回归的点
 
 - 输入框变只读/禁用时清空撤销历史（查找框、重命名框等）。
@@ -177,11 +195,11 @@ A/B 基准里的两项回退经排查结论如下：
   | 最小化私有内存 (MB) | 81.7 | 81.1 | 93.4 | 101.0 |
   | 峰值私有内存 (MB) | 117.4 | 118.2 | 151.0 | 152.2 |
 
-  结论（仅两次运行、笔记本环境噪声大；下面两项回退已在 3.3.2 排查）：
+  结论（仅两次运行、笔记本环境噪声大；下面三项回退已在 3.3.2、3.3.3 排查）：
   - 空闲与最小化均不出帧、CPU 接近 0，按需出帧与最小化挂起没有退化；输入延迟、滚动帧耗时处于同一量级（两边互有胜负）。
   - **启动变慢**：表中窗口出现与首帧慢约 100 ms，原因是 gpui-component 1.0 启动时解析不存在的字体族，触发 DirectWrite 重扫系统字体（约 80 ms）。已用 P10 修复，修复后与 main 持平，见 3.3.2。表中数据是修复前测的。
   - **single-small 工作集翻倍**：统计假象。main 有一次采样时工作集刚被系统修剪（2.2 MB），两次取中位数才得出 64.9 MB；实际两边都在 128–147 MB，见 3.3.2。
-  - **single-media 最小化后私有内存多 ~7 MB**（93.4 → 101.0 MB；单次数据 main 91–96，新 99–103）。可能与 gpui 0.3.0 新图集策略（>512 px 一律独立纹理、glyph 失效机制）或 `trim_memory` 阈值未针对新图集重新调优有关，未排查。
+  - **single-media 最小化后私有内存多约 7 MB**：GPUI 0.3.0 推迟释放上一帧画过的图片，最小化后不出帧，图片纹理一直留着。已用 P11 修复，修复后低于 main，见 3.3.3。表中数据是修复前测的。
   - 滚动 FPS 列受笔记本后台负载影响波动很大（同一构建两次可差一倍），未列入表格。
 
 ### 5.2 待人工验证（真机）
@@ -190,7 +208,7 @@ A/B 基准里的两项回退经排查结论如下：
 - 冷启动、打开大文档、标签切换、所见即所得编辑、源码模式、白板、导出（HTML / DOCX / PDF）、Mermaid、公式。
 - **120Hz 及以上显示器的帧节奏**：本机是 60Hz 核显，无法验证"连续帧每窗口 7.5ms 上限 / 180Hz 下跳帧到 90fps"。需在 180Hz 台式机上用 `scripts/benchmark.ps1` 与 `docs/benchmark-results-2026-12-15-desktop-frame-pacing.json` 对比（重点：空闲唤醒、打字延迟、滚动帧耗时与 FPS）。
 - 触控板双指滚动与惯性（P7，本机无法自动模拟 Direct Manipulation 手势）。
-- 最小化 → 恢复：在独显机器上确认显存回落；恢复后画面完整无残影（本机已自动验证进程存活与恢复后截图，见 5.1）。
+- 最小化 → 恢复：在独显机器上确认显存回落；恢复后画面完整无残影，图片、动图（GIF）重新上传时无闪烁或空白（P11 最小化时会清掉图片纹理；本机已自动验证进程存活与恢复后截图，见 5.1、3.3.3）。
 - 长时间编辑后图集回收：字形重新填充无闪烁、无缺字（回收逻辑改用 `remove_where`，需重点看）。
 - UI 缩放：设置页逐档运行时切换（跟随系统 / 智能 / 70%–150%，走 `WM_GPUI_UI_SCALE_CHANGED`），多显示器不同 DPI 间拖动窗口。本机只自动验证了启动时 `PLUME_UI_SCALE_SPEC` 生效。
 - PopUp 窗口（菜单、浮层）样式正确，无标题栏闪现（P4 代码已平移，未在运行中打开菜单核对）。
