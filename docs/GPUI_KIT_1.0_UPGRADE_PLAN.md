@@ -32,6 +32,7 @@
 | P7 | **触控板惯性**：Direct Manipulation 手势/惯性进行中或接触后 300ms 内持续请求帧（配合 P6） | `direct_manipulation.rs`、`events.rs` | `gpui_platform_windows` | 需要（P6 的配套） |
 | P8 | **UI 缩放度**：`effective_ui_scale`（跟随系统 / 智能高 DPI / 70–150%），`WM_GPUI_UI_SCALE_CHANGED`（`WM_USER + 12`）运行时切换，`PLUME_UI_SCALE_SPEC` 初始值 | `util.rs`、`events.rs`、`window.rs` | `gpui_platform_windows` | 需要（Plume 设置页依赖） |
 | P9 | **最小化恢复**：`WM_SIZE` 识别从挂起状态恢复，强制 resize 交换链并重绘 | `events.rs`、`window.rs` | `gpui_platform_windows` | 需要（P5 的配套） |
+| P10 | **（升级后新增）缺失字体不重扫系统字体**：找不到字体族时，只有收到 `WM_FONTCHANGE` 之后才带 `checkForUpdates` 重取系统字体集合，详见 3.3.2 | — | `gpui_platform_windows/src/direct_write.rs`、`events.rs` | 需要（gpui-component 1.0 启动时必然触发） |
 
 另：`Cargo.toml` 多开了 `Win32_Graphics_Dxgi` feature（P5 用到 `IDXGIDevice3`），迁移时加到 `gpui_renderer_d3d11` 的 `windows` 依赖上。
 
@@ -102,6 +103,18 @@ warning: patch `gpui-pre-windows v0.3.15 (...vendor/gpui-pre-windows-0.3.15)` wa
   - **vsync 线程（P6）**：官方把 `scheduler::` 改名为 `gpui_scheduler::`，其余与旧补丁一致；GPUI 核心里调用 `frame_waker` / `schedule_frame` 的代码与 `gpui-pre 0.3.15` 逐行相同。
 - **Plume 侧**：编译错误与试编译一致，只有 3.3 列出的 4 处；修完后没有再出现借用检查错误。`open_window` 之后的 Root 样式、热交接还原与单实例管道监听整段移入 `cx.spawn`，顺序不变。
 
+### 3.3.2 启动变慢与工作集翻倍的排查（2026-12-16）
+
+A/B 基准里的两项回退经排查结论如下：
+
+- **工作集"翻倍"是统计假象，没有真实回退**。single-small 场景 main 的两次运行工作集分别是 127.6 MB 和 2.2 MB（后一次采样时进程工作集刚被系统修剪），两次取中位数得出 64.9 MB；新分支两次是 129.0 / 127.8 MB。另做两边各 6 次的交替启动（首帧后 1.5 秒采样），两边工作集都是 146–148 MB、私有内存都是 113 MB 左右，峰值工作集也一致。
+- **启动慢约 85 ms，原因是 gpui-component 1.0 的等宽字体探测踩中了 DirectWrite 的系统字体重扫**：
+  - 在启动路径上打点（`PLUME_BENCH_LOG` 里程碑）后，差距全部落在 `gpui_kit::init`：main 约 3 ms，新分支约 85 ms；窗口创建、首次布局、首帧绘制两边耗时相同。
+  - gpui-component 1.0 的 `theme/mono_font.rs` 不再枚举全部字体，改为解析一个故意不存在的字体族 `gpui-kit-font-that-is-not-installed`，与候选字体比较解析结果来判断是否安装。
+  - 官方 `direct_write.rs` 的 `select_and_cache_font` 对找不到的字体族一律调用 `GetSystemFontCollection(false, …, checkForUpdates = true)` 重取系统字体集合再查一遍，这一步要重新扫描字体目录。实测解析 Segoe UI / Consolas 各约 0.1 ms，解析不存在的字体族首次约 80 ms、之后每个新的不存在字体族约 12 ms。旧 `gpui-pre-windows 0.3.15` 也有同样的重扫逻辑，只是 gpui-component 0.12 启动时不会触发。
+  - **修复（P10）**：系统字体集合是启动时新建的，本来就是最新的。改为只在 Windows 广播 `WM_FONTCHANGE`（安装或删除字体）之后，下一次找不到字体族时才重扫一次。修复后解析不存在字体族约 0.4 ms，`gpui_kit::init` 回到约 3 ms。两边各 6 次交替启动的中位数：窗口出现 main 145 ms / 新分支 146 ms，首帧 317 ms / 305 ms，已与 main 持平。
+  - 代价：如果安装字体的程序没有广播 `WM_FONTCHANGE`，运行中新装的字体要重启 Plume 才能用上。GPUI 本身也会把"找不到"的结果缓存起来，所以对已经查过的字体族，原来的重扫本来也不起作用。
+
 ### 3.4 只改行为、需要人工回归的点
 
 - 输入框变只读/禁用时清空撤销历史（查找框、重命名框等）。
@@ -164,10 +177,10 @@ warning: patch `gpui-pre-windows v0.3.15 (...vendor/gpui-pre-windows-0.3.15)` wa
   | 最小化私有内存 (MB) | 81.7 | 81.1 | 93.4 | 101.0 |
   | 峰值私有内存 (MB) | 117.4 | 118.2 | 151.0 | 152.2 |
 
-  结论与**未解决的回退**（仅两次运行、笔记本环境噪声大，需在台式机上复测确认）：
+  结论（仅两次运行、笔记本环境噪声大；下面两项回退已在 3.3.2 排查）：
   - 空闲与最小化均不出帧、CPU 接近 0，按需出帧与最小化挂起没有退化；输入延迟、滚动帧耗时处于同一量级（两边互有胜负）。
-  - **启动变慢**：窗口出现与首帧两个场景都慢约 100 ms（+80~115 ms），加载 CPU 也略高。原因未排查，推测在 GPUI 0.3.0 核心（窗口创建 / 首帧路径），不在 Plume 补丁内。
-  - **single-small 工作集翻倍**（64.9 → 128.4 MB），但私有内存只多 ~6 MB，说明多出来的主要是共享/映射页；single-media 场景两边相同。原因未排查。
+  - **启动变慢**：表中窗口出现与首帧慢约 100 ms，原因是 gpui-component 1.0 启动时解析不存在的字体族，触发 DirectWrite 重扫系统字体（约 80 ms）。已用 P10 修复，修复后与 main 持平，见 3.3.2。表中数据是修复前测的。
+  - **single-small 工作集翻倍**：统计假象。main 有一次采样时工作集刚被系统修剪（2.2 MB），两次取中位数才得出 64.9 MB；实际两边都在 128–147 MB，见 3.3.2。
   - **single-media 最小化后私有内存多 ~7 MB**（93.4 → 101.0 MB；单次数据 main 91–96，新 99–103）。可能与 gpui 0.3.0 新图集策略（>512 px 一律独立纹理、glyph 失效机制）或 `trim_memory` 阈值未针对新图集重新调优有关，未排查。
   - 滚动 FPS 列受笔记本后台负载影响波动很大（同一构建两次可差一倍），未列入表格。
 
@@ -183,6 +196,7 @@ warning: patch `gpui-pre-windows v0.3.15 (...vendor/gpui-pre-windows-0.3.15)` wa
 - PopUp 窗口（菜单、浮层）样式正确，无标题栏闪现（P4 代码已平移，未在运行中打开菜单核对）。
 - 热更新交接：用 v0.5.2 热更新到新版本，确认状态快照还原正常（`open_window` 之后的还原逻辑已移入异步任务，需实测 READY 信号与零空窗切换）。
 - 图片下载与更新检查（`WinHttpClient` 实现的 `HttpClient` trait 换成了官方 `gpui` 版本，编译通过但未实测网络）。
+- 字体（P10）：代码块、源码模式等用到的等宽字体与中文字体回退显示正常；未安装 Plume 字体回退链里某款字体的机器上，Plume 运行中补装它，确认不用重启就能用上（依赖安装程序广播 `WM_FONTCHANGE`）。
 - 3.4 节的行为变化逐项回归。
 
 **Windows Server 2016 / 1607**
