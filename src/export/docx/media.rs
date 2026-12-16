@@ -85,8 +85,11 @@ impl MediaRegistry {
         scale: f32,
         alloc_rid: &mut impl FnMut(DocRelationship) -> String,
     ) -> Option<String> {
+        // Word 的 SVG 渲染器同样不认 CSS 自定义属性：`fill: var(--x)` 会填黑。
+        // 先换成实际值，PNG 兜底图和 `<asvg:svgBlip>` 矢量图都用这一份
+        let svg = image_cache::resolve_css_vars(svg.as_bytes());
         let (cached, natural_w, natural_h) =
-            image_cache::rasterize_svg_bytes(svg.as_bytes(), max_px_w, scale).ok()?;
+            image_cache::rasterize_svg_bytes(&svg, max_px_w, scale).ok()?;
         let png_bytes = cached.to_png().ok()?;
         let png_target = self.alloc_media_file("png", png_bytes, false);
         let png_rid = alloc_rid(DocRelationship {
@@ -95,7 +98,7 @@ impl MediaRegistry {
             target: png_target,
             external: false,
         });
-        let svg_target = self.alloc_media_file("svg", svg.as_bytes().to_vec(), true);
+        let svg_target = self.alloc_media_file("svg", svg.into_owned(), true);
         let svg_rid = alloc_rid(DocRelationship {
             id: String::new(),
             rel_type: REL_IMAGE,

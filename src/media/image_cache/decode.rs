@@ -498,7 +498,8 @@ fn render_badge_svg(svg: &str, w: u32, h: u32) -> Arc<RenderImage> {
     } else {
         usvg::Options::default()
     };
-    if let Ok(tree) = usvg::Tree::from_data(svg.as_bytes(), &options)
+    let resolved = super::resolve_css_vars(svg.as_bytes());
+    if let Ok(tree) = usvg::Tree::from_data(&resolved, &options)
         && let Some(mut pixmap) = Pixmap::new(w, h)
     {
         let sx = w as f32 / tree.size().width().max(1.0);
