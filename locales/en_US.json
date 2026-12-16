@@ -303,6 +303,7 @@
   "ctx_delete_block": "Delete Block",
   "ctx_convert_to": "Convert Block",
   "ctx_insert": "Insert",
+  "ctx_insert_more": "More",
   "slash_group_basic": "Basic",
   "slash_group_common": "Common",
   "slash_empty": "No matching command",

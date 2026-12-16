@@ -15,7 +15,7 @@ use crate::storage::{self, sidebar};
 use crate::ui::theme;
 use crate::workspace::chrome::menu::MenuEntry;
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::types::{SlashKind, TableEdit, mermaid_template_source};
+use crate::workspace::types::{SLASH_SPECS, SlashKind, TableEdit, mermaid_template_source};
 
 impl MarkdownWorkspace {
     /// 格式栏“段落/标题”下拉，当前块类型打勾。
@@ -372,6 +372,18 @@ impl MarkdownWorkspace {
             }
         };
 
+        // 插入项与 `/` 菜单共用同一套名称、图标、配色和执行逻辑
+        let slash_item = |kind: SlashKind| {
+            let spec = SLASH_SPECS.iter().find(|spec| spec.kind == kind);
+            MenuEntry::item(Self::slash_label(locale, kind), move |this, window, cx| {
+                this.execute_slash_kind(kind, window, cx)
+            })
+            .icon(
+                spec.map_or("icons/plus.svg", |spec| spec.icon),
+                spec.map(|spec| rgb(spec.color).into()),
+            )
+        };
+
         let mut callouts: Vec<MenuEntry> = AlertKind::ALL
             .into_iter()
             .map(|kind| {
@@ -440,25 +452,38 @@ impl MarkdownWorkspace {
             MenuEntry::item(locale.text("blk_paragraph"), set_level(0)).icon("icons/pilcrow.svg", None),
             MenuEntry::separator(),
             MenuEntry::label(locale.text("ctx_insert")),
-            MenuEntry::item(locale.text("fmt_table"), |this, window, cx| this.open_table_dialog(window, cx))
-                .icon("icons/table.svg", Some(rgb(0x10b981).into())),
-            MenuEntry::item(locale.text("fmt_code_block"), |this, window, cx| {
-                this.insert_code_block(window, cx)
-            })
-            .icon("icons/square-code.svg", Some(rgb(0x22c55e).into())),
-            MenuEntry::item(locale.text("fmt_video_local"), |this, window, cx| {
-                this.insert_video_dialog(window, cx)
-            })
-            .icon("icons/video.svg", Some(rgb(0x0ea5e9).into())),
-            MenuEntry::item(locale.text("mermaid_tpl_flow"), |this, window, cx| {
-                this.insert_mermaid(window, cx)
-            })
-            .icon("icons/git-branch.svg", Some(rgb(0x8b5cf6).into())),
+            slash_item(SlashKind::Link),
+            slash_item(SlashKind::Footnote),
+            // 图片与视频：和格式栏的媒体下拉一样
+            MenuEntry::submenu(locale.text("fmt_image"), self.toolbar_media_menu(cx))
+                .icon("icons/image.svg", Some(rgb(0xf59e0b).into())),
+            slash_item(SlashKind::Table),
+            slash_item(SlashKind::CodeBlock),
+            MenuEntry::submenu(
+                locale.text("fmt_math_block"),
+                vec![slash_item(SlashKind::MathBlock), slash_item(SlashKind::InlineMath)],
+            )
+            .icon("icons/sigma.svg", Some(rgb(0xec4899).into())),
+            slash_item(SlashKind::Mermaid),
             // 高亮块：和输入 / 时的高亮块子菜单一样
             MenuEntry::submenu(locale.text("slash_callout"), callouts)
                 .icon("icons/sparkles.svg", Some(rgb(0xf97316).into())),
-            MenuEntry::item(locale.text("fmt_divider"), |this, window, cx| this.insert_divider(window, cx))
-                .icon("icons/separator-horizontal.svg", None),
+            slash_item(SlashKind::Divider),
+            MenuEntry::submenu(
+                locale.text("ctx_insert_more"),
+                vec![
+                    slash_item(SlashKind::Quote),
+                    slash_item(SlashKind::Bullet),
+                    slash_item(SlashKind::Ordered),
+                    slash_item(SlashKind::Task),
+                    MenuEntry::separator(),
+                    slash_item(SlashKind::Toc),
+                    slash_item(SlashKind::Emoji),
+                    slash_item(SlashKind::Whiteboard),
+                    slash_item(SlashKind::HtmlBlock),
+                ],
+            )
+            .icon("icons/plus.svg", None),
             MenuEntry::separator(),
             MenuEntry::item(locale.text("ctx_locate_in_source"), move |this, window, cx| {
                 if let Some((addr, disp_off, rel_y)) = clicked_source_target {

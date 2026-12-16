@@ -303,6 +303,7 @@
   "ctx_delete_block": "删除当前块",
   "ctx_convert_to": "转换块类型",
   "ctx_insert": "插入元素",
+  "ctx_insert_more": "更多",
   "slash_group_basic": "基础",
   "slash_group_common": "常用",
   "slash_empty": "没有匹配的语法项",
