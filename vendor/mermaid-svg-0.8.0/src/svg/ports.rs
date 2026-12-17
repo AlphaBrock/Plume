@@ -216,7 +216,10 @@ pub(crate) fn spread_ends(
                 v.push((p.0 + n.0 * lead * 0.4, p.1 + n.1 * lead * 0.4));
                 v.push((p.0 + n.0 * lead, p.1 + n.1 * lead));
             } else if ahead > lead * 0.6 {
-                v.push((p.0 + n.0 * ahead * 0.5, p.1 + n.1 * ahead * 0.5));
+                // Two points on the normal keep the drawn curve straight
+                // through the first one, under the marker.
+                v.push((p.0 + n.0 * ahead * 0.3, p.1 + n.1 * ahead * 0.3));
+                v.push((p.0 + n.0 * ahead * 0.6, p.1 + n.1 * ahead * 0.6));
             }
             v
         };

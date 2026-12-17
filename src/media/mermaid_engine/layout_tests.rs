@@ -264,6 +264,79 @@ fn assert_edges_clear(source: &str) {
     }
 }
 
+/// 连线端点落在节点框的同一面上时至少隔开 `gap`，且都沿法线垂直出框（端点标记才端正）：
+/// 从端点沿路径走 12px 仍在法线上。
+fn assert_ends_apart(source: &str, gap: f64) {
+    let svg = mermaid_svg_for_export(source, false).expect("diagram renders");
+    let theme = mermaid_svg::Theme::default_theme();
+    let doc = roxmltree::Document::parse(&svg).expect("valid svg");
+    let mut nodes: Vec<Rect> = Vec::new();
+    let mut ends: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        match n.tag_name().name() {
+            "rect" if n.attribute("fill").is_some_and(|f| f.eq_ignore_ascii_case(&theme.flow_node_fill)) => {
+                let (x, y) = (attr(&n, "x"), attr(&n, "y"));
+                nodes.push(Rect { x0: x, y0: y, x1: x + attr(&n, "width"), y1: y + attr(&n, "height") });
+            }
+            "path" if n.attribute("fill") == Some("none") && n.attribute("stroke").is_some_and(|s| s != "none") => {
+                let pts = path_samples(n.attribute("d").unwrap_or(""));
+                if pts.len() < 2 {
+                    continue;
+                }
+                // 沿路径 12px 处的点
+                let at = |pts: &[(f64, f64)]| {
+                    let mut walked = 0.0;
+                    for w in pts.windows(2) {
+                        walked += (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+                        if walked >= 12.0 {
+                            return w[1];
+                        }
+                    }
+                    pts[pts.len() - 1]
+                };
+                let rev: Vec<(f64, f64)> = pts.iter().rev().copied().collect();
+                ends.push((pts[0], at(&pts)));
+                ends.push((rev[0], at(&rev)));
+            }
+            _ => {}
+        }
+    }
+    let outer: Vec<Rect> = nodes
+        .iter()
+        .filter(|r| !nodes.iter().any(|o| !std::ptr::eq(*r, o) && o.contains(r) && !r.contains(o)))
+        .copied()
+        .collect();
+    // (节点, 面, 沿面坐标)
+    let mut placed: Vec<(usize, usize, f64)> = Vec::new();
+    for &(e, next) in &ends {
+        for (i, r) in outer.iter().enumerate() {
+            let on = |v: f64, line: f64, lo: f64, hi: f64, u: f64| (v - line).abs() < 1.0 && u > lo - 1.0 && u < hi + 1.0;
+            let face = if on(e.1, r.y0, r.x0, r.x1, e.0) {
+                Some((0, e.0, next.0 - e.0))
+            } else if on(e.1, r.y1, r.x0, r.x1, e.0) {
+                Some((2, e.0, next.0 - e.0))
+            } else if on(e.0, r.x0, r.y0, r.y1, e.1) {
+                Some((3, e.1, next.1 - e.1))
+            } else if on(e.0, r.x1, r.y0, r.y1, e.1) {
+                Some((1, e.1, next.1 - e.1))
+            } else {
+                None
+            };
+            if let Some((f, t, drift)) = face {
+                assert!(drift.abs() < 1.0, "end {e:?} leaves its face at a slant (drift {drift})");
+                placed.push((i, f, t));
+            }
+        }
+    }
+    for (k, a) in placed.iter().enumerate() {
+        for b in &placed[k + 1..] {
+            if a.0 == b.0 && a.1 == b.1 {
+                assert!((a.2 - b.2).abs() >= gap - 0.5, "ends {:.1} and {:.1} on one face are too close", a.2, b.2);
+            }
+        }
+    }
+}
+
 /// 一串节点（按整段文字认）的中心是否落在同一条线上：`across` 为真比横坐标（上下排的图），否则比纵坐标。
 fn assert_lined_up(source: &str, chain: &[&str], across: bool) {
     let s = shapes(source);
@@ -702,4 +775,19 @@ fn class_namespaces_hold_only_their_classes() {
         CLASS_NAMESPACES,
         &[("Api", &["Controller", "Validator", "Mapper"]), ("Core", &["Service", "Policy", "Entity"])],
     );
+}
+
+#[test]
+fn er_and_class_ends_spread_along_faces_and_leave_square() {
+    // 以前几条边从相近方向进同一个实体，端点挤在一起，鱼尾和箭头斜着叠在一起
+    for (name, src) in [
+        ("er", ER),
+        ("er with a self relation", ER_SELF_AND_MANY),
+        ("class", CLASS),
+        ("class with multiplicities", CLASS_MULTIPLICITY),
+        ("class namespaces", CLASS_NAMESPACES),
+    ] {
+        eprintln!("checking {name}");
+        assert_ends_apart(src, 28.0);
+    }
 }
