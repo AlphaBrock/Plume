@@ -40,6 +40,9 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// 同一张图别的宽度的光栅图这么久没被画过就丢掉（含 GPU 纹理）。同一张图出现在两个宽度不同的卡片里时，
 /// 两张每帧都会被画到，不会互相挤掉。
 const STALE_VARIANT: Duration = Duration::from_millis(250);
+/// 这么久内画过的光栅图算作还在屏幕上，超出内存预算也不挤掉：几张大图同屏时总量超过预算，
+/// 挤掉一张它下一帧就重画、画完再挤掉另一张，卡片左上角的「正在渲染图表」会一直闪。
+const IN_VIEW: Duration = Duration::from_secs(1);
 
 /// 同一张图（源码 + 主题）在同一缩放倍率下的各个宽度归为一组。
 type VariantGroup = (u64, u32);
@@ -168,13 +171,18 @@ impl DiagramCache {
         true
     }
 
+    /// 超出条数或字节预算时，从最久没用的开始丢；屏幕上的（[`IN_VIEW`] 内画过）一张不丢，预算只回收滚走的图。
     fn evict_to_budget(&mut self, keep: u64) {
+        let now = Instant::now();
         while self.order.len() > MAX_MEMORY_DIAGRAMS || self.total_bytes > MAX_MEMORY_DIAGRAM_BYTES {
-            let Some(pos) = self
-                .order
-                .iter()
-                .position(|k| *k != keep && !matches!(self.entries.get(k), Some(Entry::Pending)))
-            else {
+            let in_view = |k: &u64| {
+                self.variants
+                    .get(k)
+                    .is_some_and(|(_, used)| now.duration_since(*used) < IN_VIEW)
+            };
+            let Some(pos) = self.order.iter().position(|k| {
+                *k != keep && !matches!(self.entries.get(k), Some(Entry::Pending)) && !in_view(k)
+            }) else {
                 break;
             };
             if let Some(old) = self.order.remove(pos) {
@@ -565,6 +573,32 @@ mod tests {
         assert!(matches!(cache.lookup1(src, 780.0), Lookup::Done(MermaidStatus::Ready(_))));
         assert!(!cache.entries.contains_key(&k1), "stale width dropped");
         assert_eq!(cache.order.len(), 1);
+    }
+
+    #[test]
+    fn diagrams_on_screen_stay_cached_past_the_byte_budget() {
+        let mut cache = DiagramCache::default();
+        // 1400×1000 BGRA 约 5.6MB：两张同屏就超过 8MB 预算
+        let big = || {
+            let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1000"/>"#;
+            Entry::Ready(rasterize(svg, 1400.0, 1.0).unwrap())
+        };
+        for src in [1u64, 2, 3] {
+            cache.natural.insert(src, Natural::Ready(1400.0));
+        }
+        let Lookup::Raster(k1, _) = cache.lookup1(1, 1400.0) else { panic!("first diagram rasters") };
+        assert!(cache.complete(k1, big()));
+        let Lookup::Raster(k2, _) = cache.lookup1(2, 1400.0) else { panic!("second diagram rasters") };
+        assert!(cache.complete(k2, big()));
+        // 两张都在屏幕上：谁也不能被挤掉，否则会轮流重画、一直闪「正在渲染」
+        assert!(matches!(cache.lookup1(1, 1400.0), Lookup::Done(MermaidStatus::Ready(_))));
+        assert!(matches!(cache.lookup1(2, 1400.0), Lookup::Done(MermaidStatus::Ready(_))));
+        // 早就滚走的那张给新图让位
+        cache.variants.get_mut(&k1).unwrap().1 = Instant::now() - Duration::from_secs(5);
+        let Lookup::Raster(k3, _) = cache.lookup1(3, 1400.0) else { panic!("third diagram rasters") };
+        assert!(cache.complete(k3, big()));
+        assert!(!cache.entries.contains_key(&k1), "off-screen diagram dropped");
+        assert!(cache.entries.contains_key(&k2) && cache.entries.contains_key(&k3));
     }
 
     #[test]
