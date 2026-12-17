@@ -125,7 +125,7 @@ pub(super) fn centre_loops(
 
 /// A drawn edge label's size: the shared `draw_edge_label` box.
 pub(super) fn label_size(text: &str, font_size: f64) -> Pt {
-    (super::metrics::text_width(text, 7.0, font_size) + 8.0, 18.0)
+    super::label::edge_label_size(text, font_size)
 }
 
 /// A route laid out to a node inside the box `b` (`[x0, y0, x1, y1]`), cut

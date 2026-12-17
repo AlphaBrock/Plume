@@ -32,7 +32,24 @@ pub(crate) fn edge_label_bg(
     );
 }
 
-/// Draw a centered single-line edge label on an opaque [`edge_label_bg`],
+/// Box `(w, h)` of an edge label: as wide as its widest line, one 18px row
+/// plus a [`LABEL_LINE_H`] step per further line. `SvgBuilder::text` stacks
+/// `\n` / `<br>` lines centred on the anchor, so a multi-line label measured
+/// as one line got a one-row slot in the layout and a background its later
+/// lines spilled out of (and a width counting every line end to end).
+///
+/// [`LABEL_LINE_H`]: super::builder::LABEL_LINE_H
+pub(crate) fn edge_label_size(text: &str, font_size: f64) -> (f64, f64) {
+    let lines = super::builder::split_label_lines(text);
+    let widest = lines
+        .iter()
+        .map(|l| super::metrics::text_width(&super::markup::strip_tags(l), 7.0, font_size))
+        .fold(0.0_f64, f64::max);
+    let step = super::builder::LABEL_LINE_H * super::metrics::font_scale(font_size);
+    (widest + 8.0, 18.0 + (lines.len().max(1) - 1) as f64 * step)
+}
+
+/// Draw a centered edge label on an opaque [`edge_label_bg`],
 /// matching upstream's edge-label styling (12px, theme foreground). Shared by
 /// the graph-shaped renderers (flowchart, state, class, ER, block).
 pub(crate) fn draw_edge_label(
@@ -41,8 +58,8 @@ pub(crate) fn draw_edge_label(
     text: &str,
     theme: &Theme,
 ) {
-    let w = super::metrics::text_width(text, 7.0, theme.font_size) + 8.0;
-    edge_label_bg(svg, mx, my, w, 18.0, theme);
+    let (w, h) = edge_label_size(text, theme.font_size);
+    edge_label_bg(svg, mx, my, w, h, theme);
     svg.text(
         mx,
         my + 4.0,
