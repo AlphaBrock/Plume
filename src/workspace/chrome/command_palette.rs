@@ -383,7 +383,7 @@ impl MarkdownWorkspace {
             .bordered(false)
             .highlight_matches(true)
             .max_h(px(360.))
-            .rounded(px(12.))
+            .rounded(px(11.))
             .placeholder(locale.text("cmd_placeholder"))
             .empty(move |_, _, cx| {
                 div()
@@ -468,7 +468,7 @@ impl MarkdownWorkspace {
         }
 
         let card = presence.apply(
-            theme::floating_panel(cx)
+            theme::overlay_card(cx)
                 .w(px(540.))
                 .max_w_full()
                 .overflow_hidden()

@@ -74,7 +74,7 @@ impl MarkdownWorkspace {
             return None;
         }
         let card = presence.apply(
-            theme::floating_panel(cx)
+            theme::overlay_card(cx)
                 .id("global-search-card")
                 .w(px(PANEL_W))
                 .max_w_full()

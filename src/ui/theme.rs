@@ -294,6 +294,18 @@ pub fn card_shadow(cx: &App) -> Vec<BoxShadow> {
 }
 
 /// 浮层弹窗/菜单底板：始终使用不透明 `theme.popover`，叠在玻璃上不会透出后面的字。
+/// 居中大浮层（命令面板、全局搜索）的外框：按 `docs/DESIGN.md` 用 11px 圆角、一道细边，不加阴影
+pub fn overlay_card(cx: &App) -> Div {
+    let theme = cx.theme();
+    let dark = theme.mode.is_dark();
+    div()
+        .bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .border_1()
+        .border_color(rgba(if dark { 0xffffff1f } else { 0x0f172a18 }))
+        .rounded(px(11.))
+}
+
 pub fn floating_panel(cx: &App) -> Div {
     let theme = cx.theme();
     let dark = theme.mode.is_dark();
