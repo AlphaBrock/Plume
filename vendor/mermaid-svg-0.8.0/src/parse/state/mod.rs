@@ -69,7 +69,8 @@ pub(crate) fn parse(input: &str) -> Result<StateDiagram, ParseError> {
                 let note = StateNote {
                     target: std::mem::take(target),
                     position: *pos,
-                    text: text_lines.join(" "),
+                    // Each written line stays a line of the note.
+                    text: text_lines.join("\n"),
                 };
                 diag.notes.push(note);
                 pending_note = None;

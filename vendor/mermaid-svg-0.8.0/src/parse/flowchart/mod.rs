@@ -67,7 +67,51 @@ use edge::edge_attr_stmt;
 use header::{handle_subgraph_open, parse_direction, parse_header, split_semicolons};
 use node::parse_statement;
 
+/// A markdown string (`"`…`"`) may run over several source lines; the
+/// statements below are read a line at a time, so its line breaks become
+/// `<br>` (which the label renderer breaks on) and the lines it took are
+/// added back after it, keeping later line numbers in errors right.
+fn join_markdown_strings(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains("\"`") {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let (mut inside, mut owed) = (false, 0usize);
+    let mut rest = input;
+    while let Some(c) = rest.chars().next() {
+        if !inside && rest.starts_with("\"`") {
+            inside = true;
+            out.push_str("\"`");
+            rest = &rest[2..];
+            continue;
+        }
+        if inside && rest.starts_with("`\"") {
+            inside = false;
+            out.push_str("`\"");
+            rest = &rest[2..];
+            continue;
+        }
+        match c {
+            '\r' if inside => {}
+            '\n' if inside => {
+                out.push_str("<br>");
+                owed += 1;
+            }
+            '\n' => {
+                out.push('\n');
+                out.extend(std::iter::repeat_n('\n', owed));
+                owed = 0;
+            }
+            _ => out.push(c),
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 pub(crate) fn parse(input: &str) -> Result<FlowchartDiagram, ParseError> {
+    let joined = join_markdown_strings(input);
+    let input = joined.as_ref();
     let mut diag = FlowchartDiagram::default();
     let mut header_seen = false;
     let mut nodes_by_id: HashMap<String, usize> = HashMap::new();

@@ -313,6 +313,14 @@ fn crosses(a: Vec2, b: Vec2, rect: Rect) -> bool {
     enter < leave
 }
 
+/// 自己连自己的线：从右边出去，绕到上面，从上边回来。reach 是往外伸多远，每段都至少这么长，
+/// 两头放得下箭头、菱形这些标记，线上的字也不会压在形状上。
+pub fn self_loop(area: Rect, reach: f32) -> Vec<Vec2> {
+    let (right, top) = (area.right(), area.y);
+    let (out, back) = (area.y + area.h.min(reach * 2.) / 2., right - area.w.min(reach * 2.) / 2.);
+    vec![vec2(right, out), vec2(right + reach, out), vec2(right + reach, top - reach), vec2(back, top - reach), vec2(back, top)]
+}
+
 /// 这条线有没有从某个障碍里穿过去。
 pub fn blocked(points: &[Vec2], obstacles: &[Rect]) -> bool {
     points.windows(2).any(|pair| obstacles.iter().any(|rect| crosses(pair[0], pair[1], *rect)))

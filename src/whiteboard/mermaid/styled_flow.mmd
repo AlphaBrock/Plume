@@ -1,0 +1,67 @@
+graph TD
+    A(["1. 环境部署"])
+
+    B["2. 生产架构评审"]
+
+    subgraph S3 ["3. 测试环境功能验证"]
+        C1["三方对接（LDAP/告警对接）"]
+        C2["海量数据采集"]
+        C3["数据接入"]
+        C4["面向领导的Demo环境搭建"]
+    end
+
+    D1["4. 生产双中心部署"]
+    D2["5. 测试环境数据迁移至生产"]
+    D["6. 生产Agent部署"]
+    E[("7. 数据采集")]
+
+    subgraph S6 ["8. 客户指导"]
+        F1["数据接入"]
+        F2["告警配置"]
+        F3["问题答疑处理"]
+    end
+
+    %% 并行分支：1 同时指向 2 和 3的各子项
+    A --> B
+    A --> C1
+    A --> C2
+    A --> C3
+    A --> C4
+
+    %% 并行汇聚：2 和 3的各子项 汇聚到 4（生产双中心部署）
+    B --> D1
+    C1 --> D1
+    C2 --> D1
+    C3 --> D1
+    C4 --> D1
+
+    %% 新增步骤串联与后续流程
+    D1 --> D2
+    D2 --> D
+    D --> E
+    E --> F1
+    E --> F2
+    E --> F3
+
+    %% 样式定义
+    classDef step1 fill:#E3F2FD,stroke:#1E88E5,stroke-width:2px,color:#0D47A1;
+    classDef step2 fill:#F3E5F5,stroke:#8E24AA,stroke-width:2px,color:#4A148C;
+    classDef step3Sub fill:#FFF8E1,stroke:#FFA000,stroke-width:1.5px,color:#E65100,stroke-dasharray: 3 3;
+    classDef step3Box fill:#FFF3E0,stroke:#FB8C00,stroke-width:2px,color:#E65100;
+    classDef stepNew1 fill:#E8EAF6,stroke:#3949AB,stroke-width:2px,color:#1A237E;
+    classDef stepNew2 fill:#E0F2F1,stroke:#00897B,stroke-width:2px,color:#004D40;
+    classDef step4 fill:#E8F5E9,stroke:#43A047,stroke-width:2px,color:#1B5E20;
+    classDef step5 fill:#E0F7FA,stroke:#00ACC1,stroke-width:2px,color:#006064;
+    classDef step6Sub fill:#FFFFFF,stroke:#546E7A,stroke-width:1.5px,color:#263238,stroke-dasharray: 3 3;
+    classDef step6Box fill:#ECEFF1,stroke:#607D8B,stroke-width:2px,color:#263238;
+
+    class A step1;
+    class B step2;
+    class C1,C2,C3,C4 step3Sub;
+    class S3 step3Box;
+    class D1 stepNew1;
+    class D2 stepNew2;
+    class D step4;
+    class E step5;
+    class F1,F2,F3 step6Sub;
+    class S6 step6Box;

@@ -176,8 +176,21 @@ pub(super) fn draw_composites(
 /// Space between a state and a note beside it.
 pub(super) const NOTE_GAP: f64 = 14.0;
 
+/// A note's width: its widest line (a note written over several lines keeps
+/// them) plus padding.
 pub(super) fn note_width(note: &StateNote, font_size: f64) -> f64 {
-    (crate::svg::metrics::text_width(&note.text, 7.0, font_size) + 20.0).max(80.0)
+    let widest = crate::svg::builder::split_label_lines(&note.text)
+        .iter()
+        .map(|line| crate::svg::metrics::text_width(line, 7.0, font_size))
+        .fold(0.0_f64, f64::max);
+    (widest + 20.0).max(80.0)
+}
+
+/// A note's height: one 32px row plus a label line per further line.
+fn note_height(note: &StateNote, font_size: f64) -> f64 {
+    let lines = crate::svg::builder::split_label_lines(&note.text).len().max(1);
+    let step = crate::svg::builder::LABEL_LINE_H * crate::svg::metrics::font_scale(font_size);
+    32.0 + (lines - 1) as f64 * step
 }
 
 pub(super) fn note_box(
@@ -200,7 +213,7 @@ pub(super) fn note_box(
         return None;
     };
     let nw = note_width(note, theme.font_size);
-    let nh = 32.0;
+    let nh = note_height(note, theme.font_size);
     let (nx, ny) = match note.position {
         NotePosition::RightOf => (cx + w / 2.0 + NOTE_GAP, cy - nh / 2.0),
         NotePosition::LeftOf => (cx - w / 2.0 - NOTE_GAP - nw, cy - nh / 2.0),

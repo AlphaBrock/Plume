@@ -185,3 +185,16 @@ fn inline_class_on_transition() {
     assert_eq!(state(&d, "B").classes, vec!["bar".to_string()]);
     assert_eq!(d.transitions[0].label.as_deref(), Some("go"));
 }
+
+#[test]
+fn a_description_after_a_transition_is_the_state_text() {
+    let d = parse("stateDiagram-v2\nIdle --> Run\nIdle : waiting for input\n").unwrap();
+    let idle = d.states.iter().find(|s| s.id == "Idle").unwrap();
+    assert_eq!(idle.label, "waiting for input");
+}
+
+#[test]
+fn a_note_over_several_lines_keeps_them() {
+    let d = parse("stateDiagram-v2\nA --> B\nnote left of B\n  first line\n  second line\nend note\n").unwrap();
+    assert_eq!(d.notes[0].text, "first line\nsecond line");
+}

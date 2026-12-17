@@ -182,3 +182,11 @@ fn top_level_direction_is_tolerated_no_op() {
     let d = parse("flowchart TD\ndirection LR\nA-->B\n").unwrap();
     assert_eq!(d.direction, FlowDirection::TopDown);
 }
+
+#[test]
+fn a_markdown_string_over_several_lines_is_one_label() {
+    let d = parse("flowchart LR\n  a(\"`The **cat**\nin the hat`\") --> b\n  b --> c\n").unwrap();
+    let a = d.nodes.iter().find(|n| n.id == "a").unwrap();
+    assert!(a.text.contains("The **cat**<br>in the hat"), "{}", a.text);
+    assert_eq!(d.edges.len(), 2);
+}

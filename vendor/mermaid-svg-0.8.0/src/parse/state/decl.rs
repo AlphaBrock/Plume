@@ -152,7 +152,9 @@ pub(super) fn ensure_state(
     kind: StateKind,
 ) {
     if let Some(&i) = existing.get(id) {
-        if !label.is_empty() && diag.states[i].label.is_empty() {
+        // A state first named by a transition carries its id as label; a later
+        // `X : description` is its text then, as upstream shows it.
+        if !label.is_empty() && (diag.states[i].label.is_empty() || diag.states[i].label == id) {
             diag.states[i].label = label.to_string();
         }
         if matches!(diag.states[i].kind, StateKind::Normal) && kind != StateKind::Normal {
