@@ -57,7 +57,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, PROCESS_PER_MONITOR_DPI_AWARE, SetProcessDpiAwareness,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateIconIndirect, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
+    BringWindowToTop, CreateIconIndirect, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
     IsIconic, PostMessageW, SM_CXICON, SM_CXSMICON, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
     USER_DEFAULT_SCREEN_DPI, WM_SETICON, WM_USER,
@@ -315,6 +315,23 @@ pub fn bring_window_to_front(window: &Window) {
         }
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// 不抢焦点地提醒用户：窗口在后台时让任务栏按钮闪烁，直到用户切回来
+pub fn flash_taskbar(window: &Window) {
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd,
+        dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+        uCount: 0,
+        dwTimeout: 0,
+    };
+    unsafe {
+        let _ = FlashWindowEx(&info);
     }
 }
 

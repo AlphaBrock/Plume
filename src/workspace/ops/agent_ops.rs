@@ -791,8 +791,11 @@ impl MarkdownWorkspace {
         };
         let path = canonical_display(&path);
         self.open_file_from_path(path.clone(), window, cx);
-        crate::platform::bring_window_to_front(window);
-        window.activate_window();
+        // 不抢焦点（设计文档 7.2）：用户可能正在 AI 客户端里打字，抢过来会把字打进文档。
+        // 窗口在后台时只让任务栏按钮闪烁
+        if !window.is_window_active() {
+            crate::platform::flash_taskbar(window);
+        }
         let mut out = json!({ "path": paths::display(&path), "mode": "live", "opened": true });
         if let Some(r) = r {
             // 文件可能在后台异步加载；已经是当前文档时直接定位

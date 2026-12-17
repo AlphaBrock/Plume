@@ -177,7 +177,7 @@ src/workspace/home_view/settings_view/agent.rs  设置 → AI 工具接入（开
 | `append_doc` | `path`、`markdown`、`after_heading?` | 追加到文末，或追加到指定标题下那一节的末尾 |
 | `rename_doc` | `path`、`new_path` | 同时更新已打开的标签；**不改其他文档里指向它的链接**（双链功能落地后再做） |
 | `delete_doc` | `path` | 移入回收站（`IFileOperation` + `FOF_ALLOWUNDO`），并按确认策略处理（见 7.4）；已打开的标签按"被外部删除"处理，保留内存里的正文 |
-| `open_doc` | `path`、`ref?` | live 模式下打开文档并滚动到指定块，复用现有的源码定位闪烁效果；headless 模式下启动 Plume 打开该文件 |
+| `open_doc` | `path`、`ref?` | live 模式下打开文档并滚动到指定块，复用现有的源码定位闪烁效果；不抢焦点，窗口在后台时只让任务栏按钮闪烁（用户可能正在 AI 客户端里打字）；headless 模式下启动 Plume 打开该文件 |
 
 ### 5.4 进度上报（尽力而为）
 
