@@ -4,7 +4,7 @@
 //! 1. 解析 GitHub Releases 最新版本及可热更新资产（优先 `Plume-<ver>-windows-<arch>.zip`，兼容旧版裸 `Plume.exe`）与 `.sha256` 校验资产；
 //! 2. 后台流式下载更新包，执行纯 Rust SHA-256 校验，zip 包解压出 `Plume.exe` 并核对 CRC-32 与 PE 头部；
 //! 3. 将当前所有打开标签页（含未保存正文、光标、滚动、窗口几何与界面状态）写入临时 `HotHandoffSnapshot`；
-//! 4. 利用 NTFS 允许重命名运行中 exe 的特性执行原子换壳（`Plume.exe` → `Plume.exe.old`，写入新 `Plume.exe`）；
+//! 4. 利用 NTFS 允许重命名运行中 exe 的特性执行原子换壳（`Plume.exe` → `Plume.exe.old.<时间戳>.<pid>`，写入新 `Plume.exe`）；
 //! 5. 拉起新版本 `Plume.exe --hot-handoff <snapshot> --handoff-token <token>` 并监听一次性命名管道等待 `READY`；
 //! 6. 收到 `READY` 后旧进程静默退出；若超时或启动失败，`SwapGuard` 自动将 `.old` 原子回滚，旧进程毫发无损继续运行。
 
@@ -646,21 +646,56 @@ pub fn extract_exe_from_zip(zip: &[u8], max_len: usize) -> Result<Vec<u8>, Strin
     Err(bad("Plume.exe not found in archive"))
 }
 
-/// 启动时自动清理上一次热更新遗留的 `Plume.exe.old` 备份文件。
+/// 启动时自动清理之前热更新遗留的 `Plume.exe.old*` 备份文件。
 pub fn cleanup_stale_old_binary() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let old = backup_path_for(&exe);
-    if old.exists() {
-        let _ = fs::remove_file(&old);
+    if let Ok(exe) = std::env::current_exe() {
+        cleanup_old_binaries_for(&exe);
     }
 }
 
+/// 删除 `exe` 旁边所有 `<exe 文件名>.old` 和 `<exe 文件名>.old.*`（旧版本用的固定名和现在的唯一名）。
+/// 还在运行的（例如 AI 客户端常驻的 `Plume.exe mcp` 桥接进程）删不掉，留到下次再清。
+pub fn cleanup_old_binaries_for(exe: &Path) {
+    let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let legacy = format!("{name}.old");
+    let prefix = format!("{name}.old.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if (file_name.eq_ignore_ascii_case(&legacy)
+            || file_name.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&prefix)))
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// 换壳时旧版本的备份名，每次都不一样：上一次的备份可能还被桥接进程占用（设计文档 AGENT_MCP_DESIGN 8.3），
+/// 固定名字会让这次重命名失败、热更新失败。
 pub fn backup_path_for(exe: &Path) -> PathBuf {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
     let mut os = exe.as_os_str().to_os_string();
-    os.push(".old");
-    PathBuf::from(os)
+    os.push(format!(".old.{millis}.{}", std::process::id()));
+    let mut path = PathBuf::from(os);
+    // 同一毫秒内再换一次壳（测试里会）时加序号
+    let mut seq = 1;
+    while path.exists() {
+        let mut os = exe.as_os_str().to_os_string();
+        os.push(format!(".old.{millis}.{}.{seq}", std::process::id()));
+        path = PathBuf::from(os);
+        seq += 1;
+    }
+    path
 }
 
 pub fn staging_path_for(exe: &Path) -> PathBuf {
@@ -677,12 +712,9 @@ pub struct SwapGuard {
 }
 
 impl SwapGuard {
-    /// 将正在运行的 `current_exe` 重命名为 `current_exe.old`，并把已校验好的 `staged_new_exe` 原子就位。
+    /// 将正在运行的 `current_exe` 重命名为唯一的 `current_exe.old.*`，并把已校验好的 `staged_new_exe` 原子就位。
     pub fn swap(current_exe: &Path, staged_new_exe: &Path) -> Result<Self, String> {
         let backup_exe = backup_path_for(current_exe);
-        if backup_exe.exists() {
-            let _ = fs::remove_file(&backup_exe);
-        }
         fs::rename(current_exe, &backup_exe)
             .map_err(|e| format!("failed to move current binary aside (permission denied?): {e}"))?;
         if let Err(err) = fs::rename(staged_new_exe, current_exe) {
@@ -699,6 +731,12 @@ impl SwapGuard {
 
     pub fn commit(&mut self) {
         self.committed = true;
+    }
+
+    /// 旧版本备份到了哪里
+    #[cfg(test)]
+    pub fn backup_path(&self) -> &Path {
+        &self.backup_exe
     }
 
     pub fn rollback(&mut self) {
@@ -1000,24 +1038,68 @@ mod tests {
         fs::write(&cur, b"MZ-old-binary").unwrap();
         fs::write(&staged, b"MZ-new-binary").unwrap();
 
-        {
+        let backup = {
             let guard = SwapGuard::swap(&cur, &staged).unwrap();
             assert_eq!(fs::read(&cur).unwrap(), b"MZ-new-binary");
-            assert_eq!(fs::read(backup_path_for(&cur)).unwrap(), b"MZ-old-binary");
+            assert_eq!(fs::read(guard.backup_path()).unwrap(), b"MZ-old-binary");
             // 未 commit 离开作用域 → 自动回滚
-            drop(guard);
-        }
+            guard.backup_path().to_path_buf()
+        };
         assert_eq!(fs::read(&cur).unwrap(), b"MZ-old-binary");
-        assert!(!backup_path_for(&cur).exists());
+        assert!(!backup.exists());
 
         // commit 后保留新二进制
         fs::write(&staged, b"MZ-v2-binary").unwrap();
-        {
+        let backup = {
             let mut guard = SwapGuard::swap(&cur, &staged).unwrap();
             guard.commit();
-        }
+            guard.backup_path().to_path_buf()
+        };
         assert_eq!(fs::read(&cur).unwrap(), b"MZ-v2-binary");
-        assert_eq!(fs::read(backup_path_for(&cur)).unwrap(), b"MZ-old-binary");
+        assert_eq!(fs::read(&backup).unwrap(), b"MZ-old-binary");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 上一次的备份还被常驻的 `Plume.exe mcp` 占着（不能删、不能覆盖）时，热更新照样成功；
+    /// 启动清理删掉能删的，删不掉的留着。
+    #[cfg(windows)]
+    #[test]
+    fn swap_succeeds_while_an_old_backup_is_still_in_use() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = std::env::temp_dir().join(format!("plume-swap-busy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cur = dir.join("Plume.exe");
+        let staged = dir.join("Plume.exe.new");
+        let legacy = dir.join("Plume.exe.old");
+        let stale = dir.join("Plume.exe.old.1.2");
+        fs::write(&cur, b"MZ-v1").unwrap();
+        fs::write(&legacy, b"MZ-v0").unwrap();
+        fs::write(&stale, b"MZ-v0b").unwrap();
+        fs::write(dir.join("Plume.exe.new.9"), b"staging").unwrap();
+        // 模拟运行中的旧 exe：不允许删除
+        let busy = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&legacy).unwrap();
+        assert!(fs::remove_file(&legacy).is_err());
+
+        fs::write(&staged, b"MZ-v2").unwrap();
+        let backup = {
+            let mut guard = SwapGuard::swap(&cur, &staged).expect("swap must not depend on the old backup");
+            guard.commit();
+            guard.backup_path().to_path_buf()
+        };
+        assert_eq!(fs::read(&cur).unwrap(), b"MZ-v2");
+        assert_eq!(fs::read(&backup).unwrap(), b"MZ-v1");
+
+        cleanup_old_binaries_for(&cur);
+        assert!(legacy.exists(), "a backup still in use stays");
+        assert!(!stale.exists());
+        assert!(!backup.exists());
+        assert!(cur.exists());
+        assert!(dir.join("Plume.exe.new.9").exists(), "other files are left alone");
+        drop(busy);
+        cleanup_old_binaries_for(&cur);
+        assert!(!legacy.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
