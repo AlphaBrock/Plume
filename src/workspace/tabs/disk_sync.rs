@@ -3,6 +3,7 @@
 //! - 外部修改已打开文档：若标签无未保存改动（`!dirty`）且内容确有变化，静默自动重载并轻提示；
 //!   若存在未保存改动则保留用户输入，仅提示磁盘已有更新
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -14,6 +15,8 @@ use gpui_kit::prelude::*;
 use crate::markdown::richtext::RichDoc;
 use crate::storage::{self, fileio};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::ops::agent_ops::remap_leaf;
+use crate::workspace::substates::agent::{AgentFlash, AgentLogItem};
 use crate::workspace::tabs::{DiskStamp, file_disk_stamp, same_path};
 use crate::workspace::types::{EditorViewMode, action_button, lucide_icon};
 
@@ -217,6 +220,26 @@ impl MarkdownWorkspace {
                     if current_md == text {
                         continue;
                     }
+                    // 和重载前按块比较：没变的块沿用原来的块 ID（排版缓存不失效、页面不跳），变了的块闪一下，
+                    // 活动页记一条“外部修改”（AI 没用 Plume 的工具、直接改文件时也能看到改了哪里，设计文档 6.6）
+                    let mut reloaded = reloaded;
+                    let (pairs, changed_ids, old_len) = {
+                        let old = &self.tab_doc(ix).blocks;
+                        let pairs = crate::agent::doc_ops::match_blocks(old, &reloaded.blocks);
+                        reloaded.reuse_block_ids(old, &pairs);
+                        let kept: HashSet<usize> = pairs.iter().map(|&(_, n)| n).collect();
+                        let changed: HashSet<u64> = (0..reloaded.blocks.len())
+                            .filter(|n| !kept.contains(n))
+                            .map(|n| reloaded.blocks[n].id())
+                            .collect();
+                        (pairs, changed, old.len())
+                    };
+                    let new_len = reloaded.blocks.len();
+                    let mut item = AgentLogItem::new("external", "external", String::new(), None);
+                    item.path = Some(path.clone());
+                    item.changed = Some(changed_ids.len() as u64);
+                    item.removed = Some(old_len.saturating_sub(pairs.len()) as u64);
+                    self.agent.push_item(item);
                     if ix == self.active_tab {
                         // 正在编辑白板时先同步写回；若写回导致文档变脏则放弃静默覆盖，保护用户画作
                         if self.whiteboard_editor.is_some() {
@@ -230,18 +253,32 @@ impl MarkdownWorkspace {
                         }
                         let prev_scroll = self.scroll_handle.offset();
                         self.doc = reloaded;
-                        self.view_cache.measured.borrow_mut().blocks.clear();
-                        self.collapsed_code_blocks.clear();
+                        // 块 ID 沿用了，按 ID 存的实测高度和折叠状态仍然有效，不清
                         self.reset_doc_view_state();
+                        if let Some(leaf) = self.cursor_leaf {
+                            let (new_leaf, exact) = remap_leaf(leaf, &pairs, new_len);
+                            self.cursor_leaf = Some(new_leaf);
+                            if !exact {
+                                self.anchor_leaf = None;
+                                self.cursor_anchor = 0;
+                                self.cursor_head = gpui_kit::base::text::editor_host::Caret::new(0);
+                            }
+                        }
                         self.clamp_cursor_after_doc_change();
                         self.scroll_handle.set_offset(prev_scroll);
                         if self.mode != EditorViewMode::Wysiwyg {
                             self.sync_source_editor_from_doc(false, window, cx);
+                        } else if !changed_ids.is_empty() {
+                            self.agent.flash = Some(AgentFlash {
+                                tab_id,
+                                blocks: changed_ids,
+                                started: std::time::Instant::now(),
+                                reduced_motion: cx.reduce_motion(),
+                            });
                         }
                     } else {
                         self.tabs[ix].doc = reloaded;
-                        self.tabs[ix].measured.blocks.clear();
-                        self.tabs[ix].collapsed_code_blocks.clear();
+                        self.tabs[ix].remap_cursor(&|leaf| remap_leaf(leaf, &pairs, new_len));
                     }
                     ui_changed = true;
                     let name = path
