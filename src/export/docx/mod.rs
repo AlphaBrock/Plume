@@ -7,7 +7,7 @@
 
 mod builder;
 mod math_omml;
-mod media;
+pub(crate) mod media;
 mod ooxml_parts;
 mod xml;
 pub(crate) mod zip_writer;

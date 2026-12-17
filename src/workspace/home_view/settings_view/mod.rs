@@ -649,6 +649,20 @@ impl MarkdownWorkspace {
                     pal,
                 ),
                 settings_row(
+                    locale.text("settings_paste_convert_html").to_string(),
+                    Some(locale.text("settings_paste_convert_html_desc").to_string()),
+                    Switch::new("set-paste-html")
+                        .small()
+                        .checked(self.prefs.paste_convert_html)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.prefs.paste_convert_html = *checked;
+                            storage::save_prefs(&this.prefs);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    pal,
+                ),
+                settings_row(
                     locale.text("settings_copy_line_no_sel").to_string(),
                     Some(locale.text("settings_copy_line_no_sel_desc").to_string()),
                     Switch::new("set-copy-line")

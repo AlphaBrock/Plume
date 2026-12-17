@@ -162,6 +162,8 @@ pub struct WorkspacePrefs {
     pub copy_markdown_by_default: bool,
     /// 复制或剪切时若无选区，则复制或剪切光标所在整行/块
     pub copy_cut_line_without_selection: bool,
+    /// 粘贴网页、Word 等带格式的内容时（剪贴板里有 HTML），转换成 Markdown
+    pub paste_convert_html: bool,
     /// 新建文档默认换行符（LF / CRLF）
     pub default_line_ending: DefaultLineEnding,
     /// 图像：插入图片时的动作
@@ -238,6 +240,7 @@ impl Default for WorkspacePrefs {
             show_block_markdown_source: false,
             copy_markdown_by_default: false,
             copy_cut_line_without_selection: false,
+            paste_convert_html: true,
             default_line_ending: DefaultLineEnding::default(),
             image_insert_action: ImageInsertAction::NoAction,
             image_custom_path: String::new(),

@@ -45,8 +45,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::command::CommandState;
 use gpui_kit::component::input::{
-    Editor, EditorState, Escape as InputEscape, GutterStyle, InputState, Replace as InputReplace,
-    Search as InputSearch,
+    Editor, EditorState, Escape as InputEscape, GutterStyle, InputState, Paste as InputPaste,
+    Replace as InputReplace, Search as InputSearch,
 };
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tree::TreeState;
@@ -1407,6 +1407,12 @@ impl Render for MarkdownWorkspace {
                     return;
                 }
                 this.open_find_panel(true, window, cx);
+            }))
+            // 源码模式粘贴网页、Word 内容时先转成 Markdown；不是这种情况就放行给输入框
+            .capture_action(cx.listener(|this, _: &InputPaste, window, cx| {
+                if this.paste_html_into_source(window, cx) {
+                    cx.stop_propagation();
+                }
             }))
             .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
                 if this.find.open {

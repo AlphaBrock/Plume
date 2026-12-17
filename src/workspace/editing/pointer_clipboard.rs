@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    ClipboardEntry, ClipboardItem, Context, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Window, px,
+    App, ClipboardEntry, ClipboardItem, Context, Focusable, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Window, px,
 };
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::WindowExt;
@@ -552,6 +552,17 @@ impl MarkdownWorkspace {
             return;
         };
 
+        // 0. 从网页、Word、Excel 复制的带格式内容：剪贴板里有 HTML 也有纯文本时转成 Markdown。
+        //    只有图片没有文字（浏览器"复制图片"）时仍走下面的位图粘贴；转不出结构时按纯文本粘贴
+        if self.prefs.paste_convert_html
+            && !self.cursor_in_raw_text_block()
+            && item.text().is_some_and(|t| !t.trim().is_empty())
+            && let Some(markdown) = self.clipboard_html_as_markdown()
+        {
+            self.paste_text(&markdown, window, cx);
+            return;
+        }
+
         // 1. 剪贴板含图片位图（如截图工具、微信、浏览器复制图片、或本编辑器复制的图片）
         for entry in item.entries() {
             if let ClipboardEntry::Image(clip_img) = entry {
@@ -620,6 +631,86 @@ impl MarkdownWorkspace {
         if let Some(text) = item.text() {
             self.paste_text(&text, window, cx);
         }
+    }
+
+    /// 光标在代码块、公式块这类按原文编辑的块里（粘贴进去的就是字面文本）
+    fn cursor_in_raw_text_block(&self) -> bool {
+        matches!(
+            self.cursor_leaf,
+            Some(LeafAddr::Block(idx)) if self.doc.blocks.get(idx).is_some_and(|b| b.raw_text().is_some())
+        )
+    }
+
+    /// 读剪贴板里的 HTML 并转成 Markdown；没有 HTML 或内容里没有任何结构、格式时返回 `None`。
+    /// 结果是块级内容（标题、列表、表格……）时末尾补一个换行，让 [`Self::paste_text`] 按块拆分插入。
+    pub(in crate::workspace) fn clipboard_html_as_markdown(&self) -> Option<String> {
+        #[cfg(windows)]
+        let html = platform::clipboard_html::read_clipboard_html()?;
+        #[cfg(not(windows))]
+        let html: platform::clipboard_html::ClipboardHtml = None?;
+        let mut resolve = |src: &str| self.store_pasted_html_image(src);
+        let mut markdown = crate::markdown::html_to_md::html_to_markdown(
+            &html.fragment,
+            html.source_url.as_deref(),
+            &mut resolve,
+        )?;
+        let first = markdown.lines().next().unwrap_or("");
+        let block_start = first.starts_with('#')
+            || first.starts_with("> ")
+            || first.starts_with("- ")
+            || first.starts_with('|')
+            || first.starts_with("```")
+            || first == "---"
+            || first
+                .split_once(". ")
+                .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if block_start && !markdown.contains('\n') {
+            markdown.push('\n');
+        }
+        Some(markdown)
+    }
+
+    pub(in crate::workspace) fn source_editor_focused(&self, window: &Window, cx: &App) -> bool {
+        self.source_editor.focus_handle(cx).is_focused(window)
+    }
+
+    /// 源码模式下输入框的 Paste 动作（Ctrl+V）在根节点先截获：剪贴板里是网页、Word 复制的带格式内容时
+    /// 插入转换后的 Markdown（一步撤销）并返回 `true`；否则返回 `false`，交给输入框照常粘贴纯文本。
+    pub(in crate::workspace) fn paste_html_into_source(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.mode != EditorViewMode::SourceCode
+            || !self.prefs.paste_convert_html
+            || !self.source_editor_focused(window, cx)
+            || !cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|t| !t.trim().is_empty())
+        {
+            return false;
+        }
+        let Some(markdown) = self.clipboard_html_as_markdown() else {
+            return false;
+        };
+        let markdown = markdown.trim_end_matches('\n').to_string();
+        self.source_editor.update(cx, |ed, cx| ed.replace(markdown, window, cx));
+        true
+    }
+
+    /// Ctrl+Shift+V：只取剪贴板里的纯文本，不转换 HTML、不插图片，Markdown 符号按字面显示。
+    pub(in crate::workspace) fn paste_plain_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if self.mode != EditorViewMode::Wysiwyg {
+            self.source_editor.update(cx, |ed, cx| ed.replace(text, window, cx));
+            return;
+        }
+        if self.cursor_in_raw_text_block() {
+            self.paste_text(&text, window, cx);
+            return;
+        }
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let literal = crate::markdown::html_to_md::escape_plain_text(&normalized);
+        self.paste_text(&literal, window, cx);
     }
 
     pub(in crate::workspace) fn paste_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {

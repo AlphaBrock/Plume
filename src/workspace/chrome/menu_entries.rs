@@ -445,6 +445,10 @@ impl MarkdownWorkspace {
                 this.paste_from_clipboard(window, cx)
             })
             .icon("icons/clipboard-paste.svg", None),
+            MenuEntry::item(locale.text("ctx_paste_plain"), |this, window, cx| {
+                this.paste_plain_text(window, cx)
+            })
+            .icon("icons/clipboard-paste.svg", None),
             MenuEntry::separator(),
             MenuEntry::label(locale.text("ctx_convert_to")),
             MenuEntry::item(locale.text("blk_h1"), set_level(1)).icon("icons/heading-1.svg", None),

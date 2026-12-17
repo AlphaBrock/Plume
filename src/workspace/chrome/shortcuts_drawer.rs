@@ -324,6 +324,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     &[&["Ctrl", "Shift", "C"]],
                     "copy markdown",
                 ),
+                ShortcutRow::key(
+                    locale.text("ctx_paste_plain"),
+                    &[&["Ctrl", "Shift", "V"]],
+                    "paste plain text zhantie chun wenben",
+                ),
                 ShortcutRow::key(locale.text("sc_select_all"), &[&["Ctrl", "A"]], "select all quanxuan"),
                 ShortcutRow::key(
                     locale.text("sc_word_nav"),

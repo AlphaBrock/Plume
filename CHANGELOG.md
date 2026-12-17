@@ -4,6 +4,12 @@
 
 All notable changes to Plume are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Paste from Web Pages and Word as Markdown**: Content copied from browsers, Word, Excel or Google Docs keeps its headings, lists (including Word's numbered lists), tables, links, code, quotes, bold, italic and strikethrough. Word's `mso-` styling is dropped. Embedded and local images are saved to the media library without duplicates, and remote images keep their links. `Ctrl+Shift+V` (or **Paste as Plain Text** in the context menu) pastes plain text, and the conversion can be turned off in Settings.
+
 ## [0.5.2] - 2026-12-16
 
 ### Added

@@ -70,6 +70,70 @@ impl MarkdownWorkspace {
         Ok((stored, display))
     }
 
+    /// 粘贴 HTML 时处理其中一张图片的地址，返回写进 Markdown 的地址：
+    /// - data URI 和本地图片（Word 复制时放在临时目录的 `clip_image001.png` 等）存进图片目录，
+    ///   目录按「图像」偏好的复制位置，没设就是媒体库的按日期目录；文件名带内容哈希，同一张图只存一份；
+    /// - 远程图片保留原链接；
+    /// - 其他（`cid:`、`blob:`、读不到的本地文件）返回 `None`，丢掉这张图。
+    ///
+    /// 选了「上传到图床」时也只存到本地，不逐张调用 PicGo。
+    pub(in crate::workspace) fn store_pasted_html_image(&self, src: &str) -> Option<String> {
+        const MAX_PASTED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+        let src = src.trim();
+        let lower = src.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return Some(src.to_string());
+        }
+        let target_dir = crate::media::picgo::resolve_copy_target_dir(
+            self.prefs.image_insert_action,
+            &self.prefs.image_custom_path,
+            self.doc.file_path.as_deref(),
+        )
+        .or_else(|| storage::media_library_dated_dir(storage::MediaKind::Image))?;
+        let stored = if let Some(rest) = src.strip_prefix("data:") {
+            let (meta, payload) = rest.split_once(',')?;
+            let meta = meta.to_ascii_lowercase();
+            if !meta.starts_with("image/") || !meta.contains(";base64") {
+                return None;
+            }
+            let ext = match meta.split(';').next().unwrap_or("") {
+                "image/jpeg" | "image/jpg" => "jpg",
+                "image/gif" => "gif",
+                "image/webp" => "webp",
+                "image/bmp" => "bmp",
+                "image/svg+xml" => "svg",
+                _ => "png",
+            };
+            if payload.len() / 4 * 3 > MAX_PASTED_IMAGE_BYTES {
+                return None;
+            }
+            let bytes = crate::export::docx::media::base64_decode(payload)?;
+            if bytes.is_empty() {
+                return None;
+            }
+            let stem = format!("paste-{}", crate::platform::timestamp_slug());
+            storage::write_media_bytes_to(&target_dir, storage::MediaKind::Image, &bytes, &stem, ext)
+                .ok()?
+        } else {
+            let path = image_cache::resolve_local_image_path(src, None)?;
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !crate::markdown::richtext::is_image_extension(ext) {
+                return None;
+            }
+            match storage::media_library_root(storage::MediaKind::Image) {
+                Some(root) if path.starts_with(&root) => path,
+                _ => storage::copy_media_file_to(&target_dir, storage::MediaKind::Image, &path).ok()?,
+            }
+        };
+        Some(crate::media::picgo::format_local_image_markdown_path(
+            &stored,
+            self.doc.file_path.as_deref(),
+            self.prefs.image_prefer_relative,
+            self.prefs.image_prepend_dot_slash,
+            self.prefs.image_escape_url,
+        ))
+    }
+
     /// 格式化本地图片路径并按需解码预热缓存后插入文档。
     fn insert_local_image_formatted(
         &mut self,

@@ -641,6 +641,20 @@ impl MarkdownWorkspace {
             }
         }
 
+        // 源码模式 Ctrl+Shift+V 粘贴纯文本（Ctrl+V 的格式转换在根节点截获输入框的 Paste 动作，见
+        // `paste_html_into_source`：按键绑定先于 on_key_down，走到这里时输入框早已粘贴过了）
+        if self.mode == EditorViewMode::SourceCode
+            && ctrl
+            && shift
+            && !alt
+            && key == "v"
+            && self.source_editor_focused(window, cx)
+        {
+            self.paste_plain_text(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // 源码模式下 Ctrl+V 若剪贴板为截图或本地图片/视频文件，自动缓存并插入对应 Markdown / <video> 语法
         if self.mode == EditorViewMode::SourceCode && ctrl && !shift && !alt && key == "v" {
             let has_media = cx.read_from_clipboard().is_some_and(|item| {
@@ -744,6 +758,10 @@ impl MarkdownWorkspace {
                 }
                 "x" => {
                     self.cut_selection(window, cx);
+                    return;
+                }
+                "v" if shift => {
+                    self.paste_plain_text(window, cx);
                     return;
                 }
                 "v" => {

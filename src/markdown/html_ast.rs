@@ -673,19 +673,19 @@ fn inlines_are_visible(inlines: &[HtmlInline]) -> bool {
 // ============================================================================
 
 #[derive(Clone, Debug)]
-enum DomNode {
+pub(crate) enum DomNode {
     Text(String),
     Element(DomElement),
 }
 
 #[derive(Clone, Debug)]
-struct DomElement {
-    tag: String,
-    attrs: HashMap<String, String>,
-    children: Vec<DomNode>,
+pub(crate) struct DomElement {
+    pub(crate) tag: String,
+    pub(crate) attrs: HashMap<String, String>,
+    pub(crate) children: Vec<DomNode>,
 }
 
-fn is_void_tag(tag: &str) -> bool {
+pub(crate) fn is_void_tag(tag: &str) -> bool {
     matches!(
         tag,
         "area"
@@ -709,7 +709,7 @@ fn is_raw_ignored_tag(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "noscript" | "template")
 }
 
-fn parse_dom(input: &str) -> Vec<DomNode> {
+pub(crate) fn parse_dom(input: &str) -> Vec<DomNode> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
