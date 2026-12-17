@@ -1002,6 +1002,8 @@ impl MarkdownWorkspace {
         let (pad_top, pad_bottom, min_col_h) = match slide {
             Some(s) => (px(s.margin_y), px(s.margin_bottom), px(0.)),
             None if self.prefs.typewriter_mode => (px(32.), px(340.), px(620.)),
+            // 审阅条浮在编辑区底部时多留出它的高度，最后一块能滚到它上面
+            None if self.agent.bar_shown => (px(32.), px(crate::workspace::chrome::agent_review_bar::BAR_CLEARANCE), px(620.)),
             None => (px(32.), px(96.), px(620.)),
         };
         let col_max_w = px(col_max_w_f32);

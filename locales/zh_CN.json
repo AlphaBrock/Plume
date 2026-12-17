@@ -199,7 +199,7 @@
   "settings_agent_enabled": "允许 AI 工具连接",
   "settings_agent_enabled_desc": "让 AI 工具通过 MCP 读写工作区文档",
   "settings_agent_confirm": "需确认的操作",
-  "settings_agent_confirm_desc": "AI 做这些操作前先在审阅条上问你",
+  "settings_agent_confirm_desc": "AI 做这些操作前先问你",
   "settings_agent_confirm_relaxed": "都不用确认",
   "settings_agent_confirm_standard": "删除",
   "settings_agent_confirm_cautious": "重命名和删除",

@@ -721,6 +721,7 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         let client = friendly_client_name(client);
+        self.agent.used_this_run = true;
         let previous = self.agent.activity.take();
         // 进度跟着同一个客户端的后续操作一起显示，直到报了“完成”
         let progress = match progress {

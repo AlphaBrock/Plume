@@ -28,6 +28,10 @@ use crate::workspace::{EditorViewMode, MarkdownWorkspace};
 
 /// 审阅条离编辑区底边的距离（在状态栏上面）
 const BAR_BOTTOM: f32 = 40.;
+/// 审阅条的高度
+const BAR_H: f32 = 36.;
+/// 审阅条显示时正文底部要留的空白：条高 + 离底边距离 + 一点余量
+pub(in crate::workspace) const BAR_CLEARANCE: f32 = BAR_H + BAR_BOTTOM + 48.;
 
 /// 把文档里标着的块按位置连成一处处改动（相邻的块算一处），返回每处的块序号
 pub(in crate::workspace) fn group_hunks(marked: &[bool]) -> Vec<Vec<usize>> {
@@ -231,9 +235,11 @@ impl MarkdownWorkspace {
         // 离开编辑区（主页、设置页）时立刻撤下，不播退场
         if self.show_home || self.chrome_hidden() {
             self.agent.bar_last = None;
+            self.agent.bar_shown = false;
             return None;
         }
         let model = self.agent_bar_model(cx);
+        self.agent.bar_shown = model.is_some();
         let presence = motion::overlay_presence("agent-review-bar", model.is_some(), window, cx);
         if let Some(m) = &model {
             self.agent.bar_last = Some(m.clone());
@@ -267,7 +273,7 @@ impl MarkdownWorkspace {
         let confirm = matches!(model, BarModel::Confirm { .. });
         let shell = h_flex()
             .id("agent-review-bar")
-            .h(px(36.))
+            .h(px(BAR_H))
             .max_w(px(640.))
             .min_w_0()
             .overflow_hidden()

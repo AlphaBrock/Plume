@@ -27,7 +27,7 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn render_top_bar(
         &self,
         pal: Palette,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let locale = Self::locale(cx);
@@ -199,6 +199,49 @@ impl MarkdownWorkspace {
             self.home.search_open || !self.home_search_input.read(cx).value().trim().is_empty();
 
         // 顶部右侧极简图标按钮：主页为 `+` / `⊞` / `🔍` / `…`，文档页为 `+` / `🔍` / `…`
+        // 右侧 AI 面板的开关：面板开着，或者本次运行里 AI 真的用过（有记录、待审阅、待确认）才出现，
+        // 没用 AI 时不占顶栏位置；出现和消失按宽度展开收起
+        let agent_icon_wanted = self.prefs.agent_enabled
+            && !self.chrome_hidden()
+            && (self.agent_panel_open()
+                || self.agent.used_this_run
+                || self.agent.confirm.is_some()
+                || !self.agent.reviews.is_empty());
+        let agent_icon = {
+            let presence = motion::overlay_presence("top-agent-icon", agent_icon_wanted, window, cx);
+            presence.visible().then(|| {
+                let p = presence.progress.clamp(0.0, 1.0);
+                div()
+                    .flex_none()
+                    .w(px(36. * p))
+                    .h(px(30.))
+                    .overflow_hidden()
+                    .opacity(presence.opacity())
+                    .child(
+                        Button::new("btn-top-agent-panel")
+                            .ghost()
+                            .w(px(32.))
+                            .h(px(30.))
+                            .p_0()
+                            .tooltip(locale.text("tip_agent_panel"))
+                            .relative()
+                            .child(top_icon(
+                                "icons/panel-right.svg",
+                                if self.agent_panel_open() { pal.accent } else { pal.text },
+                            ))
+                            // 有操作等着确认、面板又没开着：图标右上角一个小圆点
+                            .when(self.agent.confirm.is_some() && !self.agent_panel_open(), |b| {
+                                b.child(div().absolute().top(px(5.)).right(px(6.)).size(px(7.)).rounded_full().bg(pal.accent))
+                            })
+                            .when(presence.open, |b| {
+                                b.on_click(cx.listener(|this, _, window, cx| {
+                                    let open = !this.agent_panel_open();
+                                    this.set_agent_panel_open(open, window, cx);
+                                }))
+                            }),
+                    )
+            })
+        };
         let right = h_flex()
             .occlude()
             .flex_shrink_0()
@@ -206,30 +249,7 @@ impl MarkdownWorkspace {
             .gap(px(4.))
             .pr(px(8.))
             .when_some(exit_button, |d, btn| d.child(btn))
-            // 右侧 AI 面板的开关：只在允许 AI 工具连接时出现
-            .when(self.prefs.agent_enabled && !self.chrome_hidden(), |d| {
-                d.child(
-                    Button::new("btn-top-agent-panel")
-                        .ghost()
-                        .w(px(32.))
-                        .h(px(30.))
-                        .p_0()
-                        .tooltip(locale.text("tip_agent_panel"))
-                        .relative()
-                        .child(top_icon(
-                            "icons/panel-right.svg",
-                            if self.agent_panel_open() { pal.accent } else { pal.text },
-                        ))
-                        // 有操作等着确认、面板又没开着：图标右上角一个小圆点
-                        .when(self.agent.confirm.is_some() && !self.agent_panel_open(), |b| {
-                            b.child(div().absolute().top(px(5.)).right(px(6.)).size(px(7.)).rounded_full().bg(pal.accent))
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let open = !this.agent_panel_open();
-                            this.set_agent_panel_open(open, window, cx);
-                        })),
-                )
-            })
+            .children(agent_icon)
             .child(
                 Button::new("btn-top-new")
                     .ghost()

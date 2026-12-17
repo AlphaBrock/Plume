@@ -495,6 +495,7 @@ pub(super) enum PaletteAction {
     SetMode(EditorViewMode),
     ToggleSidebar,
     ToggleShortcuts,
+    ToggleAgentPanel,
     ToggleFocus,
     ToggleFocusMode,
     /// 开始放映：`true` 从光标所在页开始

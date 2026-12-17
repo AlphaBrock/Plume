@@ -304,6 +304,18 @@ impl MarkdownWorkspace {
                 PaletteAction::InsertDivider,
             ),
         ];
+        let mut actions = actions;
+        // 右侧 AI 面板：允许 AI 工具连接时才有（顶栏图标只在用到 AI 时出现，这里随时能开）
+        if self.prefs.agent_enabled {
+            actions.push((
+                CommandItem::new()
+                    .label(locale.text("tip_agent_panel"))
+                    .icon(lucide_icon("icons/panel-right.svg"))
+                    .keywords(["ai", "agent", "mcp", "claude", "codex", "panel", "mianban"])
+                    .checked(self.agent_panel_open()),
+                PaletteAction::ToggleAgentPanel,
+            ));
+        }
         sections.push((locale.text("cmd_group_actions").to_string(), actions));
 
         let action_matrix: Rc<Vec<Vec<PaletteAction>>> = Rc::new(
@@ -587,6 +599,10 @@ impl MarkdownWorkspace {
             PaletteAction::ToggleShortcuts => {
                 let next = !self.shortcuts_open;
                 self.set_shortcuts_open(next, window, cx);
+            }
+            PaletteAction::ToggleAgentPanel => {
+                let next = !self.agent_panel_open();
+                self.set_agent_panel_open(next, window, cx);
             }
             PaletteAction::ToggleFocus => {
                 self.prefs.focus_mode = !self.prefs.focus_mode;

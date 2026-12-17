@@ -37,6 +37,10 @@ pub(in crate::workspace) struct AgentUiState {
     pub(in crate::workspace) review_cursor: usize,
     /// 等用户在审阅条上确认的操作
     pub(in crate::workspace) confirm: Option<PendingConfirm>,
+    /// 本次运行里有 AI 工具连上来操作过（顶栏的 AI 面板图标从这时起才出现）
+    pub(in crate::workspace) used_this_run: bool,
+    /// 这一帧审阅条显示着（正文底部据此多留空白）
+    pub(in crate::workspace) bar_shown: bool,
     /// 审阅条最后一帧的内容（退场动画按它重画）
     pub(in crate::workspace) bar_last: Option<crate::workspace::chrome::agent_review_bar::BarModel>,
     /// 活动记录，旧的在前

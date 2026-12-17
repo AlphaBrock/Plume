@@ -199,7 +199,7 @@
   "settings_agent_enabled": "Allow AI tools to connect",
   "settings_agent_enabled_desc": "Let AI tools read and edit workspace docs over MCP",
   "settings_agent_confirm": "Ask before",
-  "settings_agent_confirm_desc": "The AI waits for your answer on the review bar",
+  "settings_agent_confirm_desc": "The AI asks you before doing these",
   "settings_agent_confirm_relaxed": "None",
   "settings_agent_confirm_standard": "Delete",
   "settings_agent_confirm_cautious": "Rename and delete",
