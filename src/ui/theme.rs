@@ -366,6 +366,10 @@ pub struct Palette {
     pub code_border: Hsla,
     pub match_bg: Hsla,
     pub active_match_bg: Hsla,
+    /// 前后对比里新加的内容（系统绿）。`docs/DESIGN.md` 的单一强调色只有这一处例外：对比标记用系统红绿
+    pub diff_added: Hsla,
+    /// 前后对比里删去的内容（系统红）
+    pub diff_removed: Hsla,
 }
 
 /// 引用块左侧竖线的颜色（单段引用由 gpui-base 画，多段引用由块外框画，两边共用）
@@ -416,6 +420,8 @@ pub fn palette(cx: &App) -> Palette {
             code_border: white_alpha(0.07),
             match_bg: rgba(0xfacc1544).into(),
             active_match_bg: rgba(0xf9731688).into(),
+            diff_added: rgb(0x30D158).into(),
+            diff_removed: rgb(0xFF453A).into(),
         }
     } else {
         Palette {
@@ -449,6 +455,8 @@ pub fn palette(cx: &App) -> Palette {
             code_border: rgb(0xece5e2).into(),
             match_bg: rgba(0xfef08acc).into(),
             active_match_bg: rgba(0xfb923c99).into(),
+            diff_added: rgb(0x34C759).into(),
+            diff_removed: rgb(0xFF3B30).into(),
         }
     }
 }

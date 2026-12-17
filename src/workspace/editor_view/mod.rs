@@ -820,7 +820,10 @@ impl MarkdownWorkspace {
                     .as_ref()
                     .filter(|b| b.block_id == block_id)
                     .map_or(0.0, |b| b.intensity_at(now));
-                Some(beacon.max(self.agent_flash_intensity(block_id, now)))
+                let agent = self.agent_flash_intensity(block_id, now);
+                // AI 改过的块闪系统绿（和对比标记一致），跳转定位仍用强调色
+                let flash_color = if agent > beacon { pal.diff_added } else { pal.accent };
+                Some(beacon.max(agent))
                     .and_then(|intensity| {
                         (intensity > 0.002).then(|| {
                             let bg_alpha = (if dark { 0.16 } else { 0.11 }) * intensity;
@@ -832,25 +835,15 @@ impl MarkdownWorkspace {
                                 .top(px(-3.))
                                 .bottom(px(-3.))
                                 .rounded(px(8.))
-                                .bg(pal.accent.opacity(bg_alpha))
+                                .bg(flash_color.opacity(bg_alpha))
                                 .border_l(px(3.))
-                                .border_color(pal.accent.opacity(bar_alpha))
+                                .border_color(flash_color.opacity(bar_alpha))
                         })
                     })
             };
 
-            let review_mark = review_marks.contains(&block_id).then(|| {
-                div()
-                    .absolute()
-                    .left(px(40.))
-                    .right(px(-6.))
-                    .top(px(-3.))
-                    .bottom(px(-3.))
-                    .rounded(px(8.))
-                    .bg(pal.accent.opacity(if dark { 0.10 } else { 0.06 }))
-                    .border_l(px(3.))
-                    .border_color(pal.accent.opacity(if dark { 0.75 } else { 0.6 }))
-            });
+            // 新加或改过的块：正文左侧一道系统绿竖条（不加底色，逐字的红绿标记说明改了什么；旧版本那行是红条）
+            let review_mark = review_marks.contains(&block_id);
 
             let mut item_box = div()
                 .id(("blk-row", block_id))
@@ -863,7 +856,6 @@ impl MarkdownWorkspace {
                 .mb(mb)
                 .when(dimmed, |d| d.opacity(block_alpha))
                 .when_some(card_backdrop, |d, c| d.child(c))
-                .when_some(review_mark, |d, m| d.child(m))
                 .when_some(jump_beacon_overlay, |d, b| d.child(b))
                 .when_some(gutter_handle, |d, h| d.child(h))
                 .child({
@@ -878,13 +870,32 @@ impl MarkdownWorkspace {
                     } else {
                         rendered
                     };
+                    let body = if review_mark {
+                        div()
+                            .relative()
+                            .w_full()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(-6.))
+                                    .top(px(-2.))
+                                    .bottom(px(-2.))
+                                    .w(px(3.))
+                                    .rounded_full()
+                                    .bg(pal.diff_added),
+                            )
+                            .child(body)
+                            .into_any_element()
+                    } else {
+                        body
+                    };
                     match diff_view.as_ref().filter(|v| v.ghosts(block_id, true).is_some() || v.ghosts(block_id, false).is_some()) {
                         Some(v) => {
                             let ghosts = |above: bool| {
                                 v.ghosts(block_id, above)
                                     .into_iter()
                                     .flatten()
-                                    .map(|g| crate::workspace::chrome::agent_review_bar::render_ghost(g, pal, font_size, line_height))
+                                    .map(|g| crate::workspace::chrome::agent_review_bar::render_ghost(g, pal, dark, font_size, line_height))
                                     .collect::<Vec<_>>()
                             };
                             v_flex().w_full().children(ghosts(true)).child(body).children(ghosts(false)).into_any_element()
@@ -907,7 +918,7 @@ impl MarkdownWorkspace {
         // 构造选区、IME 组合态与查找高亮 decorations
         let mut decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>> = HashMap::new();
         if let Some(v) = &diff_view {
-            let insert_color = pal.accent.opacity(if dark { 0.30 } else { 0.18 });
+            let insert_color = pal.diff_added.opacity(if dark { 0.25 } else { 0.18 });
             for (key, ranges) in &v.inserts {
                 decorations.entry(*key).or_default().extend(ranges.iter().map(|r| (r.clone(), insert_color)));
             }

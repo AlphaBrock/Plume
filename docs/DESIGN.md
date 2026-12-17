@@ -274,6 +274,8 @@ components:
 ---
 
 > Plume 界面的视觉约束：新界面的颜色、字重、圆角、阴影与层次都以本文为准（以下为原文，未改动）。
+>
+> **Plume 的例外**：前后对比标记（AI 修改的增删）用系统绿 `#34C759`（深色 `#30D158`）和系统红 `#FF3B30`（深色 `#FF453A`），对应主题里的 `diff_added` / `diff_removed`；按钮、焦点、审阅条和其他一切仍只用单一强调色。（diff marks use the system green/red; everything else keeps the single accent.）
 
 ## Overview
 

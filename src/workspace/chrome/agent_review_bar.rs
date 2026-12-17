@@ -53,6 +53,8 @@ pub(in crate::workspace) struct Ghost {
     pub(in crate::workspace) text: String,
     /// 划掉的部分；整块删掉时是整段
     pub(in crate::workspace) struck: Vec<std::ops::Range<usize>>,
+    /// 整块删掉的内容（整块淡红底）
+    pub(in crate::workspace) whole: bool,
 }
 
 /// 当前文档这一帧要显示的前后对比
@@ -72,19 +74,24 @@ impl DiffView {
     }
 }
 
-/// 一段旧文字：整体淡灰，删去的部分划线
-pub(in crate::workspace) fn render_ghost(g: &Ghost, pal: Palette, font_size: f32, line_height: f32) -> AnyElement {
+/// 一段旧文字：删去的部分淡红底加删除线（和 VS Code 一样红删绿增），其余淡灰；整块删掉的内容整块淡红底
+pub(in crate::workspace) fn render_ghost(g: &Ghost, pal: Palette, dark: bool, font_size: f32, line_height: f32) -> AnyElement {
     let struck = HighlightStyle {
-        color: Some(pal.text_muted),
-        strikethrough: Some(StrikethroughStyle { thickness: px(1.), color: Some(pal.text_muted) }),
+        color: Some(pal.text),
+        background_color: (!g.whole).then(|| pal.diff_removed.opacity(if dark { 0.28 } else { 0.18 })),
+        strikethrough: Some(StrikethroughStyle { thickness: px(1.), color: Some(pal.diff_removed) }),
         ..Default::default()
     };
     div()
+        .relative()
         .w_full()
-        .py(px(2.))
+        .my(px(2.))
         .text_size(px(font_size))
         .line_height(px(line_height))
         .text_color(pal.text_dimmed)
+        // 旧内容左侧一道系统红竖条，和新内容的绿条对齐
+        .child(div().absolute().left(px(-6.)).top(px(0.)).bottom(px(0.)).w(px(3.)).rounded_full().bg(pal.diff_removed))
+        .when(g.whole, |d| d.rounded(px(4.)).bg(pal.diff_removed.opacity(if dark { 0.16 } else { 0.10 })))
         .child(StyledText::new(SharedString::from(g.text.clone())).with_highlights(g.struck.iter().map(|r| (r.clone(), struck))))
         .into_any_element()
 }
@@ -113,11 +120,11 @@ impl MarkdownWorkspace {
                     view.inserts.entry(key).or_default().extend(d.inserted.iter().cloned());
                 }
                 if !d.deleted.is_empty() {
-                    view.above.entry(d.block).or_default().push(Ghost { text: d.old_text.clone(), struck: d.deleted.clone() });
+                    view.above.entry(d.block).or_default().push(Ghost { text: d.old_text.clone(), struck: d.deleted.clone(), whole: false });
                 }
             }
             for g in &r.diff.ghosts {
-                let ghost = Ghost { text: g.text.clone(), struck: std::iter::once(0..g.text.len()).collect() };
+                let ghost = Ghost { text: g.text.clone(), struck: std::iter::once(0..g.text.len()).collect(), whole: true };
                 match g.anchor {
                     GhostAnchor::Before(id) if index.contains_key(&id) => view.above.entry(id).or_default().push(ghost),
                     GhostAnchor::After(id) if index.contains_key(&id) => view.below.entry(id).or_default().push(ghost),
@@ -146,12 +153,16 @@ impl MarkdownWorkspace {
         self.agent_tab_reviews(ix).into_iter().flat_map(|r| r.blocks).collect()
     }
 
-    /// 当前文档里标着的块（正文渲染用；源码模式和主页上不标）
+    /// 当前文档里新加或改过的块（左侧画绿色竖条；源码模式和主页上不标）。
+    /// 只因为旁边整块删掉了内容才算进审阅的块不画，删掉的内容自己用红色显示
     pub(in crate::workspace) fn agent_review_block_set(&self) -> HashSet<u64> {
         if self.show_home || self.mode != EditorViewMode::Wysiwyg || self.agent.reviews.is_empty() {
             return HashSet::new();
         }
-        self.agent_marked_ids(self.active_tab)
+        self.agent_tab_reviews(self.active_tab)
+            .into_iter()
+            .flat_map(|r| r.blocks.into_iter().filter(move |b| !r.anchors.contains(b)))
+            .collect()
     }
 
     /// 某个标签里的一处处改动（块序号）

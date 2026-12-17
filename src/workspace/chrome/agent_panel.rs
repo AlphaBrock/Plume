@@ -107,14 +107,14 @@ fn summary(item: &AgentLogItem, locale: Locale) -> String {
     parts.join(" · ")
 }
 
-/// “+12 −3”：新加的词用强调色，删去的用淡灰
+/// “+12 −3”：新加的词用系统绿，删去的用系统红（和正文里的对比标记一致）
 fn word_stat(added: usize, removed: usize, pal: Palette) -> gpui_kit::Div {
     h_flex()
         .flex_none()
         .gap(px(4.))
         .text_size(px(11.5))
-        .when(added > 0, |d| d.child(div().text_color(pal.accent).child(format!("+{added}"))))
-        .when(removed > 0, |d| d.child(div().text_color(pal.text_dimmed).child(format!("−{removed}"))))
+        .when(added > 0, |d| d.child(div().text_color(pal.diff_added).child(format!("+{added}"))))
+        .when(removed > 0, |d| d.child(div().text_color(pal.diff_removed).child(format!("−{removed}"))))
 }
 
 /// 面板里一段的小标题

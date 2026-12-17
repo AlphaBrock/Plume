@@ -146,6 +146,8 @@ pub(in crate::workspace) struct ReviewChange {
     pub(in crate::workspace) saved: bool,
     /// 改前改后的对比
     pub(in crate::workspace) diff: Rc<ChangeDiff>,
+    /// `blocks` 里只因为旁边有整块删掉的内容才算进来的块（不画绿色竖条）
+    pub(in crate::workspace) anchors: Vec<u64>,
 }
 
 /// 等用户确认的一次操作
@@ -402,6 +404,7 @@ mod tests {
             undo_depth: 0,
             saved: true,
             diff: Rc::default(),
+            anchors: Vec::new(),
         };
         st.reviews = vec![change(1, vec![10, 11]), change(1, vec![20]), change(2, vec![30])];
         let present = |b: u64| b != 20;

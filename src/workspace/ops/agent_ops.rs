@@ -398,11 +398,13 @@ impl MarkdownWorkspace {
         self.agent.push_item(item);
         // 改了已打开的标签：正文里标出来等用户审阅（只删了整块时，标在删掉的内容旁边那块上）
         if let Some(mut t) = review {
+            let mut anchors = Vec::new();
             if let Some(d) = &t.diff {
                 for g in &d.ghosts {
                     let (GhostAnchor::Before(id) | GhostAnchor::After(id)) = g.anchor;
                     if !t.blocks.contains(&id) {
                         t.blocks.push(id);
+                        anchors.push(id);
                     }
                 }
             }
@@ -415,6 +417,7 @@ impl MarkdownWorkspace {
                 undo_depth: t.undo_depth,
                 saved,
                 diff: t.diff.unwrap_or_default(),
+                anchors,
             });
         }
     }
