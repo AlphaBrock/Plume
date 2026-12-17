@@ -587,8 +587,9 @@ fn rename_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
 
 fn delete_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     let path = paths::resolve_writable_markdown(args.str("path")?, &env.roots)?;
+    // 回收站（SHFileOperation）不认 `\\?\` 开头的规范化路径，要换回普通写法
     #[cfg(windows)]
-    crate::platform::move_to_recycle_bin(&path).map_err(|e| io_error(&e))?;
+    crate::platform::move_to_recycle_bin(Path::new(&paths::display(&path))).map_err(|e| io_error(&e))?;
     #[cfg(not(windows))]
     return Err(ToolError::new("unsupported", "Deleting is only supported on Windows"));
     #[cfg(windows)]
@@ -611,7 +612,7 @@ fn open_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     let exe = std::env::current_exe().map_err(|e| io_error(&e))?;
     // 不继承标准输入输出：Plume 窗口进程不能占着 AI 客户端的管道
     std::process::Command::new(exe)
-        .arg(&path)
+        .arg(paths::display(&path))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
