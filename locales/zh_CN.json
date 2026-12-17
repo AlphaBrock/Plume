@@ -155,6 +155,7 @@
   "agent_step_of": "第 {step}/{total} 步",
   "agent_review_summary": "{client} 改了 {count} 处",
   "agent_review_keep": "保留",
+  "agent_review_toggle_diff": "显示改前改后",
   "agent_review_undo": "撤销",
   "agent_review_next_file": "下一个文件",
   "agent_review_prev": "上一处",

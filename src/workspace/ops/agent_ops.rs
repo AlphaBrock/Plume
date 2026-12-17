@@ -26,9 +26,10 @@ use crate::agent::{activity, paths};
 use gpui_kit::base::text::editor_host::Caret;
 use crate::markdown::richtext::{LeafAddr, RichDoc};
 use crate::storage::{self, fileio, sidebar};
+use crate::agent::word_diff;
 use crate::workspace::substates::agent::{
-    ACTIVE_FOR, AgentActivity, AgentFlash, AgentLogItem, EditTrace, PROGRESS_FOR, PendingConfirm, ProgressNote,
-    ReviewChange, friendly_client_name,
+    ACTIVE_FOR, AgentActivity, AgentFlash, AgentLogItem, BlockDiff, ChangeDiff, EditTrace, GhostAnchor, GhostBlock,
+    PROGRESS_FOR, PendingConfirm, ProgressNote, ReviewChange, friendly_client_name,
 };
 use crate::workspace::{EditorViewMode, MarkdownWorkspace, tabs};
 
@@ -48,6 +49,102 @@ pub(in crate::workspace) fn remap_leaf(addr: LeafAddr, pairs: &[(usize, usize)],
         LeafAddr::TableCell { .. } => LeafAddr::Block(new_index),
     };
     (leaf, exact)
+}
+
+/// 一块显示的文字；表格这类没有纯文字的块用它的 Markdown 原文
+fn block_text(doc: &RichDoc, index: usize, markdown: Option<&str>) -> String {
+    let text = doc.leaf_rendered_text(LeafAddr::Block(index));
+    if !text.trim().is_empty() {
+        return text;
+    }
+    markdown.map(|m| m.trim_end().to_string()).unwrap_or_default()
+}
+
+/// 算出一次修改的前后对比：没变的块按 `pairs` 对齐，两个对齐点之间改前改后的块按顺序一一配对比较，
+/// 多出来的旧块是整块删掉（记下它在新文档里的位置），多出来的新块是整块新加
+pub(in crate::workspace) fn change_diff(old: &Layout, old_norm: &str, new: &RichDoc, pairs: &[(usize, usize)]) -> ChangeDiff {
+    let mut out = ChangeDiff::default();
+    let (old_len, new_len) = (old.doc.blocks.len(), new.blocks.len());
+    let (mut po, mut pn) = (0usize, 0usize);
+    let mut excerpt_deleted: Option<String> = None;
+    for &(o, n) in pairs.iter().chain(std::iter::once(&(old_len, new_len))) {
+        let (olds, news) = (po..o.max(po), pn..n.max(pn));
+        let old_texts: Vec<String> = olds.clone().map(|oi| block_text(&old.doc, oi, Some(old.block_markdown(old_norm, oi)))).collect();
+        let new_texts: Vec<String> = news.clone().map(|ni| new.leaf_rendered_text(LeafAddr::Block(ni))).collect();
+        // 两个对齐点之间：按顺序给每个旧块找后面第一个足够像的新块配对，找不到就是整块删掉；没配上的新块是整块新加
+        let mut next_new = 0usize;
+        let mut inserted_new: Vec<usize> = Vec::new();
+        for (t, old_text) in old_texts.iter().enumerate() {
+            let oi = olds.start + t;
+            let found = (next_new..new_texts.len()).find_map(|k| {
+                let d = word_diff::diff_words(old_text, &new_texts[k]);
+                (word_diff::similarity(old_text, &new_texts[k], &d) >= 0.3).then_some((k, d))
+            });
+            match found {
+                Some((k, d)) => {
+                    inserted_new.extend(next_new..k);
+                    next_new = k + 1;
+                    let ni = news.start + k;
+                    let new_text = new_texts[k].clone();
+                    out.words_added += d.words_added;
+                    out.words_removed += d.words_removed;
+                    if out.excerpt.is_none()
+                        && let Some(r) = d.inserted.first()
+                    {
+                        out.excerpt = Some((new_text[r.clone()].to_string(), false));
+                    }
+                    if excerpt_deleted.is_none()
+                        && let Some(r) = d.deleted.first()
+                    {
+                        excerpt_deleted = Some(old_text[r.clone()].to_string());
+                    }
+                    out.blocks.push(BlockDiff {
+                        block: new.blocks[ni].id(),
+                        new_text,
+                        inserted: d.inserted,
+                        old_text: old_text.clone(),
+                        deleted: d.deleted,
+                    });
+                }
+                None => {
+                    // 整块删掉：显示在新文档里它原来的位置上（前一个保留下来的块后面）
+                    out.words_removed += word_diff::count_words(old_text);
+                    if excerpt_deleted.is_none() {
+                        excerpt_deleted = Some(old_text.clone());
+                    }
+                    let before = news.start + next_new;
+                    let anchor = if before > 0 {
+                        GhostAnchor::After(new.blocks[before - 1].id())
+                    } else if let Some(first) = new.blocks.first() {
+                        GhostAnchor::Before(first.id())
+                    } else {
+                        let _ = oi;
+                        continue;
+                    };
+                    out.ghosts.push(GhostBlock { anchor, text: old_text.clone() });
+                }
+            }
+        }
+        inserted_new.extend(next_new..new_texts.len());
+        // 整块新加的新块：块标记就够了，不再逐字高亮
+        for k in inserted_new {
+            let text = &new_texts[k];
+            out.words_added += word_diff::count_words(text);
+            if out.excerpt.is_none() && !text.trim().is_empty() {
+                out.excerpt = Some((text.clone(), false));
+            }
+        }
+        po = o + 1;
+        pn = n + 1;
+    }
+    if out.excerpt.is_none() {
+        out.excerpt = excerpt_deleted.map(|t| (t, true));
+    }
+    if let Some((t, _)) = out.excerpt.as_mut() {
+        let one_line = t.lines().next().unwrap_or_default().trim().to_string();
+        *t = if one_line.chars().count() > 80 { one_line.chars().take(80).collect::<String>() + "…" } else { one_line };
+    }
+    out
 }
 
 fn canonical_display(path: &Path) -> PathBuf {
@@ -280,7 +377,13 @@ impl MarkdownWorkspace {
                 item.removed = out["removed_count"].as_u64();
                 item.saved = out["saved"].as_bool();
                 item.trace = self.agent.last_edit.take();
-                review = item.trace.clone().filter(|t| !t.source_mode && !t.blocks.is_empty());
+                if let Some(d) = item.trace.as_ref().and_then(|t| t.diff.as_ref()) {
+                    item.words = Some((d.words_added, d.words_removed));
+                    item.excerpt = d.excerpt.clone();
+                }
+                review = item.trace.clone().filter(|t| {
+                    !t.source_mode && (!t.blocks.is_empty() || t.diff.as_ref().is_some_and(|d| !d.ghosts.is_empty()))
+                });
             }
             Err(err) => {
                 item.ok = false;
@@ -292,8 +395,16 @@ impl MarkdownWorkspace {
         let client_name = item.client.clone();
         let saved = item.saved == Some(true);
         self.agent.push_item(item);
-        // 改了已打开的标签：正文里标出来等用户审阅
-        if let Some(t) = review {
+        // 改了已打开的标签：正文里标出来等用户审阅（只删了整块时，标在删掉的内容旁边那块上）
+        if let Some(mut t) = review {
+            if let Some(d) = &t.diff {
+                for g in &d.ghosts {
+                    let (GhostAnchor::Before(id) | GhostAnchor::After(id)) = g.anchor;
+                    if !t.blocks.contains(&id) {
+                        t.blocks.push(id);
+                    }
+                }
+            }
             self.agent.reviews.push(ReviewChange {
                 item_id: self.agent.next_item_id - 1,
                 tab_id: t.tab_id,
@@ -302,6 +413,7 @@ impl MarkdownWorkspace {
                 revision: t.revision,
                 undo_depth: t.undo_depth,
                 saved,
+                diff: t.diff.unwrap_or_default(),
             });
         }
     }
@@ -484,6 +596,7 @@ impl MarkdownWorkspace {
             out["note"] = json!("The document already had this content; nothing changed.");
             return Ok(out);
         }
+        let diff = Rc::new(change_diff(&plan.layout, &plan.norm, &rebuilt, &pairs));
         let kept: HashSet<usize> = pairs.iter().map(|&(_, n)| n).collect();
         let changed: HashSet<u64> =
             (0..rebuilt.blocks.len()).filter(|n| !kept.contains(n)).map(|n| rebuilt.blocks[n].id()).collect();
@@ -541,6 +654,7 @@ impl MarkdownWorkspace {
             undo_depth: self.tab_doc(ix).undo_depth(),
             blocks: ordered,
             source_mode: false,
+            diff: Some(diff),
         });
         self.agent.flash = Some(AgentFlash { tab_id, blocks: changed, started: Instant::now(), reduced_motion: cx.reduce_motion() });
         window.refresh();
@@ -613,6 +727,7 @@ impl MarkdownWorkspace {
             undo_depth: 0,
             blocks: Vec::new(),
             source_mode: true,
+            diff: None,
         });
         Ok(out)
     }
@@ -764,6 +879,41 @@ impl MarkdownWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn diff_of(old: &str, new: &str) -> (ChangeDiff, RichDoc) {
+        let layout = Layout::parse(old).expect("parses");
+        let new_doc = RichDoc::from_markdown(new, None);
+        let pairs = doc_ops::match_blocks(&layout.doc.blocks, &new_doc.blocks);
+        (change_diff(&layout, old, &new_doc, &pairs), new_doc)
+    }
+
+    #[test]
+    fn change_diff_pairs_edits_and_keeps_deleted_blocks_as_ghosts() {
+        let old = "# T\n\nShip it today.\n\nGone paragraph.\n\n今天开会\n";
+        let new = "# T\n\nShip it tomorrow.\n\n明天开会\n";
+        let (d, doc) = diff_of(old, new);
+        // “Ship it …”和中文段配对比较，“Gone paragraph.”整块删掉
+        let edited = d.blocks.iter().find(|b| b.new_text.starts_with("Ship")).unwrap();
+        assert_eq!(&edited.new_text[edited.inserted[0].clone()], "tomorrow");
+        assert_eq!(&edited.old_text[edited.deleted[0].clone()], "today");
+        assert_eq!(d.ghosts.len(), 1);
+        assert_eq!(d.ghosts[0].text, "Gone paragraph.");
+        // 删掉的块排在“Ship it tomorrow.”后面
+        assert_eq!(d.ghosts[0].anchor, GhostAnchor::After(doc.blocks[1].id()));
+        let cjk = d.blocks.iter().find(|b| b.new_text.contains("开会")).unwrap();
+        assert_eq!(&cjk.new_text[cjk.inserted[0].clone()], "明");
+        assert_eq!(d.words_added, 2);
+        assert_eq!(d.words_removed, 5, "today + Gone paragraph . + 今");
+        assert_eq!(d.excerpt, Some(("tomorrow".to_string(), false)));
+    }
+
+    #[test]
+    fn change_diff_of_a_pure_insertion_has_no_ghosts() {
+        let (d, _) = diff_of("# T\n\nA.\n", "# T\n\nA.\n\nNew words here.\n");
+        assert!(d.ghosts.is_empty());
+        assert_eq!(d.words_added, 4);
+        assert_eq!(d.excerpt, Some(("New words here.".to_string(), false)));
+    }
 
     #[test]
     fn cursor_follows_its_block() {

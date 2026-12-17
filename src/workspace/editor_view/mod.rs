@@ -61,6 +61,8 @@ impl MarkdownWorkspace {
         let ws_for_links = cx.entity().downgrade();
         // AI 改过、还没审阅的块：左侧色条加淡底色
         let review_marks = if presenting { std::collections::HashSet::new() } else { self.agent_review_block_set() };
+        // 审阅时的前后对比：旧版本和整块删掉的内容画成划掉的灰字，新加的字淡淡高亮
+        let diff_view = if presenting { None } else { self.agent_diff_view() };
         self.video_viewport_bounds.borrow_mut().clear();
         // 放映时没有光标块：取一个越界下标，所有「光标在这一块」的判断都不成立
         let cur_block = if presenting { self.doc.blocks.len() } else { self.current_block_index() };
@@ -864,16 +866,31 @@ impl MarkdownWorkspace {
                 .when_some(review_mark, |d, m| d.child(m))
                 .when_some(jump_beacon_overlay, |d, b| d.child(b))
                 .when_some(gutter_handle, |d, h| d.child(h))
-                .child(if heading_divider {
-                    div()
-                        .pb(px(6.))
-                        .border_b_1()
-                        // 浮成卡片时不画分隔线，标题字在卡片正中
-                        .border_color(if lift > 0.0 { gpui_kit::transparent_black() } else { pal.subtle_border })
-                        .child(rendered)
-                        .into_any_element()
-                } else {
-                    rendered
+                .child({
+                    let body = if heading_divider {
+                        div()
+                            .pb(px(6.))
+                            .border_b_1()
+                            // 浮成卡片时不画分隔线，标题字在卡片正中
+                            .border_color(if lift > 0.0 { gpui_kit::transparent_black() } else { pal.subtle_border })
+                            .child(rendered)
+                            .into_any_element()
+                    } else {
+                        rendered
+                    };
+                    match diff_view.as_ref().filter(|v| v.ghosts(block_id, true).is_some() || v.ghosts(block_id, false).is_some()) {
+                        Some(v) => {
+                            let ghosts = |above: bool| {
+                                v.ghosts(block_id, above)
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|g| crate::workspace::chrome::agent_review_bar::render_ghost(g, pal, font_size, line_height))
+                                    .collect::<Vec<_>>()
+                            };
+                            v_flex().w_full().children(ghosts(true)).child(body).children(ghosts(false)).into_any_element()
+                        }
+                        None => body,
+                    }
                 });
 
             if !presenting {
@@ -889,6 +906,12 @@ impl MarkdownWorkspace {
 
         // 构造选区、IME 组合态与查找高亮 decorations
         let mut decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>> = HashMap::new();
+        if let Some(v) = &diff_view {
+            let insert_color = pal.accent.opacity(if dark { 0.30 } else { 0.18 });
+            for (key, ranges) in &v.inserts {
+                decorations.entry(*key).or_default().extend(ranges.iter().map(|r| (r.clone(), insert_color)));
+            }
+        }
         let find_hits: &[_] = if presenting { &[] } else { &self.find.hits };
         for (hit_idx, hit) in find_hits.iter().enumerate() {
             let color = if hit_idx == self.find.current {

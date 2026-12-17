@@ -11,18 +11,18 @@ use std::time::Instant;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable, WindowExt, h_flex};
+use gpui_kit::component::{Icon, Selectable, Sizable, WindowExt, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
-    TestSupportExt, Window, div, px,
+    AnyElement, Context, FontWeight, HighlightStyle, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StrikethroughStyle, Styled, StyledText, TestSupportExt, Window, div, px,
 };
 
 use crate::markdown::richtext::LeafAddr;
 use crate::ui::motion;
 use crate::ui::theme::Palette;
 use crate::workspace::chrome::agent_panel::step_text;
-use crate::workspace::substates::agent::{AgentFlash, ReviewChange};
+use crate::workspace::substates::agent::{AgentFlash, GhostAnchor, ReviewChange};
 use crate::workspace::types::lucide_icon;
 use crate::workspace::{EditorViewMode, MarkdownWorkspace};
 
@@ -48,7 +48,86 @@ pub(in crate::workspace) fn group_hunks(marked: &[bool]) -> Vec<Vec<usize>> {
     hunks
 }
 
+/// 正文里显示的一段旧文字（改前的版本或整块删掉的内容）：不是文档内容，不能编辑、不会保存
+pub(in crate::workspace) struct Ghost {
+    pub(in crate::workspace) text: String,
+    /// 划掉的部分；整块删掉时是整段
+    pub(in crate::workspace) struck: Vec<std::ops::Range<usize>>,
+}
+
+/// 当前文档这一帧要显示的前后对比
+#[derive(Default)]
+pub(in crate::workspace) struct DiffView {
+    /// 新加的字（按叶子键，字节区间）
+    pub(in crate::workspace) inserts: std::collections::HashMap<u64, Vec<std::ops::Range<usize>>>,
+    /// 显示在某块上面 / 下面的旧文字
+    pub(in crate::workspace) above: std::collections::HashMap<u64, Vec<Ghost>>,
+    pub(in crate::workspace) below: std::collections::HashMap<u64, Vec<Ghost>>,
+}
+
+impl DiffView {
+    /// 某块上下的旧文字，按顺序画成划掉的灰字
+    pub(in crate::workspace) fn ghosts(&self, block: u64, above: bool) -> Option<&Vec<Ghost>> {
+        if above { self.above.get(&block) } else { self.below.get(&block) }
+    }
+}
+
+/// 一段旧文字：整体淡灰，删去的部分划线
+pub(in crate::workspace) fn render_ghost(g: &Ghost, pal: Palette, font_size: f32, line_height: f32) -> AnyElement {
+    let struck = HighlightStyle {
+        color: Some(pal.text_muted),
+        strikethrough: Some(StrikethroughStyle { thickness: px(1.), color: Some(pal.text_muted) }),
+        ..Default::default()
+    };
+    div()
+        .w_full()
+        .py(px(2.))
+        .text_size(px(font_size))
+        .line_height(px(line_height))
+        .text_color(pal.text_dimmed)
+        .child(StyledText::new(SharedString::from(g.text.clone())).with_highlights(g.struck.iter().map(|r| (r.clone(), struck))))
+        .into_any_element()
+}
+
 impl MarkdownWorkspace {
+    /// 当前文档要显示的前后对比；没有待审阅的改动、关了对比或不在所见即所得模式时返回 `None`（不做任何计算）
+    pub(in crate::workspace) fn agent_diff_view(&self) -> Option<DiffView> {
+        if self.agent.reviews.is_empty() || self.agent.hide_diff || self.show_home || self.mode != EditorViewMode::Wysiwyg {
+            return None;
+        }
+        let reviews = self.agent_tab_reviews(self.active_tab);
+        if reviews.is_empty() {
+            return None;
+        }
+        let index: std::collections::HashMap<u64, usize> =
+            self.doc.blocks.iter().enumerate().map(|(i, b)| (b.id(), i)).collect();
+        let mut view = DiffView::default();
+        for r in &reviews {
+            for d in &r.diff.blocks {
+                let Some(&ix) = index.get(&d.block) else { continue };
+                // 用户之后又改过这块：新加的字不再准确，只留旧版本
+                if !d.inserted.is_empty()
+                    && self.doc.leaf_rendered_text(LeafAddr::Block(ix)) == d.new_text
+                    && let Some(key) = self.doc.leaf_key_for(LeafAddr::Block(ix))
+                {
+                    view.inserts.entry(key).or_default().extend(d.inserted.iter().cloned());
+                }
+                if !d.deleted.is_empty() {
+                    view.above.entry(d.block).or_default().push(Ghost { text: d.old_text.clone(), struck: d.deleted.clone() });
+                }
+            }
+            for g in &r.diff.ghosts {
+                let ghost = Ghost { text: g.text.clone(), struck: std::iter::once(0..g.text.len()).collect() };
+                match g.anchor {
+                    GhostAnchor::Before(id) if index.contains_key(&id) => view.above.entry(id).or_default().push(ghost),
+                    GhostAnchor::After(id) if index.contains_key(&id) => view.below.entry(id).or_default().push(ghost),
+                    _ => {}
+                }
+            }
+        }
+        Some(view)
+    }
+
     /// 某个标签里还标着的改动
     fn agent_tab_reviews(&self, ix: usize) -> Vec<ReviewChange> {
         let Some(tab_id) = self.tabs.get(ix).map(|t| t.id) else {
@@ -352,6 +431,20 @@ impl MarkdownWorkspace {
                         .child(
                             icon_btn("agent-review-next", "icons/chevron-right.svg", locale.text("agent_review_next"))
                                 .on_click(cx.listener(|this, _, window, cx| this.agent_review_jump(1, window, cx))),
+                        )
+                        .child(
+                            Button::new("agent-review-diff")
+                                .ghost()
+                                .small()
+                                .compact()
+                                .rounded_full()
+                                .icon(lucide_icon("icons/diff.svg"))
+                                .selected(!self.agent.hide_diff)
+                                .tooltip(locale.text("agent_review_toggle_diff"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.agent.hide_diff = !this.agent.hide_diff;
+                                    cx.notify();
+                                })),
                         )
                         .child(div().w(px(4.)).flex_none())
                         .child(

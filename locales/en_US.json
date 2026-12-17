@@ -155,6 +155,7 @@
   "agent_step_of": "step {step}/{total}",
   "agent_review_summary": "{client} changed {count} places",
   "agent_review_keep": "Keep",
+  "agent_review_toggle_diff": "Show changes",
   "agent_review_undo": "Undo",
   "agent_review_next_file": "Next file",
   "agent_review_prev": "Previous change",

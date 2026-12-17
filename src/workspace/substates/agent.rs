@@ -39,6 +39,8 @@ pub(in crate::workspace) struct AgentUiState {
     pub(in crate::workspace) confirm: Option<PendingConfirm>,
     /// 本次运行里有 AI 工具连上来操作过（顶栏的 AI 面板图标从这时起才出现）
     pub(in crate::workspace) used_this_run: bool,
+    /// 审阅时在正文里显示前后对比（审阅条上的开关，默认开）
+    pub(in crate::workspace) hide_diff: bool,
     /// 这一帧审阅条显示着（正文底部据此多留空白）
     pub(in crate::workspace) bar_shown: bool,
     /// 审阅条最后一帧的内容（退场动画按它重画）
@@ -89,6 +91,44 @@ impl AgentActivity {
     }
 }
 
+/// 一块文字改前改后的对比（审阅时新加的字高亮，旧版本里删去的字划掉）
+#[derive(Clone, Debug)]
+pub(in crate::workspace) struct BlockDiff {
+    /// 改后的块
+    pub(in crate::workspace) block: u64,
+    /// 改后这块显示的文字：和当前文字不一样了（用户又改过）就不再高亮
+    pub(in crate::workspace) new_text: String,
+    pub(in crate::workspace) inserted: Vec<std::ops::Range<usize>>,
+    /// 改前这块的文字和其中删去的部分；没有删去的字就不显示旧版本
+    pub(in crate::workspace) old_text: String,
+    pub(in crate::workspace) deleted: Vec<std::ops::Range<usize>>,
+}
+
+/// 整块删掉的内容显示在哪
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::workspace) enum GhostAnchor {
+    Before(u64),
+    After(u64),
+}
+
+/// 一块被整块删掉的内容（审阅时在原位置显示划掉的旧文字）
+#[derive(Clone, Debug)]
+pub(in crate::workspace) struct GhostBlock {
+    pub(in crate::workspace) anchor: GhostAnchor,
+    pub(in crate::workspace) text: String,
+}
+
+/// 一次 AI 修改的全部前后对比
+#[derive(Clone, Debug, Default)]
+pub(in crate::workspace) struct ChangeDiff {
+    pub(in crate::workspace) blocks: Vec<BlockDiff>,
+    pub(in crate::workspace) ghosts: Vec<GhostBlock>,
+    pub(in crate::workspace) words_added: usize,
+    pub(in crate::workspace) words_removed: usize,
+    /// 时间线上显示的一句摘录：新加的第一段文字（没有新加就是删去的第一段），以及它是不是删去的
+    pub(in crate::workspace) excerpt: Option<(String, bool)>,
+}
+
 /// 一次改了已打开标签的 AI 修改，等用户审阅
 #[derive(Clone, Debug)]
 pub(in crate::workspace) struct ReviewChange {
@@ -104,6 +144,8 @@ pub(in crate::workspace) struct ReviewChange {
     pub(in crate::workspace) undo_depth: usize,
     /// 这次修改当时就存了盘：撤销后也存盘，磁盘上回到改之前
     pub(in crate::workspace) saved: bool,
+    /// 改前改后的对比
+    pub(in crate::workspace) diff: Rc<ChangeDiff>,
 }
 
 /// 等用户确认的一次操作
@@ -152,6 +194,8 @@ pub(in crate::workspace) struct EditTrace {
     pub(in crate::workspace) blocks: Vec<u64>,
     /// 改的是源码编辑器里的文本：撤销交给编辑器，活动页不提供撤销按钮
     pub(in crate::workspace) source_mode: bool,
+    /// 改前改后的对比（源码模式下没有）
+    pub(in crate::workspace) diff: Option<Rc<ChangeDiff>>,
 }
 
 /// 活动页里的一行
@@ -174,6 +218,10 @@ pub(in crate::workspace) struct AgentLogItem {
     pub(in crate::workspace) saved: Option<bool>,
     pub(in crate::workspace) message: Option<String>,
     pub(in crate::workspace) trace: Option<EditTrace>,
+    /// 新加 / 删去了几个词（改了已打开的标签时才有）
+    pub(in crate::workspace) words: Option<(usize, usize)>,
+    /// 改动的一句摘录，以及它是不是删去的文字
+    pub(in crate::workspace) excerpt: Option<(String, bool)>,
     /// 已经从活动页撤销过
     pub(in crate::workspace) undone: bool,
 }
@@ -196,6 +244,8 @@ impl AgentLogItem {
             saved: None,
             message: None,
             trace: None,
+            words: None,
+            excerpt: None,
             undone: false,
         }
     }
@@ -348,6 +398,7 @@ mod tests {
             revision: 0,
             undo_depth: 0,
             saved: true,
+            diff: Rc::default(),
         };
         st.reviews = vec![change(1, vec![10, 11]), change(1, vec![20]), change(2, vec![30])];
         let present = |b: u64| b != 20;
