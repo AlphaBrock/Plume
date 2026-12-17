@@ -12,8 +12,8 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontFeatures, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
+    Animation, AnimationExt as _, AnyElement, Context, FontFeatures, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, TestSupportExt, Window, div, pulsating_between, px,
 };
 
 use crate::agent::activity;
@@ -108,13 +108,16 @@ fn summary(item: &AgentLogItem, locale: Locale) -> String {
 }
 
 // 面板里的字号层次（`docs/DESIGN.md`：caption 14 / fine-print 12 / micro 10，字重只用 400 / 600）：
-// 卡片标题 14/600 → 步骤标题 13.5/600 → 操作行 13/400 → 次要说明 12 → 时间 11；段落小标题 11/600 淡灰，只当分隔
+// 面板标题 16/600 → 段落小标题 15/600（卡片外，最醒目）→ 卡片标题 14/600 → 步骤标题 13/600 → 操作行 13/400
+// → 次要说明 12 → 时间 11
 const T_CARD: f32 = 14.;
-const T_STEP: f32 = 13.5;
+const T_STEP: f32 = 13.;
 const T_ROW: f32 = 13.;
 const T_SECONDARY: f32 = 12.;
 const T_TIME: f32 = 11.;
-const T_SECTION: f32 = 11.;
+const T_SECTION: f32 = 15.;
+/// 面板最上面的“AI”标题：比段落小标题大一级
+const T_PANEL: f32 = 16.;
 /// 步骤第一行的行高：和左侧 22px 的节点对齐
 const STEP_LINE: f32 = 22.;
 
@@ -138,11 +141,12 @@ fn word_stat(added: usize, removed: usize, pal: Palette) -> gpui_kit::Div {
 fn section_title(text: &'static str, pal: Palette) -> gpui_kit::Div {
     div()
         .px(px(4.))
-        .pt(px(18.))
-        .pb(px(6.))
+        .pt(px(20.))
+        .pb(px(8.))
         .text_size(px(T_SECTION))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(pal.text_dimmed)
+        .text_color(pal.text)
+        .whitespace_nowrap()
         .child(text)
 }
 
@@ -291,7 +295,7 @@ impl MarkdownWorkspace {
                     .child(Icon::default().path("icons/sparkles.svg").size(px(15.)).flex_shrink_0().text_color(pal.text_muted))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(T_PANEL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text)
                             .truncate()
@@ -598,8 +602,12 @@ impl MarkdownWorkspace {
     ) -> AnyElement {
         let first = steps[0];
         let live = first.mode == "live" && self.agent.session_active(first.session, first.ts_ms, activity::now_ms());
-        // 最新的会话、AI 还在操作：卡片描边和当前步骤的节点用强调色，节点转圈
-        let working = newest && live && self.agent.activity.as_ref().is_some_and(|a| a.active_at(std::time::Instant::now()));
+        // 最新的会话、AI 真的还在操作（刚调用过，或报了进度还没报完成）：卡片描边和当前步骤的节点用强调色，节点转圈
+        let working = newest
+            && live
+            && self.agent.activity.as_ref().is_some_and(|a| a.client == first.client && a.active_at(std::time::Instant::now()));
+        // 最后一次进度报告还没说完成、客户端就断开了：算“已断开”，否则停下来就是“已完成”
+        let unfinished = steps.iter().find(|i| i.tool == "report_progress").is_some_and(|p| !p.progress_done);
         let started = steps.last().map_or(first.ts_ms, |i| i.ts_ms);
         let minutes = first.ts_ms.saturating_sub(started) / 60_000;
         let (added, removed) = steps
@@ -609,20 +617,58 @@ impl MarkdownWorkspace {
             .fold((0, 0), |(a, r), (x, y)| (a + x, r + y));
         let external = first.mode == "external";
         let who = if external { locale.text("agent_external_source").to_string() } else { first.client.clone() };
-        let mut meta = when_text(started, locale);
+        // 时间按最后一步算（“刚刚”“3 分钟前”），跑了一分钟以上再加用时
+        let mut meta = when_text(first.ts_ms, locale);
         if minutes > 0 {
             meta = format!("{meta} · {}", locale.format("agent_elapsed", "min", &minutes));
         }
-        let state = match first.mode.as_str() {
-            "external" => None,
-            "headless" => Some(locale.text("agent_session_offline")),
-            _ if live => Some(locale.text("agent_session_active")),
-            _ => Some(locale.text("agent_session_ended")),
-        };
-        let status_node = if live {
-            div().size(px(8.)).flex_none().rounded_full().bg(pal.accent).into_any_element()
+        enum Phase {
+            Working,
+            Done,
+            Disconnected,
+        }
+        let phase = if working {
+            Phase::Working
+        } else if !live && unfinished && first.mode == "live" {
+            Phase::Disconnected
         } else {
-            Icon::default().path("icons/circle-check.svg").size(px(13.)).flex_none().text_color(pal.text_dimmed).into_any_element()
+            Phase::Done
+        };
+        let state = match (first.mode.as_str(), &phase) {
+            ("external", _) => None,
+            ("headless", _) => Some(locale.text("agent_session_offline")),
+            (_, Phase::Working) => Some(locale.text("agent_session_active")),
+            (_, Phase::Done) => Some(locale.text("agent_session_done")),
+            (_, Phase::Disconnected) => Some(locale.text("agent_session_disconnected")),
+        };
+        let status_node = match phase {
+            // 操作中：强调色圆点呼吸（减少动态效果时不动）
+            Phase::Working if cx.reduce_motion() => {
+                div().size(px(8.)).flex_none().rounded_full().bg(pal.accent).into_any_element()
+            }
+            Phase::Working => div()
+                .size(px(8.))
+                .flex_none()
+                .rounded_full()
+                .bg(pal.accent)
+                .with_animation(
+                    ("agent-session-pulse", first.id),
+                    Animation::new(std::time::Duration::from_millis(1400)).repeat().with_easing(pulsating_between(0.35, 1.0)),
+                    |d, t| d.opacity(t),
+                )
+                .into_any_element(),
+            Phase::Done => Icon::default()
+                .path("icons/circle-check.svg")
+                .size(px(14.))
+                .flex_none()
+                .text_color(pal.text_muted)
+                .into_any_element(),
+            Phase::Disconnected => Icon::default()
+                .path("icons/circle-x.svg")
+                .size(px(14.))
+                .flex_none()
+                .text_color(pal.text_dimmed)
+                .into_any_element(),
         };
         let header = h_flex()
             .w_full()
