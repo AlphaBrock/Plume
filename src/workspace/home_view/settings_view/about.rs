@@ -62,8 +62,10 @@ struct ChangelogRelease {
 
 /// 解析仓库根目录 `CHANGELOG.md`（Keep a Changelog 格式：`## [0.3.1] - 2026-12-04` + `### 分组` + `- 条目`），
 /// 供关于页版本说明弹窗直接按多版本时间线展示，后续迭代只需追加 `CHANGELOG.md` 即可自动呈现。
+/// 还没发布的 `## [Unreleased]` / `## [未发布]` 一节整段跳过，不在版本说明里显示。
 fn parse_changelog_releases(md: &str) -> Vec<ChangelogRelease> {
     let mut releases: Vec<ChangelogRelease> = Vec::new();
+    let mut in_unreleased = false;
     for raw_line in md.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -81,13 +83,17 @@ fn parse_changelog_releases(md: &str) -> Vec<ChangelogRelease> {
                 .trim_start_matches(['v', 'V'])
                 .trim()
                 .to_string();
-            if !version.is_empty() {
+            in_unreleased = version.eq_ignore_ascii_case("unreleased") || version == "未发布";
+            if !version.is_empty() && !in_unreleased {
                 releases.push(ChangelogRelease {
                     version,
                     date: date_part,
                     sections: Vec::new(),
                 });
             }
+            continue;
+        }
+        if in_unreleased {
             continue;
         }
         let Some(current) = releases.last_mut() else {
@@ -1237,7 +1243,7 @@ mod tests {
             "CHANGELOG.md and CHANGELOG.zh-CN.md must list identical release versions"
         );
 
-        let sample = "# Changelog\n\n## [0.4.0] - 2026-12-20\n### 新增功能\n- **新特性**：支持插件\n\n## [0.3.1] - 2026-12-04\n### 问题修复\n- 修复问题 A\n";
+        let sample = "# Changelog\n\n## [Unreleased]\n### Added\n- not yet\n\n## [0.4.0] - 2026-12-20\n### 新增功能\n- **新特性**：支持插件\n\n## [0.3.1] - 2026-12-04\n### 问题修复\n- 修复问题 A\n";
         let parsed = parse_changelog_releases(sample);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].version, "0.4.0");
