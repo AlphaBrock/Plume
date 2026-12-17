@@ -308,9 +308,7 @@ pub fn open(
                             futures::future::Either::Left((Ok(true), _)) => ops::agent_ops::ConfirmAnswer::Allowed,
                             futures::future::Either::Left(_) => ops::agent_ops::ConfirmAnswer::Declined,
                             futures::future::Either::Right(_) => {
-                                let _ = handle.update(cx, |_, window, cx| {
-                                    window.remove_notification1::<ops::agent_ops::AgentConfirmNotice>(key, cx);
-                                });
+                                let _ = weak.update(cx, |this, cx| this.agent_clear_confirm(key, cx));
                                 ops::agent_ops::ConfirmAnswer::TimedOut
                             }
                         };
@@ -611,6 +609,8 @@ pub struct MarkdownWorkspace {
     more_submenu: Option<chrome::more_menu::MoreSubmenu>,
     last_more_submenu: Option<chrome::more_menu::MoreSubmenu>,
     shortcuts_tween: motion::Spring,
+    /// 右侧 AI 面板的宽度动画（含间隙）
+    agent_panel_tween: motion::Spring,
     shortcuts_filter_input: Entity<InputState>,
     shortcuts_scroll: ScrollHandle,
     format_bar_tween: motion::Spring,
@@ -688,6 +688,7 @@ impl MarkdownWorkspace {
         let now = Instant::now();
         self.sidebar_tween.is_moving()
             || self.shortcuts_tween.is_moving()
+            || self.agent_panel_tween.is_moving()
             || self.format_bar_tween.is_moving()
             || self.focus_dim_spring.is_moving()
             || self.focus_spot.as_ref().is_some_and(|(_, _, s)| s.is_moving())
@@ -1097,9 +1098,12 @@ impl Render for MarkdownWorkspace {
         self.sidebar_tween.on_frame_render();
         self.format_bar_tween.on_frame_render();
         self.shortcuts_tween.on_frame_render();
+        self.agent_panel_tween.on_frame_render();
+        self.fit_side_panels(cx);
         if self.sidebar_tween.is_moving()
             || self.format_bar_tween.is_moving()
             || self.shortcuts_tween.is_moving()
+            || self.agent_panel_tween.is_moving()
         {
             window.request_animation_frame();
         }
@@ -1119,6 +1123,13 @@ impl Render for MarkdownWorkspace {
         let shortcuts_drawer = self
             .render_shortcuts_drawer(pal, shortcuts_outer_w, cx)
             .filter(|_| !self.chrome_hidden());
+        let agent_panel_outer_w = self.agent_panel_tween.value().max(0.0);
+        let agent_panel = self
+            .render_agent_side_panel(pal, agent_panel_outer_w, window, cx)
+            .filter(|_| !self.chrome_hidden());
+        let review_left = if self.show_home { 0.0 } else { anim_outer_w };
+        let agent_review_bar =
+            self.render_agent_review_bar(pal, review_left, agent_panel_outer_w + shortcuts_outer_w, window, cx);
 
         let workspace_body: AnyElement = if self.show_home {
             self.render_home_page(pal, window, cx)
@@ -1610,6 +1621,7 @@ impl Render for MarkdownWorkspace {
                                     )),
                             )
                             .when_some(shortcuts_drawer, |d, drawer| d.child(drawer))
+                            .when_some(agent_panel, |d, panel| d.child(panel))
                             .child(measure_bounds(self.body_area_bounds.clone())),
                     ),
             )
@@ -1620,6 +1632,7 @@ impl Render for MarkdownWorkspace {
             .when(chrome_hidden, |d| d.child(self.render_top_bar(pal, window, cx)))
             .children(image_viewer)
             .children(whiteboard_overlay)
+            .children(agent_review_bar)
             .when_some(command_palette_overlay, |d, ov| d.child(ov))
             .when_some(global_search_overlay, |d, ov| d.child(ov))
             .children(app_menu_overlay)

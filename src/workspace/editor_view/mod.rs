@@ -59,6 +59,8 @@ impl MarkdownWorkspace {
         let base_dir_for_html = base_dir.clone();
         let base_dir_for_links = base_dir.clone();
         let ws_for_links = cx.entity().downgrade();
+        // AI 改过、还没审阅的块：左侧色条加淡底色
+        let review_marks = if presenting { std::collections::HashSet::new() } else { self.agent_review_block_set() };
         self.video_viewport_bounds.borrow_mut().clear();
         // 放映时没有光标块：取一个越界下标，所有「光标在这一块」的判断都不成立
         let cur_block = if presenting { self.doc.blocks.len() } else { self.current_block_index() };
@@ -835,6 +837,19 @@ impl MarkdownWorkspace {
                     })
             };
 
+            let review_mark = review_marks.contains(&block_id).then(|| {
+                div()
+                    .absolute()
+                    .left(px(40.))
+                    .right(px(-6.))
+                    .top(px(-3.))
+                    .bottom(px(-3.))
+                    .rounded(px(8.))
+                    .bg(pal.accent.opacity(if dark { 0.10 } else { 0.06 }))
+                    .border_l(px(3.))
+                    .border_color(pal.accent.opacity(if dark { 0.75 } else { 0.6 }))
+            });
+
             let mut item_box = div()
                 .id(("blk-row", block_id))
                 .group(row_group)
@@ -846,6 +861,7 @@ impl MarkdownWorkspace {
                 .mb(mb)
                 .when(dimmed, |d| d.opacity(block_alpha))
                 .when_some(card_backdrop, |d, c| d.child(c))
+                .when_some(review_mark, |d, m| d.child(m))
                 .when_some(jump_beacon_overlay, |d, b| d.child(b))
                 .when_some(gutter_handle, |d, h| d.child(h))
                 .child(if heading_divider {

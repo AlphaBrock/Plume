@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     Anchor, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, TestSupportExt, Window, WindowControlArea, div, px, transparent_black,
+    StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px, transparent_black,
 };
 use gpui_kit::component::{ActiveTheme, GlobalState, Icon, Sizable, h_flex};
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -18,74 +18,6 @@ use crate::workspace::types::{EditorViewMode, lucide_icon};
 
 /// 顶栏高度
 pub(in crate::workspace) const TOP_BAR_HEIGHT: f32 = 38.0;
-
-impl MarkdownWorkspace {
-    /// AI 工具最近一次操作的状态胶囊（设计文档 7.1）：“Claude Code 正在编辑 · notes.md”，
-    /// 10 秒后收成一个小圆点，再过一阵消失；专注 / 演示等沉浸模式下不显示
-    fn render_agent_pill(&self, pal: Palette, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
-        let activity = self.agent.activity.as_ref()?;
-        let now = std::time::Instant::now();
-        if self.chrome_hidden() || self.presentation.is_some() || !activity.visible_at(now) {
-            return None;
-        }
-        let locale = Self::locale(cx);
-        let progress = activity.progress.as_ref();
-        let mut label = if progress.is_some_and(|p| p.done) {
-            locale.format("agent_pill_done", "client", &activity.client)
-        } else if activity.writing {
-            locale.format("agent_pill_writing", "client", &activity.client)
-        } else {
-            locale.format("agent_pill_reading", "client", &activity.client)
-        };
-        if let Some(file) = &activity.file {
-            label = format!("{label} · {file}");
-        }
-        // AI 报的进度：“第 2/5 步”和当前在做的事
-        if let Some(p) = progress {
-            if let Some(step) = p.step {
-                let steps = match p.total {
-                    Some(total) => locale.text("agent_pill_step_of").replace("{step}", &step.to_string()).replace("{total}", &total.to_string()),
-                    None => locale.format("agent_pill_step", "step", &step),
-                };
-                label = format!("{label} · {steps}");
-            }
-            if activity.file.is_none() {
-                label = format!("{label} · {}", p.message);
-            }
-        }
-        let dot = div().size(px(7.)).flex_shrink_0().rounded_full().bg(pal.accent);
-        let pill = if activity.expanded_at(now) {
-            h_flex()
-                .id("agent-pill")
-                .items_center()
-                .gap(px(6.))
-                .h(px(24.))
-                .px(px(9.))
-                .max_w(px(320.))
-                .rounded_full()
-                .bg(pal.accent.opacity(0.12))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(pal.accent)
-                .child(dot)
-                .child(div().min_w_0().truncate().child(label.clone()))
-        } else {
-            h_flex().id("agent-pill").items_center().justify_center().size(px(24.)).child(dot)
-        };
-        let mut tip = label.clone();
-        if let Some(p) = progress.filter(|_| activity.file.is_some()) {
-            tip = format!("{tip}\n{}", p.message);
-        }
-        let tip = format!("{tip}\n{}", locale.text("agent_pill_tip"));
-        Some(
-            pill.cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| this.open_agent_panel(cx)))
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                .test_support()
-                .into_any_element(),
-        )
-    }
-}
 
 impl MarkdownWorkspace {
     // ---- 顶栏界面渲染 ----
@@ -274,7 +206,25 @@ impl MarkdownWorkspace {
             .gap(px(4.))
             .pr(px(8.))
             .when_some(exit_button, |d, btn| d.child(btn))
-            .when_some(self.render_agent_pill(pal, cx), |d, pill| d.child(pill))
+            // 右侧 AI 面板的开关：只在允许 AI 工具连接时出现
+            .when(self.prefs.agent_enabled && !self.chrome_hidden(), |d| {
+                d.child(
+                    Button::new("btn-top-agent-panel")
+                        .ghost()
+                        .w(px(32.))
+                        .h(px(30.))
+                        .p_0()
+                        .tooltip(locale.text("tip_agent_panel"))
+                        .child(top_icon(
+                            "icons/panel-right.svg",
+                            if self.agent_panel_open() { pal.accent } else { pal.text },
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let open = !this.agent_panel_open();
+                            this.set_agent_panel_open(open, window, cx);
+                        })),
+                )
+            })
             .child(
                 Button::new("btn-top-new")
                     .ghost()

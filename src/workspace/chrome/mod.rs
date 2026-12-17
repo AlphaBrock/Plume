@@ -1,6 +1,7 @@
 //! 窗口外框、菜单、工具栏、侧栏、查找替换、命令面板、快捷键抽屉、模态弹窗与沉浸式界面（专注模式）。
 
 pub(in crate::workspace) mod agent_panel;
+pub(in crate::workspace) mod agent_review_bar;
 pub(in crate::workspace) mod command_palette;
 pub(in crate::workspace) mod dialogs;
 pub(in crate::workspace) mod find_panel;

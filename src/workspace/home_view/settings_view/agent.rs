@@ -2,11 +2,11 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::{Anchor, AnyElement, BoxShadow, ClipboardItem, Context, IntoElement, ParentElement, Styled, div, px};
+use gpui_kit::{Anchor, AnyElement, BoxShadow, ClipboardItem, Context, IntoElement, ParentElement, Styled, Window, px};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Sizable, WindowExt, v_flex};
 use gpui_kit::prelude::*;
 
 use crate::agent::setup::{self, Client, Status};
@@ -16,7 +16,6 @@ use crate::ui::theme::Palette;
 use crate::workspace::chrome::menu::{MenuEntry, menu_key};
 use crate::workspace::home_view::settings_view::{settings_dropdown_trigger, settings_group, settings_row};
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::types::lucide_icon;
 
 fn level_label(level: AgentConfirmLevel, locale: Locale) -> &'static str {
     match level {
@@ -55,14 +54,13 @@ impl MarkdownWorkspace {
         .detach();
     }
 
-    fn run_agent_setup(&mut self, client: Client, cx: &mut Context<Self>) {
+    fn run_agent_setup(&mut self, client: Client, window: &mut Window, cx: &mut Context<Self>) {
         if self.agent.setup_busy.is_some() {
             return;
         }
         self.agent.setup_busy = Some(client);
-        self.agent.setup_message = None;
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -70,24 +68,21 @@ impl MarkdownWorkspace {
                     setup::install(client, &exe)
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 let locale = Self::locale(cx);
                 this.agent.setup_busy = None;
-                this.agent.setup_message = Some(match result {
-                    Ok(path) => {
+                let note = match result {
+                    Ok(_) => {
                         // 接入了就该能用：顺手打开总开关
                         if !this.prefs.agent_enabled {
                             this.prefs.agent_enabled = true;
                             storage::save_prefs(&this.prefs);
                         }
-                        let mut msg = locale.format("settings_agent_setup_done", "client", &client.name());
-                        if let Some(p) = path {
-                            msg.push_str(&format!(" ({})", p.display()));
-                        }
-                        (true, msg)
+                        Notification::success(locale.format("settings_agent_setup_done", "client", &client.name()))
                     }
-                    Err(err) => (false, locale.format("settings_agent_setup_failed", "error", &err)),
-                });
+                    Err(err) => Notification::error(locale.format("settings_agent_setup_failed", "error", &err)),
+                };
+                window.push_notification(note, cx);
                 this.agent.setup_status = None;
                 this.refresh_agent_setup_status(cx);
                 cx.notify();
@@ -186,45 +181,39 @@ impl MarkdownWorkspace {
             card_shadow,
         );
 
-        // ---- 一键接入 ----
+        // ---- 客户端：名称、状态、接入；“复制配置”也在这张表里 ----
         let statuses = self.agent.setup_status.clone();
-        let mut setup_rows: Vec<AnyElement> = Client::ALL
+        let mut client_rows: Vec<AnyElement> = Client::ALL
             .iter()
             .enumerate()
             .map(|(ix, &client)| {
                 let status = statuses
                     .as_ref()
                     .and_then(|s| s.iter().find(|(c, _)| *c == client).map(|(_, st)| st.clone()));
-                let desc = match &status {
-                    None => locale.text("settings_agent_status_checking").to_string(),
-                    Some(Status::NotFound) => locale.text("settings_agent_status_not_found").to_string(),
-                    Some(Status::NotConfigured) => locale.text("settings_agent_status_not_configured").to_string(),
-                    Some(Status::Configured) => locale.text("settings_agent_status_configured").to_string(),
-                    Some(Status::OtherExe(cmd)) => locale.format("settings_agent_status_other", "path", cmd),
-                };
-                let busy = self.agent.setup_busy == Some(client);
-                let label = match &status {
-                    Some(Status::Configured | Status::OtherExe(_)) => locale.text("settings_agent_setup_again"),
-                    _ => locale.text("settings_agent_setup"),
+                let (desc, connected) = match &status {
+                    None => (locale.text("settings_agent_status_checking").to_string(), false),
+                    Some(Status::NotFound) => (locale.text("settings_agent_status_not_found").to_string(), false),
+                    Some(Status::NotConfigured) => (locale.text("settings_agent_status_not_configured").to_string(), false),
+                    Some(Status::Configured) => (locale.text("settings_agent_status_configured").to_string(), true),
+                    Some(Status::OtherExe(_)) => (locale.text("settings_agent_status_other").to_string(), true),
                 };
                 let button = Button::new(("set-agent-setup", ix))
                     .outline()
                     .small()
-                    .label(label)
-                    .loading(busy)
+                    .label(if connected { locale.text("settings_agent_setup_again") } else { locale.text("settings_agent_setup") })
+                    .loading(self.agent.setup_busy == Some(client))
                     .disabled(self.agent.setup_busy.is_some() || matches!(status, None | Some(Status::NotFound)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.run_agent_setup(client, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.run_agent_setup(client, window, cx)))
                     .into_any_element();
                 settings_row(client.name().to_string(), Some(desc), button, pal)
             })
             .collect();
-        setup_rows.push(settings_row(
+        client_rows.push(settings_row(
             locale.text("settings_agent_other_clients").to_string(),
             Some(locale.text("settings_agent_other_clients_desc").to_string()),
             Button::new("set-agent-copy-snippet")
                 .outline()
                 .small()
-                .icon(lucide_icon("icons/copy.svg"))
                 .label(locale.text("settings_agent_copy_snippet"))
                 .on_click(cx.listener(|_this, _, window, cx| {
                     let exe = current_exe().unwrap_or_default();
@@ -234,50 +223,8 @@ impl MarkdownWorkspace {
                 .into_any_element(),
             pal,
         ));
-        if let Some((ok, msg)) = &self.agent.setup_message {
-            setup_rows.push(
-                div()
-                    .px(px(16.))
-                    .py(px(10.))
-                    .text_xs()
-                    .text_color(if *ok { pal.text_muted } else { cx.theme().danger })
-                    .child(msg.clone())
-                    .into_any_element(),
-            );
-        }
-        let setup_group = settings_group(locale.text("settings_agent_group_setup"), setup_rows, pal, card_shadow);
+        let clients = settings_group(locale.text("settings_agent_group_setup"), client_rows, pal, card_shadow);
 
-        let activity = settings_group(
-            locale.text("settings_agent_group_activity"),
-            vec![settings_row(
-                locale.text("settings_agent_activity").to_string(),
-                Some(locale.text("settings_agent_activity_desc").to_string()),
-                h_flex()
-                    .child(
-                        Button::new("set-agent-open-panel")
-                            .outline()
-                            .small()
-                            .label(locale.text("settings_agent_open_panel"))
-                            .disabled(!enabled)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_settings_page(cx);
-                                this.toggle_home_page(false, window, cx);
-                                this.open_agent_panel(cx);
-                            })),
-                    )
-                    .into_any_element(),
-                pal,
-            )],
-            pal,
-            card_shadow,
-        );
-
-        v_flex()
-            .w_full()
-            .gap(px(20.))
-            .child(connection)
-            .child(setup_group)
-            .child(activity)
-            .into_any_element()
+        v_flex().w_full().gap(px(20.)).child(connection).child(clients).into_any_element()
     }
 }

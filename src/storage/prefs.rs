@@ -222,8 +222,10 @@ pub struct WorkspacePrefs {
     pub agent_confirm: AgentConfirmLevel,
     /// 严格模式：文档有未保存的修改时拒绝 AI 修改它（默认只改编辑器里的内容、不保存）
     pub agent_strict_unsaved: bool,
-    /// 上次看 AI 活动页的时间（Unix 毫秒），用来提示“离线期间 AI 改了几个文件”
+    /// 上次看 AI 面板的时间（Unix 毫秒），用来提示“离线期间 AI 改了几个文件”
     pub agent_seen_ms: u64,
+    /// 右侧 AI 面板展开着（默认收起）
+    pub agent_panel_open: bool,
     /// 这份设置上次与磁盘同步（读入或写出）时的内容，保存时据此只写自己改过的项，见 [`save_prefs`]
     #[serde(skip)]
     synced: SyncedSnapshot,
@@ -295,6 +297,7 @@ impl Default for WorkspacePrefs {
             agent_confirm: AgentConfirmLevel::Standard,
             agent_strict_unsaved: false,
             agent_seen_ms: 0,
+            agent_panel_open: false,
             synced: SyncedSnapshot::default(),
         }
     }

@@ -1,17 +1,21 @@
-//! AI 工具接入在窗口里的界面状态：顶栏状态胶囊、被 AI 改过的块的闪烁、AI 活动页（设计文档 7.1 / 7.2 / 7.3）。
+//! AI 工具接入在窗口里的界面状态（设计文档 7）：正文里待审阅的改动、编辑区底部的审阅条（进度、确认请求）、
+//! 被 AI 改过的块的闪烁、右侧 AI 面板的时间线。
 
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use futures::channel::oneshot;
 use serde_json::Value;
 
 use super::source_mode::jump_beacon_intensity;
 
-/// 操作结束多久后胶囊收成小圆点
-pub(in crate::workspace) const PILL_EXPANDED: Duration = Duration::from_secs(10);
-/// 小圆点再留多久
-pub(in crate::workspace) const PILL_DOT: Duration = Duration::from_secs(120);
+/// 最后一次调用之后多久内算“AI 正在操作”（审阅条显示操作中）
+pub(in crate::workspace) const ACTIVE_FOR: Duration = Duration::from_secs(8);
+/// 报了进度、还没报完成时，最多等多久没有新调用就不再显示进度
+pub(in crate::workspace) const PROGRESS_FOR: Duration = Duration::from_secs(120);
 /// 活动页最多留多少条
 pub(in crate::workspace) const LOG_LIMIT: usize = 300;
 /// 多久没动静的会话显示为“已结束”（桥接进程被强杀时收不到断开通知）
@@ -25,8 +29,16 @@ pub(in crate::workspace) struct AgentUiState {
     pub(in crate::workspace) flash: Option<AgentFlash>,
     /// 窗口最近一次获得焦点（Unix 毫秒），桥接进程按它选“最近用过的窗口”
     pub(in crate::workspace) last_active_ms: u64,
-    /// 状态胶囊的刷新代数：新操作来了，旧的收起定时器作废
-    pub(in crate::workspace) pill_epoch: u64,
+    /// 操作状态的刷新代数：新操作来了，旧的到时刷新作废
+    pub(in crate::workspace) activity_epoch: u64,
+    /// 正文里待审阅的 AI 改动（用户点“保留”或“撤销”前一直标着），旧的在前
+    pub(in crate::workspace) reviews: Vec<ReviewChange>,
+    /// 审阅条上当前停在第几处改动
+    pub(in crate::workspace) review_cursor: usize,
+    /// 等用户在审阅条上确认的操作
+    pub(in crate::workspace) confirm: Option<PendingConfirm>,
+    /// 审阅条上一帧显示的是确认请求（退场时沿用它的样式）
+    pub(in crate::workspace) bar_was_confirm: bool,
     /// 活动记录，旧的在前
     pub(in crate::workspace) log: VecDeque<AgentLogItem>,
     /// 已断开的会话
@@ -44,8 +56,6 @@ pub(in crate::workspace) struct AgentUiState {
     pub(in crate::workspace) setup_refreshing: bool,
     /// 正在一键接入的客户端
     pub(in crate::workspace) setup_busy: Option<crate::agent::setup::Client>,
-    /// 上次一键接入的结果（是否成功、提示文字）
-    pub(in crate::workspace) setup_message: Option<(bool, String)>,
 }
 
 pub(in crate::workspace) struct AgentActivity {
@@ -68,12 +78,44 @@ pub(in crate::workspace) struct ProgressNote {
 }
 
 impl AgentActivity {
-    pub(in crate::workspace) fn expanded_at(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.at) < PILL_EXPANDED
+    /// AI 是否还在操作：刚调用过，或报了进度、还没报完成
+    pub(in crate::workspace) fn active_at(&self, now: Instant) -> bool {
+        let since = now.saturating_duration_since(self.at);
+        since < ACTIVE_FOR || (self.progress.as_ref().is_some_and(|p| !p.done) && since < PROGRESS_FOR)
     }
+}
 
-    pub(in crate::workspace) fn visible_at(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.at) < PILL_EXPANDED + PILL_DOT
+/// 一次改了已打开标签的 AI 修改，等用户审阅
+#[derive(Clone, Debug)]
+pub(in crate::workspace) struct ReviewChange {
+    /// 对应的时间线条目
+    pub(in crate::workspace) item_id: u64,
+    pub(in crate::workspace) tab_id: u64,
+    pub(in crate::workspace) client: String,
+    /// 改过的块
+    pub(in crate::workspace) blocks: Vec<u64>,
+    /// 改完之后文档的修订号：还相等说明之后没被改过，可以直接撤销
+    pub(in crate::workspace) revision: u64,
+    /// 改完之后的撤销栈深度：连着撤销几次 AI 修改时用它核对
+    pub(in crate::workspace) undo_depth: usize,
+    /// 这次修改当时就存了盘：撤销后也存盘，磁盘上回到改之前
+    pub(in crate::workspace) saved: bool,
+}
+
+/// 等用户确认的一次操作
+pub(in crate::workspace) struct PendingConfirm {
+    pub(in crate::workspace) key: u64,
+    pub(in crate::workspace) client: String,
+    /// “把 b.md 移入回收站”之类
+    pub(in crate::workspace) what: String,
+    pub(in crate::workspace) reply: Rc<RefCell<Option<oneshot::Sender<bool>>>>,
+}
+
+impl PendingConfirm {
+    pub(in crate::workspace) fn answer(&self, allow: bool) {
+        if let Some(tx) = self.reply.borrow_mut().take() {
+            let _ = tx.send(allow);
+        }
     }
 }
 
@@ -100,6 +142,8 @@ pub(in crate::workspace) struct EditTrace {
     pub(in crate::workspace) tab_id: u64,
     /// 改完之后文档的修订号；还相等说明之后没有别的修改，可以直接撤销
     pub(in crate::workspace) revision: u64,
+    /// 改完之后的撤销栈深度
+    pub(in crate::workspace) undo_depth: usize,
     /// 改过的块（定位时闪一下）
     pub(in crate::workspace) blocks: Vec<u64>,
     /// 改的是源码编辑器里的文本：撤销交给编辑器，活动页不提供撤销按钮
@@ -212,6 +256,21 @@ impl AgentUiState {
         files.len()
     }
 
+    /// 某个标签还标着的改动：块都已不在文档里的（被撤销了）不算
+    pub(in crate::workspace) fn reviews_for<'a>(
+        &'a self,
+        tab_id: u64,
+        present: &'a dyn Fn(u64) -> bool,
+    ) -> impl Iterator<Item = &'a ReviewChange> + 'a {
+        self.reviews.iter().filter(move |r| r.tab_id == tab_id && r.blocks.iter().any(|b| present(*b)))
+    }
+
+    /// 清掉某个标签的标记（“保留”）
+    pub(in crate::workspace) fn keep_reviews(&mut self, tab_id: u64) {
+        self.reviews.retain(|r| r.tab_id != tab_id);
+        self.review_cursor = 0;
+    }
+
     pub(in crate::workspace) fn session_active(&self, session: Option<u32>, last_ts: u64, now_ms: u64) -> bool {
         session.is_some_and(|s| !self.ended_sessions.contains(&s)) && now_ms.saturating_sub(last_ts) < SESSION_IDLE_MS
     }
@@ -272,5 +331,37 @@ mod tests {
         assert!(st.ended_sessions.contains(&1));
         assert!(!st.session_active(Some(1), 20, 30));
         assert!(st.session_active(Some(9), 50, 60));
+    }
+
+    #[test]
+    fn reviews_skip_changes_whose_blocks_are_gone() {
+        let mut st = AgentUiState::default();
+        let change = |tab_id, blocks: Vec<u64>| ReviewChange {
+            item_id: 0,
+            tab_id,
+            client: "AI".into(),
+            blocks,
+            revision: 0,
+            undo_depth: 0,
+            saved: true,
+        };
+        st.reviews = vec![change(1, vec![10, 11]), change(1, vec![20]), change(2, vec![30])];
+        let present = |b: u64| b != 20;
+        assert_eq!(st.reviews_for(1, &present).count(), 1, "the second change was undone");
+        assert_eq!(st.reviews_for(2, &present).count(), 1);
+        st.keep_reviews(1);
+        assert_eq!(st.reviews.len(), 1);
+    }
+
+    #[test]
+    fn progress_keeps_the_activity_alive_until_done() {
+        let at = Instant::now();
+        let mut a = AgentActivity { client: "AI".into(), writing: false, file: None, progress: None, at };
+        assert!(a.active_at(at + Duration::from_secs(2)));
+        assert!(!a.active_at(at + Duration::from_secs(30)));
+        a.progress = Some(ProgressNote { message: "x".into(), step: Some(1), total: Some(3), done: false });
+        assert!(a.active_at(at + Duration::from_secs(30)));
+        a.progress.as_mut().unwrap().done = true;
+        assert!(!a.active_at(at + Duration::from_secs(30)));
     }
 }

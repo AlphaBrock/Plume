@@ -688,6 +688,12 @@ impl MarkdownWorkspace {
             return;
         }
         self.shortcuts_open = open;
+        if open && self.prefs.agent_panel_open {
+            // 右侧只放一个面板
+            self.prefs.agent_panel_open = false;
+            self.agent_panel_tween.animate_to(0.0);
+            crate::storage::save_prefs(&self.prefs);
+        }
         self.shortcuts_tween
             .animate_to(if open { SHORTCUTS_DRAWER_W + theme::GAP } else { 0.0 });
         if !open {

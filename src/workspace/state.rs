@@ -381,6 +381,11 @@ impl MarkdownWorkspace {
         }
         self.prefs.sidebar_open = open;
         self.sidebar_tween.animate_to(self.sidebar_outer_target());
+        // 窗口窄、两边放不下时左侧栏优先，收起右侧 AI 面板
+        if open && self.agent_panel_open() && !self.editor_has_room_for_both() {
+            self.prefs.agent_panel_open = false;
+            self.agent_panel_tween.animate_to(0.0);
+        }
         storage::save_prefs(&self.prefs);
         cx.notify();
     }

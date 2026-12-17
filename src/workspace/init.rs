@@ -839,6 +839,11 @@ impl MarkdownWorkspace {
         })
         .detach();
 
+        let agent_panel_initial_w = if prefs.agent_enabled && prefs.agent_panel_open {
+            crate::workspace::chrome::agent_panel::AGENT_PANEL_W + theme::GAP
+        } else {
+            0.0
+        };
         let sidebar_initial_w = if prefs.sidebar_open {
             prefs.sidebar_width.clamp(210.0, 420.0) + theme::GAP
         } else {
@@ -980,6 +985,7 @@ impl MarkdownWorkspace {
             more_submenu: None,
             last_more_submenu: None,
             shortcuts_tween: motion::Spring::new(0.0, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),
+            agent_panel_tween: motion::Spring::new(agent_panel_initial_w, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),
             shortcuts_filter_input,
             shortcuts_scroll: ScrollHandle::new(),
             format_bar_tween: motion::Spring::new(format_bar_initial_h, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),

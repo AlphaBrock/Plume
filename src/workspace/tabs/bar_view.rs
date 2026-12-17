@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use gpui_kit::{
     Anchor, App, Bounds, Context, Corners, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window,
+    MouseButton, MouseDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, TestSupportExt, Window,
     canvas, div, fill, point, px, size, transparent_black,
 };
 use gpui_kit::component::{Icon, WindowExt, h_flex};
@@ -126,6 +126,7 @@ impl MarkdownWorkspace {
             let flush_left_corner = ix == 0 && !scrolled_left;
             let active = ix == self.active_tab;
             let dirty = doc.dirty;
+            let reviewing = self.tab_has_reviews(ix);
             let preview = tab.preview;
             let title = self.tab_title(ix, locale);
             let deleted = self.tab_file_deleted(ix);
@@ -215,6 +216,10 @@ impl MarkdownWorkspace {
                         .when(deleted, |d| d.line_through())
                         .child(title),
                 )
+                // AI 改过、还没审阅
+                .when(reviewing, |d| {
+                    d.child(div().id(("doc-tab-review", id)).flex_none().size(px(6.)).rounded_full().bg(pal.accent).test_support())
+                })
                 .child(close_btn)
                 // 记录每个标签相对滚动内容的 (left, width)，在同帧 prepaint 阶段即刻供底部 GPU 指示条消费
                 .child({

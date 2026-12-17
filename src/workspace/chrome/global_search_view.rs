@@ -9,7 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{ActiveTheme, Disableable, FocusTrapElement, Icon, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Disableable, FocusTrapElement, Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
@@ -320,7 +320,7 @@ impl MarkdownWorkspace {
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(if gs.error.is_some() { cx.theme().danger } else { pal.text_dimmed })
+                    .text_color(if gs.error.is_some() { pal.text } else { pal.text_dimmed })
                     .opacity(if gs.running { 0.6 } else { 1.0 })
                     .child(status),
             )

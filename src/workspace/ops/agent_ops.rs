@@ -13,11 +13,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use futures::channel::oneshot;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::WindowExt;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{Sizable, WindowExt, h_flex};
-use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Window, div, px};
+use gpui_kit::{App, Context, Window};
 use serde_json::{Map, Value, json};
 
 use crate::agent::doc_ops::{self, Layout, Splice};
@@ -29,7 +27,8 @@ use gpui_kit::base::text::editor_host::Caret;
 use crate::markdown::richtext::{LeafAddr, RichDoc};
 use crate::storage::{self, fileio, sidebar};
 use crate::workspace::substates::agent::{
-    AgentActivity, AgentFlash, AgentLogItem, EditTrace, PILL_DOT, PILL_EXPANDED, ProgressNote, friendly_client_name,
+    ACTIVE_FOR, AgentActivity, AgentFlash, AgentLogItem, EditTrace, PROGRESS_FOR, PendingConfirm, ProgressNote,
+    ReviewChange, friendly_client_name,
 };
 use crate::workspace::{EditorViewMode, MarkdownWorkspace, tabs};
 
@@ -54,9 +53,6 @@ pub(in crate::workspace) fn remap_leaf(addr: LeafAddr, pairs: &[(usize, usize)],
 fn canonical_display(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).map_or_else(|_| path.to_path_buf(), |p| PathBuf::from(paths::display(&p)))
 }
-
-/// 确认卡片（按编号区分）
-pub(in crate::workspace) struct AgentConfirmNotice;
 
 /// 用户怎么答复确认卡片
 pub(in crate::workspace) enum ConfirmAnswer {
@@ -179,7 +175,7 @@ impl MarkdownWorkspace {
         result
     }
 
-    /// 设置要求先确认这次调用时，弹出确认卡片，返回卡片编号和答复通道（用户关掉卡片算拒绝）
+    /// 设置要求先确认这次调用时，把请求放到编辑区底部的审阅条上，返回请求编号和答复通道
     pub(in crate::workspace) fn agent_ask_confirmation(
         &mut self,
         tool: &str,
@@ -198,73 +194,47 @@ impl MarkdownWorkspace {
                 .map(|p| Path::new(p).file_name().map_or_else(|| p.to_string(), |n| n.to_string_lossy().into_owned()))
                 .unwrap_or_default()
         };
-        let name = name_of("path");
         let what = match tool {
             "create_doc" => locale.text("agent_confirm_create"),
             "rename_doc" => locale.text("agent_confirm_rename"),
             "delete_doc" => locale.text("agent_confirm_delete"),
             _ => locale.text("agent_confirm_edit"),
         }
-        .replace("{name}", &name)
+        .replace("{name}", &name_of("path"))
         .replace("{new}", &name_of("new_path"));
         let client = friendly_client_name(client);
-        let title = locale.format("agent_confirm_title", "client", &client);
-        let allow = locale.text("agent_confirm_allow");
-        let deny = locale.text("agent_confirm_deny");
-        let hint = locale.text("agent_confirm_hint");
 
         self.agent.confirm_seq += 1;
         let key = self.agent.confirm_seq;
         let (tx, rx) = oneshot::channel();
-        let slot: Rc<RefCell<Option<oneshot::Sender<bool>>>> = Rc::new(RefCell::new(Some(tx)));
-        let answer = move |slot: &Rc<RefCell<Option<oneshot::Sender<bool>>>>, value: bool| {
-            if let Some(tx) = slot.borrow_mut().take() {
-                let _ = tx.send(value);
-            }
-        };
-        let on_close = slot.clone();
-        let mut note = Notification::warning(what)
-            .title(title)
-            .id1::<AgentConfirmNotice>(key)
-            .autohide(false)
-            .on_close(move |_, _| answer(&on_close, false))
-            .content(move |_, _, cx| {
-                let (yes, no) = (slot.clone(), slot.clone());
-                h_flex()
-                    .mt(px(8.))
-                    .gap(px(8.))
-                    .items_center()
-                    .child(
-                        Button::new(("agent-confirm-allow", key))
-                            .primary()
-                            .small()
-                            .label(allow)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                answer(&yes, true);
-                                this.dismiss(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(("agent-confirm-deny", key))
-                            .outline()
-                            .small()
-                            .label(deny)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                answer(&no, false);
-                                this.dismiss(window, cx);
-                            })),
-                    )
-                    .child(div().text_xs().opacity(0.7).child(hint))
-                    .into_any_element()
-            });
-        if !window.is_window_active() {
-            // 窗口在后台时同时发一条系统通知，免得用户看不到、白等 60 秒
-            note = note.in_app_and_system();
+        // 上一个请求还挂着（不该发生：调用是排队执行的）就算拒绝
+        if let Some(old) = self.agent.confirm.take() {
+            old.answer(false);
         }
-        window.push_notification(note, cx);
+        if !window.is_window_active() {
+            // 窗口在后台时发一条系统通知，免得用户看不到、白等 60 秒；答复仍在窗口里的审阅条上
+            let title = locale.format("agent_confirm_title", "client", &client);
+            window.push_notification(Notification::warning(what.clone()).title(title).system(), cx);
+        }
+        self.agent.confirm = Some(PendingConfirm { key, client, what, reply: Rc::new(RefCell::new(Some(tx))) });
+        cx.notify();
         Some((key, rx))
+    }
+
+    /// 审阅条上点了允许或拒绝
+    pub(in crate::workspace) fn agent_answer_confirm(&mut self, allow: bool, cx: &mut Context<Self>) {
+        if let Some(c) = self.agent.confirm.take() {
+            c.answer(allow);
+            cx.notify();
+        }
+    }
+
+    /// 请求超时：从审阅条上撤下（只撤这一个）
+    pub(in crate::workspace) fn agent_clear_confirm(&mut self, key: u64, cx: &mut Context<Self>) {
+        if self.agent.confirm.as_ref().is_some_and(|c| c.key == key) {
+            self.agent.confirm = None;
+            cx.notify();
+        }
     }
 
     /// 用户拒绝或没在时限内确认：记一条失败的活动
@@ -296,6 +266,7 @@ impl MarkdownWorkspace {
         progress: Option<headless::Progress>,
     ) {
         let mut item = AgentLogItem::new(tool, "live", friendly_client_name(client), session);
+        let mut review = None;
         let display = |s: &str| PathBuf::from(s);
         match result {
             Ok(out) => {
@@ -305,6 +276,7 @@ impl MarkdownWorkspace {
                 item.removed = out["removed_count"].as_u64();
                 item.saved = out["saved"].as_bool();
                 item.trace = self.agent.last_edit.take();
+                review = item.trace.clone().filter(|t| !t.source_mode && !t.blocks.is_empty());
             }
             Err(err) => {
                 item.ok = false;
@@ -313,7 +285,21 @@ impl MarkdownWorkspace {
             }
         }
         item.message = progress.map(|p| p.message);
+        let client_name = item.client.clone();
+        let saved = item.saved == Some(true);
         self.agent.push_item(item);
+        // 改了已打开的标签：正文里标出来等用户审阅
+        if let Some(t) = review {
+            self.agent.reviews.push(ReviewChange {
+                item_id: self.agent.next_item_id - 1,
+                tab_id: t.tab_id,
+                client: client_name,
+                blocks: t.blocks,
+                revision: t.revision,
+                undo_depth: t.undo_depth,
+                saved,
+            });
+        }
     }
 
     /// 允许访问的范围：当前工作区和用户登记过的工作区（打开着的文件另外放行，见 `agent_target`）
@@ -542,10 +528,14 @@ impl MarkdownWorkspace {
                 "The edit was applied in the editor but could not be saved; the file on disk still has the old content."
             });
         }
+        // 按文档里的顺序记下改过的块（审阅条按这个顺序逐处跳）
+        let ordered: Vec<u64> =
+            self.tab_doc(ix).blocks.iter().map(|b| b.id()).filter(|id| changed.contains(id)).collect();
         self.agent.last_edit = Some(EditTrace {
             tab_id,
             revision: self.tab_doc(ix).revision,
-            blocks: changed.iter().copied().collect(),
+            undo_depth: self.tab_doc(ix).undo_depth(),
+            blocks: ordered,
             source_mode: false,
         });
         self.agent.flash = Some(AgentFlash { tab_id, blocks: changed, started: Instant::now(), reduced_motion: cx.reduce_motion() });
@@ -616,6 +606,7 @@ impl MarkdownWorkspace {
         self.agent.last_edit = Some(EditTrace {
             tab_id: self.tabs[self.active_tab].id,
             revision: 0,
+            undo_depth: 0,
             blocks: Vec::new(),
             source_mode: true,
         });
@@ -623,7 +614,7 @@ impl MarkdownWorkspace {
     }
 
     /// 写盘并把标签记成已保存（磁盘快照跟着更新，免得 `disk_sync` 把自己的写入当成外部修改）
-    fn agent_save_tab(&mut self, ix: usize, path: &Path) -> std::io::Result<()> {
+    pub(in crate::workspace) fn agent_save_tab(&mut self, ix: usize, path: &Path) -> std::io::Result<()> {
         let doc = self.tab_doc(ix);
         fileio::write(path, &doc.to_markdown(), doc.file_format)?;
         let id = self.tabs[ix].id;
@@ -715,7 +706,7 @@ impl MarkdownWorkspace {
         window.refresh();
     }
 
-    /// 顶栏状态胶囊：记下这次操作，10 秒后收成小圆点，再过一阵消失
+    /// 记下这次操作（审阅条显示“正在修改”和进度），过一阵没有新调用就自动收起
     fn note_agent_activity(
         &mut self,
         client: Option<&str>,
@@ -740,13 +731,13 @@ impl MarkdownWorkspace {
             progress,
             at: Instant::now(),
         });
-        self.agent.pill_epoch = self.agent.pill_epoch.wrapping_add(1);
-        let epoch = self.agent.pill_epoch;
-        for delay in [PILL_EXPANDED, PILL_EXPANDED + PILL_DOT] {
+        self.agent.activity_epoch = self.agent.activity_epoch.wrapping_add(1);
+        let epoch = self.agent.activity_epoch;
+        for delay in [ACTIVE_FOR, PROGRESS_FOR] {
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(delay + Duration::from_millis(50)).await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.agent.pill_epoch == epoch {
+                    if this.agent.activity_epoch == epoch {
                         cx.notify();
                     }
                 });
