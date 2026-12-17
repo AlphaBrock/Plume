@@ -1,6 +1,7 @@
 //! Plume：桌面端所见即所得 Markdown 编辑器。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agent;
 mod export;
 mod markdown;
 mod media;
@@ -252,6 +253,13 @@ fn resolve_initial_locale(args: &[String], prefs: &storage::WorkspacePrefs) -> L
 fn main() {
     platform::bench_log::mark("main", "");
     install_panic_log();
+
+    // `Plume.exe mcp`：AI 工具（MCP 客户端）通过标准输入输出启动的桥接进程。
+    // 必须在单实例转发、热更新残留清理和 GPUI 初始化之前分流：它不开窗口，也不能把请求转交给已在运行的窗口
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(agent::bridge::run_stdio(&args));
+    }
     platform::enable_dpi_awareness();
     platform::updater::cleanup_stale_old_binary();
     media::mermaid_engine::remove_legacy_disk_caches();

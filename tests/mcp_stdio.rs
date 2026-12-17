@@ -1,0 +1,92 @@
+//! 端到端：像 MCP 客户端那样用管道启动真正的 `Plume.exe mcp`，跑一遍 JSON-RPC 会话。
+//!
+//! 重点验证 Windows 下 GUI 子系统（`windows_subsystem = "windows"`）的程序在父进程重定向标准输入输出时
+//! 照样能读写（设计文档 3.2），以及 `mcp` 子命令不开窗口、不转交给已在运行的 Plume，标准输入关闭后自行退出。
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("plume-mcp-e2e-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn mcp_session_over_stdio() {
+    let profile = temp_dir("profile");
+    let workspace = temp_dir("workspace");
+    std::fs::write(workspace.join("hello.md"), "# Hello\r\n\r\n中文段落。\r\n").unwrap();
+    // 在独立的配置目录里登记工作区，不碰真实用户的设置
+    std::fs::create_dir_all(profile.join("Plume")).unwrap();
+    std::fs::write(
+        profile.join("Plume").join("settings.json"),
+        serde_json::json!({ "workspaces": [workspace.to_string_lossy()] }).to_string(),
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_Plume"))
+        .arg("mcp")
+        .env("APPDATA", &profile)
+        .env("LOCALAPPDATA", &profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn Plume.exe mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut send = move |msg: serde_json::Value| {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv = || -> serde_json::Value {
+        let line = rx.recv_timeout(Duration::from_secs(20)).expect("a reply line");
+        serde_json::from_str(&line).unwrap()
+    };
+
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}}
+    }));
+    let init = recv();
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["serverInfo"]["name"], "plume");
+
+    // 通知不回复：紧接着收到的必须是 ping 自己的回复
+    send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    send(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}));
+    assert_eq!(recv()["id"], 2);
+
+    send(serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}));
+    let list = recv();
+    assert_eq!(list["result"]["tools"][0]["name"], "read_doc");
+
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "read_doc", "arguments": {"path": "hello.md"}}
+    }));
+    let read = recv();
+    let content = &read["result"]["structuredContent"];
+    assert_eq!(content["markdown"], "# Hello\n\n中文段落。\n", "{read}");
+    assert_eq!(content["line_ending"], "crlf");
+
+    drop(send); // 关闭标准输入，桥接进程应自行退出
+    let status = child.wait().unwrap();
+    assert!(status.success(), "exit status {status:?}");
+
+    let _ = std::fs::remove_dir_all(&profile);
+    let _ = std::fs::remove_dir_all(&workspace);
+}

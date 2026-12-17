@@ -395,7 +395,7 @@ impl RichDoc {
     /// 没改过的块写原文；原来相邻的两块之间保留原来的空行，哪怕其中一块改过，
     /// 这样列表项下的续行、缩进的代码块不会因为上一项被编辑而脱离列表。
     /// 返回完整 Markdown 文本与每个块在结果中的字节区间 `start..end`（不含块间空行与结尾换行）。
-    fn emit_with_spans(&self) -> (String, Vec<Range<usize>>) {
+    pub(crate) fn emit_with_spans(&self) -> (String, Vec<Range<usize>>) {
         let mut out = String::new();
         let mut spans: Vec<Range<usize>> = Vec::with_capacity(self.blocks.len());
         // (上一块引用, 上一块在原文中的 (序号, 原先是否列表项, 原先容器路径))
