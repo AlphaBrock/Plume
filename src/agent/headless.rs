@@ -277,7 +277,7 @@ fn read_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     let max_blocks = args.opt_usize("max_blocks")?.unwrap_or(DEFAULT_MAX_BLOCKS).clamp(1, MAX_BLOCKS);
 
     let path = paths::resolve_existing_markdown(path_arg, &env.roots)?;
-    let (_, src) = load(&path)?;
+    let (raw, src) = load(&path)?;
     let text = src.norm.as_str();
 
     let view = view.unwrap_or(if text.len() <= DEFAULT_MARKDOWN_LIMIT { "markdown" } else { "outline" });
@@ -293,7 +293,7 @@ fn read_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
         "mode": "headless",
         "unsaved": false,
         "view": view,
-        "bytes": text.len(),
+        "bytes": raw.len(),
         "line_ending": if src.is_crlf() { "crlf" } else { "lf" },
         "bom": src.has_bom(),
     });

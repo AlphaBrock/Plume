@@ -141,7 +141,7 @@ impl Layout {
         }
         let current = self.doc.blocks.get(index).map(|b| {
             format!(
-                " The block now at that position is `{}`:\n{}",
+                "\nThe block now at position {index} is `{}`:\n{}\n",
                 block_ref(index, b),
                 truncate(self.block_markdown(norm, index), 400)
             )
@@ -149,7 +149,7 @@ impl Layout {
         Err(ToolError::new(
             "stale_ref",
             format!(
-                "Block `{r}` has changed or no longer exists.{} Read the document again to get fresh refs.",
+                "Block `{r}` has changed or no longer exists.{}\nRead the document again to get fresh refs.",
                 current.unwrap_or_default()
             ),
         ))
