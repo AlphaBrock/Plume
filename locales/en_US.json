@@ -215,6 +215,7 @@
   "sidebar_outline": "Outline",
   "sidebar_files": "Files",
   "outline_empty_title": "No Headings Yet",
+  "outline_filter_placeholder": "Filter headings",
   "outline_no_match": "No matching headings",
   "open_folder": "Open Folder",
   "folder_empty_title": "No Folder Open",

@@ -27,7 +27,7 @@ use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::menu_key;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{
-    PANEL_HEADER_BTN_SIZE, PANEL_HEADER_HEIGHT, SidebarTab, action_button, lucide_icon,
+    PANEL_HEADER_HEIGHT, SidebarTab, action_button, lucide_icon,
 };
 
 /// 拖拽文件树条目移动目录时跟随鼠标的浮层预览卡片。
@@ -125,34 +125,8 @@ impl MarkdownWorkspace {
                     .px(px(8.))
                     .border_b_1()
                     .border_color(pal.subtle_border)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .h(px(32.))
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(div().flex_1().min_w_0().child(tabs))
-                            .child(
-                                // 与标签栏右侧下拉按钮统一为 PANEL_HEADER_BTN_SIZE（26px）
-                                Button::new("btn-sidebar-close")
-                                    .ghost()
-                                    .w(px(PANEL_HEADER_BTN_SIZE))
-                                    .h(px(PANEL_HEADER_BTN_SIZE))
-                                    .rounded(px(6.))
-                                    .p_0()
-                                    .child(
-                                        Icon::default()
-                                            .path("icons/panel-left-close.svg")
-                                            .size(px(16.))
-                                            .text_color(pal.text_muted),
-                                    )
-                                    .tooltip(locale.text("tip_sidebar"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_sidebar_open(false, cx);
-                                    })),
-                            ),
-                    ),
+                    // 收起按钮在标题栏主页按钮旁，这里整行留给三个标签
+                    .child(h_flex().w_full().h(px(32.)).items_center().child(tabs)),
             )
             .child(motion::animate_view_dir(
                 div().flex_1().min_h_0().w_full().flex().flex_col().child(body),
@@ -395,7 +369,7 @@ impl MarkdownWorkspace {
                                     .cleanable(true)
                                     .prefix(
                                         Icon::default()
-                                            .path("icons/search.svg")
+                                            .path("icons/list-filter.svg")
                                             .size(px(13.5))
                                             .text_color(pal.text_dimmed),
                                     ),

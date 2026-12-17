@@ -215,6 +215,7 @@
   "sidebar_outline": "大纲",
   "sidebar_files": "文件",
   "outline_empty_title": "暂无大纲目录",
+  "outline_filter_placeholder": "筛选标题",
   "outline_no_match": "未找到匹配的标题",
   "open_folder": "打开目录",
   "folder_empty_title": "尚未打开目录",

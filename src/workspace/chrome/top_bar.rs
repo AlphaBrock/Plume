@@ -85,8 +85,9 @@ impl MarkdownWorkspace {
                         })),
                 ),
             )
-            // 侧栏开着时收起按钮在侧栏里，这里只在收起后给一个展开入口
-            .when(!self.show_home && !self.prefs.sidebar_open, |d| {
+            // 侧栏开关固定在主页按钮旁（侧栏顶部只放大纲 / 文件 / 搜索三个标签），图标随开合切换
+            .when(!self.show_home, |d| {
+                let open = self.prefs.sidebar_open;
                 d.child(
                     h_flex().occlude().child(
                         Button::new("btn-toggle-sidebar")
@@ -95,9 +96,16 @@ impl MarkdownWorkspace {
                             .h(px(30.))
                             .p_0()
                             .tooltip(locale.text("tip_sidebar"))
-                            .child(top_icon("icons/panel-left-open.svg", pal.text))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_sidebar_open(true, cx);
+                            .child(top_icon(
+                                if open {
+                                    "icons/panel-left-close.svg"
+                                } else {
+                                    "icons/panel-left-open.svg"
+                                },
+                                pal.text,
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_open(!open, cx);
                             })),
                     ),
                 )

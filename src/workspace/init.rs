@@ -249,9 +249,9 @@ impl MarkdownWorkspace {
                 .placeholder("./assets/${filename}")
                 .default_value(prefs.image_custom_path.clone())
         });
-        // 侧栏筛选框只留搜索图标，不放占位文字
+        // 大纲筛选框：漏斗图标 + 「筛选标题」占位，和「搜索」页的全文搜索框区分开
         let outline_filter_input = cx.new(|cx| {
-            InputState::new(window, cx)
+            InputState::new(window, cx).placeholder(locale.text("outline_filter_placeholder"))
         });
         let find_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(locale.text("find_placeholder")));
