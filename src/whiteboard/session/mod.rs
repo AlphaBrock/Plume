@@ -12,6 +12,7 @@ mod comments;
 mod export_ui;
 mod find_ui;
 mod input;
+mod mermaid_ui;
 mod palette;
 mod ui;
 
@@ -231,6 +232,9 @@ pub struct WhiteboardSession {
     glyph_cache: RefCell<HashMap<(Glyph, u32, Color), Arc<RenderImage>>>,
     /// 打开着的导出对话框
     export: Option<export_ui::ExportDialog>,
+    /// 打开着的导入 Mermaid 对话框和它的输入框
+    mermaid: Option<mermaid_ui::MermaidDialog>,
+    mermaid_input: Entity<TextareaState>,
     default_dir: PathBuf,
     on_request_close: Option<RequestCloseCallback>,
     _subscriptions: Vec<Subscription>,
@@ -246,6 +250,9 @@ impl Drop for WhiteboardSession {
             image_cache::queue_drop_image(img);
         }
         if let Some(mut dialog) = self.export.take() {
+            dialog.release();
+        }
+        if let Some(mut dialog) = self.mermaid.take() {
             dialog.release();
         }
         for (_, img) in self.glyph_cache.borrow_mut().drain() {
@@ -294,11 +301,13 @@ impl WhiteboardSession {
                 .step(1.)
                 .default_value(editor.shown_style().opacity as f32)
         });
+        let mermaid_input = cx.new(|cx| TextareaState::new(window, cx));
         let opacity_input = cx.new(|cx| InputState::new(window, cx));
         let hex_input = cx.new(|cx| InputState::new(window, cx));
         let subs = vec![
             cx.subscribe(&find_input, Self::find_typed),
             cx.subscribe(&comment_input, Self::comment_typed),
+            cx.subscribe(&mermaid_input, Self::mermaid_typed),
             cx.subscribe(&opacity_slider, Self::opacity_dragged),
             cx.subscribe(&opacity_input, Self::opacity_typed),
             cx.subscribe(&hex_input, Self::hex_typed),
@@ -355,6 +364,8 @@ impl WhiteboardSession {
             hex_input,
             glyph_cache: RefCell::new(HashMap::new()),
             export: None,
+            mermaid: None,
+            mermaid_input,
             default_dir,
             on_request_close: Some(on_request_close),
             _subscriptions: subs,
@@ -1244,6 +1255,7 @@ impl Render for WhiteboardSession {
             .children(self.render_comment_list(pal, locale, cx))
             .child(self.render_view_bar(locale, cx))
             .children(self.render_export_dialog(pal, locale, cx))
+            .children(self.render_mermaid_dialog(pal, locale, cx))
             .children(notice_banner)
     }
 }

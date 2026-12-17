@@ -310,13 +310,13 @@ pub fn parse(source: &str) -> Er {
             Some(colon) => (&line[..colon], unquote(&line[colon + 1..])),
             None => (line, String::new()),
         };
-        if let Some((left, from_card, identifying, to_card, right)) = split_relation(relation) {
-            if let (Some((from, from_label)), Some((to, to_label))) = (entity_ref(left), entity_ref(right)) {
-                ensure(&mut er, from.clone(), from_label);
-                ensure(&mut er, to.clone(), to_label);
-                er.relations.push(Relation { from, to, from_card, to_card, identifying, label });
-                continue;
-            }
+        if let Some((left, from_card, identifying, to_card, right)) = split_relation(relation)
+            && let (Some((from, from_label)), Some((to, to_label))) = (entity_ref(left), entity_ref(right))
+        {
+            ensure(&mut er, from.clone(), from_label);
+            ensure(&mut er, to.clone(), to_label);
+            er.relations.push(Relation { from, to, from_card, to_card, identifying, label });
+            continue;
         }
         // 实体：可能后面接着 { 开始写属性，同一行里也可能就写完了
         let (head, block) = match line.find('{') {

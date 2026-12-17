@@ -29,7 +29,7 @@ const EXPORT_SCALES: [f32; 3] = [1., 2., 3.];
 const EXPORT_SCALE: f32 = 2.;
 const CHIP_HEIGHT: f32 = 28.;
 /// 对话框从下面这么远弹上来
-const DIALOG_RISE: f32 = 18.;
+pub(super) const DIALOG_RISE: f32 = 18.;
 
 pub(super) struct ExportDialog {
     pub background: bool,
@@ -51,7 +51,7 @@ impl ExportDialog {
 }
 
 /// tiny-skia 的预乘 RGBA 转成 GPUI 要的非预乘 BGRA。
-fn to_image(pixmap: Pixmap) -> Option<Arc<RenderImage>> {
+pub(super) fn to_image(pixmap: Pixmap) -> Option<Arc<RenderImage>> {
     let (width, height) = (pixmap.width(), pixmap.height());
     let mut bgra = Vec::with_capacity(pixmap.data().len());
     for pixel in pixmap.pixels() {

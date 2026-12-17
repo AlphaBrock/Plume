@@ -111,7 +111,7 @@ impl WhiteboardSession {
             }))
     }
 
-    /// 左上的文件栏：完成并保存、导入、导出、查找、清空。
+    /// 左上的文件栏：完成并保存、导入、导入 Mermaid、导出、查找、清空。
     pub(super) fn render_file_bar(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
         let t = |key| locale.text(key);
         theme::floating_panel(cx)
@@ -136,6 +136,16 @@ impl WhiteboardSession {
                 cx,
                 |this, window, cx| this.import_excalidraw_file(window, cx),
             ))
+            .child(
+                Self::icon_button(
+                    "wb-mermaid",
+                    "icons/workflow.svg",
+                    format!("{} (Ctrl+M)", t("wb_mermaid")),
+                    cx,
+                    |this, window, cx| this.open_mermaid(window, cx),
+                )
+                .selected(self.mermaid.is_some()),
+            )
             .child(
                 Self::icon_button(
                     "wb-export",

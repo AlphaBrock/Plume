@@ -1864,7 +1864,6 @@ impl Editor {
     }
 
     /// 把一组新元素放到窗口中间，比如导入的图表。viewport 是画布区域的大小（屏幕像素）。
-    #[cfg(test)]
     pub fn insert_centered(&mut self, elements: Vec<Element>, viewport: Vec2) {
         let Some(area) = extent(elements.iter()) else {
             return;

@@ -176,6 +176,18 @@ impl WhiteboardSession {
         let key = keystroke.key.as_str();
         let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
         let shift = keystroke.modifiers.shift;
+        // 导入 Mermaid 对话框是模态的：Esc 关掉，Ctrl+Enter 插入，其它按键留给输入框，不落到后面的画布上
+        if self.mermaid.is_some() {
+            if key == "escape" {
+                self.close_mermaid();
+                window.focus(&self.focus, cx);
+                cx.notify();
+            } else if ctrl && key == "enter" {
+                self.insert_mermaid(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         // 导出对话框、色板、端点弹层先收起
         if key == "escape" && (self.export.is_some() || self.picker.is_some() || self.heads_picker.is_some()) {
             self.close_export();
@@ -255,6 +267,7 @@ impl WhiteboardSession {
             }
             (true, "o") => self.import_excalidraw_file(window, cx),
             (true, "e") if shift => self.open_export(window, cx),
+            (true, "m") => self.open_mermaid(window, cx),
             (true, "g") if shift => editor.ungroup_selected(),
             (true, "g") => editor.group_selected(),
             (true, "0") => editor.zoom_to(1., self.size * 0.5),
@@ -397,6 +410,12 @@ impl WhiteboardSession {
                     self.load_scene(loaded, cx);
                     return;
                 }
+            } else if matches!(ext.as_str(), "mmd" | "mermaid") {
+                // 拖进来的 Mermaid 文件：转成图形加到现有内容里
+                let read = String::from_utf8(bytes).is_ok_and(|text| self.insert_mermaid_text(&text, cx));
+                if !read {
+                    self.notify_user(locale.text("wb_open_failed"), cx);
+                }
             } else if ext == "svg"
                 && let Some(scene) = svg_embed::extract_scene_json(&bytes)
                 && let Some(loaded) = file::load(&scene)
@@ -474,22 +493,23 @@ impl WhiteboardSession {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
+            // 白板文件换掉画布；读不出白板时当成 Mermaid（.mmd 之类），转成图形加到现有内容里
             let loaded = cx
                 .background_spawn(async move {
                     let bytes = std::fs::read(&path).ok()?;
                     if let Some(scene) = svg_embed::extract_scene_json(&bytes) {
-                        return file::load(&scene);
+                        return file::load(&scene).map(Ok);
                     }
                     let text = String::from_utf8(bytes).ok()?;
-                    file::load(&text)
+                    Some(file::load(&text).ok_or(text))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let locale = cx.global::<Shell>().locale;
-                if let Some(loaded) = loaded {
-                    this.load_scene(loaded, cx);
-                } else {
-                    this.notify_user(locale.text("wb_open_failed"), cx);
+                match loaded {
+                    Some(Ok(loaded)) => this.load_scene(loaded, cx),
+                    Some(Err(text)) if this.insert_mermaid_text(&text, cx) => {}
+                    _ => this.notify_user(locale.text("wb_open_failed"), cx),
                 }
             });
         })

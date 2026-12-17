@@ -521,10 +521,8 @@ pub fn elements(sequence: &Sequence, style: Style, measure: Measure) -> Vec<Elem
                 if *activate {
                     active[*to].push(last_arrow);
                 }
-                if *deactivate {
-                    if let Some(begin) = active[*from].pop() {
-                        activations.push((*from, active[*from].len(), begin, last_arrow));
-                    }
+                if *deactivate && let Some(begin) = active[*from].pop() {
+                    activations.push((*from, active[*from].len(), begin, last_arrow));
                 }
             }
             Event::Activate(who, true) => active[*who].push(last_arrow),
