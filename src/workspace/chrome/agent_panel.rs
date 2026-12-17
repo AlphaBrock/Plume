@@ -3,22 +3,23 @@
 //! 内容按“段”往下排：进行中（进度）、待审阅的文件、时间线。以后 ACP 对话也作为一段（或面板里的一页）放进来，
 //! 所以面板本身只管外框、标题和开合，每一段各自渲染。
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    TestSupportExt, Window, div, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
 use crate::agent::activity;
 use crate::storage;
 use crate::ui::i18n::Locale;
+use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::when;
 use crate::workspace::MarkdownWorkspace;
@@ -104,6 +105,16 @@ fn summary(item: &AgentLogItem, locale: Locale) -> String {
         parts.push(locale.text("agent_item_undone").to_string());
     }
     parts.join(" · ")
+}
+
+/// “+12 −3”：新加的词用强调色，删去的用淡灰
+fn word_stat(added: usize, removed: usize, pal: Palette) -> gpui_kit::Div {
+    h_flex()
+        .flex_none()
+        .gap(px(4.))
+        .text_size(px(11.5))
+        .when(added > 0, |d| d.child(div().text_color(pal.accent).child(format!("+{added}"))))
+        .when(removed > 0, |d| d.child(div().text_color(pal.text_dimmed).child(format!("−{removed}"))))
 }
 
 /// 面板里一段的小标题
@@ -275,16 +286,6 @@ impl MarkdownWorkspace {
                     .items_center()
                     .gap(px(2.))
                     .child(
-                        Button::new("agent-toggle-reads")
-                            .ghost()
-                            .xsmall()
-                            .label(if self.agent.show_reads { locale.text("agent_hide_reads") } else { locale.text("agent_show_reads") })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.agent.show_reads = !this.agent.show_reads;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
                         Button::new("btn-agent-panel-close")
                             .ghost()
                             .w(px(PANEL_HEADER_BTN_SIZE))
@@ -310,7 +311,7 @@ impl MarkdownWorkspace {
             body = body.child(section_title(locale.text("agent_section_review"), pal)).child(review);
             empty = false;
         }
-        if let Some(timeline) = self.render_agent_timeline(pal, locale, cx) {
+        if let Some(timeline) = self.render_agent_timeline(pal, locale, window, cx) {
             body = body.child(section_title(locale.text("agent_section_timeline"), pal)).child(timeline);
             empty = false;
         }
@@ -324,7 +325,6 @@ impl MarkdownWorkspace {
                     .child(locale.text("agent_empty")),
             );
         }
-        let _ = window;
 
         let card = v_flex()
             .flex_none()
@@ -521,15 +521,12 @@ impl MarkdownWorkspace {
         (!rows.is_empty()).then(|| v_flex().w_full().gap(px(2.)).children(rows).into_any_element())
     }
 
-    /// 时间线：按会话分组，新的在上
-    fn render_agent_timeline(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let now_ms = activity::now_ms();
-        let show_reads = self.agent.show_reads;
+    /// 时间线：每个会话一张卡片，卡片里一条竖线串起每一步；连着的读取合成一行“读了 N 个文件”
+    fn render_agent_timeline(&self, pal: Palette, locale: Locale, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let offline = self.agent.offline_changed_files(self.prefs.agent_seen_ms);
         let banner = (offline > 0).then(|| {
             h_flex()
                 .w_full()
-                .mb(px(8.))
                 .px(px(10.))
                 .py(px(8.))
                 .gap(px(8.))
@@ -549,101 +546,317 @@ impl MarkdownWorkspace {
                         })),
                 )
         });
-
-        let visible: Vec<&AgentLogItem> = self.agent.log.iter().rev().filter(|i| show_reads || !i.is_read()).collect();
-        if visible.is_empty() && banner.is_none() {
+        if self.agent.log.is_empty() && banner.is_none() {
             return None;
         }
-        let mut groups: Vec<Vec<&AgentLogItem>> = Vec::new();
-        for item in visible {
-            match groups.last_mut() {
+        // 新的会话在上；会话里的步骤也是新的在上
+        let mut sessions: Vec<Vec<&AgentLogItem>> = Vec::new();
+        for item in self.agent.log.iter().rev() {
+            match sessions.last_mut() {
                 Some(g) if g[0].session == item.session && g[0].client == item.client && g[0].mode == item.mode => g.push(item),
-                _ => groups.push(vec![item]),
+                _ => sessions.push(vec![item]),
             }
         }
-        let undoable: HashSet<u64> =
-            self.agent.log.iter().filter(|i| self.agent_can_undo(i)).map(|i| i.id).collect();
-
         let mut list = v_flex().w_full().gap(px(10.)).children(banner);
-        for group in groups {
-            let first = group[0];
-            let started = group.last().map_or(first.ts_ms, |i| i.ts_ms);
-            let active = first.mode == "live" && self.agent.session_active(first.session, first.ts_ms, now_ms);
-            let state = match first.mode.as_str() {
-                "external" => String::new(),
-                "headless" => format!(" · {}", locale.text("agent_session_offline")),
-                _ if active => format!(" · {}", locale.text("agent_session_active")),
-                _ => format!(" · {}", locale.text("agent_session_ended")),
-            };
-            let who = if first.mode == "external" { locale.text("agent_external_source").to_string() } else { first.client.clone() };
-            let header = h_flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(4.))
-                .child(div().size(px(7.)).rounded_full().bg(if active { pal.accent } else { pal.text_dimmed.opacity(0.5) }))
-                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(who))
-                .child(div().min_w_0().truncate().text_size(px(12.)).text_color(pal.text_dimmed).child(format!("· {}{state}", when_text(started, locale))));
-            let mut rows = v_flex().w_full().gap(px(2.)).pl(px(10.)).ml(px(7.)).border_l_1().border_color(pal.subtle_border);
-            for item in group {
-                rows = rows.child(self.render_agent_item(item, undoable.contains(&item.id), pal, locale, cx));
-            }
-            list = list.child(v_flex().w_full().gap(px(4.)).child(header).child(rows));
+        for (si, session) in sessions.into_iter().enumerate() {
+            list = list.child(self.render_agent_session(&session, si == 0, pal, locale, window, cx));
         }
         Some(list.into_any_element())
     }
 
-    fn render_agent_item(&self, item: &AgentLogItem, can_undo: bool, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
+    /// 一个会话的卡片：标题行（状态、客户端、开始时间和用时、总的增删词数），下面是步骤
+    fn render_agent_session(
+        &self,
+        steps: &[&AgentLogItem],
+        newest: bool,
+        pal: Palette,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let first = steps[0];
+        let live = first.mode == "live" && self.agent.session_active(first.session, first.ts_ms, activity::now_ms());
+        // 最新的会话、AI 还在操作：卡片描边和当前步骤的节点用强调色，节点转圈
+        let working = newest && live && self.agent.activity.as_ref().is_some_and(|a| a.active_at(std::time::Instant::now()));
+        let started = steps.last().map_or(first.ts_ms, |i| i.ts_ms);
+        let minutes = first.ts_ms.saturating_sub(started) / 60_000;
+        let (added, removed) = steps
+            .iter()
+            .filter(|i| !i.undone)
+            .filter_map(|i| i.words)
+            .fold((0, 0), |(a, r), (x, y)| (a + x, r + y));
+        let external = first.mode == "external";
+        let who = if external { locale.text("agent_external_source").to_string() } else { first.client.clone() };
+        let mut meta = when_text(started, locale);
+        if minutes > 0 {
+            meta = format!("{meta} · {}", locale.format("agent_elapsed", "min", &minutes));
+        }
+        let state = match first.mode.as_str() {
+            "external" => None,
+            "headless" => Some(locale.text("agent_session_offline")),
+            _ if live => Some(locale.text("agent_session_active")),
+            _ => Some(locale.text("agent_session_ended")),
+        };
+        let status_node = if live {
+            div().size(px(8.)).flex_none().rounded_full().bg(pal.accent).into_any_element()
+        } else {
+            Icon::default().path("icons/circle-check.svg").size(px(13.)).flex_none().text_color(pal.text_dimmed).into_any_element()
+        };
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .child(div().w(px(22.)).flex_none().flex().justify_center().child(status_node))
+            .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(who))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(pal.text_dimmed)
+                    .child(match state {
+                        Some(s) => format!("{s} · {meta}"),
+                        None => meta,
+                    }),
+            )
+            .when(added + removed > 0, |d| d.child(word_stat(added, removed, pal)));
+
+        // 连着的读取合成一行
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut i = 0;
+        let mut row_ix = 0;
+        while i < steps.len() {
+            if steps[i].is_read() && steps[i].ok {
+                let start = i;
+                while i < steps.len() && steps[i].is_read() && steps[i].ok {
+                    i += 1;
+                }
+                rows.push(self.render_read_run(&steps[start..i], row_ix, pal, locale, window, cx));
+            } else {
+                let current = working && i == 0;
+                rows.push(self.render_agent_step(steps[i], current, row_ix, pal, locale, cx));
+                i += 1;
+            }
+            row_ix += 1;
+        }
+        let rail = div()
+            .relative()
+            .w_full()
+            // 竖线：从第一个节点中心到最后一个节点中心
+            .child(div().absolute().left(px(10.5)).top(px(12.)).bottom(px(12.)).w(px(1.)).bg(pal.subtle_border))
+            .child(v_flex().w_full().gap(px(2.)).children(rows));
+
+        v_flex()
+            .w_full()
+            .gap(px(8.))
+            .p(px(10.))
+            .rounded(px(11.))
+            .bg(pal.card_surface)
+            .border_1()
+            .border_color(if working { pal.accent.opacity(0.45) } else { pal.subtle_border })
+            .child(header)
+            .child(rail)
+            .into_any_element()
+    }
+
+    /// 时间线上一个圆形节点
+    fn step_node(icon: &'static str, current: bool, faded: bool, pal: Palette, reduce_motion: bool) -> AnyElement {
+        let node = div()
+            .size(px(22.))
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if current { pal.accent.opacity(0.12) } else { pal.card_surface })
+            .border_1()
+            .border_color(if current { pal.accent } else { pal.border });
+        if current && !reduce_motion {
+            node.child(Spinner::new().xsmall().color(pal.accent)).into_any_element()
+        } else {
+            node.child(Icon::default().path(icon).size(px(12.)).text_color(if current {
+                pal.accent
+            } else if faded {
+                pal.text_dimmed
+            } else {
+                pal.text_muted
+            }))
+            .into_any_element()
+        }
+    }
+
+    /// 一串连着的读取：“读了 3 个文件”，点开列出读过的文件
+    fn render_read_run(&self, run: &[&AgentLogItem], row_ix: usize, pal: Palette, locale: Locale, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let key = run.last().map_or(0, |i| i.id);
+        let mut files: Vec<String> = Vec::new();
+        for item in run.iter().rev() {
+            if let Some(name) = item.path.as_deref().map(file_name)
+                && !files.contains(&name)
+            {
+                files.push(name);
+            }
+        }
+        let expanded = self.agent.expanded_reads.contains(&key);
+        let title = if files.is_empty() {
+            locale.format("agent_read_steps", "count", &run.len())
+        } else {
+            locale.format("agent_read_files", "count", &files.len())
+        };
+        let list = v_flex()
+            .w_full()
+            .pl(px(30.))
+            .pb(px(4.))
+            .children(files.into_iter().map(|f| div().text_size(px(12.)).text_color(pal.text_dimmed).truncate().child(f)));
+        let row = v_flex()
+            .w_full()
+            .child(
+                h_flex()
+                    .id(("agent-read-run", key))
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(3.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.agent.expanded_reads.remove(&key) {
+                            this.agent.expanded_reads.insert(key);
+                        }
+                        cx.notify();
+                    }))
+                    .child(Self::step_node("icons/book-open.svg", false, true, pal, cx.reduce_motion()))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(pal.text_muted).child(title))
+                    .child(
+                        Icon::default()
+                            .path(if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" })
+                            .size(px(13.))
+                            .text_color(pal.text_dimmed),
+                    ),
+            )
+            .child(motion::reveal_vertical(("agent-read-list", key), expanded, list, window, cx));
+        motion::stagger_enter(row, ("agent-step-enter", key), row_ix, 6, 6.0).into_any_element()
+    }
+
+    /// 一步操作：图标节点、标题和增删词数，下面一句摘录；鼠标移上去出现定位和撤销
+    fn render_agent_step(&self, item: &AgentLogItem, current: bool, row_ix: usize, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
         let id = item.id;
         let name = item.path.as_deref().map(file_name).unwrap_or_default();
-        let detail = summary(item, locale);
+        let progress = item.tool == "report_progress";
+        let icon = if !item.ok {
+            "icons/x.svg"
+        } else {
+            match item.tool.as_str() {
+                "edit_doc" | "replace_text" => "icons/pen-line.svg",
+                "append_doc" | "create_doc" => "icons/file-plus.svg",
+                "rename_doc" => "icons/text-cursor-input.svg",
+                "delete_doc" => "icons/trash.svg",
+                "external" => "icons/refresh-cw.svg",
+                "report_progress" if item.progress_done => "icons/circle-check.svg",
+                "report_progress" => "icons/flag.svg",
+                _ => "icons/circle-check.svg",
+            }
+        };
+        // 进度上报：AI 报的那句话就是这一步的标题
+        let title = if progress {
+            item.message.clone().unwrap_or_default()
+        } else {
+            format!("{} {name}", tool_label(&item.tool, locale))
+        };
+        let detail: Option<AnyElement> = if !item.ok {
+            Some(div().text_size(px(12.)).text_color(pal.text_dimmed).child(summary(item, locale)).into_any_element())
+        } else if let Some((text, deleted)) = item.excerpt.clone() {
+            Some(
+                div()
+                    .text_size(px(12.))
+                    .truncate()
+                    .text_color(if deleted { pal.text_dimmed } else { pal.text_muted })
+                    .when(deleted, |d| d.line_through())
+                    .child(if deleted { text } else { format!("“{text}”") })
+                    .into_any_element(),
+            )
+        } else if !progress {
+            let s = summary(item, locale);
+            (!s.is_empty()).then(|| div().text_size(px(12.)).text_color(pal.text_dimmed).truncate().child(s).into_any_element())
+        } else {
+            None
+        };
         let can_locate = item.ok
             && !matches!(item.tool.as_str(), "delete_doc" | "report_progress" | "get_context" | "list_files" | "search")
             && (item.path.is_some() || item.new_path.is_some());
         let show_undo = item.trace.as_ref().is_some_and(|t| !t.source_mode) && !item.undone;
+        let can_undo = self.agent_can_undo(item);
+        let group = SharedString::from(format!("agent-step-{id}"));
         let time = crate::platform::local_minute_stamp_at(item.ts_ms);
         let clock = time.get(11..).unwrap_or_default().to_string();
-        v_flex()
+        let faded = item.undone || !item.ok;
+
+        let actions = h_flex()
+            .flex_none()
+            .opacity(0.)
+            .group_hover(group.clone(), |s| s.opacity(1.))
+            .when(can_locate, |d| {
+                d.child(
+                    Button::new(("agent-locate", id))
+                        .ghost()
+                        .xsmall()
+                        .compact()
+                        .icon(lucide_icon("icons/locate-fixed.svg"))
+                        .tooltip(locale.text("agent_locate"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.agent_locate_item(id, window, cx))),
+                )
+            })
+            .when(show_undo, |d| {
+                d.child(
+                    Button::new(("agent-undo", id))
+                        .ghost()
+                        .xsmall()
+                        .compact()
+                        .icon(lucide_icon("icons/undo-2.svg"))
+                        .tooltip(if can_undo { locale.text("agent_undo") } else { locale.text("agent_undo_unavailable") })
+                        .disabled(!can_undo)
+                        .on_click(cx.listener(move |this, _, window, cx| this.agent_undo_item(id, window, cx))),
+                )
+            });
+
+        let row = h_flex()
             .id(("agent-item", id))
+            .group(group)
             .w_full()
-            .px(px(6.))
-            .py(px(4.))
-            .rounded(px(8.))
-            .hover(move |s| s.bg(pal.hover_bg))
+            .items_start()
+            .gap(px(8.))
+            .py(px(3.))
+            .child(Self::step_node(icon, current, faded, pal, cx.reduce_motion()))
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(12.5))
-                    .child(div().flex_shrink_0().text_color(pal.text_dimmed).child(clock))
-                    .child(div().flex_shrink_0().text_color(if item.ok { pal.text } else { pal.text_dimmed }).child(tool_label(&item.tool, locale)))
-                    .child(div().flex_1().min_w_0().truncate().text_color(pal.text_muted).child(name))
-                    .when(can_locate, |d| {
-                        d.child(
-                            Button::new(("agent-locate", id))
-                                .ghost()
-                                .xsmall()
-                                .compact()
-                                .icon(lucide_icon("icons/locate-fixed.svg"))
-                                .tooltip(locale.text("agent_locate"))
-                                .on_click(cx.listener(move |this, _, window, cx| this.agent_locate_item(id, window, cx))),
-                        )
-                    })
-                    .when(show_undo, |d| {
-                        d.child(
-                            Button::new(("agent-undo", id))
-                                .ghost()
-                                .xsmall()
-                                .compact()
-                                .icon(lucide_icon("icons/undo-2.svg"))
-                                .tooltip(if can_undo { locale.text("agent_undo") } else { locale.text("agent_undo_unavailable") })
-                                .disabled(!can_undo)
-                                .on_click(cx.listener(move |this, _, window, cx| this.agent_undo_item(id, window, cx))),
-                        )
-                    }),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .pt(px(2.))
+                    .gap(px(1.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(if faded { pal.text_dimmed } else { pal.text })
+                                    // AI 报的进度是这一段的小标题
+                                    .when(progress, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                    .when(item.undone, |d| d.line_through())
+                                    .child(title),
+                            )
+                            .when_some(item.words.filter(|(a, r)| a + r > 0 && !item.undone), |d, (a, r)| d.child(word_stat(a, r, pal)))
+                            .child(div().flex_none().text_size(px(11.5)).text_color(pal.text_dimmed).child(clock)),
+                    )
+                    .children(detail),
             )
-            .when(!detail.is_empty(), |d| d.child(div().pl(px(38.)).text_size(px(12.)).text_color(pal.text_dimmed).truncate().child(detail)))
-            .test_support()
-            .into_any_element()
+            .child(actions)
+            .test_support();
+        motion::stagger_enter(row, ("agent-step-enter", id), row_ix, 6, 6.0).into_any_element()
     }
 }

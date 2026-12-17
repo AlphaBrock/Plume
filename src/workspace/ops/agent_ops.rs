@@ -391,6 +391,7 @@ impl MarkdownWorkspace {
                 item.path = a.opt_str("path").ok().flatten().map(display);
             }
         }
+        item.progress_done = progress.as_ref().is_some_and(|p| p.done);
         item.message = progress.map(|p| p.message);
         let client_name = item.client.clone();
         let saved = item.saved == Some(true);

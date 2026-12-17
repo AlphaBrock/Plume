@@ -49,8 +49,8 @@ pub(in crate::workspace) struct AgentUiState {
     pub(in crate::workspace) log: VecDeque<AgentLogItem>,
     /// 已断开的会话
     pub(in crate::workspace) ended_sessions: HashSet<u32>,
-    /// 活动页显示读取操作（默认折叠）
-    pub(in crate::workspace) show_reads: bool,
+    /// 时间线里展开了的“读了 N 个文件”（按这一串里第一条的编号）
+    pub(in crate::workspace) expanded_reads: HashSet<u64>,
     /// 下一条记录的编号
     pub(in crate::workspace) next_item_id: u64,
     /// 刚执行完的修改留下的撤销 / 定位信息，记录活动时取走
@@ -222,6 +222,8 @@ pub(in crate::workspace) struct AgentLogItem {
     pub(in crate::workspace) words: Option<(usize, usize)>,
     /// 改动的一句摘录，以及它是不是删去的文字
     pub(in crate::workspace) excerpt: Option<(String, bool)>,
+    /// 进度上报里说“做完了”
+    pub(in crate::workspace) progress_done: bool,
     /// 已经从活动页撤销过
     pub(in crate::workspace) undone: bool,
 }
@@ -246,6 +248,7 @@ impl AgentLogItem {
             trace: None,
             words: None,
             excerpt: None,
+            progress_done: false,
             undone: false,
         }
     }
