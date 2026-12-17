@@ -20,7 +20,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 markdown = "1"
 # 纯 Rust LaTeX 公式排版（内嵌 STIX Two Math 子集，chem 特性支持 \ce{}），替代 WebView2 + MathJax
 mathra = "1.12"
-mermaid-svg = "0.7"
+mermaid-svg = "0.8"
 miniz_oxide = "0.9"
 notify = "8"
 raw-window-handle = "0.6"
@@ -93,6 +93,9 @@ gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11-0.3.0" }
 # markdown-rs 1.0.0 的 EditMap 每次加编辑都线性扫描，GFM 表格多的大文档解析退化为平方级（5MB 约 110s）；
 # 只在 src/util/edit_map.rs 加了位置索引，解析结果与上游逐字节一致
 markdown = { path = "vendor/markdown-1.0.0" }
+# mermaid-svg 0.8.0 的边标签按单行量尺寸：带 \n 的多行标签布局只留一行高，背景框盖不住后几行；
+# 只改了 src/svg/graph_edges.rs 的 label_size 和 src/svg/label.rs 的 draw_edge_label
+mermaid-svg = { path = "vendor/mermaid-svg-0.8.0" }
 
 [dev-dependencies]
 # 只在往返测试里当语义对照

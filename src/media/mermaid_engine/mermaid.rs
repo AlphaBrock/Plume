@@ -1,4 +1,4 @@
-//! Mermaid 图表渲染：纯 Rust `mermaid-svg 0.7` 出 SVG，`resvg` 按窗口缩放倍率光栅化。
+//! Mermaid 图表渲染：纯 Rust `mermaid-svg 0.8` 出 SVG，`resvg` 按窗口缩放倍率光栅化。
 //! 不再借助离屏 WebView2 + 官方 Mermaid JS：省掉 WebView2 进程（实测 6 个子进程约 400MB）、
 //! 2.5MB 内嵌脚本和首屏数秒等待；单张图解析排版不到 1ms，光栅化几毫秒，后台线程完成，不落盘缓存。
 //!

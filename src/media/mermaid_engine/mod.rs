@@ -1,5 +1,5 @@
 //! 图表与公式渲染引擎：
-//! - Mermaid：纯 Rust `mermaid-svg 0.7`（支持 23 类图表）出 SVG，`resvg` 按窗口缩放倍率光栅化，只留内存缓存，
+//! - Mermaid：纯 Rust `mermaid-svg 0.8`（支持 23 类图表）出 SVG，`resvg` 按窗口缩放倍率光栅化，只留内存缓存，
 //!   不启动 WebView2（见 `mermaid.rs`）。
 //! - 公式：纯 Rust `mathra`（STIX Two Math）排成 SVG 路径，后台线程光栅化，按字号、颜色、缩放缓存（见 `math.rs`）。
 //! - 只有复杂 SVG 图片（`@font-face`、`foreignObject` 等）的浏览器级光栅化还走离屏 WebView2，空闲 8 秒或关文档时立即释放。
@@ -12,7 +12,7 @@ use crate::media::image_cache::{self, CachedImage};
 use crate::storage;
 
 /// Mermaid 渲染结果的缓存键版本（换渲染库或主题时改它）。
-const MERMAID_ENGINE_VERSION: &str = "mermaid-svg-0.7-v2";
+const MERMAID_ENGINE_VERSION: &str = "mermaid-svg-0.8-v1";
 /// 公式排版结果的缓存键版本（换排版库或字体时改它）。
 const MATH_ENGINE_VERSION: &str = "mathra-1.12-v1";
 /// 排好的公式 SVG（换字号、颜色时重画用）；现排只要约 0.1ms，不必多留
