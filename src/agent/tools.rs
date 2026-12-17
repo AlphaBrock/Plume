@@ -1,24 +1,15 @@
-//! 对 AI 公开的工具：名称、说明、参数 JSON Schema，以及无界面模式下的实现。
+//! 对 AI 公开的工具：名称、说明、参数 JSON Schema 与参数读取。无界面模式下的实现在 [`super::headless`]。
 //!
 //! 块引用格式为 `b<序号>~<指纹>`：序号是块在文档里的位置，指纹是不含块 ID 的内容指纹的低 32 位。
-//! 写入工具（M1）会按它定位块：序号对不上时按指纹在全文里找，找不到或不唯一就报 `stale_ref`。
+//! 写入工具按它定位块：序号对不上时按指纹在全文里找，找不到或不唯一就报 `stale_ref`（见 [`super::doc_ops`]）。
 
-use std::path::PathBuf;
+use serde_json::{Map, Value, json};
 
-use serde_json::{Value, json};
+use crate::markdown::richtext::RichBlock;
 
-use super::paths;
-use crate::markdown::richtext::{RichBlock, RichDoc};
-use crate::storage::fileio;
-
-/// 默认按 Markdown 全文返回的最大字节数；更大的文档不指定 `view` 时先给大纲
-const DEFAULT_MARKDOWN_LIMIT: usize = 256 * 1024;
-/// 显式要 Markdown 全文时的上限，超过就要求分页
-const MAX_MARKDOWN_BYTES: usize = 1024 * 1024;
-/// 读文件的上限（和全局搜索一致）
-const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const DEFAULT_MAX_BLOCKS: usize = 200;
-const MAX_BLOCKS: usize = 1000;
+pub(crate) const MAX_BLOCKS: usize = 1000;
+pub(crate) const MAX_LIST_FILES: usize = 2000;
+pub(crate) const MAX_SEARCH_LINES: usize = 500;
 
 /// 工具执行失败：`code` 给程序判断，`message` 告诉模型怎么改
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,64 +32,43 @@ impl ToolError {
     }
 }
 
-/// `tools/list` 返回的工具清单
-pub(crate) fn definitions() -> Value {
-    json!([
-        {
-            "name": "read_doc",
-            "title": "Read a Markdown document",
-            "description": "Read a Markdown document from the user's Plume workspaces. \
-                `view: \"markdown\"` returns the full text; `\"blocks\"` returns the document split into \
-                blocks, each with a stable `ref` (e.g. `b3~1f2e3d4c`) to use with Plume's editing tools; \
-                `\"outline\"` returns only the headings with their refs. Without `view`, small documents \
-                come back as markdown and large ones as an outline. `path` may be absolute or relative \
-                to a workspace folder.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Absolute path, or a path relative to a workspace folder"
-                    },
-                    "view": {
-                        "type": "string",
-                        "enum": ["markdown", "blocks", "outline"],
-                        "description": "What to return (default: markdown, or outline for large documents)"
-                    },
-                    "start_block": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "blocks view: index of the first block to return (default 0)"
-                    },
-                    "max_blocks": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": MAX_BLOCKS,
-                        "description": "blocks view: how many blocks to return (default 200)"
-                    }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            },
-            "annotations": {
-                "title": "Read document",
-                "readOnlyHint": true,
-                "openWorldHint": false
-            }
+/// 工具参数（`arguments` 对象）的读取与校验
+pub(crate) struct Args<'a>(pub(crate) &'a Map<String, Value>);
+
+impl Args<'_> {
+    pub(crate) fn str(&self, key: &str) -> Result<&str, ToolError> {
+        self.opt_str(key)?
+            .ok_or_else(|| ToolError::invalid(format!("`{key}` (string) is required")))
+    }
+
+    pub(crate) fn opt_str(&self, key: &str) -> Result<Option<&str>, ToolError> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s)),
+            Some(_) => Err(ToolError::invalid(format!("`{key}` must be a string"))),
         }
-    ])
-}
+    }
 
-/// 工具名是否存在
-pub(crate) fn is_known(name: &str) -> bool {
-    name == "read_doc"
-}
+    pub(crate) fn opt_bool(&self, key: &str) -> Result<Option<bool>, ToolError> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(ToolError::invalid(format!("`{key}` must be true or false"))),
+        }
+    }
 
-/// 无界面模式下执行工具。`roots` 是允许访问的工作区根目录（已规范化）。
-pub(crate) fn call_headless(name: &str, args: &Value, roots: &[PathBuf]) -> Result<Value, ToolError> {
-    match name {
-        "read_doc" => read_doc(args, roots),
-        other => Err(ToolError::new("unknown_tool", format!("unknown tool `{other}`"))),
+    pub(crate) fn opt_usize(&self, key: &str) -> Result<Option<usize>, ToolError> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .map(|n| Some(usize::try_from(n).unwrap_or(usize::MAX)))
+                .ok_or_else(|| ToolError::invalid(format!("`{key}` must be a non-negative integer"))),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&Value> {
+        self.0.get(key).filter(|v| !v.is_null())
     }
 }
 
@@ -107,7 +77,7 @@ pub(crate) fn block_ref(index: usize, block: &RichBlock) -> String {
     format!("b{index}~{:08x}", block.content_fingerprint_ignoring_id() as u32)
 }
 
-fn block_kind(block: &RichBlock) -> &'static str {
+pub(crate) fn block_kind(block: &RichBlock) -> &'static str {
     match block {
         RichBlock::Frontmatter { .. } => "frontmatter",
         RichBlock::Heading { .. } => "heading",
@@ -128,123 +98,235 @@ fn block_kind(block: &RichBlock) -> &'static str {
     }
 }
 
-fn opt_usize(args: &Value, key: &str) -> Result<Option<usize>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .map(|n| Some(n as usize))
-            .ok_or_else(|| ToolError::invalid(format!("`{key}` must be a non-negative integer"))),
-    }
+const PATH_DESC: &str = "Absolute path, or a path relative to a workspace folder";
+
+/// 工具名是否存在
+pub(crate) fn is_known(name: &str) -> bool {
+    definitions()
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
 }
 
-fn read_doc(args: &Value, roots: &[PathBuf]) -> Result<Value, ToolError> {
-    let Some(args) = args.as_object() else {
-        return Err(ToolError::invalid("arguments must be an object"));
-    };
-    let path_arg = args
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ToolError::invalid("`path` (string) is required"))?;
-    let view = match args.get("view") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(v)) if matches!(v.as_str(), "markdown" | "blocks" | "outline") => {
-            Some(v.as_str())
-        }
-        Some(_) => {
-            return Err(ToolError::invalid("`view` must be \"markdown\", \"blocks\" or \"outline\""));
-        }
-    };
-    let args_value = Value::Object(args.clone());
-    let start_block = opt_usize(&args_value, "start_block")?.unwrap_or(0);
-    let max_blocks = opt_usize(&args_value, "max_blocks")?
-        .unwrap_or(DEFAULT_MAX_BLOCKS)
-        .clamp(1, MAX_BLOCKS);
+/// 写入类工具（会记入活动日志）
+pub(crate) fn is_write(name: &str) -> bool {
+    matches!(
+        name,
+        "create_doc" | "edit_doc" | "replace_text" | "append_doc" | "rename_doc" | "delete_doc"
+    )
+}
 
-    let path = paths::resolve_existing_markdown(path_arg, roots)?;
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size > MAX_FILE_BYTES {
-        return Err(ToolError::new("too_large", "The file is larger than 16 MB"));
+fn tool(name: &str, title: &str, description: &str, input: Value, read_only: bool, destructive: bool) -> Value {
+    let mut annotations = json!({ "title": title, "readOnlyHint": read_only, "openWorldHint": false });
+    if !read_only {
+        annotations["destructiveHint"] = json!(destructive);
+        annotations["idempotentHint"] = json!(false);
     }
-    let (text, format) = fileio::read(&path).map_err(|err| match err.kind() {
-        std::io::ErrorKind::InvalidData => {
-            ToolError::new("unsupported_file", "The file is not UTF-8 encoded text")
-        }
-        _ => ToolError::new("io_error", format!("cannot read the file: {err}")),
-    })?;
+    json!({
+        "name": name,
+        "title": title,
+        "description": description,
+        "inputSchema": input,
+        "annotations": annotations,
+    })
+}
 
-    let view = view.unwrap_or(if text.len() <= DEFAULT_MARKDOWN_LIMIT { "markdown" } else { "outline" });
-    if view == "markdown" && text.len() > MAX_MARKDOWN_BYTES {
-        return Err(ToolError::new(
-            "too_large",
-            "The document is larger than 1 MB; read it with `view: \"outline\"` or page through it with `view: \"blocks\"`",
-        ));
-    }
+fn object(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
 
-    let mut out = json!({
-        "path": paths::display(&path),
-        "mode": "headless",
-        "unsaved": false,
-        "view": view,
-        "bytes": text.len(),
-        "line_ending": if format.crlf { "crlf" } else { "lf" },
-        "bom": format.bom,
-    });
-    if view == "markdown" {
-        out["markdown"] = Value::String(text);
-        return Ok(out);
-    }
-
-    let doc = RichDoc::from_markdown(&text, Some(path.clone()));
-    out["block_count"] = json!(doc.blocks.len());
-    match view {
-        "outline" => {
-            let outline: Vec<Value> = doc
-                .outline()
-                .into_iter()
-                .map(|item| {
-                    json!({
-                        "ref": block_ref(item.block_index, &doc.blocks[item.block_index]),
-                        "level": item.level,
-                        "title": item.title,
-                    })
-                })
-                .collect();
-            out["outline"] = Value::Array(outline);
-            if text.len() > DEFAULT_MARKDOWN_LIMIT {
-                out["note"] = json!(
-                    "Large document: showing the outline. Use `view: \"blocks\"` with `start_block` / `max_blocks` to read parts of it."
-                );
-            }
-        }
-        _ => {
-            let (emitted, spans) = doc.emit_with_spans();
-            let end = start_block.saturating_add(max_blocks).min(doc.blocks.len());
-            let blocks: Vec<Value> = (start_block.min(end)..end)
-                .map(|i| {
-                    let block = &doc.blocks[i];
-                    let markdown = spans
-                        .get(i)
-                        .and_then(|r| emitted.get(r.clone()))
-                        .unwrap_or_default()
-                        .trim_end_matches('\n');
-                    let mut b = json!({
-                        "ref": block_ref(i, block),
-                        "kind": block_kind(block),
-                        "markdown": markdown,
-                    });
-                    if let RichBlock::Heading { level, .. } = block {
-                        b["level"] = json!(level);
+/// `tools/list` 返回的工具清单
+pub(crate) fn definitions() -> Value {
+    json!([
+        tool(
+            "get_context",
+            "Get Plume context",
+            "Get Plume's version, whether the Plume window is connected (`live`) or files are accessed \
+             directly on disk (`headless`), the workspace folders you may access, and the open tabs.",
+            object(json!({}), &[]),
+            true,
+            false,
+        ),
+        tool(
+            "list_files",
+            "List Markdown files",
+            "List the Markdown files in the user's Plume workspaces (hidden folders, `node_modules` and \
+             `target` are skipped). `glob` filters by path relative to the workspace, e.g. `notes/**/*.md`; \
+             a pattern without `/` matches file names.",
+            object(
+                json!({
+                    "glob": { "type": "string", "description": "Optional glob filter (`*`, `**`, `?`, `{a,b}`)" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIST_FILES, "description": "Most files to return (default 200)" }
+                }),
+                &[],
+            ),
+            true,
+            false,
+        ),
+        tool(
+            "search",
+            "Search Markdown files",
+            "Search the Markdown files in the user's Plume workspaces. Returns matching lines grouped by \
+             file, each with its 1-based line number and the `ref` of the block that contains it.",
+            object(
+                json!({
+                    "query": { "type": "string", "description": "Text to find, or a regular expression when `regex` is true" },
+                    "regex": { "type": "boolean", "description": "Treat `query` as a regular expression (default false)" },
+                    "case_sensitive": { "type": "boolean", "description": "Default false" },
+                    "whole_word": { "type": "boolean", "description": "Default false" },
+                    "glob": { "type": "string", "description": "Optional glob filter on the relative path" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_SEARCH_LINES, "description": "Most matching lines to return (default 100)" }
+                }),
+                &["query"],
+            ),
+            true,
+            false,
+        ),
+        tool(
+            "read_doc",
+            "Read a Markdown document",
+            "Read a Markdown document from the user's Plume workspaces. `view: \"markdown\"` returns the \
+             full text; `\"blocks\"` returns the document split into blocks, each with a stable `ref` \
+             (e.g. `b3~1f2e3d4c`) to use with `edit_doc`; `\"outline\"` returns only the headings with \
+             their refs. Without `view`, small documents come back as markdown and large ones as an outline.",
+            object(
+                json!({
+                    "path": { "type": "string", "description": PATH_DESC },
+                    "view": {
+                        "type": "string",
+                        "enum": ["markdown", "blocks", "outline"],
+                        "description": "What to return (default: markdown, or outline for large documents)"
+                    },
+                    "start_block": { "type": "integer", "minimum": 0, "description": "blocks view: index of the first block to return (default 0)" },
+                    "max_blocks": { "type": "integer", "minimum": 1, "maximum": MAX_BLOCKS, "description": "blocks view: how many blocks to return (default 200)" }
+                }),
+                &["path"],
+            ),
+            true,
+            false,
+        ),
+        tool(
+            "create_doc",
+            "Create a Markdown document",
+            "Create a new Markdown file (.md or .markdown) inside a workspace folder. Fails if the file \
+             already exists; missing parent folders are created.",
+            object(
+                json!({
+                    "path": { "type": "string", "description": PATH_DESC },
+                    "markdown": { "type": "string", "description": "The document content" },
+                    "open": { "type": "boolean", "description": "Open it in a background tab when the Plume window is connected (default true)" }
+                }),
+                &["path", "markdown"],
+            ),
+            false,
+            false,
+        ),
+        tool(
+            "edit_doc",
+            "Edit blocks of a document",
+            "Change a document block by block, using refs from `read_doc` (blocks or outline view). Each \
+             edit is `{op, ref, markdown}` with `op` one of `replace`, `insert_before`, `insert_after`, \
+             `delete` (no `markdown`). `markdown` may contain several blocks. All edits apply together or \
+             none do: if any ref is stale, nothing changes and the error shows the block's current content. \
+             Blocks you do not touch keep their exact bytes.",
+            object(
+                json!({
+                    "path": { "type": "string", "description": PATH_DESC },
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": { "type": "string", "enum": ["replace", "insert_before", "insert_after", "delete"] },
+                                "ref": { "type": "string", "description": "Block ref such as `b3~1f2e3d4c`" },
+                                "markdown": { "type": "string", "description": "New Markdown (not used by delete)" }
+                            },
+                            "required": ["op", "ref"],
+                            "additionalProperties": false
+                        }
                     }
-                    b
-                })
-                .collect();
-            out["start_block"] = json!(start_block);
-            out["blocks"] = Value::Array(blocks);
-            if end < doc.blocks.len() {
-                out["next_block"] = json!(end);
-            }
-        }
-    }
-    Ok(out)
+                }),
+                &["path", "edits"],
+            ),
+            false,
+            true,
+        ),
+        tool(
+            "replace_text",
+            "Replace exact text",
+            "Replace an exact piece of a document's Markdown text. `old_text` must occur exactly \
+             `expected_count` times (default 1), matching whitespace and Markdown syntax; include enough \
+             surrounding text to make it unique. Best for small changes.",
+            object(
+                json!({
+                    "path": { "type": "string", "description": PATH_DESC },
+                    "old_text": { "type": "string" },
+                    "new_text": { "type": "string" },
+                    "expected_count": { "type": "integer", "minimum": 1, "description": "How many times `old_text` occurs; all of them are replaced (default 1)" }
+                }),
+                &["path", "old_text", "new_text"],
+            ),
+            false,
+            true,
+        ),
+        tool(
+            "append_doc",
+            "Append to a document",
+            "Append Markdown to the end of a document, or to the end of the section under a heading \
+             (before the next heading of the same or a higher level).",
+            object(
+                json!({
+                    "path": { "type": "string", "description": PATH_DESC },
+                    "markdown": { "type": "string" },
+                    "after_heading": { "type": "string", "description": "Heading text (without `#`) whose section to append to" }
+                }),
+                &["path", "markdown"],
+            ),
+            false,
+            false,
+        ),
+        tool(
+            "rename_doc",
+            "Rename or move a document",
+            "Rename or move a Markdown file within the workspaces. Links to it from other documents are \
+             not updated.",
+            object(
+                json!({
+                    "path": { "type": "string", "description": PATH_DESC },
+                    "new_path": { "type": "string", "description": "New absolute path, or a path relative to a workspace folder" }
+                }),
+                &["path", "new_path"],
+            ),
+            false,
+            true,
+        ),
+        tool(
+            "delete_doc",
+            "Delete a document",
+            "Move a Markdown file to the Recycle Bin. The user can restore it from there.",
+            object(json!({ "path": { "type": "string", "description": PATH_DESC } }), &["path"]),
+            false,
+            true,
+        ),
+        tool(
+            "open_doc",
+            "Open a document in Plume",
+            "Show a document to the user in Plume, optionally scrolled to a block. Starts Plume if it is \
+             not running.",
+            object(
+                json!({
+                    "path": { "type": "string", "description": PATH_DESC },
+                    "ref": { "type": "string", "description": "Optional block ref to scroll to" }
+                }),
+                &["path"],
+            ),
+            false,
+            false,
+        ),
+    ])
 }

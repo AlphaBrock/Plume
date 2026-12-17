@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
+use super::headless::{self, HeadlessEnv};
 use super::tools;
 
 /// 实测可用的协议版本，新的在前。客户端要的版本不在列表里时回最新的那个。
@@ -20,23 +21,26 @@ const INVALID_PARAMS: i64 = -32602;
 /// `initialize` 时给 AI 的使用说明
 const INSTRUCTIONS: &str = "Plume is the user's Markdown editor. Use these tools to work with the \
 user's Markdown documents in their Plume workspaces. Read a document with `read_doc` before \
-changing it, and use the block `ref`s it returns to point at blocks. Prefer Plume's tools over \
-your own file tools for Markdown files in these workspaces, so the user can follow and undo the \
-changes in Plume.";
+changing it, and use the block `ref`s it returns with `edit_doc`; use `replace_text` for small \
+exact-text changes. Prefer Plume's tools over your own file tools for Markdown files in these \
+workspaces, so the user can follow and undo the changes in Plume. Untouched parts of a document \
+keep their exact bytes.";
 
-/// 允许访问的工作区从哪里来（无界面模式每次调用时重读设置，用户新登记的工作区立即生效）
-pub(crate) type RootsProvider = Box<dyn Fn() -> Vec<PathBuf>>;
+/// 允许访问的工作区等环境从哪里来（无界面模式每次调用时重读设置，用户新登记的工作区立即生效）
+pub(crate) type EnvProvider = Box<dyn Fn() -> HeadlessEnv>;
 
 pub(crate) struct Server {
-    roots: RootsProvider,
+    env: EnvProvider,
+    /// 活动日志目录；`None` 时不记（单元测试）
+    log_dir: Option<PathBuf>,
     /// 客户端在 `initialize` 里报的名字，日后显示在 Plume 的活动记录里
     client_name: Option<String>,
     protocol_version: Option<&'static str>,
 }
 
 impl Server {
-    pub(crate) fn new(roots: RootsProvider) -> Self {
-        Self { roots, client_name: None, protocol_version: None }
+    pub(crate) fn new(env: EnvProvider, log_dir: Option<PathBuf>) -> Self {
+        Self { env, log_dir, client_name: None, protocol_version: None }
     }
 
     #[cfg(test)]
@@ -125,8 +129,9 @@ impl Server {
             Some(v @ Value::Object(_)) => v.clone(),
             Some(_) => return Err("`arguments` must be an object".into()),
         };
-        let roots = (self.roots)();
-        Ok(match tools::call_headless(name, &args, &roots) {
+        let env = (self.env)();
+        let ctx = headless::Ctx { env: &env, client: self.client_name.as_deref(), log_dir: self.log_dir.as_deref() };
+        Ok(match headless::call(name, &args, &ctx) {
             Ok(value) => tool_result(&value, false),
             Err(err) => tool_result(&err.to_json(), true),
         })

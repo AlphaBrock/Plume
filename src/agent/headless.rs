@@ -1,0 +1,577 @@
+//! 无界面模式：Plume 窗口没有连上时，工具直接读写磁盘上的文件（设计文档 6.4 第一行）。
+//!
+//! 写入按 [`doc_ops`] 在原始字节上拼接，再 `write_atomic` 写回；BOM、换行符和没改动的字节原样保留。
+//! 写之前再读一次文件和开始时比较，期间被别人改过就报 `conflict`，不覆盖别人的修改。
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use regex::Regex;
+use serde_json::{Value, json};
+
+use super::activity;
+use super::doc_ops::{self, BlockEdit, Layout, Source};
+use super::paths;
+use super::tools::{self, Args, MAX_BLOCKS, MAX_LIST_FILES, MAX_SEARCH_LINES, ToolError, block_kind, block_ref};
+use crate::markdown::richtext::{RichBlock, RichDoc};
+use crate::search::{Matcher, SearchOptions, collect_markdown_files, search_text};
+use crate::storage::fileio;
+
+/// 默认按 Markdown 全文返回的最大字节数；更大的文档不指定 `view` 时先给大纲
+const DEFAULT_MARKDOWN_LIMIT: usize = 256 * 1024;
+/// 显式要 Markdown 全文时的上限，超过就要求分页
+const MAX_MARKDOWN_BYTES: usize = 1024 * 1024;
+/// 读写文件的上限（和全局搜索一致）
+const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const DEFAULT_MAX_BLOCKS: usize = 200;
+const DEFAULT_LIST_FILES: usize = 200;
+const DEFAULT_SEARCH_LINES: usize = 100;
+const MAX_EDITS: usize = 500;
+
+/// 每次调用时从设置里读出的环境
+pub(crate) struct HeadlessEnv {
+    /// 允许访问的工作区根目录（已规范化）
+    pub(crate) roots: Vec<PathBuf>,
+    /// 新建文件用 CRLF（设置里“新建文件的默认换行符”）
+    pub(crate) new_file_crlf: bool,
+}
+
+pub(crate) struct Ctx<'a> {
+    pub(crate) env: &'a HeadlessEnv,
+    /// 客户端在 `initialize` 里报的名字
+    pub(crate) client: Option<&'a str>,
+    /// 活动日志目录；`None` 时不记
+    pub(crate) log_dir: Option<&'a Path>,
+}
+
+/// 执行一个工具；写操作不论成败都记一条活动日志
+pub(crate) fn call(name: &str, args: &Value, ctx: &Ctx) -> Result<Value, ToolError> {
+    let empty = serde_json::Map::new();
+    let args = Args(args.as_object().unwrap_or(&empty));
+    let env = ctx.env;
+    let result = match name {
+        "get_context" => Ok(get_context(env)),
+        "list_files" => list_files(&args, env),
+        "search" => search(&args, env),
+        "read_doc" => read_doc(&args, env),
+        "create_doc" => create_doc(&args, env),
+        "edit_doc" => edit_doc(&args, env),
+        "replace_text" => replace_text(&args, env),
+        "append_doc" => append_doc(&args, env),
+        "rename_doc" => rename_doc(&args, env),
+        "delete_doc" => delete_doc(&args, env),
+        "open_doc" => open_doc(&args, env),
+        other => Err(ToolError::new("unknown_tool", format!("unknown tool `{other}`"))),
+    };
+    if tools::is_write(name)
+        && let Some(dir) = ctx.log_dir
+    {
+        activity::append(dir, &log_entry(name, ctx.client, &args, &result));
+    }
+    result
+}
+
+fn log_entry(tool: &str, client: Option<&str>, args: &Args, result: &Result<Value, ToolError>) -> Value {
+    let mut entry = json!({
+        "ts": activity::now_ms(),
+        "mode": "headless",
+        "client": client,
+        "tool": tool,
+    });
+    match result {
+        Ok(out) => {
+            entry["ok"] = json!(true);
+            for key in ["path", "new_path", "changed_count", "removed_count"] {
+                if let Some(v) = out.get(key) {
+                    entry[key] = v.clone();
+                }
+            }
+        }
+        Err(err) => {
+            entry["ok"] = json!(false);
+            entry["code"] = json!(err.code);
+            if let Ok(Some(p)) = args.opt_str("path") {
+                entry["path"] = json!(p);
+            }
+        }
+    }
+    entry
+}
+
+// ---------- 只读工具 ----------
+
+fn get_context(env: &HeadlessEnv) -> Value {
+    json!({
+        "plume_version": env!("CARGO_PKG_VERSION"),
+        "mode": "headless",
+        "workspaces": env.roots.iter().map(|r| paths::display(r)).collect::<Vec<_>>(),
+        "open_tabs": [],
+        "selection": null,
+        "note": "The Plume window is not connected, so tools read and write the files on disk directly.",
+    })
+}
+
+/// glob 转正则：`**/` 跨任意层目录，`*` / `?` 不跨 `/`，`{a,b}` 任选其一；不区分大小写（Windows 文件名）
+fn glob_regex(glob: &str) -> Result<Regex, ToolError> {
+    let mut re = String::from("(?i)^");
+    let chars: Vec<char> = glob.trim().replace('\\', "/").chars().collect();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '*' if chars.get(i + 1) == Some(&'*') => {
+                if chars.get(i + 2) == Some(&'/') {
+                    re.push_str("(?:.*/)?");
+                    i += 3;
+                } else {
+                    re.push_str(".*");
+                    i += 2;
+                }
+                continue;
+            }
+            '*' => re.push_str("[^/]*"),
+            '?' => re.push_str("[^/]"),
+            '{' => {
+                depth += 1;
+                re.push_str("(?:");
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                re.push(')');
+            }
+            ',' if depth > 0 => re.push('|'),
+            c => re.push_str(&regex::escape(&c.to_string())),
+        }
+        i += 1;
+    }
+    if depth > 0 {
+        return Err(ToolError::invalid("`glob` has an unclosed `{`"));
+    }
+    re.push('$');
+    Regex::new(&re).map_err(|err| ToolError::invalid(format!("invalid `glob`: {err}")))
+}
+
+/// 不含 `/` 的模式按文件名匹配，否则按相对路径匹配
+fn glob_matches(re: &Regex, glob: &str, relative: &str) -> bool {
+    if glob.contains(['/', '\\']) {
+        re.is_match(relative)
+    } else {
+        re.is_match(relative.rsplit('/').next().unwrap_or(relative))
+    }
+}
+
+/// 所有工作区里的 Markdown 文件：(绝对路径, 工作区, 相对路径)。嵌套的工作区不重复列出。
+fn workspace_files(env: &HeadlessEnv, glob: Option<&str>) -> Result<Vec<(PathBuf, PathBuf, String)>, ToolError> {
+    let re = glob.filter(|g| !g.trim().is_empty()).map(glob_regex).transpose()?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for root in &env.roots {
+        for path in collect_markdown_files(root, &|| false) {
+            let rel = path
+                .strip_prefix(root)
+                .map(|r| r.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
+                .unwrap_or_default();
+            if let (Some(re), Some(g)) = (&re, glob)
+                && !glob_matches(re, g, &rel)
+            {
+                continue;
+            }
+            if seen.insert(path.clone()) {
+                out.push((path, root.clone(), rel));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn list_files(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let limit = args.opt_usize("limit")?.unwrap_or(DEFAULT_LIST_FILES).clamp(1, MAX_LIST_FILES);
+    let files = workspace_files(env, args.opt_str("glob")?)?;
+    let total = files.len();
+    let list: Vec<Value> = files
+        .into_iter()
+        .take(limit)
+        .map(|(path, root, rel)| {
+            let meta = fs::metadata(&path).ok();
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            json!({
+                "path": paths::display(&path),
+                "workspace": paths::display(&root),
+                "relative": rel,
+                "bytes": meta.map(|m| m.len()),
+                "modified_unix": modified,
+            })
+        })
+        .collect();
+    Ok(json!({ "files": list, "total": total, "truncated": total > limit }))
+}
+
+fn search(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let query = args.str("query")?;
+    let opts = SearchOptions {
+        case_sensitive: args.opt_bool("case_sensitive")?.unwrap_or(false),
+        whole_word: args.opt_bool("whole_word")?.unwrap_or(false),
+        regex: args.opt_bool("regex")?.unwrap_or(false),
+    };
+    let matcher = Matcher::new(query, &opts)
+        .map_err(|err| ToolError::invalid(format!("invalid regular expression: {err}")))?
+        .ok_or_else(|| ToolError::invalid("`query` must not be empty"))?;
+    let limit = args.opt_usize("limit")?.unwrap_or(DEFAULT_SEARCH_LINES).clamp(1, MAX_SEARCH_LINES);
+    let mut budget = limit;
+    let mut scanned = 0usize;
+    let mut matches = 0usize;
+    let mut truncated = false;
+    let mut out = Vec::new();
+    for (path, _, _) in workspace_files(env, args.opt_str("glob")?)? {
+        if budget == 0 {
+            truncated = true;
+            break;
+        }
+        let Ok((_, src)) = load(&path) else {
+            continue;
+        };
+        scanned += 1;
+        let lines = search_text(&src.norm, &matcher, budget);
+        if lines.is_empty() {
+            continue;
+        }
+        budget -= lines.len();
+        let layout = Layout::parse(&src.norm);
+        let line_starts: Vec<usize> =
+            std::iter::once(0).chain(src.norm.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        let hits: Vec<Value> = lines
+            .iter()
+            .map(|lm| {
+                matches += lm.count;
+                let offset = line_starts.get(lm.line).copied().unwrap_or(0) + lm.byte_col;
+                let r = layout.as_ref().and_then(|l| {
+                    let i = l.spans.partition_point(|s| s.end <= offset);
+                    (i < l.spans.len() && l.spans[i].start <= offset).then(|| block_ref(i, &l.doc.blocks[i]))
+                });
+                json!({ "line": lm.line + 1, "ref": r, "preview": lm.preview, "count": lm.count })
+            })
+            .collect();
+        out.push(json!({ "path": paths::display(&path), "matches": hits }));
+    }
+    Ok(json!({
+        "files": out,
+        "match_count": matches,
+        "files_scanned": scanned,
+        "truncated": truncated || budget == 0,
+    }))
+}
+
+fn read_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let path_arg = args.str("path")?;
+    let view = match args.opt_str("view") {
+        Ok(None) => None,
+        Ok(Some(v @ ("markdown" | "blocks" | "outline"))) => Some(v),
+        _ => return Err(ToolError::invalid("`view` must be \"markdown\", \"blocks\" or \"outline\"")),
+    };
+    let start_block = args.opt_usize("start_block")?.unwrap_or(0);
+    let max_blocks = args.opt_usize("max_blocks")?.unwrap_or(DEFAULT_MAX_BLOCKS).clamp(1, MAX_BLOCKS);
+
+    let path = paths::resolve_existing_markdown(path_arg, &env.roots)?;
+    let (_, src) = load(&path)?;
+    let text = src.norm.as_str();
+
+    let view = view.unwrap_or(if text.len() <= DEFAULT_MARKDOWN_LIMIT { "markdown" } else { "outline" });
+    if view == "markdown" && text.len() > MAX_MARKDOWN_BYTES {
+        return Err(ToolError::new(
+            "too_large",
+            "The document is larger than 1 MB; read it with `view: \"outline\"` or page through it with `view: \"blocks\"`",
+        ));
+    }
+
+    let mut out = json!({
+        "path": paths::display(&path),
+        "mode": "headless",
+        "unsaved": false,
+        "view": view,
+        "bytes": text.len(),
+        "line_ending": if src.is_crlf() { "crlf" } else { "lf" },
+        "bom": src.has_bom(),
+    });
+    if view == "markdown" {
+        out["markdown"] = Value::String(src.norm);
+        return Ok(out);
+    }
+
+    let doc = RichDoc::from_markdown(text, Some(path.clone()));
+    out["block_count"] = json!(doc.blocks.len());
+    if view == "outline" {
+        let outline: Vec<Value> = doc
+            .outline()
+            .into_iter()
+            .map(|item| {
+                json!({
+                    "ref": block_ref(item.block_index, &doc.blocks[item.block_index]),
+                    "level": item.level,
+                    "title": item.title,
+                })
+            })
+            .collect();
+        out["outline"] = Value::Array(outline);
+        if text.len() > DEFAULT_MARKDOWN_LIMIT {
+            out["note"] = json!(
+                "Large document: showing the outline. Use `view: \"blocks\"` with `start_block` / `max_blocks` to read parts of it."
+            );
+        }
+        return Ok(out);
+    }
+    let (emitted, spans) = doc.emit_with_spans();
+    let end = start_block.saturating_add(max_blocks).min(doc.blocks.len());
+    let blocks: Vec<Value> = (start_block.min(end)..end)
+        .map(|i| {
+            let block = &doc.blocks[i];
+            let markdown = spans.get(i).and_then(|r| emitted.get(r.clone())).unwrap_or_default();
+            let mut b = json!({ "ref": block_ref(i, block), "kind": block_kind(block), "markdown": markdown });
+            if let RichBlock::Heading { level, .. } = block {
+                b["level"] = json!(level);
+            }
+            b
+        })
+        .collect();
+    out["start_block"] = json!(start_block);
+    out["blocks"] = Value::Array(blocks);
+    if end < doc.blocks.len() {
+        out["next_block"] = json!(end);
+    }
+    Ok(out)
+}
+
+// ---------- 写入工具 ----------
+
+fn io_error(err: &std::io::Error) -> ToolError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => ToolError::new("not_found", "The file no longer exists"),
+        std::io::ErrorKind::PermissionDenied => {
+            ToolError::new("io_error", "Access denied: the file may be read-only or open in another program")
+        }
+        _ => ToolError::new("io_error", format!("file system error: {err}")),
+    }
+}
+
+/// 读文件：原始字节和拆好换行的文本
+fn load(path: &Path) -> Result<(Vec<u8>, Source), ToolError> {
+    let size = fs::metadata(path).map_err(|e| io_error(&e))?.len();
+    if size > MAX_FILE_BYTES {
+        return Err(ToolError::new("too_large", "The file is larger than 16 MB"));
+    }
+    let bytes = fs::read(path).map_err(|e| io_error(&e))?;
+    let src = Source::from_bytes(bytes.clone())?;
+    Ok((bytes, src))
+}
+
+/// 写回。内容没变就不写；开始编辑后文件被别人改过就报错，不覆盖。
+fn store(path: &Path, original: &[u8], new: &[u8]) -> Result<bool, ToolError> {
+    if new == original {
+        return Ok(false);
+    }
+    let current = fs::read(path).map_err(|e| io_error(&e))?;
+    if current != original {
+        return Err(ToolError::new(
+            "conflict",
+            "The file changed on disk while Plume was editing it. Read it again and retry.",
+        ));
+    }
+    fileio::write_atomic(path, new).map_err(|e| io_error(&e))?;
+    Ok(true)
+}
+
+fn write_result(path: &Path, old_doc: &RichDoc, new_norm: &str, written: bool) -> Value {
+    let mut out = doc_ops::change_summary(old_doc, new_norm);
+    out["path"] = json!(paths::display(path));
+    out["mode"] = json!("headless");
+    out["saved"] = json!(true);
+    if !written {
+        out["note"] = json!("The document already had this content; nothing was written.");
+    }
+    out
+}
+
+fn unmappable() -> ToolError {
+    ToolError::new(
+        "unsupported_layout",
+        "Plume cannot map the blocks of this document back to its text exactly. Use `replace_text` instead.",
+    )
+}
+
+fn create_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let path = paths::resolve_new_markdown(args.str("path")?, &env.roots)?;
+    let markdown = args.str("markdown")?;
+    args.opt_bool("open")?;
+    let already = || ToolError::new("already_exists", format!("`{}` already exists; use edit_doc or replace_text to change it", paths::display(&path)));
+    if path.exists() {
+        return Err(already());
+    }
+    let mut text = markdown.replace("\r\n", "\n");
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let bytes = fileio::encode(&text, fileio::FileFormat { bom: false, crlf: env.new_file_crlf });
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| io_error(&e))?;
+    }
+    let write = || -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut file = fs::File::create_new(&path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()
+    };
+    write().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists { already() } else { io_error(&e) }
+    })?;
+    let mut out = doc_ops::change_summary(&RichDoc::from_markdown("", None), &text);
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("removed_count");
+    }
+    out["path"] = json!(paths::display(&path));
+    out["mode"] = json!("headless");
+    out["created"] = json!(true);
+    out["opened"] = json!(false);
+    Ok(out)
+}
+
+fn parse_edits(value: Option<&Value>) -> Result<Vec<BlockEdit>, ToolError> {
+    let Some(Value::Array(items)) = value else {
+        return Err(ToolError::invalid("`edits` must be an array of `{op, ref, markdown}`"));
+    };
+    if items.len() > MAX_EDITS {
+        return Err(ToolError::invalid(format!("At most {MAX_EDITS} edits per call")));
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| ToolError::invalid(format!("edits[{i}] must be an object")))?;
+            let a = Args(obj);
+            let r = a.str("ref")?.to_string();
+            let markdown = || {
+                a.opt_str("markdown")?
+                    .map(str::to_string)
+                    .ok_or_else(|| ToolError::invalid(format!("edits[{i}] needs `markdown`")))
+            };
+            Ok(match a.str("op")? {
+                "replace" => BlockEdit::Replace { r, markdown: markdown()? },
+                "insert_before" => BlockEdit::InsertBefore { r, markdown: markdown()? },
+                "insert_after" => BlockEdit::InsertAfter { r, markdown: markdown()? },
+                "delete" => BlockEdit::Delete { r },
+                other => {
+                    return Err(ToolError::invalid(format!(
+                        "edits[{i}]: unknown op `{other}`; use replace, insert_before, insert_after or delete"
+                    )));
+                }
+            })
+        })
+        .collect()
+}
+
+fn edit_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let path = paths::resolve_writable_markdown(args.str("path")?, &env.roots)?;
+    let edits = parse_edits(args.get("edits"))?;
+    let (orig, src) = load(&path)?;
+    let layout = Layout::parse(&src.norm).ok_or_else(unmappable)?;
+    let splices = doc_ops::block_edits_to_splices(&layout, &src.norm, &edits)?;
+    let (bytes, norm) = src.apply(&splices);
+    let written = store(&path, &orig, &bytes)?;
+    Ok(write_result(&path, &layout.doc, &norm, written))
+}
+
+fn replace_text(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let path = paths::resolve_writable_markdown(args.str("path")?, &env.roots)?;
+    let old_text = args.str("old_text")?;
+    let new_text = args.str("new_text")?;
+    let expected = args.opt_usize("expected_count")?.unwrap_or(1).max(1);
+    let (orig, src) = load(&path)?;
+    let splices = doc_ops::replace_text_splices(&src.norm, old_text, new_text, expected)?;
+    let (bytes, norm) = src.apply(&splices);
+    let written = store(&path, &orig, &bytes)?;
+    let old_doc = RichDoc::from_markdown(&src.norm, None);
+    let mut out = write_result(&path, &old_doc, &norm, written);
+    out["replaced"] = json!(expected);
+    Ok(out)
+}
+
+fn append_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let path = paths::resolve_writable_markdown(args.str("path")?, &env.roots)?;
+    let markdown = args.str("markdown")?;
+    let heading = args.opt_str("after_heading")?;
+    let (orig, src) = load(&path)?;
+    let layout = Layout::parse(&src.norm).ok_or_else(unmappable)?;
+    let splice = doc_ops::append_splice(&layout, &src.norm, markdown, heading)?;
+    let (bytes, norm) = src.apply(&[splice]);
+    let written = store(&path, &orig, &bytes)?;
+    Ok(write_result(&path, &layout.doc, &norm, written))
+}
+
+fn rename_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let from = paths::resolve_writable_markdown(args.str("path")?, &env.roots)?;
+    let to = paths::resolve_new_markdown(args.str("new_path")?, &env.roots)?;
+    if to == from {
+        return Err(ToolError::invalid("`new_path` is the same file as `path`"));
+    }
+    if to.exists() {
+        return Err(ToolError::new("already_exists", format!("`{}` already exists", paths::display(&to))));
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).map_err(|e| io_error(&e))?;
+    }
+    fs::rename(&from, &to).map_err(|e| io_error(&e))?;
+    Ok(json!({
+        "path": paths::display(&from),
+        "new_path": paths::display(&to),
+        "mode": "headless",
+        "renamed": true,
+        "note": "Links to this document from other documents were not updated.",
+    }))
+}
+
+fn delete_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let path = paths::resolve_writable_markdown(args.str("path")?, &env.roots)?;
+    #[cfg(windows)]
+    crate::platform::move_to_recycle_bin(&path).map_err(|e| io_error(&e))?;
+    #[cfg(not(windows))]
+    return Err(ToolError::new("unsupported", "Deleting is only supported on Windows"));
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            return Err(ToolError::new("io_error", "The file could not be moved to the Recycle Bin"));
+        }
+        Ok(json!({
+            "path": paths::display(&path),
+            "mode": "headless",
+            "deleted": true,
+            "recycle_bin": true,
+        }))
+    }
+}
+
+fn open_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let path = paths::resolve_existing_markdown(args.str("path")?, &env.roots)?;
+    let r = args.opt_str("ref")?;
+    let exe = std::env::current_exe().map_err(|e| io_error(&e))?;
+    // 不继承标准输入输出：Plume 窗口进程不能占着 AI 客户端的管道
+    std::process::Command::new(exe)
+        .arg(&path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| ToolError::new("io_error", format!("cannot start Plume: {e}")))?;
+    let mut out = json!({ "path": paths::display(&path), "mode": "headless", "opened": true });
+    if r.is_some() {
+        out["note"] = json!("Plume was asked to open the document; scrolling to a block needs the Plume window to be connected.");
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests;

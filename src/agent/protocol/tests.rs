@@ -14,7 +14,10 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn server_with(roots: Vec<PathBuf>) -> Server {
     let roots = crate::agent::paths::canonical_roots(roots);
-    Server::new(Box::new(move || roots.clone()))
+    Server::new(
+        Box::new(move || crate::agent::headless::HeadlessEnv { roots: roots.clone(), new_file_crlf: false }),
+        None,
+    )
 }
 
 fn call(server: &mut Server, msg: Value) -> Value {
@@ -96,14 +99,28 @@ fn notifications_ping_and_errors() {
 }
 
 #[test]
-fn tools_list_describes_read_doc() {
+fn tools_list_describes_every_tool() {
     let mut s = server_with(vec![]);
     let reply = call(&mut s, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
     let tools = reply["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "read_doc");
-    assert_eq!(tools[0]["inputSchema"]["required"], json!(["path"]));
-    assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "get_context", "list_files", "search", "read_doc", "create_doc", "edit_doc", "replace_text",
+            "append_doc", "rename_doc", "delete_doc", "open_doc"
+        ]
+    );
+    let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+    assert_eq!(tool("read_doc")["inputSchema"]["required"], json!(["path"]));
+    assert_eq!(tool("read_doc")["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool("edit_doc")["annotations"]["readOnlyHint"], false);
+    assert_eq!(tool("delete_doc")["annotations"]["destructiveHint"], true);
+    assert_eq!(tool("create_doc")["annotations"]["destructiveHint"], false);
+    for t in tools {
+        assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
+        assert!(t["description"].as_str().is_some_and(|d| d.len() > 20));
+    }
 }
 
 fn workspace(tag: &str) -> PathBuf {

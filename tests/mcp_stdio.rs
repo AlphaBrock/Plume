@@ -72,7 +72,9 @@ fn mcp_session_over_stdio() {
 
     send(serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}));
     let list = recv();
-    assert_eq!(list["result"]["tools"][0]["name"], "read_doc");
+    let names: Vec<&str> =
+        list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"read_doc") && names.contains(&"edit_doc"), "{names:?}");
 
     send(serde_json::json!({
         "jsonrpc": "2.0", "id": 4, "method": "tools/call",
@@ -83,9 +85,52 @@ fn mcp_session_over_stdio() {
     assert_eq!(content["markdown"], "# Hello\n\n中文段落。\n", "{read}");
     assert_eq!(content["line_ending"], "crlf");
 
+    // 写：按块替换，再新建一篇
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "read_doc", "arguments": {"path": "hello.md", "view": "blocks"}}
+    }));
+    let blocks = recv();
+    let para_ref = blocks["result"]["structuredContent"]["blocks"][1]["ref"].as_str().unwrap().to_string();
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": {"name": "edit_doc", "arguments": {"path": "hello.md", "edits": [
+            {"op": "replace", "ref": para_ref, "markdown": "改写后的段落。"}
+        ]}}
+    }));
+    let edited = recv();
+    assert_eq!(edited["result"]["structuredContent"]["changed_count"], 1, "{edited}");
+    assert_eq!(std::fs::read_to_string(workspace.join("hello.md")).unwrap(), "# Hello\r\n\r\n改写后的段落。\r\n");
+
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "edit_doc", "arguments": {"path": "hello.md", "edits": [
+            {"op": "delete", "ref": para_ref}
+        ]}}
+    }));
+    let stale = recv();
+    assert_eq!(stale["result"]["isError"], true);
+    assert!(stale["result"]["content"][0]["text"].as_str().unwrap().contains("stale_ref"));
+
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+        "params": {"name": "create_doc", "arguments": {"path": "sub/new.md", "markdown": "# New"}}
+    }));
+    assert_eq!(recv()["result"]["structuredContent"]["created"], true);
+    assert!(workspace.join("sub").join("new.md").is_file());
+
     drop(send); // 关闭标准输入，桥接进程应自行退出
     let status = child.wait().unwrap();
     assert!(status.success(), "exit status {status:?}");
+
+    // 写操作记在独立配置目录下的活动日志里
+    let log = std::fs::read_to_string(profile.join("Plume").join("agent").join("activity.log")).unwrap();
+    let tools: Vec<String> = log
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["tool"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(tools, ["edit_doc", "edit_doc", "create_doc"]);
+    assert!(log.contains("\"client\":\"e2e\""));
 
     let _ = std::fs::remove_dir_all(&profile);
     let _ = std::fs::remove_dir_all(&workspace);
