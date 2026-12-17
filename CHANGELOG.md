@@ -4,27 +4,28 @@
 
 All notable changes to Plume are documented in this file.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-17
 
 ### Added
 
-- **Paste from Web Pages and Word as Markdown**: Content copied from browsers, Word, Excel or Google Docs keeps its headings, lists (including Word's numbered lists), tables, links, code, quotes, bold, italic and strikethrough. Word's `mso-` styling is dropped. Embedded and local images are saved to the media library without duplicates, and remote images keep their links. `Ctrl+Shift+V` (or **Paste as Plain Text** in the context menu) pastes plain text, and the conversion can be turned off in Settings.
-- **Search and Replace Across the Workspace**: `Ctrl+Shift+F` opens a search overlay, in the same frame as the command palette, that searches every Markdown file in the open folder, with match case, whole word and regular expression toggles. Results are grouped by file, with the lines around the selected match previewed below; arrow keys move between matches and Enter opens one and flashes the matching line. Replace expands as a second row: **Replace All** changes open documents in memory (undoable) and writes other files back on disk, keeping their encoding mark and line endings. The in-document find panel also gains a **Match Whole Word** toggle. The sidebar toggle now sits next to the Home button in the title bar, and the outline's box is now marked as a heading filter so it is not mistaken for search. The command palette now uses an 11px frame without a shadow.
-- **AI Tool Access over MCP (preview)**: `Plume.exe mcp` runs Plume as an MCP server over stdio, so AI tools such as Claude Code, Codex and Antigravity can work with the Markdown documents in the workspaces you have opened in Plume: list, search and read them (as full text, as blocks with stable references, or as an outline), and create, edit block by block, replace text in, append to, rename and delete them (deleted files go to the Recycle Bin). It is off until you turn on Settings → AI Tools → "Allow AI tools to connect"; the same page connects Claude Code, Codex, Antigravity and Claude Desktop in one click (backing up the client's configuration first) or copies a configuration for other clients. Edits change only the targeted text and keep the rest of the file byte for byte, including BOM and line endings, and writes are recorded in `%APPDATA%\Plume\agent\activity.log`. When Plume is running, the tool works through the open window, over a named pipe that only your own Windows account can open: an edit to a document open in a tab goes into the editor as one undoable step and the rest of the page stays still. A document with no unsaved changes is saved right away; one with unsaved changes is changed in the editor only and left for you to save (or, with an option on, the edit is refused). Without a window, it works on the files directly.
-- **Review AI Edits in Place**: Changes stay marked in VS Code's green and red until you review them, and the tab shows a dot. New content gets a green bar and added words a green highlight; the old version of a rewritten block sits above it with a red bar and removed words struck through on red; deleted blocks stay visible, struck through on red, where they were. A small bar at the bottom of the editor steps through the changes (‹ 2/3 ›) and offers **Keep**, **Undo**, a toggle that hides the comparison, and a next-file button; while a tool works it adds a spinner whose tooltip says what it is doing. Undo also saves again when the AI's edit had been saved, so the file on disk goes back too.
-- **AI Panel and Approvals**: A right-hand AI panel, collapsed by default, opens from the title bar (its icon appears once an AI tool has been used, and the command palette can always open it). It shows the progress, the files to review and a timeline: one card per session marked in progress, done or disconnected, each step on a rail, words added and removed, a one-line excerpt of each edit, buttons to locate or undo a change, and reads folded into one row. It also tells you how many files were changed while Plume was closed. You choose which operations need your approval (by default, deleting): the request appears on the review bar, or in the AI panel when you are on the Home or Settings page; no answer in 60 seconds counts as Deny, and such operations are refused while Plume is closed. Opening a document for an AI tool never takes keyboard focus; when Plume is in the background its taskbar button flashes instead. When a file open in Plume is changed by another program, the reload keeps your place and flashes the changed blocks, and the timeline records it.
+- **AI Tool Access over MCP (preview)**: AI tools such as Claude Code, Codex and Antigravity can list, search, read and edit the Markdown documents in your workspaces. Turn it on and connect a client in one click under Settings → AI Tools. Edits go through the open window as one undoable step and change only the targeted text.
+- **Review AI Edits in Place**: AI changes are marked in green and red until you keep or undo them. A bar at the bottom of the editor steps through each change and shows a spinner while a tool is working.
+- **AI Panel**: A collapsible right-hand panel shows each AI session's progress, the files to review and a timeline of every step. Operations you choose, deleting by default, wait for your approval.
+- **Workspace Search and Replace**: `Ctrl+Shift+F` searches every Markdown file in the folder, with match case, whole word and regex. Results are grouped by file with a preview, and replace works across files. The find panel gains a whole-word toggle.
+- **Paste from Web Pages and Word as Markdown**: Headings, lists, tables, links, code and formatting are kept, and images are saved to the media library. `Ctrl+Shift+V` pastes plain text.
 
 ### Improved & Performance
 
-- **gpui-kit 1.0 on the Official GPUI 0.3.0**: Plume now runs on gpui-kit 1.0 and the official GPUI 0.3.0 backend, with Plume's Windows patches (on-demand frames, touchpad inertia, GPU memory reclaim, UI scale, Windows Server 2016 support) carried over. A full benchmark round against the previous backend shows no regression.
-- **Faster Launch**: System fonts are rescanned only when fonts are installed or removed, which saves about 80 ms on every launch.
-- **Less Memory While Minimized**: Images on screen are released when the window is minimized (about 11 MB with one picture) and uploaded again on restore.
+- **gpui-kit 1.0**: Plume now runs on gpui-kit 1.0 and the official GPUI 0.3.0 backend, with no performance regression.
+- **Faster Launch**: About 80 ms faster, since system fonts are rescanned only when fonts change.
+- **Less Memory While Minimized**: Images are released while the window is minimized.
+- **Title Bar**: The sidebar toggle moved next to the Home button.
 
 ### Fixed
 
-- Fixed the block handle of a divider hanging below its row, where it disappeared before it could be clicked.
-- Fixed an in-app update failing while another Plume process, such as an AI tool's MCP server, was still running the old version.
-- Fixed the release notes in About showing the unreleased section.
+- Fixed the divider's block handle being impossible to click.
+- Fixed in-app updates failing while an MCP server was still running.
+- Fixed the release notes in About showing unreleased changes.
 
 ## [0.5.2] - 2026-12-16
 
