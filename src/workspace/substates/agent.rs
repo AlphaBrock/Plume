@@ -37,8 +37,8 @@ pub(in crate::workspace) struct AgentUiState {
     pub(in crate::workspace) review_cursor: usize,
     /// 等用户在审阅条上确认的操作
     pub(in crate::workspace) confirm: Option<PendingConfirm>,
-    /// 审阅条上一帧显示的是确认请求（退场时沿用它的样式）
-    pub(in crate::workspace) bar_was_confirm: bool,
+    /// 审阅条最后一帧的内容（退场动画按它重画）
+    pub(in crate::workspace) bar_last: Option<crate::workspace::chrome::agent_review_bar::BarModel>,
     /// 活动记录，旧的在前
     pub(in crate::workspace) log: VecDeque<AgentLogItem>,
     /// 已断开的会话

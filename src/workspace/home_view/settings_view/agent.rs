@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 
 use gpui_kit::{Anchor, AnyElement, BoxShadow, ClipboardItem, Context, IntoElement, ParentElement, Styled, Window, px};
-use gpui_kit::component::button::Button;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable, Sizable, WindowExt, v_flex};
@@ -16,6 +15,7 @@ use crate::ui::theme::Palette;
 use crate::workspace::chrome::menu::{MenuEntry, menu_key};
 use crate::workspace::home_view::settings_view::{settings_dropdown_trigger, settings_group, settings_row};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::types::action_button;
 
 fn level_label(level: AgentConfirmLevel, locale: Locale) -> &'static str {
     match level {
@@ -118,7 +118,6 @@ impl MarkdownWorkspace {
                     self.app_menu_key() == Some(level_key),
                     pal,
                 )
-                .min_w(px(228.))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let loc = Self::locale(cx);
                     let cur = this.prefs.agent_confirm;
@@ -197,9 +196,8 @@ impl MarkdownWorkspace {
                     Some(Status::Configured) => (locale.text("settings_agent_status_configured").to_string(), true),
                     Some(Status::OtherExe(_)) => (locale.text("settings_agent_status_other").to_string(), true),
                 };
-                let button = Button::new(("set-agent-setup", ix))
+                let button = action_button(("set-agent-setup", ix))
                     .outline()
-                    .small()
                     .label(if connected { locale.text("settings_agent_setup_again") } else { locale.text("settings_agent_setup") })
                     .loading(self.agent.setup_busy == Some(client))
                     .disabled(self.agent.setup_busy.is_some() || matches!(status, None | Some(Status::NotFound)))
@@ -211,9 +209,8 @@ impl MarkdownWorkspace {
         client_rows.push(settings_row(
             locale.text("settings_agent_other_clients").to_string(),
             Some(locale.text("settings_agent_other_clients_desc").to_string()),
-            Button::new("set-agent-copy-snippet")
+            action_button("set-agent-copy-snippet")
                 .outline()
-                .small()
                 .label(locale.text("settings_agent_copy_snippet"))
                 .on_click(cx.listener(|_this, _, window, cx| {
                     let exe = current_exe().unwrap_or_default();

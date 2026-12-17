@@ -217,6 +217,10 @@ impl MarkdownWorkspace {
             window.push_notification(Notification::warning(what.clone()).title(title).system(), cx);
         }
         self.agent.confirm = Some(PendingConfirm { key, client, what, reply: Rc::new(RefCell::new(Some(tx))) });
+        // 审阅条只在编辑区显示：在主页或设置页上就把请求放到右侧面板里
+        if self.show_home {
+            self.set_agent_panel_open(true, window, cx);
+        }
         cx.notify();
         Some((key, rx))
     }

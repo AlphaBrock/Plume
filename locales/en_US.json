@@ -144,6 +144,7 @@
   "agent_confirm_delete": "Move {name} to the Recycle Bin",
   "agent_confirm_allow": "Allow",
   "tip_agent_panel": "AI panel",
+  "agent_section_confirm": "Needs your OK",
   "agent_section_now": "In progress",
   "agent_section_review": "To review",
   "agent_section_timeline": "Timeline",

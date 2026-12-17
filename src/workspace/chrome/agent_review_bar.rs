@@ -1,6 +1,7 @@
 //! AI 改动的正文内审阅（设计文档 7.2）：被 AI 改过的块左侧一道色条加淡底色，一直留到用户“保留”或“撤销”；
-//! 编辑区底部居中浮出审阅条——逐处跳转、保留、撤销、下一个文件，AI 操作期间同时显示进度，
-//! 需要确认的操作也在这里问。
+//! 编辑区底部居中浮出审阅条（参照 VS Code 的编辑区浮条和 Zed 的 agent diff 工具栏，只放图标和两个按钮）：
+//! AI 操作期间一个转圈图标（说明在提示里）、逐处跳转、保留、撤销、下一个文件；需要确认的操作也在这里问。
+//! 只在编辑区显示，主页和设置页上的确认请求转到右侧 AI 面板。
 //!
 //! 改动已经按保存策略生效：“保留”只是清掉标记，“撤销”沿用一次修改一步的撤销。
 
@@ -9,6 +10,7 @@ use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, WindowExt, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -177,6 +179,46 @@ impl MarkdownWorkspace {
         }
     }
 
+    /// AI 正在操作时的一句话说明（审阅条上转圈图标的提示、右侧面板“进行中”共用）
+    pub(in crate::workspace) fn agent_busy_text(&self, cx: &Context<Self>) -> Option<String> {
+        let a = self.agent.activity.as_ref().filter(|a| a.active_at(Instant::now()))?;
+        let locale = Self::locale(cx);
+        let mut text = match (&a.file, a.writing) {
+            (Some(f), true) => locale.format("agent_status_writing", "file", f),
+            (Some(f), false) => locale.format("agent_status_reading", "file", f),
+            (None, _) => locale.text("agent_status_working").to_string(),
+        };
+        text = format!("{} {text}", a.client);
+        if let Some(p) = &a.progress {
+            if let Some(s) = step_text(p, locale) {
+                text = format!("{text} · {s}");
+            }
+            text = format!("{text} · {}", p.message);
+        }
+        Some(text)
+    }
+
+    /// 本帧审阅条该显示什么；只在编辑区显示，主页和设置页上什么都不显示（确认请求转到右侧面板）
+    fn agent_bar_model(&self, cx: &Context<Self>) -> Option<BarModel> {
+        if !self.prefs.agent_enabled || self.chrome_hidden() || self.show_home {
+            return None;
+        }
+        if let Some(c) = &self.agent.confirm {
+            return Some(BarModel::Confirm { key: c.key, client: c.client.clone(), what: c.what.clone() });
+        }
+        let busy = self.agent_busy_text(cx);
+        let hunks = if self.mode == EditorViewMode::Wysiwyg { self.agent_review_hunks(self.active_tab).len() } else { 0 };
+        if busy.is_none() && hunks == 0 {
+            return None;
+        }
+        Some(BarModel::Review {
+            busy,
+            hunks,
+            cursor: self.agent.review_cursor.min(hunks.saturating_sub(1)),
+            next_file: hunks > 0 && self.agent_next_review_tab().is_some(),
+        })
+    }
+
     /// 编辑区底部的审阅条；没有可显示的内容、退场动画也播完时返回 `None`
     pub(in crate::workspace) fn render_agent_review_bar(
         &mut self,
@@ -186,20 +228,26 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let content = self.agent_review_bar_content(pal, window, cx);
-        let presence = motion::overlay_presence("agent-review-bar", content.is_some(), window, cx);
-        if let Some((_, confirm)) = &content {
-            self.agent.bar_was_confirm = *confirm;
+        // 离开编辑区（主页、设置页）时立刻撤下，不播退场
+        if self.show_home || self.chrome_hidden() {
+            self.agent.bar_last = None;
+            return None;
+        }
+        let model = self.agent_bar_model(cx);
+        let presence = motion::overlay_presence("agent-review-bar", model.is_some(), window, cx);
+        if let Some(m) = &model {
+            self.agent.bar_last = Some(m.clone());
         }
         if !presence.visible() {
             return None;
         }
-        // 退场时内容已经没了：留一个空条淡出
-        let bar = match content {
-            Some((bar, _)) => bar,
-            None => self.agent_bar_shell(pal, self.agent.bar_was_confirm).w(px(240.)).into_any_element(),
-        };
-        let bar = presence.apply(div().max_w_full().min_w_0().flex().child(bar), motion::PopoverDirection::Up(12.0));
+        // 退场时按最后一帧的内容淡出，不留空壳
+        let model = model.or_else(|| self.agent.bar_last.clone())?;
+        // 编辑区太窄时先去掉“1/3”计数，保留和撤销留着
+        let editor_w = f32::from(self.editor_area_bounds.get().size.width);
+        let compact = editor_w > 1.0 && editor_w < 360.0;
+        let bar = self.render_bar_model(&model, compact, presence.open, pal, cx);
+        let bar = presence.apply(div().max_w_full().min_w_0().flex().child(bar), motion::PopoverDirection::Up(10.0));
         Some(
             h_flex()
                 .absolute()
@@ -214,48 +262,35 @@ impl MarkdownWorkspace {
         )
     }
 
-    /// 审阅条的外框：确认请求用强调色淡底
-    fn agent_bar_shell(&self, pal: Palette, confirm: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
-        h_flex()
+    fn render_bar_model(&self, model: &BarModel, compact: bool, live: bool, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let locale = Self::locale(cx);
+        let confirm = matches!(model, BarModel::Confirm { .. });
+        let shell = h_flex()
             .id("agent-review-bar")
-            .h(px(40.))
-            .max_w(px(760.))
+            .h(px(36.))
+            .max_w(px(640.))
             .min_w_0()
             .overflow_hidden()
             .items_center()
-            .gap(px(4.))
-            .pl(px(14.))
-            .pr(px(6.))
+            .gap(px(2.))
+            .px(px(4.))
             .rounded_full()
             .bg(pal.card_surface)
             .border_1()
             .border_color(if confirm { pal.accent.opacity(0.45) } else { pal.border })
-            .when(confirm, |d| d.bg(pal.accent.opacity(0.08)))
+            .when(confirm, |d| d.bg(pal.accent.opacity(0.08)).pl(px(12.)))
             .text_size(px(13.))
             .text_color(pal.text)
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    }
-
-    /// 本帧审阅条的内容和它是不是确认请求；什么都不用显示时返回 `None`
-    fn agent_review_bar_content(&self, pal: Palette, window: &mut Window, cx: &mut Context<Self>) -> Option<(AnyElement, bool)> {
-        let _ = window;
-        if !self.prefs.agent_enabled || self.chrome_hidden() {
-            return None;
-        }
-        let locale = Self::locale(cx);
-        let sep = || div().px(px(4.)).text_color(pal.text_dimmed).child("·");
-
-        // 确认请求优先
-        if let Some(c) = &self.agent.confirm {
-            let bar = self
-                .agent_bar_shell(pal, true)
-                .child(Icon::default().path("icons/shield-alert.svg").size(px(15.)).text_color(pal.accent))
-                .child(div().pl(px(4.)).font_weight(FontWeight::SEMIBOLD).child(c.client.clone()))
-                .child(div().min_w_0().truncate().text_color(pal.text_muted).child(c.what.clone()))
-                .child(div().w(px(8.)))
+            .when(live, |d| d.occlude().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()));
+        let bar = match model {
+            // 确认请求要说清是谁、要做什么，这是审阅条上唯一带文字说明的情况
+            BarModel::Confirm { key, client, what } => shell
+                .child(Icon::default().path("icons/shield-alert.svg").size(px(15.)).flex_none().text_color(pal.accent))
+                .child(div().pl(px(4.)).flex_none().font_weight(FontWeight::SEMIBOLD).child(client.clone()))
+                .child(div().pl(px(4.)).min_w_0().truncate().text_color(pal.text_muted).child(what.clone()))
+                .child(div().w(px(8.)).flex_none())
                 .child(
-                    Button::new(("agent-confirm-allow", c.key))
+                    Button::new(("agent-confirm-allow", *key))
                         .primary()
                         .small()
                         .rounded_full()
@@ -263,127 +298,96 @@ impl MarkdownWorkspace {
                         .on_click(cx.listener(|this, _, _, cx| this.agent_answer_confirm(true, cx))),
                 )
                 .child(
-                    Button::new(("agent-confirm-deny", c.key))
+                    Button::new(("agent-confirm-deny", *key))
                         .ghost()
                         .small()
                         .rounded_full()
                         .label(locale.text("agent_confirm_deny"))
                         .on_click(cx.listener(|this, _, _, cx| this.agent_answer_confirm(false, cx))),
-                )
-                .test_support()
-                .into_any_element();
-            return Some((bar, true));
-        }
-
-        // 主页和设置页上只问确认，进度和审阅留在编辑区
-        if self.show_home {
-            return None;
-        }
-        let activity = self.agent.activity.as_ref().filter(|a| a.active_at(Instant::now()));
-        let reviewing = !self.show_home && self.mode == EditorViewMode::Wysiwyg;
-        let hunks = if reviewing { self.agent_review_hunks(self.active_tab) } else { Vec::new() };
-        if activity.is_none() && hunks.is_empty() {
-            return None;
-        }
-
-        let mut bar = self.agent_bar_shell(pal, false);
-        // AI 还在操作：谁在做什么、第几步
-        if let Some(a) = activity {
-            let mut text = match (&a.file, a.writing) {
-                (Some(f), true) => locale.format("agent_status_writing", "file", f),
-                (Some(f), false) => locale.format("agent_status_reading", "file", f),
-                (None, _) => locale.text("agent_status_working").to_string(),
-            };
-            if let Some(p) = &a.progress {
-                if let Some(s) = step_text(p, locale) {
-                    text = format!("{text} · {s}");
-                }
-                text = format!("{text} · {}", p.message);
+                ),
+            BarModel::Review { busy, hunks, cursor, next_file } => {
+                let icon_btn = |id: &'static str, icon: &'static str, tip: &'static str| {
+                    Button::new(id).ghost().small().compact().rounded_full().icon(lucide_icon(icon)).tooltip(tip)
+                };
+                let reduce = cx.reduce_motion();
+                shell
+                    // AI 还在操作：只放一个转圈图标，说明在提示里，点它打开右侧面板
+                    .when_some(busy.clone(), |d, text| {
+                        d.child(
+                            Button::new("agent-bar-busy")
+                                .ghost()
+                                .small()
+                                .compact()
+                                .rounded_full()
+                                .tooltip(text)
+                                .child(if reduce {
+                                    Icon::default().path("icons/loader.svg").size(px(14.)).text_color(pal.accent).into_any_element()
+                                } else {
+                                    Spinner::new().small().color(pal.accent).into_any_element()
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| this.open_agent_panel(window, cx))),
+                        )
+                    })
+                    .when(*hunks > 0, |d| {
+                        d.child(
+                            icon_btn("agent-review-prev", "icons/chevron-left.svg", locale.text("agent_review_prev"))
+                                .on_click(cx.listener(|this, _, window, cx| this.agent_review_jump(-1, window, cx))),
+                        )
+                        .when(!compact, |d| {
+                            d.child(
+                                div()
+                                    .id("agent-review-count")
+                                    .flex_none()
+                                    .px(px(2.))
+                                    .text_color(pal.text_muted)
+                                    .child(format!("{}/{}", cursor + 1, hunks)),
+                            )
+                        })
+                        .child(
+                            icon_btn("agent-review-next", "icons/chevron-right.svg", locale.text("agent_review_next"))
+                                .on_click(cx.listener(|this, _, window, cx| this.agent_review_jump(1, window, cx))),
+                        )
+                        .child(div().w(px(4.)).flex_none())
+                        .child(
+                            Button::new("agent-review-keep")
+                                .primary()
+                                .small()
+                                .rounded_full()
+                                .label(locale.text("agent_review_keep"))
+                                .on_click(cx.listener(|this, _, _, cx| this.agent_keep_active_reviews(cx))),
+                        )
+                        .child(
+                            Button::new("agent-review-undo")
+                                .ghost()
+                                .small()
+                                .rounded_full()
+                                .label(locale.text("agent_review_undo"))
+                                .on_click(cx.listener(|this, _, window, cx| this.agent_undo_active_reviews(window, cx))),
+                        )
+                        .when(*next_file, |d| {
+                            d.child(
+                                icon_btn("agent-review-next-file", "icons/file-symlink.svg", locale.text("agent_review_next_file"))
+                                    .on_click(cx.listener(|this, _, window, cx| this.agent_open_next_review_file(window, cx))),
+                            )
+                        })
+                    })
             }
-            bar = bar
-                .child(div().size(px(7.)).flex_none().rounded_full().bg(pal.accent))
-                .child(
-                    div()
-                        .id("agent-bar-status")
-                        .pl(px(4.))
-                        .flex_none()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| this.open_agent_panel(window, cx)))
-                        .child(a.client.clone()),
-                )
-                .child(div().flex_1().min_w_0().max_w(px(300.)).truncate().text_color(pal.text_muted).child(text));
-            if !hunks.is_empty() {
-                bar = bar.child(sep());
-            } else {
-                bar = bar.pr(px(14.));
-            }
-        }
-
-        if !hunks.is_empty() {
-            let total = hunks.len();
-            let cur = self.agent.review_cursor.min(total - 1) + 1;
-            let client = self
-                .agent
-                .reviews
-                .iter()
-                .rev()
-                .find(|r| r.tab_id == self.active_tab_id())
-                .map(|r| r.client.clone())
-                .unwrap_or_default();
-            let nav = |id: &'static str, icon: &'static str, tip: &'static str, delta: isize| {
-                Button::new(id)
-                    .ghost()
-                    .xsmall()
-                    .compact()
-                    .rounded_full()
-                    .icon(lucide_icon(icon))
-                    .tooltip(tip)
-                    .on_click(cx.listener(move |this, _, window, cx| this.agent_review_jump(delta, window, cx)))
-            };
-            bar = bar
-                .when(activity.is_none(), |d| d.child(div().size(px(7.)).flex_none().rounded_full().bg(pal.accent)))
-                .child(
-                    div()
-                        .pl(px(4.))
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .child(locale.text("agent_review_summary").replace("{client}", &client).replace("{count}", &total.to_string())),
-                )
-                .child(sep())
-                .child(nav("agent-review-prev", "icons/chevron-left.svg", locale.text("agent_review_prev"), -1))
-                .child(div().flex_none().text_color(pal.text_muted).child(format!("{cur}/{total}")))
-                .child(nav("agent-review-next", "icons/chevron-right.svg", locale.text("agent_review_next"), 1))
-                .child(div().w(px(6.)))
-                .child(
-                    Button::new("agent-review-keep")
-                        .primary()
-                        .small()
-                        .rounded_full()
-                        .label(locale.text("agent_review_keep"))
-                        .on_click(cx.listener(|this, _, _, cx| this.agent_keep_active_reviews(cx))),
-                )
-                .child(
-                    Button::new("agent-review-undo")
-                        .ghost()
-                        .small()
-                        .rounded_full()
-                        .label(locale.text("agent_review_undo"))
-                        .on_click(cx.listener(|this, _, window, cx| this.agent_undo_active_reviews(window, cx))),
-                )
-                .when(self.agent_next_review_tab().is_some(), |d| {
-                    d.child(
-                        Button::new("agent-review-next-file")
-                            .ghost()
-                            .small()
-                            .rounded_full()
-                            .label(locale.text("agent_review_next_file"))
-                            .on_click(cx.listener(|this, _, window, cx| this.agent_open_next_review_file(window, cx))),
-                    )
-                });
-        }
-        Some((bar.test_support().into_any_element(), false))
+        };
+        bar.test_support().into_any_element()
     }
+}
+
+/// 审阅条一帧的内容（退场动画按最后一帧重画，所以单独存一份）
+#[derive(Clone, Debug)]
+pub(in crate::workspace) enum BarModel {
+    Confirm { key: u64, client: String, what: String },
+    Review {
+        /// AI 正在操作时的说明（转圈图标的提示）
+        busy: Option<String>,
+        hunks: usize,
+        cursor: usize,
+        next_file: bool,
+    },
 }
 
 #[cfg(test)]

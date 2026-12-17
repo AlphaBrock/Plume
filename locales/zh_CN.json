@@ -144,6 +144,7 @@
   "agent_confirm_delete": "把 {name} 移入回收站",
   "agent_confirm_allow": "允许",
   "tip_agent_panel": "AI 面板",
+  "agent_section_confirm": "待确认",
   "agent_section_now": "进行中",
   "agent_section_review": "待审阅",
   "agent_section_timeline": "时间线",

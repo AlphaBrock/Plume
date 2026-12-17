@@ -298,6 +298,10 @@ impl MarkdownWorkspace {
 
         let mut body = v_flex().w_full().px(px(8.)).pb(px(12.));
         let mut empty = true;
+        if let Some(confirm) = self.render_agent_panel_confirm(pal, locale, cx) {
+            body = body.child(section_title(locale.text("agent_section_confirm"), pal)).child(confirm);
+            empty = false;
+        }
         if let Some(now) = self.render_agent_now(pal, locale, cx) {
             body = body.child(section_title(locale.text("agent_section_now"), pal)).child(now);
             empty = false;
@@ -345,6 +349,51 @@ impl MarkdownWorkspace {
                 .opacity(opacity)
                 .child(div().flex_none().w(px(theme::GAP)))
                 .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// 待确认：AI 等着用户点头的操作（编辑区的审阅条上也有同一个请求）
+    fn render_agent_panel_confirm(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = self.agent.confirm.as_ref()?;
+        Some(
+            v_flex()
+                .w_full()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(10.))
+                .rounded(px(11.))
+                .bg(pal.accent.opacity(0.08))
+                .border_1()
+                .border_color(pal.accent.opacity(0.45))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(Icon::default().path("icons/shield-alert.svg").size(px(15.)).flex_none().text_color(pal.accent))
+                        .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(c.client.clone()))
+                        .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(pal.text_muted).child(c.what.clone())),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(
+                            Button::new("agent-panel-confirm-allow")
+                                .primary()
+                                .small()
+                                .rounded_full()
+                                .label(locale.text("agent_confirm_allow"))
+                                .on_click(cx.listener(|this, _, _, cx| this.agent_answer_confirm(true, cx))),
+                        )
+                        .child(
+                            Button::new("agent-panel-confirm-deny")
+                                .ghost()
+                                .small()
+                                .rounded_full()
+                                .label(locale.text("agent_confirm_deny"))
+                                .on_click(cx.listener(|this, _, _, cx| this.agent_answer_confirm(false, cx))),
+                        ),
+                )
                 .into_any_element(),
         )
     }
