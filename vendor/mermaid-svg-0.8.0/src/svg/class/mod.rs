@@ -7,7 +7,7 @@ use crate::parse::{ClassDiagram, ClassNote, FlowDirection};
 use crate::sugiyama::{layout_with, Graph, LayoutConfig, NodeId, RouteKey};
 
 use super::builder::{curve_basis_points, split_label_lines, SvgBuilder};
-use super::geometry::{clip_rect, clip_rect_ends, fit_edges};
+use super::geometry::{clip_rect, fit_edges};
 use super::graph_edges::{centre_loops, label_size, EdgeSet};
 use super::metrics::font_scale;
 use super::theme::Theme;
@@ -34,6 +34,12 @@ const COMPARTMENT_PAD: f64 = 8.0;
 /// memberless class shows two empty rows rather than a single plain rect.
 const EMPTY_COMPARTMENT_H: f64 = 20.0;
 const MIN_W: f64 = 110.0;
+/// Least distance between two relation ends on one class face: a marker
+/// spans about 21px across its edge.
+const END_GAP: f64 = 32.0;
+/// How far a relation runs straight out of its class before it turns, so
+/// its marker (about 24px long) sits square on the face.
+const END_LEAD: f64 = 34.0;
 const CANVAS_PAD: f64 = 24.0;
 
 pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
@@ -196,13 +202,28 @@ pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
             set.label_at(&layout, k, route)
         })
         .collect();
-    detour::detour_all(&mut edge_pts, &pos, &sizes);
-    let drawn = edge_pts
+    // Ends spread along their classes' faces and leave them square, then
+    // relations running through a class go round it.
+    let boxes: HashMap<NodeId, [f64; 4]> = pos
         .iter()
-        .filter(|(_, p)| p.len() >= 2)
-        .map(|(&(u, v, _), p)| {
-            curve_basis_points(&clip_rect_ends(p, sizes[u as usize], sizes[v as usize]))
-        });
+        .map(|(&u, &(x, y))| {
+            let (w, h) = sizes[u as usize];
+            (u, [x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0])
+        })
+        .collect();
+    let mut lines = super::ports::spread_ends(&edge_pts, &boxes, matches!(dir, FlowDirection::TopDown | FlowDirection::BottomTop),
+        END_GAP,
+        END_LEAD,
+    );
+    let label_boxes: HashMap<RouteKey, [f64; 4]> = set
+        .label_sizes()
+        .filter_map(|(k, (w, h))| {
+            let (x, y) = label_at.get(k).copied().flatten()?;
+            Some((keys[k]?, [x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0]))
+        })
+        .collect();
+    detour::detour_all(&mut lines, &boxes, &label_boxes);
+    let drawn = lines.values().map(|p| curve_basis_points(&p.line));
     let placed: Vec<(f64, f64)> = set
         .label_sizes()
         .filter_map(|(k, (w, h))| {
@@ -213,7 +234,11 @@ pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
         .collect();
     let ((dx, dy), size) = fit_edges(drawn.flatten().chain(placed), (width, height), CANVAS_PAD);
     (width, height) = size;
-    for p in pos.values_mut().chain(edge_pts.values_mut().flatten()) {
+    for p in pos
+        .values_mut()
+        .chain(edge_pts.values_mut().flatten())
+        .chain(lines.values_mut().flat_map(|l| l.line.iter_mut()))
+    {
         p.0 += dx;
         p.1 += dy;
     }
@@ -255,12 +280,9 @@ pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
     // at the top, matching upstream (moved along the top where an edge would
     // cross it). Drawn before the relations and class boxes so its fill sits
     // behind them rather than covering them.
-    let drawn_edges: Vec<Vec<(f64, f64)>> = edge_pts
-        .iter()
-        .filter(|(_, p)| p.len() >= 2)
-        .map(|(&(u, v, _), p)| {
-            curve_basis_points(&clip_rect_ends(p, sizes[u as usize], sizes[v as usize]))
-        })
+    let drawn_edges: Vec<Vec<(f64, f64)>> = lines
+        .values()
+        .map(|p| curve_basis_points(&p.line))
         .collect();
     for f in &frames {
         let ns = &d.namespaces[f.idx];
@@ -290,13 +312,13 @@ pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
     let mut label_slots: Vec<super::label_layout::LabelSlot> = Vec::new();
     let mut labels: Vec<&str> = Vec::new();
     for (k, rel) in d.relations.iter().enumerate() {
-        let Some(pts) = keys[k].as_ref().and_then(|key| edge_pts.get(key)) else {
+        let Some(pts) = keys[k].as_ref().and_then(|key| lines.get(key)).map(|p| &p.line) else {
             continue;
         };
         if pts.len() < 2 {
             continue;
         }
-        let clipped = draw_relation(&mut svg, pts, rel, &sizes, &id_to_u32, theme);
+        let clipped = draw_relation(&mut svg, pts, rel, theme);
         if let Some(label) = &rel.label {
             label_slots.push(super::label_layout::LabelSlot {
                 polyline: clipped,

@@ -1,32 +1,25 @@
 //! Class relationship drawing: edge routing, cardinality labels, and the
 //! kind-specific markers (triangle/diamond/arrow) with their orientation.
 
-use std::collections::HashMap;
-
 use crate::parse::{ClassRelation, ClassRelationKind};
-use crate::sugiyama::NodeId;
 
 use super::super::builder::{curve_basis_path, SvgBuilder};
-use super::super::geometry::clip_rect_ends;
 use super::super::theme::Theme;
 
-/// Draws the relation's path/markers/cardinality glyphs, returning its
-/// clipped polyline so the caller can collect a label slot (if any) and
-/// resolve every relation label's position in one pass after the loop.
+/// Draws the relation's path/markers/cardinality glyphs along `clipped` (its
+/// route with both ends already on their classes' faces), returning it so
+/// the caller can collect a label slot (if any) and resolve every relation
+/// label's position in one pass after the loop.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_relation(
     svg: &mut SvgBuilder,
-    pts: &[(f64, f64)],
+    clipped: &[(f64, f64)],
     rel: &ClassRelation,
-    sizes: &[(f64, f64)],
-    id_to_u32: &HashMap<String, NodeId>,
     theme: &Theme,
 ) -> Vec<(f64, f64)> {
     let flow_edge_stroke = &theme.flow_edge_stroke;
-    let src = id_to_u32[&rel.from] as usize;
-    let dst = id_to_u32[&rel.to] as usize;
-    let n = pts.len();
-    let clipped = clip_rect_ends(pts, sizes[src], sizes[dst]);
+    let n = clipped.len();
+    let clipped = clipped.to_vec();
 
     let (dash, mut marker_end, mut marker_start) = style_for(rel.kind, rel.reversed);
     // Two-way relation: `kind` marked the `from` end (reversed), so the mirror
@@ -64,11 +57,16 @@ pub(super) fn draw_relation(
         ),
     );
 
+    // Where each end's square run gives way to the rest of the edge: the
+    // multiplicity goes on the other side of the run from it.
+    let beyond = |k: usize| clipped[k.min(n - 1)];
     if let Some(card) = &rel.from_card {
-        draw_card(svg, clipped[0], clipped[1], card, marker_start.is_some(), theme);
+        let way = (clipped[0], clipped[1], beyond(3));
+        draw_card(svg, way, card, marker_start.is_some(), theme);
     }
     if let Some(card) = &rel.to_card {
-        draw_card(svg, clipped[n - 1], clipped[n - 2], card, marker_end.is_some(), theme);
+        let way = (clipped[n - 1], clipped[n - 2], clipped[n.saturating_sub(4)]);
+        draw_card(svg, way, card, marker_end.is_some(), theme);
     }
 
     clipped
@@ -87,13 +85,21 @@ const CARD_FONT: f64 = 11.0;
 /// point on the box boundary; `toward` is the next waypoint, the edge's
 /// direction there). It clears the marker along the edge and the line
 /// across it by its own half width or height, whichever faces that way,
-/// so even a long `0..*` beside a vertical edge stays off the line.
-fn card_centre(end: (f64, f64), toward: (f64, f64), text: &str, marked: bool) -> (f64, f64) {
+/// so even a long `0..*` beside a vertical edge stays off the line. It goes
+/// on the side the edge does not bend to on its way to `beyond`.
+fn card_centre(
+    (end, toward, beyond): ((f64, f64), (f64, f64), (f64, f64)),
+    text: &str,
+    marked: bool,
+) -> (f64, f64) {
     let dx = toward.0 - end.0;
     let dy = toward.1 - end.1;
     let len = (dx * dx + dy * dy).sqrt().max(1e-6);
     let (ux, uy) = (dx / len, dy / len);
-    let (px, py) = (-uy, ux);
+    let (mut px, mut py) = (-uy, ux);
+    if (beyond.0 - end.0) * px + (beyond.1 - end.1) * py > 1.0 {
+        (px, py) = (-px, -py);
+    }
     let (hw, hh) = (
         crate::svg::metrics::text_width(text, 7.0, CARD_FONT) / 2.0,
         CARD_FONT / 2.0,
@@ -111,14 +117,13 @@ fn card_centre(end: (f64, f64), toward: (f64, f64), text: &str, marked: bool) ->
 /// Draw a small multiplicity label near an edge endpoint (see [`card_centre`]).
 fn draw_card(
     svg: &mut SvgBuilder,
-    end: (f64, f64),
-    toward: (f64, f64),
+    way: ((f64, f64), (f64, f64), (f64, f64)),
     text: &str,
     marked: bool,
     theme: &Theme,
 ) {
     let fg = &theme.fg;
-    let (x, y) = card_centre(end, toward, text, marked);
+    let (x, y) = card_centre(way, text, marked);
     svg.text(
         x,
         y + 4.0,

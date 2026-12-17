@@ -38,6 +38,7 @@ mod metrics;
 mod mindmap;
 mod packet;
 mod pie;
+mod ports;
 mod quadrant;
 mod radar;
 mod requirement;

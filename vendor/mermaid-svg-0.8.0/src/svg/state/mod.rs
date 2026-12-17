@@ -22,6 +22,7 @@ mod square;
 use edges::*;
 use frame_ends::*;
 mod shapes;
+mod shortcut;
 use shapes::*;
 #[cfg(test)]
 mod tests;
@@ -272,6 +273,20 @@ pub(crate) fn render(d: &StateDiagram, theme: &Theme) -> String {
             .map(|(k, tr)| line(k, tr, pos, boxes, routed))
             .collect();
         loops.settle(d, &mut v, boxes);
+        let nodes: Vec<[f64; 4]> = pos
+            .iter()
+            .map(|(&u, &(x, y))| {
+                let (w, h) = sizes[u as usize];
+                [x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0]
+            })
+            .collect();
+        let labels: Vec<Option<(f64, f64)>> = (0..d.transitions.len())
+            .map(|k| {
+                let route = keys[k].and_then(|key| routed.get(&key))?;
+                set.label_at(&layout, k, route)
+            })
+            .collect();
+        shortcut::shorten_frame_ends(d, &mut v, boxes, &nodes, &labels);
         v
     };
     let drawn = all(&pos, &boxes, &routed)

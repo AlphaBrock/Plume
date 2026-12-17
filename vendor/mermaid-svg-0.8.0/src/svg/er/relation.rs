@@ -1,12 +1,8 @@
 //! Relationship lines with Crow's Foot cardinality markers on each end.
 
-use std::collections::HashMap;
-
 use crate::parse::{Cardinality, ErRelation};
-use crate::sugiyama::NodeId;
 
 use crate::svg::builder::{curve_basis_path, SvgBuilder};
-use crate::svg::geometry::clip_rect_ends;
 use crate::svg::theme::Theme;
 
 pub(super) const CARD_GAP: f64 = 14.0; // distance from node boundary to where the cardinality glyph sits
@@ -28,29 +24,25 @@ const ZERO_MORE_CIRCLE_D: f64 = FOOT_DEPTH + CARD_CIRCLE_R; // 23.0
 /// centered label has room to sit without overlapping the glyph (#398).
 pub(super) const CARD_MAX_REACH: f64 = ZERO_MORE_CIRCLE_D + CARD_CIRCLE_R; // 28.0
 
-/// Draws the relation's path and cardinality glyphs, returning its clipped
-/// polyline (empty if the router underflowed) so the caller can collect a
-/// label slot and resolve every relation label's position in one pass after
-/// the loop.
+/// Draws the relation's path and cardinality glyphs along `clipped` (its
+/// route with both ends already on their entities' faces), returning it
+/// (empty if the router underflowed) so the caller can collect a label slot
+/// and resolve every relation label's position in one pass after the loop.
 pub(super) fn draw_relation(
     svg: &mut SvgBuilder,
-    pts: &[(f64, f64)],
+    clipped: &[(f64, f64)],
     rel: &ErRelation,
-    sizes: &[(f64, f64)],
-    id_to_u32: &HashMap<String, NodeId>,
     theme: &Theme,
 ) -> Vec<(f64, f64)> {
     let flow_edge_stroke = &theme.flow_edge_stroke;
-    let src = id_to_u32[&rel.left] as usize;
-    let dst = id_to_u32[&rel.right] as usize;
-    let n = pts.len();
+    let n = clipped.len();
     // The router always yields >= 2 points (both endpoints); guard the
     // invariant so a future regression clips nothing instead of panicking on
     // `pts[1]` / `pts[n - 2]` (the latter underflows `usize`).
     if n < 2 {
         return Vec::new();
     }
-    let clipped = clip_rect_ends(pts, sizes[src], sizes[dst]);
+    let clipped = clipped.to_vec();
 
     let dash = if rel.identifying { "" } else { "4 3" };
     let dash_attr = if dash.is_empty() {

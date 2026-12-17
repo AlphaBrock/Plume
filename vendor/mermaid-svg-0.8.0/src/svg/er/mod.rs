@@ -7,8 +7,8 @@ use crate::parse::{ErDiagram, FlowDirection};
 use crate::sugiyama::{layout_with, Graph, LayoutConfig, NodeId};
 
 use super::builder::{curve_basis_points, SvgBuilder};
-use super::geometry::{clip_rect_ends, fit_edges};
-use super::graph_edges::{centre_loops, label_corners, label_size, EdgeSet};
+use super::geometry::fit_edges;
+use super::graph_edges::{centre_loops, label_size, EdgeSet};
 use super::theme::Theme;
 
 mod entity;
@@ -20,6 +20,12 @@ use relation::{draw_relation, CARD_MAX_REACH};
 const CANVAS_PAD: f64 = 24.0;
 /// Room between a cardinality glyph's reach and a label row.
 const GLYPH_CLEAR: f64 = 8.0;
+/// Least distance between two relation ends on one entity face: a glyph
+/// spans 14px across its edge, so two stay a clear gap apart.
+const END_GAP: f64 = 30.0;
+/// How far a relation runs straight out of its entity before it turns, so
+/// its glyph (reaching [`CARD_MAX_REACH`] out) sits square on the face.
+const END_LEAD: f64 = CARD_MAX_REACH + 12.0;
 
 pub(crate) fn render(d: &ErDiagram, theme: &Theme) -> String {
     if d.entities.is_empty() {
@@ -98,19 +104,48 @@ pub(crate) fn render(d: &ErDiagram, theme: &Theme) -> String {
     centre_loops(&mut routes, |u| {
         layout.node_pos.get(&u).map(|&p| transform(p))
     });
-    let drawn = routes
-        .iter()
-        .filter(|(_, p)| p.len() >= 2)
-        .map(|(&(u, v, _), p)| {
-            curve_basis_points(&clip_rect_ends(p, sizes[u as usize], sizes[v as usize]))
-        });
-    let placed = label_corners(&set, &layout, &routes);
+    // Labels sit on a waypoint the layout finds by its index: take them
+    // before the ends get their square runs.
+    let mut label_at: Vec<Option<(f64, f64)>> = (0..d.relations.len())
+        .map(|k| {
+            let route = set.key(&layout, k).and_then(|key| routes.get(&key))?;
+            set.label_at(&layout, k, route)
+        })
+        .collect();
+    let boxes: HashMap<NodeId, [f64; 4]> = (0..d.entities.len() as NodeId)
+        .filter_map(|u| {
+            let (x, y) = transform(*layout.node_pos.get(&u)?);
+            let (w, h) = sizes[u as usize];
+            Some((u, [x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0]))
+        })
+        .collect();
+    let mut lines = super::ports::spread_ends(&routes, &boxes, matches!(dir, FlowDirection::TopDown | FlowDirection::BottomTop),
+        END_GAP,
+        END_LEAD,
+    );
+    let drawn = lines.values().map(|p| curve_basis_points(&p.line));
+    let placed: Vec<(f64, f64)> = set
+        .label_sizes()
+        .filter_map(|(k, (w, h))| {
+            let (x, y) = label_at.get(k).copied().flatten()?;
+            Some([(x - w / 2.0, y - h / 2.0), (x + w / 2.0, y + h / 2.0)])
+        })
+        .flatten()
+        .collect();
     let ((dx, dy), (width, height)) =
         fit_edges(drawn.flatten().chain(placed), (width, height), CANVAS_PAD);
     let transform = move |p: (f64, f64)| {
         let (x, y) = transform(p);
         (x + dx, y + dy)
     };
+    for p in lines
+        .values_mut()
+        .flat_map(|l| l.line.iter_mut())
+        .chain(label_at.iter_mut().flatten())
+    {
+        p.0 += dx;
+        p.1 += dy;
+    }
 
     let mut svg = SvgBuilder::new(width, height).theme(theme);
 
@@ -120,19 +155,18 @@ pub(crate) fn render(d: &ErDiagram, theme: &Theme) -> String {
     let mut label_slots: Vec<super::label_layout::LabelSlot> = Vec::new();
     let mut labels: Vec<&str> = Vec::new();
     for (k, rel) in d.relations.iter().enumerate() {
-        let Some(raw_pts) = set.key(&layout, k).and_then(|key| routes.get(&key)) else {
+        let Some(line) = set.key(&layout, k).and_then(|key| lines.get(&key)) else {
             continue;
         };
-        if raw_pts.len() < 2 {
+        if line.line.len() < 2 {
             continue;
         }
-        let pts: Vec<(f64, f64)> = raw_pts.iter().map(|&(x, y)| (x + dx, y + dy)).collect();
-        let clipped = draw_relation(&mut svg, &pts, rel, &sizes, &id_to_u32, theme);
+        let clipped = draw_relation(&mut svg, &line.line, rel, theme);
         if !rel.label.is_empty() && !clipped.is_empty() {
             label_slots.push(super::label_layout::LabelSlot {
                 polyline: clipped,
                 size: label_size(&rel.label, theme.font_size),
-                at: set.label_at(&layout, k, &pts),
+                at: label_at[k],
             });
             labels.push(&rel.label);
         }
