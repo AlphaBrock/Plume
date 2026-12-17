@@ -73,6 +73,7 @@ pub(crate) fn render(d: &ErDiagram, theme: &Theme) -> String {
     // layer gap from either rank: that half has to clear the glyph reach.
     let layout_cfg = LayoutConfig {
         layer_gap: (2.0 * (CARD_MAX_REACH + GLYPH_CLEAR)).max(LayoutConfig::default().layer_gap),
+        straight_chains: true,
         ..LayoutConfig::default()
     };
     let layout = layout_with(&g, &layout_cfg).unwrap_or_default();

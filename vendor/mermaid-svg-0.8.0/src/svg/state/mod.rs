@@ -147,7 +147,11 @@ pub(crate) fn render(d: &StateDiagram, theme: &Theme) -> String {
         cluster_ends: comps.cluster_ends(&set.index),
         ..Graph::default()
     };
-    let layout = layout_with(&g, &LayoutConfig::default()).unwrap_or_default();
+    let cfg = LayoutConfig {
+        straight_chains: true,
+        ..LayoutConfig::default()
+    };
+    let layout = layout_with(&g, &cfg).unwrap_or_default();
     let raw_h = layout.height;
 
     let transform = move |(sx, sy): (f64, f64)| -> (f64, f64) {

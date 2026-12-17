@@ -65,27 +65,60 @@ pub(super) fn draw_relation(
     );
 
     if let Some(card) = &rel.from_card {
-        draw_card(svg, clipped[0], clipped[1], card, theme);
+        draw_card(svg, clipped[0], clipped[1], card, marker_start.is_some(), theme);
     }
     if let Some(card) = &rel.to_card {
-        draw_card(svg, clipped[n - 1], clipped[n - 2], card, theme);
+        draw_card(svg, clipped[n - 1], clipped[n - 2], card, marker_end.is_some(), theme);
     }
 
     clipped
 }
 
-/// Draw a small multiplicity label near an edge endpoint. `end` is the point on
-/// the node boundary; `toward` is the next waypoint, giving the edge direction.
-fn draw_card(svg: &mut SvgBuilder, end: (f64, f64), toward: (f64, f64), text: &str, theme: &Theme) {
-    let fg = &theme.fg;
+/// Length a class marker (triangle, diamond, arrow, socket) takes along its
+/// edge: the markers scale with the 1.5px stroke, so a 14-16 unit marker
+/// runs about 21-24px in from the box.
+const MARKER_REACH: f64 = 24.0;
+/// Room kept between a multiplicity and its edge, and between it and the
+/// marker or box behind it.
+const CARD_GAP: f64 = 4.0;
+const CARD_FONT: f64 = 11.0;
+
+/// Where a multiplicity sits: its centre, beside the edge near `end` (the
+/// point on the box boundary; `toward` is the next waypoint, the edge's
+/// direction there). It clears the marker along the edge and the line
+/// across it by its own half width or height, whichever faces that way,
+/// so even a long `0..*` beside a vertical edge stays off the line.
+fn card_centre(end: (f64, f64), toward: (f64, f64), text: &str, marked: bool) -> (f64, f64) {
     let dx = toward.0 - end.0;
     let dy = toward.1 - end.1;
     let len = (dx * dx + dy * dy).sqrt().max(1e-6);
     let (ux, uy) = (dx / len, dy / len);
-    // Nudge along the edge away from the box, then perpendicular to clear the line.
     let (px, py) = (-uy, ux);
-    let x = end.0 + ux * 14.0 + px * 9.0;
-    let y = end.1 + uy * 14.0 + py * 9.0;
+    let (hw, hh) = (
+        crate::svg::metrics::text_width(text, 7.0, CARD_FONT) / 2.0,
+        CARD_FONT / 2.0,
+    );
+    // Half the label's extent along a unit direction.
+    let reach = |x: f64, y: f64| x.abs() * hw + y.abs() * hh;
+    let along = if marked { MARKER_REACH } else { CARD_GAP * 2.0 } + reach(ux, uy);
+    let across = CARD_GAP + reach(px, py);
+    (
+        end.0 + ux * along + px * across,
+        end.1 + uy * along + py * across,
+    )
+}
+
+/// Draw a small multiplicity label near an edge endpoint (see [`card_centre`]).
+fn draw_card(
+    svg: &mut SvgBuilder,
+    end: (f64, f64),
+    toward: (f64, f64),
+    text: &str,
+    marked: bool,
+    theme: &Theme,
+) {
+    let fg = &theme.fg;
+    let (x, y) = card_centre(end, toward, text, marked);
     svg.text(
         x,
         y + 4.0,

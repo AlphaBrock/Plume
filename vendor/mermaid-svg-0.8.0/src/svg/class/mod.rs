@@ -8,11 +8,12 @@ use crate::sugiyama::{layout_with, Graph, LayoutConfig, NodeId, RouteKey};
 
 use super::builder::{curve_basis_points, split_label_lines, SvgBuilder};
 use super::geometry::{clip_rect, clip_rect_ends, fit_edges};
-use super::graph_edges::{centre_loops, label_corners, label_size, EdgeSet};
+use super::graph_edges::{centre_loops, label_size, EdgeSet};
 use super::metrics::font_scale;
 use super::theme::Theme;
 
 mod boxes;
+mod detour;
 mod members;
 mod namespace;
 mod relations;
@@ -20,6 +21,7 @@ mod relations;
 mod tests;
 
 use boxes::{class_size, draw_class};
+use namespace::NsFrame;
 use relations::{define_markers, draw_relation};
 
 const CHAR_W: f64 = 7.5;
@@ -76,14 +78,37 @@ pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
         })
         .collect();
 
+    // Namespaces are layout clusters: their title band sits on the side
+    // that ends up on top on screen.
+    let (p, t) = (namespace::FRAME_PAD, namespace::FRAME_PAD + namespace::HEADER_H);
+    let pad = match dir {
+        FlowDirection::TopDown => [t, p, p, p],
+        FlowDirection::BottomTop => [p, t, p, p],
+        FlowDirection::LeftRight | FlowDirection::RightLeft => [p, p, t, p],
+    };
+    let clusters = namespace::clusters(d, &id_to_u32, pad, |i| {
+        let ns = &d.namespaces[i];
+        let title = ns.label.as_deref().unwrap_or(&ns.name);
+        let w = super::metrics::text_width(title, 7.0, 12.0) + 2.0 * namespace::FRAME_PAD;
+        if horizontal {
+            (0.0, w)
+        } else {
+            (w, 0.0)
+        }
+    });
     let g = Graph {
         nodes,
         edges: set.edges.clone(),
         node_size: node_size_su,
         edge_label: set.labels.clone(),
+        clusters,
         ..Graph::default()
     };
-    let layout = layout_with(&g, &LayoutConfig::default()).unwrap_or_default();
+    let cfg = LayoutConfig {
+        straight_chains: true,
+        ..LayoutConfig::default()
+    };
+    let layout = layout_with(&g, &cfg).unwrap_or_default();
     let (raw_w, raw_h) = (layout.width, layout.height);
     let (canvas_w, canvas_h) = match dir {
         FlowDirection::TopDown | FlowDirection::BottomTop => (raw_w, raw_h),
@@ -100,9 +125,6 @@ pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
         (tx + CANVAS_PAD, ty + CANVAS_PAD)
     };
 
-    // Work in screen space so namespace containment can be enforced after
-    // layout: build node positions and edge polylines, then push any class
-    // declared outside a namespace clear of that namespace's frame.
     let mut pos: HashMap<NodeId, (f64, f64)> = (0..d.classes.len() as NodeId)
         .map(|u| (u, transform(layout.node_pos[&u])))
         .collect();
@@ -112,21 +134,26 @@ pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
         .map(|k| set.key(&layout, k))
         .collect();
 
-    let frames = namespace::frames(d, &id_to_u32, &pos, &sizes);
-    namespace::separate_outsiders(
-        d,
-        &id_to_u32,
-        &keys,
-        &sizes,
-        &frames,
-        &mut pos,
-        &mut edge_pts,
-    );
+    let mut frames: Vec<NsFrame> = layout
+        .cluster_box
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, b)| {
+            let b = (*b)?;
+            let (p, q) = (transform((b[0], b[1])), transform((b[2], b[3])));
+            let (x, y) = (p.0.min(q.0), p.1.min(q.1));
+            Some(NsFrame {
+                idx,
+                x,
+                y,
+                w: (p.0 - q.0).abs(),
+                h: (p.1 - q.1).abs(),
+            })
+        })
+        .collect();
 
-    // A left-side push can carry a node past the canvas edge, and a namespace
-    // frame's header band extends above/left of its topmost/leftmost member;
-    // translate everything so nothing is clipped, then recompute frames on the
-    // final positions.
+    // A namespace frame's header band extends above/left of its
+    // topmost/leftmost member; translate everything so nothing is clipped.
     let min_left = pos
         .iter()
         .map(|(u, &(x, _))| x - sizes[*u as usize].0 / 2.0)
@@ -146,8 +173,11 @@ pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
                 p.1 += shift_y;
             }
         }
+        for f in &mut frames {
+            f.x += shift_x;
+            f.y += shift_y;
+        }
     }
-    let frames = namespace::frames(d, &id_to_u32, &pos, &sizes);
 
     let mut width = canvas_w + CANVAS_PAD * 2.0;
     let mut height = canvas_h + CANVAS_PAD * 2.0 + shift_y;
@@ -158,20 +188,43 @@ pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
         width = width.max(f.x + f.w + CANVAS_PAD);
         height = height.max(f.y + f.h + CANVAS_PAD);
     }
+    // Where each relation's label sits, taken before a detour adds
+    // waypoints (the layout finds a label by its waypoint's index).
+    let mut label_at: Vec<Option<(f64, f64)>> = (0..d.relations.len())
+        .map(|k| {
+            let route = keys[k].as_ref().and_then(|key| edge_pts.get(key))?;
+            set.label_at(&layout, k, route)
+        })
+        .collect();
+    detour::detour_all(&mut edge_pts, &pos, &sizes);
     let drawn = edge_pts
         .iter()
         .filter(|(_, p)| p.len() >= 2)
         .map(|(&(u, v, _), p)| {
             curve_basis_points(&clip_rect_ends(p, sizes[u as usize], sizes[v as usize]))
         });
-    let placed = label_corners(&set, &layout, &edge_pts);
+    let placed: Vec<(f64, f64)> = set
+        .label_sizes()
+        .filter_map(|(k, (w, h))| {
+            let (x, y) = label_at.get(k).copied().flatten()?;
+            Some([(x - w / 2.0, y - h / 2.0), (x + w / 2.0, y + h / 2.0)])
+        })
+        .flatten()
+        .collect();
     let ((dx, dy), size) = fit_edges(drawn.flatten().chain(placed), (width, height), CANVAS_PAD);
     (width, height) = size;
     for p in pos.values_mut().chain(edge_pts.values_mut().flatten()) {
         p.0 += dx;
         p.1 += dy;
     }
-    let frames = namespace::frames(d, &id_to_u32, &pos, &sizes);
+    for f in &mut frames {
+        f.x += dx;
+        f.y += dy;
+    }
+    for p in label_at.iter_mut().flatten() {
+        p.0 += dx;
+        p.1 += dy;
+    }
 
     // Notes are laid out in a row below the diagram body; grow the canvas to fit.
     let mut notes: Vec<NoteBox> = Vec::new();
@@ -199,8 +252,16 @@ pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
     define_markers(&mut svg, theme);
 
     // Namespace frames first — a solid light-yellow rect with the title centered
-    // at the top, matching upstream. Drawn before the relations and class boxes
-    // so its fill sits behind them rather than covering them.
+    // at the top, matching upstream (moved along the top where an edge would
+    // cross it). Drawn before the relations and class boxes so its fill sits
+    // behind them rather than covering them.
+    let drawn_edges: Vec<Vec<(f64, f64)>> = edge_pts
+        .iter()
+        .filter(|(_, p)| p.len() >= 2)
+        .map(|(&(u, v, _), p)| {
+            curve_basis_points(&clip_rect_ends(p, sizes[u as usize], sizes[v as usize]))
+        })
+        .collect();
     for f in &frames {
         let ns = &d.namespaces[f.idx];
         svg.rect(
@@ -213,11 +274,13 @@ pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
                 theme.flow_cluster_fill, theme.flow_cluster_stroke
             ),
         );
+        let title = ns.label.as_deref().unwrap_or(&ns.name);
+        let title_w = super::metrics::text_width(title, 7.0, 12.0);
         svg.text(
-            f.x + f.w / 2.0,
+            namespace::title_x(f, title_w, &drawn_edges),
             f.y + 16.0,
             &format!("text-anchor=\"middle\" fill=\"{fg}\" font-size=\"12\""),
-            ns.label.as_deref().unwrap_or(&ns.name),
+            title,
         );
     }
 
@@ -238,7 +301,7 @@ pub(crate) fn render(d: &ClassDiagram, theme: &Theme) -> String {
             label_slots.push(super::label_layout::LabelSlot {
                 polyline: clipped,
                 size: label_size(label, theme.font_size),
-                at: set.label_at(&layout, k, pts),
+                at: label_at[k],
             });
             labels.push(label);
         }

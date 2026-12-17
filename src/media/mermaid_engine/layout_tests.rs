@@ -106,6 +106,164 @@ fn shapes(source: &str) -> Shapes {
     out
 }
 
+/// 一条 SVG 路径 `d` 采样成折线（只认 mermaid-svg 会用到的 M / L / C / Q / Z，绝对坐标）。
+fn path_samples(d: &str) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let mut cur = (0.0, 0.0);
+    let mut start = cur;
+    let mut cmd = ' ';
+    let mut nums: Vec<f64> = Vec::new();
+    let flush = |cmd: char, nums: &[f64], cur: &mut (f64, f64), start: &mut (f64, f64), out: &mut Vec<(f64, f64)>| {
+        let lerp = |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        match cmd {
+            'M' | 'L' => {
+                for (i, p) in nums.chunks_exact(2).enumerate() {
+                    let p = (p[0], p[1]);
+                    if cmd == 'L' || i > 0 {
+                        out.extend((1..=20).map(|k| lerp(*cur, p, k as f64 / 20.0)));
+                    } else {
+                        *start = p;
+                        out.push(p);
+                    }
+                    *cur = p;
+                }
+            }
+            'C' => {
+                for c in nums.chunks_exact(6) {
+                    let (p0, p1, p2, p3) = (*cur, (c[0], c[1]), (c[2], c[3]), (c[4], c[5]));
+                    out.extend((1..=30).map(|k| {
+                        let t = k as f64 / 30.0;
+                        let u = 1.0 - t;
+                        let f = |a: f64, b: f64, c: f64, d: f64| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+                        (f(p0.0, p1.0, p2.0, p3.0), f(p0.1, p1.1, p2.1, p3.1))
+                    }));
+                    *cur = p3;
+                }
+            }
+            'Q' => {
+                for c in nums.chunks_exact(4) {
+                    let (p0, p1, p2) = (*cur, (c[0], c[1]), (c[2], c[3]));
+                    out.extend((1..=20).map(|k| {
+                        let t = k as f64 / 20.0;
+                        lerp(lerp(p0, p1, t), lerp(p1, p2, t), t)
+                    }));
+                    *cur = p2;
+                }
+            }
+            'Z' | 'z' => {
+                out.extend((1..=20).map(|k| lerp(*cur, *start, k as f64 / 20.0)));
+                *cur = *start;
+            }
+            _ => {}
+        }
+    };
+    let mut token = String::new();
+    for ch in d.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_digit() || ch == '.' || ch == 'e' || (ch == '-' && (token.is_empty() || token.ends_with('e'))) {
+            token.push(ch);
+            continue;
+        }
+        if !token.is_empty() {
+            nums.push(token.parse().unwrap_or(0.0));
+            token.clear();
+        }
+        if ch == '-' {
+            token.push(ch);
+        } else if ch.is_ascii_alphabetic() {
+            flush(cmd, &nums, &mut cur, &mut start, &mut out);
+            nums.clear();
+            cmd = ch;
+        }
+    }
+    flush(cmd, &nums, &mut cur, &mut start, &mut out);
+    out
+}
+
+/// 连线不能穿过节点框（两端的框它只碰到边界，所以框往里收几像素再算），也不能从文字上压过去
+/// （边标签有自己的不透明底，不算）。任何图表类型都适用：节点框按主题的节点填充色认，
+/// 嵌在别的节点框里的（ER 实体的属性行）只算外框。
+fn assert_edges_clear(source: &str) {
+    let svg = mermaid_svg_for_export(source, false).expect("diagram renders");
+    let theme = mermaid_svg::Theme::default_theme();
+    let doc = roxmltree::Document::parse(&svg).expect("valid svg");
+    let drawn = |n: &roxmltree::Node| {
+        !n.ancestors().any(|a| matches!(a.tag_name().name(), "defs" | "marker"))
+    };
+    let mut nodes: Vec<Rect> = Vec::new();
+    let mut bgs: Vec<Rect> = Vec::new();
+    let mut edges: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut texts: Vec<(String, Rect)> = Vec::new();
+    for n in doc.descendants().filter(|n| n.is_element() && drawn(n)) {
+        match n.tag_name().name() {
+            "rect" => {
+                let (x, y) = (attr(&n, "x"), attr(&n, "y"));
+                let r = Rect { x0: x, y0: y, x1: x + attr(&n, "width"), y1: y + attr(&n, "height") };
+                let fill = n.attribute("fill").unwrap_or("");
+                if fill.eq_ignore_ascii_case(&theme.flow_node_fill) {
+                    nodes.push(r);
+                } else if fill.eq_ignore_ascii_case(&theme.flow_label_bg) {
+                    bgs.push(r);
+                }
+            }
+            "path" if n.attribute("fill") == Some("none") && n.attribute("stroke").is_some_and(|s| s != "none") => {
+                edges.push(path_samples(n.attribute("d").unwrap_or("")));
+            }
+            "text" => {
+                let size = n.attribute("font-size").and_then(|v| v.parse().ok()).unwrap_or(14.0);
+                let tspans: Vec<String> = n
+                    .children()
+                    .filter(|c| c.tag_name().name() == "tspan" && c.attribute("x").is_some())
+                    .map(|c| c.descendants().filter(|d| d.is_text()).filter_map(|d| d.text()).collect::<String>())
+                    .collect();
+                let lines = if tspans.is_empty() {
+                    vec![n.descendants().filter(|d| d.is_text()).filter_map(|d| d.text()).collect::<String>()]
+                } else {
+                    tspans
+                };
+                let (x, y) = (attr(&n, "x"), attr(&n, "y"));
+                let step = if lines.len() > 1 { 18.0 * size / 14.0 } else { size };
+                for (i, line) in lines.iter().map(|l| l.trim()).enumerate() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    // 估算字宽：半角约半个字号，全角一个字号（与 mermaid-svg 的量法同量级）
+                    let w: f64 = line.chars().map(|c| if c as u32 > 0x2E80 { size } else { size * 0.5 }).sum();
+                    let x0 = match n.attribute("text-anchor") {
+                        Some("middle") => x - w / 2.0,
+                        Some("end") => x - w,
+                        _ => x,
+                    };
+                    let base = y - (lines.len() as f64 - 1.0) * step / 2.0 + i as f64 * step;
+                    texts.push((line.to_string(), Rect { x0: x0 + 1.0, y0: base - size * 0.72, x1: x0 + w - 1.0, y1: base + size * 0.18 }));
+                }
+            }
+            _ => {}
+        }
+    }
+    let outer: Vec<Rect> = nodes
+        .iter()
+        .filter(|r| !nodes.iter().any(|o| !std::ptr::eq(*r, o) && o.contains(r) && !r.contains(o)))
+        .copied()
+        .collect();
+    let within = |(x, y): (f64, f64), r: &Rect, inset: f64| {
+        x > r.x0 + inset && x < r.x1 - inset && y > r.y0 + inset && y < r.y1 - inset
+    };
+    for (k, pts) in edges.iter().enumerate() {
+        for r in &outer {
+            let inside = pts.iter().filter(|p| within(**p, r, 5.0)).count();
+            assert!(inside < 2, "edge {k} runs through the node box {r:?}");
+        }
+        for (t, r) in &texts {
+            let centre = ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0);
+            if bgs.iter().any(|b| within(centre, b, 0.0)) {
+                continue;
+            }
+            let over = pts.iter().filter(|p| within(**p, r, 1.0)).count();
+            assert!(over < 2, "edge {k} runs over the text {t:?}");
+        }
+    }
+}
+
 /// 一串节点（按整段文字认）的中心是否落在同一条线上：`across` 为真比横坐标（上下排的图），否则比纵坐标。
 fn assert_lined_up(source: &str, chain: &[&str], across: bool) {
     let s = shapes(source);
@@ -313,5 +471,235 @@ fn one_to_one_chains_run_straight() {
             "Notify Team (Failure Alert Email)",
         ],
         false,
+    );
+}
+
+const STATE: &str = r#"stateDiagram-v2
+    [*] --> Idle
+    Idle --> Connecting : connect()\nretry=3
+    Connecting --> Connected : handshake ok
+    Connecting --> Failed : timeout / TLS error
+    Failed --> Idle : reset
+    state Connected {
+        [*] --> Authenticating
+        Authenticating --> Ready : token valid
+        Authenticating --> Locked : 3 bad tokens
+        Ready --> Busy : request
+        Busy --> Ready : response
+        state Busy {
+            [*] --> Sending
+            Sending --> Waiting : sent
+            Waiting --> [*] : reply
+        }
+    }
+    Connected --> Closing : close()
+    Locked --> Closing : admin unlock
+    Closing --> [*]
+    note right of Failed : backoff 2^n seconds
+"#;
+
+const STATE_CHOICE_FORK: &str = r#"stateDiagram-v2
+    [*] --> Draft
+    Draft --> Review : submit
+    state check <<choice>>
+    Review --> check
+    check --> Approved : score >= 80
+    check --> Rejected : score < 80
+    Rejected --> Draft : revise
+    state fork1 <<fork>>
+    Approved --> fork1
+    fork1 --> Publish
+    fork1 --> Notify
+    state join1 <<join>>
+    Publish --> join1
+    Notify --> join1
+    join1 --> Archived
+    state Notify {
+        [*] --> Email
+        Email --> Slack : sent
+        --
+        [*] --> Audit
+        Audit --> [*] : logged
+    }
+    Archived --> [*]
+"#;
+
+const CLASS: &str = r#"classDiagram
+    namespace Domain {
+        class Order {
+            +String id
+            +List~LineItem~ items
+            +Money total()
+            +void addItem(Product p, int qty)
+        }
+        class LineItem {
+            +int quantity
+            +Money price
+        }
+        class Product {
+            +String sku
+            +String name
+        }
+    }
+    namespace Infra {
+        class OrderRepository {
+            <<interface>>
+            +save(Order o)
+            +findById(String id) Order
+        }
+        class SqlOrderRepository {
+            -Connection conn
+            +save(Order o)
+        }
+    }
+    class OrderService {
+        +placeOrder(Cart c) Order
+    }
+    Order "1" *-- "many" LineItem : contains
+    LineItem "*" --> "1" Product : refers to
+    OrderRepository <|.. SqlOrderRepository : implements
+    OrderService --> OrderRepository : persists via
+    OrderService ..> Order : creates
+    OrderService --> Product : looks up\nprice
+"#;
+
+const CLASS_MULTIPLICITY: &str = r#"classDiagram
+    class Animal {
+        <<abstract>>
+        +String name
+        +int age
+        +makeSound()* void
+    }
+    class Dog {
+        +String breed
+        +fetch() void
+    }
+    class Cat {
+        +bool indoor
+        +purr() void
+    }
+    class Owner {
+        +String name
+        +adopt(Animal a)
+    }
+    class Vet {
+        +treat(Animal a) Report
+    }
+    class Report
+    class Clinic
+    Animal <|-- Dog
+    Animal <|-- Cat
+    Owner "1" --> "0..*" Animal : owns
+    Vet "1..*" --> "*" Animal : treats
+    Vet ..> Report : writes
+    Clinic "1" o-- "1..*" Vet : employs
+    Clinic "1" *-- "*" Report : archives
+    Owner "*" -- "*" Clinic : visits
+    Dog --> Dog : plays with
+"#;
+
+const CLASS_NAMESPACES: &str = r#"classDiagram
+    namespace Api {
+        class Controller
+        class Validator
+        class Mapper
+    }
+    namespace Core {
+        class Service
+        class Policy
+        class Entity
+    }
+    class Logger
+    class Cache
+    class Metrics
+    Controller --> Validator
+    Controller --> Service : calls
+    Validator --> Policy : checks
+    Mapper --> Entity : maps
+    Service --> Entity
+    Service --> Cache : reads
+    Logger <-- Controller
+    Logger <-- Service
+    Metrics <-- Mapper
+    Policy --> Cache
+    Cache --> Metrics
+"#;
+
+const ER: &str = r#"erDiagram
+    CUSTOMER ||--o{ ORDER : "places"
+    CUSTOMER ||--o{ ADDRESS : "ships to"
+    ORDER ||--|{ LINE_ITEM : "contains"
+    PRODUCT ||--o{ LINE_ITEM : "ordered in"
+    ORDER }o--|| PAYMENT : "paid by"
+    PRODUCT }o--|| CATEGORY : "belongs to"
+    CUSTOMER {
+        string id PK
+        string email UK
+        string name
+    }
+    ORDER {
+        string id PK
+        string customer_id FK
+        date placed_at
+        decimal total
+    }
+    LINE_ITEM {
+        string order_id FK
+        string product_id FK
+        int quantity
+    }
+    PRODUCT {
+        string sku PK
+        string name
+        decimal price
+    }
+"#;
+
+const ER_SELF_AND_MANY: &str = r#"erDiagram
+    EMPLOYEE ||--o{ EMPLOYEE : "manages"
+    EMPLOYEE }|--|| DEPARTMENT : "works in"
+    DEPARTMENT ||--o{ PROJECT : "runs"
+    EMPLOYEE }o--o{ PROJECT : "assigned to"
+    PROJECT ||--|{ TASK : "has"
+    TASK }o--|| EMPLOYEE : "owned by"
+    TASK }o--o{ TAG : "labelled"
+    DEPARTMENT ||--|| BUDGET : "funded by"
+    EMPLOYEE {
+        int id PK
+        string name
+        int manager_id FK
+        int dept_id FK
+    }
+    TASK {
+        int id PK
+        int project_id FK
+        string title
+        string status
+    }
+"#;
+
+#[test]
+fn edges_keep_off_nodes_and_text_in_every_graph_type() {
+    for (name, src) in [
+        ("architecture", ARCHITECTURE),
+        ("state", STATE),
+        ("state with choice and fork", STATE_CHOICE_FORK),
+        ("class", CLASS),
+        ("class with multiplicities", CLASS_MULTIPLICITY),
+        ("class namespaces", CLASS_NAMESPACES),
+        ("er", ER),
+        ("er with a self relation", ER_SELF_AND_MANY),
+    ] {
+        eprintln!("checking {name}");
+        assert_edges_clear(src);
+    }
+}
+
+#[test]
+fn class_namespaces_hold_only_their_classes() {
+    // 命名空间以前排完版才按成员外接矩形补框：Api 与 Core 两框大面积重叠，框外的类落进框里
+    assert_clean(
+        CLASS_NAMESPACES,
+        &[("Api", &["Controller", "Validator", "Mapper"]), ("Core", &["Service", "Policy", "Entity"])],
     );
 }

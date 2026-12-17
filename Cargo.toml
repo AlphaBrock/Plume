@@ -96,7 +96,9 @@ markdown = { path = "vendor/markdown-1.0.0" }
 # mermaid-svg 0.8.0 打了两处补丁：
 # - 边标签按单行量尺寸，带 \n 的多行标签布局只留一行高、背景框盖不住后几行（src/svg/label.rs、graph_edges.rs）；
 # - 流程图横向坐标逐点中位数松弛，一对一的连线链停在几像素的错位上画成小 S 弯：改为整条链合成一块、共用中线移动
-#   （src/sugiyama/coord.rs 的 Blocks，LayoutConfig::straight_chains 只在流程图打开，其余图表与上游一致）
+#   （src/sugiyama/coord.rs 的 Blocks，LayoutConfig::straight_chains 在流程图、状态图、类图、ER 图打开，C4 等与上游一致）；
+# - 类图命名空间改走复合布局（src/svg/class/namespace.rs），不再排完版后补框、把框外的类推出去；
+#   基数文字避开连线与箭头（class/relations.rs），标题避开穿过的连线，穿过其他类框的连线绕行（class/detour.rs）
 mermaid-svg = { path = "vendor/mermaid-svg-0.8.0" }
 
 [dev-dependencies]

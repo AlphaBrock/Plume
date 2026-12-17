@@ -78,6 +78,11 @@ impl EdgeSet {
 
     /// Where the layout put diagram edge `k`'s label on its `route` (in
     /// whatever space the route is in), unless the route was rebuilt.
+    /// Each drawn label's size, by relation index.
+    pub(super) fn label_sizes(&self) -> impl Iterator<Item = (usize, Pt)> + '_ {
+        self.drawn.iter().map(|(&k, &s)| (k, s))
+    }
+
     pub(super) fn label_at(&self, layout: &Layout, k: usize, route: &[Pt]) -> Option<Pt> {
         let i = self.index.get(k).copied().flatten()?;
         layout.label_on(i, route)
