@@ -15,7 +15,7 @@ use crate::ui::theme::Palette;
 use crate::whiteboard::core::when;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::substates::agent::{AgentFlash, AgentLogItem};
-use crate::workspace::types::{SidebarTab, lucide_icon};
+use crate::workspace::types::lucide_icon;
 
 fn tool_label(tool: &str, locale: Locale) -> &'static str {
     match tool {
@@ -90,8 +90,7 @@ impl MarkdownWorkspace {
         if !self.prefs.agent_enabled {
             return;
         }
-        self.set_sidebar_open(true, cx);
-        self.switch_sidebar_tab(SidebarTab::Agent);
+        // 右侧 AI 面板接上前先不做事
         cx.notify();
     }
 
@@ -160,6 +159,7 @@ impl MarkdownWorkspace {
         }
     }
 
+    #[allow(dead_code)] // 右侧面板接上前暂不渲染
     pub(in crate::workspace) fn render_agent_panel(&self, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
         let locale = Self::locale(cx);
         let now_ms = activity::now_ms();

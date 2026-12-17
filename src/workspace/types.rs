@@ -20,10 +20,6 @@ use crate::markdown::style::AlertKind;
 pub(super) enum SidebarTab {
     Outline,
     Files,
-    /// 跨工作区全文搜索与替换（Ctrl+Shift+F）
-    Search,
-    /// AI 工具做过的操作（允许 AI 工具连接时才显示）
-    Agent,
 }
 
 impl SidebarTab {
@@ -32,8 +28,6 @@ impl SidebarTab {
         match self {
             Self::Outline => 0,
             Self::Files => 1,
-            Self::Search => 2,
-            Self::Agent => 3,
         }
     }
 }

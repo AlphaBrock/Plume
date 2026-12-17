@@ -963,6 +963,7 @@ impl MarkdownWorkspace {
             source_editor,
             command_state,
             cmd_palette_focus: cx.focus_handle(),
+            global_search_focus: cx.focus_handle(),
             last_video_sync: Rc::new(Cell::new(None)),
             find: FindState::default(),
             find_input,

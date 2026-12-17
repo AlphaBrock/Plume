@@ -585,6 +585,7 @@ pub struct MarkdownWorkspace {
     command_state: Entity<CommandState>,
     /// 命令面板焦点陷阱句柄（搭配 `gpui-kit` `FocusTrapElement` 防止 Tab 逃逸到背后控件）。
     cmd_palette_focus: FocusHandle,
+    global_search_focus: FocusHandle,
     /// 行内视频播放器上次同步的 (block_id, rect, visible)，帧间未变时跳过冗余 HWND 同步。
     last_video_sync: Rc<Cell<Option<VideoSyncState>>>,
 
@@ -1113,6 +1114,7 @@ impl Render for MarkdownWorkspace {
         let anim_outer_w = self.sidebar_tween.value().max(0.0);
         let shortcuts_outer_w = self.shortcuts_tween.value().max(0.0);
         let command_palette_overlay = self.render_command_palette_overlay(pal, anim_outer_w, window, cx);
+        let global_search_overlay = self.render_global_search_overlay(pal, anim_outer_w, window, cx);
         let app_menu_overlay = self.render_app_menu(pal, window, cx);
         let shortcuts_drawer = self
             .render_shortcuts_drawer(pal, shortcuts_outer_w, cx)
@@ -1619,6 +1621,7 @@ impl Render for MarkdownWorkspace {
             .children(image_viewer)
             .children(whiteboard_overlay)
             .when_some(command_palette_overlay, |d, ov| d.child(ov))
+            .when_some(global_search_overlay, |d, ov| d.child(ov))
             .children(app_menu_overlay)
             // 基准模式：最后画的元素，paint 时记下这一帧的耗时
             .when(platform::bench_log::enabled(), |d| {

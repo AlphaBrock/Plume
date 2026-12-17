@@ -25,6 +25,7 @@ use crate::workspace::types::{CommandPaletteOverlay, EditorViewMode, PaletteActi
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
+        self.close_global_search(false, window, cx);
         self.overlay.slash_menu = None;
         self.overlay.fence_menu = None;
         self.overlay.block_menu = None;

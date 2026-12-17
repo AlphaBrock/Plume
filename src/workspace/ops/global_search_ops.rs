@@ -1,4 +1,4 @@
-//! 侧栏「搜索」页的操作：发起后台搜索（输入防抖、新搜索取消旧搜索）、点结果跳到文件里的位置并闪烁定位、跨文件全部替换。
+//! 全局搜索浮层的操作：发起后台搜索（输入防抖、新搜索取消旧搜索）、点结果跳到文件里的位置并闪烁定位、跨文件全部替换。
 //!
 //! 已加载的标签按内存里的 Markdown 搜索和替换（替换记撤销、标为已修改，由用户自己保存）；
 //! 没打开的文件和休眠的标签直接改磁盘，只动命中的字节，BOM 和换行符原样保留。
@@ -16,19 +16,27 @@ use gpui_kit::{App, AppContext, Context, Window};
 use crate::markdown::richtext::clamp_str_boundary;
 use crate::search::{self, Matcher, OpenDocText};
 use crate::storage::sidebar::same_path;
-use crate::workspace::substates::PendingSearchJump;
+use std::sync::Arc;
+
+use crate::workspace::substates::{GlobalSearchRow, PendingSearchJump, SearchPreview};
 use crate::workspace::tabs;
-use crate::workspace::types::{EditorViewMode, SidebarTab};
+use crate::workspace::types::EditorViewMode;
 use crate::workspace::{MarkdownWorkspace, WysiwygJumpBeacon};
 
 /// 输入停顿多久后才发起搜索
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(220);
 
 impl MarkdownWorkspace {
-    /// Ctrl+Shift+F：打开侧栏的「搜索」页并聚焦搜索框（源码模式下选中的单行短词预填进去）
+    /// Ctrl+Shift+F：打开全局搜索浮层并聚焦搜索框（源码模式下选中的单行短词预填进去）；已打开时关掉
     pub(in crate::workspace) fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_sidebar_open(true, cx);
-        self.switch_sidebar_tab(SidebarTab::Search);
+        if self.global_search.open {
+            self.close_global_search(true, window, cx);
+            return;
+        }
+        if self.overlay.command_palette.is_some() {
+            self.close_command_palette(false, window, cx);
+        }
+        self.global_search.open = true;
         if self.mode != EditorViewMode::Wysiwyg && !self.show_home {
             let selected = self.source_editor.read(cx).selected_text().to_string();
             if !selected.is_empty() && !selected.contains(['\n', '\r']) && selected.len() <= 120 {
@@ -43,7 +51,88 @@ impl MarkdownWorkspace {
         self.run_global_search(cx);
     }
 
-    fn global_search_matcher(&self, cx: &App) -> Result<Option<Matcher>, String> {
+    pub(in crate::workspace) fn close_global_search(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.global_search.open {
+            return;
+        }
+        self.global_search.open = false;
+        self.global_search.confirm_replace = false;
+        if restore_focus {
+            if self.mode != EditorViewMode::Wysiwyg && !self.show_home {
+                self.source_editor.update(cx, |s, cx| s.focus(window, cx));
+            } else {
+                window.focus(&self.focus_handle, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 方向键在命中行之间移动选中项，并让它保持在视野里
+    pub(in crate::workspace) fn move_global_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(sel) = self.global_search.move_selection(delta) {
+            self.select_global_hit(sel, cx);
+        }
+    }
+
+    pub(in crate::workspace) fn select_global_hit(&mut self, sel: (usize, usize), cx: &mut Context<Self>) {
+        self.global_search.selected = Some(sel);
+        if let Some(row) = self.global_search.rows().iter().position(|r| *r == GlobalSearchRow::Line(sel.0, sel.1)) {
+            self.global_search_scroll.scroll_to_item(row, gpui_kit::ScrollStrategy::Nearest);
+        }
+        self.load_global_preview(cx);
+        cx.notify();
+    }
+
+    /// 回车或双击：打开选中的命中并关掉浮层
+    pub(in crate::workspace) fn open_selected_global_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((fi, li)) = self.global_search.selected else {
+            return;
+        };
+        let Some((path, line, col)) = self.global_search.results.as_ref().and_then(|r| {
+            let f = r.files.get(fi)?;
+            let h = f.lines.get(li)?;
+            Some((f.path.clone(), h.line, h.char_col))
+        }) else {
+            return;
+        };
+        self.close_global_search(false, window, cx);
+        self.open_global_search_hit(path, line, col, window, cx);
+    }
+
+    /// 选中命中所在文件的全文，给预览区用：已加载的标签取内存，其余后台读盘
+    fn load_global_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.global_search.selected.and_then(|(fi, _)| {
+            self.global_search.results.as_ref()?.files.get(fi).map(|f| f.path.clone())
+        }) else {
+            return;
+        };
+        if self.global_search.preview.as_ref().is_some_and(|p| p.path == path) {
+            return;
+        }
+        self.global_search.preview_seq = self.global_search.preview_seq.wrapping_add(1);
+        let seq = self.global_search.preview_seq;
+        let in_memory = self.open_doc_texts(cx).into_iter().find(|d| same_path(&d.path, &path)).map(|d| d.text);
+        cx.spawn(async move |this, cx| {
+            let lines = cx
+                .background_spawn(async move {
+                    let text = match in_memory {
+                        Some(t) => t,
+                        None => std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default(),
+                    };
+                    (path, text.lines().map(str::to_string).collect::<Vec<_>>())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.global_search.preview_seq == seq {
+                    this.global_search.preview = Some(SearchPreview { path: lines.0, lines: Arc::new(lines.1) });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::workspace) fn global_search_matcher(&self, cx: &App) -> Result<Option<Matcher>, String> {
         let query = self.global_search_input.read(cx).value().to_string();
         Matcher::new(&query, &self.global_search.opts)
     }
@@ -111,6 +200,9 @@ impl MarkdownWorkspace {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.global_search.finish(generation, results) {
+                    // 文件可能变了，预览跟着重读
+                    this.global_search.preview = None;
+                    this.load_global_preview(cx);
                     cx.notify();
                 }
             });

@@ -1,4 +1,4 @@
-//! 侧栏「搜索」页（跨工作区全文搜索与替换）的纯状态：选项、结果、折叠的文件、后台任务版本号。
+//! 全局搜索浮层（跨工作区全文搜索与替换，Ctrl+Shift+F）的纯状态：选项、结果、折叠的文件、后台任务版本号。
 //!
 //! 查找框、替换框是 GPUI 实体，留在工作区上；匹配和扫盘在 [`crate::search`]。
 
@@ -24,8 +24,22 @@ pub(in crate::workspace) struct PendingSearchJump {
     pub(in crate::workspace) char_col: usize,
 }
 
+/// 预览区用的文件全文（按行切好）
+#[derive(Clone, Debug)]
+pub(in crate::workspace) struct SearchPreview {
+    pub(in crate::workspace) path: PathBuf,
+    pub(in crate::workspace) lines: Arc<Vec<String>>,
+}
+
 #[derive(Default)]
 pub(in crate::workspace) struct GlobalSearchState {
+    /// 浮层是否打开
+    pub(in crate::workspace) open: bool,
+    /// 当前选中的命中（文件序号, 行序号），方向键移动、回车打开
+    pub(in crate::workspace) selected: Option<(usize, usize)>,
+    pub(in crate::workspace) preview: Option<SearchPreview>,
+    /// 预览读盘的序号，慢的旧请求作废
+    pub(in crate::workspace) preview_seq: u64,
     pub(in crate::workspace) opts: SearchOptions,
     /// 替换框是否展开
     pub(in crate::workspace) replace_open: bool,
@@ -62,7 +76,35 @@ impl GlobalSearchState {
         self.running = false;
         self.collapsed.retain(|p| results.files.iter().any(|f| f.path == *p));
         self.results = Some(Arc::new(results));
+        self.selected = self.line_rows().first().copied();
         true
+    }
+
+    /// 只含命中行的 (文件, 行) 列表，按显示顺序（折叠的文件跳过）
+    pub(in crate::workspace) fn line_rows(&self) -> Vec<(usize, usize)> {
+        self.rows()
+            .into_iter()
+            .filter_map(|r| match r {
+                GlobalSearchRow::Line(f, l) => Some((f, l)),
+                GlobalSearchRow::File(_) => None,
+            })
+            .collect()
+    }
+
+    /// 选中项上下移动 `delta` 行（到头不绕回），返回新选中项
+    pub(in crate::workspace) fn move_selection(&mut self, delta: isize) -> Option<(usize, usize)> {
+        let rows = self.line_rows();
+        if rows.is_empty() {
+            self.selected = None;
+            return None;
+        }
+        let cur = self.selected.and_then(|s| rows.iter().position(|r| *r == s));
+        let next = match cur {
+            None => 0,
+            Some(i) => (i as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
+        };
+        self.selected = Some(rows[next]);
+        self.selected
     }
 
     /// 查询清空或出错：取消进行中的搜索，清掉结果
@@ -70,6 +112,7 @@ impl GlobalSearchState {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.running = false;
         self.results = None;
+        self.selected = None;
         self.error = error;
     }
 
@@ -165,5 +208,19 @@ mod tests {
         let g = s.begin();
         s.finish(g, results(&[("b.md", 1)]));
         assert!(s.collapsed.is_empty());
+    }
+
+    #[test]
+    fn selection_moves_over_hit_lines_only() {
+        let mut s = GlobalSearchState::default();
+        let g = s.begin();
+        s.finish(g, results(&[("a.md", 2), ("b.md", 1)]));
+        assert_eq!(s.selected, Some((0, 0)));
+        assert_eq!(s.move_selection(1), Some((0, 1)));
+        assert_eq!(s.move_selection(1), Some((1, 0)));
+        assert_eq!(s.move_selection(1), Some((1, 0)), "stops at the end");
+        assert_eq!(s.move_selection(-5), Some((0, 0)));
+        s.toggle_collapsed(Path::new("a.md"));
+        assert_eq!(s.move_selection(1), Some((1, 0)), "collapsed files are skipped");
     }
 }
