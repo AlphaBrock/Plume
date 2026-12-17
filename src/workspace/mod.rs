@@ -270,18 +270,63 @@ pub fn open(
                 let Some(data_dir) = storage::data_dir() else {
                     return;
                 };
-                let started = cx
+                // 顺便载入活动记录（含 Plume 没开着时 AI 做的修改），放在接收调用之前，免得和本次的记录交错
+                let (started, history) = cx
                     .background_executor()
-                    .spawn(async move { crate::agent::host::start(&data_dir) })
+                    .spawn(async move {
+                        let history = crate::agent::activity::default_dir()
+                            .map(|dir| crate::agent::activity::read_recent(&dir, substates::agent::LOG_LIMIT))
+                            .unwrap_or_default();
+                        (crate::agent::host::start(&data_dir), history)
+                    })
                     .await;
                 let Some((_host, mut requests)) = started else {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.agent.load_history(&history);
+                        cx.notify();
+                    });
                     return;
                 };
+                let _ = weak.update(cx, |this, cx| {
+                    this.agent.load_history(&history);
+                    cx.notify();
+                });
                 while let Some(req) = requests.next().await {
+                    // 设置要求确认的操作：先弹卡片，等用户答复（最多 60 秒），期间别的调用排队等着
+                    let ask = handle
+                        .update(cx, |_, window, cx| {
+                            weak.update(cx, |this, cx| {
+                                this.agent_ask_confirmation(&req.tool, &req.args, req.client.as_deref(), window, cx)
+                            })
+                        })
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten();
+                    if let Some((key, answer)) = ask {
+                        let timeout = cx.background_executor().timer(ops::agent_ops::CONFIRM_TIMEOUT);
+                        let outcome = match futures::future::select(answer, Box::pin(timeout)).await {
+                            futures::future::Either::Left((Ok(true), _)) => ops::agent_ops::ConfirmAnswer::Allowed,
+                            futures::future::Either::Left(_) => ops::agent_ops::ConfirmAnswer::Declined,
+                            futures::future::Either::Right(_) => {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    window.remove_notification1::<ops::agent_ops::AgentConfirmNotice>(key, cx);
+                                });
+                                ops::agent_ops::ConfirmAnswer::TimedOut
+                            }
+                        };
+                        if let Some(err) = outcome.error() {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.agent_note_declined(&req.tool, &req.args, req.client.as_deref(), req.session, &err);
+                                cx.notify();
+                            });
+                            let _ = req.reply.send(Err(err));
+                            continue;
+                        }
+                    }
                     let result = handle
                         .update(cx, |_, window, cx| {
                             weak.update(cx, |this, cx| {
-                                this.agent_call(&req.tool, &req.args, req.client.as_deref(), window, cx)
+                                this.agent_call(&req.tool, &req.args, req.client.as_deref(), req.session, window, cx)
                             })
                         })
                         .ok()

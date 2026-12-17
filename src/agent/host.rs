@@ -38,6 +38,8 @@ pub struct AgentRequest {
     pub args: Value,
     /// 客户端名字（`clientInfo.name`），显示在顶栏状态里
     pub client: Option<String>,
+    /// 会话编号（桥接进程的 pid），活动页按它分组
+    pub session: Option<u32>,
     pub reply: std::sync::mpsc::Sender<Result<Value, ToolError>>,
 }
 
@@ -245,6 +247,7 @@ fn serve(file: File, token: &str, tx: &mpsc::UnboundedSender<AgentRequest>) {
         return;
     }
     let client = hello["client"].as_str().map(str::to_string);
+    let session = hello["session"].as_u64().and_then(|s| u32::try_from(s).ok());
     if pipe::write_message(
         &mut writer,
         &json!({ "type": "welcome", "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL }),
@@ -261,7 +264,7 @@ fn serve(file: File, token: &str, tx: &mpsc::UnboundedSender<AgentRequest>) {
         let tool = msg["tool"].as_str().unwrap_or_default().to_string();
         let args = msg.get("args").cloned().unwrap_or_else(|| json!({}));
         let (reply, result_rx) = std::sync::mpsc::channel();
-        let request = AgentRequest { tool, args, client: client.clone(), reply };
+        let request = AgentRequest { tool, args, client: client.clone(), session, reply };
         let result = if tx.unbounded_send(request).is_ok() {
             result_rx
                 .recv()
@@ -270,9 +273,18 @@ fn serve(file: File, token: &str, tx: &mpsc::UnboundedSender<AgentRequest>) {
             Err(ToolError::new("unavailable", "The Plume window is closing"))
         };
         if pipe::write_message(&mut writer, &pipe::result_message(&id, &result)).is_err() {
-            return;
+            break;
         }
     }
+    // 连接断开：告诉窗口这个会话结束了（活动页把“进行中”改成“已结束”）
+    let (reply, _) = std::sync::mpsc::channel();
+    let _ = tx.unbounded_send(AgentRequest {
+        tool: pipe::SESSION_END_TOOL.into(),
+        args: json!({}),
+        client,
+        session,
+        reply,
+    });
 }
 
 #[cfg(test)]

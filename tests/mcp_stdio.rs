@@ -25,7 +25,7 @@ fn mcp_session_over_stdio() {
     std::fs::create_dir_all(profile.join("Plume")).unwrap();
     std::fs::write(
         profile.join("Plume").join("settings.json"),
-        serde_json::json!({ "workspaces": [workspace.to_string_lossy()] }).to_string(),
+        serde_json::json!({ "workspaces": [workspace.to_string_lossy()], "agent_enabled": true }).to_string(),
     )
     .unwrap();
 

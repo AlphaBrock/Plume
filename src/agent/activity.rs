@@ -37,6 +37,23 @@ fn try_append(dir: &Path, entry: &Value) -> std::io::Result<()> {
     fs::OpenOptions::new().create(true).append(true).open(&path)?.write_all(line.as_bytes())
 }
 
+/// 读最近的 `limit` 条记录（旧的在前），连同轮转出去的那一份；坏行跳过
+pub(crate) fn read_recent(dir: &Path, limit: usize) -> Vec<Value> {
+    let mut out: Vec<Value> = [ROTATED_NAME, FILE_NAME]
+        .iter()
+        .filter_map(|name| fs::read_to_string(dir.join(name)).ok())
+        .flat_map(|text| {
+            text.lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter(Value::is_object)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let skip = out.len().saturating_sub(limit);
+    out.drain(..skip);
+    out
+}
+
 /// 当前时间（Unix 毫秒）
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -58,6 +75,9 @@ mod tests {
         let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1]["tool"], "create_doc");
+        let recent = read_recent(&dir, 1);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0]["n"], 2);
 
         fs::write(dir.join(FILE_NAME), vec![b'x'; MAX_BYTES as usize]).unwrap();
         append(&dir, &serde_json::json!({"n": 3}));

@@ -9,18 +9,28 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui_kit::{App, Context, Window};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use futures::channel::oneshot;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{Sizable, WindowExt, h_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{App, Context, Window, div, px};
 use serde_json::{Map, Value, json};
 
 use crate::agent::doc_ops::{self, Layout, Splice};
 use crate::agent::headless::{self, Ctx, HeadlessEnv};
-use crate::agent::pipe::STATUS_TOOL;
+use crate::agent::pipe::{SESSION_END_TOOL, STATUS_TOOL};
 use crate::agent::tools::{self, Args, ToolError, block_ref};
 use crate::agent::{activity, paths};
 use gpui_kit::base::text::editor_host::Caret;
 use crate::markdown::richtext::{LeafAddr, RichDoc};
 use crate::storage::{self, fileio, sidebar};
-use crate::workspace::substates::agent::{AgentActivity, AgentFlash, PILL_DOT, PILL_EXPANDED, friendly_client_name};
+use crate::workspace::substates::agent::{
+    AgentActivity, AgentFlash, AgentLogItem, EditTrace, PILL_DOT, PILL_EXPANDED, ProgressNote, friendly_client_name,
+};
 use crate::workspace::{EditorViewMode, MarkdownWorkspace, tabs};
 
 /// 按块序号把旧文档里的位置映射到新文档：块没变就是它的新序号（`true`），
@@ -45,6 +55,32 @@ fn canonical_display(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).map_or_else(|_| path.to_path_buf(), |p| PathBuf::from(paths::display(&p)))
 }
 
+/// 确认卡片（按编号区分）
+pub(in crate::workspace) struct AgentConfirmNotice;
+
+/// 用户怎么答复确认卡片
+pub(in crate::workspace) enum ConfirmAnswer {
+    Allowed,
+    Declined,
+    TimedOut,
+}
+
+/// 等确认的最长时间：客户端的工具调用超时（Antigravity 默认 3 分钟）要远大于它
+pub(in crate::workspace) const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+
+impl ConfirmAnswer {
+    pub(in crate::workspace) fn error(&self) -> Option<ToolError> {
+        match self {
+            Self::Allowed => None,
+            Self::Declined => Some(ToolError::new("denied", "The user declined this operation in Plume.")),
+            Self::TimedOut => Some(ToolError::new(
+                "denied",
+                "The user did not confirm this operation in Plume within 60 seconds, so it was not done.",
+            )),
+        }
+    }
+}
+
 /// 一次修改要做的事：拼接，以及拼接所基于的文本和布局
 struct Plan {
     layout: Layout,
@@ -59,37 +95,51 @@ impl MarkdownWorkspace {
         tool: &str,
         args: &Value,
         client: Option<&str>,
+        session: Option<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, ToolError> {
         if tool == STATUS_TOOL {
             return Ok(self.agent_status(window));
         }
+        if tool == SESSION_END_TOOL {
+            if let Some(s) = session {
+                self.agent.ended_sessions.insert(s);
+                cx.notify();
+            }
+            return Ok(json!({}));
+        }
+        if !self.prefs.agent_enabled {
+            return Err(headless::disabled_error());
+        }
         let empty = Map::new();
         let a = Args(args.as_object().unwrap_or(&empty));
+        let progress = if tool == "report_progress" { Some(headless::progress_args(&a)?) } else { None };
         if tools::is_known(tool) {
-            self.note_agent_activity(client, tool, a.opt_str("path").ok().flatten(), window, cx);
+            self.note_agent_activity(client, tool, a.opt_str("path").ok().flatten(), progress.as_ref(), window, cx);
         }
         let env = self.agent_env();
         let log_dir = activity::default_dir();
+        self.agent.last_edit = None;
         let result = match tool {
             "get_context" => Ok(self.agent_context(&env, cx)),
+            "report_progress" => Ok(json!({ "shown": true })),
             "read_doc" => match self.agent_target(a.str("path")?, &env)? {
                 Some(ix) => self.agent_read_open(ix, &a, cx),
-                None => self.agent_disk(tool, args, client, &env, cx),
+                None => self.agent_disk(tool, args, client, session, &env, cx),
             },
             "edit_doc" | "replace_text" | "append_doc" => match self.agent_target(a.str("path")?, &env)? {
                 Some(ix) => {
                     let result = self.agent_edit_open(tool, ix, &a, window, cx);
                     if let Some(dir) = log_dir.as_deref() {
-                        activity::append(dir, &headless::log_entry("live", tool, client, &a, &result));
+                        activity::append(dir, &headless::log_entry("live", session, tool, client, &a, &result));
                     }
                     result
                 }
-                None => self.agent_disk(tool, args, client, &env, cx),
+                None => self.agent_disk(tool, args, client, session, &env, cx),
             },
             "create_doc" => {
-                let result = self.agent_disk(tool, args, client, &env, cx);
+                let result = self.agent_disk(tool, args, client, session, &env, cx);
                 if let Ok(out) = &result
                     && a.opt_bool("open").ok().flatten() != Some(false)
                     && let Some(path) = out["path"].as_str()
@@ -102,7 +152,7 @@ impl MarkdownWorkspace {
                 })
             }
             "rename_doc" => {
-                let result = self.agent_disk(tool, args, client, &env, cx);
+                let result = self.agent_disk(tool, args, client, session, &env, cx);
                 if let Ok(out) = &result
                     && let (Some(from), Some(to)) = (out["path"].as_str(), out["new_path"].as_str())
                 {
@@ -111,7 +161,7 @@ impl MarkdownWorkspace {
                 result
             }
             "delete_doc" => {
-                let result = self.agent_disk(tool, args, client, &env, cx);
+                let result = self.agent_disk(tool, args, client, session, &env, cx);
                 if let Ok(out) = &result
                     && let Some(path) = out["path"].as_str()
                 {
@@ -120,10 +170,150 @@ impl MarkdownWorkspace {
                 result
             }
             "open_doc" => self.agent_open_doc(&a, &env, window, cx),
-            _ => self.agent_disk(tool, args, client, &env, cx),
+            _ => self.agent_disk(tool, args, client, session, &env, cx),
         };
+        if tools::is_known(tool) {
+            self.agent_record(tool, client, session, &a, &result, progress);
+        }
         cx.notify();
         result
+    }
+
+    /// 设置要求先确认这次调用时，弹出确认卡片，返回卡片编号和答复通道（用户关掉卡片算拒绝）
+    pub(in crate::workspace) fn agent_ask_confirmation(
+        &mut self,
+        tool: &str,
+        args: &Value,
+        client: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(u64, oneshot::Receiver<bool>)> {
+        if tool.starts_with("__") || !self.prefs.agent_enabled || !self.prefs.agent_confirm.requires(tool) {
+            return None;
+        }
+        let locale = Self::locale(cx);
+        let name_of = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .map(|p| Path::new(p).file_name().map_or_else(|| p.to_string(), |n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default()
+        };
+        let name = name_of("path");
+        let what = match tool {
+            "create_doc" => locale.text("agent_confirm_create"),
+            "rename_doc" => locale.text("agent_confirm_rename"),
+            "delete_doc" => locale.text("agent_confirm_delete"),
+            _ => locale.text("agent_confirm_edit"),
+        }
+        .replace("{name}", &name)
+        .replace("{new}", &name_of("new_path"));
+        let client = friendly_client_name(client);
+        let title = locale.format("agent_confirm_title", "client", &client);
+        let allow = locale.text("agent_confirm_allow");
+        let deny = locale.text("agent_confirm_deny");
+        let hint = locale.text("agent_confirm_hint");
+
+        self.agent.confirm_seq += 1;
+        let key = self.agent.confirm_seq;
+        let (tx, rx) = oneshot::channel();
+        let slot: Rc<RefCell<Option<oneshot::Sender<bool>>>> = Rc::new(RefCell::new(Some(tx)));
+        let answer = move |slot: &Rc<RefCell<Option<oneshot::Sender<bool>>>>, value: bool| {
+            if let Some(tx) = slot.borrow_mut().take() {
+                let _ = tx.send(value);
+            }
+        };
+        let on_close = slot.clone();
+        let mut note = Notification::warning(what)
+            .title(title)
+            .id1::<AgentConfirmNotice>(key)
+            .autohide(false)
+            .on_close(move |_, _| answer(&on_close, false))
+            .content(move |_, _, cx| {
+                let (yes, no) = (slot.clone(), slot.clone());
+                h_flex()
+                    .mt(px(8.))
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        Button::new(("agent-confirm-allow", key))
+                            .primary()
+                            .small()
+                            .label(allow)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                answer(&yes, true);
+                                this.dismiss(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("agent-confirm-deny", key))
+                            .outline()
+                            .small()
+                            .label(deny)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                answer(&no, false);
+                                this.dismiss(window, cx);
+                            })),
+                    )
+                    .child(div().text_xs().opacity(0.7).child(hint))
+                    .into_any_element()
+            });
+        if !window.is_window_active() {
+            // 窗口在后台时同时发一条系统通知，免得用户看不到、白等 60 秒
+            note = note.in_app_and_system();
+        }
+        window.push_notification(note, cx);
+        Some((key, rx))
+    }
+
+    /// 用户拒绝或没在时限内确认：记一条失败的活动
+    pub(in crate::workspace) fn agent_note_declined(
+        &mut self,
+        tool: &str,
+        args: &Value,
+        client: Option<&str>,
+        session: Option<u32>,
+        err: &ToolError,
+    ) {
+        let empty = Map::new();
+        let a = Args(args.as_object().unwrap_or(&empty));
+        let result = Err(ToolError::new(err.code, err.message.clone()));
+        if let Some(dir) = activity::default_dir() {
+            activity::append(&dir, &headless::log_entry("live", session, tool, client, &a, &result));
+        }
+        self.agent_record(tool, client, session, &a, &result, None);
+    }
+
+    /// 记一条活动（活动页显示）
+    fn agent_record(
+        &mut self,
+        tool: &str,
+        client: Option<&str>,
+        session: Option<u32>,
+        a: &Args,
+        result: &Result<Value, ToolError>,
+        progress: Option<headless::Progress>,
+    ) {
+        let mut item = AgentLogItem::new(tool, "live", friendly_client_name(client), session);
+        let display = |s: &str| PathBuf::from(s);
+        match result {
+            Ok(out) => {
+                item.path = out["path"].as_str().map(display).or_else(|| a.opt_str("path").ok().flatten().map(display));
+                item.new_path = out["new_path"].as_str().map(display);
+                item.changed = out["changed_count"].as_u64().or_else(|| out["replaced"].as_u64());
+                item.removed = out["removed_count"].as_u64();
+                item.saved = out["saved"].as_bool();
+                item.trace = self.agent.last_edit.take();
+            }
+            Err(err) => {
+                item.ok = false;
+                item.code = Some(err.code.to_string());
+                item.path = a.opt_str("path").ok().flatten().map(display);
+            }
+        }
+        item.message = progress.map(|p| p.message);
+        self.agent.push_item(item);
     }
 
     /// 允许访问的范围：当前工作区和用户登记过的工作区（打开着的文件另外放行，见 `agent_target`）
@@ -133,14 +323,25 @@ impl MarkdownWorkspace {
         HeadlessEnv {
             roots: paths::canonical_roots(roots),
             new_file_crlf: self.prefs.default_line_ending == storage::DefaultLineEnding::Crlf,
+            enabled: self.prefs.agent_enabled,
+            // 窗口里已经确认过（见 `agent_needs_confirmation`）
+            confirm: storage::AgentConfirmLevel::Relaxed,
         }
     }
 
     /// 没打开的文件：用无界面模式的磁盘实现，搜索时已打开的文档用内存内容
-    fn agent_disk(&self, tool: &str, args: &Value, client: Option<&str>, env: &HeadlessEnv, cx: &App) -> Result<Value, ToolError> {
+    fn agent_disk(
+        &self,
+        tool: &str,
+        args: &Value,
+        client: Option<&str>,
+        session: Option<u32>,
+        env: &HeadlessEnv,
+        cx: &App,
+    ) -> Result<Value, ToolError> {
         let overlay: Vec<(PathBuf, String)> = if tool == "search" { self.agent_open_texts(cx) } else { Vec::new() };
         let log_dir = activity::default_dir();
-        let ctx = Ctx { env, client, log_dir: log_dir.as_deref(), mode: "live", overlay: &overlay };
+        let ctx = Ctx { env, client, log_dir: log_dir.as_deref(), mode: "live", overlay: &overlay, session };
         headless::call(tool, args, &ctx)
     }
 
@@ -268,6 +469,12 @@ impl MarkdownWorkspace {
                 "The user is typing with an input method or editing a whiteboard in this document. Retry in a few seconds.",
             ));
         }
+        if self.prefs.agent_strict_unsaved && self.tab_doc(ix).dirty {
+            return Err(ToolError::new(
+                "unsaved_conflict",
+                "The document has unsaved changes in Plume, and Plume is set to refuse AI edits to documents with unsaved changes. Ask the user to save or discard their changes, then retry.",
+            ));
+        }
         if active && self.mode != EditorViewMode::Wysiwyg {
             return self.agent_edit_source(tool, a, window, cx);
         }
@@ -335,6 +542,12 @@ impl MarkdownWorkspace {
                 "The edit was applied in the editor but could not be saved; the file on disk still has the old content."
             });
         }
+        self.agent.last_edit = Some(EditTrace {
+            tab_id,
+            revision: self.tab_doc(ix).revision,
+            blocks: changed.iter().copied().collect(),
+            source_mode: false,
+        });
         self.agent.flash = Some(AgentFlash { tab_id, blocks: changed, started: Instant::now(), reduced_motion: cx.reduce_motion() });
         window.refresh();
         Ok(out)
@@ -400,6 +613,12 @@ impl MarkdownWorkspace {
         if !saved {
             out["note"] = json!("The document has unsaved changes in Plume, so the edit was applied in the editor but not saved. The file on disk still has the old content.");
         }
+        self.agent.last_edit = Some(EditTrace {
+            tab_id: self.tabs[self.active_tab].id,
+            revision: 0,
+            blocks: Vec::new(),
+            source_mode: true,
+        });
         Ok(out)
     }
 
@@ -497,12 +716,28 @@ impl MarkdownWorkspace {
     }
 
     /// 顶栏状态胶囊：记下这次操作，10 秒后收成小圆点，再过一阵消失
-    fn note_agent_activity(&mut self, client: Option<&str>, tool: &str, path: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    fn note_agent_activity(
+        &mut self,
+        client: Option<&str>,
+        tool: &str,
+        path: Option<&str>,
+        progress: Option<&headless::Progress>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let client = friendly_client_name(client);
+        let previous = self.agent.activity.take();
+        // 进度跟着同一个客户端的后续操作一起显示，直到报了“完成”
+        let progress = match progress {
+            Some(p) => Some(ProgressNote { message: p.message.clone(), step: p.step, total: p.total, done: p.done }),
+            None => previous.filter(|a| a.client == client).and_then(|a| a.progress).filter(|p| !p.done),
+        };
         let file = path.and_then(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned());
         self.agent.activity = Some(AgentActivity {
-            client: friendly_client_name(client),
+            client,
             writing: tools::is_write(tool),
-            file,
+            file: if tool == "report_progress" { None } else { file },
+            progress,
             at: Instant::now(),
         });
         self.agent.pill_epoch = self.agent.pill_epoch.wrapping_add(1);

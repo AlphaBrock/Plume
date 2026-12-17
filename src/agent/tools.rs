@@ -314,6 +314,24 @@ pub(crate) fn definitions() -> Value {
             true,
         ),
         tool(
+            "report_progress",
+            "Report progress",
+            "Tell the user what you are doing: show a short status in Plume's title bar and AI activity \
+             panel. Call it with your plan before work spanning several files or steps, then after each \
+             step. It does not change any document.",
+            object(
+                json!({
+                    "message": { "type": "string", "description": "What you are doing now, in one short sentence" },
+                    "step": { "type": "integer", "minimum": 1, "description": "Current step number, if the work has steps" },
+                    "total": { "type": "integer", "minimum": 1, "description": "Total number of steps" },
+                    "done": { "type": "boolean", "description": "true when the whole task is finished" }
+                }),
+                &["message"],
+            ),
+            true,
+            false,
+        ),
+        tool(
             "open_doc",
             "Open a document in Plume",
             "Show a document to the user in Plume, optionally scrolled to a block. Starts Plume if it is \

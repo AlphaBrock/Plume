@@ -21,6 +21,8 @@ pub(crate) const PROTOCOL: u64 = 1;
 pub(crate) const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// 路由用的内部工具
 pub(crate) const STATUS_TOOL: &str = "__status";
+/// 管道服务端内部用：一个桥接连接断开了
+pub(crate) const SESSION_END_TOOL: &str = "__session_end";
 
 /// 读一行；连接关闭返回 `Ok(None)`，超长报错
 pub(crate) fn read_message(reader: &mut impl BufRead) -> std::io::Result<Option<Value>> {
@@ -87,6 +89,7 @@ fn intern_code(code: &str) -> &'static str {
         "invalid_arguments", "not_found", "ambiguous", "outside_workspace", "unsupported_file", "stale_ref",
         "busy", "denied", "unsaved_conflict", "conflict", "already_exists", "too_large", "io_error",
         "unsupported_layout", "unknown_tool", "unavailable", "protocol_mismatch", "unsupported",
+        "needs_confirmation",
     ];
     KNOWN.iter().copied().find(|k| *k == code).unwrap_or("internal_error")
 }

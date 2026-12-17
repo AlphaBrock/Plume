@@ -15,7 +15,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn server_with(roots: Vec<PathBuf>) -> Server {
     let roots = crate::agent::paths::canonical_roots(roots);
     Server::new(
-        Box::new(move || crate::agent::headless::HeadlessEnv { roots: roots.clone(), new_file_crlf: false }),
+        Box::new(move || crate::agent::headless::HeadlessEnv::open(roots.clone(), false)),
         None,
     )
 }
@@ -108,7 +108,7 @@ fn tools_list_describes_every_tool() {
         names,
         [
             "get_context", "list_files", "search", "read_doc", "create_doc", "edit_doc", "replace_text",
-            "append_doc", "rename_doc", "delete_doc", "open_doc"
+            "append_doc", "rename_doc", "delete_doc", "report_progress", "open_doc"
         ]
     );
     let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
@@ -270,4 +270,26 @@ fn canonical_roots_drop_missing_and_duplicate_folders() {
     ]);
     assert_eq!(roots.len(), 1);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_tool_is_denied_while_access_is_turned_off() {
+    let mut s = Server::new(
+        Box::new(|| crate::agent::headless::HeadlessEnv {
+            enabled: false,
+            ..crate::agent::headless::HeadlessEnv::open(vec![], false)
+        }),
+        None,
+    );
+    // 工具列表照样给，调用一律拒绝
+    let list = call(&mut s, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    assert!(!list["result"]["tools"].as_array().unwrap().is_empty());
+    let reply = call(
+        &mut s,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_context", "arguments": {}}}),
+    );
+    assert_eq!(reply["result"]["isError"], true);
+    let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["code"], "denied");
+    assert!(body["message"].as_str().unwrap().contains("Allow AI tools to connect"));
 }

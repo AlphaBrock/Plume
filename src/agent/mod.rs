@@ -13,6 +13,7 @@ pub(crate) mod headless;
 pub mod host;
 mod live;
 pub(crate) mod paths;
+pub(crate) mod setup;
 pub(crate) mod pipe;
 mod protocol;
 pub(crate) mod tools;

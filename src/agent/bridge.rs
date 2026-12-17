@@ -17,6 +17,8 @@ fn headless_env() -> HeadlessEnv {
     HeadlessEnv {
         roots: paths::canonical_roots(prefs.workspaces.iter()),
         new_file_crlf: prefs.default_line_ending == storage::DefaultLineEnding::Crlf,
+        enabled: prefs.agent_enabled,
+        confirm: prefs.agent_confirm,
     }
 }
 

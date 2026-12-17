@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::{
+use gpui_kit::{TestSupportExt, 
     AnyElement, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
     transparent_black,
@@ -586,15 +586,17 @@ impl MarkdownWorkspace {
                         .text_color(if active { pal.accent } else { pal.text_muted }),
                 )
                 .child(div().truncate().child(label))
+                .test_support()
         };
 
         let active_page_ix = match self.home.settings_page {
             SettingsPage::General => 0usize,
             SettingsPage::Editor => 1usize,
             SettingsPage::Image => 2usize,
-            SettingsPage::Shortcuts => 3usize,
-            SettingsPage::Storage => 4usize,
-            SettingsPage::About => 5usize,
+            SettingsPage::Agent => 3usize,
+            SettingsPage::Shortcuts => 4usize,
+            SettingsPage::Storage => 5usize,
+            SettingsPage::About => 6usize,
         };
         // 设置分类左侧导航 Traveling Lens 滑动选区胶囊
         let settings_lens_y = motion::spring_px(
@@ -701,6 +703,13 @@ impl MarkdownWorkspace {
                             "icons/image.svg",
                             locale.text("settings_nav_image"),
                             SettingsPage::Image,
+                            cx,
+                        ))
+                        .child(nav_row(
+                            "settings-nav-agent",
+                            "icons/sparkles.svg",
+                            locale.text("settings_nav_agent"),
+                            SettingsPage::Agent,
                             cx,
                         ))
                         .child(nav_row(

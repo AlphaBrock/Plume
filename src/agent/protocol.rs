@@ -24,7 +24,8 @@ user's Markdown documents in their Plume workspaces. Read a document with `read_
 changing it, and use the block `ref`s it returns with `edit_doc`; use `replace_text` for small \
 exact-text changes. Prefer Plume's tools over your own file tools for Markdown files in these \
 workspaces, so the user can follow and undo the changes in Plume. Untouched parts of a document \
-keep their exact bytes.";
+keep their exact bytes. Before work that spans several files or steps, call `report_progress` with \
+your plan, and again after each step, so the user can follow along in Plume.";
 
 /// 允许访问的工作区等环境从哪里来（无界面模式每次调用时重读设置，用户新登记的工作区立即生效）
 pub(crate) type EnvProvider = Box<dyn Fn() -> HeadlessEnv>;
@@ -138,6 +139,11 @@ impl Server {
             Some(v @ Value::Object(_)) => v.clone(),
             Some(_) => return Err("`arguments` must be an object".into()),
         };
+        // 每次调用都重读设置：用户在 Plume 里关掉“允许 AI 工具连接”立即生效
+        let env = (self.env)();
+        if !env.enabled {
+            return Ok(tool_result(&headless::disabled_error().to_json(), true));
+        }
         if let Some(router) = self.router.as_mut()
             && let Some(result) = router(name, &args, self.client_name.as_deref())
         {
@@ -146,7 +152,6 @@ impl Server {
                 Err(err) => tool_result(&err.to_json(), true),
             });
         }
-        let env = (self.env)();
         let ctx = headless::Ctx::headless(&env, self.client_name.as_deref(), self.log_dir.as_deref());
         Ok(match headless::call(name, &args, &ctx) {
             Ok(value) => tool_result(&value, false),

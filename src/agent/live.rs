@@ -176,7 +176,7 @@ fn connect(inst: &Instance, client: Option<&str>) -> Result<Conn, ConnectError> 
     let mut reader = BufReader::new(file);
     pipe::write_message(
         &mut writer,
-        &json!({ "type": "hello", "token": inst.token, "protocol": PROTOCOL, "client": client }),
+        &json!({ "type": "hello", "token": inst.token, "protocol": PROTOCOL, "client": client, "session": std::process::id() }),
     )
     .map_err(|_| ConnectError::Other)?;
     match pipe::read_message(&mut reader) {

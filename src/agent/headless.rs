@@ -16,7 +16,7 @@ use super::paths;
 use super::tools::{self, Args, MAX_BLOCKS, MAX_LIST_FILES, MAX_SEARCH_LINES, ToolError, block_kind, block_ref};
 use crate::markdown::richtext::{RichBlock, RichDoc};
 use crate::search::{Matcher, SearchOptions, collect_markdown_files, search_text};
-use crate::storage::fileio;
+use crate::storage::{AgentConfirmLevel, fileio};
 
 /// 默认按 Markdown 全文返回的最大字节数；更大的文档不指定 `view` 时先给大纲
 const DEFAULT_MARKDOWN_LIMIT: usize = 256 * 1024;
@@ -35,6 +35,26 @@ pub(crate) struct HeadlessEnv {
     pub(crate) roots: Vec<PathBuf>,
     /// 新建文件用 CRLF（设置里“新建文件的默认换行符”）
     pub(crate) new_file_crlf: bool,
+    /// 设置里允许 AI 工具连接（默认关闭）
+    pub(crate) enabled: bool,
+    /// 哪些操作要先在 Plume 里确认；无界面模式没法确认，要确认的操作直接拒绝
+    pub(crate) confirm: AgentConfirmLevel,
+}
+
+impl HeadlessEnv {
+    /// 测试用：允许连接、不用确认
+    #[cfg(test)]
+    pub(crate) fn open(roots: Vec<PathBuf>, new_file_crlf: bool) -> Self {
+        Self { roots, new_file_crlf, enabled: true, confirm: AgentConfirmLevel::Relaxed }
+    }
+}
+
+/// 设置里没允许 AI 工具连接时，每个工具都返回这个错误
+pub(crate) fn disabled_error() -> ToolError {
+    ToolError::new(
+        "denied",
+        "AI tool access is turned off in Plume. Ask the user to turn on Settings → AI Tools → \"Allow AI tools to connect\" in Plume (it is off by default), then retry.",
+    )
 }
 
 pub(crate) struct Ctx<'a> {
@@ -47,11 +67,13 @@ pub(crate) struct Ctx<'a> {
     pub(crate) mode: &'static str,
     /// 已打开文档的内存内容（搜索时代替磁盘内容）
     pub(crate) overlay: &'a [(PathBuf, String)],
+    /// 会话编号（桥接进程的 pid），活动页按它分组
+    pub(crate) session: Option<u32>,
 }
 
 impl<'a> Ctx<'a> {
     pub(crate) fn headless(env: &'a HeadlessEnv, client: Option<&'a str>, log_dir: Option<&'a Path>) -> Self {
-        Self { env, client, log_dir, mode: "headless", overlay: &[] }
+        Self { env, client, log_dir, mode: "headless", overlay: &[], session: Some(std::process::id()) }
     }
 }
 
@@ -60,8 +82,23 @@ pub(crate) fn call(name: &str, args: &Value, ctx: &Ctx) -> Result<Value, ToolErr
     let empty = serde_json::Map::new();
     let args = Args(args.as_object().unwrap_or(&empty));
     let env = ctx.env;
+    if !env.enabled {
+        return Err(disabled_error());
+    }
+    // 要确认的操作只能在 Plume 窗口里确认；窗口转来的（mode 为 live）已经确认过
+    if ctx.mode == "headless" && env.confirm.requires(name) {
+        let result = Err(ToolError::new(
+            "needs_confirmation",
+            "Plume's settings require the user to confirm this operation in the Plume window, but Plume is not running. Ask the user to open Plume, then retry; they will be asked to allow it there.",
+        ));
+        if let Some(dir) = ctx.log_dir {
+            activity::append(dir, &log_entry(ctx.mode, ctx.session, name, ctx.client, &args, &result));
+        }
+        return result;
+    }
     let result = match name {
         "get_context" => Ok(get_context(env)),
+        "report_progress" => report_progress(&args),
         "list_files" => list_files(&args, env),
         "search" => search(&args, env, ctx.overlay),
         "read_doc" => read_doc(&args, env),
@@ -84,23 +121,68 @@ pub(crate) fn call(name: &str, args: &Value, ctx: &Ctx) -> Result<Value, ToolErr
     if tools::is_write(name)
         && let Some(dir) = ctx.log_dir
     {
-        activity::append(dir, &log_entry(ctx.mode, name, ctx.client, &args, &result));
+        activity::append(dir, &log_entry(ctx.mode, ctx.session, name, ctx.client, &args, &result));
     }
     result
 }
 
+/// 进度上报的参数（窗口侧显示在顶栏胶囊和活动页）
+pub(crate) struct Progress {
+    pub(crate) message: String,
+    pub(crate) step: Option<usize>,
+    pub(crate) total: Option<usize>,
+    pub(crate) done: bool,
+}
+
+pub(crate) fn progress_args(args: &Args) -> Result<Progress, ToolError> {
+    let message = args.str("message")?.trim();
+    if message.is_empty() {
+        return Err(ToolError::invalid("`message` must not be empty"));
+    }
+    Ok(Progress {
+        message: truncate_chars(message, 200),
+        step: args.opt_usize("step")?,
+        total: args.opt_usize("total")?,
+        done: args.opt_bool("done")?.unwrap_or(false),
+    })
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+/// 没有窗口时进度无处显示：参数照样检查，告诉 AI 不用再报
+fn report_progress(args: &Args) -> Result<Value, ToolError> {
+    progress_args(args)?;
+    Ok(json!({
+        "shown": false,
+        "note": "The Plume window is not running, so progress is not shown. You can skip further progress reports.",
+    }))
+}
+
 /// 一条写操作的活动日志
-pub(crate) fn log_entry(mode: &str, tool: &str, client: Option<&str>, args: &Args, result: &Result<Value, ToolError>) -> Value {
+pub(crate) fn log_entry(
+    mode: &str,
+    session: Option<u32>,
+    tool: &str,
+    client: Option<&str>,
+    args: &Args,
+    result: &Result<Value, ToolError>,
+) -> Value {
     let mut entry = json!({
         "ts": activity::now_ms(),
         "mode": mode,
+        "session": session,
         "client": client,
         "tool": tool,
     });
     match result {
         Ok(out) => {
             entry["ok"] = json!(true);
-            for key in ["path", "new_path", "changed_count", "removed_count"] {
+            for key in ["path", "new_path", "changed_count", "removed_count", "replaced", "saved"] {
                 if let Some(v) = out.get(key) {
                     entry[key] = v.clone();
                 }

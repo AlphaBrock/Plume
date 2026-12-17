@@ -29,13 +29,29 @@ impl MarkdownWorkspace {
             return None;
         }
         let locale = Self::locale(cx);
-        let mut label = if activity.writing {
+        let progress = activity.progress.as_ref();
+        let mut label = if progress.is_some_and(|p| p.done) {
+            locale.format("agent_pill_done", "client", &activity.client)
+        } else if activity.writing {
             locale.format("agent_pill_writing", "client", &activity.client)
         } else {
             locale.format("agent_pill_reading", "client", &activity.client)
         };
         if let Some(file) = &activity.file {
             label = format!("{label} · {file}");
+        }
+        // AI 报的进度：“第 2/5 步”和当前在做的事
+        if let Some(p) = progress {
+            if let Some(step) = p.step {
+                let steps = match p.total {
+                    Some(total) => locale.text("agent_pill_step_of").replace("{step}", &step.to_string()).replace("{total}", &total.to_string()),
+                    None => locale.format("agent_pill_step", "step", &step),
+                };
+                label = format!("{label} · {steps}");
+            }
+            if activity.file.is_none() {
+                label = format!("{label} · {}", p.message);
+            }
         }
         let dot = div().size(px(7.)).flex_shrink_0().rounded_full().bg(pal.accent);
         let pill = if activity.expanded_at(now) {
@@ -56,9 +72,15 @@ impl MarkdownWorkspace {
         } else {
             h_flex().id("agent-pill").items_center().justify_center().size(px(24.)).child(dot)
         };
-        let tip = format!("{label}\n{}", locale.text("agent_pill_tip"));
+        let mut tip = label.clone();
+        if let Some(p) = progress.filter(|_| activity.file.is_some()) {
+            tip = format!("{tip}\n{}", p.message);
+        }
+        let tip = format!("{tip}\n{}", locale.text("agent_pill_tip"));
         Some(
-            pill.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            pill.cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.open_agent_panel(cx)))
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                 .test_support()
                 .into_any_element(),
         )

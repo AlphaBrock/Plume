@@ -275,6 +275,26 @@ pub fn local_minute_stamp() -> String {
     )
 }
 
+/// Unix 毫秒换成本地时间，格式同 [`local_minute_stamp`]；换算失败时返回空串
+pub fn local_minute_stamp_at(unix_ms: u64) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // FILETIME 从 1601-01-01 起，单位 100 纳秒
+    let ticks = unix_ms.saturating_mul(10_000).saturating_add(116_444_736_000_000_000);
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let ok = unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).is_ok() && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok()
+    };
+    if !ok {
+        return String::new();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+    )
+}
+
 pub fn system_locale() -> crate::ui::i18n::Locale {
     let mut buf = [0u16; 85];
     let len = unsafe { GetUserDefaultLocaleName(&mut buf) };

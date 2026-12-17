@@ -22,6 +22,8 @@ pub(super) enum SidebarTab {
     Files,
     /// 跨工作区全文搜索与替换（Ctrl+Shift+F）
     Search,
+    /// AI 工具做过的操作（允许 AI 工具连接时才显示）
+    Agent,
 }
 
 impl SidebarTab {
@@ -31,6 +33,7 @@ impl SidebarTab {
             Self::Outline => 0,
             Self::Files => 1,
             Self::Search => 2,
+            Self::Agent => 3,
         }
     }
 }
@@ -53,6 +56,8 @@ pub(super) enum SettingsPage {
     General,
     Editor,
     Image,
+    /// AI 工具接入（MCP）
+    Agent,
     Shortcuts,
     Storage,
     About,

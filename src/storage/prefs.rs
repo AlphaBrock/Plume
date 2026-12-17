@@ -119,6 +119,35 @@ pub enum DefaultLineEnding {
     Crlf,
 }
 
+/// AI 工具接入：哪些操作要先在 Plume 里确认（设计文档 7.4）
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentConfirmLevel {
+    /// 都不用确认
+    Relaxed,
+    /// 删除要确认
+    #[default]
+    Standard,
+    /// 重命名和删除要确认
+    Cautious,
+    /// 所有写操作都要确认
+    Always,
+}
+
+impl AgentConfirmLevel {
+    pub const ALL: [Self; 4] = [Self::Relaxed, Self::Standard, Self::Cautious, Self::Always];
+
+    /// 这个工具在这一级别下要不要先确认
+    pub fn requires(self, tool: &str) -> bool {
+        match tool {
+            "delete_doc" => self != Self::Relaxed,
+            "rename_doc" => matches!(self, Self::Cautious | Self::Always),
+            "create_doc" | "edit_doc" | "replace_text" | "append_doc" => self == Self::Always,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspacePrefs {
@@ -187,6 +216,14 @@ pub struct WorkspacePrefs {
     /// 上次打开着的标签（文件路径）和当前标签下标，下次启动恢复
     pub open_tabs: Vec<String>,
     pub active_tab: usize,
+    /// 允许 AI 工具通过 MCP 连接（默认关闭，设计文档 9.3）
+    pub agent_enabled: bool,
+    /// 哪些 AI 操作要先在 Plume 里确认
+    pub agent_confirm: AgentConfirmLevel,
+    /// 严格模式：文档有未保存的修改时拒绝 AI 修改它（默认只改编辑器里的内容、不保存）
+    pub agent_strict_unsaved: bool,
+    /// 上次看 AI 活动页的时间（Unix 毫秒），用来提示“离线期间 AI 改了几个文件”
+    pub agent_seen_ms: u64,
     /// 这份设置上次与磁盘同步（读入或写出）时的内容，保存时据此只写自己改过的项，见 [`save_prefs`]
     #[serde(skip)]
     synced: SyncedSnapshot,
@@ -254,6 +291,10 @@ impl Default for WorkspacePrefs {
             home_sort_desc: true,
             open_tabs: Vec::new(),
             active_tab: 0,
+            agent_enabled: false,
+            agent_confirm: AgentConfirmLevel::Standard,
+            agent_strict_unsaved: false,
+            agent_seen_ms: 0,
             synced: SyncedSnapshot::default(),
         }
     }

@@ -76,7 +76,8 @@ impl MarkdownWorkspace {
                 let tab = match *ix {
                     0 => SidebarTab::Outline,
                     1 => SidebarTab::Files,
-                    _ => SidebarTab::Search,
+                    2 => SidebarTab::Search,
+                    _ => SidebarTab::Agent,
                 };
                 if this.switch_sidebar_tab(tab) {
                     match tab {
@@ -86,19 +87,23 @@ impl MarkdownWorkspace {
                             // 切回来时文件可能已经变了，重新搜一遍
                             this.run_global_search(cx);
                         }
-                        SidebarTab::Outline => {}
+                        SidebarTab::Outline | SidebarTab::Agent => {}
                     }
                     cx.notify();
                 }
             }))
             .child(Tab::new().flex_1().label(locale.text("sidebar_outline")))
             .child(Tab::new().flex_1().label(locale.text("sidebar_files")))
-            .child(Tab::new().flex_1().label(locale.text("sidebar_search")));
+            .child(Tab::new().flex_1().label(locale.text("sidebar_search")))
+            // AI 活动页只在允许 AI 工具连接时出现
+            .when(self.prefs.agent_enabled, |bar| bar.child(Tab::new().flex_1().label(locale.text("sidebar_agent"))));
 
         let body: AnyElement = match self.sidebar_tab {
             SidebarTab::Outline => self.render_outline_list(pal, window, cx).into_any_element(),
             SidebarTab::Files => self.render_file_tree(pal, cx).into_any_element(),
             SidebarTab::Search => self.render_global_search(pal, window, cx).into_any_element(),
+            SidebarTab::Agent if self.prefs.agent_enabled => self.render_agent_panel(pal, cx),
+            SidebarTab::Agent => self.render_outline_list(pal, window, cx).into_any_element(),
         };
 
         v_flex()

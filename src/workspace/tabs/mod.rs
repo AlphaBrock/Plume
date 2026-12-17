@@ -1421,6 +1421,7 @@ impl MarkdownWorkspace {
             SettingsPage::General => "general",
             SettingsPage::Editor => "editor",
             SettingsPage::Image => "image",
+            SettingsPage::Agent => "agent",
             SettingsPage::Shortcuts => "shortcuts",
             SettingsPage::Storage => "storage",
             SettingsPage::About => "about",
@@ -1539,6 +1540,7 @@ impl MarkdownWorkspace {
         self.home.settings_page = match snap.settings_page.as_str() {
             "editor" => SettingsPage::Editor,
             "image" => SettingsPage::Image,
+            "agent" => SettingsPage::Agent,
             "shortcuts" => SettingsPage::Shortcuts,
             "storage" => SettingsPage::Storage,
             "about" => SettingsPage::About,

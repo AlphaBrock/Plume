@@ -29,6 +29,7 @@ use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{SettingsPage, action_button, lucide_icon};
 
 mod about;
+mod agent;
 mod image;
 
 fn section_icon_path(title: &str) -> &'static str {
@@ -220,6 +221,7 @@ impl MarkdownWorkspace {
             SettingsPage::General => locale.text("settings_nav_general"),
             SettingsPage::Editor => locale.text("settings_nav_editor"),
             SettingsPage::Image => locale.text("settings_nav_image"),
+            SettingsPage::Agent => locale.text("settings_nav_agent"),
             SettingsPage::Shortcuts => locale.text("menu_shortcuts"),
             SettingsPage::Storage => locale.text("settings_nav_storage"),
             SettingsPage::About => locale.text("settings_nav_about"),
@@ -231,6 +233,7 @@ impl MarkdownWorkspace {
             }
             SettingsPage::Editor => self.render_settings_editor(pal, locale, card_shadow, cx),
             SettingsPage::Image => self.render_settings_image(pal, locale, card_shadow, cx),
+            SettingsPage::Agent => self.render_settings_agent(pal, locale, card_shadow, cx),
             SettingsPage::Shortcuts => self.render_settings_shortcuts(pal, locale, card_shadow, cx),
             SettingsPage::Storage => self.render_settings_storage(pal, locale, card_shadow, cx),
             SettingsPage::About => self.render_settings_about(pal, locale, card_shadow, cx),

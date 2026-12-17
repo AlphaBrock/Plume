@@ -13,7 +13,7 @@ impl Ws {
         let root = base.join("ws");
         fs::create_dir_all(root.join("notes")).unwrap();
         fs::create_dir_all(root.join(".git")).unwrap();
-        let env = HeadlessEnv { roots: paths::canonical_roots([&root]), new_file_crlf: true };
+        let env = HeadlessEnv::open(paths::canonical_roots([&root]), true);
         Self { root, env, log: base.join("log") }
     }
 
@@ -94,7 +94,7 @@ fn new_paths_stay_inside_the_workspace() {
     assert_eq!(reject(outside.to_str().unwrap()), "outside_workspace");
     assert!(!outside.exists());
     // 不在工作区里登记就什么都不能写
-    let none = HeadlessEnv { roots: vec![], new_file_crlf: false };
+    let none = HeadlessEnv::open(vec![], false);
     let ctx = Ctx::headless(&none, None, None);
     assert_eq!(call("create_doc", &json!({"path": "a.md", "markdown": "x"}), &ctx).unwrap_err().code, "outside_workspace");
 }
@@ -264,4 +264,39 @@ fn glob_translation() {
     assert!(m("A/{x,y}.MD", "a/y.md"));
     assert!(!m("a/?.md", "a/xy.md"));
     assert!(glob_regex("{a,b").is_err());
+}
+
+#[test]
+fn operations_needing_confirmation_are_refused_without_a_window() {
+    let mut ws = Ws::new("confirm");
+    fs::write(ws.root.join("notes/a.md"), "# A\n").unwrap();
+    ws.env.confirm = AgentConfirmLevel::Standard;
+    let err = ws.call("delete_doc", json!({"path": "notes/a.md"})).unwrap_err();
+    assert_eq!(err.code, "needs_confirmation");
+    assert!(ws.root.join("notes/a.md").exists());
+    // 不需要确认的照常执行
+    assert!(ws.call("append_doc", json!({"path": "notes/a.md", "markdown": "x"})).is_ok());
+    ws.env.confirm = AgentConfirmLevel::Cautious;
+    assert_eq!(ws.call("rename_doc", json!({"path": "notes/a.md", "new_path": "notes/b.md"})).unwrap_err().code, "needs_confirmation");
+    let log = ws.log_lines();
+    assert_eq!(log[0]["code"], "needs_confirmation");
+    assert_eq!(log[0]["session"], std::process::id());
+}
+
+#[test]
+fn progress_without_a_window_is_accepted_but_not_shown() {
+    let ws = Ws::new("progress");
+    let out = ws.call("report_progress", json!({"message": "Step one", "step": 1, "total": 3})).unwrap();
+    assert_eq!(out["shown"], false);
+    assert_eq!(ws.call("report_progress", json!({"message": "  "})).unwrap_err().code, "invalid_arguments");
+    assert!(ws.log_lines().is_empty(), "progress is not a write");
+}
+
+#[test]
+fn confirm_levels() {
+    use AgentConfirmLevel::*;
+    assert!(!Relaxed.requires("delete_doc"));
+    assert!(Standard.requires("delete_doc") && !Standard.requires("rename_doc"));
+    assert!(Cautious.requires("rename_doc") && !Cautious.requires("edit_doc"));
+    assert!(Always.requires("create_doc") && Always.requires("append_doc") && !Always.requires("read_doc"));
 }

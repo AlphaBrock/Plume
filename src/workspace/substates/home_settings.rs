@@ -19,9 +19,10 @@ fn settings_page_order(page: SettingsPage) -> usize {
         SettingsPage::General => 0,
         SettingsPage::Editor => 1,
         SettingsPage::Image => 2,
-        SettingsPage::Shortcuts => 3,
-        SettingsPage::Storage => 4,
-        SettingsPage::About => 5,
+        SettingsPage::Agent => 3,
+        SettingsPage::Shortcuts => 4,
+        SettingsPage::Storage => 5,
+        SettingsPage::About => 6,
     }
 }
 
