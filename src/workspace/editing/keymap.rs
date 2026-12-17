@@ -464,6 +464,12 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
+                // 在整个工作区里搜索（Ctrl+Shift+F）
+                "f" if shift && !alt && !self.show_home => {
+                    self.open_global_search(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 // 聚焦侧边栏文件树（Ctrl+Shift+E）
                 "e" if shift && !alt && !self.show_home => {
                     self.focus_file_tree(window, cx);

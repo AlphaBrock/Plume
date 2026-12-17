@@ -71,31 +71,34 @@ impl MarkdownWorkspace {
         let tabs = TabBar::new("sidebar-tabs")
             .segmented()
             .w_full()
-            .selected_index(match self.sidebar_tab {
-                SidebarTab::Outline => 0,
-                SidebarTab::Files => 1,
-            })
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                let tab = if *ix == 0 {
-                    SidebarTab::Outline
-                } else {
-                    SidebarTab::Files
+            .selected_index(self.sidebar_tab.index())
+            .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                let tab = match *ix {
+                    0 => SidebarTab::Outline,
+                    1 => SidebarTab::Files,
+                    _ => SidebarTab::Search,
                 };
-                if this.sidebar_tab != tab {
-                    this.sidebar_tab = tab;
-                    this.sidebar_tab_anim_epoch = this.sidebar_tab_anim_epoch.wrapping_add(1);
-                    if tab == SidebarTab::Files {
-                        this.ensure_sidebar_tree_for_active_doc(cx);
+                if this.switch_sidebar_tab(tab) {
+                    match tab {
+                        SidebarTab::Files => this.ensure_sidebar_tree_for_active_doc(cx),
+                        SidebarTab::Search => {
+                            this.global_search_input.update(cx, |s, cx| s.focus(window, cx));
+                            // 切回来时文件可能已经变了，重新搜一遍
+                            this.run_global_search(cx);
+                        }
+                        SidebarTab::Outline => {}
                     }
                     cx.notify();
                 }
             }))
             .child(Tab::new().flex_1().label(locale.text("sidebar_outline")))
-            .child(Tab::new().flex_1().label(locale.text("sidebar_files")));
+            .child(Tab::new().flex_1().label(locale.text("sidebar_files")))
+            .child(Tab::new().flex_1().label(locale.text("sidebar_search")));
 
         let body: AnyElement = match self.sidebar_tab {
             SidebarTab::Outline => self.render_outline_list(pal, window, cx).into_any_element(),
             SidebarTab::Files => self.render_file_tree(pal, cx).into_any_element(),
+            SidebarTab::Search => self.render_global_search(pal, window, cx).into_any_element(),
         };
 
         v_flex()
@@ -154,11 +157,7 @@ impl MarkdownWorkspace {
             .child(motion::animate_view_dir(
                 div().flex_1().min_h_0().w_full().flex().flex_col().child(body),
                 ("sidebar-tab-anim", self.sidebar_tab_anim_epoch),
-                if self.sidebar_tab == SidebarTab::Files {
-                    motion::ViewDirection::Left
-                } else {
-                    motion::ViewDirection::Right
-                },
+                self.sidebar_tab_anim_dir,
             ))
     }
 

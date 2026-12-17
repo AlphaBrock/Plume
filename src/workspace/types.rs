@@ -20,6 +20,19 @@ use crate::markdown::style::AlertKind;
 pub(super) enum SidebarTab {
     Outline,
     Files,
+    /// 跨工作区全文搜索与替换（Ctrl+Shift+F）
+    Search,
+}
+
+impl SidebarTab {
+    /// 在侧栏分段控件里从左到右的位置
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::Outline => 0,
+            Self::Files => 1,
+            Self::Search => 2,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -228,6 +228,7 @@ impl MarkdownWorkspace {
             if !from_tree {
                 self.ensure_sidebar_tree_for_active_doc(cx);
             }
+            self.consume_pending_search_jump(window, cx);
             return;
         }
         self.prefs.record_recent(&path.to_string_lossy());
@@ -244,6 +245,8 @@ impl MarkdownWorkspace {
             recovered_at.map(|time| locale.format("recovered_notice", "time", &time));
         storage::save_prefs(&self.prefs);
         self.mark_home_dirty_or_refresh(cx);
+        // 从侧栏「搜索」结果打开的：跳到命中处
+        self.consume_pending_search_jump(window, cx);
         cx.notify();
     }
 

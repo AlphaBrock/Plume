@@ -14,7 +14,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use crate::storage::sidebar::{is_ignored_entry_name, is_markdown_file, path_within};
 
 /// 过滤常见编辑器原子写入与下载器临时文件后缀。
-fn is_temp_file_name(name: &str) -> bool {
+pub(crate) fn is_temp_file_name(name: &str) -> bool {
     if name.ends_with('~') {
         return true;
     }

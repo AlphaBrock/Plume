@@ -886,6 +886,19 @@ fn search_keeps_leading_and_trailing_spaces_in_the_query() {
     assert!(doc.search("").is_empty());
 }
 
+#[test]
+fn whole_word_search_and_replace() {
+    let mut doc = RichDoc::from_markdown("cat concat Cat_x cats\n\n(cat) aaa aa\n", None);
+    assert_eq!(doc.search("cat").len(), 5);
+    let hits = doc.search_with("cat", true);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].byte_range, 0..3);
+    // 前一处不是整词时不吞掉后面的整词命中
+    assert_eq!(doc.search_with("aa", true).len(), 1);
+    assert_eq!(doc.replace_all_with("cat", "dog", true), 2);
+    assert_eq!(doc.to_markdown(), "dog concat Cat_x cats\n\n(dog) aaa aa\n");
+}
+
 
 /// 列表项里写 ```lang 回车：代码块挂到同层上一项下，保存再读回来结构不变
 #[test]

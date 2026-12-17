@@ -26,7 +26,8 @@ use crate::ui::{motion, theme};
 use crate::workspace::chrome::menu;
 use crate::workspace::{MarkdownWorkspace, recovered_doc};
 use crate::workspace::substates::{
-    DocViewCache, FindState, FootnoteHoverState, HomeSettingsState, MemoryLifecycleState,
+    DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HomeSettingsState,
+    MemoryLifecycleState,
     OverlayState, ReclaimTier, SourceModeState, ZoomState,
     source_beacon_line_decoration_provider,
 };
@@ -256,6 +257,12 @@ impl MarkdownWorkspace {
             cx.new(|cx| InputState::new(window, cx).placeholder(locale.text("find_placeholder")));
         let replace_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(locale.text("replace_placeholder")));
+        let global_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.text("global_search_placeholder"))
+        });
+        let global_replace_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.text("replace_placeholder"))
+        });
         let emoji_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.text("emoji_search_placeholder"))
         });
@@ -329,6 +336,26 @@ impl MarkdownWorkspace {
                     }
                 }
                 _ => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &global_search_input,
+            window,
+            |this, _state, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => this.schedule_global_search(cx),
+                InputEvent::PressEnter { .. } => this.run_global_search(cx),
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &global_replace_input,
+            window,
+            |this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) && this.global_search.confirm_replace {
+                    this.global_search.confirm_replace = false;
+                    cx.notify();
+                }
             },
         ));
 
@@ -939,6 +966,10 @@ impl MarkdownWorkspace {
             find: FindState::default(),
             find_input,
             replace_input,
+            global_search: GlobalSearchState::default(),
+            global_search_input,
+            global_replace_input,
+            global_search_scroll: UniformListScrollHandle::new(),
             emoji_search_input,
             zoom: ZoomState::default(),
             sidebar_tween: motion::Spring::new(sidebar_initial_w, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),
@@ -962,6 +993,7 @@ impl MarkdownWorkspace {
             editor_view_anim_epoch: 0,
             editor_view_anim_dir: motion::ViewDirection::Left,
             sidebar_tab_anim_epoch: 1,
+            sidebar_tab_anim_dir: motion::ViewDirection::Left,
             status_notice,
             pending_initial_open,
             last_recovery_hash: None,

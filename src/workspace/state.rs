@@ -58,6 +58,8 @@ impl MarkdownWorkspace {
             (&self.image_alt_input, "image_alt_placeholder"),
             (&self.find_input, "find_placeholder"),
             (&self.replace_input, "replace_placeholder"),
+            (&self.global_search_input, "global_search_placeholder"),
+            (&self.global_replace_input, "replace_placeholder"),
             (&self.emoji_search_input, "emoji_search_placeholder"),
             (&self.shortcuts_filter_input, "shortcuts_search_placeholder"),
             (&self.picgo_path_input, "settings_picgo_path_placeholder"),
@@ -357,6 +359,21 @@ impl MarkdownWorkspace {
         }
     }
 
+    /// 切换侧栏标签（大纲 / 文件 / 搜索），往右边的标签切时内容向左滑。已经是这个标签时返回 `false`。
+    pub(super) fn switch_sidebar_tab(&mut self, tab: SidebarTab) -> bool {
+        if self.sidebar_tab == tab {
+            return false;
+        }
+        self.sidebar_tab_anim_dir = if tab.index() > self.sidebar_tab.index() {
+            motion::ViewDirection::Left
+        } else {
+            motion::ViewDirection::Right
+        };
+        self.sidebar_tab = tab;
+        self.sidebar_tab_anim_epoch = self.sidebar_tab_anim_epoch.wrapping_add(1);
+        true
+    }
+
     pub(super) fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.prefs.sidebar_open == open {
             return;
@@ -389,10 +406,7 @@ impl MarkdownWorkspace {
         self.sync_workspace_watcher();
         if !self.show_home {
             self.set_sidebar_open(true, cx);
-            if self.sidebar_tab != SidebarTab::Files {
-                self.sidebar_tab = SidebarTab::Files;
-                self.sidebar_tab_anim_epoch = self.sidebar_tab_anim_epoch.wrapping_add(1);
-            }
+            self.switch_sidebar_tab(SidebarTab::Files);
         }
         storage::save_prefs(&self.prefs);
         self.refresh_home_data(cx);

@@ -232,10 +232,7 @@ impl MarkdownWorkspace {
     /// 打开侧栏文件树并将焦点移入目录树（`Ctrl+Shift+E`）。
     pub(in crate::workspace) fn focus_file_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_sidebar_open(true, cx);
-        if self.sidebar_tab != SidebarTab::Files {
-            self.sidebar_tab = SidebarTab::Files;
-            self.sidebar_tab_anim_epoch = self.sidebar_tab_anim_epoch.wrapping_add(1);
-        }
+        self.switch_sidebar_tab(SidebarTab::Files);
         if self.file_tree_state.read(cx).selected_item().is_none() {
             let active = self.doc.file_path.as_ref().and_then(|p| {
                 self.folder_root
@@ -296,10 +293,7 @@ impl MarkdownWorkspace {
             return;
         }
         self.set_sidebar_open(true, cx);
-        if self.sidebar_tab != SidebarTab::Files {
-            self.sidebar_tab = SidebarTab::Files;
-            self.sidebar_tab_anim_epoch = self.sidebar_tab_anim_epoch.wrapping_add(1);
-        }
+        self.switch_sidebar_tab(SidebarTab::Files);
         self.reveal_in_tree(path, cx);
         cx.notify();
     }

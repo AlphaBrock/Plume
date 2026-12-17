@@ -1,0 +1,165 @@
+use std::fs;
+
+use super::*;
+
+fn m(query: &str, case_sensitive: bool, whole_word: bool, regex: bool) -> Matcher {
+    Matcher::new(query, &SearchOptions { case_sensitive, whole_word, regex })
+        .unwrap()
+        .unwrap()
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("plume-search-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn empty_query_and_bad_regex() {
+    assert!(Matcher::new("", &SearchOptions::default()).unwrap().is_none());
+    assert!(Matcher::new("a(", &SearchOptions { regex: true, ..Default::default() }).is_err());
+    // 普通模式下正则符号按字面匹配
+    assert_eq!(m("a(", false, false, false).find_in_line("x a( y"), vec![2..4]);
+}
+
+#[test]
+fn case_sensitivity_including_unicode() {
+    assert_eq!(m("rust", false, false, false).find_in_line("Rust RUST rust").len(), 3);
+    assert_eq!(m("rust", true, false, false).find_in_line("Rust RUST rust"), vec![10..14]);
+    // 非 ASCII 大小写也按字符折叠，范围是原文的字节范围
+    assert_eq!(m("straße", false, false, false).find_in_line("STRASSE Straße"), vec![8..15]);
+    assert_eq!(m("émile", false, false, false).find_in_line("ÉMILE"), vec![0..6]);
+}
+
+#[test]
+fn whole_word_matches_find_panel_rules() {
+    let mm = m("cat", false, true, false);
+    assert_eq!(mm.find_in_line("cat concat cat_x cats (cat)"), vec![0..3, 23..26]);
+    // 前一处不是整词时不能吞掉紧挨着的整词命中
+    assert_eq!(m("aa", false, true, false).find_in_line("aaa aa"), vec![4..6]);
+    // 汉字也算单词字符
+    assert!(m("猫", false, true, false).find_in_line("小猫").is_empty());
+    assert_eq!(m("猫", false, true, false).find_in_line("猫 狗"), vec![0..3]);
+}
+
+#[test]
+fn regex_mode_and_empty_matches() {
+    let mm = m(r"v\d+", false, false, true);
+    assert_eq!(mm.find_in_line("v1 and V22"), vec![0..2, 7..10]);
+    // 空匹配不算命中，也不会死循环
+    assert!(m("x*", false, false, true).find_in_line("abc").is_empty());
+    assert_eq!(m("^#", false, false, true).find_in_line("# t"), vec![0..1]);
+}
+
+#[test]
+fn search_text_reports_lines_columns_and_crlf() {
+    let text = "\u{feff}# 标题\r\nfirst foo\r\n\r\n\tindent foo foo\r\n";
+    let lines = search_text(text, &m("foo", false, false, false), 100);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].line, 1);
+    assert_eq!((lines[0].byte_col, lines[0].char_col), (6, 6));
+    assert_eq!(lines[0].preview, "first foo");
+    assert_eq!(lines[0].ranges, vec![6..9]);
+    assert_eq!(lines[1].line, 3);
+    assert_eq!(lines[1].count, 2);
+    // 行首缩进不进预览，范围随之平移
+    assert_eq!(lines[1].preview, "indent foo foo");
+    assert_eq!(lines[1].ranges, vec![7..10, 11..14]);
+    // `$` 能在 CRLF 行尾生效
+    let lines = search_text(text, &m("foo$", false, false, true), 100);
+    assert_eq!(lines.iter().map(|l| l.line).collect::<Vec<_>>(), vec![1, 3]);
+}
+
+#[test]
+fn long_lines_are_trimmed_around_the_match() {
+    let line = format!("{}needle{}", "a".repeat(100), "b".repeat(300));
+    let lines = search_text(&line, &m("needle", false, false, false), 10);
+    let p = &lines[0].preview;
+    assert!(p.starts_with('…') && p.ends_with('…'));
+    let r = lines[0].ranges[0].clone();
+    assert_eq!(&p[r], "needle");
+    assert!(p.chars().count() <= PREVIEW_CHARS + 2);
+}
+
+#[test]
+fn search_text_respects_limit() {
+    let text = "x\nx\nx\nx\n";
+    assert_eq!(search_text(text, &m("x", false, false, false), 2).len(), 2);
+}
+
+#[test]
+fn replace_in_text_keeps_untouched_bytes() {
+    let text = "foo bar\r\nbaz\nfoo foo\r\n";
+    let (out, n) = replace_in_text(text, &m("foo", false, false, false), "qux");
+    assert_eq!(n, 3);
+    assert_eq!(out, "qux bar\r\nbaz\nqux qux\r\n");
+    // 没命中原样返回
+    let (same, n) = replace_in_text(text, &m("zzz", false, false, false), "q");
+    assert_eq!((same.as_str(), n), (text, 0));
+}
+
+#[test]
+fn regex_replacement_expands_groups_but_literal_does_not() {
+    let (out, n) = replace_in_text("v1.2 v3.4", &m(r"v(\d)\.(\d)", false, false, true), "$2.$1");
+    assert_eq!((out.as_str(), n), ("2.1 4.3", 2));
+    let (out, _) = replace_in_text("price", &m("price", false, false, false), "$1 each");
+    assert_eq!(out, "$1 each");
+}
+
+#[test]
+fn replace_in_file_preserves_bom_and_mixed_line_endings() {
+    let dir = temp_dir("replace");
+    let path = dir.join("doc.md");
+    let original = "\u{feff}alpha\r\nbeta alpha\nunchanged\r\n".as_bytes();
+    fs::write(&path, original).unwrap();
+    let n = replace_in_file(&path, &m("alpha", true, false, false), "omega").unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        "\u{feff}omega\r\nbeta omega\nunchanged\r\n".as_bytes()
+    );
+    // 没命中时不写盘
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(replace_in_file(&path, &m("nothing", true, false, false), "x").unwrap(), 0);
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_scan_ignores_hidden_build_dirs_and_uses_open_docs() {
+    let dir = temp_dir("scan");
+    fs::create_dir_all(dir.join("notes/sub")).unwrap();
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(dir.join("target")).unwrap();
+    fs::write(dir.join("a.md"), "hello world\n").unwrap();
+    fs::write(dir.join("notes/sub/b.markdown"), "nothing\nHello again\n").unwrap();
+    fs::write(dir.join("notes/image.png"), "hello").unwrap();
+    fs::write(dir.join(".git/c.md"), "hello").unwrap();
+    fs::write(dir.join("node_modules/pkg/readme.md"), "hello").unwrap();
+    fs::write(dir.join("target/d.md"), "hello").unwrap();
+    fs::write(dir.join("notes/draft.md.tmp"), "hello").unwrap();
+    fs::write(dir.join("gbk.md"), [0xd6, 0xd0, b'h', b'e', b'l', b'l', b'o']).unwrap();
+
+    let files = collect_markdown_files(&dir, &|| false);
+    let names: Vec<String> = files
+        .iter()
+        .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert_eq!(names, vec!["a.md", "gbk.md", "notes/sub/b.markdown"]);
+
+    // a.md 已打开且未保存：搜内存内容
+    let open = vec![OpenDocText { path: dir.join("a.md"), text: "unsaved hello\nhello\n".into() }];
+    let res = search_workspace(Some(&dir), &m("hello", false, false, false), &open, &|| false);
+    assert_eq!(res.files.len(), 2);
+    assert_eq!(res.files[0].path, dir.join("a.md"));
+    assert_eq!(res.files[0].lines.len(), 2);
+    assert_eq!(res.files[1].lines[0].line, 1);
+    assert_eq!(res.match_count(), 3);
+    assert!(!res.truncated);
+    // 取消后不再扫描
+    let res = search_workspace(Some(&dir), &m("hello", false, false, false), &[], &|| true);
+    assert!(res.files.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}

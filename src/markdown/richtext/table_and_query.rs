@@ -378,7 +378,14 @@ impl RichDoc {
     }
 
     /// 大小写不敏感查找。查询词原样使用（不去首尾空白），这样才能搜带首尾空格的内容。
+    #[cfg(test)]
     pub fn search(&self, query: &str) -> Vec<SearchHit> {
+        self.search_with(query, false)
+    }
+
+    /// 同 [`Self::search`]；`whole_word` 为真时只保留整词命中（前后紧挨着的字符都不是字母、数字或下划线，
+    /// 和源码编辑器 `SearchMatcher::set_whole_word` 的规则一致）。
+    pub fn search_with(&self, query: &str, whole_word: bool) -> Vec<SearchHit> {
         let q = query.to_lowercase();
         if q.is_empty() {
             return Vec::new();
@@ -394,6 +401,11 @@ impl RichDoc {
                 while let Some(rel) = lower[from..].find(&q) {
                     let start = from + rel;
                     let end = start + q.len();
+                    if whole_word && !is_whole_word_at(&text, start, end) {
+                        // 从下一个字符接着找，不吞掉后面紧挨着的整词命中
+                        from = start + lower[start..].chars().next().map_or(1, char::len_utf8);
+                        continue;
+                    }
                     if text.is_char_boundary(start) && text.is_char_boundary(end) {
                         hits.push(SearchHit {
                             block_index,
@@ -404,7 +416,7 @@ impl RichDoc {
                     }
                     from = end;
                 }
-            } else if lower.contains(&q) {
+            } else if !whole_word && lower.contains(&q) {
                 hits.push(SearchHit {
                     block_index,
                     leaf_key,
@@ -418,11 +430,17 @@ impl RichDoc {
 
     /// 替换查找栏高亮的那些匹配（看得见的文字，规则和 [`Self::search`] 一样），
     /// 不碰链接地址、图片路径和 Markdown 语法；替换后的文字沿用被替换文字的样式。整次替换算一步撤销。
+    #[cfg(test)]
     pub fn replace_all(&mut self, query: &str, replacement: &str) -> usize {
+        self.replace_all_with(query, replacement, false)
+    }
+
+    /// 同 [`Self::replace_all`]，`whole_word` 的含义见 [`Self::search_with`]。
+    pub fn replace_all_with(&mut self, query: &str, replacement: &str, whole_word: bool) -> usize {
         // 先收起光标处露出的符号，免得把露出的链接地址、语法符号也当成文字替换
         self.clear_reveal();
         let hits: Vec<SearchHit> = self
-            .search(query)
+            .search_with(query, whole_word)
             .into_iter()
             .filter(|hit| {
                 // 大小写转换会改变字节长度的文字无法精确定位，search 给的是整段范围，不替换
@@ -536,4 +554,12 @@ pub(super) fn move_span<T>(v: &mut Vec<T>, from: Range<usize>, to: usize) -> usi
     let at = if to > from.start { to - n } else { to };
     v.splice(at..at, moved);
     at
+}
+
+/// `start..end` 前后紧挨着的字符都不是单词字符（字母、数字、下划线）
+fn is_whole_word_at(text: &str, start: usize, end: usize) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let before = text.get(..start).and_then(|s| s.chars().next_back());
+    let after = text.get(end..).and_then(|s| s.chars().next());
+    !before.is_some_and(is_word) && !after.is_some_and(is_word)
 }

@@ -167,6 +167,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     &[&["Ctrl", "F"], &["Ctrl", "H"]],
                     "find replace search chazhao tihuan",
                 ),
+                ShortcutRow::key(
+                    locale.text("sc_global_search"),
+                    &[&["Ctrl", "Shift", "F"]],
+                    "search workspace all files global replace quanju sousuo",
+                ),
                 ShortcutRow::key(locale.text("sc_toggle_sidebar"), &[&["Ctrl", "\\"]], "sidebar cebeilan"),
                 ShortcutRow::key(
                     locale.text("sc_toggle_format_bar"),

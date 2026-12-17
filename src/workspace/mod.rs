@@ -24,7 +24,8 @@ mod types;
 use chrome::menu;
 use ops::{block_drag, table_ui};
 use substates::{
-    ANIMATION_DEFER_RETRY, DocViewCache, FindState, FootnoteHoverState, HomeSettingsState,
+    ANIMATION_DEFER_RETRY, DocViewCache, FindState, FootnoteHoverState, GlobalSearchState,
+    HomeSettingsState,
     MAX_ANIMATION_RETRIES, MemoryLifecycleState, OVERGROWN_GLYPH_ATLAS_BYTES, OverlayState,
     ReclaimTier, SourceModeState, ZoomState, jump_beacon_intensity,
 };
@@ -511,6 +512,11 @@ pub struct MarkdownWorkspace {
     find: FindState,
     find_input: Entity<InputState>,
     replace_input: Entity<InputState>,
+    /// 侧栏「搜索」页
+    global_search: GlobalSearchState,
+    global_search_input: Entity<InputState>,
+    global_replace_input: Entity<InputState>,
+    global_search_scroll: UniformListScrollHandle,
 
     /// 表情符号选择器的搜索框
     emoji_search_input: Entity<InputState>,
@@ -547,6 +553,8 @@ pub struct MarkdownWorkspace {
     editor_view_anim_epoch: u64,
     editor_view_anim_dir: motion::ViewDirection,
     sidebar_tab_anim_epoch: u64,
+    /// 侧栏标签切换动画的滑动方向（往右边的标签切时向左滑）
+    sidebar_tab_anim_dir: motion::ViewDirection,
 
     status_notice: Option<String>,
     /// 命令行直接打开的大文档：窗口先以空白标签出现，创建后交给后台解析再替换进来（见 `MarkdownWorkspace::new`）

@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Disableable, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Selectable, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::component::input::{Input, Position};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -105,7 +105,8 @@ impl MarkdownWorkspace {
                     ed.close_search(cx);
                 }
             });
-            self.find.set_hits(self.doc.search(&query));
+            self.find
+                .set_hits(self.doc.search_with(&query, self.find.whole_word));
         } else {
             // 查询词原样使用（不去首尾空白），才能搜带首尾空格的内容
             if query.is_empty() {
@@ -117,7 +118,9 @@ impl MarkdownWorkspace {
                 self.find.clear_hits();
                 return;
             }
+            let whole_word = self.find.whole_word;
             let (ranges, active_ix) = self.source_editor.update(cx, |ed, cx| {
+                ed.set_search_whole_word(whole_word, cx);
                 ed.set_search_query(&query, true, cx);
                 let session = ed.search_session();
                 (
@@ -194,12 +197,35 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
+    /// 用整篇新的 Markdown 换掉当前文档内容（记撤销、标为已修改）；源码模式下同步改写源码编辑器。
+    pub(in crate::workspace) fn replace_active_markdown(
+        &mut self,
+        markdown: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.doc.replace_from_markdown(&markdown);
+        self.doc.dirty = true;
+        if self.mode != EditorViewMode::Wysiwyg {
+            self.doc.bump_revision();
+            self.source.prev_len.set(markdown.len());
+            self.with_sync_suppressed(|this| {
+                this.source_editor
+                    .update(cx, |s, cx| s.set_value(markdown, window, cx));
+            });
+            self.source.synced_key = Some(self.doc_cache_key());
+            self.source.edited_since_sync = false;
+        }
+        self.clamp_cursor_after_doc_change();
+    }
+
     pub(in crate::workspace) fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
         let query = self.find_input.read(cx).value().to_string();
         let replacement = self.replace_input.read(cx).value().to_string();
+        let whole_word = self.find.whole_word;
         let count = if self.mode == EditorViewMode::Wysiwyg {
-            let n = self.doc.replace_all(&query, &replacement);
+            let n = self.doc.replace_all_with(&query, &replacement, whole_word);
             if n > 0 {
                 self.clamp_cursor_after_doc_change();
                 self.refresh_search(cx);
@@ -212,7 +238,7 @@ impl MarkdownWorkspace {
                 if ed.search_session().is_active() {
                     ed.search_session().matcher.matched_ranges().as_ref().clone()
                 } else {
-                    search_source_ranges(&raw, &query)
+                    search_source_ranges(&raw, &query, whole_word)
                 }
             };
             let n = ranges.len();
@@ -225,17 +251,7 @@ impl MarkdownWorkspace {
                     last = r.end;
                 }
                 replaced.push_str(&raw[last..]);
-                self.doc.replace_from_markdown(&replaced);
-                self.doc.dirty = true;
-                self.doc.bump_revision();
-                self.source.prev_len.set(replaced.len());
-                self.with_sync_suppressed(|this| {
-                    this.source_editor
-                        .update(cx, |s, cx| s.set_value(replaced, window, cx));
-                });
-                self.source.synced_key = Some(self.doc_cache_key());
-                self.source.edited_since_sync = false;
-                self.clamp_cursor_after_doc_change();
+                self.replace_active_markdown(replaced, window, cx);
                 self.refresh_search(cx);
             }
             n
@@ -334,15 +350,37 @@ impl MarkdownWorkspace {
                                     .appearance(false)
                                     .bordered(false)
                                     .suffix(
-                                        div()
-                                            .px(px(6.))
-                                            .text_xs()
-                                            .text_color(if has_hits {
-                                                pal.text
-                                            } else {
-                                                pal.text_dimmed
-                                            })
-                                            .child(count_text),
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .px(px(6.))
+                                                    .text_xs()
+                                                    .text_color(if has_hits {
+                                                        pal.text
+                                                    } else {
+                                                        pal.text_dimmed
+                                                    })
+                                                    .child(count_text),
+                                            )
+                                            .child(
+                                                Button::new("btn-find-whole-word")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .compact()
+                                                    .icon(lucide_icon("icons/whole-word.svg"))
+                                                    .selected(self.find.whole_word)
+                                                    .tooltip(locale.text("find_whole_word"))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.find.whole_word = !this.find.whole_word;
+                                                        this.refresh_search(cx);
+                                                        if !this.find.hits.is_empty() {
+                                                            this.jump_to_current_hit(window, cx);
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            ),
                                     ),
                             ),
                     ),
@@ -449,7 +487,7 @@ impl MarkdownWorkspace {
 }
 
 /// 源码模式大小写不敏感查找：按字符折叠并保留原文精确 UTF-8 字节范围，兼容 `İ` / `ẞ` 等变长大小写字符。
-fn search_source_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+fn search_source_ranges(text: &str, query: &str, whole_word: bool) -> Vec<Range<usize>> {
     let q = query.to_lowercase();
     if q.is_empty() {
         return Vec::new();
@@ -476,7 +514,13 @@ fn search_source_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
         ) {
             let orig_start = map[si].1;
             let orig_end = map[ei].1;
+            let word_ok = !whole_word || {
+                let is_word = |c: char| c.is_alphanumeric() || c == '_';
+                !text[..orig_start].chars().next_back().is_some_and(is_word)
+                    && !text[orig_end..].chars().next().is_some_and(is_word)
+            };
             if orig_start < orig_end
+                && word_ok
                 && text.is_char_boundary(orig_start)
                 && text.is_char_boundary(orig_end)
             {

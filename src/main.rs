@@ -5,6 +5,7 @@ mod export;
 mod markdown;
 mod media;
 mod platform;
+mod search;
 mod storage;
 #[cfg(test)]
 mod tests;

@@ -10,6 +10,8 @@ pub(in crate::workspace) struct FindState {
     pub(in crate::workspace) replace_tab: bool,
     pub(in crate::workspace) hits: Vec<SearchHit>,
     pub(in crate::workspace) current: usize,
+    /// 只匹配整个单词（关面板后保留，下次打开沿用）
+    pub(in crate::workspace) whole_word: bool,
     /// 面板入场动画版本号（仅在从关到开时递增）
     pub(in crate::workspace) anim_epoch: u64,
 }
@@ -21,6 +23,7 @@ impl Default for FindState {
             replace_tab: false,
             hits: Vec::new(),
             current: 0,
+            whole_word: false,
             anim_epoch: 1,
         }
     }
