@@ -117,8 +117,8 @@ fn path_samples(d: &str) -> Vec<(f64, f64)> {
         let lerp = |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
         match cmd {
             'M' | 'L' => {
-                for (i, p) in nums.chunks_exact(2).enumerate() {
-                    let p = (p[0], p[1]);
+                for (i, &[px, py]) in nums.as_chunks::<2>().0.iter().enumerate() {
+                    let p = (px, py);
                     if cmd == 'L' || i > 0 {
                         out.extend((1..=20).map(|k| lerp(*cur, p, k as f64 / 20.0)));
                     } else {
@@ -129,7 +129,7 @@ fn path_samples(d: &str) -> Vec<(f64, f64)> {
                 }
             }
             'C' => {
-                for c in nums.chunks_exact(6) {
+                for c in nums.as_chunks::<6>().0 {
                     let (p0, p1, p2, p3) = (*cur, (c[0], c[1]), (c[2], c[3]), (c[4], c[5]));
                     out.extend((1..=30).map(|k| {
                         let t = k as f64 / 30.0;
@@ -141,7 +141,7 @@ fn path_samples(d: &str) -> Vec<(f64, f64)> {
                 }
             }
             'Q' => {
-                for c in nums.chunks_exact(4) {
+                for c in nums.as_chunks::<4>().0 {
                     let (p0, p1, p2) = (*cur, (c[0], c[1]), (c[2], c[3]));
                     out.extend((1..=20).map(|k| {
                         let t = k as f64 / 20.0;
