@@ -149,7 +149,7 @@
   "agent_section_review": "To review",
   "agent_section_timeline": "Timeline",
   "agent_read_files": "Read {count} files",
-  "agent_read_steps": "Read {count} times",
+  "agent_read_looks": "Looked {count} times",
   "agent_elapsed": "{min} min",
   "agent_status_writing": "editing {file}",
   "agent_status_reading": "reading {file}",

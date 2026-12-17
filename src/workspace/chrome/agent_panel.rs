@@ -12,7 +12,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, FontFeatures, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
@@ -107,12 +107,29 @@ fn summary(item: &AgentLogItem, locale: Locale) -> String {
     parts.join(" · ")
 }
 
+// 面板里的字号层次（`docs/DESIGN.md`：caption 14 / fine-print 12 / micro 10，字重只用 400 / 600）：
+// 卡片标题 14/600 → 步骤标题 13.5/600 → 操作行 13/400 → 次要说明 12 → 时间 11；段落小标题 11/600 淡灰，只当分隔
+const T_CARD: f32 = 14.;
+const T_STEP: f32 = 13.5;
+const T_ROW: f32 = 13.;
+const T_SECONDARY: f32 = 12.;
+const T_TIME: f32 = 11.;
+const T_SECTION: f32 = 11.;
+/// 步骤第一行的行高：和左侧 22px 的节点对齐
+const STEP_LINE: f32 = 22.;
+
+/// 等宽数字（时间、增删词数上下对齐）
+fn tabular() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".to_string(), 1)]))
+}
+
 /// “+12 −3”：新加的词用系统绿，删去的用系统红（和正文里的对比标记一致）
 fn word_stat(added: usize, removed: usize, pal: Palette) -> gpui_kit::Div {
     h_flex()
         .flex_none()
         .gap(px(4.))
-        .text_size(px(11.5))
+        .text_size(px(T_SECONDARY))
+        .font_features(tabular())
         .when(added > 0, |d| d.child(div().text_color(pal.diff_added).child(format!("+{added}"))))
         .when(removed > 0, |d| d.child(div().text_color(pal.diff_removed).child(format!("−{removed}"))))
 }
@@ -121,9 +138,9 @@ fn word_stat(added: usize, removed: usize, pal: Palette) -> gpui_kit::Div {
 fn section_title(text: &'static str, pal: Palette) -> gpui_kit::Div {
     div()
         .px(px(4.))
-        .pt(px(12.))
+        .pt(px(18.))
         .pb(px(6.))
-        .text_size(px(11.5))
+        .text_size(px(T_SECTION))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(pal.text_dimmed)
         .child(text)
@@ -371,8 +388,8 @@ impl MarkdownWorkspace {
                         .items_center()
                         .gap(px(6.))
                         .child(Icon::default().path("icons/shield-alert.svg").size(px(15.)).flex_none().text_color(pal.accent))
-                        .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(c.client.clone()))
-                        .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(pal.text_muted).child(c.what.clone())),
+                        .child(div().flex_none().text_size(px(T_CARD)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(c.client.clone()))
+                        .child(div().min_w_0().truncate().text_size(px(T_ROW)).text_color(pal.text_muted).child(c.what.clone())),
                 )
                 .child(
                     h_flex()
@@ -423,12 +440,17 @@ impl MarkdownWorkspace {
                         .items_center()
                         .gap(px(6.))
                         .child(div().size(px(7.)).rounded_full().bg(pal.accent))
-                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(a.client.clone()))
-                        .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(pal.text_muted).child(status)),
+                        .child(div().text_size(px(T_CARD)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(a.client.clone()))
+                        .child(div().min_w_0().truncate().text_size(px(T_SECONDARY)).text_color(pal.text_dimmed).child(status)),
                 )
                 .children(progress.map(|p| {
-                    let steps = step_text(p, locale).map(|s| format!("{s} · ")).unwrap_or_default();
-                    div().text_size(px(12.5)).text_color(pal.text).child(format!("{steps}{}", p.message))
+                    h_flex()
+                        .items_baseline()
+                        .gap(px(6.))
+                        .children(step_text(p, locale).map(|s| {
+                            div().flex_none().text_size(px(T_SECONDARY)).text_color(pal.text_muted).font_features(tabular()).child(s)
+                        }))
+                        .child(div().min_w_0().truncate().text_size(px(T_STEP)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(p.message.clone()))
                 }))
                 .children(fraction.map(|f| {
                     div()
@@ -474,13 +496,13 @@ impl MarkdownWorkspace {
                         }
                     }))
                     .child(div().size(px(6.)).rounded_full().bg(pal.accent).flex_none())
-                    .child(div().flex_none().max_w(px(150.)).truncate().text_size(px(13.)).text_color(pal.text).child(name))
+                    .child(div().flex_none().max_w(px(150.)).truncate().text_size(px(T_ROW)).text_color(pal.text).child(name))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.))
+                            .text_size(px(T_SECONDARY))
                             .text_color(pal.text_dimmed)
                             .child(locale.text("agent_review_summary").replace("{client}", &client).replace("{count}", &count.to_string())),
                     )
@@ -607,13 +629,13 @@ impl MarkdownWorkspace {
             .items_center()
             .gap(px(6.))
             .child(div().w(px(22.)).flex_none().flex().justify_center().child(status_node))
-            .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(who))
+            .child(div().flex_none().text_size(px(T_CARD)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(who))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.))
+                    .text_size(px(T_SECONDARY))
                     .text_color(pal.text_dimmed)
                     .child(match state {
                         Some(s) => format!("{s} · {meta}"),
@@ -689,25 +711,27 @@ impl MarkdownWorkspace {
     /// 一串连着的读取：“读了 3 个文件”，点开列出读过的文件
     fn render_read_run(&self, run: &[&AgentLogItem], row_ix: usize, pal: Palette, locale: Locale, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let key = run.last().map_or(0, |i| i.id);
+        // 读过的文件按不同的文件数；没有文件的（查看状态、列目录、搜索）另算“查看了 N 次”
         let mut files: Vec<String> = Vec::new();
+        let mut looks = 0usize;
         for item in run.iter().rev() {
-            if let Some(name) = item.path.as_deref().map(file_name)
-                && !files.contains(&name)
-            {
-                files.push(name);
+            match item.path.as_deref().map(file_name) {
+                Some(name) if !files.contains(&name) => files.push(name),
+                Some(_) => {}
+                None => looks += 1,
             }
         }
         let expanded = self.agent.expanded_reads.contains(&key);
-        let title = if files.is_empty() {
-            locale.format("agent_read_steps", "count", &run.len())
-        } else {
-            locale.format("agent_read_files", "count", &files.len())
+        let title = match (files.len(), looks) {
+            (0, n) => locale.format("agent_read_looks", "count", &n),
+            (f, 0) => locale.format("agent_read_files", "count", &f),
+            (f, n) => format!("{} · {}", locale.format("agent_read_files", "count", &f), locale.format("agent_read_looks", "count", &n)),
         };
         let list = v_flex()
             .w_full()
             .pl(px(30.))
             .pb(px(4.))
-            .children(files.into_iter().map(|f| div().text_size(px(12.)).text_color(pal.text_dimmed).truncate().child(f)));
+            .children(files.into_iter().map(|f| div().text_size(px(T_SECONDARY)).text_color(pal.text_dimmed).truncate().child(f)));
         let row = v_flex()
             .w_full()
             .child(
@@ -726,7 +750,7 @@ impl MarkdownWorkspace {
                         cx.notify();
                     }))
                     .child(Self::step_node("icons/book-open.svg", false, true, pal, cx.reduce_motion()))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(pal.text_muted).child(title))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(T_SECONDARY)).text_color(pal.text_muted).child(title))
                     .child(
                         Icon::default()
                             .path(if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" })
@@ -757,18 +781,32 @@ impl MarkdownWorkspace {
                 _ => "icons/circle-check.svg",
             }
         };
-        // 进度上报：AI 报的那句话就是这一步的标题
-        let title = if progress {
-            item.message.clone().unwrap_or_default()
+        // 进度上报：AI 报的那句话就是这一步的标题（13.5/600）；操作行是“动词 文件名”（13/400，动词淡一级）
+        let title: AnyElement = if progress {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(T_STEP))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if item.undone || !item.ok { pal.text_dimmed } else { pal.text })
+                .child(item.message.clone().unwrap_or_default())
+                .into_any_element()
         } else {
-            format!("{} {name}", tool_label(&item.tool, locale))
+            h_flex()
+                .min_w_0()
+                .gap(px(5.))
+                .text_size(px(T_ROW))
+                .when(item.undone, |d| d.line_through())
+                .child(div().flex_none().text_color(if item.ok { pal.text_muted } else { pal.text_dimmed }).child(tool_label(&item.tool, locale)))
+                .child(div().min_w_0().truncate().text_color(if item.undone || !item.ok { pal.text_dimmed } else { pal.text }).child(name))
+                .into_any_element()
         };
         let detail: Option<AnyElement> = if !item.ok {
-            Some(div().text_size(px(12.)).text_color(pal.text_dimmed).child(summary(item, locale)).into_any_element())
+            Some(div().text_size(px(T_SECONDARY)).text_color(pal.text_muted).child(summary(item, locale)).into_any_element())
         } else if let Some((text, deleted)) = item.excerpt.clone() {
             Some(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(T_SECONDARY))
                     .truncate()
                     .text_color(if deleted { pal.text_dimmed } else { pal.text_muted })
                     .when(deleted, |d| d.line_through())
@@ -777,7 +815,7 @@ impl MarkdownWorkspace {
             )
         } else if !progress {
             let s = summary(item, locale);
-            (!s.is_empty()).then(|| div().text_size(px(12.)).text_color(pal.text_dimmed).truncate().child(s).into_any_element())
+            (!s.is_empty()).then(|| div().text_size(px(T_SECONDARY)).text_color(pal.text_muted).truncate().child(s).into_any_element())
         } else {
             None
         };
@@ -791,8 +829,16 @@ impl MarkdownWorkspace {
         let clock = time.get(11..).unwrap_or_default().to_string();
         let faded = item.undone || !item.ok;
 
+        // 定位、撤销：鼠标移上去才浮在行的右上角（不占宽度，各行的时间对齐）
         let actions = h_flex()
-            .flex_none()
+            .absolute()
+            .top(px(0.))
+            .right(px(0.))
+            .h(px(STEP_LINE))
+            .items_center()
+            .pl(px(6.))
+            .rounded(px(8.))
+            .bg(pal.card_surface)
             .opacity(0.)
             .group_hover(group.clone(), |s| s.opacity(1.))
             .when(can_locate, |d| {
@@ -822,6 +868,7 @@ impl MarkdownWorkspace {
         let row = h_flex()
             .id(("agent-item", id))
             .group(group)
+            .relative()
             .w_full()
             .items_start()
             .gap(px(8.))
@@ -831,27 +878,23 @@ impl MarkdownWorkspace {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .pt(px(2.))
-                    .gap(px(1.))
                     .child(
+                        // 第一行和左侧节点一样高，节点正对第一行
                         h_flex()
                             .w_full()
+                            .h(px(STEP_LINE))
                             .items_center()
                             .gap(px(6.))
+                            .child(div().flex_1().min_w_0().flex().child(title))
+                            .when_some(item.words.filter(|(a, r)| a + r > 0 && !item.undone), |d, (a, r)| d.child(word_stat(a, r, pal)))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .text_color(if faded { pal.text_dimmed } else { pal.text })
-                                    // AI 报的进度是这一段的小标题
-                                    .when(progress, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                    .when(item.undone, |d| d.line_through())
-                                    .child(title),
-                            )
-                            .when_some(item.words.filter(|(a, r)| a + r > 0 && !item.undone), |d, (a, r)| d.child(word_stat(a, r, pal)))
-                            .child(div().flex_none().text_size(px(11.5)).text_color(pal.text_dimmed).child(clock)),
+                                    .flex_none()
+                                    .text_size(px(T_TIME))
+                                    .font_features(tabular())
+                                    .text_color(pal.text_dimmed)
+                                    .child(clock),
+                            ),
                     )
                     .children(detail),
             )
