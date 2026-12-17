@@ -279,6 +279,7 @@ impl MarkdownWorkspace {
             let active = window.is_window_active();
             this.memory.note_window_active(active);
             if active {
+                this.agent.last_active_ms = crate::agent::activity::now_ms();
                 // 切回窗口时立即后台核对所有已打开标签的 `(mtime, len)`（零 UI 阻塞，无 3 秒漏检），
                 // 支持外部编辑器/终端修改文件后即时自动重载（干净标签）或弹出可点击重载提示（未保存冲突）。
                 this.sync_open_tabs_from_disk(window, cx);
@@ -984,6 +985,7 @@ impl MarkdownWorkspace {
             flow_shift_anim: None,
             page_width_anim: None,
             wysiwyg_jump_beacon: None,
+            agent: Default::default(),
             pending_doc_open: None,
             pending_doc_open_seq: 0,
             pending_doc_cancel_gen: 0,

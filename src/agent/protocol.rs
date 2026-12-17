@@ -29,10 +29,14 @@ keep their exact bytes.";
 /// 允许访问的工作区等环境从哪里来（无界面模式每次调用时重读设置，用户新登记的工作区立即生效）
 pub(crate) type EnvProvider = Box<dyn Fn() -> HeadlessEnv>;
 
+/// 有 Plume 窗口时把调用转过去（参数：工具名、参数、客户端名）；返回 `None` 表示没有窗口，走无界面模式
+pub(crate) type Router = Box<dyn FnMut(&str, &Value, Option<&str>) -> Option<Result<Value, tools::ToolError>>>;
+
 pub(crate) struct Server {
     env: EnvProvider,
     /// 活动日志目录；`None` 时不记（单元测试）
     log_dir: Option<PathBuf>,
+    router: Option<Router>,
     /// 客户端在 `initialize` 里报的名字，日后显示在 Plume 的活动记录里
     client_name: Option<String>,
     protocol_version: Option<&'static str>,
@@ -40,7 +44,12 @@ pub(crate) struct Server {
 
 impl Server {
     pub(crate) fn new(env: EnvProvider, log_dir: Option<PathBuf>) -> Self {
-        Self { env, log_dir, client_name: None, protocol_version: None }
+        Self { env, log_dir, router: None, client_name: None, protocol_version: None }
+    }
+
+    pub(crate) fn with_router(mut self, router: Router) -> Self {
+        self.router = Some(router);
+        self
     }
 
     #[cfg(test)]
@@ -129,8 +138,16 @@ impl Server {
             Some(v @ Value::Object(_)) => v.clone(),
             Some(_) => return Err("`arguments` must be an object".into()),
         };
+        if let Some(router) = self.router.as_mut()
+            && let Some(result) = router(name, &args, self.client_name.as_deref())
+        {
+            return Ok(match result {
+                Ok(value) => tool_result(&value, false),
+                Err(err) => tool_result(&err.to_json(), true),
+            });
+        }
         let env = (self.env)();
-        let ctx = headless::Ctx { env: &env, client: self.client_name.as_deref(), log_dir: self.log_dir.as_deref() };
+        let ctx = headless::Ctx::headless(&env, self.client_name.as_deref(), self.log_dir.as_deref());
         Ok(match headless::call(name, &args, &ctx) {
             Ok(value) => tool_result(&value, false),
             Err(err) => tool_result(&err.to_json(), true),

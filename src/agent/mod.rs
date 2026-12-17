@@ -4,10 +4,15 @@
 //! 协议层（[`protocol`]）、工具定义（[`tools`]）、无界面实现（[`headless`]）、编辑引擎（[`doc_ops`]）、
 //! 路径沙箱（[`paths`]）和活动日志（[`activity`]）都不依赖 GPUI。
 
-mod activity;
+pub(crate) mod activity;
 pub mod bridge;
-mod doc_ops;
-mod headless;
-mod paths;
+mod discovery;
+pub(crate) mod doc_ops;
+pub(crate) mod headless;
+#[cfg(windows)]
+pub mod host;
+mod live;
+pub(crate) mod paths;
+pub(crate) mod pipe;
 mod protocol;
-mod tools;
+pub(crate) mod tools;

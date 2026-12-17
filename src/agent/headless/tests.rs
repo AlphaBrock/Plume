@@ -18,7 +18,7 @@ impl Ws {
     }
 
     fn call(&self, name: &str, args: Value) -> Result<Value, ToolError> {
-        let ctx = Ctx { env: &self.env, client: Some("test-client"), log_dir: Some(&self.log) };
+        let ctx = Ctx::headless(&self.env, Some("test-client"), Some(&self.log));
         call(name, &args, &ctx)
     }
 
@@ -95,7 +95,7 @@ fn new_paths_stay_inside_the_workspace() {
     assert!(!outside.exists());
     // 不在工作区里登记就什么都不能写
     let none = HeadlessEnv { roots: vec![], new_file_crlf: false };
-    let ctx = Ctx { env: &none, client: None, log_dir: None };
+    let ctx = Ctx::headless(&none, None, None);
     assert_eq!(call("create_doc", &json!({"path": "a.md", "markdown": "x"}), &ctx).unwrap_err().code, "outside_workspace");
 }
 

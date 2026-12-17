@@ -120,8 +120,26 @@ impl DocTab {
         }
     }
 
-    pub(super) fn is_lazy(&self) -> bool {
+    pub(in crate::workspace) fn is_lazy(&self) -> bool {
         self.pending_path.is_some()
+    }
+
+    /// 文档被整体换掉后（AI 修改了这个后台标签）挪回光标。`remap` 返回新位置和块是否原样保留：
+    /// 光标所在块被改掉时字内偏移不再可信，回到块开头并清掉选区
+    pub(in crate::workspace) fn remap_cursor(&mut self, remap: &dyn Fn(LeafAddr) -> (LeafAddr, bool)) {
+        let Some(leaf) = self.cursor_leaf else {
+            return;
+        };
+        let (new_leaf, exact) = remap(leaf);
+        let anchor = self.anchor_leaf.map(remap);
+        self.cursor_leaf = Some(new_leaf);
+        if exact && anchor.is_none_or(|(_, e)| e) {
+            self.anchor_leaf = anchor.map(|(l, _)| l);
+        } else {
+            self.anchor_leaf = None;
+            self.cursor_anchor = 0;
+            self.cursor_head = Caret::new(0);
+        }
     }
 
     /// 延迟加载（未加载或已休眠）标签要从磁盘读的文件

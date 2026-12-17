@@ -806,14 +806,18 @@ impl MarkdownWorkspace {
                 )
             };
 
+            // 跳转定位的高亮和 AI 刚改过的块的闪烁共用一种样式
             let jump_beacon_overlay = if presenting {
                 None
             } else {
-                self.wysiwyg_jump_beacon
+                let now = std::time::Instant::now();
+                let beacon = self
+                    .wysiwyg_jump_beacon
                     .as_ref()
                     .filter(|b| b.block_id == block_id)
-                    .and_then(|b| {
-                        let intensity = b.intensity_at(std::time::Instant::now());
+                    .map_or(0.0, |b| b.intensity_at(now));
+                Some(beacon.max(self.agent_flash_intensity(block_id, now)))
+                    .and_then(|intensity| {
                         (intensity > 0.002).then(|| {
                             let bg_alpha = (if dark { 0.16 } else { 0.11 }) * intensity;
                             let bar_alpha = (if dark { 0.85 } else { 0.72 }) * intensity;

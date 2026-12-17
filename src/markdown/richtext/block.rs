@@ -210,6 +210,28 @@ impl RichBlock {
         }
     }
 
+    /// 换成另一个块 ID（重新解析后沿用旧块的 ID，见 [`RichDoc::reuse_block_ids`]）
+    pub(crate) fn set_id(&mut self, new_id: u64) {
+        match self {
+            Self::Frontmatter { id, .. }
+            | Self::Heading { id, .. }
+            | Self::Paragraph { id, .. }
+            | Self::Blockquote { id, .. }
+            | Self::Alert { id, .. }
+            | Self::BulletListItem { id, .. }
+            | Self::OrderedListItem { id, .. }
+            | Self::TaskListItem { id, .. }
+            | Self::CodeBlock { id, .. }
+            | Self::Table { id, .. }
+            | Self::ThematicBreak { id }
+            | Self::MathBlock { id, .. }
+            | Self::HtmlBlock { id, .. }
+            | Self::Definition { id, .. }
+            | Self::FootnoteDef { id, .. }
+            | Self::Toc { id } => *id = new_id,
+        }
+    }
+
     /// 测试用：去掉 id，只比较内容。
     #[cfg(test)]
     pub fn without_id(&self) -> RichBlock {

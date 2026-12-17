@@ -116,6 +116,12 @@ impl Layout {
         (emitted == norm && spans.len() == doc.blocks.len()).then_some(Self { doc, spans })
     }
 
+    /// 内存里的文档：按它写出的文本定位每一块（写出的文本就是保存时的内容，区间天然精确）。返回布局和文本。
+    pub(crate) fn from_doc(doc: RichDoc) -> (Self, String) {
+        let (emitted, spans) = doc.emit_with_spans();
+        (Self { doc, spans }, emitted)
+    }
+
     pub(crate) fn block_markdown<'a>(&self, norm: &'a str, index: usize) -> &'a str {
         self.spans.get(index).and_then(|r| norm.get(r.clone())).unwrap_or_default()
     }
@@ -416,11 +422,25 @@ pub(crate) fn match_blocks(old: &[RichBlock], new: &[RichBlock]) -> Vec<(usize, 
     pairs
 }
 
+/// 在内存文档上应用拼接：重新解析新文本，按内容匹配沿用未变块的 ID。返回新文档、新文本和匹配对。
+pub(crate) fn rebuild(old: &RichDoc, norm: &str, splices: &[Splice]) -> (RichDoc, String, Vec<(usize, usize)>) {
+    let (_, new_norm) = Source::from_text(norm.to_string()).apply(splices);
+    let mut rebuilt = RichDoc::from_markdown(&new_norm, old.file_path.clone());
+    let pairs = match_blocks(&old.blocks, &rebuilt.blocks);
+    rebuilt.reuse_block_ids(&old.blocks, &pairs);
+    (rebuilt, new_norm, pairs)
+}
+
 /// 写入后的摘要：变了哪些块（带新引用）、删了几块
 pub(crate) fn change_summary(old: &RichDoc, new_norm: &str) -> serde_json::Value {
     let new_doc = RichDoc::from_markdown(new_norm, None);
-    let (emitted, spans) = new_doc.emit_with_spans();
     let pairs = match_blocks(&old.blocks, &new_doc.blocks);
+    change_summary_with(old, &new_doc, &pairs)
+}
+
+/// 同上，新文档和匹配对已经算好
+pub(crate) fn change_summary_with(old: &RichDoc, new_doc: &RichDoc, pairs: &[(usize, usize)]) -> serde_json::Value {
+    let (emitted, spans) = new_doc.emit_with_spans();
     let kept: std::collections::HashSet<usize> = pairs.iter().map(|&(_, j)| j).collect();
     let changed: Vec<serde_json::Value> = (0..new_doc.blocks.len())
         .filter(|j| !kept.contains(j))

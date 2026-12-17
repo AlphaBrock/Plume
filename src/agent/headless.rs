@@ -43,6 +43,16 @@ pub(crate) struct Ctx<'a> {
     pub(crate) client: Option<&'a str>,
     /// 活动日志目录；`None` 时不记
     pub(crate) log_dir: Option<&'a Path>,
+    /// `"headless"`，或 Plume 窗口借用这里的磁盘实现处理没打开的文件时为 `"live"`
+    pub(crate) mode: &'static str,
+    /// 已打开文档的内存内容（搜索时代替磁盘内容）
+    pub(crate) overlay: &'a [(PathBuf, String)],
+}
+
+impl<'a> Ctx<'a> {
+    pub(crate) fn headless(env: &'a HeadlessEnv, client: Option<&'a str>, log_dir: Option<&'a Path>) -> Self {
+        Self { env, client, log_dir, mode: "headless", overlay: &[] }
+    }
 }
 
 /// 执行一个工具；写操作不论成败都记一条活动日志
@@ -53,7 +63,7 @@ pub(crate) fn call(name: &str, args: &Value, ctx: &Ctx) -> Result<Value, ToolErr
     let result = match name {
         "get_context" => Ok(get_context(env)),
         "list_files" => list_files(&args, env),
-        "search" => search(&args, env),
+        "search" => search(&args, env, ctx.overlay),
         "read_doc" => read_doc(&args, env),
         "create_doc" => create_doc(&args, env),
         "edit_doc" => edit_doc(&args, env),
@@ -64,18 +74,26 @@ pub(crate) fn call(name: &str, args: &Value, ctx: &Ctx) -> Result<Value, ToolErr
         "open_doc" => open_doc(&args, env),
         other => Err(ToolError::new("unknown_tool", format!("unknown tool `{other}`"))),
     };
+    let mut result = result;
+    if ctx.mode != "headless"
+        && let Ok(Value::Object(obj)) = &mut result
+        && obj.contains_key("mode")
+    {
+        obj.insert("mode".into(), json!(ctx.mode));
+    }
     if tools::is_write(name)
         && let Some(dir) = ctx.log_dir
     {
-        activity::append(dir, &log_entry(name, ctx.client, &args, &result));
+        activity::append(dir, &log_entry(ctx.mode, name, ctx.client, &args, &result));
     }
     result
 }
 
-fn log_entry(tool: &str, client: Option<&str>, args: &Args, result: &Result<Value, ToolError>) -> Value {
+/// 一条写操作的活动日志
+pub(crate) fn log_entry(mode: &str, tool: &str, client: Option<&str>, args: &Args, result: &Result<Value, ToolError>) -> Value {
     let mut entry = json!({
         "ts": activity::now_ms(),
-        "mode": "headless",
+        "mode": mode,
         "client": client,
         "tool": tool,
     });
@@ -211,7 +229,7 @@ fn list_files(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     Ok(json!({ "files": list, "total": total, "truncated": total > limit }))
 }
 
-fn search(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+fn search(args: &Args, env: &HeadlessEnv, overlay: &[(PathBuf, String)]) -> Result<Value, ToolError> {
     let query = args.str("query")?;
     let opts = SearchOptions {
         case_sensitive: args.opt_bool("case_sensitive")?.unwrap_or(false),
@@ -232,8 +250,12 @@ fn search(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
             truncated = true;
             break;
         }
-        let Ok((_, src)) = load(&path) else {
-            continue;
+        let src = match overlay.iter().find(|(p, _)| *p == path) {
+            Some((_, text)) => Source::from_text(text.clone()),
+            None => match load(&path) {
+                Ok((_, src)) => src,
+                Err(_) => continue,
+            },
         };
         scanned += 1;
         let lines = search_text(&src.norm, &matcher, budget);
@@ -266,43 +288,72 @@ fn search(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     }))
 }
 
-fn read_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
-    let path_arg = args.str("path")?;
+/// `read_doc` 的参数
+pub(crate) struct ReadArgs<'a> {
+    pub(crate) path: &'a str,
+    view: Option<&'a str>,
+    start_block: usize,
+    max_blocks: usize,
+}
+
+pub(crate) fn read_args<'a>(args: &Args<'a>) -> Result<ReadArgs<'a>, ToolError> {
+    let path = args.str("path")?;
     let view = match args.opt_str("view") {
         Ok(None) => None,
         Ok(Some(v @ ("markdown" | "blocks" | "outline"))) => Some(v),
         _ => return Err(ToolError::invalid("`view` must be \"markdown\", \"blocks\" or \"outline\"")),
     };
-    let start_block = args.opt_usize("start_block")?.unwrap_or(0);
-    let max_blocks = args.opt_usize("max_blocks")?.unwrap_or(DEFAULT_MAX_BLOCKS).clamp(1, MAX_BLOCKS);
+    Ok(ReadArgs {
+        path,
+        view,
+        start_block: args.opt_usize("start_block")?.unwrap_or(0),
+        max_blocks: args.opt_usize("max_blocks")?.unwrap_or(DEFAULT_MAX_BLOCKS).clamp(1, MAX_BLOCKS),
+    })
+}
 
-    let path = paths::resolve_existing_markdown(path_arg, &env.roots)?;
+fn read_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let ra = read_args(args)?;
+    let path = paths::resolve_existing_markdown(ra.path, &env.roots)?;
     let (raw, src) = load(&path)?;
-    let text = src.norm.as_str();
+    let meta = json!({
+        "mode": "headless",
+        "unsaved": false,
+        "bytes": raw.len(),
+        "line_ending": if src.is_crlf() { "crlf" } else { "lf" },
+        "bom": src.has_bom(),
+    });
+    read_output(&path, &src.norm, None, &ra, meta)
+}
 
-    let view = view.unwrap_or(if text.len() <= DEFAULT_MARKDOWN_LIMIT { "markdown" } else { "outline" });
+/// 按 `view` 组织 `read_doc` 的结果。`doc` 是这段文本对应的文档（已打开的标签直接给内存文档，
+/// 块引用和之后 `edit_doc` 定位用的是同一份）；`None` 时按需解析。`meta` 里的字段原样带上。
+pub(crate) fn read_output(path: &Path, text: &str, doc: Option<&RichDoc>, ra: &ReadArgs, meta: Value) -> Result<Value, ToolError> {
+    let view = ra.view.unwrap_or(if text.len() <= DEFAULT_MARKDOWN_LIMIT { "markdown" } else { "outline" });
     if view == "markdown" && text.len() > MAX_MARKDOWN_BYTES {
         return Err(ToolError::new(
             "too_large",
             "The document is larger than 1 MB; read it with `view: \"outline\"` or page through it with `view: \"blocks\"`",
         ));
     }
-
-    let mut out = json!({
-        "path": paths::display(&path),
-        "mode": "headless",
-        "unsaved": false,
-        "view": view,
-        "bytes": raw.len(),
-        "line_ending": if src.is_crlf() { "crlf" } else { "lf" },
-        "bom": src.has_bom(),
-    });
+    let mut out = json!({ "path": paths::display(path), "view": view });
+    if let Value::Object(extra) = meta {
+        for (k, v) in extra {
+            out[k.as_str()] = v;
+        }
+    }
     if view == "markdown" {
-        out["markdown"] = Value::String(src.norm);
+        out["markdown"] = Value::String(text.to_string());
         return Ok(out);
     }
 
-    let doc = RichDoc::from_markdown(text, Some(path.clone()));
+    let parsed;
+    let doc = match doc {
+        Some(d) => d,
+        None => {
+            parsed = RichDoc::from_markdown(text, Some(path.to_path_buf()));
+            &parsed
+        }
+    };
     out["block_count"] = json!(doc.blocks.len());
     if view == "outline" {
         let outline: Vec<Value> = doc
@@ -325,8 +376,8 @@ fn read_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
         return Ok(out);
     }
     let (emitted, spans) = doc.emit_with_spans();
-    let end = start_block.saturating_add(max_blocks).min(doc.blocks.len());
-    let blocks: Vec<Value> = (start_block.min(end)..end)
+    let end = ra.start_block.saturating_add(ra.max_blocks).min(doc.blocks.len());
+    let blocks: Vec<Value> = (ra.start_block.min(end)..end)
         .map(|i| {
             let block = &doc.blocks[i];
             let markdown = spans.get(i).and_then(|r| emitted.get(r.clone())).unwrap_or_default();
@@ -337,7 +388,7 @@ fn read_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
             b
         })
         .collect();
-    out["start_block"] = json!(start_block);
+    out["start_block"] = json!(ra.start_block);
     out["blocks"] = Value::Array(blocks);
     if end < doc.blocks.len() {
         out["next_block"] = json!(end);
@@ -395,7 +446,7 @@ fn write_result(path: &Path, old_doc: &RichDoc, new_norm: &str, written: bool) -
     out
 }
 
-fn unmappable() -> ToolError {
+pub(crate) fn unmappable() -> ToolError {
     ToolError::new(
         "unsupported_layout",
         "Plume cannot map the blocks of this document back to its text exactly. Use `replace_text` instead.",
@@ -438,7 +489,7 @@ fn create_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     Ok(out)
 }
 
-fn parse_edits(value: Option<&Value>) -> Result<Vec<BlockEdit>, ToolError> {
+pub(crate) fn parse_edits(value: Option<&Value>) -> Result<Vec<BlockEdit>, ToolError> {
     let Some(Value::Array(items)) = value else {
         return Err(ToolError::invalid("`edits` must be an array of `{op, ref, markdown}`"));
     };

@@ -8,7 +8,7 @@ use super::tools::ToolError;
 use crate::storage::sidebar::{is_ignored_entry_name, is_markdown_file};
 
 /// 把已存在的目录规范化，丢掉不存在的
-pub(super) fn canonical_roots<I, S>(roots: I) -> Vec<PathBuf>
+pub(crate) fn canonical_roots<I, S>(roots: I) -> Vec<PathBuf>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<Path>,
@@ -26,7 +26,7 @@ where
 }
 
 /// 解析要读的 Markdown 文件：绝对路径，或相对某个工作区根目录的路径（只有一个工作区里有这个文件时才认）。
-pub(super) fn resolve_existing_markdown(arg: &str, roots: &[PathBuf]) -> Result<PathBuf, ToolError> {
+pub(crate) fn resolve_existing_markdown(arg: &str, roots: &[PathBuf]) -> Result<PathBuf, ToolError> {
     require_roots(roots)?;
     let arg = arg.trim();
     if arg.is_empty() {
@@ -233,7 +233,7 @@ fn root_list(roots: &[PathBuf]) -> String {
 }
 
 /// 去掉 `canonicalize` 在 Windows 上加的 `\\?\` 前缀，给 AI 和用户看普通路径
-pub(super) fn display(path: &Path) -> String {
+pub(crate) fn display(path: &Path) -> String {
     let s = path.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");

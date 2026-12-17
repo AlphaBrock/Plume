@@ -259,6 +259,41 @@ pub fn open(
             }
         })
         .detach();
+
+        // AI 工具接入（MCP）的命名管道服务端：放在单实例监听和热交接还原之后，不占冷启动的关键路径。
+        // 桥接进程转来的工具调用逐个在 UI 线程执行，结果经通道回给管道线程。
+        #[cfg(windows)]
+        {
+            let weak = entity.downgrade();
+            cx.spawn(async move |cx| {
+                use futures::StreamExt as _;
+                let Some(data_dir) = storage::data_dir() else {
+                    return;
+                };
+                let started = cx
+                    .background_executor()
+                    .spawn(async move { crate::agent::host::start(&data_dir) })
+                    .await;
+                let Some((_host, mut requests)) = started else {
+                    return;
+                };
+                while let Some(req) = requests.next().await {
+                    let result = handle
+                        .update(cx, |_, window, cx| {
+                            weak.update(cx, |this, cx| {
+                                this.agent_call(&req.tool, &req.args, req.client.as_deref(), window, cx)
+                            })
+                        })
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_else(|| {
+                            Err(crate::agent::tools::ToolError::new("unavailable", "The Plume window is closing"))
+                        });
+                    let _ = req.reply.send(result);
+                }
+            })
+            .detach();
+        }
     })
     .detach();
 }
@@ -539,6 +574,8 @@ pub struct MarkdownWorkspace {
     page_width_anim: Option<PageWidthAnim>,
     /// 源码切回 WYSIWYG 时的目标块瞬时定位信标（柔和淡出，帮助视线一眼落位）
     wysiwyg_jump_beacon: Option<WysiwygJumpBeacon>,
+    /// AI 工具接入：状态胶囊、修改闪烁、窗口最近获得焦点的时间
+    agent: substates::AgentUiState,
     /// 后台异步读取与解析文档时的过渡态（防大文档冷启动卡在主页后硬切）
     pending_doc_open: Option<PendingDocOpen>,
     /// 每次发起异步文档打开递增（区分多次请求的 UI 元素键与最新骨架）
@@ -612,6 +649,7 @@ impl MarkdownWorkspace {
             || self.flow_shift_anim.as_ref().is_some_and(|a| a.spring.is_moving())
             || self.page_width_anim.as_ref().is_some_and(|a| a.progress.is_moving())
             || self.source.beacon_active()
+            || self.agent.flash.as_ref().is_some_and(|f| f.is_active_at(now))
             || self
                 .wysiwyg_jump_beacon
                 .as_ref()
@@ -998,6 +1036,15 @@ impl Render for MarkdownWorkspace {
                 window.request_animation_frame();
             } else {
                 self.wysiwyg_jump_beacon = None;
+            }
+        }
+        if let Some(flash) = &self.agent.flash {
+            if flash.is_active_at(now) && flash.tab_id == self.active_tab_id() {
+                if !self.show_home && self.mode == EditorViewMode::Wysiwyg && self.presentation.is_none() {
+                    window.request_animation_frame();
+                }
+            } else if !flash.is_active_at(now) {
+                self.agent.flash = None;
             }
         }
 

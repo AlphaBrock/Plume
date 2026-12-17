@@ -35,13 +35,13 @@ impl ToolError {
 /// 工具参数（`arguments` 对象）的读取与校验
 pub(crate) struct Args<'a>(pub(crate) &'a Map<String, Value>);
 
-impl Args<'_> {
-    pub(crate) fn str(&self, key: &str) -> Result<&str, ToolError> {
+impl<'a> Args<'a> {
+    pub(crate) fn str(&self, key: &str) -> Result<&'a str, ToolError> {
         self.opt_str(key)?
             .ok_or_else(|| ToolError::invalid(format!("`{key}` (string) is required")))
     }
 
-    pub(crate) fn opt_str(&self, key: &str) -> Result<Option<&str>, ToolError> {
+    pub(crate) fn opt_str(&self, key: &str) -> Result<Option<&'a str>, ToolError> {
         match self.0.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(s)) => Ok(Some(s)),
@@ -67,7 +67,7 @@ impl Args<'_> {
         }
     }
 
-    pub(crate) fn get(&self, key: &str) -> Option<&Value> {
+    pub(crate) fn get(&self, key: &str) -> Option<&'a Value> {
         self.0.get(key).filter(|v| !v.is_null())
     }
 }

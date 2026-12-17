@@ -1026,6 +1026,34 @@ impl RichDoc {
         self.bump_revision();
     }
 
+    /// 重新解析出的文档沿用旧文档里内容没变的块的 ID。`pairs` 是 `(旧序号, 新序号)`。
+    /// 块 ID 不变，按 ID 缓存的排版、Mermaid / 公式 / 图片预览都不失效，界面不闪。
+    /// 新块的 ID 都是刚从全局计数器分配的，比任何旧 ID 都大，换过来不会撞车。
+    pub fn reuse_block_ids(&mut self, old: &[RichBlock], pairs: &[(usize, usize)]) {
+        for &(o, n) in pairs {
+            let (Some(old_block), Some(new_block)) = (old.get(o), self.blocks.get_mut(n)) else {
+                continue;
+            };
+            let (old_id, new_id) = (old_block.id(), new_block.id());
+            if old_id == new_id {
+                continue;
+            }
+            let unchanged_fp = new_block.content_fingerprint();
+            new_block.set_id(old_id);
+            let renamed_fp = new_block.content_fingerprint();
+            if let Some(path) = self.nest.remove(&new_id) {
+                self.nest.insert(old_id, path);
+            }
+            if let Some(mut origin) = self.source.origins.remove(&new_id) {
+                // 原文指纹含块 ID：换了 ID 也要跟着换，否则会被当成改过的块重新序列化，丢掉原写法
+                if origin.parsed_fp == unchanged_fp {
+                    origin.parsed_fp = renamed_fp;
+                }
+                self.source.origins.insert(old_id, origin);
+            }
+        }
+    }
+
     /// 源码模式切回所见即所得时用：换上重新解析的内容、容器嵌套和原文划分，保留路径、格式、修改状态与撤销历史。
     /// 返回换下来的旧内容，调用方可以挪到别的线程去释放（大文档逐块析构不便宜）。
     pub fn adopt_content(&mut self, rebuilt: RichDoc) -> ReplacedContent {

@@ -220,3 +220,33 @@ fn block_matching_keeps_every_untouched_block() {
     assert_eq!(summary["removed_count"], 1);
     assert_eq!(summary["changed_blocks"][0]["markdown"], "Changed.");
 }
+
+#[test]
+fn rebuild_keeps_ids_of_untouched_blocks() {
+    let doc = RichDoc::from_markdown(DOC, None);
+    let (l, norm) = Layout::from_doc(doc.clone());
+    assert_eq!(norm, DOC);
+    let r = ref_of(&l, index_of(&l, &norm, "Body."));
+    let intro = ref_of(&l, index_of(&l, &norm, "Intro *para*."));
+    let splices = block_edits_to_splices(
+        &l,
+        &norm,
+        &[
+            BlockEdit::Replace { r, markdown: "Changed.".into() },
+            BlockEdit::InsertBefore { r: intro, markdown: "New first.".into() },
+        ],
+    )
+    .unwrap();
+    let (rebuilt, new_norm, pairs) = rebuild(&doc, &norm, &splices);
+    assert_eq!(rebuilt.to_markdown(), new_norm);
+    let old_ids: std::collections::HashSet<u64> = doc.blocks.iter().map(RichBlock::id).collect();
+    let kept = rebuilt.blocks.iter().filter(|b| old_ids.contains(&b.id())).count();
+    assert_eq!(kept, doc.blocks.len() - 1, "every block except the replaced one keeps its id");
+    assert_eq!(pairs.len(), kept);
+    // 容器路径跟着新 ID 走：引用里的块还在引用里
+    let q2 = rebuilt.blocks.iter().position(|b| b.to_markdown().contains("q2")).unwrap();
+    assert_eq!(rebuilt.blocks[q2].id(), doc.blocks[doc.blocks.iter().position(|b| b.to_markdown().contains("q2")).unwrap()].id());
+    assert!(!rebuilt.nest.get(&rebuilt.blocks[q2].id()).is_none_or(Vec::is_empty));
+    let summary = change_summary_with(&doc, &rebuilt, &pairs);
+    assert_eq!(summary["changed_count"], 2);
+}
