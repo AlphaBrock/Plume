@@ -16,7 +16,7 @@ use super::LayoutConfig;
 
 pub(crate) fn assign(w: &mut Work, cfg: &LayoutConfig) {
     assign_y(w, cfg.layer_gap);
-    assign_x(w, cfg.node_gap, cfg.max_coord_iter);
+    assign_x(w, cfg.node_gap, cfg.max_coord_iter, cfg.straight_chains);
 }
 
 fn assign_y(w: &mut Work, layer_gap: f64) {
@@ -58,7 +58,7 @@ fn place_y(w: &mut Work, layer_gap: f64, above: &[f64], below: &[f64]) {
     }
 }
 
-fn assign_x(w: &mut Work, node_gap: f64, max_iter: usize) {
+fn assign_x(w: &mut Work, node_gap: f64, max_iter: usize, straight_chains: bool) {
     let n = w.node_count();
 
     // Phase 1: pack each layer left-to-right at minimum gap, centering each node.
@@ -101,6 +101,13 @@ fn assign_x(w: &mut Work, node_gap: f64, max_iter: usize) {
         Vec::new()
     };
 
+    // Chains of one-to-one edges move as one, so they stay straight.
+    let blocks = if straight_chains {
+        Blocks::new(w)
+    } else {
+        Blocks::none(w.node_count())
+    };
+
     // Phase 2: iteratively pull each node toward the median of its adjacent-layer
     // neighbors, clamped to the same-layer non-overlap interval. Sweep down then up.
     for _ in 0..max_iter {
@@ -119,6 +126,14 @@ fn assign_x(w: &mut Work, node_gap: f64, max_iter: usize) {
                 let row = w.label_row.get(li).copied().unwrap_or(false);
                 for (i, &v) in layer.iter().enumerate() {
                     if w.border[v].is_some() {
+                        continue;
+                    }
+                    if let Some(members) = blocks.of(v) {
+                        if members[0] == v {
+                            let shift =
+                                move_block(w, &mut x, members, &pad, fences.as_mut(), node_gap);
+                            max_shift = max_shift.max(shift);
+                        }
                         continue;
                     }
                     let target = if row {
@@ -221,6 +236,145 @@ fn assign_x(w: &mut Work, node_gap: f64, max_iter: usize) {
         }
     }
     w.x = x;
+}
+
+/// Vertical blocks, as Brandes & Köpf align them: a run of nodes on
+/// consecutive layers where each edge is its upper end's only out-edge and its
+/// lower end's only in-edge — a plain chain, a long edge's dummies, a label
+/// dummy and the node it leads to. Each block shares one centre line, so its
+/// edges draw straight. Relaxing such nodes one by one pulls each towards
+/// both its neighbours in turn and leaves them a few pixels apart, which
+/// bends every edge of the chain into a small S. A node with several
+/// parents or children is no part of a block: it keeps centring on them.
+struct Blocks {
+    /// Per node: the block it belongs to, if one of two or more members.
+    block: Vec<Option<usize>>,
+    /// Members from the top layer down.
+    members: Vec<Vec<usize>>,
+}
+
+impl Blocks {
+    fn new(w: &Work) -> Self {
+        let n = w.node_count();
+        let free = |v: usize| w.border[v].is_none();
+        let mut next: Vec<Option<usize>> = vec![None; n];
+        let mut has_prev = vec![false; n];
+        for v in 0..n {
+            let &[e] = w.out_e[v].as_slice() else {
+                continue;
+            };
+            let d = w.edges[e].dst;
+            if free(v) && free(d) && w.in_e[d].len() == 1 && w.rank[d] == w.rank[v] + 1 {
+                next[v] = Some(d);
+                has_prev[d] = true;
+            }
+        }
+        let mut block = vec![None; n];
+        let mut members = Vec::new();
+        for v in 0..n {
+            if has_prev[v] || next[v].is_none() {
+                continue;
+            }
+            let mut run = vec![v];
+            let mut at = v;
+            while let Some(d) = next[at] {
+                run.push(d);
+                at = d;
+            }
+            for &m in &run {
+                block[m] = Some(members.len());
+            }
+            members.push(run);
+        }
+        Self { block, members }
+    }
+
+    fn none(n: usize) -> Self {
+        Self {
+            block: vec![None; n],
+            members: Vec::new(),
+        }
+    }
+
+    fn of(&self, v: usize) -> Option<&[usize]> {
+        self.block[v].map(|b| self.members[b].as_slice())
+    }
+}
+
+/// Move a block to the median of its outside neighbours (on the layers next
+/// to each member), as far as every member may go. A block whose members'
+/// room has no common place (a member is held back by what sits beside it)
+/// splits there into runs that each do have one, and each run moves on its
+/// own: lining up only part of the chain would bend its edge at the member
+/// left behind harder than leaving the runs apart. Returns the largest
+/// shift.
+fn move_block(
+    w: &Work,
+    x: &mut [f64],
+    members: &[usize],
+    pad: &[f64],
+    mut fences: Option<&mut Fences>,
+    node_gap: f64,
+) -> f64 {
+    let bounds = |x: &[f64], fences: &mut Option<&mut Fences>, m: usize| {
+        let layer = &w.layers[w.rank[m]];
+        match fences {
+            Some(f) => f.bounds(w, x, layer, w.pos[m]),
+            None => plain_bounds(w, x, layer, w.pos[m], node_gap),
+        }
+    };
+    // Split into runs whose members share room for one centre line.
+    let mut runs: Vec<(&[usize], (f64, f64))> = Vec::new();
+    let mut start = 0;
+    let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (k, &m) in members.iter().enumerate() {
+        let (a, b) = bounds(x, &mut fences, m);
+        let (a, b) = (a - pad[m], b - pad[m]);
+        if k > start && (lo.max(a) > hi.min(b)) {
+            runs.push((&members[start..k], (lo, hi)));
+            start = k;
+            (lo, hi) = (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        lo = lo.max(a);
+        hi = hi.min(b);
+    }
+    runs.push((&members[start..], (lo, hi)));
+
+    let mut shift: f64 = 0.0;
+    for (run, (lo, hi)) in runs {
+        let mut around: Vec<f64> = Vec::new();
+        for &m in run {
+            let ins = w.in_e[m].iter().map(|&e| w.edges[e].src);
+            let outs = w.out_e[m].iter().map(|&e| w.edges[e].dst);
+            for u in ins.chain(outs) {
+                if w.rank[u].abs_diff(w.rank[m]) == 1 && !run.contains(&u) {
+                    around.push(x[u] - pad[u]);
+                }
+            }
+        }
+        let target = if around.is_empty() {
+            run.iter().map(|&m| x[m] - pad[m]).sum::<f64>() / run.len() as f64
+        } else {
+            around.sort_by(|a, b| a.total_cmp(b));
+            let k = around.len();
+            if k % 2 == 1 {
+                around[k / 2]
+            } else {
+                (around[k / 2 - 1] + around[k / 2]) / 2.0
+            }
+        };
+        let centre = if lo <= hi { target.clamp(lo, hi) } else { target };
+        for &m in run {
+            let (a, b) = bounds(x, &mut fences, m);
+            let old = x[m];
+            x[m] = (centre + pad[m]).max(a).min(b);
+            shift = shift.max((x[m] - old).abs());
+            if let Some(f) = fences.as_deref_mut() {
+                f.moved(w, x, m, old);
+            }
+        }
+    }
+    shift
 }
 
 /// Line a label row's lone pairs (two nodes joined by one labelled edge and
@@ -370,6 +524,31 @@ mod tests {
                 assert!(left_b >= right_a - 1e-6, "overlap in layer");
             }
         }
+    }
+
+    #[test]
+    fn one_to_one_chains_form_blocks_and_line_up() {
+        // 1 -> 2 -> 3 is a plain chain; 3 has two children, so the block
+        // stops at 3. 4 has two parents (3 and 6), so it joins none.
+        let mut w = build(
+            &[1, 2, 3, 4, 5, 6, 7],
+            &[(1, 2), (2, 3), (3, 4), (3, 5), (6, 4), (6, 7)],
+            (60.0, 30.0),
+        );
+        let id: HashMap<NodeId, usize> = w.real_idx.clone();
+        let blocks = Blocks::new(&w);
+        let chain = blocks.of(id[&1]).expect("1 starts a block");
+        assert_eq!(chain, &[id[&1], id[&2], id[&3]]);
+        assert!(blocks.of(id[&4]).is_none(), "a node with two parents stays free");
+        assert_eq!(blocks.of(id[&5]), None);
+
+        let cfg = LayoutConfig {
+            straight_chains: true,
+            ..LayoutConfig::default()
+        };
+        assign(&mut w, &cfg);
+        let x = |n: NodeId| w.x[id[&n]];
+        assert!((x(1) - x(2)).abs() < 1e-6 && (x(2) - x(3)).abs() < 1e-6);
     }
 
     #[test]

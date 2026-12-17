@@ -160,6 +160,10 @@ pub struct LayoutConfig {
     /// Keep every edge on one side of each frame it passes beside
     /// (`sides.rs`), so no edge cuts through a frame holding neither end.
     pub frame_sides: bool,
+    /// Move chains of one-to-one edges as one block on a shared centre line
+    /// (`coord.rs`, as Brandes & Köpf align them), so those edges draw
+    /// straight instead of bending a few pixels between neighbours.
+    pub straight_chains: bool,
 }
 
 impl Default for LayoutConfig {
@@ -172,6 +176,7 @@ impl Default for LayoutConfig {
             pull_sources: false,
             transpose: false,
             frame_sides: false,
+            straight_chains: false,
         }
     }
 }

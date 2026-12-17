@@ -55,7 +55,11 @@ impl Ctx<'_> {
                 c.lean = Some(left);
             }
         }
-        let layout = layout_with(&g, &LayoutConfig::default()).unwrap_or_default();
+        let cfg = LayoutConfig {
+            straight_chains: true,
+            ..LayoutConfig::default()
+        };
+        let layout = layout_with(&g, &cfg).unwrap_or_default();
         let raw_h = layout.height;
         let title_h = self.title_h;
         let transform = move |(sx, sy): (f64, f64)| -> (f64, f64) {

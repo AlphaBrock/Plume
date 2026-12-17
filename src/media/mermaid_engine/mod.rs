@@ -56,6 +56,8 @@ pub use mermaid::{
 };
 #[cfg(test)]
 pub use mermaid::render_mermaid_sync;
+#[cfg(test)]
+mod layout_tests;
 pub use worker::drain_svg_raster_queue;
 
 /// 清空 Mermaid 与公式光栅内存缓存并登记释放 GPU 纹理（关闭所有文档回主页时调用）。
