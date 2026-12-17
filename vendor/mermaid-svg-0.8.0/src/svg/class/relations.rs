@@ -162,11 +162,14 @@ fn style_for(
 
 pub(super) fn define_markers(svg: &mut SvgBuilder, theme: &Theme) {
     let flow_edge_stroke = &theme.flow_edge_stroke;
+    // Hollow markers take the page background, not white, so they stay
+    // hollow on a dark theme.
+    let bg = &theme.bg;
     // Triangle (hollow) for inheritance/realization — drawn at the parent end
     let triangle = format!(
         "<marker id=\"cls-triangle\" viewBox=\"0 0 12 12\" refX=\"11\" refY=\"6\" \
          markerWidth=\"14\" markerHeight=\"14\" orient=\"auto-start-reverse\">\
-         <path d=\"M0 0 L11 6 L0 12 Z\" fill=\"#fff\" stroke=\"{flow_edge_stroke}\" stroke-width=\"1.5\"/>\
+         <path d=\"M0 0 L11 6 L0 12 Z\" fill=\"{bg}\" stroke=\"{flow_edge_stroke}\" stroke-width=\"1.5\"/>\
          </marker>"
     );
     // refX sits at the node-side tip (x=16) so the diamond body extends
@@ -182,14 +185,14 @@ pub(super) fn define_markers(svg: &mut SvgBuilder, theme: &Theme) {
     let diamond_open = format!(
         "<marker id=\"cls-diamond-open\" viewBox=\"0 0 16 8\" refX=\"16\" refY=\"4\" \
          markerWidth=\"16\" markerHeight=\"8\" orient=\"auto-start-reverse\">\
-         <path d=\"M0 4 L8 0 L16 4 L8 8 Z\" fill=\"#fff\" stroke=\"{flow_edge_stroke}\" stroke-width=\"1.5\"/>\
+         <path d=\"M0 4 L8 0 L16 4 L8 8 Z\" fill=\"{bg}\" stroke=\"{flow_edge_stroke}\" stroke-width=\"1.5\"/>\
          </marker>"
     );
     // Lollipop interface socket — a hollow circle just off the interface end.
     let lollipop = format!(
         "<marker id=\"cls-lollipop\" viewBox=\"0 0 12 12\" refX=\"11\" refY=\"6\" \
          markerWidth=\"14\" markerHeight=\"14\" orient=\"auto-start-reverse\">\
-         <circle cx=\"6\" cy=\"6\" r=\"5\" fill=\"#fff\" stroke=\"{flow_edge_stroke}\" stroke-width=\"1.5\"/>\
+         <circle cx=\"6\" cy=\"6\" r=\"5\" fill=\"{bg}\" stroke=\"{flow_edge_stroke}\" stroke-width=\"1.5\"/>\
          </marker>"
     );
     svg.defs_raw(&triangle);

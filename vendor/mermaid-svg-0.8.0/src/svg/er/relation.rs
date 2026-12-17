@@ -112,7 +112,7 @@ pub(super) fn draw_cardinality(
                 ax + ux * (CARD_GAP - 4.0),
                 ay + uy * (CARD_GAP - 4.0),
                 5.0,
-                &format!("fill=\"#fff\" stroke=\"{flow_edge_stroke}\" stroke-width=\"1.5\""),
+                &format!("fill=\"{}\" stroke=\"{flow_edge_stroke}\" stroke-width=\"1.5\"", theme.bg),
             );
             let (ix, iy) = (ax + ux * (CARD_GAP + 4.0), ay + uy * (CARD_GAP + 4.0));
             svg.line(
@@ -143,7 +143,7 @@ pub(super) fn draw_cardinality(
                 ax + ux * ZERO_MORE_CIRCLE_D,
                 ay + uy * ZERO_MORE_CIRCLE_D,
                 CARD_CIRCLE_R,
-                &format!("fill=\"#fff\" stroke=\"{flow_edge_stroke}\" stroke-width=\"1.5\""),
+                &format!("fill=\"{}\" stroke=\"{flow_edge_stroke}\" stroke-width=\"1.5\"", theme.bg),
             );
         }
     }

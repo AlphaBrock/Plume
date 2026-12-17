@@ -268,12 +268,13 @@ fn clip_to_node(
 
 pub(super) fn define_markers(svg: &mut SvgBuilder, theme: &Theme) {
     let flow_edge_stroke = &theme.flow_edge_stroke;
+    let bg = &theme.bg;
     // Slightly larger than the 10px default to match upstream's arrowheads (#331).
     svg.def_arrow_marker("arrow-filled", flow_edge_stroke, 10, 12);
     svg.defs_raw(&format!(
         "<marker id=\"arrow-circle\" viewBox=\"0 0 12 12\" refX=\"10\" refY=\"6\" \
          markerWidth=\"12\" markerHeight=\"12\" orient=\"auto-start-reverse\">\
-         <circle cx=\"6\" cy=\"6\" r=\"5\" fill=\"#fff\" stroke=\"{flow_edge_stroke}\" stroke-width=\"1.5\"/></marker>"
+         <circle cx=\"6\" cy=\"6\" r=\"5\" fill=\"{bg}\" stroke=\"{flow_edge_stroke}\" stroke-width=\"1.5\"/></marker>"
     ));
     svg.defs_raw(&format!(
         "<marker id=\"arrow-cross\" viewBox=\"0 0 10 10\" refX=\"5\" refY=\"5\" \
