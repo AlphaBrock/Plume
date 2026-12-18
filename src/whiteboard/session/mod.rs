@@ -1218,6 +1218,7 @@ impl Render for WhiteboardSession {
 
         self.sync_inputs(window, cx);
         self.sync_comments(window, cx);
+        self.sync_mermaid(window, cx);
         let comment_layer = self.render_comment_layer(pal, locale, cx);
         let props = self.render_style_panel(pal, locale, scale, dark, cx);
         let popover = self.render_style_popover(pal, locale, scale, dark, cx);

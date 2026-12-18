@@ -40,6 +40,8 @@ pub(super) struct MermaidDialog {
     error: Option<SharedString>,
     /// 打开时窗口的缩放倍率：预览按它画，一个像素对一个屏幕像素
     scale: f32,
+    /// 下一帧把焦点放进输入框：刚打开时输入框还没画出来，这时给它的焦点会丢掉
+    focus_input: bool,
 }
 
 impl MermaidDialog {
@@ -64,8 +66,17 @@ impl WhiteboardSession {
             }
             input.focus(window, cx);
         });
-        self.mermaid = Some(MermaidDialog { scale: window.scale_factor(), ..MermaidDialog::default() });
+        self.mermaid = Some(MermaidDialog { scale: window.scale_factor(), focus_input: true, ..MermaidDialog::default() });
         self.refresh_mermaid(cx);
+    }
+
+    /// 每一帧开头：上一帧刚打开的对话框，把焦点放进输入框。
+    pub(super) fn sync_mermaid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = &mut self.mermaid
+            && std::mem::take(&mut dialog.focus_input)
+        {
+            self.mermaid_input.update(cx, |input, cx| input.focus(window, cx));
+        }
     }
 
     pub(super) fn close_mermaid(&mut self) -> bool {
@@ -84,15 +95,17 @@ impl WhiteboardSession {
             return;
         };
         let source = self.mermaid_input.read(cx).value().to_string();
-        let mut next = MermaidDialog { scale, ..MermaidDialog::default() };
+        let focus_input = self.mermaid.as_ref().is_some_and(|dialog| dialog.focus_input);
+        let mut next = MermaidDialog { scale, focus_input, ..MermaidDialog::default() };
         match mermaid::render(&source) {
             Ok(diagram) => {
-                // 预览画的就是要放进画布的东西，用画布当前的样式
+                // 预览画的就是要放进画布的东西，用画布当前的样式；深色主题下按画布深色时的样子画
+                let dark = cx.global::<crate::Shell>().dark;
                 let elements = diagram.to_elements(self.editor.style, render::measure);
                 let shown: Vec<&Element> = elements.iter().collect();
                 let area = render::export_area(&shown).unwrap_or_default();
                 let fit = (PREVIEW.0 / area.w.max(1.)).min(PREVIEW.1 / area.h.max(1.)).min(1.);
-                next.preview = render::export(&mut self.renderer, &shown, fit * scale, true).and_then(to_image);
+                next.preview = render::export_toned(&mut self.renderer, &shown, fit * scale, true, dark).and_then(to_image);
                 next.size = vec2(area.w * fit, area.h * fit);
                 next.editable = diagram.editable();
                 next.elements = elements;

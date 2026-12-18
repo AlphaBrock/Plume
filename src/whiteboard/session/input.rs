@@ -176,16 +176,18 @@ impl WhiteboardSession {
         let key = keystroke.key.as_str();
         let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
         let shift = keystroke.modifiers.shift;
-        // 导入 Mermaid 对话框是模态的：Esc 关掉，Ctrl+Enter 插入，其它按键留给输入框，不落到后面的画布上
+        // 导入 Mermaid 对话框是模态的：Esc 关掉，Ctrl+Enter 插入；其它按键不落到后面的画布上，
+        // 但也不拦（拦了就不交给输入法），留给对话框里的输入框
         if self.mermaid.is_some() {
             if key == "escape" {
                 self.close_mermaid();
                 window.focus(&self.focus, cx);
                 cx.notify();
+                cx.stop_propagation();
             } else if ctrl && key == "enter" {
                 self.insert_mermaid(window, cx);
+                cx.stop_propagation();
             }
-            cx.stop_propagation();
             return;
         }
         // 导出对话框、色板、端点弹层先收起
