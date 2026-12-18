@@ -586,17 +586,19 @@ mod tests {
         for src in [1u64, 2, 3] {
             cache.natural.insert(src, Natural::Ready(1400.0));
         }
+        // 先画好：光栅化慢（并行跑测试时可能超过 1 秒），不能夹在两次查缓存之间，否则第一张已经算滚走了
+        let (first, second, third) = (big(), big(), big());
         let Lookup::Raster(k1, _) = cache.lookup1(1, 1400.0) else { panic!("first diagram rasters") };
-        assert!(cache.complete(k1, big()));
+        assert!(cache.complete(k1, first));
         let Lookup::Raster(k2, _) = cache.lookup1(2, 1400.0) else { panic!("second diagram rasters") };
-        assert!(cache.complete(k2, big()));
+        assert!(cache.complete(k2, second));
         // 两张都在屏幕上：谁也不能被挤掉，否则会轮流重画、一直闪「正在渲染」
         assert!(matches!(cache.lookup1(1, 1400.0), Lookup::Done(MermaidStatus::Ready(_))));
         assert!(matches!(cache.lookup1(2, 1400.0), Lookup::Done(MermaidStatus::Ready(_))));
         // 早就滚走的那张给新图让位
         cache.variants.get_mut(&k1).unwrap().1 = Instant::now() - Duration::from_secs(5);
         let Lookup::Raster(k3, _) = cache.lookup1(3, 1400.0) else { panic!("third diagram rasters") };
-        assert!(cache.complete(k3, big()));
+        assert!(cache.complete(k3, third));
         assert!(!cache.entries.contains_key(&k1), "off-screen diagram dropped");
         assert!(cache.entries.contains_key(&k2) && cache.entries.contains_key(&k3));
     }
