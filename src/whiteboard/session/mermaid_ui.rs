@@ -131,7 +131,7 @@ impl WhiteboardSession {
             return;
         }
         self.close_mermaid();
-        self.editor.insert_centered(elements, self.size);
+        self.editor.insert_in_view(elements, self.size);
         window.focus(&self.focus, cx);
         self.after(cx);
     }
@@ -145,7 +145,7 @@ impl WhiteboardSession {
         if elements.is_empty() {
             return false;
         }
-        self.editor.insert_centered(elements, self.size);
+        self.editor.insert_in_view(elements, self.size);
         self.after(cx);
         true
     }

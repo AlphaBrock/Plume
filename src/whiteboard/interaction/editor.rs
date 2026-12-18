@@ -12,7 +12,7 @@ use crate::whiteboard::core::model::{
     Picture, Vec2, handles_beside, inside_polygon, resized, rotation_toward, snap_direction, vec2,
 };
 use crate::whiteboard::core::route;
-use crate::whiteboard::render::{Camera, extent};
+use crate::whiteboard::render::{Camera, extent, footprint};
 use crate::whiteboard::render::rough::Rng;
 use crate::whiteboard::core::text_edit::{self, TextEdit};
 
@@ -39,6 +39,8 @@ const DRAG_THRESHOLD: f32 = 3.;
 const SYNC_TOLERANCE: f32 = 0.01;
 /// 插入的图片最多占窗口的多大一部分
 const PICTURE_FIT: f32 = 0.6;
+/// 导入、插入的新内容和已有内容之间至少留这么宽（画布单位）
+const INSERT_GAP: f32 = 40.;
 /// 形状在折线旁边这么近的地方动了，折线就重新找一次路
 const REROUTE_REACH: f32 = 48.;
 const HISTORY_LIMIT: usize = 50;
@@ -1763,12 +1765,14 @@ impl Editor {
         });
     }
 
-    /// 把一张图片放到窗口中间，太大就缩小到合适的大小。size 是图片本来的宽高。
+    /// 把一张图片放到窗口中间的空地上（见 [`Editor::free_spot`]），太大就缩小到合适的大小。
+    /// size 是图片本来的宽高。
     pub fn insert_picture(&mut self, picture: Picture, size: (f32, f32), viewport: Vec2) {
         let room = viewport * (PICTURE_FIT / self.camera.zoom);
         let shrink = (room.x / size.0).min(room.y / size.1).min(1.);
         let (width, height) = (size.0 * shrink, size.1 * shrink);
-        let center = self.camera.to_scene(viewport * 0.5);
+        let center = self.free_spot(vec2(width, height), self.camera.to_scene(viewport * 0.5));
+        self.reveal(Rect { x: center.x - width / 2., y: center.y - height / 2., w: width, h: height }, viewport);
         self.change(|editor| {
             let (id, seed) = (editor.new_id(), editor.new_seed());
             let origin = center - vec2(width / 2., height / 2.);
@@ -1863,14 +1867,96 @@ impl Editor {
         });
     }
 
-    /// 把一组新元素放到窗口中间，比如导入的图表。viewport 是画布区域的大小（屏幕像素）。
-    pub fn insert_centered(&mut self, elements: Vec<Element>, viewport: Vec2) {
+    /// 把一组新元素（导入的图表、文件）放到窗口中间的空地上（见 [`Editor::free_spot`]），
+    /// 不在视野里就把视图移过去。viewport 是画布区域的大小（屏幕像素）。
+    pub fn insert_in_view(&mut self, elements: Vec<Element>, viewport: Vec2) {
         let Some(area) = extent(elements.iter()) else {
             return;
         };
-        let target = self.camera.to_scene(viewport * 0.5);
-        self.change(|editor| editor.insert_copies(elements, target - area.center()));
+        let target = self.free_spot(vec2(area.w, area.h), self.camera.to_scene(viewport * 0.5));
+        let offset = target - area.center();
+        self.reveal(Rect { x: area.x + offset.x, y: area.y + offset.y, ..area }, viewport);
+        self.change(|editor| editor.insert_copies(elements, offset));
         self.tool = Tool::Select;
+    }
+
+    /// 放一块 size 大小的新内容的中心：wanted（一般是视口中心）放得下、不压着已有的东西就放那里；
+    /// 否则在已有内容的上下左右找紧挨着的位置（和旁边的内容对齐，留出 [`INSERT_GAP`]），
+    /// 取不压东西、离 wanted 最近的。最外面一圈总是空的，一定找得到。评论标记不算占地方。
+    ///
+    /// 挨得近的元素（一张图的节点和连着它们的箭头）合成一整块算：图里节点之间的空隙不能塞别的东西，
+    /// 否则两张图虽然元素各不相压，看起来还是搅在一起。
+    pub fn free_spot(&self, size: Vec2, wanted: Vec2) -> Vec2 {
+        let near = |a: Rect, b: Rect| a.expanded(INSERT_GAP / 2. - 1.).intersects(b.expanded(INSERT_GAP / 2. - 1.));
+        let mut clusters: Vec<Rect> = Vec::new();
+        for element in self.elements.iter().filter(|element| element.kind != Kind::Comment) {
+            let mut merged = footprint(element);
+            // 合大以后可能又碰到别的块，一直合到不再变
+            loop {
+                let count = clusters.len();
+                clusters.retain(|cluster| {
+                    let touches = near(*cluster, merged);
+                    if touches {
+                        merged = merged.union(*cluster);
+                    }
+                    !touches
+                });
+                if clusters.len() == count {
+                    break;
+                }
+            }
+            clusters.push(merged);
+        }
+        let taken: Vec<Rect> = clusters.into_iter().map(|cluster| cluster.expanded(INSERT_GAP)).collect();
+        let (half_w, half_h) = (size.x / 2., size.y / 2.);
+        // 候选位置正好贴着间距的边；边挨边不算压着，缩一点再比，免得浮点误差把它们全排除掉
+        let fits = |center: Vec2| {
+            let spot = Rect { x: center.x - half_w, y: center.y - half_h, w: size.x, h: size.y }.expanded(-0.5);
+            !taken.iter().any(|other| other.intersects(spot))
+        };
+        if fits(wanted) {
+            return wanted;
+        }
+        let mut candidates = Vec::with_capacity(taken.len() * 8 + 4);
+        for o in &taken {
+            // 紧挨着右边、左边、下边、上边：和 wanted 对齐，或者和这个元素本身（不算间距）的上边、左边对齐
+            let (right, left) = (o.right() + half_w, o.x - half_w);
+            let (below, above) = (o.bottom() + half_h, o.y - half_h);
+            let (top, side) = (o.y + INSERT_GAP + half_h, o.x + INSERT_GAP + half_w);
+            candidates.extend([
+                vec2(right, wanted.y),
+                vec2(left, wanted.y),
+                vec2(wanted.x, below),
+                vec2(wanted.x, above),
+                vec2(right, top),
+                vec2(left, top),
+                vec2(side, below),
+                vec2(side, above),
+            ]);
+        }
+        let fallback = taken.iter().copied().reduce(Rect::union).map_or(wanted, |all| vec2(all.right() + half_w, all.y + half_h));
+        candidates
+            .into_iter()
+            .filter(|center| fits(*center))
+            .min_by(|a, b| (*a - wanted).length().total_cmp(&(*b - wanted).length()))
+            .unwrap_or(fallback)
+    }
+
+    /// 让 area（画布坐标）出现在窗口里：已经整个看得见就不动；否则移到正中，太大时缩小到放得下。
+    pub fn reveal(&mut self, area: Rect, viewport: Vec2) {
+        let seen = {
+            let (top_left, bottom_right) = (self.camera.to_scene(Vec2::default()), self.camera.to_scene(viewport));
+            Rect { x: top_left.x, y: top_left.y, w: bottom_right.x - top_left.x, h: bottom_right.y - top_left.y }
+        };
+        if seen.contains_rect(area) {
+            return;
+        }
+        let available = vec2((viewport.x - FIT_PADDING * 2.).max(1.), (viewport.y - FIT_PADDING * 2.).max(1.));
+        let zoom = (available.x / area.w.max(1.)).min(available.y / area.h.max(1.)).min(self.camera.zoom).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.camera = Camera {
+            scroll: viewport * (0.5 / zoom) - area.center(),
+            zoom,
+        };
     }
 
     pub fn select_all(&mut self) {
@@ -3204,7 +3290,7 @@ mod tests {
         second.points.push(vec2(0., 50.));
         second.refresh_size();
         second.start_bind = Some(Bind { id: "a".into(), ratio: vec2(0.5, 1.) });
-        editor.insert_centered(vec![first, second], vec2(800., 600.));
+        editor.insert_in_view(vec![first, second], vec2(800., 600.));
         assert_eq!(editor.elements.len(), 2);
         let rect = &editor.elements[0];
         assert_ne!(rect.id, "a");
@@ -3213,6 +3299,72 @@ mod tests {
         assert_eq!(editor.selected.len(), 2);
         editor.undo();
         assert!(editor.elements.is_empty());
+    }
+
+    /// 一块 100×50 的矩形，左上角在原点，用来反复导入。
+    fn block() -> Vec<Element> {
+        let mut rect = Element::new(Kind::Rectangle, "a".into(), 1, Style::default(), vec2(0., 0.));
+        (rect.width, rect.height) = (100., 50.);
+        vec![rect]
+    }
+
+    #[test]
+    fn repeated_imports_go_to_empty_space_and_never_overlap() {
+        let mut editor = editor();
+        let viewport = vec2(800., 600.);
+        for _ in 0..6 {
+            editor.insert_in_view(block(), viewport);
+        }
+        let boxes: Vec<Rect> = editor.elements.iter().map(|element| element.bounds()).collect();
+        assert_eq!(boxes.len(), 6);
+        for (index, first) in boxes.iter().enumerate() {
+            for second in &boxes[index + 1..] {
+                // 不重叠，还留出间距
+                assert!(!first.expanded(INSERT_GAP - 1.).intersects(*second), "{first:?} {second:?}");
+            }
+        }
+        // 第一块在正中，后面的挨着放，不会跑得很远
+        assert_eq!((boxes[0].x, boxes[0].y), (350., 275.));
+        let all = boxes.iter().copied().reduce(Rect::union).unwrap();
+        assert!(all.w < 800. && all.h < 600., "{all:?}");
+    }
+
+    #[test]
+    fn an_import_beside_another_lines_up_with_it() {
+        let mut editor = editor();
+        let viewport = vec2(800., 600.);
+        // 先放一块占住正中，下一块放到它旁边时和它上边或左边对齐
+        editor.insert_in_view(block(), viewport);
+        editor.insert_in_view(block(), viewport);
+        let (first, second) = (editor.elements[0].bounds(), editor.elements[1].bounds());
+        assert!((first.y - second.y).abs() < 0.01 || (first.x - second.x).abs() < 0.01, "{first:?} {second:?}");
+    }
+
+    #[test]
+    fn pictures_also_go_beside_what_is_there() {
+        let mut editor = editor();
+        editor.insert_in_view(block(), vec2(800., 600.));
+        let picture = Picture { id: "p".into(), mime: "image/png".into(), data: std::sync::Arc::new(Vec::new()) };
+        editor.insert_picture(picture, (100., 50.), vec2(800., 600.));
+        let (first, second) = (editor.elements[0].bounds(), editor.elements[1].bounds());
+        assert!(!first.intersects(second), "{first:?} {second:?}");
+    }
+
+    #[test]
+    fn a_spot_out_of_view_brings_the_view_along() {
+        let mut editor = editor();
+        let viewport = vec2(800., 600.);
+        // 一块大板子占满了视野，新内容只能放到外面
+        let mut wall = Element::new(Kind::Rectangle, "w".into(), 1, Style::default(), vec2(-200., -200.));
+        (wall.width, wall.height) = (1200., 1000.);
+        editor.insert_in_view(vec![wall], viewport);
+        editor.camera = Camera::default();
+        editor.insert_in_view(block(), viewport);
+        let placed = editor.elements[1].bounds();
+        let (top_left, bottom_right) = (editor.camera.to_scene(Vec2::default()), editor.camera.to_scene(viewport));
+        let seen = Rect { x: top_left.x, y: top_left.y, w: bottom_right.x - top_left.x, h: bottom_right.y - top_left.y };
+        assert!(seen.contains_rect(placed), "{placed:?} not in {seen:?}");
+        assert!(!placed.intersects(editor.elements[0].bounds()));
     }
 
     #[test]

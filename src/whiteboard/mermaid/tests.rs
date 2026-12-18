@@ -380,9 +380,9 @@ fn imported_diagrams_survive_saving_and_a_second_import() {
         }
         // 同一张图导入两次：点一张表只选中这一次导入的
         let mut editor = Editor::new(measure, 7);
-        editor.insert_centered(elements.clone(), vec2(800., 600.));
+        editor.insert_in_view(elements.clone(), vec2(800., 600.));
         let first: Vec<String> = editor.elements.iter().map(|element| element.id.clone()).collect();
-        editor.insert_centered(elements.clone(), vec2(800., 600.));
+        editor.insert_in_view(elements.clone(), vec2(800., 600.));
         let groups = |editor: &Editor, ids: &[String]| -> Vec<String> {
             editor.elements.iter().filter(|element| ids.contains(&element.id)).flat_map(|element| element.groups.clone()).collect()
         };
@@ -489,4 +489,68 @@ fn class_styles_and_clean_edges() {
         assert!(arrow.points.windows(2).all(|pair| (pair[0].x - pair[1].x).abs() < 0.01 || (pair[0].y - pair[1].y).abs() < 0.01));
         assert!(arrow.start_bind.is_some() && arrow.end_bind.is_some());
     }
+}
+
+/// 复杂的图（带子图的长流程图、嵌套子图、类图、ER、时序图、转成图片的饼图）混着反复导入：
+/// 每两次导入占的地方都不重叠，还留着间距；最后一次导入在视野里。
+#[test]
+fn complex_diagrams_imported_again_and_again_never_overlap() {
+    const REPRO: &str = r#"flowchart LR
+    subgraph MainPlaybook["Primary Playbook: SO{C}² Heartbeat"]
+        A["Cron Scheduler\n(Scheduled Trigger)"] --> B["Generate Body\n(Expression Evaluator\nBuild OCSF Fields)"]
+        B --> C["Send Heartbeat\n(HTTP Client Processor\nHTTPS + mTLS POST)"]
+        C -->|"HTTP 2xx Success"| D["Notify Team\n(Success Confirmation Email)"]
+        D --> E["Trash 1\n(End)"]
+    end
+    C -->|"HTTPS + mTLS\nTCP 10001 /ingest/http"| SOC2["SO{C}² Alert Ingestion Gateway\n(siem-tip-soc-test.eid.local)"]
+    C -.->|"Timeout / mTLS Failure / Non-2xx\nRouted to Error Records"| ERR["Write to Another Pipeline\n(SDC RPC -> localhost:22222\nappId: soc2_error_notify)"]
+    subgraph ErrorPlaybook["Error Notification Playbook"]
+        F["SDC RPC\n(Listening on Port 22222)"] --> G["Notify Team\n(Failure Alert Email)"]
+        G --> H["Trash 1\n(End)"]
+    end
+    ERR -->|"Error Record Transfer via RPC"| F
+    D -->|"SMTP 587"| SMTP["Mail Relay Server\n(smtp.eid.local)"]
+    G -->|"SMTP 587"| SMTP
+"#;
+    let sources = [
+        REPRO,
+        "flowchart TB\n  subgraph outer[外层]\n    subgraph inner[内层]\n      a --> b\n    end\n    b --> c\n    subgraph side[旁边]\n      d --> e\n    end\n  end\n  c --> d\n  e -->|回去| a\n  x[外面] --> outer\n",
+        "classDiagram\n  namespace Shapes {\n    class Shape {\n      <<interface>>\n      +area() float\n    }\n    class Square\n    class Circle\n  }\n  Shape <|.. Square\n  Shape <|.. Circle\n  Canvas \"1\" o-- \"*\" Shape : holds\n  Canvas --> Renderer\n  Renderer ..> Shape : draws\n  note for Canvas \"one per board\"\n",
+        "erDiagram\n  CUSTOMER ||--o{ ORDER : places\n  ORDER ||--|{ LINE : contains\n  PRODUCT ||--o{ LINE : \"ordered in\"\n  CUSTOMER {\n    int id PK\n    string name\n  }\n  ORDER {\n    int id PK\n    int customer FK\n  }\n",
+        "sequenceDiagram\n  autonumber\n  actor U\n  U->>+S: hi\n  S->>D: query\n  D-->>S: rows\n  S-->>-U: ok\n  loop again\n    U-)S: ping\n  end\n  Note over U,D: done\n",
+        "pie title 宠物\n  \"狗\" : 386\n  \"猫\" : 85\n  \"兔\" : 15\n",
+        FLOW,
+    ];
+    let viewport = vec2(1200., 800.);
+    let mut editor = Editor::new(measure, 7);
+    let mut imports: Vec<Vec<String>> = Vec::new();
+    for round in 0..3 {
+        for source in sources {
+            let before: Vec<String> = editor.elements.iter().map(|element| element.id.clone()).collect();
+            editor.insert_in_view(shapes(source), viewport);
+            let added: Vec<String> = editor.elements.iter().map(|element| element.id.clone()).filter(|id| !before.contains(id)).collect();
+            assert!(!added.is_empty(), "round {round}: {source}");
+            imports.push(added);
+            // 刚放进来的整个在视野里
+            let area = render::extent(editor.elements.iter().filter(|element| imports.last().unwrap().contains(&element.id))).unwrap();
+            let (top_left, bottom_right) = (editor.camera.to_scene(Vec2::default()), editor.camera.to_scene(viewport));
+            assert!(
+                area.x >= top_left.x - 0.5 && area.y >= top_left.y - 0.5 && area.right() <= bottom_right.x + 0.5 && area.bottom() <= bottom_right.y + 0.5,
+                "round {round}: {area:?} not in view {top_left:?}..{bottom_right:?}"
+            );
+        }
+    }
+    let areas: Vec<_> = imports
+        .iter()
+        .map(|ids| render::extent(editor.elements.iter().filter(|element| ids.contains(&element.id))).unwrap())
+        .collect();
+    for (index, first) in areas.iter().enumerate() {
+        for (other, second) in areas.iter().enumerate().skip(index + 1) {
+            assert!(!first.expanded(39.).intersects(*second), "import {index} {first:?} overlaps import {other} {second:?}");
+        }
+    }
+    // 不会越放越散：全部放下后的范围不比把它们排成一行还大
+    let all = areas.iter().copied().reduce(|a, b| a.union(b)).unwrap();
+    let row: f32 = areas.iter().map(|area| area.w + 40.).sum();
+    assert!(all.w.max(all.h) < row, "{all:?} wider than one row {row}");
 }

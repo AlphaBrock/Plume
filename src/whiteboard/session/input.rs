@@ -469,10 +469,15 @@ impl WhiteboardSession {
     }
 
     /// 打开的场景换掉整块画布；有认不出的元素时告诉用户丢了几个（原版如此）。
+    /// 导入白板文件：画布还空着就整个载入、看全部；已经有东西（评论也算）时加到旁边的空地上，不换掉、不重叠。
     fn load_scene(&mut self, loaded: file::Loaded, cx: &mut Context<Self>) {
         let skipped = loaded.skipped;
-        self.editor.replace_all(loaded.elements);
-        self.editor.fit(self.size);
+        if self.editor.elements.is_empty() {
+            self.editor.replace_all(loaded.elements);
+            self.editor.fit(self.size);
+        } else {
+            self.editor.insert_in_view(loaded.elements, self.size);
+        }
         self.after(cx);
         if skipped > 0 {
             let locale = cx.global::<Shell>().locale;
@@ -495,7 +500,7 @@ impl WhiteboardSession {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            // 白板文件换掉画布；读不出白板时当成 Mermaid（.mmd 之类），转成图形加到现有内容里
+            // 白板文件加到画布上；读不出白板时当成 Mermaid（.mmd 之类），转成图形加到现有内容里
             let loaded = cx
                 .background_spawn(async move {
                     let bytes = std::fs::read(&path).ok()?;
