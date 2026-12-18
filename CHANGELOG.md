@@ -4,6 +4,23 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.6.1] - 2026-12-18
+
+### Added
+
+- **Import Mermaid into the Whiteboard**: The file bar's Mermaid button or `Ctrl+M` opens a dialog with a live preview. Flowcharts, state and class diagrams become editable shapes, and other types come in as pictures. `.mmd` files can also be imported or dropped onto the board.
+
+### Improved & Performance
+
+- **Cleaner Mermaid Layout**: Subgraphs and class namespaces are laid out as groups, so they no longer overlap or take in outside nodes. Edge labels get their own space, multi-line labels are sized by their lines, and simple chains stay on a straight line.
+- **Tidier Mermaid Edges**: Edges into the same side of a box no longer pile up, their markers sit upright, and class edges route around boxes they don't connect to.
+- **Imports Find Free Space**: Mermaid diagrams, pictures and whiteboard files imported onto a board go to the nearest empty spot instead of stacking. A whiteboard file opened onto a board with content is added beside it instead of replacing it.
+
+### Fixed
+
+- Fixed hollow Mermaid markers looking solid on the dark theme.
+- Fixed two large Mermaid diagrams on screen redrawing each other endlessly.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added
