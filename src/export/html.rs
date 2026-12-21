@@ -268,7 +268,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn path_within_allowed_roots(path: &Path, base_dir: Option<&Path>) -> bool {
+pub(in crate::export) fn path_within_allowed_roots(path: &Path, base_dir: Option<&Path>) -> bool {
     let Ok(canon) = fs::canonicalize(path) else {
         return false;
     };
@@ -285,7 +285,7 @@ fn path_within_allowed_roots(path: &Path, base_dir: Option<&Path>) -> bool {
     false
 }
 
-fn looks_like_svg_bytes(bytes: &[u8]) -> bool {
+pub(in crate::export) fn looks_like_svg_bytes(bytes: &[u8]) -> bool {
     let prefix = &bytes[..bytes.len().min(4096)];
     let s = String::from_utf8_lossy(prefix);
     let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
@@ -544,6 +544,8 @@ fn render_body_and_headings(
     };
     let mut body = markdown::to_html_with_options(&source, &options)
         .unwrap_or_else(|_| format!("<pre>{}</pre>", escape_html(md)));
+    // 清除原生 HTML 中的事件处理器（on*）、危险协议（javascript:/vbscript:/data:text/html）与高危嵌入标签，防御导出 HTML 存储型 XSS
+    body = sanitize_exported_html(&body);
 
     // 标题锚点 + [TOC] 目录（按文档顺序同时收集 Markdown 标题与 HTML 块 <h1..h6>）
     let mut headings: Vec<ExportHeading> = Vec::new();
@@ -673,22 +675,414 @@ pub fn markdown_to_html_body_with_base(
     render_body_and_headings(markdown, dark, base_dir, false).0
 }
 
-/// 官方 Mermaid 的 SVG 根 id 形如 `mmd_12`，样式和箭头 id 都带着它；换成文档里唯一的。
+/// 解码常见 HTML 实体（含十进制/十六进制数字字符引用），用于检测 `java&#x09;script:` 等混淆协议。
+fn decode_html_attr_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(semi_rel) = raw[i + 1..].find(';')
+            && semi_rel <= 12
+        {
+            let entity = &raw[i + 1..i + 1 + semi_rel];
+            let decoded = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else if entity.eq_ignore_ascii_case("colon") {
+                Some(':')
+            } else if entity.eq_ignore_ascii_case("tab") {
+                Some('\t')
+            } else if entity.eq_ignore_ascii_case("newline") {
+                Some('\n')
+            } else if entity.eq_ignore_ascii_case("amp") {
+                Some('&')
+            } else if entity.eq_ignore_ascii_case("quot") {
+                Some('"')
+            } else if entity.eq_ignore_ascii_case("apos") {
+                Some('\'')
+            } else {
+                None
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                i += semi_rel + 2;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_safe_export_url(tag: &str, attr: &str, raw_val: &str) -> bool {
+    let decoded = decode_html_attr_entities(raw_val);
+    let compact: String = decoded
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+        .collect();
+    if compact.is_empty() {
+        return true;
+    }
+    let Some(colon) = compact.find(':') else {
+        return true;
+    };
+    // 冒号之前出现 `/`, `?`, `#` 说明是相对路径/查询/锚点，不是 URI scheme
+    if compact[..colon].contains(['/', '?', '#']) {
+        return true;
+    }
+    let scheme = compact[..colon].to_ascii_lowercase();
+    if matches!(scheme.as_str(), "http" | "https" | "mailto" | "tel") {
+        return true;
+    }
+    // 允许媒体 `src` 使用本地盘符路径（`C:/...`）与 `file:`（后续由 `inline_local_images` 按允许目录校验内联）
+    let is_media_src = attr == "src" && matches!(tag, "img" | "video" | "audio" | "source");
+    if is_media_src && (scheme == "file" || (scheme.len() == 1 && scheme.as_bytes()[0].is_ascii_alphabetic())) {
+        return true;
+    }
+    if scheme == "data" {
+        let lower = compact.to_ascii_lowercase();
+        return matches!(
+            lower.as_str(),
+            s if s.starts_with("data:image/png;")
+                || s.starts_with("data:image/jpeg;")
+                || s.starts_with("data:image/jpg;")
+                || s.starts_with("data:image/gif;")
+                || s.starts_with("data:image/webp;")
+                || s.starts_with("data:image/bmp;")
+                || s.starts_with("data:image/x-icon;")
+                || s.starts_with("data:image/ico;")
+        );
+    }
+    false
+}
+
+fn is_dangerous_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "applet"
+            | "base"
+            | "meta"
+            | "link"
+            | "style"
+            | "template"
+            | "foreignobject"
+    )
+}
+
+fn sanitize_exported_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            let next = html[i..].find('<').map_or(bytes.len(), |rel| i + rel);
+            out.push_str(&html[i..next]);
+            i = next;
+            continue;
+        }
+        // HTML 注释原样保留
+        if html[i..].starts_with("<!--") {
+            let end = html[i + 4..]
+                .find("-->")
+                .map_or(bytes.len(), |rel| i + 4 + rel + 3);
+            out.push_str(&html[i..end]);
+            i = end;
+            continue;
+        }
+        // 找到当前标签结束的 `>`（跳过引号内字符）
+        let mut j = i + 1;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            out.push_str(&html[i..]);
+            break;
+        }
+        let inner = &html[i + 1..j];
+        let trimmed = inner.trim_start();
+        let is_close = trimmed.starts_with('/');
+        let after_slash = if is_close { trimmed[1..].trim_start() } else { trimmed };
+        let name_len = after_slash
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_'))
+            .count();
+        if name_len == 0 {
+            out.push_str(&html[i..=j]);
+            i = j + 1;
+            continue;
+        }
+        let tag_raw = &after_slash[..name_len];
+        let tag_lower = tag_raw.to_ascii_lowercase();
+        if is_dangerous_html_tag(&tag_lower) {
+            out.push_str("&lt;");
+            out.push_str(&html[i + 1..=j]);
+            i = j + 1;
+            continue;
+        }
+        if is_close {
+            out.push_str(&html[i..=j]);
+            i = j + 1;
+            continue;
+        }
+        let mut rest = &after_slash[name_len..];
+        let self_close = rest.trim_end().ends_with('/');
+        if self_close {
+            rest = rest.trim_end().strip_suffix('/').unwrap_or(rest);
+        }
+        out.push('<');
+        out.push_str(tag_raw);
+        // 逐个解析属性，过滤事件处理器与危险 URI
+        let mut pos = 0;
+        let rb = rest.as_bytes();
+        while pos < rb.len() {
+            while pos < rb.len() && rb[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= rb.len() {
+                break;
+            }
+            let attr_start = pos;
+            while pos < rb.len()
+                && !rb[pos].is_ascii_whitespace()
+                && !matches!(rb[pos], b'=' | b'/' | b'>')
+            {
+                pos += 1;
+            }
+            let attr_raw = &rest[attr_start..pos];
+            if attr_raw.is_empty() {
+                pos += 1;
+                continue;
+            }
+            let mut ws = pos;
+            while ws < rb.len() && rb[ws].is_ascii_whitespace() {
+                ws += 1;
+            }
+            let (has_val, val_raw, quote_char) = if ws < rb.len() && rb[ws] == b'=' {
+                pos = ws + 1;
+                while pos < rb.len() && rb[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < rb.len() && (rb[pos] == b'"' || rb[pos] == b'\'') {
+                    let q = rb[pos];
+                    pos += 1;
+                    let vstart = pos;
+                    while pos < rb.len() && rb[pos] != q {
+                        pos += 1;
+                    }
+                    let v = &rest[vstart..pos];
+                    if pos < rb.len() {
+                        pos += 1;
+                    }
+                    (true, v, Some(q as char))
+                } else {
+                    let vstart = pos;
+                    while pos < rb.len() && !rb[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    (true, &rest[vstart..pos], None)
+                }
+            } else {
+                (false, "", None)
+            };
+            let attr_lower = attr_raw.to_ascii_lowercase();
+            if attr_lower.starts_with("on") || matches!(attr_lower.as_str(), "srcdoc" | "formaction") {
+                continue;
+            }
+            let is_url_attr = matches!(
+                attr_lower.as_str(),
+                "href" | "src" | "xlink:href" | "action" | "poster" | "data" | "background"
+            );
+            if is_url_attr && has_val && !is_safe_export_url(&tag_lower, &attr_lower, val_raw) {
+                continue;
+            }
+            out.push(' ');
+            out.push_str(attr_raw);
+            if has_val {
+                out.push('=');
+                match quote_char {
+                    Some(q) => {
+                        out.push(q);
+                        out.push_str(val_raw);
+                        out.push(q);
+                    }
+                    None => {
+                        out.push('"');
+                        out.push_str(&escape_html(val_raw));
+                        out.push('"');
+                    }
+                }
+            }
+        }
+        if self_close {
+            out.push_str(" /");
+        }
+        out.push('>');
+        i = j + 1;
+    }
+    out
+}
+
+/// 给内嵌 SVG 里的全部 `id="..."` 加上按文档唯一的 `plume-svg-{n}-` 前缀，并同步重写
+/// `url(#...)`、`href="#..."`、`xlink:href="#..."` 及 `<style>` 里的 `#id` 选择器，
+/// 避免同一导出文档中多张 Mermaid（固定 `<marker id="cls-triangle">` 等）或多张白板（`<mask id="label-edge-0">` 等）串图。
 fn unique_svg_ids(svg: &str, n: usize) -> String {
-    let head = &svg[..svg.find('>').unwrap_or(0)];
-    let Some(at) = head.find(" id=\"") else {
-        return svg.to_string();
-    };
-    let rest = &head[at + 5..];
-    let Some(end) = rest.find('"') else {
-        return svg.to_string();
-    };
-    let old = &rest[..end];
-    // 只改官方 Mermaid 的 `mmd_N`：它带着请求序号，别的 id 是普通单词，整篇替换会误伤
-    if !old.starts_with("mmd_") || old.len() <= 4 {
+    use std::collections::HashMap;
+
+    let mut ids: HashMap<String, String> = HashMap::new();
+    let bytes = svg.as_bytes();
+    let mut i = 0;
+    while i + 5 < bytes.len() {
+        if bytes[i].is_ascii_whitespace() && svg[i + 1..].starts_with("id=\"") {
+            let start = i + 5;
+            if let Some(end_rel) = svg[start..].find('"') {
+                let id = &svg[start..start + end_rel];
+                if !id.is_empty() && !ids.contains_key(id) {
+                    ids.insert(id.to_string(), format!("plume-svg-{n}-{id}"));
+                }
+                i = start + end_rel + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if ids.is_empty() {
         return svg.to_string();
     }
-    svg.replace(old, &format!("mmd-export-{n}"))
+
+    let is_css_id_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let mut out = String::with_capacity(svg.len() + ids.len() * 32);
+    let mut pos = 0;
+    let mut in_style = false;
+    while pos < bytes.len() {
+        if !in_style && svg[pos..].starts_with("<style") {
+            if let Some(gt) = svg[pos..].find('>') {
+                out.push_str(&svg[pos..pos + gt + 1]);
+                pos += gt + 1;
+                in_style = true;
+                continue;
+            }
+        } else if in_style && svg[pos..].starts_with("</style>") {
+            out.push_str("</style>");
+            pos += 8;
+            in_style = false;
+            continue;
+        }
+
+        if in_style {
+            if bytes[pos] == b'#' {
+                let id_start = pos + 1;
+                let mut id_end = id_start;
+                while id_end < bytes.len() && is_css_id_char(bytes[id_end]) {
+                    id_end += 1;
+                }
+                if id_end > id_start
+                    && let Some(mapped) = ids.get(&svg[id_start..id_end])
+                {
+                    out.push('#');
+                    out.push_str(mapped);
+                    pos = id_end;
+                    continue;
+                }
+            }
+            let ch = svg[pos..].chars().next().unwrap();
+            out.push(ch);
+            pos += ch.len_utf8();
+            continue;
+        }
+
+        // 1. 属性定义 ` id="..."`
+        if bytes[pos].is_ascii_whitespace()
+            && svg[pos + 1..].starts_with("id=\"")
+            && let Some(end_rel) = svg[pos + 5..].find('"')
+        {
+            let id = &svg[pos + 5..pos + 5 + end_rel];
+            if let Some(mapped) = ids.get(id) {
+                out.push(bytes[pos] as char);
+                out.push_str("id=\"");
+                out.push_str(mapped);
+                out.push('"');
+                pos += 5 + end_rel + 1;
+                continue;
+            }
+        }
+
+        // 2. `url(#...)` / `url('#...')` / `url("#...")`
+        if svg[pos..].starts_with("url(") {
+            let mut k = pos + 4;
+            let quote = if k < bytes.len() && (bytes[k] == b'\'' || bytes[k] == b'"') {
+                let q = bytes[k];
+                k += 1;
+                Some(q)
+            } else {
+                None
+            };
+            if k < bytes.len() && bytes[k] == b'#' {
+                let id_start = k + 1;
+                let end_char = quote.unwrap_or(b')');
+                if let Some(end_rel) = svg[id_start..].find(end_char as char) {
+                    let id = &svg[id_start..id_start + end_rel];
+                    let after_id = id_start + end_rel;
+                    let close_pos = if quote.is_some() {
+                        (after_id + 1 < bytes.len() && bytes[after_id + 1] == b')').then_some(after_id + 2)
+                    } else {
+                        Some(after_id + 1)
+                    };
+                    if let (Some(mapped), Some(next_pos)) = (ids.get(id), close_pos) {
+                        out.push_str("url(");
+                        if let Some(q) = quote {
+                            out.push(q as char);
+                        }
+                        out.push('#');
+                        out.push_str(mapped);
+                        if let Some(q) = quote {
+                            out.push(q as char);
+                        }
+                        out.push(')');
+                        pos = next_pos;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 3. `href="#..."`（同时覆盖 `xlink:href="#..."`）
+        if svg[pos..].starts_with("href=\"#")
+            && let Some(end_rel) = svg[pos + 7..].find('"')
+        {
+            let id = &svg[pos + 7..pos + 7 + end_rel];
+            if let Some(mapped) = ids.get(id) {
+                out.push_str("href=\"#");
+                out.push_str(mapped);
+                out.push('"');
+                pos += 7 + end_rel + 1;
+                continue;
+            }
+        }
+
+        let ch = svg[pos..].chars().next().unwrap();
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+    out
 }
 
 fn build_html_sidebar(headings: &[ExportHeading]) -> (String, String) {
@@ -840,12 +1234,25 @@ fn render_html_document(
     } else {
         ""
     };
+    // CSP 纵深防御：仅放行 Plume 自身精确哈希匹配的目录脚本，彻底阻断任何残余内联脚本或事件属性执行
+    let script_src = sidebar_js
+        .strip_prefix("<script>")
+        .and_then(|s| s.strip_suffix("</script>"))
+        .map(|inner| {
+            let hash = crate::platform::updater::sha256_bytes(inner.as_bytes());
+            format!("'sha256-{}'", base64_encode(&hash))
+        })
+        .unwrap_or_else(|| "'none'".to_string());
+    let csp = format!(
+        "default-src 'self' data: https: http:; style-src 'unsafe-inline'; script-src {script_src}; object-src 'none'; base-uri 'none';"
+    );
     format!(
         r#"<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="{csp}" />
 <title>{escaped_title}</title>
 <style>
   * {{ box-sizing: border-box; }}
@@ -1274,5 +1681,44 @@ mod tests {
         assert!(html.contains("alert-note"), "lowercase [!note] must render alert-note: {html}");
         assert!(html.contains("<mark>重点</mark>"), "CRLF blockquote highlight must work: {html}");
         assert!(html.contains("x<sup>2</sup>"), "CRLF blockquote sup must work: {html}");
+    }
+
+    #[test]
+    fn html_export_sanitizes_xss_vectors_emits_csp_and_isolates_svg_ids() {
+        let md = r#"# XSS Check
+
+<img src="x" onerror="alert(1)">
+<details open ontoggle="alert(2)"><summary>s</summary>hi</details>
+<a href="java&#x09;script:alert(3)">click</a>
+<object data="https://evil.example/a.swf"></object>
+
+```mermaid
+classDiagram
+  A <|-- B
+```
+
+```mermaid
+classDiagram
+  C <|-- D
+```
+"#;
+        let html = render_standalone_html("Sec", md, false, None);
+        assert!(!html.contains("onerror"), "inline event handler must be stripped: {html}");
+        assert!(!html.contains("ontoggle"), "ontoggle handler must be stripped: {html}");
+        assert!(!html.contains("java&#x09;script:"), "obfuscated javascript: URI must be stripped: {html}");
+        assert!(!html.contains("<object "), "dangerous <object> tag must be neutralized: {html}");
+        assert!(html.contains("http-equiv=\"Content-Security-Policy\""), "CSP header must be present");
+        assert!(html.contains("'sha256-"), "sidebar script must be pinned by sha256 hash");
+
+        // 多张 Mermaid 图的内部 marker id 必须带不同前缀互不冲突
+        assert!(html.contains("plume-svg-1-"), "first svg ids must be prefixed");
+        assert!(html.contains("plume-svg-2-"), "second svg ids must be prefixed");
+
+        // 多张白板同名 mask id 也必须带不同前缀
+        let wb_svg = r##"<svg><mask id="label-edge-0"><rect/></mask><g mask="url(#label-edge-0)"/></svg>"##;
+        let s1 = unique_svg_ids(wb_svg, 1);
+        let s2 = unique_svg_ids(wb_svg, 2);
+        assert!(s1.contains("id=\"plume-svg-1-label-edge-0\"") && s1.contains("url(#plume-svg-1-label-edge-0)"));
+        assert!(s2.contains("id=\"plume-svg-2-label-edge-0\"") && s2.contains("url(#plume-svg-2-label-edge-0)"));
     }
 }

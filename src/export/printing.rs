@@ -84,9 +84,10 @@ pub(crate) mod wv2 {
         (Rc::new(RefCell::new(Some(tx))), rx)
     }
 
-    fn send_slot<T>(slot: &OnceSlot<T>, value: T) {
-        if let Some(tx) = slot.borrow_mut().take() {
-            let _ = tx.send(value);
+    fn send_slot<T>(slot: &OnceSlot<T>, value: T) -> Result<(), T> {
+        match slot.borrow_mut().take() {
+            Some(tx) => tx.send(value),
+            None => Err(value),
         }
     }
 
@@ -166,7 +167,7 @@ pub(crate) mod wv2 {
                 &HSTRING::from(profile_dir.as_os_str()),
                 env_options.as_ref(),
                 &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
-                    send_slot(
+                    let _ = send_slot(
                         &env_tx,
                         hr.and_then(|_| env.ok_or_else(|| windows::core::Error::from(E_POINTER))),
                     );
@@ -182,19 +183,20 @@ pub(crate) mod wv2 {
             .map_err(|_| PdfError::MissingRuntime)?;
 
         let (ctl_tx, ctl_rx) = oneshot_slot::<windows::core::Result<ICoreWebView2Controller>>();
-        unsafe {
-            env.CreateCoreWebView2Controller(
-                host,
-                &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, ctl| {
-                    send_slot(
-                        &ctl_tx,
-                        hr.and_then(|_| ctl.ok_or_else(|| windows::core::Error::from(E_POINTER))),
-                    );
-                    Ok(())
-                })),
-            )
-        }
-        .map_err(|e| PdfError::Failed(e.to_string()))?;
+        let ctl_handler =
+            CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, ctl| {
+                let result =
+                    hr.and_then(|_| ctl.ok_or_else(|| windows::core::Error::from(E_POINTER)));
+                // 若等待方已超时丢弃接收端，立即关闭迟到的孤儿控制器，避免 COM/WebView2 子进程资源泄漏
+                if let Err(Ok(orphaned)) = send_slot(&ctl_tx, result) {
+                    unsafe {
+                        let _ = orphaned.Close();
+                    }
+                }
+                Ok(())
+            }));
+        unsafe { env.CreateCoreWebView2Controller(host, &ctl_handler) }
+            .map_err(|e| PdfError::Failed(e.to_string()))?;
 
         let controller = wait_oneshot(ctl_rx, Some(timeout), cx)
             .await
@@ -338,7 +340,7 @@ pub(crate) mod wv2 {
                         if let Some(a) = args {
                             let _ = a.IsSuccess(&mut ok);
                         }
-                        send_slot(&nav_tx, ok.as_bool());
+                        let _ = send_slot(&nav_tx, ok.as_bool());
                         Ok(())
                     })),
                     &mut token,
@@ -392,7 +394,7 @@ pub(crate) mod wv2 {
                 &HSTRING::from(output_path.as_os_str()),
                 &settings,
                 &PrintToPdfCompletedHandler::create(Box::new(move |hr, ok| {
-                    send_slot(&done_tx, hr.is_ok() && ok);
+                    let _ = send_slot(&done_tx, hr.is_ok() && ok);
                     Ok(())
                 })),
             )

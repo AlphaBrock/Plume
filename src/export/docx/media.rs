@@ -315,10 +315,17 @@ fn load_image_source(
         return Some((bytes, ext, None));
     }
 
-    if let Some(path) = image_cache::resolve_local_image_path(trimmed, base_dir) {
+    if let Some(path) = image_cache::resolve_local_image_path(trimmed, base_dir)
+        && crate::export::html::path_within_allowed_roots(&path, base_dir)
+    {
         let meta = fs::metadata(&path).ok()?;
         if meta.is_file() && meta.len() <= MAX_IMAGE_FILE_BYTES {
             let bytes = fs::read(&path).ok()?;
+            let is_valid_image =
+                image::guess_format(&bytes).is_ok() || crate::export::html::looks_like_svg_bytes(&bytes);
+            if !is_valid_image {
+                return None;
+            }
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())

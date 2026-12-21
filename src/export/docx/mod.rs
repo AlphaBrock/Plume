@@ -514,4 +514,34 @@ mod tests {
         assert!(doc.contains("同城（~1 ms）放大 20~60 倍"), "single tilde text altered: {doc}");
         assert_eq!(doc.matches("<w:strike/>").count(), 1, "only double tilde should strike: {doc}");
     }
+
+    #[test]
+    fn docx_export_blocks_out_of_root_and_non_image_files() {
+        let base = std::env::temp_dir().join(format!(
+            "plume-docx-sec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let doc_dir = base.join("doc");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let png = crate::media::image_cache::encode_rgba_to_png(&[255, 0, 0, 255], 1, 1).unwrap();
+        std::fs::write(outside_dir.join("secret.png"), &png).unwrap();
+        std::fs::write(doc_dir.join("notes.txt"), "PRIVATE_SECRET_DATA").unwrap();
+
+        let md = "![outside](../outside/secret.png)\n\n![txt](notes.txt)\n";
+        let bytes = render_docx("Sec", md, Some(&doc_dir)).unwrap();
+        let files = unzip_and_verify(&bytes);
+        assert!(
+            !files.keys().any(|k| k.starts_with("word/media/")),
+            "out-of-root image and non-image file must not be embedded into word/media/: {:?}",
+            files.keys().collect::<Vec<_>>()
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

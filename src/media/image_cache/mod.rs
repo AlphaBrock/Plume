@@ -813,6 +813,34 @@ pub fn is_remote_uri(uri: &str) -> bool {
     uri.starts_with("http://") || uri.starts_with("https://")
 }
 
+/// 拦截 UNC 网络路径（`\\server\share`、`//server/share`）、Windows 设备/扩展路径（`\\?\`、`\\.\`）
+/// 以及指向远端主机的 `file://<host>/...`，避免渲染 Markdown 图片/音视频时触发零点击 SMB/NTLM 外连。
+fn is_blocked_local_image_ref(clean: &str) -> bool {
+    let trimmed = clean.trim();
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return true;
+    }
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let after = &trimmed[7..];
+        if let Some(rest) = after.strip_prefix('/') {
+            // `file:///...`：剥离一个 `/` 后若仍是 UNC/设备路径（如 `file://///host/share` 或 `file:///\\host\share`）同样拦截
+            return rest.starts_with('/') || rest.starts_with('\\');
+        }
+        if after.len() >= 10 && after[..10].eq_ignore_ascii_case("localhost/") {
+            let rest = &after[10..];
+            return rest.starts_with('/') || rest.starts_with('\\');
+        }
+        // 兼容历史写法 `file://C:/...` 或 `file://C:\...`（盘符紧跟冒号与分隔符）
+        let bytes = after.as_bytes();
+        let is_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\');
+        return !is_drive;
+    }
+    false
+}
+
 /// 解析本地图片路径：支持 `file:///C:/...`、`file://C:/...`、UTF-8 `%XX` 编码、绝对路径以及相对当前文档目录的路径。
 pub fn resolve_local_image_path(raw_uri: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
     let norm = normalize_uri(raw_uri);
@@ -828,22 +856,37 @@ pub fn resolve_local_image_path(raw_uri: &str, base_dir: Option<&Path>) -> Optio
     let fallback = percent_decode_utf8(&norm);
 
     let try_resolve = |clean: &str| -> Option<PathBuf> {
-        let stripped_file = clean
-            .strip_prefix("file:///")
-            .or_else(|| clean.strip_prefix("file://localhost/"))
-            .or_else(|| clean.strip_prefix("file://"));
+        if is_blocked_local_image_ref(clean) {
+            return None;
+        }
+        let stripped_file = if clean.len() >= 8 && clean[..8].eq_ignore_ascii_case("file:///") {
+            Some(&clean[8..])
+        } else if clean.len() >= 17 && clean[..17].eq_ignore_ascii_case("file://localhost/") {
+            Some(&clean[17..])
+        } else if clean.len() >= 7 && clean[..7].eq_ignore_ascii_case("file://") {
+            Some(&clean[7..])
+        } else {
+            None
+        };
 
         if let Some(file_part) = stripped_file {
+            if is_blocked_local_image_ref(file_part) {
+                return None;
+            }
             let candidate = PathBuf::from(file_part);
             if candidate.is_file() {
                 return Some(candidate);
             }
             if let Some(win_path) = file_part.strip_prefix('/') {
+                if is_blocked_local_image_ref(win_path) {
+                    return None;
+                }
                 let c2 = PathBuf::from(win_path);
                 if c2.is_file() {
                     return Some(c2);
                 }
             }
+            return None;
         }
 
         let candidate = PathBuf::from(clean);
@@ -853,12 +896,12 @@ pub fn resolve_local_image_path(raw_uri: &str, base_dir: Option<&Path>) -> Optio
 
         if let Some(dir) = base_dir {
             let joined = dir.join(clean);
-            if joined.is_file() {
+            if !is_blocked_local_image_ref(&joined.to_string_lossy()) && joined.is_file() {
                 return Some(joined);
             }
             let native = clean.replace('/', std::path::MAIN_SEPARATOR_STR);
             let joined_native = dir.join(native);
-            if joined_native.is_file() {
+            if !is_blocked_local_image_ref(&joined_native.to_string_lossy()) && joined_native.is_file() {
                 return Some(joined_native);
             }
         }
@@ -1039,3 +1082,35 @@ pub use fetch::{
     is_image_loading_or_reloading, load_image_full, load_image_original, lookup_image_or_load,
     read_source_bytes, reload_image, resolve_image_source, seed_cached_image,
 };
+
+#[cfg(test)]
+mod unc_security_tests {
+    use super::*;
+
+    #[test]
+    fn blocks_unc_device_and_remote_file_uris() {
+        for bad in [
+            r"\\attacker\share\pic.png",
+            r"%5C%5Cattacker%5Cshare%5Cpic.png",
+            r"\\?\UNC\attacker\share\pic.png",
+            r"\\.\pipe\something",
+            "file://attacker/share/pic.png",
+            "FILE://10.0.0.1/share/pic.png",
+            "file://///attacker/share/pic.png",
+            r"file:///\\attacker\share\pic.png",
+        ] {
+            assert!(
+                is_blocked_local_image_ref(&percent_decode_utf8(bad)),
+                "must block dangerous ref: {bad}"
+            );
+            assert!(
+                resolve_local_image_path(bad, None).is_none(),
+                "resolve_local_image_path must reject: {bad}"
+            );
+        }
+        assert!(!is_blocked_local_image_ref("file:///C:/notes/a.png"));
+        assert!(!is_blocked_local_image_ref("file://C:/notes/a.png"));
+        assert!(!is_blocked_local_image_ref("file://localhost/C:/notes/a.png"));
+        assert!(!is_blocked_local_image_ref("assets/a.png"));
+    }
+}
