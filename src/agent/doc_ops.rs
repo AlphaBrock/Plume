@@ -6,6 +6,7 @@
 //! 拼接在**原始文本**上进行：区间先在换行统一成 `\n` 的文本上算好，再映射回原始字节，
 //! 所以没被修改的部分（BOM、每一处 `\r\n` 或 `\n`）原样保留，Git diff 只有改动的那几行。
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use super::tools::{ToolError, block_ref};
@@ -101,28 +102,51 @@ impl Source {
     }
 }
 
-/// 解析后的块布局：每块在 `norm` 里的字节区间
-pub(crate) struct Layout {
-    pub(crate) doc: RichDoc,
+/// 解析后的块布局：每块在 `norm` 里的字节区间（支持借用内存 `RichDoc`，避免不必要整份克隆）
+pub(crate) struct Layout<'a> {
+    pub(crate) doc: Cow<'a, RichDoc>,
     pub(crate) spans: Vec<Range<usize>>,
 }
 
-impl Layout {
+impl Layout<'static> {
     /// 解析文本并定位每一块。正常情况下解析再写出的文本和原文逐字节相同，区间可以直接用在原文上；
     /// 万一不同（解析器没能保留的写法），返回 `None`，调用方应拒绝按块编辑，避免改错位置。
     pub(crate) fn parse(norm: &str) -> Option<Self> {
         let doc = RichDoc::from_markdown(norm, None);
         let (emitted, spans) = doc.emit_with_spans();
-        (emitted == norm && spans.len() == doc.blocks.len()).then_some(Self { doc, spans })
+        (emitted == norm && spans.len() == doc.blocks.len()).then_some(Self {
+            doc: Cow::Owned(doc),
+            spans,
+        })
     }
 
-    /// 内存里的文档：按它写出的文本定位每一块（写出的文本就是保存时的内容，区间天然精确）。返回布局和文本。
+    /// 内存里的文档（所有权版本）：按它写出的文本定位每一块。返回布局和文本。
     pub(crate) fn from_doc(doc: RichDoc) -> (Self, String) {
         let (emitted, spans) = doc.emit_with_spans();
-        (Self { doc, spans }, emitted)
+        (
+            Self {
+                doc: Cow::Owned(doc),
+                spans,
+            },
+            emitted,
+        )
+    }
+}
+
+impl<'a> Layout<'a> {
+    /// 零克隆借用内存文档构造布局，供窗口侧 AI 编辑与块定位使用。
+    pub(crate) fn from_doc_ref(doc: &'a RichDoc) -> (Self, String) {
+        let (emitted, spans) = doc.emit_with_spans();
+        (
+            Self {
+                doc: Cow::Borrowed(doc),
+                spans,
+            },
+            emitted,
+        )
     }
 
-    pub(crate) fn block_markdown<'a>(&self, norm: &'a str, index: usize) -> &'a str {
+    pub(crate) fn block_markdown<'b>(&self, norm: &'b str, index: usize) -> &'b str {
         self.spans.get(index).and_then(|r| norm.get(r.clone())).unwrap_or_default()
     }
 
@@ -197,7 +221,7 @@ fn quote_prefix(text: &str) -> &str {
 /// - 新内容是列表项且旁边也是列表项：沿用列表项之间原来的分隔，紧凑列表不会变松散；
 /// - 新内容带着和旁边块相同的引用标记：沿用原来的分隔（通常是 `>` 空行），留在同一个引用里；
 /// - 否则空一行，避免新段落被 CommonMark 懒续行并进列表项。
-fn separator(layout: &Layout, norm: &str, anchor: usize, neighbor: Option<usize>, md: &str) -> String {
+fn separator(layout: &Layout<'_>, norm: &str, anchor: usize, neighbor: Option<usize>, md: &str) -> String {
     let n = layout.spans.len();
     let blocks = &layout.doc.blocks;
     let quote = quote_prefix(layout.block_markdown(norm, anchor));
@@ -234,7 +258,7 @@ fn separator(layout: &Layout, norm: &str, anchor: usize, neighbor: Option<usize>
 }
 
 /// 把一批块级修改换算成拼接。任何一个引用失效，整批报错。
-pub(crate) fn block_edits_to_splices(layout: &Layout, norm: &str, edits: &[BlockEdit]) -> Result<Vec<Splice>, ToolError> {
+pub(crate) fn block_edits_to_splices(layout: &Layout<'_>, norm: &str, edits: &[BlockEdit]) -> Result<Vec<Splice>, ToolError> {
     if edits.is_empty() {
         return Err(ToolError::invalid("`edits` must contain at least one edit"));
     }
@@ -327,7 +351,7 @@ pub(crate) fn replace_text_splices(norm: &str, old_text: &str, new_text: &str, e
 }
 
 /// `append_doc`：追加到文末，或追加到某个标题那一节的末尾（下一个同级或更高级标题之前）
-pub(crate) fn append_splice(layout: &Layout, norm: &str, markdown: &str, after_heading: Option<&str>) -> Result<Splice, ToolError> {
+pub(crate) fn append_splice(layout: &Layout<'_>, norm: &str, markdown: &str, after_heading: Option<&str>) -> Result<Splice, ToolError> {
     let md = non_empty(markdown)?;
     let blocks = &layout.doc.blocks;
     let Some(heading) = after_heading.map(|h| h.trim().trim_start_matches('#').trim()).filter(|h| !h.is_empty()) else {

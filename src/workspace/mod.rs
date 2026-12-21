@@ -321,17 +321,25 @@ pub fn open(
                             continue;
                         }
                     }
-                    let result = handle
+                    let outcome = handle
                         .update(cx, |_, window, cx| {
                             weak.update(cx, |this, cx| {
-                                this.agent_call(&req.tool, &req.args, req.client.as_deref(), req.session, window, cx)
+                                this.agent_begin_call(&req.tool, &req.args, req.client.as_deref(), req.session, window, cx)
                             })
                         })
                         .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or_else(|| {
-                            Err(crate::agent::tools::ToolError::new("unavailable", "The Plume window is closing"))
-                        });
+                        .and_then(Result::ok);
+                    let result = match outcome {
+                        Some(ops::agent_ops::AgentCallOutcome::Ready(res)) => res,
+                        Some(ops::agent_ops::AgentCallOutcome::Disk(job)) => {
+                            let (meta, disk_res) = cx.background_executor().spawn(async move { job.execute() }).await;
+                            weak.update(cx, |this, cx| this.agent_finish_disk_call(meta, disk_res, cx))
+                                .unwrap_or_else(|_| {
+                                    Err(crate::agent::tools::ToolError::new("unavailable", "The Plume window is closing"))
+                                })
+                        }
+                        None => Err(crate::agent::tools::ToolError::new("unavailable", "The Plume window is closing")),
+                    };
                     let _ = req.reply.send(result);
                 }
             })

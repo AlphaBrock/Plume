@@ -62,7 +62,7 @@ fn block_text(doc: &RichDoc, index: usize, markdown: Option<&str>) -> String {
 
 /// 算出一次修改的前后对比：没变的块按 `pairs` 对齐，两个对齐点之间改前改后的块按顺序一一配对比较，
 /// 多出来的旧块是整块删掉（记下它在新文档里的位置），多出来的新块是整块新加
-pub(in crate::workspace) fn change_diff(old: &Layout, old_norm: &str, new: &RichDoc, pairs: &[(usize, usize)]) -> ChangeDiff {
+pub(in crate::workspace) fn change_diff(old: &Layout<'_>, old_norm: &str, new: &RichDoc, pairs: &[(usize, usize)]) -> ChangeDiff {
     let mut out = ChangeDiff::default();
     let (old_len, new_len) = (old.doc.blocks.len(), new.blocks.len());
     let (mut po, mut pn) = (0usize, 0usize);
@@ -175,15 +175,59 @@ impl ConfirmAnswer {
 }
 
 /// 一次修改要做的事：拼接，以及拼接所基于的文本和布局
-struct Plan {
-    layout: Layout,
+struct Plan<'a> {
+    layout: Layout<'a>,
     norm: String,
     splices: Vec<Splice>,
 }
 
+/// 需要在后台线程执行的纯磁盘 AI 工具作业（避免 `list_files` / `search` / 大文件读写阻塞 GPUI 主线程）
+pub(in crate::workspace) struct AgentDiskJob {
+    tool: String,
+    args: Value,
+    client: Option<String>,
+    session: Option<u32>,
+    env: HeadlessEnv,
+    overlay: Vec<(PathBuf, String)>,
+    log_dir: Option<PathBuf>,
+}
+
+impl AgentDiskJob {
+    pub(in crate::workspace) fn execute(self) -> (AgentDiskMeta, Result<Value, ToolError>) {
+        let ctx = Ctx {
+            env: &self.env,
+            client: self.client.as_deref(),
+            log_dir: self.log_dir.as_deref(),
+            mode: "live",
+            overlay: &self.overlay,
+            session: self.session,
+        };
+        let result = headless::call(&self.tool, &self.args, &ctx);
+        let meta = AgentDiskMeta {
+            tool: self.tool,
+            args: self.args,
+            client: self.client,
+            session: self.session,
+        };
+        (meta, result)
+    }
+}
+
+pub(in crate::workspace) struct AgentDiskMeta {
+    tool: String,
+    args: Value,
+    client: Option<String>,
+    session: Option<u32>,
+}
+
+pub(in crate::workspace) enum AgentCallOutcome {
+    Ready(Result<Value, ToolError>),
+    Disk(AgentDiskJob),
+}
+
 impl MarkdownWorkspace {
-    /// 执行一个工具调用（UI 线程）
-    pub(in crate::workspace) fn agent_call(
+    /// 开始执行一个工具调用（UI 线程）：内存/界面操作当场完成；纯磁盘读写与全库搜索打包为 [`AgentDiskJob`] 交由后台线程执行。
+    pub(in crate::workspace) fn agent_begin_call(
         &mut self,
         tool: &str,
         args: &Value,
@@ -191,82 +235,118 @@ impl MarkdownWorkspace {
         session: Option<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<Value, ToolError> {
+    ) -> AgentCallOutcome {
         if tool == STATUS_TOOL {
-            return Ok(self.agent_status(window));
+            return AgentCallOutcome::Ready(Ok(self.agent_status(window)));
         }
         if tool == SESSION_END_TOOL {
             if let Some(s) = session {
                 self.agent.ended_sessions.insert(s);
                 cx.notify();
             }
-            return Ok(json!({}));
+            return AgentCallOutcome::Ready(Ok(json!({})));
         }
         if !self.prefs.agent_enabled {
-            return Err(headless::disabled_error());
+            return AgentCallOutcome::Ready(Err(headless::disabled_error()));
         }
         let empty = Map::new();
         let a = Args(args.as_object().unwrap_or(&empty));
-        let progress = if tool == "report_progress" { Some(headless::progress_args(&a)?) } else { None };
+        let progress = if tool == "report_progress" {
+            match headless::progress_args(&a) {
+                Ok(p) => Some(p),
+                Err(err) => return AgentCallOutcome::Ready(Err(err)),
+            }
+        } else {
+            None
+        };
         if tools::is_known(tool) {
             self.note_agent_activity(client, tool, a.opt_str("path").ok().flatten(), progress.as_ref(), window, cx);
         }
         let env = self.agent_env();
         let log_dir = activity::default_dir();
         self.agent.last_edit = None;
+
+        let make_job = |this: &Self, env: HeadlessEnv, log_dir: Option<PathBuf>| -> AgentDiskJob {
+            let overlay = if tool == "search" { this.agent_open_texts(cx) } else { Vec::new() };
+            AgentDiskJob {
+                tool: tool.to_string(),
+                args: args.clone(),
+                client: client.map(str::to_string),
+                session,
+                env,
+                overlay,
+                log_dir,
+            }
+        };
+
         let result = match tool {
             "get_context" => Ok(self.agent_context(&env, cx)),
             "report_progress" => Ok(json!({ "shown": true })),
-            "read_doc" => match self.agent_target(a.str("path")?, &env)? {
-                Some(ix) => self.agent_read_open(ix, &a, cx),
-                None => self.agent_disk(tool, args, client, session, &env, cx),
+            "read_doc" => match a.str("path").and_then(|p| self.agent_target(p, &env)) {
+                Ok(Some(ix)) => self.agent_read_open(ix, &a, cx),
+                Ok(None) => return AgentCallOutcome::Disk(make_job(self, env, log_dir)),
+                Err(err) => Err(err),
             },
-            "edit_doc" | "replace_text" | "append_doc" => match self.agent_target(a.str("path")?, &env)? {
-                Some(ix) => {
-                    let result = self.agent_edit_open(tool, ix, &a, window, cx);
-                    if let Some(dir) = log_dir.as_deref() {
-                        activity::append(dir, &headless::log_entry("live", session, tool, client, &a, &result));
+            "edit_doc" | "replace_text" | "append_doc" => {
+                match a.str("path").and_then(|p| self.agent_target(p, &env)) {
+                    Ok(Some(ix)) => {
+                        let result = self.agent_edit_open(tool, ix, &a, window, cx);
+                        if let Some(dir) = log_dir.as_deref() {
+                            activity::append(dir, &headless::log_entry("live", session, tool, client, &a, &result));
+                        }
+                        result
                     }
-                    result
+                    Ok(None) => return AgentCallOutcome::Disk(make_job(self, env, log_dir)),
+                    Err(err) => Err(err),
                 }
-                None => self.agent_disk(tool, args, client, session, &env, cx),
-            },
+            }
+            "open_doc" => self.agent_open_doc(&a, &env, window, cx),
+            _ => return AgentCallOutcome::Disk(make_job(self, env, log_dir)),
+        };
+        if tools::is_known(tool) {
+            self.agent_record(tool, client, session, &a, &result, progress);
+        }
+        cx.notify();
+        AgentCallOutcome::Ready(result)
+    }
+
+    /// 后台磁盘作业完成后回到 UI 线程同步标签、目录树与活动记录。
+    pub(in crate::workspace) fn agent_finish_disk_call(
+        &mut self,
+        meta: AgentDiskMeta,
+        mut result: Result<Value, ToolError>,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, ToolError> {
+        let empty = Map::new();
+        let a = Args(meta.args.as_object().unwrap_or(&empty));
+        match meta.tool.as_str() {
             "create_doc" => {
-                let result = self.agent_disk(tool, args, client, session, &env, cx);
-                if let Ok(out) = &result
-                    && a.opt_bool("open").ok().flatten() != Some(false)
-                    && let Some(path) = out["path"].as_str()
-                {
-                    self.agent_open_in_background(PathBuf::from(path), cx);
+                if let Ok(out) = &mut result {
+                    let should_open = a.opt_bool("open").ok().flatten() != Some(false);
+                    if should_open && let Some(path) = out["path"].as_str() {
+                        self.agent_open_in_background(PathBuf::from(path), cx);
+                    }
+                    out["opened"] = json!(should_open);
                 }
-                result.map(|mut out| {
-                    out["opened"] = json!(a.opt_bool("open").ok().flatten() != Some(false));
-                    out
-                })
             }
             "rename_doc" => {
-                let result = self.agent_disk(tool, args, client, session, &env, cx);
                 if let Ok(out) = &result
                     && let (Some(from), Some(to)) = (out["path"].as_str(), out["new_path"].as_str())
                 {
                     self.agent_after_rename(Path::new(from), Path::new(to), cx);
                 }
-                result
             }
             "delete_doc" => {
-                let result = self.agent_disk(tool, args, client, session, &env, cx);
                 if let Ok(out) = &result
                     && let Some(path) = out["path"].as_str()
                 {
                     self.agent_after_delete(Path::new(path), cx);
                 }
-                result
             }
-            "open_doc" => self.agent_open_doc(&a, &env, window, cx),
-            _ => self.agent_disk(tool, args, client, session, &env, cx),
-        };
-        if tools::is_known(tool) {
-            self.agent_record(tool, client, session, &a, &result, progress);
+            _ => {}
+        }
+        if tools::is_known(&meta.tool) {
+            self.agent_record(&meta.tool, meta.client.as_deref(), meta.session, &a, &result, None);
         }
         cx.notify();
         result
@@ -435,22 +515,6 @@ impl MarkdownWorkspace {
         }
     }
 
-    /// 没打开的文件：用无界面模式的磁盘实现，搜索时已打开的文档用内存内容
-    fn agent_disk(
-        &self,
-        tool: &str,
-        args: &Value,
-        client: Option<&str>,
-        session: Option<u32>,
-        env: &HeadlessEnv,
-        cx: &App,
-    ) -> Result<Value, ToolError> {
-        let overlay: Vec<(PathBuf, String)> = if tool == "search" { self.agent_open_texts(cx) } else { Vec::new() };
-        let log_dir = activity::default_dir();
-        let ctx = Ctx { env, client, log_dir: log_dir.as_deref(), mode: "live", overlay: &overlay, session };
-        headless::call(tool, args, &ctx)
-    }
-
     /// 已加载标签的内存内容（路径已规范化）
     fn agent_open_texts(&self, cx: &App) -> Vec<(PathBuf, String)> {
         (0..self.tabs.len())
@@ -550,7 +614,7 @@ impl MarkdownWorkspace {
     }
 
     /// 把一次修改换算成拼接
-    fn agent_plan(tool: &str, a: &Args, layout: Layout, norm: String) -> Result<Plan, ToolError> {
+    fn agent_plan<'a>(tool: &str, a: &Args, layout: Layout<'a>, norm: String) -> Result<Plan<'a>, ToolError> {
         let splices = match tool {
             "edit_doc" => {
                 let edits = headless::parse_edits(a.get("edits"))?;
@@ -569,6 +633,10 @@ impl MarkdownWorkspace {
 
     fn agent_edit_open(&mut self, tool: &str, ix: usize, a: &Args, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, ToolError> {
         let active = ix == self.active_tab;
+        // 与无界面模式保持一致：即使已打开非 .md/.markdown 文件（如 .txt/.mdx），AI 写操作仍必须拒绝
+        if let Some(p) = self.tab_doc(ix).file_path.as_deref() {
+            paths::ensure_writable(p)?;
+        }
         if active && (self.ime_marked_range.is_some() || self.whiteboard_editor.is_some()) {
             return Err(ToolError::new(
                 "busy",
@@ -584,27 +652,30 @@ impl MarkdownWorkspace {
         if active && self.mode != EditorViewMode::Wysiwyg {
             return self.agent_edit_source(tool, a, window, cx);
         }
-        let doc = self.tab_doc(ix);
-        let path = doc.file_path.clone();
-        let (layout, norm) = Layout::from_doc(doc.clone());
-        let plan = Self::agent_plan(tool, a, layout, norm)?;
-        let (rebuilt, new_norm, pairs) = doc_ops::rebuild(&plan.layout.doc, &plan.norm, &plan.splices);
-        let mut out = doc_ops::change_summary_with(&plan.layout.doc, &rebuilt, &pairs);
-        out["path"] = json!(path.as_deref().map(|p| paths::display(&canonical_display(p))));
-        out["mode"] = json!("live");
-        if tool == "replace_text" {
-            out["replaced"] = json!(plan.splices.len());
-        }
-        if new_norm == plan.norm {
-            out["saved"] = json!(!self.tab_doc(ix).dirty);
-            out["note"] = json!("The document already had this content; nothing changed.");
-            return Ok(out);
-        }
-        let diff = Rc::new(change_diff(&plan.layout, &plan.norm, &rebuilt, &pairs));
-        let kept: HashSet<usize> = pairs.iter().map(|&(_, n)| n).collect();
-        let changed: HashSet<u64> =
-            (0..rebuilt.blocks.len()).filter(|n| !kept.contains(n)).map(|n| rebuilt.blocks[n].id()).collect();
-        let new_len = rebuilt.blocks.len();
+        let path = self.tab_doc(ix).file_path.clone();
+        let (rebuilt, mut out, pairs, diff, changed, new_len) = {
+            let doc = self.tab_doc(ix);
+            let (layout, norm) = Layout::from_doc_ref(doc);
+            let plan = Self::agent_plan(tool, a, layout, norm)?;
+            let (rebuilt, new_norm, pairs) = doc_ops::rebuild(&plan.layout.doc, &plan.norm, &plan.splices);
+            let mut out = doc_ops::change_summary_with(&plan.layout.doc, &rebuilt, &pairs);
+            out["path"] = json!(path.as_deref().map(|p| paths::display(&canonical_display(p))));
+            out["mode"] = json!("live");
+            if tool == "replace_text" {
+                out["replaced"] = json!(plan.splices.len());
+            }
+            if new_norm == plan.norm {
+                out["saved"] = json!(!doc.dirty);
+                out["note"] = json!("The document already had this content; nothing changed.");
+                return Ok(out);
+            }
+            let diff = Rc::new(change_diff(&plan.layout, &plan.norm, &rebuilt, &pairs));
+            let kept: HashSet<usize> = pairs.iter().map(|&(_, n)| n).collect();
+            let changed: HashSet<u64> =
+                (0..rebuilt.blocks.len()).filter(|n| !kept.contains(n)).map(|n| rebuilt.blocks[n].id()).collect();
+            let new_len = rebuilt.blocks.len();
+            (rebuilt, out, pairs, diff, changed, new_len)
+        };
         let tab_id = self.tabs[ix].id;
 
         if active {
@@ -712,10 +783,13 @@ impl MarkdownWorkspace {
             let id = self.tabs[self.active_tab].id;
             self.set_tab_disk_stamp(id, tabs::file_disk_stamp(p));
             storage::clear_recovery_for(Some(&p.to_string_lossy()));
-            // 编辑器的修改事件稍后才到，会把文档标成未保存；到时内容仍和刚写进磁盘的一样就清掉
+            // 编辑器的修改事件稍后才到，会把文档标成未保存；到时仍停留在同一标签且内容一致才清掉
             let saved_text = new_text.clone();
             cx.defer_in(window, move |this, _window, cx| {
-                if this.mode != EditorViewMode::Wysiwyg && this.current_markdown(cx) == saved_text {
+                if this.active_tab_id() == id
+                    && this.mode != EditorViewMode::Wysiwyg
+                    && this.current_markdown(cx) == saved_text
+                {
                     this.doc.dirty = false;
                     cx.notify();
                 }
@@ -804,8 +878,10 @@ impl MarkdownWorkspace {
             // 文件可能在后台异步加载；已经是当前文档时直接定位
             let current = self.doc.file_path.as_deref().is_some_and(|p| sidebar::same_path(&canonical_display(p), &path));
             if current && self.mode == EditorViewMode::Wysiwyg {
-                let (layout, norm) = Layout::from_doc(self.doc.clone());
-                let index = layout.resolve_ref(&norm, r)?;
+                let index = {
+                    let (layout, norm) = Layout::from_doc_ref(&self.doc);
+                    layout.resolve_ref(&norm, r)?
+                };
                 self.agent_reveal_block(index, window, cx);
             } else {
                 out["note"] = json!("The document is opening; scrolling to the block was skipped.");

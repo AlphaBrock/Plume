@@ -2,15 +2,15 @@ use super::*;
 
 const DOC: &str = "---\ntitle: x\n---\n\n# Title\n\nIntro *para*.\n\n> q1\n>\n> q2\n\n- a\n- b\n  - c\n\n1. one\n2. two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn x() {}\n```\n\nText[^1]\n\n## Section\n\nBody.\n\n[^1]: note\n";
 
-fn layout(norm: &str) -> Layout {
+fn layout(norm: &str) -> Layout<'static> {
     Layout::parse(norm).expect("the sample round-trips")
 }
 
-fn ref_of(l: &Layout, i: usize) -> String {
+fn ref_of(l: &Layout<'_>, i: usize) -> String {
     block_ref(i, &l.doc.blocks[i])
 }
 
-fn index_of(l: &Layout, norm: &str, text: &str) -> usize {
+fn index_of(l: &Layout<'_>, norm: &str, text: &str) -> usize {
     (0..l.spans.len()).find(|&i| l.block_markdown(norm, i) == text).unwrap_or_else(|| panic!("no block `{text}`"))
 }
 

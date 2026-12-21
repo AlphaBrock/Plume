@@ -300,3 +300,45 @@ fn confirm_levels() {
     assert!(Cautious.requires("rename_doc") && !Cautious.requires("edit_doc"));
     assert!(Always.requires("create_doc") && Always.requires("append_doc") && !Always.requires("read_doc"));
 }
+
+#[test]
+fn search_truncation_flag_is_exact_at_limit() {
+    let ws = Ws::new("search_trunc");
+    fs::write(ws.root.join("notes/a.md"), "needle one\nneedle two\n").unwrap();
+    fs::write(ws.root.join("notes/b.md"), "no match here\n").unwrap();
+
+    // 刚好命中 2 行且 limit == 2 时不应误报 truncated
+    let exact = ws.call("search", json!({"query": "needle", "limit": 2})).unwrap();
+    assert_eq!(exact["match_count"], 2);
+    assert_eq!(exact["truncated"], false);
+
+    // limit == 1 时确实还有第 2 行未返回，应报告 truncated
+    let cut = ws.call("search", json!({"query": "needle", "limit": 1})).unwrap();
+    assert_eq!(cut["match_count"], 1);
+    assert_eq!(cut["truncated"], true);
+}
+
+#[test]
+fn rename_doc_allows_case_only_rename_and_rejects_existing_target() {
+    let ws = Ws::new("rename_case");
+    fs::write(ws.root.join("notes/alpha.md"), "# A\n").unwrap();
+    fs::write(ws.root.join("notes/beta.md"), "# B\n").unwrap();
+
+    // 不允许覆盖另一个已存在的目标文件
+    let err = ws
+        .call("rename_doc", json!({"path": "notes/alpha.md", "new_path": "notes/beta.md"}))
+        .unwrap_err();
+    assert_eq!(err.code, "already_exists");
+
+    // 纯大小写重命名应成功（Windows 大小写不敏感文件系统回归）
+    let out = ws
+        .call("rename_doc", json!({"path": "notes/alpha.md", "new_path": "notes/Alpha.md"}))
+        .unwrap();
+    assert_eq!(out["renamed"], true);
+    let entries: Vec<String> = fs::read_dir(ws.root.join("notes"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(entries.iter().any(|n| n == "Alpha.md"), "expected Alpha.md in {entries:?}");
+}

@@ -9,28 +9,27 @@ use std::io::BufReader;
 use std::os::windows::io::FromRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::channel::mpsc;
 use serde_json::{Value, json};
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree};
-use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
-use windows::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::{HSTRING, PWSTR};
+use windows::core::HSTRING;
+
+use crate::platform::{UserOnlySecurity, random_token_hex, user_only_security};
 
 use super::discovery::{self, Instance};
 use super::pipe::{self, PROTOCOL};
 use super::tools::ToolError;
 
 const PIPE_BUFFER: u32 = 64 * 1024;
+/// 同时活跃的 MCP 管道连接线程上限，防止异常客户端连接风暴耗尽线程资源
+const MAX_CONCURRENT_CONNS: usize = 32;
 
 /// 一次工具调用：在 UI 线程执行完后把结果发回 `reply`
 pub struct AgentRequest {
@@ -65,21 +64,55 @@ pub fn shutdown() {
 }
 
 struct SendHandle(HANDLE);
-// 管道句柄只是一个内核对象编号，可以交给别的线程使用
+// 管道句柄只是一个内核对象编号，可以交给别的线程使用；未移交所有权时自动 CloseHandle，杜绝线程创建失败泄漏句柄
 unsafe impl Send for SendHandle {}
 
-/// 进程生命周期内一直有效的安全描述符（只给当前用户授权）
-struct Security(PSECURITY_DESCRIPTOR);
-unsafe impl Send for Security {}
-unsafe impl Sync for Security {}
+impl SendHandle {
+    fn into_raw(mut self) -> HANDLE {
+        std::mem::replace(&mut self.0, INVALID_HANDLE_VALUE)
+    }
+}
+
+impl Drop for SendHandle {
+    fn drop(&mut self) {
+        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct ConnSlot(Arc<AtomicUsize>);
+
+impl ConnSlot {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_CONNS {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// 启动服务端。窗口和工作区实体就绪之后调用（设计文档 8.4 第 3 条）。失败时返回 `None`，AI 工具照样走无界面模式。
 pub fn start(data_dir: &Path) -> Option<(AgentHost, mpsc::UnboundedReceiver<AgentRequest>)> {
     let pid = std::process::id();
     let name = pipe_name(pid);
-    let token = random_token()?;
+    let token = random_token_hex(32)?;
     let security = Arc::new(user_only_security()?);
-    let first = create_instance(&name, &security, true)?;
+    let first = SendHandle(create_instance(&name, &security, true)?);
 
     let dir = discovery::instances_dir(data_dir);
     discovery::prune(&dir);
@@ -91,25 +124,20 @@ pub fn start(data_dir: &Path) -> Option<(AgentHost, mpsc::UnboundedReceiver<Agen
         protocol: PROTOCOL,
         started_ms: super::activity::now_ms(),
     };
-    let discovery_file = match discovery::register(&dir, &instance) {
-        Ok(path) => path,
-        Err(_) => {
-            unsafe {
-                let _ = CloseHandle(first);
-            }
-            return None;
-        }
-    };
+    let discovery_file = discovery::register(&dir, &instance).ok()?;
 
     if let Ok(mut g) = REGISTERED.lock() {
         *g = Some(discovery_file.clone());
     }
     let (tx, rx) = mpsc::unbounded();
-    let first = SendHandle(first);
-    std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("plume-agent-host".into())
         .spawn(move || listen(first, &name, &security, &token, &tx))
-        .ok()?;
+        .is_err()
+    {
+        let _ = std::fs::remove_file(&discovery_file);
+        return None;
+    }
     Some((AgentHost { discovery_file }, rx))
 }
 
@@ -122,48 +150,8 @@ fn pipe_name(pid: u32) -> String {
     format!(r"\\.\pipe\Plume.Agent.{user}.{pid}")
 }
 
-fn random_token() -> Option<String> {
-    let mut bytes = [0u8; 32];
-    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
-    status.is_ok().then(|| bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// 当前用户的 SID 字符串
-fn current_user_sid() -> Option<String> {
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
-        let mut len = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        // u64 对齐，TOKEN_USER 里有指针
-        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
-        let got = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len);
-        let _ = CloseHandle(token);
-        got.ok()?;
-        let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
-        let mut s = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut s).ok()?;
-        let out = s.to_string().ok();
-        let _ = LocalFree(Some(HLOCAL(s.0.cast())));
-        out
-    }
-}
-
-/// `D:P(A;;GA;;;<当前用户>)`：受保护的 DACL，只有当前用户有完全访问权限
-fn user_only_security() -> Option<Security> {
-    let sid = current_user_sid()?;
-    let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})"));
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut sd, None) }.ok()?;
-    Some(Security(sd))
-}
-
-fn create_instance(name: &str, security: &Security, first: bool) -> Option<HANDLE> {
-    let attrs = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: security.0.0,
-        bInheritHandle: false.into(),
-    };
+fn create_instance(name: &str, security: &UserOnlySecurity, first: bool) -> Option<HANDLE> {
+    let attrs = security.security_attributes();
     let mut open_mode = PIPE_ACCESS_DUPLEX;
     if first {
         // 防止别的进程抢先用同名管道冒充 Plume
@@ -184,27 +172,30 @@ fn create_instance(name: &str, security: &Security, first: bool) -> Option<HANDL
     (handle != INVALID_HANDLE_VALUE && !handle.is_invalid()).then_some(handle)
 }
 
-fn listen(first: SendHandle, name: &str, security: &Security, token: &str, tx: &mpsc::UnboundedSender<AgentRequest>) {
-    let mut handle = first.0;
+fn listen(first: SendHandle, name: &str, security: &UserOnlySecurity, token: &str, tx: &mpsc::UnboundedSender<AgentRequest>) {
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let mut handle = first;
     loop {
-        let connected = unsafe { ConnectNamedPipe(handle, None) }.is_ok()
+        let connected = unsafe { ConnectNamedPipe(handle.0, None) }.is_ok()
             || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
         if connected {
-            let conn = SendHandle(handle);
-            let token = token.to_string();
-            let tx = tx.clone();
-            let _ = std::thread::Builder::new()
-                .name("plume-agent-conn".into())
-                .spawn(move || {
-                    let conn = conn;
-                    // 交给 File 管理：线程结束时关闭句柄
-                    let file = unsafe { File::from_raw_handle(conn.0.0) };
-                    serve(file, &token, &tx);
-                });
-        } else {
-            unsafe {
-                let _ = CloseHandle(handle);
+            if let Some(slot) = ConnSlot::try_acquire(&active_conns) {
+                let token = token.to_string();
+                let tx = tx.clone();
+                // 若线程创建失败，handle（SendHandle）与 slot 自动释放，不泄漏内核句柄
+                let _ = std::thread::Builder::new()
+                    .name("plume-agent-conn".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        // 交给 File 管理：线程结束时关闭句柄
+                        let file = unsafe { File::from_raw_handle(handle.into_raw().0) };
+                        serve(file, &token, &tx);
+                    });
+            } else {
+                drop(handle);
             }
+        } else {
+            drop(handle);
         }
         if tx.is_closed() {
             return;
@@ -212,7 +203,7 @@ fn listen(first: SendHandle, name: &str, security: &Security, token: &str, tx: &
         // 下一个实例；建不出来（资源紧张）就稍后再试
         handle = loop {
             if let Some(h) = create_instance(name, security, false) {
-                break h;
+                break SendHandle(h);
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
             if tx.is_closed() {

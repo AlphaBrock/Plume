@@ -328,10 +328,6 @@ fn search(args: &Args, env: &HeadlessEnv, overlay: &[(PathBuf, String)]) -> Resu
     let mut truncated = false;
     let mut out = Vec::new();
     for (path, _, _) in workspace_files(env, args.opt_str("glob")?)? {
-        if budget == 0 {
-            truncated = true;
-            break;
-        }
         let src = match overlay.iter().find(|(p, _)| *p == path) {
             Some((_, text)) => Source::from_text(text.clone()),
             None => match load(&path) {
@@ -339,10 +335,21 @@ fn search(args: &Args, env: &HeadlessEnv, overlay: &[(PathBuf, String)]) -> Resu
                 Err(_) => continue,
             },
         };
+        if budget == 0 {
+            if !search_text(&src.norm, &matcher, 1).is_empty() {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
         scanned += 1;
-        let lines = search_text(&src.norm, &matcher, budget);
+        let mut lines = search_text(&src.norm, &matcher, budget + 1);
         if lines.is_empty() {
             continue;
+        }
+        if lines.len() > budget {
+            lines.truncate(budget);
+            truncated = true;
         }
         budget -= lines.len();
         let layout = Layout::parse(&src.norm);
@@ -361,12 +368,15 @@ fn search(args: &Args, env: &HeadlessEnv, overlay: &[(PathBuf, String)]) -> Resu
             })
             .collect();
         out.push(json!({ "path": paths::display(&path), "matches": hits }));
+        if truncated {
+            break;
+        }
     }
     Ok(json!({
         "files": out,
         "match_count": matches,
         "files_scanned": scanned,
-        "truncated": truncated || budget == 0,
+        "truncated": truncated,
     }))
 }
 
@@ -647,17 +657,31 @@ fn append_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
 
 fn rename_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     let from = paths::resolve_writable_markdown(args.str("path")?, &env.roots)?;
-    let to = paths::resolve_new_markdown(args.str("new_path")?, &env.roots)?;
+    let new_arg = args.str("new_path")?;
+    let mut to = paths::resolve_new_markdown(new_arg, &env.roots)?;
+    let mut case_only = false;
     if to == from {
-        return Err(ToolError::invalid("`new_path` is the same file as `path`"));
+        // Windows 大小写不敏感文件系统上，`a.md` -> `A.md` 经 canonicalize 会解析为同一路径；
+        // 若用户显式给出了大小写不同的文件名，按纯大小写重命名放行。
+        let req_leaf = Path::new(new_arg.trim()).file_name().and_then(|n| n.to_str());
+        let from_leaf = from.file_name().and_then(|n| n.to_str());
+        if let (Some(req_leaf), Some(from_leaf)) = (req_leaf, from_leaf)
+            && req_leaf != from_leaf
+            && req_leaf.to_lowercase() == from_leaf.to_lowercase()
+        {
+            to = from.with_file_name(req_leaf);
+            case_only = true;
+        } else {
+            return Err(ToolError::invalid("`new_path` is the same file as `path`"));
+        }
     }
-    if to.exists() {
+    if !case_only && fs::symlink_metadata(&to).is_ok() {
         return Err(ToolError::new("already_exists", format!("`{}` already exists", paths::display(&to))));
     }
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(&e))?;
     }
-    fs::rename(&from, &to).map_err(|e| io_error(&e))?;
+    rename_no_clobber(&from, &to, case_only)?;
     Ok(json!({
         "path": paths::display(&from),
         "new_path": paths::display(&to),
@@ -665,6 +689,37 @@ fn rename_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
         "renamed": true,
         "note": "Links to this document from other documents were not updated.",
     }))
+}
+
+fn rename_no_clobber(from: &Path, to: &Path, case_only: bool) -> Result<(), ToolError> {
+    if case_only {
+        return fs::rename(from, to).map_err(|e| io_error(&e));
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+        use windows::core::HSTRING;
+
+        let src = HSTRING::from(from.as_os_str());
+        let dst = HSTRING::from(to.as_os_str());
+        // 不设 MOVEFILE_REPLACE_EXISTING：若并发期间目标已被创建则原子返回已存在错误，杜绝 TOCTOU 覆盖
+        match unsafe { MoveFileExW(&src, &dst, MOVE_FILE_FLAGS(0)) } {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let code = err.code().0 as u32 & 0xFFFF;
+                if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 {
+                    Err(ToolError::new("already_exists", format!("`{}` already exists", paths::display(to))))
+                } else {
+                    Err(ToolError::new("io_error", err.to_string()))
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to).map_err(|e| io_error(&e))
+    }
 }
 
 fn delete_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {

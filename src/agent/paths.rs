@@ -141,25 +141,44 @@ pub(super) fn resolve_new_markdown(arg: &str, roots: &[PathBuf]) -> Result<PathB
     Ok(path)
 }
 
-/// 规范化已存在的最深一级祖先目录，再拼上后面还不存在的文件名
+/// 规范化已存在的最深一级祖先目录，再拼上后面还不存在的文件名。
+/// 使用 `symlink_metadata` 而非 `exists()`，确保悬空符号链接或目录联接不会被跳过而在工作区外建文件。
 fn resolve_partially(path: &Path) -> Result<PathBuf, ToolError> {
     let mut existing = path.to_path_buf();
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            return Err(ToolError::new("not_found", format!("`{}` is not a valid path", path.display())));
-        };
-        let name_str = name.to_string_lossy();
-        // Windows 会悄悄去掉结尾的点和空格；`:` 会写进备用数据流。都不允许，免得写到意料之外的文件
-        if name_str.ends_with(['.', ' '])
-            || name_str.contains(['<', '>', ':', '"', '|', '?', '*'])
-            || name_str.chars().any(char::is_control)
-        {
-            return Err(ToolError::invalid(format!("`{name_str}` is not a valid file name")));
-        }
-        rest.push(name.to_os_string());
-        if !existing.pop() {
-            return Err(ToolError::new("not_found", format!("`{}` is not a valid path", path.display())));
+    loop {
+        match std::fs::symlink_metadata(&existing) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    canonicalize_file(&existing).map_err(|_| {
+                        ToolError::new(
+                            "outside_workspace",
+                            format!("`{}` points through a broken symbolic link", path.display()),
+                        )
+                    })?;
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    return Err(ToolError::new("not_found", format!("`{}` is not a valid path", path.display())));
+                };
+                let name_str = name.to_string_lossy();
+                // Windows 会悄悄去掉结尾的点和空格；`:` 会写进备用数据流。都不允许，免得写到意料之外的文件
+                if name_str.ends_with(['.', ' '])
+                    || name_str.contains(['<', '>', ':', '"', '|', '?', '*'])
+                    || name_str.chars().any(char::is_control)
+                {
+                    return Err(ToolError::invalid(format!("`{name_str}` is not a valid file name")));
+                }
+                rest.push(name.to_os_string());
+                if !existing.pop() {
+                    return Err(ToolError::new("not_found", format!("`{}` is not a valid path", path.display())));
+                }
+            }
+            Err(err) => {
+                return Err(ToolError::new("io_error", format!("Cannot inspect `{}`: {err}", existing.display())));
+            }
         }
     }
     let mut out = canonicalize_file(&existing)?;
@@ -197,7 +216,7 @@ fn check_not_ignored(path: &Path, root: &Path) -> Result<(), ToolError> {
 }
 
 /// 写入工具只写 `.md` / `.markdown`
-fn ensure_writable(path: &Path) -> Result<(), ToolError> {
+pub(crate) fn ensure_writable(path: &Path) -> Result<(), ToolError> {
     let ok = path
         .extension()
         .and_then(|e| e.to_str())
