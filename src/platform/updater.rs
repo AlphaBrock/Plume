@@ -203,6 +203,28 @@ fn format_http_error(status: u16, body: &[u8]) -> String {
     format!("HTTP {status}")
 }
 
+const GITHUB_RELEASE_PAGE_PREFIX: &str = "https://github.com/AlphaBrock/Plume/releases";
+const GITHUB_RELEASE_ASSET_PREFIX: &str = "https://github.com/AlphaBrock/Plume/releases/download/";
+
+/// 校验发布页链接是否指向官方仓库的 HTTPS Releases 页面（拒绝任意域名或 `javascript:` 等协议）。
+pub fn is_trusted_release_page_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    trimmed == GITHUB_RELEASE_PAGE_PREFIX
+        || trimmed.starts_with(&format!("{GITHUB_RELEASE_PAGE_PREFIX}/"))
+}
+
+/// 校验热更新资产下载地址是否指向官方仓库的 HTTPS Releases 资产路径。
+pub fn is_trusted_release_asset_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    trimmed.starts_with(GITHUB_RELEASE_ASSET_PREFIX)
+}
+
 fn build_release_outcome(
     tag_name: &str,
     html_url: Option<String>,
@@ -214,20 +236,37 @@ fn build_release_outcome(
         Some(Ordering::Greater) => {
             let exe_asset = assets
                 .iter()
+                .filter(|a| is_trusted_release_asset_url(&a.browser_download_url))
                 .find(|a| is_hot_update_zip_name(&a.name))
-                .or_else(|| assets.iter().find(|a| a.name.eq_ignore_ascii_case("Plume.exe")))
-                .or_else(|| assets.iter().find(|a| is_hot_updatable_exe_name(&a.name)));
+                .or_else(|| {
+                    assets
+                        .iter()
+                        .filter(|a| is_trusted_release_asset_url(&a.browser_download_url))
+                        .find(|a| a.name.eq_ignore_ascii_case("Plume.exe"))
+                })
+                .or_else(|| {
+                    assets
+                        .iter()
+                        .filter(|a| is_trusted_release_asset_url(&a.browser_download_url))
+                        .find(|a| is_hot_updatable_exe_name(&a.name))
+                });
             let exe_name = exe_asset.map(|a| a.name.clone());
             // 优先精确匹配 `<exe>.sha256`（避免字母序靠前的 `Plume-Setup-*.exe.sha256` 抢占），再回退到通用清单文件
             let sha256_asset = assets
                 .iter()
+                .filter(|a| is_trusted_release_asset_url(&a.browser_download_url))
                 .find(|a| is_exact_sha256_asset_name(&a.name, exe_name.as_deref()))
-                .or_else(|| assets.iter().find(|a| is_manifest_sha256_asset_name(&a.name)));
+                .or_else(|| {
+                    assets
+                        .iter()
+                        .filter(|a| is_trusted_release_asset_url(&a.browser_download_url))
+                        .find(|a| is_manifest_sha256_asset_name(&a.name))
+                });
 
             ReleaseCheckOutcome::Available(ReleaseUpdateInfo {
                 version: remote.to_string(),
                 html_url: html_url
-                    .filter(|u| !u.trim().is_empty())
+                    .filter(|u| is_trusted_release_page_url(u))
                     .unwrap_or_else(|| GITHUB_RELEASES_PAGE_URL.to_string()),
                 exe_asset_url: exe_asset.map(|a| a.browser_download_url.clone()),
                 exe_asset_name: exe_name,
@@ -382,8 +421,8 @@ where
     }
 }
 
-/// 纯 Rust FIPS 180-4 SHA-256（零额外依赖），返回 64 位小写十六进制摘要。
-pub fn sha256_hex(data: &[u8]) -> String {
+/// 纯 Rust FIPS 180-4 SHA-256（零额外依赖），返回原始 32 字节摘要。
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -456,10 +495,19 @@ pub fn sha256_hex(data: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
+    let mut out = [0u8; 32];
+    for (i, word) in h.into_iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256_bytes(data);
     let mut out = String::with_capacity(64);
-    for word in h {
+    for byte in digest {
         use std::fmt::Write as _;
-        let _ = write!(&mut out, "{word:08x}");
+        let _ = write!(&mut out, "{byte:02x}");
     }
     out
 }
@@ -653,14 +701,15 @@ pub fn cleanup_stale_old_binary() {
     }
 }
 
-/// 删除 `exe` 旁边所有 `<exe 文件名>.old` 和 `<exe 文件名>.old.*`（旧版本用的固定名和现在的唯一名）。
+/// 删除 `exe` 旁边所有 `<exe 文件名>.old`、`<exe 文件名>.old.*` 和 `<exe 文件名>.failed.*`（回滚残留）。
 /// 还在运行的（例如 AI 客户端常驻的 `Plume.exe mcp` 桥接进程）删不掉，留到下次再清。
 pub fn cleanup_old_binaries_for(exe: &Path) {
     let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str())) else {
         return;
     };
     let legacy = format!("{name}.old");
-    let prefix = format!("{name}.old.");
+    let old_prefix = format!("{name}.old.");
+    let failed_prefix = format!("{name}.failed.");
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -669,10 +718,14 @@ pub fn cleanup_old_binaries_for(exe: &Path) {
         let Some(file_name) = file_name.to_str() else {
             continue;
         };
-        if (file_name.eq_ignore_ascii_case(&legacy)
-            || file_name.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&prefix)))
-            && entry.file_type().is_ok_and(|t| t.is_file())
-        {
+        let removable = file_name.eq_ignore_ascii_case(&legacy)
+            || file_name
+                .get(..old_prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&old_prefix))
+            || file_name
+                .get(..failed_prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&failed_prefix));
+        if removable && entry.file_type().is_ok_and(|t| t.is_file()) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -782,14 +835,37 @@ pub fn save_handoff_snapshot(snapshot: &HotHandoffSnapshot) -> Result<PathBuf, S
 }
 
 /// 读取热交接快照并立即删除临时文件，防止残留敏感草稿。
+/// 仅允许读取并删除位于 Plume 数据目录内且名为 `hot-handoff-*.json` 的真实文件，防止借 `--hot-handoff` 删除任意文件。
 pub fn load_and_remove_handoff_snapshot(path: &Path) -> Option<HotHandoffSnapshot> {
-    let bytes = fs::read(path).ok()?;
-    let _ = fs::remove_file(path);
+    let allowed_dir = storage::data_dir()?;
+    load_and_remove_handoff_snapshot_in_dir(path, &allowed_dir)
+}
+
+fn load_and_remove_handoff_snapshot_in_dir(path: &Path, allowed_dir: &Path) -> Option<HotHandoffSnapshot> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canon_dir = fs::canonicalize(allowed_dir).ok()?;
+    let canon_file = fs::canonicalize(path).ok()?;
+    if canon_file.parent() != Some(canon_dir.as_path()) {
+        return None;
+    }
+    let name = canon_file.file_name()?.to_str()?;
+    if !name.starts_with("hot-handoff-") || !name.ends_with(".json") {
+        return None;
+    }
+    let bytes = fs::read(&canon_file).ok()?;
     let snap: HotHandoffSnapshot = serde_json::from_slice(&bytes).ok()?;
+    let _ = fs::remove_file(&canon_file);
     (snap.schema_version == HotHandoffSnapshot::CURRENT_SCHEMA).then_some(snap)
 }
 
 pub fn generate_handoff_token() -> String {
+    #[cfg(windows)]
+    if let Some(rand_hex) = super::random_token_hex(16) {
+        return format!("{}-{rand_hex}", std::process::id());
+    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -824,69 +900,117 @@ fn handoff_pipe_name(token: &str) -> String {
     format!(r"\\.\pipe\Plume.HotHandoff.{safe_user}.{safe_token}")
 }
 
-/// 启动一次性命名管道握手监听（在后台线程阻塞等待新版本窗口就绪信号 `READY`，带硬超时保护）。
+/// 一次性命名管道握手监听器：`start` 确认管道创建完毕后才返回（无需盲等 sleep），
+/// 析构时若未收到就绪信号则自动唤醒并回收监听线程。
 #[cfg(windows)]
-pub fn wait_for_handoff_ready(token: &str, timeout: Duration) -> bool {
-    use std::sync::mpsc;
-    use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE};
-    use windows::Win32::Storage::FileSystem::{PIPE_ACCESS_INBOUND, ReadFile};
-    use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_WAIT,
-    };
-    use windows::core::HSTRING;
+pub struct HandoffListener {
+    pipe_name: String,
+    ready_rx: Option<std::sync::mpsc::Receiver<bool>>,
+    finished: bool,
+}
 
-    let name_str = handoff_pipe_name(token);
-    let (ready_tx, ready_rx) = mpsc::channel::<bool>();
-    let (created_tx, created_rx) = mpsc::channel::<bool>();
-    let name_for_thread = name_str.clone();
-
-    std::thread::spawn(move || {
-        let name = HSTRING::from(name_for_thread);
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                &name,
-                PIPE_ACCESS_INBOUND,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                1,
-                256,
-                256,
-                0,
-                None,
-            )
+#[cfg(windows)]
+impl HandoffListener {
+    pub fn start(token: &str) -> Result<Self, String> {
+        use std::sync::mpsc;
+        use windows::Win32::Foundation::{
+            CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE,
         };
-        if pipe == INVALID_HANDLE_VALUE {
-            let _ = created_tx.send(false);
-            let _ = ready_tx.send(false);
-            return;
-        }
-        let _ = created_tx.send(true);
-        let connected = unsafe { ConnectNamedPipe(pipe, None) }.is_ok()
-            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-        let mut ok = false;
-        if connected {
-            let mut buf = [0u8; 32];
-            let mut read = 0u32;
-            if unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None) }.is_ok() {
-                ok = &buf[..read as usize] == b"READY";
-            }
-            let _ = unsafe { DisconnectNamedPipe(pipe) };
-        }
-        unsafe {
-            let _ = CloseHandle(pipe);
-        }
-        let _ = ready_tx.send(ok);
-    });
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, ReadFile,
+        };
+        use windows::Win32::System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+        use windows::core::HSTRING;
 
-    if created_rx.recv_timeout(Duration::from_secs(2)).ok() != Some(true) {
-        return false;
+        let name_str = handoff_pipe_name(token);
+        let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+        let (created_tx, created_rx) = mpsc::channel::<bool>();
+        let name_for_thread = name_str.clone();
+
+        std::thread::spawn(move || {
+            let Some(security) = super::user_only_security() else {
+                let _ = created_tx.send(false);
+                let _ = ready_tx.send(false);
+                return;
+            };
+            let attrs = security.security_attributes();
+            let name = HSTRING::from(name_for_thread);
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    &name,
+                    PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    256,
+                    256,
+                    0,
+                    Some(&attrs),
+                )
+            };
+            if pipe == INVALID_HANDLE_VALUE {
+                let _ = created_tx.send(false);
+                let _ = ready_tx.send(false);
+                return;
+            }
+            let _ = created_tx.send(true);
+            let connected = unsafe { ConnectNamedPipe(pipe, None) }.is_ok()
+                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            let mut ok = false;
+            if connected {
+                let mut buf = [0u8; 32];
+                let mut read = 0u32;
+                if unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None) }.is_ok() {
+                    ok = &buf[..read as usize] == b"READY";
+                }
+                let _ = unsafe { DisconnectNamedPipe(pipe) };
+            }
+            unsafe {
+                let _ = CloseHandle(pipe);
+            }
+            let _ = ready_tx.send(ok);
+        });
+
+        if created_rx.recv_timeout(Duration::from_secs(2)).ok() != Some(true) {
+            return Err("failed to create hot-handoff named pipe".into());
+        }
+        Ok(Self {
+            pipe_name: name_str,
+            ready_rx: Some(ready_rx),
+            finished: false,
+        })
     }
-    match ready_rx.recv_timeout(timeout) {
-        Ok(true) => true,
-        _ => {
-            // 唤醒卡在 ConnectNamedPipe 的监听线程，使其干净退出释放管道句柄
-            let _ = send_handoff_message(&name_str, b"ABORT");
-            false
+
+    pub fn wait(mut self, timeout: Duration) -> bool {
+        let ok = self
+            .ready_rx
+            .take()
+            .and_then(|rx| rx.recv_timeout(timeout).ok())
+            .unwrap_or(false);
+        self.finished = ok;
+        if !ok {
+            let _ = send_handoff_message(&self.pipe_name, b"ABORT");
+            self.finished = true;
+        }
+        ok
+    }
+
+    pub fn abort(mut self) {
+        if !self.finished {
+            let _ = send_handoff_message(&self.pipe_name, b"ABORT");
+            self.finished = true;
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HandoffListener {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = send_handoff_message(&self.pipe_name, b"ABORT");
+            self.finished = true;
         }
     }
 }
@@ -943,8 +1067,19 @@ pub fn signal_handoff_ready(token: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn wait_for_handoff_ready(_token: &str, _timeout: Duration) -> bool {
-    false
+pub struct HandoffListener;
+
+#[cfg(not(windows))]
+impl HandoffListener {
+    pub fn start(_token: &str) -> Result<Self, String> {
+        Err("hot handoff is only supported on Windows".into())
+    }
+
+    pub fn wait(self, _timeout: Duration) -> bool {
+        false
+    }
+
+    pub fn abort(self) {}
 }
 
 #[cfg(not(windows))]
@@ -955,6 +1090,18 @@ pub fn signal_handoff_ready(_token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn handoff_listener_receives_ready_signal_over_user_only_pipe() {
+        let token = generate_handoff_token();
+        assert!(token.len() > 20, "token should carry cryptographic randomness: {token}");
+        let listener = HandoffListener::start(&token).expect("create secured handoff pipe");
+        let tok_send = token.clone();
+        let sender = std::thread::spawn(move || signal_handoff_ready(&tok_send));
+        assert!(listener.wait(Duration::from_secs(3)));
+        assert!(sender.join().unwrap());
+    }
 
     #[test]
     fn sha256_matches_nist_standard_vectors() {
@@ -993,9 +1140,9 @@ mod tests {
           "tag_name": "v0.4.0",
           "html_url": "https://github.com/AlphaBrock/Plume/releases/tag/v0.4.0",
           "assets": [
-            {"name": "Plume-Setup-v0.4.0-x64.exe", "browser_download_url": "https://example.com/setup.exe", "size": 9000000},
-            {"name": "Plume.exe", "browser_download_url": "https://example.com/Plume.exe", "size": 8500000},
-            {"name": "Plume.exe.sha256", "browser_download_url": "https://example.com/Plume.exe.sha256", "size": 76}
+            {"name": "Plume-Setup-v0.4.0-x64.exe", "browser_download_url": "https://github.com/AlphaBrock/Plume/releases/download/v0.4.0/setup.exe", "size": 9000000},
+            {"name": "Plume.exe", "browser_download_url": "https://github.com/AlphaBrock/Plume/releases/download/v0.4.0/Plume.exe", "size": 8500000},
+            {"name": "Plume.exe.sha256", "browser_download_url": "https://github.com/AlphaBrock/Plume/releases/download/v0.4.0/Plume.exe.sha256", "size": 76}
           ]
         }"#;
         let out = parse_github_release(200, json, "0.3.1");
@@ -1004,19 +1151,37 @@ mod tests {
             ReleaseCheckOutcome::Available(ReleaseUpdateInfo {
                 version: "0.4.0".into(),
                 html_url: "https://github.com/AlphaBrock/Plume/releases/tag/v0.4.0".into(),
-                exe_asset_url: Some("https://example.com/Plume.exe".into()),
+                exe_asset_url: Some("https://github.com/AlphaBrock/Plume/releases/download/v0.4.0/Plume.exe".into()),
                 exe_asset_name: Some("Plume.exe".into()),
-                sha256_asset_url: Some("https://example.com/Plume.exe.sha256".into()),
+                sha256_asset_url: Some("https://github.com/AlphaBrock/Plume/releases/download/v0.4.0/Plume.exe.sha256".into()),
                 expected_size: Some(8500000),
             })
         );
+
+        // 非官方域名或危险协议必须被拒绝，html_url 回退至官方发布页
+        let evil = br#"{
+          "tag_name": "v0.4.0",
+          "html_url": "javascript:alert(1)",
+          "assets": [
+            {"name": "Plume.exe", "browser_download_url": "https://evil.example/Plume.exe", "size": 8500000},
+            {"name": "Plume.exe.sha256", "browser_download_url": "https://evil.example/Plume.exe.sha256", "size": 76}
+          ]
+        }"#;
+        match parse_github_release(200, evil, "0.3.1") {
+            ReleaseCheckOutcome::Available(info) => {
+                assert_eq!(info.html_url, GITHUB_RELEASES_PAGE_URL);
+                assert!(info.exe_asset_url.is_none());
+                assert!(info.sha256_asset_url.is_none());
+            }
+            other => panic!("expected Available fallback, got {other:?}"),
+        }
 
         // 若某版本仅发布了 Setup 安装器，不误识别为直接热更新 exe，平滑退化为下载页
         let setup_only = br#"{
           "tag_name": "v0.4.0",
           "html_url": "https://github.com/AlphaBrock/Plume/releases/tag/v0.4.0",
           "assets": [
-            {"name": "Plume-Setup-v0.4.0-x64.exe", "browser_download_url": "https://example.com/setup.exe"}
+            {"name": "Plume-Setup-v0.4.0-x64.exe", "browser_download_url": "https://github.com/AlphaBrock/Plume/releases/download/v0.4.0/setup.exe"}
           ]
         }"#;
         let out2 = parse_github_release(200, setup_only, "0.3.1");
@@ -1077,6 +1242,8 @@ mod tests {
         fs::write(&cur, b"MZ-v1").unwrap();
         fs::write(&legacy, b"MZ-v0").unwrap();
         fs::write(&stale, b"MZ-v0b").unwrap();
+        let failed = dir.join("Plume.exe.failed.42");
+        fs::write(&failed, b"MZ-broken").unwrap();
         fs::write(dir.join("Plume.exe.new.9"), b"staging").unwrap();
         // 模拟运行中的旧 exe：不允许删除
         let busy = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&legacy).unwrap();
@@ -1094,6 +1261,7 @@ mod tests {
         cleanup_old_binaries_for(&cur);
         assert!(legacy.exists(), "a backup still in use stays");
         assert!(!stale.exists());
+        assert!(!failed.exists(), "stale rollback .failed.* binary must be cleaned up");
         assert!(!backup.exists());
         assert!(cur.exists());
         assert!(dir.join("Plume.exe.new.9").exists(), "other files are left alone");
@@ -1155,33 +1323,40 @@ mod tests {
         let loaded = load_and_remove_handoff_snapshot(&path).expect("load snapshot");
         assert_eq!(loaded, snap);
         assert!(!path.exists(), "snapshot must be removed immediately after load");
+
+        // 数据目录外或非 hot-handoff-*.json 的文件绝不能被读取或删除
+        let outside = std::env::temp_dir().join(format!("plume-unrelated-handoff-{}.json", std::process::id()));
+        fs::write(&outside, b"important user file").unwrap();
+        assert!(load_and_remove_handoff_snapshot(&outside).is_none());
+        assert!(outside.exists(), "must never delete files outside Plume data_dir");
+        let _ = fs::remove_file(&outside);
     }
 
     #[test]
     fn sha256_asset_selection_prefers_exact_exe_hash_and_rejects_mismatched_file() {
         let body = serde_json::json!({
             "tag_name": "v1.0.0",
-            "html_url": "https://example.com/releases/v1.0.0",
+            "html_url": "https://github.com/AlphaBrock/Plume/releases/tag/v1.0.0",
             "body": "notes",
             "assets": [
                 {
                     "name": "Plume-Setup-v1.0.0.exe",
-                    "browser_download_url": "https://example.com/Plume-Setup-v1.0.0.exe",
+                    "browser_download_url": "https://github.com/AlphaBrock/Plume/releases/download/v1.0.0/Plume-Setup-v1.0.0.exe",
                     "size": 1000
                 },
                 {
                     "name": "Plume-Setup-v1.0.0.exe.sha256",
-                    "browser_download_url": "https://example.com/Plume-Setup-v1.0.0.exe.sha256",
+                    "browser_download_url": "https://github.com/AlphaBrock/Plume/releases/download/v1.0.0/Plume-Setup-v1.0.0.exe.sha256",
                     "size": 80
                 },
                 {
                     "name": "Plume.exe",
-                    "browser_download_url": "https://example.com/Plume.exe",
+                    "browser_download_url": "https://github.com/AlphaBrock/Plume/releases/download/v1.0.0/Plume.exe",
                     "size": 900
                 },
                 {
                     "name": "Plume.exe.sha256",
-                    "browser_download_url": "https://example.com/Plume.exe.sha256",
+                    "browser_download_url": "https://github.com/AlphaBrock/Plume/releases/download/v1.0.0/Plume.exe.sha256",
                     "size": 80
                 }
             ]
@@ -1195,7 +1370,7 @@ mod tests {
         assert_eq!(info.exe_asset_name.as_deref(), Some("Plume.exe"));
         assert_eq!(
             info.sha256_asset_url.as_deref(),
-            Some("https://example.com/Plume.exe.sha256"),
+            Some("https://github.com/AlphaBrock/Plume/releases/download/v1.0.0/Plume.exe.sha256"),
             "must never select installer's .sha256 for portable Plume.exe"
         );
 
@@ -1412,16 +1587,19 @@ mod tests {
           "tag_name": "v0.5.1",
           "html_url": "https://github.com/AlphaBrock/Plume/releases/tag/v0.5.1",
           "assets": [
-            {"name": "Plume-Setup-0.5.1-x64.exe", "browser_download_url": "https://example.com/setup.exe", "size": 15000000},
-            {"name": "Plume-0.5.1-windows-x64.zip", "browser_download_url": "https://example.com/p.zip", "size": 19000000},
-            {"name": "Plume-0.5.1-windows-x64.zip.sha256", "browser_download_url": "https://example.com/p.zip.sha256", "size": 96},
-            {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt", "size": 300}
+            {"name": "Plume-Setup-0.5.1-x64.exe", "browser_download_url": "https://github.com/AlphaBrock/Plume/releases/download/v0.5.1/setup.exe", "size": 15000000},
+            {"name": "Plume-0.5.1-windows-x64.zip", "browser_download_url": "https://github.com/AlphaBrock/Plume/releases/download/v0.5.1/p.zip", "size": 19000000},
+            {"name": "Plume-0.5.1-windows-x64.zip.sha256", "browser_download_url": "https://github.com/AlphaBrock/Plume/releases/download/v0.5.1/p.zip.sha256", "size": 96},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/AlphaBrock/Plume/releases/download/v0.5.1/SHA256SUMS.txt", "size": 300}
           ]
         }"#;
         match parse_github_release(200, json, "0.5.0") {
             ReleaseCheckOutcome::Available(info) => {
                 assert_eq!(info.exe_asset_name.as_deref(), Some("Plume-0.5.1-windows-x64.zip"));
-                assert_eq!(info.sha256_asset_url.as_deref(), Some("https://example.com/p.zip.sha256"));
+                assert_eq!(
+                    info.sha256_asset_url.as_deref(),
+                    Some("https://github.com/AlphaBrock/Plume/releases/download/v0.5.1/p.zip.sha256")
+                );
                 assert_eq!(info.expected_size, Some(19000000));
             }
             other => panic!("expected Available, got {other:?}"),

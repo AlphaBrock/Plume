@@ -315,8 +315,17 @@ impl MarkdownWorkspace {
         ) {
             return;
         }
-        let Some(exe_url) = info.exe_asset_url.clone() else {
-            cx.open_url(&info.html_url);
+        let Some(exe_url) = info
+            .exe_asset_url
+            .clone()
+            .filter(|u| platform::updater::is_trusted_release_asset_url(u))
+        else {
+            let safe_url = if platform::updater::is_trusted_release_page_url(&info.html_url) {
+                info.html_url.as_str()
+            } else {
+                platform::updater::GITHUB_RELEASES_PAGE_URL
+            };
+            cx.open_url(safe_url);
             return;
         };
         let version = info.version.clone();
@@ -384,32 +393,33 @@ impl MarkdownWorkspace {
                         if !(200..300).contains(&status) {
                             return Err(format!("HTTP {status}"));
                         }
-                        let expected_sha = if let Some(sha_url) = sha256_url.as_deref() {
-                            // 存在校验资产时采用 fail-closed：拉取或解析失败即中止安装，绝不跳过校验直接执行未知二进制
-                            let (st, _, sha_bytes) = platform::fetch_url_bytes_with_headers(
-                                sha_url,
-                                "GET",
-                                &[("Accept", "*/*")],
-                            )
-                            .map_err(|e| format!("failed to fetch SHA-256 checksum: {e}"))?;
-                            if !(200..300).contains(&st) {
-                                return Err(format!("failed to fetch SHA-256 checksum: HTTP {st}"));
-                            }
-                            let text = String::from_utf8_lossy(&sha_bytes);
-                            let parsed = platform::updater::parse_sha256_text(
-                                &text,
-                                exe_name.as_deref(),
-                            )
-                            .ok_or_else(|| "SHA-256 checksum file does not contain matching entry".to_string())?;
-                            Some(parsed)
-                        } else {
-                            None
+                        // 强制 fail-closed SHA-256 校验：缺失校验资产或拉取/解析失败均中止安装，绝不跳过校验执行未知二进制
+                        let Some(sha_url) = sha256_url
+                            .as_deref()
+                            .filter(|u| platform::updater::is_trusted_release_asset_url(u))
+                        else {
+                            return Err("release is missing required SHA-256 checksum asset".into());
                         };
+                        let (st, _, sha_bytes) = platform::fetch_url_bytes_with_headers(
+                            sha_url,
+                            "GET",
+                            &[("Accept", "*/*")],
+                        )
+                        .map_err(|e| format!("failed to fetch SHA-256 checksum: {e}"))?;
+                        if !(200..300).contains(&st) {
+                            return Err(format!("failed to fetch SHA-256 checksum: HTTP {st}"));
+                        }
+                        let text = String::from_utf8_lossy(&sha_bytes);
+                        let expected_sha = platform::updater::parse_sha256_text(
+                            &text,
+                            exe_name.as_deref(),
+                        )
+                        .ok_or_else(|| "SHA-256 checksum file does not contain matching entry".to_string())?;
                         // zip 资产在此解压出 Plume.exe；摘要校验针对下载到的原始文件
                         platform::updater::unpack_downloaded_update(
                             bytes,
                             exe_name.as_deref(),
-                            expected_sha.as_deref(),
+                            Some(expected_sha.as_str()),
                         )
                     }
                     #[cfg(not(windows))]
@@ -452,13 +462,16 @@ impl MarkdownWorkspace {
                     let current_exe =
                         std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
                     let staged = platform::updater::staging_path_for(&current_exe);
-                    std::fs::write(&staged, &exe_bytes)
-                        .map_err(|e| format!("failed to write staged binary: {e}"))?;
+                    if let Err(e) = std::fs::write(&staged, &exe_bytes) {
+                        let _ = std::fs::remove_file(&staged);
+                        return Err(format!("failed to write staged binary: {e}"));
+                    }
                     let snap_path = platform::updater::save_handoff_snapshot(&snapshot)?;
                     let token = platform::updater::generate_handoff_token();
 
-                    let mut guard = match platform::updater::SwapGuard::swap(&current_exe, &staged) {
-                        Ok(g) => g,
+                    // 先确保命名管道创建完毕，再执行换壳与拉起新进程，避免盲等 sleep 或管道未就绪
+                    let listener = match platform::updater::HandoffListener::start(&token) {
+                        Ok(l) => l,
                         Err(e) => {
                             let _ = std::fs::remove_file(&staged);
                             let _ = std::fs::remove_file(&snap_path);
@@ -466,17 +479,15 @@ impl MarkdownWorkspace {
                         }
                     };
 
-                    // 先启动命名管道监听，再拉起新进程，避免新进程首帧过快错过管道
-                    let token_wait = token.clone();
-                    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
-                    std::thread::spawn(move || {
-                        let ok = platform::updater::wait_for_handoff_ready(
-                            &token_wait,
-                            std::time::Duration::from_secs(12),
-                        );
-                        let _ = ready_tx.send(ok);
-                    });
-                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    let mut guard = match platform::updater::SwapGuard::swap(&current_exe, &staged) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            listener.abort();
+                            let _ = std::fs::remove_file(&staged);
+                            let _ = std::fs::remove_file(&snap_path);
+                            return Err(e);
+                        }
+                    };
 
                     let mut child = match platform::updater::spawn_hot_handoff_process(
                         &current_exe,
@@ -485,15 +496,14 @@ impl MarkdownWorkspace {
                     ) {
                         Ok(c) => c,
                         Err(err) => {
+                            listener.abort();
                             guard.rollback();
                             let _ = std::fs::remove_file(&snap_path);
                             return Err(err);
                         }
                     };
 
-                    let ready = ready_rx
-                        .recv_timeout(std::time::Duration::from_secs(14))
-                        .unwrap_or(false);
+                    let ready = listener.wait(std::time::Duration::from_secs(12));
                     if ready {
                         guard.commit();
                         Ok(())
