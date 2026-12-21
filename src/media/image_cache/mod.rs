@@ -1029,9 +1029,9 @@ mod resample;
 pub(crate) use css_vars::resolve_css_vars;
 
 pub use decode::{
-    decode_base64_str, decode_image_bytes, decode_png_with_logical_size, encode_base64,
-    encode_rgba_to_png, rasterize_path_svg_bytes, rasterize_svg_bytes,
-    rasterize_svg_bytes_for_display,
+    bgra_pixmap_to_render_image, decode_base64_str, decode_image_bytes, decode_png_with_logical_size, encode_base64,
+    encode_rgba_to_png, parse_svg, rasterize_path_svg_bytes, rasterize_svg_bytes,
+    rasterize_svg_bytes_for_display, svg_pixmap_to_render_image,
 };
 pub use fetch::{
     ImageLookup, cached_image_has_embedded_scene, cached_image_is_full, fit_display_width,

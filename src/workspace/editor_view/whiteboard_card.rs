@@ -19,6 +19,7 @@ use gpui_kit::{
 
 use crate::markdown::richtext::RichBlock;
 use crate::media::image_cache::{self, ImageLookup};
+use crate::media::vector_view::VectorView;
 use crate::media::whiteboard_engine::{self, WhiteboardStatus};
 use crate::ui::i18n::Locale;
 use crate::ui::theme::Palette;
@@ -243,16 +244,13 @@ impl MarkdownWorkspace {
             .into_any_element()
     }
 
-    /// 在图片查看器里放大看白板：按场景原尺寸 2 倍清晰度后台出图，纹理归查看器
+    /// 在图片查看器里放大看白板：后台出图，放大时重画看得见的那一块
     fn open_board_in_viewer(&mut self, code: String, window: &mut Window, cx: &mut Context<Self>) {
         let dark = crate::ui::theme::is_dark(cx);
         let locale = Self::locale(cx);
         self.open_rendered_lightbox(
             locale.text("wb_title").to_string(),
-            move || {
-                whiteboard_engine::render_board_for_viewer(&code, dark)
-                    .map_err(|err| err.display(locale).to_string())
-            },
+            move || VectorView::board(&code, dark).map_err(|err| err.display(locale).to_string()),
             window,
             cx,
         );

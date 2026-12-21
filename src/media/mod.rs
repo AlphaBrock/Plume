@@ -3,5 +3,6 @@
 pub mod image_cache;
 pub mod mermaid_engine;
 pub mod picgo;
+pub mod vector_view;
 pub mod video_player;
 pub mod whiteboard_engine;

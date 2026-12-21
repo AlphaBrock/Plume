@@ -8,8 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use gpui_kit::{App, RenderImage};
-use image::{Frame, RgbaImage};
+use gpui_kit::App;
 use tiny_skia::Pixmap;
 
 use crate::media::image_cache::{self, CachedImage, fnv1a_64};
@@ -376,20 +375,9 @@ fn draw_transparent(
 
     let px_w = pixmap.width();
     let px_h = pixmap.height();
-    // tiny-skia 透明底是预乘 BGRA，GPUI 采样期望非预乘：原地反预乘，半透明描边边缘不发暗
-    let mut raw = pixmap.take();
-    for pixel in raw.as_chunks_mut::<4>().0 {
-        let a = pixel[3];
-        if a > 0 && a < 255 {
-            let a32 = u32::from(a);
-            for channel in &mut pixel[..3] {
-                *channel = ((u32::from(*channel) * 255 + a32 / 2) / a32).min(255) as u8;
-            }
-        }
-    }
-    let img = RgbaImage::from_raw(px_w, px_h, raw).ok_or(WbError::RasterizeFailed)?;
+    let render_image = image_cache::bgra_pixmap_to_render_image(pixmap).ok_or(WbError::RasterizeFailed)?;
     Ok(CachedImage {
-        render_image: Arc::new(RenderImage::new(vec![Frame::new(img)])),
+        render_image,
         width: px_w,
         height: px_h,
         logical_width: (px_w as f32 / scale).max(1.0),
@@ -405,20 +393,6 @@ fn drawn(loaded: &file::Loaded) -> Vec<&model::Element> {
         .iter()
         .filter(|element| element.kind != model::Kind::Comment)
         .collect()
-}
-
-/// 图片查看器用的高清图：按场景本来的大小（100% = 作画时的大小）画 2 倍清晰度，
-/// 受单边 3200px、单张 8MB 的同一套上限约束。调用方拥有返回的纹理，用完自己释放。
-pub fn render_board_for_viewer(source: &str, dark: bool) -> Result<CachedImage, WbError> {
-    let loaded = file::load(source.trim()).ok_or(WbError::InvalidData)?;
-    let refs = drawn(&loaded);
-    let area = render::export_area(&refs).ok_or(WbError::EmptyCanvas)?;
-    let (natural_w, natural_h) = (area.w.max(1.0), area.h.max(1.0));
-    let max_by_side = MAX_RASTER_SIDE / natural_w.max(natural_h);
-    let max_by_bytes = (MAX_BOARD_PIXELS_BYTES / 4.0 / (natural_w * natural_h)).sqrt();
-    let render_scale = 2.0f32.min(max_by_side).min(max_by_bytes).max(0.05);
-    // 逻辑尺寸按实际倍率折回场景原尺寸：受上限约束时图糊一点，但大小不变
-    draw_transparent(&refs, render_scale, render_scale, dark)
 }
 
 /// 从 `.excalidraw.svg` 里取出能完整画出来的场景 JSON：没有内嵌场景、解析失败、为空，

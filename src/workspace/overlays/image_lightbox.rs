@@ -3,6 +3,7 @@
 //! 图片悬浮在画布中央，标题栏与缩放条浮在上下边缘；
 //! Ctrl+滚轮 / 鼠标滚轮 / 触控板捏合以指针为中心缩放，触控板双指滑动或按住拖动平移，双击在适应窗口与 100% 间切换，
 //! 点击图片外的空白处关闭。高清原图后台加载，弹窗关闭即释放。
+//! 矢量图（SVG、Mermaid、白板）放大停稳后，把看得见的那一块按屏幕像素重画一遍盖在上面，多大都清楚。
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 
 use crate::media::image_cache;
+use crate::media::vector_view::VectorView;
 use crate::Shell;
 use crate::ui::i18n::Locale;
 use crate::ui::{motion, theme};
@@ -34,6 +36,8 @@ const LIGHTBOX_ZOOM_STEP: f32 = 1.2;
 const PAN_KEEP_VISIBLE: f32 = 120.0;
 const FIT_PAD_X: f32 = 48.0;
 const FIT_PAD_Y: f32 = 68.0;
+/// 缩放、平移停下来多久才重画清楚的那一块：连着滚滚轮时不用每一格都画
+const SHARPEN_DELAY: std::time::Duration = std::time::Duration::from_millis(80);
 
 fn lb_color(hex_rgba: u32) -> Hsla {
     Hsla::from(rgba(hex_rgba))
@@ -123,22 +127,83 @@ fn has_transparency(image: &gpui_kit::RenderImage) -> bool {
         .is_some_and(|bytes| bytes.as_chunks::<4>().0.iter().any(|p| p[3] < 250))
 }
 
+/// 比这还窄的一条是算坐标时的误差，画出来会被取整成一整个像素
+const SLIVER: f32 = 0.1;
+
+/// `area` 去掉 `hole` 剩下的几块：上、下、左、右。
+fn without(area: Bounds<Pixels>, hole: Option<Bounds<Pixels>>) -> Vec<Bounds<Pixels>> {
+    let Some(hole) = hole.map(|hole| hole.intersect(&area)).filter(|hole| hole.size.width > px(0.) && hole.size.height > px(0.)) else {
+        return vec![area];
+    };
+    let block = |left: Pixels, top: Pixels, right: Pixels, bottom: Pixels| Bounds::new(point(left, top), gpui_kit::size(right - left, bottom - top));
+    [
+        block(area.left(), area.top(), area.right(), hole.top()),
+        block(area.left(), hole.bottom(), area.right(), area.bottom()),
+        block(area.left(), hole.top(), hole.left(), hole.bottom()),
+        block(hole.right(), hole.top(), area.right(), hole.bottom()),
+    ]
+    .into_iter()
+    .filter(|part| part.size.width > px(SLIVER) && part.size.height > px(SLIVER))
+    .collect()
+}
+
+/// 矢量图里看得见的一块：左上角在图里的位置，图里一个单位占几个屏幕像素，以及这一块有多少像素。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Region {
+    origin: (f32, f32),
+    scale: f32,
+    pixels: (u32, u32),
+}
+
+impl Region {
+    /// 图片左上角在画布的 (left, top)、缩放 `zoom` 倍时看得见的那一块，边缘落在整像素上。
+    /// `stage` 是画布的位置和大小（逻辑像素），`dpr` 是一个逻辑像素占几个屏幕像素。
+    fn visible(stage: Bounds<Pixels>, (left, top): (f32, f32), size: (f32, f32), zoom: f32, dpr: f32) -> Option<Self> {
+        let scale = zoom * dpr;
+        let along = |start: f32, length: f32, offset: f32, extent: f32| {
+            let picture = (start + offset) * dpr;
+            let from = (start * dpr).max(picture).floor();
+            let to = ((start + length) * dpr).min(picture + extent * scale).ceil();
+            (to > from).then(|| ((from - picture) / scale, (to - from) as u32))
+        };
+        let (x, width) = along(f32::from(stage.origin.x), f32::from(stage.size.width), left, size.0)?;
+        let (y, height) = along(f32::from(stage.origin.y), f32::from(stage.size.height), top, size.1)?;
+        Some(Self { origin: (x, y), scale, pixels: (width, height) })
+    }
+
+    /// 图片画在 `rect` 里、缩放 `zoom` 倍时这一块在哪。
+    fn placed(&self, rect: Bounds<Pixels>, zoom: f32) -> Bounds<Pixels> {
+        let (w, h) = (self.pixels.0 as f32 / self.scale, self.pixels.1 as f32 / self.scale);
+        Bounds::new(
+            rect.origin + point(px(self.origin.0 * zoom), px(self.origin.1 * zoom)),
+            gpui_kit::size(px(w * zoom), px(h * zoom)),
+        )
+    }
+}
+
 /// 把图片画进圆角矩形 `frame` 里：GPUI 只能按矩形裁剪，图片放大盖到画布圆角时会露出直角。
 /// 这里中间一段整块画，靠近上下边缘的几行按圆角弧线逐设备像素收窄裁剪区，拼出圆角。
+/// `hole` 那一块不画，留给盖在上面的清楚的那张：带透明的图画两遍，半透明的边会变深。
 fn paint_image_in_rounded_rect(
     image: &Arc<gpui_kit::RenderImage>,
     rect: Bounds<Pixels>,
     frame: Bounds<Pixels>,
+    hole: Option<Bounds<Pixels>>,
     radius: f32,
     window: &mut Window,
 ) {
-    let paint = |clip: Bounds<Pixels>, window: &mut Window| {
+    let paint_clip = |clip: Bounds<Pixels>, window: &mut Window| {
         if clip.size.width <= px(0.) || clip.size.height <= px(0.) || clip.intersect(&rect).size.width <= px(0.) {
             return;
         }
         window.with_content_mask(Some(gpui_kit::ContentMask { bounds: clip }), |window| {
             let _ = window.paint_image(rect, rect, gpui_kit::Corners::default(), image.clone(), 0, false);
         });
+    };
+    let paint = |clip: Bounds<Pixels>, window: &mut Window| {
+        for part in without(clip, hole) {
+            paint_clip(part, window);
+        }
     };
     let (fx, fy) = (f32::from(frame.origin.x), f32::from(frame.origin.y));
     let (fw, fh) = (f32::from(frame.size.width), f32::from(frame.size.height));
@@ -184,6 +249,13 @@ struct ImageLightboxView {
     owns_full_texture: bool,
     loading_full: bool,
     load_error: Option<String>,
+    /// 矢量图才有：放大后重画用
+    vector: Option<Arc<VectorView>>,
+    /// 重画清楚的那一块，盖在全图上面。纹理归查看器所有
+    sharp: Option<(Region, Arc<gpui_kit::RenderImage>)>,
+    /// 正在等着画、正在画的那一块
+    sharpening: Option<Region>,
+    sharpen_gen: u64,
     /// 缩放倍率：`None` 表示自动适应画布（Fit），`Some(z)` 表示手动倍率
     zoom: Option<f32>,
     /// 图片中心相对画布中心的平移目标（逻辑像素）
@@ -210,6 +282,7 @@ struct ImageLightboxView {
 
 impl Drop for ImageLightboxView {
     fn drop(&mut self) {
+        self.release_sharp();
         if self.owns_full_texture
             && let Some(img) = self.full_image.take()
         {
@@ -361,8 +434,64 @@ impl ImageLightboxView {
         cx.notify();
     }
 
+    /// 丢掉重画的那一块，还在画的也不要了。
+    fn release_sharp(&mut self) {
+        self.sharpen_gen = self.sharpen_gen.wrapping_add(1);
+        self.sharpening = None;
+        if let Some((_, image)) = self.sharp.take() {
+            image_cache::queue_drop_image(image);
+            image_cache::notify_ui_refresh();
+        }
+    }
+
+    /// 缩放、平移停稳之后调用：全图不够清楚时，在后台把 `wanted` 这一块按屏幕像素重画出来。
+    fn sharpen(&mut self, wanted: Region, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(vector), Some(image)) = (self.vector.clone(), self.full_image.as_ref()) else {
+            return;
+        };
+        // 全图的像素已经够多
+        if image.width as f32 / image.logical_width.max(1.0) >= wanted.scale * 0.99 {
+            if self.sharp.is_some() || self.sharpening.is_some() {
+                self.release_sharp();
+            }
+            return;
+        }
+        if self.sharpening == Some(wanted) || (self.sharpening.is_none() && self.sharp.as_ref().is_some_and(|(region, _)| *region == wanted)) {
+            return;
+        }
+        self.sharpen_gen = self.sharpen_gen.wrapping_add(1);
+        self.sharpening = Some(wanted);
+        let seq = self.sharpen_gen;
+        cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(SHARPEN_DELAY).await;
+            // 等的时候又动了：让后来的去画
+            if !weak.update(cx, |this, _| this.sharpen_gen == seq).unwrap_or(false) {
+                return;
+            }
+            let drawn = cx.background_spawn(async move { vector.region(wanted.origin, wanted.scale, wanted.pixels.0, wanted.pixels.1) }).await;
+            let Ok(image) = drawn else { return };
+            let late = weak
+                .update(cx, |this, cx| {
+                    if this.sharpen_gen != seq {
+                        return Some(image.clone());
+                    }
+                    this.sharpening = None;
+                    let old = this.sharp.replace((wanted, image.clone()));
+                    cx.notify();
+                    old.map(|(_, image)| image)
+                })
+                .unwrap_or(Some(image));
+            if let Some(unused) = late {
+                image_cache::queue_drop_image(unused);
+            }
+        })
+        .detach();
+    }
+
     /// 释放后台解码的原图（GPU 纹理与像素缓冲），并取消还在进行的加载
     fn release_full_image(&mut self) {
+        self.release_sharp();
+        self.vector = None;
         self.load_gen = self.load_gen.wrapping_add(1);
         self.loading_full = false;
         if let Some(img) = self.full_image.take()
@@ -383,14 +512,19 @@ impl ImageLightboxView {
     /// 没有 URL 可读的图：后台调用 `render` 出图，结果归查看器所有（关掉时释放纹理）。
     fn start_rendered_load<F>(&mut self, render: F, window: &mut Window, cx: &mut Context<Self>)
     where
-        F: FnOnce() -> Result<image_cache::CachedImage, String> + Send + 'static,
+        F: FnOnce() -> Result<VectorView, String> + Send + 'static,
     {
         self.release_full_image();
         self.load_error = None;
         self.loading_full = true;
         let load_seq = self.load_gen;
         cx.spawn_in(window, async move |weak, cx| {
-            let res = cx.background_spawn(async move { render() }).await;
+            let res = cx
+                .background_spawn(async move {
+                    let vector = render()?;
+                    Ok::<_, String>((vector.overview()?, vector))
+                })
+                .await;
             let gone = weak
                 .update(cx, |this, cx| {
                     if this.load_gen != load_seq {
@@ -398,7 +532,8 @@ impl ImageLightboxView {
                     }
                     this.loading_full = false;
                     match res {
-                        Ok(img) => {
+                        Ok((img, vector)) => {
+                            this.vector = Some(Arc::new(vector));
                             this.full_image = Some(Arc::new(img));
                             this.owns_full_texture = true;
                         }
@@ -409,7 +544,7 @@ impl ImageLightboxView {
                 })
                 .unwrap_or(None);
             // 查看器已经关了或换了图：这张没人要，交还纹理
-            if let Some(Ok(img)) = gone {
+            if let Some(Ok((img, _))) = gone {
                 image_cache::queue_drop_image(img.render_image.clone());
             }
         })
@@ -426,10 +561,14 @@ impl ImageLightboxView {
         }
         self.owns_full_texture = false;
         self.load_error = None;
+        self.release_sharp();
+        self.vector = None;
 
         let cached = image_cache::get_cached_image(&self.url, self.base_dir.as_deref());
-        // 编辑区缓存的图按 1600px 上限解码，看图时另解一张原图；缓存里那张本来就是原尺寸时直接用
-        let needs_full = cached.as_ref().is_none_or(|c| !c.is_original_size());
+        // 编辑区缓存的图按 1600px 上限解码，看图时另解一张原图；缓存里那张本来就是原尺寸时直接用。
+        // 像素比逻辑尺寸多的是 SVG：编辑区里只画到 760px 宽，看图时要按原尺寸、还要能放大重画
+        let is_vector = |c: &image_cache::CachedImage| c.has_embedded_scene || c.width as f32 > c.logical_width + 0.5;
+        let needs_full = cached.as_ref().is_none_or(|c| !c.is_original_size() || is_vector(c));
         self.loading_full = needs_full;
         self.load_gen = self.load_gen.wrapping_add(1);
         let load_seq = self.load_gen;
@@ -449,7 +588,7 @@ impl ImageLightboxView {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 if this.load_gen != load_seq {
-                    if let Ok(img) = res {
+                    if let Ok((img, _)) = res {
                         let shared = image_cache::get_cached_image(
                             &this.url,
                             this.base_dir.as_deref(),
@@ -463,7 +602,7 @@ impl ImageLightboxView {
                 }
                 this.loading_full = false;
                 match res {
-                    Ok(img) => {
+                    Ok((img, vector)) => {
                         let shared = image_cache::get_cached_image(
                             &this.url,
                             this.base_dir.as_deref(),
@@ -474,6 +613,7 @@ impl ImageLightboxView {
                         if let Some(z) = this.zoom.as_mut() {
                             *z *= old_w / img.logical_width.max(1.0);
                         }
+                        this.vector = vector.map(Arc::new);
                         this.full_image = Some(img);
                         this.owns_full_texture = !shared;
                         this.load_error = None;
@@ -674,6 +814,15 @@ impl Render for ImageLightboxView {
             let left = (sw - dw) / 2.0 + draw_pan_x;
             let top = (sh - dh) / 2.0 + draw_pan_y;
             let radius = self.corner_radius;
+            let still = !self.anim_zoom.is_moving() && !self.anim_pan_x.is_moving() && !self.anim_pan_y.is_moving();
+            if still
+                && !dragging
+                && self.vector.is_some()
+                && let Some(wanted) = Region::visible(Bounds::new(stage_bounds.origin, gpui_kit::size(px(sw), px(sh))), (left, top), (nw, nh), draw_zoom, window.scale_factor())
+            {
+                self.sharpen(wanted, window, cx);
+            }
+            let sharp = self.sharp.clone();
             let image = cached.render_image.clone();
             let key = Arc::as_ptr(&image) as usize;
             let transparent = match self.transparency {
@@ -725,7 +874,11 @@ impl Render for ImageLightboxView {
                                 stage.origin + point(px(pleft), px(ptop)),
                                 gpui_kit::size(px(pdw), px(pdh)),
                             );
-                            paint_image_in_rounded_rect(&image, rect, stage, radius, window);
+                            let sharp = sharp.as_ref().map(|(region, image)| (region.placed(rect, paint_zoom), image));
+                            paint_image_in_rounded_rect(&image, rect, stage, sharp.as_ref().map(|(area, _)| *area), radius, window);
+                            if let Some((area, image)) = sharp {
+                                paint_image_in_rounded_rect(image, area, stage, None, radius, window);
+                            }
                         },
                     )
                     .absolute()
@@ -1157,7 +1310,7 @@ impl MarkdownWorkspace {
         self.show_lightbox_view(view, window, cx);
     }
 
-    /// 打开图片查看器看一张现场画出来的图（如白板）：先显示加载中，`render` 在后台出图后交给查看器，
+    /// 打开图片查看器看一张现场画出来的矢量图（如白板）：先显示加载中，`render` 在后台出图后交给查看器，
     /// 纹理归查看器所有，关掉时由它释放。
     pub(in crate::workspace) fn open_rendered_lightbox<F>(
         &mut self,
@@ -1166,7 +1319,7 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) where
-        F: FnOnce() -> Result<image_cache::CachedImage, String> + Send + 'static,
+        F: FnOnce() -> Result<VectorView, String> + Send + 'static,
     {
         let view = self.new_lightbox_view(String::new(), title, cx);
         view.update(cx, |this, cx| this.start_rendered_load(render, window, cx));
@@ -1197,6 +1350,10 @@ impl MarkdownWorkspace {
             owns_full_texture: false,
             loading_full: false,
             load_error: None,
+            vector: None,
+            sharp: None,
+            sharpening: None,
+            sharpen_gen: 0,
             zoom: None,
             pan: point(px(0.), px(0.)),
             anim_zoom: motion::Spring::new(1.0, motion::SPRING_POPOVER).with_rest(0.0008),
@@ -1402,5 +1559,51 @@ impl MarkdownWorkspace {
                 .child(v.view.clone())
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), gpui_kit::size(px(w), px(h)))
+    }
+
+    #[test]
+    fn only_the_part_on_screen_is_redrawn_and_it_lands_on_whole_pixels() {
+        // 8000×400 的图放大 4 倍，左边拖出去 6000：只画画布那么大
+        let (stage, zoom, dpr) = (area(10., 40., 1200., 700.), 4., 1.5);
+        let picture = (-6000.3, -200.);
+        let region = Region::visible(stage, picture, (8000., 400.), zoom, dpr).unwrap();
+        assert_eq!(region.scale, 6.);
+        assert_eq!(region.pixels, (1800, 1050));
+        let rect = Bounds::new(stage.origin + point(px(picture.0), px(picture.1)), gpui_kit::size(px(32000.), px(1600.)));
+        let placed = region.placed(rect, zoom);
+        for (got, wanted) in [(placed.left(), 10.), (placed.top(), 40.), (placed.right(), 1210.), (placed.bottom(), 740.)] {
+            assert!((f32::from(got) - wanted).abs() < 0.02, "{placed:?}");
+        }
+        // 图比画布小：只画图那么大；整张拖到外面：不画
+        let small = Region::visible(stage, (100., 100.), (50., 20.), zoom, dpr).unwrap();
+        assert_eq!((small.origin, small.pixels), ((0., 0.), (300, 120)));
+        assert!(Region::visible(stage, (5000., 0.), (50., 20.), zoom, dpr).is_none());
+    }
+
+    #[test]
+    fn the_blurry_picture_leaves_room_for_the_sharp_piece() {
+        let size = |parts: &[Bounds<Pixels>]| parts.iter().map(|part| f32::from(part.size.width) * f32::from(part.size.height)).sum::<f32>();
+        let whole = area(0., 0., 100., 80.);
+        let hole = area(20., 10., 30., 40.);
+        let parts = without(whole, Some(hole));
+        assert_eq!(size(&parts), 100. * 80. - 30. * 40.);
+        assert!(parts.iter().all(|part| {
+            let shared = part.intersect(&hole);
+            shared.size.width <= px(0.) || shared.size.height <= px(0.)
+        }));
+        assert_eq!(without(whole, None), vec![whole]);
+        assert_eq!(without(whole, Some(area(200., 0., 10., 10.))), vec![whole]);
+        assert!(without(whole, Some(area(-5., -5., 200., 200.))).is_empty());
+        // 差一点点没盖满时，边上不留一条糊的
+        assert!(without(whole, Some(area(0.01, 0.01, 99.98, 79.98))).is_empty());
     }
 }

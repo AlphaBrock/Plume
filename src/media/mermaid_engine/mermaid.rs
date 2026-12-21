@@ -20,6 +20,7 @@ use crate::media::mermaid_engine::labels::split_labels;
 use crate::media::mermaid_engine::{
     DiagramLabel, MAX_DIAGRAM_WIDTH, MERMAID_ENGINE_VERSION, MermaidDiagram, MermaidStatus,
 };
+use crate::media::vector_view::VectorView;
 
 /// 内存里最多留多少张图、多少像素字节（按 BGRA 计，GPU 纹理另占约同等大小）。
 const MAX_MEMORY_DIAGRAMS: usize = 32;
@@ -29,10 +30,6 @@ const COPY_SCALE: f32 = 2.0;
 /// 比可用宽度宽、要缩小的图按 8px 一档取宽度：拖动窗口时不至于每变一像素就重画一张。
 const WIDTH_STEP: f32 = 8.0;
 const MIN_DIAGRAM_WIDTH: f32 = 160.0;
-/// 图片查看器里的光栅倍率：按原尺寸 2 倍画，放大看也清楚；单边另受 3200px 上限约束，
-/// 一张图的像素不超过 8MB（BGRA，GPU 纹理另占同样大小），超大图宁可糊一点也不一下吃掉几十 MB。
-const VIEWER_SCALE: f32 = 2.0;
-const VIEWER_MAX_RASTER_BYTES: f32 = 8.0 * 1024.0 * 1024.0;
 /// 记多少张图的原始宽度（只有一个数，不占什么内存）；超出时清掉已完成的。
 const MAX_NATURAL_SIZES: usize = 512;
 /// 拖动窗口改宽度时，宽度停稳这么久才按新宽度重画（期间先显示上一张），同一张图同时只画一张。
@@ -506,19 +503,13 @@ pub fn get_cached_mermaid_image(source: &str, dark: bool) -> Option<Arc<CachedIm
     render_mermaid_sync(source, dark, COPY_SCALE).ok().map(|d| d.cached)
 }
 
-/// 图片查看器用：以 SVG 原尺寸为逻辑尺寸（不像卡片和复制那样压到 760px 宽），按 2 倍光栅化，文字画进位图。
-/// 不进缓存，纹理归查看器所有。
-pub fn render_mermaid_for_viewer(source: &str, dark: bool) -> Result<CachedImage, String> {
+/// 图片查看器用：矢量图，以 SVG 原尺寸为逻辑尺寸（不像卡片和复制那样压到 760px 宽），放大多少都清楚。
+pub fn mermaid_for_viewer(source: &str, dark: bool) -> Result<VectorView, String> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Err("empty mermaid diagram".to_string());
     }
-    let svg = native_svg_text(trimmed, dark)?;
-    let scale = match svg_root_width(&svg).zip(svg_root_attr(&svg, "height")) {
-        Some((w, h)) => VIEWER_SCALE.min((VIEWER_MAX_RASTER_BYTES / 4.0 / (w * h)).sqrt()).max(0.05),
-        None => 1.0,
-    };
-    rasterize_svg_bytes(svg.as_bytes(), f32::INFINITY, scale).map(|(img, _, _)| img)
+    VectorView::svg(native_svg_text(trimmed, dark)?.as_bytes(), false)
 }
 
 

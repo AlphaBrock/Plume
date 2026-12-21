@@ -15,6 +15,7 @@ use crate::media::image_cache::{
     queue_browser_svg_upgrade, read_svg_browser_cache, resolve_local_image_path,
     run_bounded_image_job, store, write_disk_cache,
 };
+use crate::media::vector_view::VectorView;
 #[cfg(windows)]
 use crate::platform;
 
@@ -234,9 +235,10 @@ pub fn load_image_full(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc<Cac
 }
 
 /// 看图弹窗用的原图：光栅图按原像素尺寸重新解码（超大图收在 4096px / 1200 万像素内），不写回缓存，
-/// 用完由调用方释放；和缓存里那张一样大时直接共用缓存的那张。SVG 沿用 [`load_image_full`]。
+/// 用完由调用方释放；和缓存里那张一样大时直接共用缓存的那张。
+/// SVG 另外带上矢量图，放大后能重画清楚；要靠浏览器才画得对的 SVG 只有 [`load_image_full`] 那一张位图。
 /// 可能读盘或联网，请在后台线程调用。
-pub fn load_image_original(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc<CachedImage>, String> {
+pub fn load_image_original(raw_uri: &str, base_dir: Option<&Path>) -> Result<(Arc<CachedImage>, Option<VectorView>), String> {
     let norm = normalize_uri(raw_uri);
     let (bytes, hint) = if norm.starts_with("data:") {
         let (bytes, mime) = data_uri_bytes(&norm)?;
@@ -252,18 +254,24 @@ pub fn load_image_original(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc
         let _permit = DecodePermit::acquire();
         decode_image_bytes_viewer(&bytes, hint.as_deref())
     };
-    drop(bytes);
     let Some(decoded) = decoded else {
-        return load_image_full(raw_uri, base_dir);
+        if !needs_browser_svg_raster(&bytes, hint.as_deref())
+            && let Ok(vector) = VectorView::svg(&bytes, super::is_dark_mode())
+        {
+            return Ok((Arc::new(vector.overview()?), Some(vector)));
+        }
+        let shown = get_cached_image(raw_uri, base_dir).map_or_else(|| load_image_full(raw_uri, base_dir), Ok)?;
+        return Ok((shown, None));
     };
+    drop(bytes);
     let img = decoded?;
     if let Some(hit) = get_cached_image(raw_uri, base_dir)
         && hit.width == img.width
         && hit.height == img.height
     {
-        return Ok(hit);
+        return Ok((hit, None));
     }
-    Ok(Arc::new(img))
+    Ok((Arc::new(img), None))
 }
 
 /// 图片原始字节：本地文件直接读，远程图先读磁盘缓存、没有再下载（并写盘）。

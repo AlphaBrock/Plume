@@ -492,11 +492,11 @@ impl MarkdownWorkspace {
         )
     }
 
-    /// 在图片查看器里放大看 Mermaid 图：后台按原尺寸 2 倍出图，纹理归查看器
+    /// 在图片查看器里放大看 Mermaid 图：后台出图，放大时重画看得见的那一块
     fn open_mermaid_in_viewer(&mut self, code: String, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.open_rendered_lightbox(
             "Mermaid".to_string(),
-            move || mermaid_engine::render_mermaid_for_viewer(&code, dark),
+            move || mermaid_engine::mermaid_for_viewer(&code, dark),
             window,
             cx,
         );

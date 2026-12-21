@@ -103,6 +103,59 @@ pub(super) fn svg_needs_fonts(svg_bytes: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(NEEDLE))
 }
 
+/// 解析 SVG；没有文字的不碰系统字体库。
+pub fn parse_svg(svg_bytes: &[u8]) -> Result<usvg::Tree, String> {
+    let options = if svg_needs_fonts(svg_bytes) {
+        usvg::Options {
+            fontdb: system_fontdb().clone(),
+            font_family: platform::UI_FONT.to_string(),
+            ..Default::default()
+        }
+    } else {
+        usvg::Options::default()
+    };
+    parse_svg_with(svg_bytes, &options)
+}
+
+fn parse_svg_with(svg_bytes: &[u8], options: &usvg::Options<'_>) -> Result<usvg::Tree, String> {
+    // usvg 不认 CSS 自定义属性，先把 `var(--x)` 换成实际值，否则对应的填充会变黑
+    let resolved = super::resolve_css_vars(svg_bytes);
+    usvg::Tree::from_data(&resolved, options).map_err(|e| e.to_string())
+}
+
+/// tiny-skia 输出预乘 RGBA，反预乘后直接写出 BGRA（`invert` 时做 Excalidraw 风格反色）
+pub fn svg_pixmap_to_render_image(pixmap: &Pixmap, invert: bool) -> Option<Arc<RenderImage>> {
+    let mut bgra = Vec::with_capacity(pixmap.data().len());
+    for pixel in pixmap.pixels() {
+        let c = pixel.demultiply();
+        let (r, g, b) = if invert && c.alpha() > 0 {
+            crate::whiteboard::render::invert_excalidraw_dark(c.red(), c.green(), c.blue())
+        } else {
+            (c.red(), c.green(), c.blue())
+        };
+        bgra.extend_from_slice(&[b, g, r, c.alpha()]);
+    }
+    let img = RgbaImage::from_raw(pixmap.width(), pixmap.height(), bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
+}
+
+/// 已经是 BGRA 的预乘位图（白板直接这样画）：GPUI 采样期望非预乘，原地反预乘，半透明描边边缘不发暗
+pub fn bgra_pixmap_to_render_image(pixmap: Pixmap) -> Option<Arc<RenderImage>> {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let mut raw = pixmap.take();
+    for pixel in raw.as_chunks_mut::<4>().0 {
+        let a = pixel[3];
+        if a > 0 && a < 255 {
+            let a32 = u32::from(a);
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * 255 + a32 / 2) / a32).min(255) as u8;
+            }
+        }
+    }
+    let img = RgbaImage::from_raw(width, height, raw)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
+}
+
 fn rasterize_svg_with_options(
     svg_bytes: &[u8],
     max_width: f32,
@@ -110,9 +163,7 @@ fn rasterize_svg_with_options(
     options: &usvg::Options<'_>,
     apply_dark_scene_invert: bool,
 ) -> Result<(CachedImage, f32, f32), String> {
-    // usvg 不认 CSS 自定义属性，先把 `var(--x)` 换成实际值，否则对应的填充会变黑
-    let resolved = super::resolve_css_vars(svg_bytes);
-    let tree = usvg::Tree::from_data(&resolved, options).map_err(|e| e.to_string())?;
+    let tree = parse_svg_with(svg_bytes, options)?;
     let raw_w = tree.size().width().max(1.0);
     let raw_h = tree.size().height().max(1.0);
     let fit = if raw_w > max_width {
@@ -134,20 +185,8 @@ fn rasterize_svg_with_options(
 
     let has_embedded_scene = crate::whiteboard::codec::svg_embed::has_embedded_scene(svg_bytes);
     let invert_dark = apply_dark_scene_invert && has_embedded_scene;
-    // tiny-skia 输出预乘 RGBA，反预乘后直接写出 BGRA（深色模式下的内嵌白板 SVG 做 Excalidraw 风格反色）
-    let mut bgra = Vec::with_capacity((px_w as usize) * (px_h as usize) * 4);
-    for pixel in pixmap.pixels() {
-        let c = pixel.demultiply();
-        let (r, g, b) = if invert_dark && c.alpha() > 0 {
-            crate::whiteboard::render::invert_excalidraw_dark(c.red(), c.green(), c.blue())
-        } else {
-            (c.red(), c.green(), c.blue())
-        };
-        bgra.extend_from_slice(&[b, g, r, c.alpha()]);
-    }
-    let img_buf = RgbaImage::from_raw(px_w, px_h, bgra)
-        .ok_or_else(|| "RenderImage failed".to_string())?;
-    let render_image = Arc::new(RenderImage::new(vec![Frame::new(img_buf)]));
+    let render_image =
+        svg_pixmap_to_render_image(&pixmap, invert_dark).ok_or_else(|| "RenderImage failed".to_string())?;
     Ok((
         CachedImage {
             render_image,
@@ -468,7 +507,7 @@ pub(super) fn viewer_decode_dims(width: u32, height: u32) -> Option<(u32, u32)> 
 }
 
 /// 看图弹窗用的光栅图解码：不受编辑区 1600px 上限约束，逻辑尺寸即原图像素尺寸（超过上限时像素缩小、逻辑尺寸不变）。
-/// SVG 返回 `None`，由调用方沿用编辑区的矢量光栅结果。
+/// SVG 返回 `None`，由调用方按矢量图处理。
 pub(super) fn decode_image_bytes_viewer(bytes: &[u8], hint: Option<&str>) -> Option<Result<CachedImage, String>> {
     if bytes.is_empty() {
         return Some(Err("empty image data".to_string()));

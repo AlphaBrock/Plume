@@ -776,6 +776,19 @@ pub fn export_bgra(renderer: &mut Renderer, elements: &[&Element], scale: f32, b
     export_with_format(renderer, elements, scale, background, dark, true)
 }
 
+/// 只画一块：`from` 的左上角对着图片的左上角，`scale` 是画布上一个单位占几个像素，`size` 是图片的像素宽高。
+/// 透明底、BGRA 预乘。
+pub fn export_region_bgra(elements: &[Element], from: Rect, scale: f32, size: (u32, u32), dark: bool) -> Option<Pixmap> {
+    let mut pixmap = Pixmap::new(size.0, size.1)?;
+    let camera = Camera { scroll: vec2(-from.x, -from.y), zoom: 1. };
+    let view = View { camera, scale, dark, bgra: true };
+    let mut renderer = Renderer::default();
+    for element in elements {
+        renderer.draw(&mut pixmap, element, &view, 1.);
+    }
+    Some(pixmap)
+}
+
 fn export_with_format(
     renderer: &mut Renderer,
     elements: &[&Element],
