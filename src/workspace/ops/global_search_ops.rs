@@ -346,10 +346,11 @@ impl MarkdownWorkspace {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let (disk_count, written, failed) = outcome;
-                // 休眠标签记下新的磁盘快照，切回去时不当成外部修改
+                // 仅对仍处于休眠状态的标签更新磁盘快照，避免替换期间已被唤醒的标签被错误盖掉外部修改检测
                 for (path, stamp) in &written {
                     if let Some(ix) = this.find_tab_by_path(path)
                         && ix != this.active_tab
+                        && this.tabs[ix].is_lazy()
                     {
                         this.tabs[ix].disk_stamp = *stamp;
                     }

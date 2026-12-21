@@ -200,6 +200,11 @@ pub fn open(
             Ok(opened) => opened,
             Err(error) => {
                 eprintln!("failed to open Plume window: {error}");
+                cx.update(|cx| {
+                    if cx.windows().is_empty() {
+                        cx.quit();
+                    }
+                });
                 return;
             }
         };

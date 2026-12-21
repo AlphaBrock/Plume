@@ -376,15 +376,22 @@ impl MarkdownWorkspace {
             let loaded = cx
                 .background_spawn(async move {
                     let stamp = file_disk_stamp(&path);
-                    let (text, format) = fileio::read(&path).ok()?;
+                    let (text, format) = fileio::read(&path).map_err(|e| (path.clone(), e.to_string()))?;
                     let mut doc = RichDoc::from_markdown(&text, Some(path.clone()));
                     doc.file_format = format;
                     doc.dirty = false;
-                    Some((path, stamp, doc))
+                    Ok::<_, (PathBuf, String)>((path, stamp, doc))
                 })
                 .await;
-            let Some((path, stamp, reloaded)) = loaded else {
-                return;
+            let (path, stamp, reloaded) = match loaded {
+                Ok(ok) => ok,
+                Err((_, err)) => {
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        let msg = Self::locale(cx).format("error_notice", "error", &err);
+                        window.push_notification(Notification::error(msg), cx);
+                    });
+                    return;
+                }
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 let Some(ix) = this.tabs.iter().position(|t| t.id == tab_id) else {
