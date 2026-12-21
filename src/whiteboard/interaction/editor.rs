@@ -110,7 +110,7 @@ enum Drag {
     Draw { id: String },
     Move { last: Vec2, ids: Vec<String> },
     /// offset 是按下时鼠标到元素角的距离：手柄画在元素外面一点，不减掉的话一按下元素就会跳
-    Resize { original: Element, horizontal: i8, vertical: i8, offset: Vec2 },
+    Resize { original: Box<Element>, horizontal: i8, vertical: i8, offset: Vec2 },
     Rotate { id: String },
     /// tail：拖的是终点。折线拖端点时中间的点数会变，终点的序号不能按下时记死
     Point { id: String, index: usize, tail: bool },
@@ -883,7 +883,7 @@ impl Editor {
                     let bounds = original.bounds();
                     let corner = vec2(horizontal as f32 * bounds.w / 2., vertical as f32 * bounds.h / 2.);
                     let offset = bounds.center() + corner.rotated(original.angle) - point;
-                    Drag::Resize { original, horizontal, vertical, offset }
+                    Drag::Resize { original: Box::new(original), horizontal, vertical, offset }
                 }
                 Handle::Rotate => Drag::Rotate { id: original.id.clone() },
                 Handle::Segment(..) => Drag::None,
@@ -1086,10 +1086,10 @@ impl Editor {
 
     fn erase_at(&mut self, point: Vec2) {
         let hit = self.hit(point).map(|element| element.id.clone());
-        if let (Some(id), Drag::Erase { ids }) = (hit, &mut self.drag) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
+        if let (Some(id), Drag::Erase { ids }) = (hit, &mut self.drag)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
         }
     }
 
@@ -1271,10 +1271,10 @@ impl Editor {
                 self.selected = self.with_groups(selected);
             }
             Drag::Erase { ids } => {
-                if let Some(id) = self.hit(point).map(|element| element.id.clone()) {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
+                if let Some(id) = self.hit(point).map(|element| element.id.clone())
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
                 }
             }
             Drag::Lasso { points, base } => {

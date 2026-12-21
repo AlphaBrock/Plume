@@ -296,7 +296,7 @@ pub mod tests {
         (widest as f32 * size / 2., text.split('\n').count() as f32 * size * 1.25)
     }
 
-    fn pieces<'a>(text: &'a str, limit: f32) -> Vec<&'a str> {
+    fn pieces(text: &str, limit: f32) -> Vec<&str> {
         wrap(text, limit, |part| part.chars().count() as f32)
             .into_iter()
             .map(|range| &text[range])

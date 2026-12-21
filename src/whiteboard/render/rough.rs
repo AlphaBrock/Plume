@@ -211,7 +211,7 @@ fn hachure_segments(polygon: &[Vec2], angle: f32, gap: f32) -> Vec<(Vec2, Vec2)>
             .map(|(a, b)| a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x))
             .collect();
         crossings.sort_by(f32::total_cmp);
-        for pair in crossings.chunks_exact(2) {
+        for pair in crossings.as_chunks::<2>().0 {
             segments.push((vec2(pair[0], y).rotated(angle), vec2(pair[1], y).rotated(angle)));
         }
         y += gap;

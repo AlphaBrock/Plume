@@ -264,9 +264,9 @@ pub(super) fn parse(text: &str) -> Vec<(Range<usize>, &'static str)> {
                         "sequenceDiagram" | "stateDiagram" | "stateDiagram-v2" | "journey" | "timeline"
                     );
                     Some("keyword.storage")
-                } else if (prev_was_kind || prev_word == b"direction") && DIRECTIONS.contains(&word_str) {
-                    Some("constant")
-                } else if matches!(word_str, "true" | "false") {
+                } else if ((prev_was_kind || prev_word == b"direction") && DIRECTIONS.contains(&word_str))
+                    || matches!(word_str, "true" | "false")
+                {
                     Some("constant")
                 } else if at_statement_head && STATEMENT_KEYWORDS.contains(&word_str) {
                     if word_index == 0 {

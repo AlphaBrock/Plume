@@ -644,7 +644,7 @@ mod win {
         });
         let pixels = canvas.pixels();
         let mut coverage = Vec::with_capacity((width as usize) * (height as usize));
-        for px in pixels.chunks_exact(4) {
+        for px in pixels.as_chunks::<4>().0 {
             coverage.push(px[0].max(px[1]).max(px[2]));
         }
         TextMask {
@@ -716,7 +716,7 @@ mod win {
             let mut bits = std::ptr::null_mut();
             let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
             let target = std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixmap.data().len());
-            for (target, pixel) in target.chunks_exact_mut(4).zip(pixmap.pixels_mut()) {
+            for (target, pixel) in target.as_chunks_mut::<4>().0.iter_mut().zip(pixmap.pixels_mut()) {
                 let color = pixel.demultiply();
                 target.copy_from_slice(&[color.blue(), color.green(), color.red(), color.alpha()]);
             }

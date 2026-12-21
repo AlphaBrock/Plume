@@ -109,7 +109,7 @@ pub(super) fn downscale(
     let horizontal = |row: usize| -> Vec<i32> {
         let line = &src[row * sw * channels..(row + 1) * sw * channels];
         let mut out = vec![0i32; dw * 4];
-        for (i, px) in out.chunks_exact_mut(4).enumerate() {
+        for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (a, b) = xt.span[i];
             let base = xt.first[i];
             let (mut r, mut g, mut bl, mut al) = (0i64, 0i64, 0i64, 0i64);
@@ -154,7 +154,7 @@ pub(super) fn downscale(
             next += 1;
         }
         let ws = &yt.weights[a..b];
-        for (x, px) in dst_row.chunks_exact_mut(4).enumerate() {
+        for (x, px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (mut r, mut g, mut bl, mut al) = (0i64, 0i64, 0i64, 0i64);
             for (k, &w) in ws.iter().enumerate() {
                 let h = &rows[k].1[x * 4..x * 4 + 4];
@@ -189,7 +189,7 @@ mod tests {
         let src: Vec<u8> = [200u8, 100, 50].repeat(37 * 23);
         let out = downscale(&src, 3, 37, 23, 11, 7).unwrap();
         assert_eq!(out.len(), 11 * 7 * 4);
-        assert!(out.chunks_exact(4).all(|p| p == [200, 100, 50, 255]));
+        assert!(out.as_chunks::<4>().0.iter().all(|p| *p == [200, 100, 50, 255]));
 
         // 半透明区域与全透明区域相邻：预乘滤波后可见像素不会被透明像素的黑色拉暗
         let mut rgba = Vec::new();
@@ -199,7 +199,7 @@ mod tests {
             }
         }
         let out = downscale(&rgba, 4, 16, 16, 5, 5).unwrap();
-        for p in out.chunks_exact(4).filter(|p| p[3] > 0) {
+        for p in out.as_chunks::<4>().0.iter().filter(|p| p[3] > 0) {
             assert!(p[0] >= 250 && p[1] <= 2 && p[2] <= 2, "{p:?}");
         }
     }

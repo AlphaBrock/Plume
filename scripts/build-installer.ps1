@@ -33,7 +33,8 @@ $ReadmeEn = Join-Path $RepoRoot "README.md"
 $ReadmeZh = Join-Path $RepoRoot "README.zh-CN.md"
 $IssPath = Join-Path $RepoRoot "installer\inno\Plume.iss"
 $IcoPath = Join-Path $RepoRoot "installer\Plume.ico"
-$ExePath = Join-Path $RepoRoot "target\release\Plume.exe"
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
+$ExePath = Join-Path $TargetDir "release\Plume.exe"
 $NoticesPath = Join-Path $RepoRoot "THIRD_PARTY_NOTICES.txt"
 $OutDir = Join-Path $RepoRoot "dist"
 
@@ -123,9 +124,9 @@ if (-not $SkipCargoBuild) {
     Push-Location $RepoRoot
     try {
         $env:PLUME_EXPORT_ICO = "1"
-        cargo build --release
+        cargo build --release --locked
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release failed with exit code $LASTEXITCODE"
+            throw "cargo build --release --locked failed with exit code $LASTEXITCODE"
         }
     } finally {
         Remove-Item Env:PLUME_EXPORT_ICO -ErrorAction SilentlyContinue

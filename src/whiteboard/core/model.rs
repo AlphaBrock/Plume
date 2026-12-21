@@ -509,10 +509,10 @@ impl Element {
     /// 没有旋转时的外接框。
     pub fn bounds(&self) -> Rect {
         let origin = vec2(self.x, self.y);
-        if self.kind.has_points() {
-            if let Some(rect) = Rect::around(self.points.iter().map(|point| origin + *point)) {
-                return rect;
-            }
+        if self.kind.has_points()
+            && let Some(rect) = Rect::around(self.points.iter().map(|point| origin + *point))
+        {
+            return rect;
         }
         Rect {
             x: self.x,

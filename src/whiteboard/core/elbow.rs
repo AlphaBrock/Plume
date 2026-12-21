@@ -74,7 +74,7 @@ impl Path {
     }
 
     fn horizontal(&self, index: usize) -> bool {
-        self.first_horizontal == (index % 2 == 0)
+        self.first_horizontal == index.is_multiple_of(2)
     }
 
     fn last(&self) -> usize {
@@ -217,17 +217,17 @@ impl Path {
     /// 连着形状的一头要从形状边上朝外出去，出不去时从离它最近的固定段重新接过去。
     fn keep_leaving(&mut self, start: Option<Rect>, end: Option<Rect>) {
         self.settle_ends();
-        if let Some(shape) = start.filter(|shape| !self.leaves(*shape)) {
-            if let Some(first) = self.fixed.iter().position(|pinned| *pinned) {
-                self.rejoin_start(first, Some(shape));
-                self.settle_ends();
-            }
+        if let Some(shape) = start.filter(|shape| !self.leaves(*shape))
+            && let Some(first) = self.fixed.iter().position(|pinned| *pinned)
+        {
+            self.rejoin_start(first, Some(shape));
+            self.settle_ends();
         }
-        if let Some(shape) = end.filter(|shape| !self.reversed().leaves(*shape)) {
-            if let Some(last) = self.fixed.iter().rposition(|pinned| *pinned) {
-                self.rejoin_end(last, Some(shape));
-                self.settle_ends();
-            }
+        if let Some(shape) = end.filter(|shape| !self.reversed().leaves(*shape))
+            && let Some(last) = self.fixed.iter().rposition(|pinned| *pinned)
+        {
+            self.rejoin_end(last, Some(shape));
+            self.settle_ends();
         }
     }
 }

@@ -545,37 +545,35 @@ impl MarkdownWorkspace {
         if heading_indices.is_empty() {
             return None;
         }
-        if self.mode == EditorViewMode::SourceCode {
-            if !self.source.heading_lines.is_empty() {
-                let ed = self.source_editor.read(cx);
-                let scroll_y = ed.scroll_y_f64();
-                let lh = ed
-                    .line_height()
-                    .map(|h| f64::from(f32::from(h)))
-                    .filter(|&h| h > 4.0)
-                    .unwrap_or_else(|| f64::from((self.font_size() * 1.65).max(16.0)));
-                let panel_h = f64::from(f32::from(self.editor_panel_bounds.get().size.height)) - 28.0;
-                let vh = if panel_h > 80.0 { panel_h } else { 600.0 };
-                let top_drow = (-scroll_y).max(0.0) / lh;
-                let vis_drows = (vh / lh).max(4.0);
-                let cursor_line = ed.cursor_position().line as usize;
-                let buf_pt = ed.text().offset_to_point(ed.cursor());
-                let cursor_drow = ed
-                    .display_map()
-                    .buffer_pos_to_display_pos(BufferPoint::new(buf_pt.row, buf_pt.column))
-                    .row as f64;
-                let cursor_visible =
-                    cursor_drow >= top_drow - 0.5 && cursor_drow <= top_drow + vis_drows + 0.5;
-                let probe_line = if self.outline_prefer_cursor.get() && cursor_visible {
-                    cursor_line
-                } else if scroll_y >= -2.0 {
-                    0
-                } else {
-                    let probe_drow = (top_drow + (96.0 / lh).min(4.0)).floor() as usize;
-                    ed.display_map().display_row_to_buffer_line(probe_drow)
-                };
-                return resolve_source_outline_heading(&self.source.heading_lines, probe_line);
-            }
+        if self.mode == EditorViewMode::SourceCode && !self.source.heading_lines.is_empty() {
+            let ed = self.source_editor.read(cx);
+            let scroll_y = ed.scroll_y_f64();
+            let lh = ed
+                .line_height()
+                .map(|h| f64::from(f32::from(h)))
+                .filter(|&h| h > 4.0)
+                .unwrap_or_else(|| f64::from((self.font_size() * 1.65).max(16.0)));
+            let panel_h = f64::from(f32::from(self.editor_panel_bounds.get().size.height)) - 28.0;
+            let vh = if panel_h > 80.0 { panel_h } else { 600.0 };
+            let top_drow = (-scroll_y).max(0.0) / lh;
+            let vis_drows = (vh / lh).max(4.0);
+            let cursor_line = ed.cursor_position().line as usize;
+            let buf_pt = ed.text().offset_to_point(ed.cursor());
+            let cursor_drow = ed
+                .display_map()
+                .buffer_pos_to_display_pos(BufferPoint::new(buf_pt.row, buf_pt.column))
+                .row as f64;
+            let cursor_visible =
+                cursor_drow >= top_drow - 0.5 && cursor_drow <= top_drow + vis_drows + 0.5;
+            let probe_line = if self.outline_prefer_cursor.get() && cursor_visible {
+                cursor_line
+            } else if scroll_y >= -2.0 {
+                0
+            } else {
+                let probe_drow = (top_drow + (96.0 / lh).min(4.0)).floor() as usize;
+                ed.display_map().display_row_to_buffer_line(probe_drow)
+            };
+            return resolve_source_outline_heading(&self.source.heading_lines, probe_line);
         }
         let cur_block = self.current_block_index();
         if self.mode == EditorViewMode::Wysiwyg {

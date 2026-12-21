@@ -216,13 +216,16 @@ fn round_stroke(width: f32) -> Stroke {
     }
 }
 
+/// 键是图片 id、位图宽高、是否深色、是否 BGRA。
+type PictureCacheKey = (String, u32, u32, bool, bool);
+
 #[derive(Default)]
 pub struct Renderer {
     shapes: HashMap<String, (u64, Rc<Vec<Op>>)>,
     layouts: HashMap<String, (u64, Rc<TextLayout>)>,
     texts: HashMap<(String, i32, Font, Color), Rc<Pixmap>>,
-    /// 键是图片 id、位图宽高、是否深色、是否 BGRA。解码失败也记下来，不用每帧重试
-    pictures: HashMap<(String, u32, u32, bool, bool), Option<Rc<Pixmap>>>,
+    /// 解码失败也记下来，不用每帧重试
+    pictures: HashMap<PictureCacheKey, Option<Rc<Pixmap>>>,
 }
 
 impl Renderer {
@@ -230,10 +233,10 @@ impl Renderer {
         let mut hasher = DefaultHasher::new();
         element.hash_shape(&mut hasher);
         let key = hasher.finish();
-        if let Some((cached, ops)) = self.shapes.get(&element.id) {
-            if *cached == key {
-                return ops.clone();
-            }
+        if let Some((cached, ops)) = self.shapes.get(&element.id)
+            && *cached == key
+        {
+            return ops.clone();
         }
         let ops = Rc::new(rough::ops(element));
         self.shapes.insert(element.id.clone(), (key, ops.clone()));
@@ -256,10 +259,10 @@ impl Renderer {
             }
         }
         let key = hasher.finish();
-        if let Some((cached, layout)) = self.layouts.get(&element.id) {
-            if *cached == key {
-                return layout.clone();
-            }
+        if let Some((cached, layout)) = self.layouts.get(&element.id)
+            && *cached == key
+        {
+            return layout.clone();
         }
         let layout = Rc::new(layout::layout(element, measure));
         self.layouts.insert(element.id.clone(), (key, layout.clone()));
@@ -292,7 +295,7 @@ impl Renderer {
         if let Some(pixmap) = pixmap.as_mut().filter(|_| dark || view.bgra) {
             // 矢量图大多是图表，深色模式下和其他元素一样换颜色；照片不换
             let tone = View { dark, ..*view };
-            for pixel in pixmap.data_mut().chunks_exact_mut(4) {
+            for pixel in pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut() {
                 let alpha = pixel[3] as u32;
                 if alpha == 0 {
                     continue;
@@ -576,11 +579,11 @@ impl Renderer {
                 Handle::Resize(..) => push_rounded_square(&mut builder, center, half, HANDLE_RADIUS * view.scale),
                 Handle::Rotate | Handle::Point(_) => builder.push_circle(center.x, center.y, half),
                 Handle::Segment(index, _) => {
-                    self.draw_segment_handle(target, center, half, element.fixed.contains(&index), hovered == Some(handle), view, accent);
+                    Self::draw_segment_handle(target, center, half, element.fixed.contains(&index), hovered == Some(handle), view, accent);
                     continue;
                 }
                 Handle::Insert(_) => {
-                    self.draw_segment_handle(target, center, half, false, hovered == Some(handle), view, accent);
+                    Self::draw_segment_handle(target, center, half, false, hovered == Some(handle), view, accent);
                     continue;
                 }
             }
@@ -595,16 +598,16 @@ impl Renderer {
     }
 
     /// 折线段中间的圆点：没固定的淡一些，固定了的实心；鼠标停在上面时外面多一圈光晕。
-    fn draw_segment_handle(&self, target: &mut Pixmap, center: Vec2, radius: f32, fixed: bool, hovered: bool, view: &View, accent: Color) {
+    fn draw_segment_handle(target: &mut Pixmap, center: Vec2, radius: f32, fixed: bool, hovered: bool, view: &View, accent: Color) {
         let circle = |radius: f32| {
             let mut builder = PathBuilder::new();
             builder.push_circle(center.x, center.y, radius);
             builder.finish()
         };
-        if hovered {
-            if let Some(path) = circle(radius * SEGMENT_HALO) {
-                target.fill_path(&path, &view.ui_paint(accent, SEGMENT_HALO_ALPHA), FillRule::Winding, Transform::identity(), None);
-            }
+        if hovered
+            && let Some(path) = circle(radius * SEGMENT_HALO)
+        {
+            target.fill_path(&path, &view.ui_paint(accent, SEGMENT_HALO_ALPHA), FillRule::Winding, Transform::identity(), None);
         }
         let Some(path) = circle(radius) else {
             return;
@@ -727,7 +730,7 @@ fn polygon_path(points: &[Vec2]) -> Option<tiny_skia::Path> {
 fn tint(mask: &TextMask, color: Color) -> Pixmap {
     let mut pixmap = Pixmap::new(mask.width.max(1), mask.height.max(1)).expect("size is at least one pixel");
     if mask.coverage.len() == pixmap.data().len() / 4 {
-        for (pixel, coverage) in pixmap.data_mut().chunks_exact_mut(4).zip(&mask.coverage) {
+        for (pixel, coverage) in pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(&mask.coverage) {
             let scaled = |value: u8| (value as u32 * *coverage as u32 / 255) as u8;
             pixel.copy_from_slice(&[scaled(color.0), scaled(color.1), scaled(color.2), *coverage]);
         }
