@@ -94,13 +94,15 @@ fn element_markup(element: &Element, measure: Measure, output: &mut String) {
         let local = |x: f32, y: f32| (number(x - element.x), number(y - element.y));
         let ((ax, ay), (lx, ly)) = (local(around.x, around.y), local(area.x, area.y));
         let id = escape(&element.id);
+        // 遮罩的范围要写明：不写时按整张图的宽高从原点往外算 10%，这里的原点是线的起点，
+        // 往上、往左走得远的线会被切掉一截
         let _ = write!(
             output,
-            r#"<mask id="label-{id}" maskUnits="userSpaceOnUse"><rect x="{ax}" y="{ay}" width="{}" height="{}" fill="white"/><rect x="{lx}" y="{ly}" width="{}" height="{}" fill="black"/></mask><g mask="url(#label-{id})">"#,
-            number(around.w),
-            number(around.h),
+            r#"<mask id="label-{id}" maskUnits="userSpaceOnUse" x="{ax}" y="{ay}" width="{wide}" height="{tall}"><rect x="{ax}" y="{ay}" width="{wide}" height="{tall}" fill="white"/><rect x="{lx}" y="{ly}" width="{}" height="{}" fill="black"/></mask><g mask="url(#label-{id})">"#,
             number(area.w),
-            number(area.h)
+            number(area.h),
+            wide = number(around.w),
+            tall = number(around.h)
         );
     }
     for op in rough::ops(element) {
@@ -257,6 +259,23 @@ mod tests {
         // 结果是合法的 SVG，能重新读回来
         assert_eq!(picture::svg_size(svg.as_bytes()), Some((76., 116.)));
         assert!(!export(&[&rect], measure, false).unwrap().contains("<rect"));
+    }
+
+    #[test]
+    fn a_line_with_words_is_kept_whole_however_far_it_goes() {
+        // 线从起点往上走 300：遮罩写明范围，盖得住整条线
+        let mut arrow = element(Kind::Arrow, 0., 0., 40., 300.);
+        arrow.points = vec![vec2(0., 0.), vec2(0., -300.), vec2(40., -300.)];
+        arrow.text = "是".into();
+        let svg = export(&[&arrow], measure, true).unwrap();
+        let mask = &svg[svg.find("<mask").unwrap()..];
+        let read = |name: &str| -> f32 {
+            let start = mask.find(&format!(" {name}=\"")).unwrap() + name.len() + 3;
+            mask[start..start + mask[start..].find('"').unwrap()].parse().unwrap()
+        };
+        let (x, y, w, h) = (read("x"), read("y"), read("width"), read("height"));
+        assert!(mask.find(" height=").unwrap() < mask.find('>').unwrap(), "{mask}");
+        assert!(x <= 0. && x + w >= 40. && y <= -300. && y + h >= 0., "{x} {y} {w} {h}");
     }
 
     #[test]
