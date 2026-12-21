@@ -412,23 +412,22 @@ pub fn elements(er: &Er, style: Style, measure: Measure) -> Vec<Element> {
     let placed = flow::layout(&flow::Graph {
         nodes: tables.iter().map(|table| flow::Node { size: table.size, group: None }).collect(),
         groups: Vec::new(),
+        titles: Vec::new(),
+        directions: Vec::new(),
         edges: linked.iter().map(|(_, from, to)| (End::Node(*from), End::Node(*to))).collect(),
         peers: Vec::new(),
         direction: er.direction,
         // 两头的数量标记要一段直线放
         margin: END_ROOM,
-        label_room: 0.,
-        // 两张表之间并排几条关系时，线上的字不叠在一起
         labels: linked
             .iter()
             .map(|(index, _, _)| {
-                let label = &er.relations[*index].label;
-                let lines = label.lines().count();
-                match er.direction {
-                    _ if label.trim().is_empty() => 0.,
-                    flow::Direction::Down | flow::Direction::Up => label.lines().map(|line| measure(line, ROW_SIZE, style.font).0).fold(0., f32::max),
-                    flow::Direction::Right | flow::Direction::Left => measure("Ag", ROW_SIZE, style.font).1 * lines as f32,
+                let label = er.relations[*index].label.trim_end();
+                if label.is_empty() {
+                    return vec2(0., 0.);
                 }
+                let wide = label.lines().map(|line| measure(line, ROW_SIZE, style.font).0).fold(0., f32::max);
+                vec2(wide, measure("Ag", ROW_SIZE, style.font).1 * label.lines().count() as f32)
             })
             .collect(),
     });
@@ -500,7 +499,7 @@ pub fn elements(er: &Er, style: Style, measure: Measure) -> Vec<Element> {
         elements.iter().find(|element| element.id == id).cloned()
     };
     let mut relations = Vec::new();
-    for ((index, from, to), points) in linked.iter().zip(&placed.edges) {
+    for (((index, from, to), points), spot) in linked.iter().zip(&placed.edges).zip(&placed.labels) {
         let relation = &er.relations[*index];
         let (Some(start), Some(end)) = (body_of(*from), body_of(*to)) else {
             continue;
@@ -528,6 +527,10 @@ pub fn elements(er: &Er, style: Style, measure: Measure) -> Vec<Element> {
             line.style.stroke_style = StrokeStyle::Dashed;
         }
         line.text = relation.label.clone();
+        // 字放在排版给它留的位置
+        if let Some(spot) = spot {
+            line.put_label_near(*spot);
+        }
         let bind = |target: &Element, point: Vec2| Some(Bind { id: target.id.clone(), ratio: target.ratio_of(point) });
         line.start_bind = bind(&start, points[0]);
         line.end_bind = bind(&end, points[points.len() - 1]);

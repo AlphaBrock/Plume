@@ -24,6 +24,8 @@ const MIN_SIZE: f32 = 1.;
 const ROTATE_SNAP: f32 = PI / 12.;
 const STICKY_RADIUS: f32 = 4.;
 const FRAME_RADIUS: f32 = 8.;
+/// 连线上的字平时放在线的正中间
+pub const LABEL_MIDDLE: f32 = 0.5;
 /// 画框名称写在框的上方，这一条也能点中画框
 pub const FRAME_LABEL_SIZE: f32 = 14.;
 pub const FRAME_LABEL_HEIGHT: f32 = 24.;
@@ -451,6 +453,8 @@ pub struct Element {
     pub end_bind: Option<Bind>,
     /// 折线上手动拖过、固定下来的段（第 i 段是第 i 个点到第 i+1 个点），从小到大
     pub fixed: Vec<usize>,
+    /// 连线上的字在线走到多远的地方：0 是起点，1 是终点
+    pub label_at: f32,
     pub picture: Option<Picture>,
     /// 形状里的文字和边框不同色时的文字颜色（导入的图表会用到）
     pub text_color: Option<Color>,
@@ -488,6 +492,7 @@ impl Element {
             start_bind: None,
             end_bind: None,
             fixed: Vec::new(),
+            label_at: LABEL_MIDDLE,
             picture: None,
             text_color: None,
             date: String::new(),
@@ -778,11 +783,11 @@ impl Element {
         trace
     }
 
-    /// 连线上文字的中心（相对元素原点）：沿着线走到一半的地方。
+    /// 连线上文字的中心（相对元素原点）：沿着线走到 label_at 的地方，平时是一半。
     pub fn label_center(&self) -> Vec2 {
         let trace = self.trace();
         let total: f32 = trace.windows(2).map(|pair| (pair[1] - pair[0]).length()).sum();
-        let mut left = total / 2.;
+        let mut left = total * self.label_at.clamp(0., 1.);
         for pair in trace.windows(2) {
             let length = (pair[1] - pair[0]).length();
             if length > 0. && length >= left {
@@ -791,6 +796,28 @@ impl Element {
             left -= length;
         }
         trace.last().copied().unwrap_or_default()
+    }
+
+    /// 让文字的中心落在线上离 target（画布坐标）最近的地方。
+    pub fn put_label_near(&mut self, target: Vec2) {
+        let (trace, target) = (self.trace(), target - vec2(self.x, self.y));
+        let mut passed = 0.;
+        let mut best = (f32::MAX, 0.);
+        for pair in trace.windows(2) {
+            let step = pair[1] - pair[0];
+            let length = step.length();
+            if length <= 0. {
+                continue;
+            }
+            let to = target - pair[0];
+            let part = ((to.x * step.x + to.y * step.y) / (length * length)).clamp(0., 1.);
+            let away = (pair[0].lerp(pair[1], part) - target).length();
+            if away < best.0 {
+                best = (away, passed + length * part);
+            }
+            passed += length;
+        }
+        self.label_at = if passed > 0. { best.1 / passed } else { LABEL_MIDDLE };
     }
 
     /// 连线的两端挪到新的位置（画布坐标）。曲线中间的控制点跟着转和伸缩，弯的样子不变。
@@ -845,7 +872,7 @@ impl Element {
     pub fn hash_shape(&self, state: &mut impl Hasher) {
         self.kind.hash(state);
         self.seed.hash(state);
-        for value in [self.width, self.height, self.style.stroke_width, self.style.font_size] {
+        for value in [self.width, self.height, self.style.stroke_width, self.style.font_size, self.label_at] {
             value.to_bits().hash(state);
         }
         let style = &self.style;
@@ -1131,6 +1158,18 @@ pub mod tests {
         assert!(rect.hit(vec2(1., 30.), 4.));
         assert!(!rect.hit(vec2(50., 30.), 4.));
         assert!(!rect.hit(vec2(120., 30.), 4.));
+    }
+
+    #[test]
+    fn words_go_to_the_nearest_place_on_the_line() {
+        let mut arrow = element(Kind::Arrow, 10., 20., 0., 0.);
+        arrow.points = vec![vec2(0., 0.), vec2(100., 0.), vec2(100., 300.)];
+        assert_eq!(arrow.label_center(), vec2(100., 100.));
+        arrow.put_label_near(vec2(60., 25.));
+        assert_eq!(arrow.label_at, 0.125);
+        assert_eq!(arrow.label_center(), vec2(50., 0.));
+        arrow.put_label_near(vec2(500., 900.));
+        assert_eq!(arrow.label_center(), vec2(100., 300.));
     }
 
     #[test]

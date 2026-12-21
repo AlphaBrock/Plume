@@ -248,8 +248,9 @@ impl Renderer {
             value.to_bits().hash(&mut hasher);
         }
         (element.style.stroke, element.style.font, element.text_color).hash(&mut hasher);
-        // 连线上的字放在线走到一半的地方：两头没动、线换了一条路时大小一样，字也得跟着挪
+        // 连线上的字跟着线走：两头没动、线换了一条路时大小一样，字也得跟着挪
         if element.kind.is_linear() {
+            element.label_at.to_bits().hash(&mut hasher);
             for point in &element.points {
                 (point.x.to_bits(), point.y.to_bits()).hash(&mut hasher);
             }

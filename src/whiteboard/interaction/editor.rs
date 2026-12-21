@@ -8,7 +8,7 @@ use crate::whiteboard::core::layout;
 pub use crate::whiteboard::core::layout::Measure;
 use crate::whiteboard::core::model::{COMMENT_COLOR, COMMENT_SIZE, Reply};
 use crate::whiteboard::core::model::{
-    ArrowKind, Bind, Head, Color, Element, FillStyle, Handle, Kind, Rect, STICKY_COLOR, STICKY_SIZE, Style,
+    ArrowKind, Bind, Head, Color, Element, FillStyle, Handle, Kind, LABEL_MIDDLE, Rect, STICKY_COLOR, STICKY_SIZE, Style,
     Picture, Vec2, handles_beside, inside_polygon, resized, rotation_toward, snap_direction, vec2,
 };
 use crate::whiteboard::core::route;
@@ -406,7 +406,8 @@ impl Editor {
     }
 
     /// 连在形状上的线跟着形状走，形状没了连接也就断开；曲线补上中间的控制点；
-    /// 折线在端点动了、被形状挡住或者正在拖的时候重新找路，手动调过的折线只让两端跟着动。
+    /// 折线在端点动了、被形状挡住或者正在拖的时候重新找路，手动调过的折线只让两端跟着动；
+    /// 两端挪得一样多的（连同两头的形状一起拖走）整条平移，不改样子。
     fn sync_bindings(&mut self) {
         let mut updates = Vec::new();
         for (index, element) in self.elements.iter().enumerate() {
@@ -443,8 +444,15 @@ impl Editor {
                             _ => (points.clone(), element.fixed.clone()),
                         };
                         let found = elbow::follow(&base, &fixed, route_ends.0, route_ends.1).unwrap_or_else(|| (reroute(), Vec::new()));
-                        path = (found.0 != points || found.1 != element.fixed).then_some(found);
+                        path = (found.0 != points || found.1 != element.fixed).then(|| {
+                            // 重新找的路和原来的不是一回事，原来给字留的位置不算数了
+                            let label_at = if found.1.is_empty() { LABEL_MIDDLE } else { element.label_at };
+                            (found.0, found.1, label_at)
+                        });
                     }
+                } else if let Some((carried, label_at)) = self.carried(element, ends).filter(|(line, _)| !route::blocked(line, &obstacles)) {
+                    let same = carried.iter().zip(&points).all(|(a, b)| !far(*a, *b)) && carried.len() == points.len();
+                    path = (!same || element.label_at != label_at).then(|| (carried, Vec::new(), label_at));
                 } else {
                     let reach = element.bounds().expanded(REROUTE_REACH);
                     let stale = moved
@@ -454,7 +462,7 @@ impl Editor {
                         || route::blocked(&points, &obstacles);
                     if stale {
                         let found = reroute();
-                        path = (found != points).then_some((found, Vec::new()));
+                        path = (found != points).then_some((found, Vec::new(), LABEL_MIDDLE));
                     }
                 }
             }
@@ -477,8 +485,9 @@ impl Editor {
             }
             element.bake_rotation();
             match path {
-                Some((path, fixed)) => {
+                Some((path, fixed, label_at)) => {
                     element.set_absolute_points(&path);
+                    element.label_at = label_at;
                     element.fixed = fixed;
                     // 这次拖动里它会一直跟着变，不能再用缓存的画面
                     let id = element.id.clone();
@@ -494,6 +503,19 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// 这次操作里折线两端挪得一样多时，操作开始前的那条线整条平移过来的样子，和字在线上的位置。
+    fn carried(&self, element: &Element, ends: (Vec2, Vec2)) -> Option<(Vec<Vec2>, f32)> {
+        let old = self.before.iter().flatten().find(|old| old.id == element.id && old.is_elbow() && old.angle == 0. && old.fixed.is_empty())?;
+        let points = old.absolute_points();
+        let shift = ends.0 - points[0];
+        let uneven = (shift - (ends.1 - points[points.len() - 1])).length() > SYNC_TOLERANCE;
+        let dragged = matches!(&self.drag, Drag::Move { ids, .. } if ids.contains(&element.id));
+        if uneven || !(dragged || shift.length() > SYNC_TOLERANCE) || !route::orthogonal(&points) {
+            return None;
+        }
+        Some((points.iter().map(|point| *point + shift).collect(), old.label_at))
     }
 
     /// 元素的中心在哪个画框里就属于哪个画框，重叠时算最上面的那个。
@@ -2778,6 +2800,31 @@ mod tests {
         elbow(editor);
         let arrow = draw(editor, Kind::Arrow, (102., 30.), (398., 230.));
         (left, right, arrow)
+    }
+
+    #[test]
+    fn a_line_dragged_along_with_both_shapes_keeps_its_way() {
+        let mut editor = editor();
+        let (left, right, arrow) = zigzag(&mut editor);
+        let wall = draw(&mut editor, Kind::Rectangle, (760., 80.), (800., 180.));
+        let area = editor.element(&wall).unwrap().aabb();
+        // 导入的图表会这样：拐弯不在正中间，字也不在一半的地方
+        let own = [vec2(100., 30.), vec2(180., 30.), vec2(180., 230.), vec2(400., 230.)];
+        let line = editor.element_mut(&arrow).unwrap();
+        line.set_absolute_points(&own);
+        line.label_at = 0.2;
+        editor.selected = vec![left, right, arrow.clone()];
+        editor.pointer_down(vec2(0., 20.), Button::Left, PLAIN, 1);
+        // 路上压到别的形状时先绕开
+        editor.pointer_move(vec2(600., 20.), PLAIN);
+        let around = editor.element(&arrow).unwrap().absolute_points();
+        assert!(!route::blocked(&around, &[area]), "{around:?}");
+        // 过去之后恢复原来的走法，字也回到原来的地方
+        editor.pointer_move(vec2(1200., 70.), PLAIN);
+        editor.pointer_up();
+        let moved = editor.element(&arrow).unwrap();
+        assert_eq!(moved.absolute_points(), own.map(|point| point + vec2(1200., 50.)));
+        assert_eq!(moved.label_at, 0.2);
     }
 
     fn line(editor: &Editor, id: &str) -> (Vec<Vec2>, Vec<usize>) {

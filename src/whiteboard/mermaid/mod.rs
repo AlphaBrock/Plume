@@ -18,7 +18,8 @@ use mermaid_svg::ast::{
 
 use crate::whiteboard::core::layout::{self, Measure};
 use crate::whiteboard::core::model::{
-    ArrowKind, Bind, Color, Element, FillStyle, Head, Kind, Picture, Rect, StrokeStyle, Style, Vec2, vec2,
+    ArrowKind, Bind, Color, Element, FRAME_LABEL_HEIGHT, FRAME_LABEL_SIZE, FillStyle, Head, Kind, Picture, Rect, StrokeStyle, Style, Vec2,
+    vec2,
 };
 use crate::whiteboard::core::route;
 use crate::whiteboard::render::picture::SVG_MIME;
@@ -137,6 +138,8 @@ struct Group {
     label: String,
     /// 包含的全部节点（连同里层画框里的）
     nodes: Vec<String>,
+    /// 流程图的子图里写的 direction
+    direction: Option<flow::Direction>,
     style: NodeStyle,
     /// 状态图里并行的几块：排版时各自聚在一起，但不画框
     frame: bool,
@@ -473,6 +476,28 @@ fn facing_sides(start: Rect, end: Rect) -> (Vec2, Vec2) {
     }
 }
 
+/// 线从 before 走到形状外接框上的 tip，再往里走到形状真正的边上。
+fn onto_outline(shape: &Element, tip: Vec2, before: Vec2) -> Vec2 {
+    let toward = tip - before;
+    let length = toward.length();
+    if !matches!(shape.kind, Kind::Diamond | Kind::Ellipse) || length <= 0. {
+        return tip;
+    }
+    let (toward, origin) = (toward * (1. / length), vec2(shape.x, shape.y));
+    let outline = shape.outline();
+    let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+    let reach = (0..outline.len())
+        .filter_map(|index| {
+            let (start, end) = (origin + outline[index], origin + outline[(index + 1) % outline.len()]);
+            let (side, to) = (end - start, start - tip);
+            let turn = cross(toward, side);
+            let (ahead, part) = (cross(to, side) / turn, cross(to, toward) / turn);
+            (turn.abs() > 0.001 && ahead >= 0. && (0. ..=1.).contains(&part)).then_some(ahead)
+        })
+        .reduce(f32::min);
+    tip + toward * reach.unwrap_or(0.)
+}
+
 fn direction(direction: FlowDirection) -> flow::Direction {
     match direction {
         FlowDirection::BottomTop => flow::Direction::Up,
@@ -557,6 +582,7 @@ fn from_flowchart(d: &FlowchartDiagram) -> Graph {
                 id: sub.id.clone(),
                 label: plain(if sub.label.is_empty() { &sub.id } else { &sub.label }),
                 nodes,
+                direction: sub.direction.map(direction),
                 style: resolve_style(&d.class_defs, &sub.classes, &sub.style),
                 frame: true,
             }
@@ -624,7 +650,7 @@ fn from_state(d: &StateDiagram) -> Graph {
             .find(|state| state.id == comp.id)
             .map(|state| resolve_style(&d.class_defs, &state.classes, &state.style))
             .unwrap_or_default();
-        groups.push(Group { id: comp.id.clone(), label: label_of(&comp.id), nodes, style, frame: true });
+        groups.push(Group { id: comp.id.clone(), label: label_of(&comp.id), nodes, direction: None, style, frame: true });
         // 并行的几块各自聚在一起，不画框
         if comp.regions.len() > 1 {
             for (region, ids) in comp.regions.iter().enumerate() {
@@ -639,6 +665,7 @@ fn from_state(d: &StateDiagram) -> Graph {
                     id: format!("{}-region-{region}", comp.id),
                     label: String::new(),
                     nodes,
+                    direction: None,
                     style: NodeStyle::default(),
                     frame: false,
                 });
@@ -755,6 +782,7 @@ fn from_class(d: &ClassDiagram) -> Graph {
             id: namespace.name.clone(),
             label: namespace.label.as_deref().map(plain).unwrap_or_else(|| namespace.name.clone()),
             nodes: namespace.class_names.clone(),
+            direction: None,
             style: NodeStyle::default(),
             frame: true,
         })
@@ -1077,7 +1105,6 @@ fn elements(graph: &Graph, style: Style, measure: Measure) -> Vec<Element> {
         Element::new(kind, id, seed, style, vec2(0., 0.))
     };
     let label_size = NODE_FONT_SIZE * EDGE_LABEL_RATIO;
-    let vertical = matches!(graph.direction, flow::Direction::Down | flow::Direction::Up);
 
     // 子图：谁套着谁按包含的节点判断；没有节点的画框排不出位置，不要
     let groups: Vec<&Group> = graph.groups.iter().filter(|group| !group.nodes.is_empty()).collect();
@@ -1138,9 +1165,19 @@ fn elements(graph: &Graph, style: Style, measure: Measure) -> Vec<Element> {
     let label_lines = |label: &str| label.lines().count().max(1) as f32;
     let label_wide = |label: &str| label.lines().map(|line| measure(line, label_size, style.font).0).fold(0., f32::max);
     let label_tall = |label: &str| measure("Ag", label_size, style.font).1 * label_lines(label);
+    // 画框的名称写在边框外面，也占地方
+    let titles = groups
+        .iter()
+        .map(|group| match group.frame && !group.label.trim().is_empty() {
+            true => vec2(measure(&group.label, FRAME_LABEL_SIZE, style.font).0, FRAME_LABEL_HEIGHT),
+            false => vec2(0., 0.),
+        })
+        .collect();
     let placed = flow::layout(&flow::Graph {
         nodes,
         groups: parents,
+        titles,
+        directions: groups.iter().map(|group| group.direction).collect(),
         edges: linked.iter().chain(&note_links).map(|(_, from, to)| (*from, *to)).collect(),
         peers: linked
             .iter()
@@ -1150,20 +1187,9 @@ fn elements(graph: &Graph, style: Style, measure: Measure) -> Vec<Element> {
         direction: graph.direction,
         // 类图两头的菱形、三角要一段直线放
         margin: if graph.kind == GraphKind::Class { CLASS_END_ROOM } else { 0. },
-        // 层和层之间的空要放得下字：上下排时看字的高，左右排时看字的宽
-        label_room: linked
-            .iter()
-            .filter_map(|(index, _, _)| graph.edges[*index].label.as_deref())
-            .map(|label| if vertical { label_tall(label) } else { label_wide(label) })
-            .fold(0., f32::max),
-        // 每条线上的字在排开的方向上多宽：并排的线按它拉开，字不叠在一起
         labels: linked
             .iter()
-            .map(|(index, _, _)| match graph.edges[*index].label.as_deref() {
-                None => 0.,
-                Some(label) if vertical => label_wide(label),
-                Some(label) => label_tall(label),
-            })
+            .map(|(index, _, _)| graph.edges[*index].label.as_deref().map_or(vec2(0., 0.), |label| vec2(label_wide(label), label_tall(label))))
             .collect(),
     });
 
@@ -1254,7 +1280,8 @@ fn elements(graph: &Graph, style: Style, measure: Measure) -> Vec<Element> {
             Some(route::self_loop(start, LOOP_REACH))
         } else if points.len() >= 2 && !route::blocked(points, &obstacles) {
             Some(points.clone())
-        } else if matches!((from, to), (End::Group(_), _) | (_, End::Group(_))) && points.len() < 2 {
+        } else if start.contains_rect(end) || end.contains_rect(start) {
+            // 子图和自己里面的东西之间没有线可画
             None
         } else {
             let (exit, entry) = facing_sides(start, end);
@@ -1275,17 +1302,24 @@ fn elements(graph: &Graph, style: Style, measure: Measure) -> Vec<Element> {
         }
         End::Group(_) => None,
     };
+    // 排版按外接框接线，菱形、圆的边在框的里面：线头顺着走到真正的边上
+    let touch = |end: &End, tip: &mut Vec2, before: Vec2| {
+        if let End::Node(node) = end {
+            *tip = onto_outline(&bodies[*node], *tip, before);
+        }
+    };
     let mut label_rects: Vec<Rect> = Vec::new();
-    for ((index, from, to), points) in linked.iter().zip(&placed.edges) {
+    for (position, (index, from, to)) in linked.iter().enumerate() {
         let edge = &graph.edges[*index];
         if edge.invisible {
             continue;
         }
-        let Some(mut points) = route_for(from, to, points) else {
+        let Some(mut points) = route_for(from, to, &placed.edges[position]) else {
             continue;
         };
-        // 字在线走到一半的地方。压着别的节点、别的线上的字时（比如线从子图里两个节点中间的窄缝穿过去），
-        // 把节点按字的大小撑大再找一条路，新路上的字不压东西才换
+        // 字放在排版给它留的位置，另外找路的在线走到一半的地方。压着别的节点、别的线上的字时
+        // （比如线从子图里两个节点中间的窄缝穿过去），把节点按字的大小撑大再找一条路，新路上的字不压东西才换
+        let mut spot = placed.labels[position].filter(|_| points == placed.edges[position]);
         if let Some(label) = &edge.label {
             let size = vec2(label_wide(label), label_tall(label));
             let (start, end) = (rect_of(from), rect_of(to));
@@ -1296,25 +1330,32 @@ fn elements(graph: &Graph, style: Style, measure: Measure) -> Vec<Element> {
                 .copied()
                 .filter(|rect| !rect.contains_rect(start) && !rect.contains_rect(end) && !start.contains_rect(*rect) && !end.contains_rect(*rect))
                 .collect();
-            let label_at = |points: &[Vec2]| {
+            let label_at = |points: &[Vec2], spot: Option<Vec2>| {
                 let mut probe = Element::new(Kind::Arrow, String::new(), 0, style, vec2(0., 0.));
                 probe.style.arrow = ArrowKind::Elbow;
                 probe.set_absolute_points(points);
+                if let Some(spot) = spot {
+                    probe.put_label_near(spot);
+                }
                 let center = probe.label_center() + vec2(probe.x, probe.y);
                 Rect { x: center.x - size.x / 2., y: center.y - size.y / 2., w: size.x, h: size.y }.expanded(LABEL_CLEARANCE)
             };
             let clear = |rect: Rect| !others.iter().chain(&label_rects).any(|other| other.intersects(rect));
-            if from != to && !clear(label_at(&points)) {
+            if from != to && !clear(label_at(&points, spot)) {
                 let reach = size.x.max(size.y) / 2. + LABEL_CLEARANCE;
                 let wide: Vec<Rect> = others.iter().map(|rect| rect.expanded(reach)).collect();
                 let (exit, entry) = facing_sides(start, end);
                 let other = route::elbow(route::End { point: exit, shape: Some(start) }, route::End { point: entry, shape: Some(end) }, &wide);
-                if other.len() >= 2 && !route::blocked(&other, &others) && clear(label_at(&other)) {
-                    points = other;
+                if other.len() >= 2 && !route::blocked(&other, &others) && clear(label_at(&other, None)) {
+                    (points, spot) = (other, None);
                 }
             }
-            label_rects.push(label_at(&points));
+            label_rects.push(label_at(&points, spot));
         }
+        let last = points.len() - 1;
+        let (second, before) = (points[1], points[last - 1]);
+        touch(from, &mut points[0], second);
+        touch(to, &mut points[last], before);
         let points = &points;
         let kind = if edge.start_head.is_some() || edge.end_head.is_some() { Kind::Arrow } else { Kind::Line };
         let mut element = next(kind, format!("edge-{index}"));
@@ -1344,6 +1385,9 @@ fn elements(graph: &Graph, style: Style, measure: Measure) -> Vec<Element> {
         if let Some(label) = &edge.label {
             element.text = label.clone();
             element.style.font_size = label_size;
+            if let Some(spot) = spot {
+                element.put_label_near(spot);
+            }
             element.text_color = color(&edge.label_color);
         }
         let ink = element.style.stroke;

@@ -167,10 +167,10 @@ fn label_value(element: &Element, measure: Measure) -> Value {
     fields.insert("backgroundColor".into(), json!("transparent"));
     fields.insert("strokeColor".into(), json!(layout.color.hex()));
     fields.insert("containerId".into(), json!(element.id));
-    // 连线上的字在线走到一半的地方。Excalidraw 不写这一项时放在中间那个点（或中间那段的中点），
-    // 拐角多的折线两边会对不上；写成 0.5 就是按线长的一半
+    // 字在线上走到多远的地方，0.5 是线长的一半。Excalidraw 不写这一项时放在中间那个点（或中间那段的中点），
+    // 拐角多的折线两边会对不上
     if element.kind.is_linear() {
-        fields.insert("labelPosition".into(), json!(0.5));
+        fields.insert("labelPosition".into(), json!(element.label_at));
     }
     fields.insert("fontFamily".into(), json!(font_number(layout.font)));
     text_fields(fields, &lines.join("\n"), &element.text, layout.font_size, true);
@@ -320,6 +320,8 @@ struct Parsed {
     element: Element,
     /// 文字元素绑在哪个形状上
     container: Option<String>,
+    /// 连线上的文字在线上走到多远的地方
+    label_at: Option<f32>,
     /// 连线两端的连接点，文件里没写位置时读入后再算
     exact: [bool; 2],
 }
@@ -474,6 +476,7 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
     Some(Parsed {
         element,
         container: text(fields, "containerId").map(str::to_string),
+        label_at: number(fields, "labelPosition").map(|at| at.clamp(0., 1.)),
         exact,
     })
 }
@@ -616,6 +619,7 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
         let (content, font_size) = (parsed[index].element.text.clone(), parsed[index].element.style.font_size);
         let font = parsed[index].element.style.font;
         let color = parsed[index].element.style.stroke;
+        let label_at = parsed[index].label_at;
         let target = parsed
             .iter_mut()
             .find(|item| item.element.id == container && (item.element.kind.is_container() || item.element.kind.is_linear()));
@@ -626,6 +630,9 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
             // 便签的文字颜色本来就单独存；其他形状只在文字和边框不同色时记下来
             if target.element.kind != Kind::Sticky && color != target.element.style.stroke {
                 target.element.text_color = Some(color);
+            }
+            if let Some(at) = label_at.filter(|_| target.element.kind.is_linear()) {
+                target.element.label_at = at;
             }
             absorbed.push(index);
             merged += 1;
@@ -937,7 +944,14 @@ mod tests {
         assert!(((x + w / 2.) - 150.).abs() < 0.5 && (y + h / 2.).abs() < 0.5, "{x} {y} {w} {h}");
         // Excalidraw 也按线长的一半放，不是放在中间那个拐角上
         assert_eq!(label["labelPosition"], 0.5);
+        assert_eq!(load(&saved).unwrap().elements, vec![arrow.clone()]);
+        // 不在正中间的（导入的图表会这样放）也照样存、照样读，没写的按一半算
+        arrow.label_at = 0.25;
+        let saved = save(std::slice::from_ref(&arrow), measure);
+        assert!(saved.contains(r#""labelPosition": 0.25"#));
         assert_eq!(load(&saved).unwrap().elements, vec![arrow]);
+        let old = saved.replace(r#""labelPosition": 0.25"#, r#""labelPosition": null"#);
+        assert_eq!(load(&old).unwrap().elements[0].label_at, 0.5);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use super::*;
 use crate::whiteboard::codec::file;
 use crate::whiteboard::core::layout::tests::measure;
-use crate::whiteboard::interaction::editor::Editor;
+use crate::whiteboard::interaction::editor::{Button, Editor, Modifiers};
 use crate::whiteboard::render;
 
 const FLOW: &str = "flowchart LR\n  A[开始] --> B{判断}\n  B -->|是| C(完成)\n  B -.-> D((结束))\n  subgraph 分组\n    C\n  end\n";
@@ -553,4 +553,170 @@ fn complex_diagrams_imported_again_and_again_never_overlap() {
     let all = areas.iter().copied().reduce(|a, b| a.union(b)).unwrap();
     let row: f32 = areas.iter().map(|area| area.w + 40.).sum();
     assert!(all.w.max(all.h) < row, "{all:?} wider than one row {row}");
+}
+
+/// 一条主流程和一个出错处理的子图，框里框外互相连着，线上的字有长有短。
+const PLAYBOOK: &str = "flowchart LR
+  subgraph main[主流程]
+    s1[定时触发] --> s2[查询告警] --> s3[拆分记录] --> s4[解析内容] --> s5{在白名单里}
+    s5 -->|没有命中| s6[丢弃]
+    s5 -->|命中| s7[归类] --> s8[拆分字段] --> s9[套用模板] --> s10[发送告警]
+    s10 -->|成功| s11[通知成功] --> s12[结束]
+  end
+  s10 -->|HTTPS + mTLS<br>TCP 10001 /ingest/http| gateway[告警网关]
+  s10 -.->|失败时把出错的记录发过去| entry
+  beat[心跳流程] -.->|失败时把出错的记录发过去| entry
+  subgraph errors[错误通知]
+    entry[接收错误] --> pick[按来源分流]
+    pick -->|来自心跳| e1[通知心跳失败]
+    pick -->|来自告警| e2[通知告警失败]
+    e1 --> t1[结束]
+    e2 --> t2[落盘]
+  end
+  e1 -->|SMTP| mail[邮件服务器]
+  e2 -->|SMTP| mail
+";
+
+/// 线拐几次、多长，从哪个节点到哪个节点。
+fn wires(elements: &[Element]) -> Vec<(String, String, f32, usize)> {
+    let id = |bind: &Option<Bind>| bind.as_ref().unwrap().id.clone();
+    elements
+        .iter()
+        .filter(|element| element.kind == Kind::Arrow)
+        .map(|wire| {
+            let length = wire.points.windows(2).map(|pair| (pair[1] - pair[0]).length()).sum();
+            (id(&wire.start_bind), id(&wire.end_bind), length, wire.points.len() - 2)
+        })
+        .collect()
+}
+
+#[test]
+fn links_across_subgraphs_stay_short() {
+    let elements = shapes(PLAYBOOK);
+    let wires = wires(&elements);
+    assert_eq!(wires.len(), 21);
+    let area = render::extent(&elements).unwrap();
+    // 以前子图当成一整块排：框外的节点排到大框的中间那一层去，连线横穿整张图
+    for (from, to, length, bends) in &wires {
+        assert!(*length < 700. && *length < area.w / 4., "{from} -> {to}: {length} of {}", area.w);
+        assert!(*bends <= 4, "{from} -> {to} bends {bends} times");
+    }
+    // 一条直线上的几步就是直线，层和层之间不因为别处的字很长而拉开
+    let chain = wires.iter().filter(|(from, to, ..)| ["node-s1", "node-s2", "node-s3", "node-s4", "node-s7", "node-s8"].contains(&from.as_str()) && to != "node-s6");
+    for (from, to, length, bends) in chain {
+        assert!(*bends == 0 && *length < 100., "{from} -> {to}: {length}, {bends} bends");
+    }
+    // 连到出错入口的两个节点紧挨着它的上一层，不在主流程的开头
+    let find = |id: &str| elements.iter().find(|element| element.id == id).unwrap().bounds();
+    let entry = find("node-entry");
+    for near in ["node-s10", "node-beat"] {
+        assert!(entry.x > find(near).right() && entry.x - find(near).right() < 400., "{near}");
+    }
+}
+
+#[test]
+fn words_sit_on_their_own_line_clear_of_everything() {
+    for source in [PLAYBOOK.to_string(), PLAYBOOK.replace("flowchart LR", "flowchart TB"), PLAYBOOK.replace("flowchart LR", "flowchart BT")] {
+        let elements = shapes(&source);
+        let nodes: Vec<&Element> = elements.iter().filter(|element| element.id.starts_with("node-")).collect();
+        let labels: Vec<(&Element, Rect)> = elements
+            .iter()
+            .filter(|element| element.kind == Kind::Arrow && !element.text.is_empty())
+            .map(|wire| (wire, layout::label_box(wire, &layout::layout(wire, measure), measure)))
+            .collect();
+        assert_eq!(labels.len(), 10);
+        for (index, (wire, label)) in labels.iter().enumerate() {
+            assert!(nodes.iter().all(|node| !node.bounds().intersects(*label)), "{} covers a node", wire.text);
+            assert!(labels[..index].iter().all(|(_, other)| !other.intersects(*label)), "{} covers other words", wire.text);
+            // 别的线不从字上穿过去
+            let crossing = elements.iter().filter(|other| other.kind == Kind::Arrow && other.id != wire.id);
+            for other in crossing {
+                assert!(!route::blocked(&other.absolute_points(), &[*label]), "{} runs through {}", other.id, wire.text);
+            }
+        }
+    }
+}
+
+#[test]
+fn ends_touch_the_real_edge_of_a_diamond() {
+    let elements = shapes("flowchart TB\n  a[开始] --> b{要不要继续}\n  b -->|要| c[继续]\n  b -->|不要| d[停下]\n  d --> b\n");
+    let diamond = elements.iter().find(|element| element.id == "node-b").unwrap();
+    let mut checked = 0;
+    for wire in elements.iter().filter(|element| element.kind == Kind::Arrow) {
+        let points = wire.absolute_points();
+        for (bind, tip) in [(&wire.start_bind, points[0]), (&wire.end_bind, points[points.len() - 1])] {
+            if bind.as_ref().is_some_and(|bind| bind.id == diamond.id) {
+                // 稍微往里一点就在菱形里面，稍微往外一点就在外面
+                let away = tip - diamond.center();
+                assert!(diamond.encloses(diamond.center() + away * 0.97) && !diamond.encloses(diamond.center() + away * 1.03), "{tip:?}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 4);
+}
+
+#[test]
+fn the_editor_keeps_imported_lines_as_they_are() {
+    for source in [PLAYBOOK, FLOW] {
+        let imported = shapes(source);
+        let mut editor = Editor::new(measure, 7);
+        editor.insert_in_view(imported.clone(), vec2(1200., 800.));
+        // 存下来再打开也一样
+        let loaded = file::load(&file::save(&editor.elements, measure)).unwrap().elements;
+        for elements in [&editor.elements, &loaded] {
+            for (before, after) in imported.iter().zip(elements) {
+                assert_eq!((before.kind, &before.points), (after.kind, &after.points), "{}", before.id);
+                assert!((before.label_at - after.label_at).abs() < 0.0001);
+            }
+        }
+        // 刚插入的整组是选中的：用鼠标拖走、再用方向键挪一下，线都跟着平移，不重新找路
+        let start = editor.elements[0].bounds().center();
+        let node = editor.elements.iter().find(|element| element.kind == Kind::Rectangle).unwrap().bounds().center();
+        let grab = editor.camera.to_screen(node);
+        editor.pointer_down(grab, Button::Left, Modifiers::default(), 1);
+        for step in 1..=5 {
+            editor.pointer_move(grab + vec2(30., 20.) * step as f32, Modifiers::default());
+        }
+        editor.pointer_up();
+        editor.nudge(vec2(5., 5.));
+        assert!((editor.elements[0].bounds().center() - start).length() > 100.);
+        for (before, after) in imported.iter().zip(&editor.elements) {
+            assert_eq!(before.points.len(), after.points.len(), "{}", before.id);
+            assert!(before.points.iter().zip(&after.points).all(|(a, b)| (*a - *b).length() < 0.05), "{} changed its way", before.id);
+            assert!((before.label_at - after.label_at).abs() < 0.0001, "{}", before.id);
+        }
+    }
+}
+
+/// Mermaid 文档里的例子：两个子图写得一样，只是一个连到子图本身，一个连到里面的节点。
+#[test]
+fn subgraph_directions_hold_until_a_node_inside_links_out() {
+    let elements = shapes(
+        "flowchart LR
+  subgraph subgraph1
+    direction TB
+    top1[top] -->|下一步| bottom1[bottom]
+  end
+  subgraph subgraph2
+    direction TB
+    top2[top] --> bottom2[bottom]
+  end
+  outside --> subgraph1
+  outside ---> top2
+",
+    );
+    let find = |id: &str| elements.iter().find(|element| element.id == id).unwrap().bounds();
+    assert!(find("node-top1").bottom() < find("node-bottom1").y, "连到子图本身，方向还在");
+    assert!(find("node-top2").right() < find("node-bottom2").x, "里面的节点连到外面，跟着整张图");
+    let frame = find("frame-0");
+    assert!(frame.contains_rect(find("node-top1")) && frame.contains_rect(find("node-bottom1")));
+    // 框里的线是直的，字在线上
+    let inner = elements.iter().find(|element| element.text == "下一步").unwrap();
+    assert_eq!(inner.points.len(), 2);
+    let word = layout::label_box(inner, &layout::layout(inner, measure), measure);
+    assert!(word.y > find("node-top1").bottom() && word.bottom() < find("node-bottom1").y);
+    // 连到子图的线停在边框的左边
+    let into = elements.iter().find(|element| element.kind == Kind::Arrow && element.end_bind.is_none()).unwrap();
+    assert!((into.absolute_points().last().unwrap().x - frame.x).abs() < 0.1);
 }

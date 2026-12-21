@@ -128,7 +128,7 @@ pub fn layout(element: &Element, measure: Measure) -> TextLayout {
             let origin = vec2(0., -FRAME_LABEL_HEIGHT + gap);
             vec![Line { range: 0..text.len(), origin }]
         }
-        // 连线上的文字：每行居中，整段的中心在线走到一半的地方
+        // 连线上的文字：每行居中，整段的中心在线上
         kind if kind.is_linear() => {
             let center = element.label_center();
             let ranges = hard_lines();
