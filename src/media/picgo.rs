@@ -16,6 +16,8 @@ use crate::storage::ImageInsertAction;
 pub const PICGO_DOWNLOAD_URL: &str = "https://github.com/Molunerfinn/PicGo/releases";
 
 const DEFAULT_PICGO_PORT: u16 = 36677;
+/// PicGo 本地 HTTP 响应上限（防止异常服务返回无限流撑爆内存）
+const MAX_PICGO_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// 自动探测本机常见的 PicGo (app) / PicList 可执行文件路径。
 pub fn detect_default_picgo_path() -> Option<String> {
@@ -87,17 +89,31 @@ enum HttpUploadOutcome {
     Unreachable(String),
 }
 
+fn parse_loopback_host(raw: &str) -> IpAddr {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return IpAddr::V4(Ipv4Addr::LOCALHOST);
+    }
+    match trimmed.parse::<IpAddr>() {
+        Ok(ip) if ip.is_loopback() => ip,
+        _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
+    }
+}
+
 fn upload_via_http(image_paths: &[PathBuf]) -> HttpUploadOutcome {
-    let (host, port) = resolve_picgo_server_addr();
-    let ip: IpAddr = host
-        .parse()
-        .unwrap_or(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+    let (raw_host, port) = resolve_picgo_server_addr();
+    // 强制仅连本机回环地址，并以规范化 IP 拼装 Host 头（阻断非本机 SSRF 与 CRLF 头注入）
+    let ip = parse_loopback_host(&raw_host);
+    let host_header = match ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    };
     let addr = SocketAddr::new(ip, port);
     let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(1200)) {
         Ok(s) => s,
         Err(err) => {
             return HttpUploadOutcome::Unreachable(format!(
-                "PicGo Server ({host}:{port}) unreachable: {err}"
+                "PicGo Server ({host_header}) unreachable: {err}"
             ));
         }
     };
@@ -110,7 +126,7 @@ fn upload_via_http(image_paths: &[PathBuf]) -> HttpUploadOutcome {
         .collect();
     let body = serde_json::json!({ "list": list }).to_string();
     let request = format!(
-        "POST /upload HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /upload HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
@@ -119,10 +135,18 @@ fn upload_via_http(image_paths: &[PathBuf]) -> HttpUploadOutcome {
     }
 
     let mut response = Vec::new();
-    if let Err(err) = stream.read_to_end(&mut response) {
+    if let Err(err) = stream
+        .take(MAX_PICGO_RESPONSE_BYTES + 1)
+        .read_to_end(&mut response)
+    {
         return HttpUploadOutcome::ServerRejected(format!(
             "Failed to read PicGo Server response: {err}"
         ));
+    }
+    if response.len() as u64 > MAX_PICGO_RESPONSE_BYTES {
+        return HttpUploadOutcome::ServerRejected(
+            "PicGo Server response exceeds 2 MB limit".into(),
+        );
     }
 
     let Some((headers, raw_body)) = split_http_response(&response) else {
@@ -662,6 +686,19 @@ mod tests {
         assert_eq!(
             resolve_copy_target_dir(ImageInsertAction::Upload, "", Some(doc)),
             None
+        );
+    }
+
+    #[test]
+    fn picgo_http_host_enforces_loopback_and_rejects_crlf_or_remote_ips() {
+        assert_eq!(parse_loopback_host("127.0.0.1"), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(parse_loopback_host("localhost"), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(parse_loopback_host("::1"), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        assert_eq!(parse_loopback_host("192.168.1.5"), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(parse_loopback_host("10.0.0.1"), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            parse_loopback_host("127.0.0.1\r\nX-Injected: 1"),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
         );
     }
 }

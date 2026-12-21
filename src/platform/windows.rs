@@ -1,14 +1,15 @@
 //! Windows 平台适配。仅使用 Windows Server 2016 / 1607 均存在的 API。
 //! 包含原生 WinHTTP 客户端（自动跟随系统代理、兼容 TLS 1.2/1.3 与自动解压）以及原生双格式（PNG + CF_DIB）剪贴板图片写入。
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fmt::Write as _;
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, bail};
 use bytes::Bytes;
-use futures::FutureExt;
+use futures::{AsyncReadExt, FutureExt};
 use futures::future::BoxFuture;
 use gpui_kit::{Window, WindowBackgroundAppearance};
 use gpui_kit::http_client::{
@@ -18,7 +19,7 @@ use gpui_kit::http_client::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, HWND, LPARAM, LocalFree, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute,
@@ -31,15 +32,23 @@ use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
     WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
-    WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1,
-    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
-    WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
-    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_TYPE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+    WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
+    WINHTTP_INTERNET_SCHEME_HTTP, WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPEN_REQUEST_FLAGS,
+    WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_OPTION_SECURE_PROTOCOLS,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
     WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetOption, WinHttpSetTimeouts,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+use windows::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -48,14 +57,17 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GetProcessHeap, GetProcessHeaps, GlobalAlloc, GlobalLock, GlobalUnlock,
     HeapCompact,
 };
-use windows::Win32::System::Ole::CF_DIB;
+use windows::Win32::System::Ole::{CF_DIB, OleInitialize, OleUninitialize};
 use windows::Win32::System::SystemInformation::{
     GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX, OSVERSIONINFOW,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcessToken, SetProcessWorkingSetSize,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, PROCESS_PER_MONITOR_DPI_AWARE, SetProcessDpiAwareness,
 };
+use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateIconIndirect, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
     IsIconic, PostMessageW, SM_CXICON, SM_CXSMICON, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
@@ -78,12 +90,72 @@ pub fn enable_dpi_awareness() {
 
 const WM_GPUI_UI_SCALE_CHANGED: u32 = WM_USER + 12;
 
-/// 启动窗口前写入初始缩放编码，使首帧即按用户设置的缩放度创建。
+/// 写入全局原子缩放编码（线程安全，启动与运行期均无 `std::env::set_var` UB）。
 pub fn set_initial_ui_scale_spec(code: u32) {
-    // 仅在 main() 单线程启动早期调用
-    unsafe {
-        std::env::set_var("PLUME_UI_SCALE_SPEC", code.to_string());
+    gpui_platform_windows::set_ui_scale_spec(code);
+}
+
+/// 仅授予当前用户完全控制权限的受保护安全描述符（析构时自动 `LocalFree`），供所有命名管道复用。
+pub struct UserOnlySecurity(PSECURITY_DESCRIPTOR);
+
+unsafe impl Send for UserOnlySecurity {}
+unsafe impl Sync for UserOnlySecurity {}
+
+impl UserOnlySecurity {
+    pub fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0.0,
+            bInheritHandle: false.into(),
+        }
     }
+}
+
+impl Drop for UserOnlySecurity {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0.0)));
+            }
+        }
+    }
+}
+
+fn current_user_sid() -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        let got = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len);
+        let _ = CloseHandle(token);
+        got.ok()?;
+        let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        let mut s = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut s).ok()?;
+        let out = s.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(s.0.cast())));
+        out
+    }
+}
+
+/// 构造 `D:P(A;;GA;;;<当前用户 SID>)` 受保护 DACL，阻止同机其他用户访问命名管道。
+pub fn user_only_security() -> Option<UserOnlySecurity> {
+    let sid = current_user_sid()?;
+    let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})"));
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut sd, None) }.ok()?;
+    Some(UserOnlySecurity(sd))
+}
+
+/// 使用 Windows CSPRNG（`BCryptGenRandom`）生成指定字节数的十六进制随机令牌。
+pub fn random_token_hex(byte_len: usize) -> Option<String> {
+    let mut bytes = vec![0u8; byte_len];
+    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    status
+        .is_ok()
+        .then(|| bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// 异步通知运行中的窗口实时切换 UI 缩放度（使用 PostMessageW 避免与 GPUI 上下文重入）。
@@ -514,7 +586,14 @@ fn crack_url(url: &str) -> anyhow::Result<(bool, String, u16, String)> {
     if path_and_query.is_empty() {
         path_and_query.push('/');
     }
-    let is_https = comps.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS;
+    let is_https = match comps.nScheme {
+        WINHTTP_INTERNET_SCHEME_HTTPS => true,
+        WINHTTP_INTERNET_SCHEME_HTTP => false,
+        _ => bail!("unsupported URL scheme for {url}"),
+    };
+    if host.is_empty() {
+        bail!("empty host in URL: {url}");
+    }
     let port = comps.nPort;
     Ok((is_https, host, port, path_and_query))
 }
@@ -525,6 +604,7 @@ fn fetch_with_winhttp_once(
     access_type: WINHTTP_ACCESS_TYPE,
     force_legacy_tls12: bool,
     extra_headers: &[(&str, &str)],
+    request_body: Option<&[u8]>,
 ) -> anyhow::Result<(u16, Option<String>, Vec<u8>)> {
     let (is_https, host, port, path_and_query) = crack_url(url)?;
 
@@ -566,11 +646,9 @@ fn fetch_with_winhttp_once(
     let _ = unsafe { WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 25_000) };
 
     // 优先使用系统默认安全协议（Win10/11 自动协商 TLS 1.3 + TLS 1.2）；
-    // 仅在旧版 Windows Server 2016 握手失败重试时才显式指定 TLS 1.0~1.2。
+    // 仅在旧版 Windows Server 2016 握手失败重试时显式启用 TLS 1.2（绝不降级至已废弃的 TLS 1.0/1.1）。
     if force_legacy_tls12 {
-        let tls_protocols: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1
-            | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1
-            | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        let tls_protocols: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         let _ = unsafe {
             WinHttpSetOption(
                 Some(session.0),
@@ -643,7 +721,11 @@ fn fetch_with_winhttp_once(
         };
     } else {
         for &(name, value) in extra_headers {
-            if name.eq_ignore_ascii_case("User-Agent") {
+            if name.eq_ignore_ascii_case("User-Agent")
+                || name.is_empty()
+                || name.contains(['\r', '\n', ':'])
+                || value.contains(['\r', '\n'])
+            {
                 continue;
             }
             let header_line: Vec<u16> = format!("{name}: {value}\r\n").encode_utf16().collect();
@@ -657,7 +739,14 @@ fn fetch_with_winhttp_once(
         }
     }
 
-    unsafe { WinHttpSendRequest(req.0, None, None, 0, 0, 0) }
+    let (body_ptr, body_len) = match request_body {
+        Some(bytes) if !bytes.is_empty() => {
+            let len = u32::try_from(bytes.len()).context("request body exceeds 4 GiB")?;
+            (Some(bytes.as_ptr().cast::<c_void>()), len)
+        }
+        _ => (None, 0u32),
+    };
+    unsafe { WinHttpSendRequest(req.0, None, body_ptr, body_len, body_len, 0) }
         .with_context(|| format!("WinHttpSendRequest failed for {url}"))?;
 
     unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }
@@ -729,11 +818,12 @@ fn fetch_with_winhttp_once(
     Ok((status_code as u16, content_type, body))
 }
 
-/// 发起 HTTP/HTTPS 请求（支持自定义请求头），自动处理系统代理回退与 TLS 1.3 / 1.2 兼容回退。
-pub fn fetch_url_bytes_with_headers(
+/// 发起 HTTP/HTTPS 请求（支持自定义请求头与可选请求体），自动处理系统代理回退与 TLS 1.3 / 1.2 兼容回退。
+pub fn fetch_url_bytes_with_headers_and_body(
     url: &str,
     method: &str,
     extra_headers: &[(&str, &str)],
+    request_body: Option<&[u8]>,
 ) -> anyhow::Result<(u16, Option<String>, Vec<u8>)> {
     let first = fetch_with_winhttp_once(
         url,
@@ -741,12 +831,15 @@ pub fn fetch_url_bytes_with_headers(
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         false,
         extra_headers,
+        request_body,
     );
     if first.is_ok() {
         return first;
     }
     if let Err(err) = &first
-        && (err.to_string().contains("exceeds ") || err.to_string().contains("empty URL"))
+        && (err.to_string().contains("exceeds ")
+            || err.to_string().contains("empty URL")
+            || err.to_string().contains("unsupported URL scheme"))
     {
         return first;
     }
@@ -757,6 +850,7 @@ pub fn fetch_url_bytes_with_headers(
         WINHTTP_ACCESS_TYPE_NO_PROXY,
         false,
         extra_headers,
+        request_body,
     ) {
         return Ok(ok);
     }
@@ -772,6 +866,7 @@ pub fn fetch_url_bytes_with_headers(
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             true,
             extra_headers,
+            request_body,
         ) {
             return Ok(ok);
         }
@@ -781,11 +876,21 @@ pub fn fetch_url_bytes_with_headers(
             WINHTTP_ACCESS_TYPE_NO_PROXY,
             true,
             extra_headers,
+            request_body,
         ) {
             return Ok(ok);
         }
     }
     first
+}
+
+/// 发起 HTTP/HTTPS 请求（支持自定义请求头），自动处理系统代理回退与 TLS 1.3 / 1.2 兼容回退。
+pub fn fetch_url_bytes_with_headers(
+    url: &str,
+    method: &str,
+    extra_headers: &[(&str, &str)],
+) -> anyhow::Result<(u16, Option<String>, Vec<u8>)> {
+    fetch_url_bytes_with_headers_and_body(url, method, extra_headers, None)
 }
 
 /// 发起 HTTP/HTTPS 请求，自动处理系统代理回退与 TLS 1.3 / 1.2 兼容回退。
@@ -842,9 +947,7 @@ fn download_with_winhttp_once(
     let _ = unsafe { WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 60_000) };
 
     if force_legacy_tls12 {
-        let tls_protocols: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1
-            | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1
-            | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        let tls_protocols: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         let _ = unsafe {
             WinHttpSetOption(
                 Some(session.0),
@@ -1055,6 +1158,43 @@ pub fn download_url_bytes_with_progress(
     download_url_bytes_cancellable(url, max_bytes, None, on_progress)
 }
 
+type WinHttpJob = Box<dyn FnOnce() + Send + 'static>;
+
+fn winhttp_pool() -> &'static Arc<(Mutex<VecDeque<WinHttpJob>>, Condvar)> {
+    const WORKER_COUNT: usize = 8;
+    static POOL: OnceLock<Arc<(Mutex<VecDeque<WinHttpJob>>, Condvar)>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let queue = Arc::new((Mutex::new(VecDeque::<WinHttpJob>::new()), Condvar::new()));
+        for idx in 0..WORKER_COUNT {
+            let q = Arc::clone(&queue);
+            let _ = std::thread::Builder::new()
+                .name(format!("plume-winhttp-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let (lock, cv) = &*q;
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                            while guard.is_empty() {
+                                guard = match cv.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(e) => e.into_inner(),
+                                };
+                            }
+                            guard.pop_front()
+                        };
+                        if let Some(job) = job {
+                            job();
+                        }
+                    }
+                });
+        }
+        queue
+    })
+}
+
 pub struct WinHttpClient {
     user_agent: HeaderValue,
 }
@@ -1062,7 +1202,7 @@ pub struct WinHttpClient {
 impl WinHttpClient {
     pub fn new() -> Self {
         Self {
-            user_agent: HeaderValue::from_static("Plume/0.3"),
+            user_agent: HeaderValue::from_static(concat!("Plume/", env!("CARGO_PKG_VERSION"))),
         }
     }
 }
@@ -1080,25 +1220,55 @@ impl HttpClient for WinHttpClient {
         &self,
         req: Request<AsyncBody>,
     ) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
-        let url = req.uri().to_string();
-        let method = req.method().as_str().to_string();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::spawn(move || {
-            let result = fetch_url_bytes(&url, &method).and_then(|(status, ct, bytes)| {
-                let mut builder = Response::builder()
-                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK));
-                if let Some(ct) = ct
-                    && let Ok(hv) = HeaderValue::from_str(&ct)
-                {
-                    builder = builder.header("content-type", hv);
-                }
-                builder
-                    .body(AsyncBody::from_bytes(Bytes::from(bytes)))
-                    .map_err(anyhow::Error::from)
+        let (parts, mut body_stream) = req.into_parts();
+        let url = parts.uri.to_string();
+        let method = parts.method.as_str().to_string();
+        let headers: Vec<(String, String)> = parts
+            .headers
+            .iter()
+            .filter_map(|(k, v)| {
+                let val = v.to_str().ok()?;
+                Some((k.as_str().to_string(), val.to_string()))
+            })
+            .collect();
+        async move {
+            let mut req_body = Vec::new();
+            body_stream.read_to_end(&mut req_body).await?;
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let pool = winhttp_pool();
+            let job: WinHttpJob = Box::new(move || {
+                let header_refs: Vec<(&str, &str)> = headers
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let body_opt = (!req_body.is_empty()).then_some(req_body.as_slice());
+                let result = fetch_url_bytes_with_headers_and_body(&url, &method, &header_refs, body_opt)
+                    .and_then(|(status, ct, bytes)| {
+                        let mut builder = Response::builder()
+                            .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK));
+                        if let Some(ct) = ct
+                            && let Ok(hv) = HeaderValue::from_str(&ct)
+                        {
+                            builder = builder.header("content-type", hv);
+                        }
+                        builder
+                            .body(AsyncBody::from_bytes(Bytes::from(bytes)))
+                            .map_err(anyhow::Error::from)
+                    });
+                let _ = tx.send(result);
             });
-            let _ = tx.send(result);
-        });
-        async move { rx.await.map_err(|_| anyhow::anyhow!("HTTP worker dropped"))? }.boxed()
+            {
+                let (lock, cv) = &**pool;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                guard.push_back(job);
+                cv.notify_one();
+            }
+            rx.await.map_err(|_| anyhow::anyhow!("HTTP worker dropped"))?
+        }
+        .boxed()
     }
 }
 
@@ -1128,11 +1298,35 @@ pub fn move_to_recycle_bin(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// 在资源管理器里打开所在文件夹并选中它。
+/// 优先使用 `SHOpenFolderAndSelectItems`（支持含逗号/引号/Unicode 的文件名且复用已有窗口），失败再回退 `explorer.exe`。
 pub fn reveal_in_explorer(path: &std::path::Path) {
-    use std::os::windows::process::CommandExt as _;
-    let _ = std::process::Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{}\"", path.display()))
-        .spawn();
+    let path = path.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("plume-reveal-explorer".into())
+        .spawn(move || {
+            let ok = unsafe {
+                let com_ok = OleInitialize(None).is_ok();
+                let target = HSTRING::from(path.as_os_str());
+                let pidl = ILCreateFromPathW(&target);
+                let res = if !pidl.is_null() {
+                    let hr = SHOpenFolderAndSelectItems(pidl, None, 0);
+                    ILFree(Some(pidl));
+                    hr.is_ok()
+                } else {
+                    false
+                };
+                if com_ok {
+                    OleUninitialize();
+                }
+                res
+            };
+            if !ok {
+                use std::os::windows::process::CommandExt as _;
+                let _ = std::process::Command::new("explorer.exe")
+                    .raw_arg(format!("/select,\"{}\"", path.display()))
+                    .spawn();
+            }
+        });
 }
 
 /// 在资源管理器中直接打开指定目录（目录尚不存在时自动创建）。

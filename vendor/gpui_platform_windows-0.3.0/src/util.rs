@@ -196,7 +196,7 @@ static UI_SCALE_SPEC: std::sync::atomic::AtomicU32 =
 /// - `0`: Follow OS DPI (`1.0 × os_scale`)
 /// - `1`: Smart high-DPI adaptation (native for `<= 125%`, dampens excess above `125%`)
 /// - `70..=150`: Percentage multiplier relative to OS DPI (`pct / 100.0 × os_scale`)
-pub(crate) fn set_ui_scale_spec(spec: u32) {
+pub fn set_ui_scale_spec(spec: u32) {
     UI_SCALE_SPEC.store(spec, std::sync::atomic::Ordering::Release);
 }
 

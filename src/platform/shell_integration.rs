@@ -96,8 +96,12 @@ fn read_sz(key: &RegKey, name: Option<&str>) -> Option<String> {
         .map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr()));
     let mut len: u32 = 0;
     let status = unsafe { RegQueryValueExW(key.0, name_ptr, None, None, None, Some(&mut len)) };
-    if status != ERROR_SUCCESS || len < 2 {
+    if status != ERROR_SUCCESS {
         return None;
+    }
+    // 兼容 Windows / 安装器写入的 0 字节 REG_NONE / 空 REG_SZ 值（如 LegacyDisable、OpenWithProgids）
+    if len == 0 {
+        return Some(String::new());
     }
     let mut buf = vec![0u16; (len as usize).div_ceil(2)];
     let mut actual_len = (buf.len() * 2) as u32;

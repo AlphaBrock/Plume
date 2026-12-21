@@ -11,12 +11,12 @@ use windows::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE, FILE_SHARE_NONE, FlushFileBuffers,
-    OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE,
+    FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::core::HSTRING;
 
@@ -95,17 +95,22 @@ pub fn spawn_listener() -> mpsc::UnboundedReceiver<Vec<PathBuf>> {
     let name_str = pipe_name();
     thread::spawn(move || {
         let name = HSTRING::from(name_str);
-        // 在循环外创建并持续复用命名管道实例，消除每次连接后销毁/重建之间的空窗期（避免并发打开误报 FILE_NOT_FOUND）
+        let Some(security) = super::user_only_security() else {
+            return;
+        };
+        let attrs = security.security_attributes();
+        // 在循环外创建并持续复用命名管道实例，消除每次连接后销毁/重建之间的空窗期（避免并发打开误报 FILE_NOT_FOUND）；
+        // 附加仅当前用户 DACL、`FILE_FLAG_FIRST_PIPE_INSTANCE` 与 `PIPE_REJECT_REMOTE_CLIENTS` 防止同机/远端劫持
         let pipe = unsafe {
             CreateNamedPipeW(
                 &name,
-                PIPE_ACCESS_INBOUND,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 8,
                 PIPE_BUFFER,
                 PIPE_BUFFER,
                 0,
-                None,
+                Some(&attrs),
             )
         };
         if pipe == INVALID_HANDLE_VALUE {
