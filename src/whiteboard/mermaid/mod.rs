@@ -1285,11 +1285,12 @@ fn elements(graph: &Graph, style: Style, measure: Measure) -> Vec<Element> {
             None
         } else {
             let (exit, entry) = facing_sides(start, end);
-            Some(route::elbow(
+            let routed = route::elbow(
                 route::End { point: exit, shape: Some(start) },
                 route::End { point: entry, shape: Some(end) },
                 &obstacles,
-            ))
+            );
+            (routed.len() >= 2).then_some(routed)
         }
     };
     let bind = |end: &End, point: Vec2| match end {
@@ -1351,6 +1352,9 @@ fn elements(graph: &Graph, style: Style, measure: Measure) -> Vec<Element> {
                 }
             }
             label_rects.push(label_at(&points, spot));
+        }
+        if points.len() < 2 {
+            continue;
         }
         let last = points.len() - 1;
         let (second, before) = (points[1], points[last - 1]);

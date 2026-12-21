@@ -26,8 +26,11 @@ use super::find_ui::{SETTLE, rise};
 /// 预览区和输入框的大小
 const PREVIEW: (f32, f32) = (460., 380.);
 const INPUT_WIDTH: f32 = 340.;
+/// 输入防抖时长：避免每次按键都在后台重复触发完整布局与预览光栅化
+const MERMAID_DEBOUNCE: Duration = Duration::from_millis(150);
 /// 输入框空着时先放一张例子，改一改就能用
-const SAMPLE: &str = "flowchart TD\n    A[开始] --> B{条件成立?}\n    B -->|是| C[处理]\n    B -->|否| D[结束]\n    C --> D\n";
+const SAMPLE_ZH: &str = "flowchart TD\n    A[开始] --> B{条件成立?}\n    B -->|是| C[处理]\n    B -->|否| D[结束]\n    C --> D\n";
+const SAMPLE_EN: &str = "flowchart TD\n    A[Start] --> B{Condition?}\n    B -->|Yes| C[Process]\n    B -->|No| D[End]\n    C --> D\n";
 
 #[derive(Default)]
 pub(super) struct MermaidDialog {
@@ -42,6 +45,10 @@ pub(super) struct MermaidDialog {
     scale: f32,
     /// 下一帧把焦点放进输入框：刚打开时输入框还没画出来，这时给它的焦点会丢掉
     focus_input: bool,
+    /// 防抖代号：每次输入递增，过期定时器跳过
+    debounce_seq: u64,
+    /// 后台渲染代号：只采纳最新一次输入的结果
+    render_seq: u64,
 }
 
 impl MermaidDialog {
@@ -60,9 +67,13 @@ impl WhiteboardSession {
         self.close_popovers();
         self.close_export();
         self.close_mermaid();
+        let sample = match cx.global::<crate::Shell>().locale {
+            Locale::Chinese => SAMPLE_ZH,
+            Locale::English => SAMPLE_EN,
+        };
         self.mermaid_input.update(cx, |input, cx| {
             if input.value().trim().is_empty() {
-                input.set_value(SharedString::from(SAMPLE), window, cx);
+                input.set_value(SharedString::from(sample), window, cx);
             }
             input.focus(window, cx);
         });
@@ -89,39 +100,92 @@ impl WhiteboardSession {
         }
     }
 
-    /// 输入变了就重新画预览。写到一半的内容画不出来时，把出错说明显示在预览的位置。
+    /// 后台解析、排版并光栅化预览，避免中大型流程图阻塞 UI 线程；写到一半画不出来时显示出错说明。
     fn refresh_mermaid(&mut self, cx: &mut Context<Self>) {
-        let Some(scale) = self.mermaid.as_ref().map(|dialog| dialog.scale) else {
+        let Some(dialog) = self.mermaid.as_mut() else {
             return;
         };
+        let scale = dialog.scale;
+        dialog.render_seq = dialog.render_seq.wrapping_add(1);
+        let seq = dialog.render_seq;
         let source = self.mermaid_input.read(cx).value().to_string();
-        let focus_input = self.mermaid.as_ref().is_some_and(|dialog| dialog.focus_input);
-        let mut next = MermaidDialog { scale, focus_input, ..MermaidDialog::default() };
-        match mermaid::render(&source) {
-            Ok(diagram) => {
-                // 预览画的就是要放进画布的东西，用画布当前的样式；深色主题下按画布深色时的样子画
-                let dark = cx.global::<crate::Shell>().dark;
-                let elements = diagram.to_elements(self.editor.style, render::measure);
-                let shown: Vec<&Element> = elements.iter().collect();
-                let area = render::export_area(&shown).unwrap_or_default();
-                let fit = (PREVIEW.0 / area.w.max(1.)).min(PREVIEW.1 / area.h.max(1.)).min(1.);
-                next.preview = render::export_toned(&mut self.renderer, &shown, fit * scale, true, dark).and_then(to_image);
-                next.size = vec2(area.w * fit, area.h * fit);
-                next.editable = diagram.editable();
-                next.elements = elements;
+        let style = self.editor.style;
+        let dark = cx.global::<crate::Shell>().dark;
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let diagram = mermaid::render(&source)?;
+                    let editable = diagram.editable();
+                    let elements = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        diagram.to_elements(style, render::measure)
+                    }))
+                    .map_err(|_| "failed to lay out Mermaid diagram".to_string())?;
+                    let shown: Vec<&Element> = elements.iter().collect();
+                    let area = render::export_area(&shown).unwrap_or_default();
+                    let fit = (PREVIEW.0 / area.w.max(1.)).min(PREVIEW.1 / area.h.max(1.)).min(1.);
+                    let mut renderer = render::Renderer::default();
+                    let preview = render::export_toned(&mut renderer, &shown, fit * scale, true, dark).and_then(to_image);
+                    let size = vec2(area.w * fit, area.h * fit);
+                    Ok::<_, String>((elements, editable, preview, size))
+                })
+                .await;
+
+            let mut pending = Some(outcome);
+            let _ = this.update(cx, |this, cx| {
+                let Some(dialog) = this.mermaid.as_mut() else {
+                    return;
+                };
+                if dialog.render_seq != seq {
+                    return;
+                }
+                if let Some(res) = pending.take() {
+                    dialog.release();
+                    match res {
+                        Ok((elements, editable, preview, size)) => {
+                            dialog.elements = elements;
+                            dialog.editable = editable;
+                            dialog.preview = preview;
+                            dialog.size = size;
+                            dialog.error = None;
+                        }
+                        Err(error) => {
+                            dialog.elements.clear();
+                            dialog.editable = false;
+                            dialog.size = Vec2::default();
+                            dialog.error = Some(error.into());
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+            // 对话框已关或被更新的输入取代：交还多余预览纹理
+            if let Some(Ok((_, _, Some(image), _))) = pending {
+                image_cache::queue_drop_image(image);
             }
-            Err(error) => next.error = Some(error.into()),
-        }
-        if let Some(mut previous) = self.mermaid.replace(next) {
-            previous.release();
-        }
-        cx.notify();
+        })
+        .detach();
     }
 
     pub(super) fn mermaid_typed(&mut self, _: Entity<TextareaState>, event: &InputEvent, cx: &mut Context<Self>) {
-        if matches!(event, InputEvent::Change) {
-            self.refresh_mermaid(cx);
+        if !matches!(event, InputEvent::Change) {
+            return;
         }
+        let Some(dialog) = self.mermaid.as_mut() else {
+            return;
+        };
+        dialog.debounce_seq = dialog.debounce_seq.wrapping_add(1);
+        let seq = dialog.debounce_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MERMAID_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.mermaid.as_ref().is_some_and(|d| d.debounce_seq == seq) {
+                    this.refresh_mermaid(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// 插入：放在视口正中，换成新的 id；插入的图形整组选中，可以直接拖。
