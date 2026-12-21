@@ -53,7 +53,8 @@ pub struct Cluster {
     /// Lay the cluster out on its own with the flow axis swapped (a local
     /// direction across the diagram's), relative to the whole diagram.
     pub transpose: bool,
-    /// With `transpose`: run the cluster's flow the other way across.
+    /// Run the cluster's flow the other way along its axis: right to left
+    /// with `transpose`, else bottom to top. Laid out on its own too.
     pub mirror: bool,
     /// The least frame size `(w, h)` in layout space: room for its title.
     pub min: (f64, f64),

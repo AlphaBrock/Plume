@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::parse::{EdgeHead, EdgeLine, FlowchartDiagram, NodeShape};
+use crate::parse::{EdgeHead, EdgeLine, FlowDirection, FlowchartDiagram, NodeShape};
 use crate::sugiyama::{NodeId, RouteKey};
 use crate::svg::graph_edges::label_size;
 use crate::svg::style::resolve_edge_style;
@@ -29,6 +29,8 @@ pub(super) struct Geo<'g> {
     pub(super) loops: &'g HashMap<usize, (f64, f64)>,
     /// A sideways flow: loops run below their frames.
     pub(super) across: bool,
+    /// Per subgraph, which way its flow runs.
+    pub(super) flows: &'g [FlowDirection],
 }
 
 /// Resolve every edge's drawn geometry once, for both the canvas measurement
@@ -42,7 +44,7 @@ pub(super) fn route_edges(
     font_size: f64,
     titles: &[(String, Pt, Pt)],
 ) -> Vec<Option<EdgePath>> {
-    let axes = local_axes(d);
+    let axes = local_axes(d, geo.flows);
     // Each placed label is an obstacle to every other edge (#404).
     let label_ids: Vec<String> = (0..d.edges.len()).map(|k| format!("\0label{k}")).collect();
     let pins: Vec<Option<Pin>> = d

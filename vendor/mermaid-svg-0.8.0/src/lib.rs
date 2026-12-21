@@ -41,7 +41,7 @@
 #![doc = include_str!("../assets/gallery/zenuml.md")]
 
 mod parse;
-mod sugiyama;
+pub mod sugiyama;
 mod svg;
 
 pub use parse::ast;

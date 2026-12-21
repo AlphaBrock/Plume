@@ -99,6 +99,7 @@ impl Ctx<'_> {
             at.map(|p| if across { p.1 } else { p.0 })
         };
         let slides = self.subs.slides(&pos, self.node_sizes, across, bow);
+        let flows = self.subs.flows();
         let geo = Geo {
             id_to_u32: self.id_to_u32,
             node_sizes: self.node_sizes,
@@ -108,6 +109,7 @@ impl Ctx<'_> {
             slides: &slides,
             loops: self.loops,
             across,
+            flows: &flows,
         };
         let mut paths = route_edges(d, &geo, &routes, self.font_size, &[]);
         // Titles move clear of the edges; where one cannot, the edges go

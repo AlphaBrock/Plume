@@ -125,6 +125,32 @@ fn a_transposed_cluster_runs_across_and_crossing_edges_reach_its_nodes() {
 }
 
 #[test]
+fn a_mirrored_cluster_runs_back_and_its_own_clusters_turn_with_it() {
+    // 1 → {{2 → 3} → 4} → 5, the outer cluster running bottom to top; the
+    // inner one each way. Titles sit above the frames throughout.
+    for (transpose, mirror) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut outer = cl(None, &[4], false);
+        outer.mirror = true;
+        let mut inner = cl(Some(0), &[2, 3], transpose);
+        inner.mirror = mirror;
+        let g = graph(5, &[(1, 2), (2, 3), (3, 4), (4, 5)], vec![outer, inner]);
+        let l = layout_with(&g, &LayoutConfig::default()).unwrap();
+        check(&g, &l);
+        let p = |v: NodeId| l.node_pos[&v];
+        let f = l.cluster_box[1].unwrap();
+        assert!(p(4).1 < f[1], "4 above the inner frame");
+        let (d, side) = if transpose {
+            (p(3).0 - p(2).0, p(3).1 - p(2).1)
+        } else {
+            (p(3).1 - p(2).1, p(3).0 - p(2).0)
+        };
+        assert!(side.abs() < 1e-6 && (d < 0.0) == mirror, "{transpose} {mirror}: {d} {side}");
+        let top = p(2).1.min(p(3).1) - 10.0;
+        assert!((top - f[1] - 20.0).abs() < 1e-6, "{transpose} {mirror}: title room {}", top - f[1]);
+    }
+}
+
+#[test]
 fn entry_point_lies_on_the_box() {
     let b = [0.0, 0.0, 10.0, 10.0];
     assert_eq!(entry((5.0, -10.0), (5.0, 5.0), b), (5.0, 0.0));

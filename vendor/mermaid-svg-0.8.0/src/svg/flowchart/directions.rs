@@ -1,5 +1,4 @@
-//! Per-subgraph local-`direction` transposition: nesting-depth ordering plus
-//! the transpose-in-place pass itself.
+//! Which way each edge flows, by the subgraph holding it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -49,9 +48,12 @@ pub(super) fn subgraph_depths(
     depths
 }
 
-/// Every subgraph with its own `direction`, innermost first: its recursive
-/// member ids and whether its flow runs horizontally.
-pub(super) fn local_axes(d: &FlowchartDiagram) -> Vec<(HashSet<&str>, bool)> {
+/// Every subgraph, innermost first: its recursive member ids and whether its
+/// flow runs horizontally (`flows`: which way, by subgraph).
+pub(super) fn local_axes<'d>(
+    d: &'d FlowchartDiagram,
+    flows: &[FlowDirection],
+) -> Vec<(HashSet<&'d str>, bool)> {
     let sub_idx_by_id: HashMap<&str, usize> = d
         .subgraphs
         .iter()
@@ -63,17 +65,16 @@ pub(super) fn local_axes(d: &FlowchartDiagram) -> Vec<(HashSet<&str>, bool)> {
     order.sort_by(|&a, &b| depths[b].cmp(&depths[a]));
     order
         .into_iter()
-        .filter_map(|i| {
+        .map(|i| {
             let sub = &d.subgraphs[i];
-            let local = sub.direction?;
             let mut ids: Vec<&str> = Vec::new();
             collect_node_ids(sub, &d.subgraphs, &sub_idx_by_id, &mut ids);
-            Some((ids.into_iter().collect(), is_horizontal(local)))
+            (ids.into_iter().collect(), is_horizontal(flows[i]))
         })
         .collect()
 }
 
-/// Whether the edge `from → to` flows horizontally: the `direction` of the
+/// Whether the edge `from → to` flows horizontally: the way of the
 /// innermost subgraph holding both ends, else the diagram's.
 pub(super) fn edge_horizontal(
     axes: &[(HashSet<&str>, bool)],

@@ -1,5 +1,5 @@
 //! Putting laid-out blocks into place (#397): each block's inner layout
-//! moves into its node, and an edge crossing into a transposed block is
+//! moves into its node, and an edge crossing into a turned block is
 //! stitched on to its node inside.
 
 use super::{Placed, Pt, Tree};
@@ -17,6 +17,13 @@ pub(super) fn mirror_x(l: &mut Layout) {
     for b in l.cluster_box.iter_mut().flatten() {
         *b = [-b[2], b[1], -b[0], b[3]];
     }
+}
+
+/// Mirror a layout top to bottom.
+pub(super) fn mirror_y(l: &mut Layout) {
+    swap_axes(l);
+    mirror_x(l);
+    swap_axes(l);
 }
 
 pub(super) fn swap_axes(l: &mut Layout) {

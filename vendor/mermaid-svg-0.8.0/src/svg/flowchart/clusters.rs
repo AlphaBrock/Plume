@@ -101,8 +101,8 @@ impl<'d> Subgraphs<'d> {
     }
 
     /// One layout cluster per subgraph, in order: padding in layout space
-    /// (title band at the top of the screen) and the flow axis swapped where
-    /// a local direction crosses the diagram's.
+    /// (title band at the top of the screen) and the flow turned where
+    /// a subgraph runs another way than the diagram ([`Self::flows`]).
     pub(super) fn clusters(&self) -> Vec<Cluster> {
         let dir = self.d.direction;
         let (p, t) = (SUBGRAPH_PAD, SUBGRAPH_PAD + TITLE_H);
@@ -111,6 +111,7 @@ impl<'d> Subgraphs<'d> {
             FlowDirection::BottomTop => [p, t, p, p],
             FlowDirection::LeftRight | FlowDirection::RightLeft => [p, p, t, p],
         };
+        let flows = self.flows();
         self.d
             .subgraphs
             .iter()
@@ -119,17 +120,21 @@ impl<'d> Subgraphs<'d> {
                 let label = if s.label.is_empty() { &s.id } else { &s.label };
                 // The title (13px) fits across the frame.
                 let title = text_width(label, CHAR_W, 13.0) + 2.0 * SUBGRAPH_PAD;
+                let transpose = horizontal(flows[i]) != horizontal(dir);
                 Cluster {
                     parent: self.parent[i],
                     nodes: self.direct[i].clone(),
                     pad,
-                    transpose: s
-                        .direction
-                        .is_some_and(|l| horizontal(l) != horizontal(dir)),
-                    mirror: matches!(
-                        s.direction,
-                        Some(FlowDirection::RightLeft | FlowDirection::BottomTop)
-                    ),
+                    transpose,
+                    // The layout's own flow runs the diagram's way.
+                    mirror: if transpose {
+                        matches!(
+                            flows[i],
+                            FlowDirection::RightLeft | FlowDirection::BottomTop
+                        )
+                    } else {
+                        flows[i] != dir
+                    },
                     min: if horizontal(dir) {
                         (0.0, title)
                     } else {
@@ -140,6 +145,48 @@ impl<'d> Subgraphs<'d> {
                 }
             })
             .collect()
+    }
+
+    /// Which way each subgraph's flow runs: its own `direction`,
+    /// else the diagram's. One with a link from inside it to the outside
+    /// follows the subgraph around it instead, its own `direction` ignored,
+    /// as upstream does.
+    pub(super) fn flows(&self) -> Vec<FlowDirection> {
+        let global = self.d.direction;
+        (0..self.d.subgraphs.len())
+            .map(|i| {
+                let mut at = i;
+                for _ in 0..=self.parent.len() {
+                    if !self.linked_out(at) {
+                        return self.d.subgraphs[at].direction.unwrap_or(global);
+                    }
+                    match self.parent[at] {
+                        Some(p) => at = p,
+                        None => break,
+                    }
+                }
+                global
+            })
+            .collect()
+    }
+
+    /// Whether an edge runs between something inside subgraph `s` and
+    /// something outside it. The frame of `s` itself is not inside it: a link
+    /// to the subgraph as a whole does not count.
+    fn linked_out(&self, s: usize) -> bool {
+        let inside = |id: &str| match self.node(id) {
+            Some(u) => (0..self.direct.len())
+                .find(|&k| self.direct[k].contains(&u))
+                .is_some_and(|k| self.within(k, s)),
+            None => self
+                .index
+                .get(id)
+                .is_some_and(|&k| k != s && self.within(k, s)),
+        };
+        self.d
+            .edges
+            .iter()
+            .any(|e| inside(&e.from) != inside(&e.to))
     }
 
     /// Every loop from a subgraph back to itself: per edge, its `(far,

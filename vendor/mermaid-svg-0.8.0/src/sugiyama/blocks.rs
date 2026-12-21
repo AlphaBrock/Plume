@@ -1,8 +1,8 @@
 //! Clusters laid out on their own (#397), as Mermaid does: a cluster no edge
-//! crosses — or one whose local direction runs across the diagram's — is laid
+//! crosses — or one whose local direction differs from the diagram's — is laid
 //! out by itself (its own clusters recursively), then placed as one node the
 //! size of its frame. Every other cluster takes part in the compound layout
-//! (`nest`). An edge crossing into a transposed cluster is routed to its block
+//! (`nest`). An edge crossing into a turned cluster is routed to its block
 //! and then on to its node.
 
 use std::collections::{HashMap, HashSet};
@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use super::{Cluster, Graph, Layout, LayoutConfig, LayoutError, NodeId};
 
 pub(crate) use place::entry;
-use place::{expand, mirror_x, swap_axes};
+use place::{expand, mirror_x, mirror_y, swap_axes};
 
 mod place;
 
@@ -179,7 +179,7 @@ pub(crate) fn layout(g: &Graph, cfg: &LayoutConfig) -> Result<Layout, LayoutErro
 
 /// Per cluster of `g`, whether it is laid out on its own (at whatever
 /// depth): it holds nodes, and no edge crosses its frame or its local
-/// direction runs across the diagram's.
+/// direction differs from the diagram's.
 pub(crate) fn laid_apart(g: &Graph) -> Vec<bool> {
     blocks_of(g, &Tree::new(g))
 }
@@ -193,7 +193,7 @@ fn blocks_of(g: &Graph, t: &Tree) -> Vec<bool> {
     (0..g.clusters.len())
         .map(|c| {
             let has_nodes = g.nodes.iter().any(|&id| t.inside(id, c));
-            has_nodes && (g.clusters[c].transpose || !crossed(c))
+            has_nodes && (g.clusters[c].transpose || g.clusters[c].mirror || !crossed(c))
         })
         .collect()
 }
@@ -241,7 +241,7 @@ impl Placed {
         id: NodeId,
         cfg: &LayoutConfig,
     ) -> Result<Self, LayoutError> {
-        let flip = g.clusters[b].transpose;
+        let (flip, back) = (g.clusters[b].transpose, g.clusters[b].mirror);
         let sw = |p: Pt| if flip { (p.1, p.0) } else { p };
         let mut sub = Graph::default();
         for &v in g.nodes.iter().filter(|&&v| t.inside(v, b)) {
@@ -274,7 +274,13 @@ impl Placed {
             .iter()
             .map(|&c| {
                 let cl = &g.clusters[c];
+                // Its padding and direction as seen from inside the block.
                 let p = cl.pad;
+                let mut pad = if flip { [p[2], p[3], p[0], p[1]] } else { p };
+                if back {
+                    pad.swap(0, 1);
+                }
+                let along = cl.transpose == flip;
                 Cluster {
                     parent: t.parent[c].and_then(|p| index.get(&p).copied()),
                     nodes: cl
@@ -283,10 +289,10 @@ impl Placed {
                         .copied()
                         .filter(|v| t.of.get(v) == Some(&c))
                         .collect(),
-                    pad: if flip { [p[2], p[3], p[0], p[1]] } else { p },
-                    transpose: cl.transpose != flip,
+                    pad,
+                    transpose: !along,
                     min: sw(cl.min),
-                    mirror: cl.mirror,
+                    mirror: if along { cl.mirror != back } else { cl.mirror },
                     lean: if flip { None } else { cl.lean },
                     margin: cl.margin,
                 }
@@ -295,9 +301,11 @@ impl Placed {
         let mut inner = layout(&sub, cfg)?;
         if flip {
             swap_axes(&mut inner);
-            if g.clusters[b].mirror {
-                mirror_x(&mut inner);
-            }
+        }
+        match (flip, back) {
+            (true, true) => mirror_x(&mut inner),
+            (false, true) => mirror_y(&mut inner),
+            _ => {}
         }
         let mut lo = (f64::INFINITY, f64::INFINITY);
         let mut hi = (f64::NEG_INFINITY, f64::NEG_INFINITY);

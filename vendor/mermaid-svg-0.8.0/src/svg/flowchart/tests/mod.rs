@@ -371,3 +371,74 @@ fn empty_flowchart_still_valid_svg() {
     let svg = render(&FlowchartDiagram::default(), &Theme::default());
     assert!(svg.starts_with("<svg"));
 }
+
+/// Whether `a -> b` was laid out left to right (else top to bottom).
+fn runs_right(svg: &str, a: &str, b: &str) -> bool {
+    let ((ax, ay), (bx, by)) = (label_center(svg, a), label_center(svg, b));
+    let (level, upright) = ((ay - by).abs() < 1.0, (ax - bx).abs() < 1.0);
+    assert!(level != upright, "{a} ({ax}, {ay}), {b} ({bx}, {by})");
+    assert!(if level { bx > ax } else { by > ay }, "{a} before {b}");
+    level
+}
+
+#[test]
+fn a_link_out_of_a_subgraph_cancels_its_direction() {
+    // The example in Mermaid's docs: linked as a whole, a subgraph keeps its
+    // direction; linked by a node inside, it follows the diagram.
+    let one = "subgraph S1\ndirection TB\nA1 --> B1\nend\n";
+    let two = "subgraph S2\ndirection TB\nA2 --> B2\nend\n";
+    let src = format!("flowchart LR\n{one}{two}Out --> S1\nOut ---> A2\n");
+    let svg = render(&parse_flow(&src), &Theme::default());
+    assert!(!runs_right(&svg, "A1", "B1"));
+    assert!(runs_right(&svg, "A2", "B2"));
+    // Out of it, and invisibly, counts as well.
+    for link in ["B1 --> Out", "Out ~~~ A1"] {
+        let src = format!("flowchart LR\n{one}{link}\n");
+        let svg = render(&parse_flow(&src), &Theme::default());
+        assert!(runs_right(&svg, "A1", "B1"), "{link}");
+    }
+}
+
+#[test]
+fn a_nested_subgraph_linked_out_follows_the_one_around_it() {
+    let nested = |link: &str| {
+        let src = format!(
+            "flowchart TD\nsubgraph Outer\ndirection LR\nsubgraph Inner\ndirection TB\n\
+             A --> B\nend\n{link}\nend\nIn --> Outer\n"
+        );
+        render(&parse_flow(&src), &Theme::default())
+    };
+    let kept = nested("Inner --> C");
+    assert!(!runs_right(&kept, "A", "B"));
+    let cancelled = nested("B --> C");
+    assert!(runs_right(&cancelled, "A", "B") && runs_right(&cancelled, "B", "C"));
+}
+
+#[test]
+fn a_subgraph_runs_any_way_inside_any_diagram() {
+    let way = |svg: &str, a: &str, b: &str| {
+        let ((ax, ay), (bx, by)) = (label_center(svg, a), label_center(svg, b));
+        let (dx, dy) = (bx - ax, by - ay);
+        assert!(dx.abs() < 1.0 || dy.abs() < 1.0, "{a} {b}: {dx} {dy}");
+        match (dx.abs() < 1.0, dx > 0.0, dy > 0.0) {
+            (true, _, true) => "TB",
+            (true, _, false) => "BT",
+            (false, true, _) => "LR",
+            (false, false, _) => "RL",
+        }
+    };
+    for global in ["TB", "BT", "LR", "RL"] {
+        for local in ["TB", "BT", "LR", "RL"] {
+            let src = format!(
+                "flowchart {global}\nsubgraph S\ndirection {local}\nA -->|go| B --> C\nend\n\
+                 In --> S\nS --> Out\nIn --> Side\nsubgraph T\ndirection {local}\nX --> Y\nend\nSide --> X\n"
+            );
+            let svg = render(&parse_flow(&src), &Theme::default());
+            assert_eq!(way(&svg, "A", "B"), local, "in {global}");
+            assert_eq!(way(&svg, "B", "C"), local, "in {global}");
+            // Linked by a node inside: the diagram's way.
+            assert_eq!(way(&svg, "X", "Y"), global, "{local} cancelled");
+            assert!(!has_negative_coordinate(&svg));
+        }
+    }
+}
