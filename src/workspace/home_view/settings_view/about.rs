@@ -498,9 +498,9 @@ impl MarkdownWorkspace {
                         guard.commit();
                         Ok(())
                     } else {
-                        // 超时回滚前先结束卡住的新进程，避免可执行文件句柄占用阻止替换
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        // 超时回滚前先结束卡住的新进程，避免可执行文件句柄占用阻止替换；
+                        // 进程迟迟不退出也继续回滚，`rollback` 会把仍被占用的新 exe 改名挪走
+                        platform::kill_with_grace(&mut child);
                         guard.rollback();
                         let _ = std::fs::remove_file(&snap_path);
                         Err("updated process did not acknowledge readiness; rolled back safely".into())

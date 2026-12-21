@@ -276,13 +276,23 @@ fn run_with_timeout(
     mut cmd: Command,
     timeout: Duration,
 ) -> std::io::Result<(std::process::ExitStatus, String)> {
+    collect_with_timeout(spawn_piped(&mut cmd)?, timeout)
+}
+
+fn spawn_piped(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     use std::process::Stdio;
-    use std::sync::mpsc;
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+}
+
+/// `run_with_timeout` 启动之后的部分，`timeout` 从子进程已经创建好算起。
+fn collect_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<(std::process::ExitStatus, String)> {
+    use std::sync::mpsc;
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
@@ -302,8 +312,8 @@ fn run_with_timeout(
             break status;
         }
         if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            // 子进程没能退出时，两个读线程会留到管道关闭为止，不影响这里返回
+            crate::platform::kill_with_grace(&mut child);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
@@ -522,22 +532,69 @@ pub fn resolve_copy_target_dir(
 mod tests {
     use super::*;
 
+    /// 设了这个环境变量时，`hung_child_helper` 才真的挂住
+    #[cfg(windows)]
+    const HUNG_CHILD_ENV: &str = "PLUME_TEST_HUNG_CHILD";
+    /// 挂住的子进程活多久：远大于 `HUNG_LIMIT`，断言才能区分「被结束」和「自己退出」
+    #[cfg(windows)]
+    const HUNG_CHILD_LIFETIME: Duration = Duration::from_secs(300);
+    /// 从子进程创建好到返回超时的上限，正常约 1～2 秒
+    #[cfg(windows)]
+    const HUNG_LIMIT: Duration = Duration::from_secs(10);
+
+    /// 不是测试：由下面的用例以子进程方式运行，扮演不退出的 PicGo。
+    /// 不用 powershell：高负载下它曾在 800 毫秒内自己退出（原因未明），也曾被结束后迟迟不消失。
+    #[cfg(windows)]
+    #[test]
+    fn hung_child_helper() {
+        if std::env::var_os(HUNG_CHILD_ENV).is_some() {
+            std::thread::sleep(HUNG_CHILD_LIFETIME);
+        }
+    }
+
+    #[cfg(windows)]
+    fn hung_command() -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "media::picgo::tests::hung_child_helper"])
+            .env(HUNG_CHILD_ENV, "1");
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn assert_times_out_promptly(mut cmd: Command) {
+        // 创建进程不计时：电脑同时在编译时，系统创建一个进程就可能要十几秒
+        let child = spawn_piped(&mut cmd).unwrap();
+        let started = std::time::Instant::now();
+        let err = collect_with_timeout(child, Duration::from_millis(800)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < HUNG_LIMIT, "{:?}", started.elapsed());
+    }
+
     #[cfg(windows)]
     #[test]
     fn cli_runner_collects_output_and_kills_hung_processes() {
         let mut quick = Command::new("cmd");
         quick.args(["/C", "echo [PicGo SUCCESS]: && echo https://img.example/a.png"]);
-        let (status, out) = run_with_timeout(quick, Duration::from_secs(20)).unwrap();
+        // 上限只为防止测试卡死；满载时光启动 cmd 就可能超过 20 秒
+        let (status, out) = run_with_timeout(quick, Duration::from_secs(300)).unwrap();
         assert!(status.success());
         assert_eq!(parse_picgo_cli_output(&out), ["https://img.example/a.png"]);
 
         // 模拟 PicGo 拉起图形界面后不退出：到点结束进程并报超时，而不是一直等下去
-        let mut hung = Command::new("powershell");
-        hung.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
-        let started = std::time::Instant::now();
-        let err = run_with_timeout(hung, Duration::from_millis(800)).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert_times_out_promptly(hung_command());
+    }
+
+    /// `kill()` 成功但进程迟迟不退出时也要按时返回。
+    /// 用「被调试但没人处理调试事件」造出这种进程：结束后退出码已写入，句柄却不触发；
+    /// 调试对象随测试进程关闭，子进程那时才真正消失。
+    #[cfg(windows)]
+    #[test]
+    fn cli_runner_returns_even_if_killed_process_never_exits() {
+        use std::os::windows::process::CommandExt as _;
+        const DEBUG_ONLY_THIS_PROCESS: u32 = 0x0000_0002;
+        let mut stuck = hung_command();
+        stuck.creation_flags(DEBUG_ONLY_THIS_PROCESS);
+        assert_times_out_promptly(stuck);
     }
 
     #[test]
