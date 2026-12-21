@@ -354,6 +354,13 @@ function loadMedia(src, key, dark, isAudio, clipMask, reduceMotion, seq) {
     // 远程慢速流 1.5s 兜底显形，避免用户误以为无响应
     fallbackTimer = setTimeout(() => signalReady(true), 1500);
   } else {
+    if (key) {
+      err.textContent = isAudio
+        ? '找不到本地音频文件，请检查路径是否存在'
+        : '找不到本地视频文件，请检查路径是否存在';
+      err.style.display = 'block';
+      mount.classList.remove('entering');
+    }
     signalReady(true);
   }
 }
@@ -478,20 +485,8 @@ fn navigate_player(player: &mut ActivePlayer, desired: &DesiredVideo, page_ready
             percent_encode_component(fname)
         )
     } else {
-        // 本地视频路径解析失败时停止旧视频播放并清空键，避免旧视频画面残留到新卡片上
-        unsafe {
-            let _ = player.web.ExecuteScript(
-                &HSTRING::from("if(window.__plumeClear){window.__plumeClear();}"),
-                &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))),
-            );
-        }
-        player.current_key = desired.key.clone();
-        player.current_audio = desired.layout.audio_only;
-        player.current_dark = desired.layout.dark;
-        player.current_clip_edges = desired.layout.clip_edges;
-        player.current_reduce_motion = desired.layout.reduce_motion;
-        player.current_seq = seq;
-        return;
+        // 本地视频路径解析失败时传空源：前端清空旧画面、显示错误提示并回传 frame_ready，避免加载状态永久卡死
+        String::new()
     };
 
     if page_ready {
@@ -975,10 +970,6 @@ async fn init_player(parent_hwnd: HWND, cx: &mut AsyncApp) -> Result<(), String>
                                     return Ok(());
                                 }
                                 let key = desired.key.clone();
-                                let local = resolve_local_image_path(
-                                    &normalize_uri(&desired.raw_src),
-                                    desired.base_dir.as_deref(),
-                                );
                                 if let Ok(mut map) = meta_store().lock() {
                                     let (existing_poster, old_dur, old_w, old_h) = match map.get(&key) {
                                         Some(MetaEntry::Ready(m)) => (m.poster.clone(), m.duration_secs, m.width, m.height),
@@ -992,20 +983,31 @@ async fn init_player(parent_hwnd: HWND, cx: &mut AsyncApp) -> Result<(), String>
                                     };
                                     map.insert(key.clone(), MetaEntry::Ready(Arc::new(meta)));
                                 }
-                                if let Some((json_path, _)) = disk_cache_paths(
-                                    &key,
-                                    local.as_deref().map_or(0, file_mtime_tag),
-                                ) {
-                                    let disk = DiskVideoMeta {
-                                        duration_secs: duration,
-                                        width,
-                                        height,
-                                    };
-                                    if let Ok(s) = serde_json::to_string(&disk) {
-                                        let _ = std::fs::write(json_path, s);
-                                    }
-                                }
                                 image_cache::notify_ui_refresh();
+                                // 磁盘路径解析、mtime 查询与元数据落盘移到后台线程，避免阻塞 WebView2 COM/UI 线程
+                                let raw_src = desired.raw_src;
+                                let base_dir = desired.base_dir;
+                                let _ = std::thread::Builder::new()
+                                    .name("plume-video-meta-save".into())
+                                    .spawn(move || {
+                                        let local = resolve_local_image_path(
+                                            &normalize_uri(&raw_src),
+                                            base_dir.as_deref(),
+                                        );
+                                        if let Some((json_path, _)) = disk_cache_paths(
+                                            &key,
+                                            local.as_deref().map_or(0, file_mtime_tag),
+                                        ) {
+                                            let disk = DiskVideoMeta {
+                                                duration_secs: duration,
+                                                width,
+                                                height,
+                                            };
+                                            if let Ok(s) = serde_json::to_string(&disk) {
+                                                let _ = std::fs::write(json_path, s);
+                                            }
+                                        }
+                                    });
                             }
                         }
                     }

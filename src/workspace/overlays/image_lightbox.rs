@@ -525,12 +525,13 @@ impl ImageLightboxView {
                     Ok::<_, String>((vector.overview()?, vector))
                 })
                 .await;
-            let gone = weak
-                .update(cx, |this, cx| {
-                    if this.load_gen != load_seq {
-                        return Some(res);
-                    }
-                    this.loading_full = false;
+            let mut pending = Some(res);
+            let _ = weak.update(cx, |this, cx| {
+                if this.load_gen != load_seq {
+                    return;
+                }
+                this.loading_full = false;
+                if let Some(res) = pending.take() {
                     match res {
                         Ok((img, vector)) => {
                             this.vector = Some(Arc::new(vector));
@@ -539,12 +540,11 @@ impl ImageLightboxView {
                         }
                         Err(err) => this.load_error = Some(err),
                     }
-                    cx.notify();
-                    None
-                })
-                .unwrap_or(None);
+                }
+                cx.notify();
+            });
             // 查看器已经关了或换了图：这张没人要，交还纹理
-            if let Some(Ok((img, _))) = gone {
+            if let Some(Ok((img, _))) = pending {
                 image_cache::queue_drop_image(img.render_image.clone());
             }
         })

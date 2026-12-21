@@ -58,11 +58,17 @@ impl VectorView {
     /// 垫底的全图。逻辑尺寸是图本来的大小，超出限制时只是糊一点。
     pub fn overview(&self) -> Result<CachedImage, String> {
         let (w, h) = self.size;
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return Err("invalid image size".to_string());
+        }
         let scale = OVERVIEW_SCALE
             .min(OVERVIEW_MAX_SIDE / w.max(h))
-            .min((OVERVIEW_MAX_BYTES / 4.0 / (w * h)).sqrt())
-            .max(0.01);
-        let (width, height) = (((w * scale).ceil() as u32).max(1), ((h * scale).ceil() as u32).max(1));
+            .min((OVERVIEW_MAX_BYTES / 4.0 / (w * h)).sqrt());
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err("invalid image size".to_string());
+        }
+        let width = ((w * scale).ceil() as u32).clamp(1, REGION_MAX_SIDE);
+        let height = ((h * scale).ceil() as u32).clamp(1, REGION_MAX_SIDE);
         Ok(CachedImage {
             render_image: self.region((0.0, 0.0), scale, width, height)?,
             width,
@@ -134,5 +140,18 @@ mod tests {
             assert_eq!(whole[start..start + 160 * 4], piece[y * 160 * 4..(y + 1) * 160 * 4], "row {y}");
         }
         assert!(matches!(VectorView::board("{}", false), Err(WbError::InvalidData | WbError::EmptyCanvas)));
+    }
+
+    #[test]
+    fn huge_svg_overview_stays_within_memory_budget_without_cropping() {
+        let huge = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000000" height="1000000"><rect x="0" y="0" width="1000000" height="1000000" fill="blue"/></svg>"#;
+        let view = VectorView::svg(huge.as_bytes(), false).unwrap();
+        let img = view.overview().unwrap();
+        assert!(img.width <= OVERVIEW_MAX_SIDE as u32 + 1, "width={} exceeded cap", img.width);
+        assert!(img.height <= OVERVIEW_MAX_SIDE as u32 + 1, "height={} exceeded cap", img.height);
+        let bytes = img.width as u64 * img.height as u64 * 4;
+        assert!(bytes <= (OVERVIEW_MAX_BYTES as u64) + 64 * 1024, "overview memory spike: {bytes} bytes");
+        assert!((img.logical_width - 1_000_000.0).abs() < 2_000.0);
+        assert!((img.logical_height - 1_000_000.0).abs() < 2_000.0);
     }
 }
