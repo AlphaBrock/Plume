@@ -342,32 +342,6 @@ pub(crate) mod wv2 {
         }
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn failed_print_keeps_the_previous_pdf() {
-            let dir = std::env::temp_dir().join(format!("plume-pdf-partial-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let output = dir.join("报告.pdf");
-            std::fs::write(&output, "old").unwrap();
-            // 打印中途失败：临时文件清掉，原来的还在
-            let partial = PartialPdf::beside(&output);
-            std::fs::write(&partial.0, "half").unwrap();
-            drop(partial);
-            assert_eq!(std::fs::read(&output).unwrap(), b"old");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-            // 打印成功：换成新的
-            let partial = PartialPdf::beside(&output);
-            std::fs::write(&partial.0, "new").unwrap();
-            partial.finish(&[], &output).unwrap();
-            assert_eq!(std::fs::read(&output).unwrap(), b"new");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-            std::fs::remove_dir_all(&dir).unwrap();
-        }
-    }
-
     pub(super) async fn export_pdf(
         html: String,
         headings: Vec<super::ExportHeading>,
@@ -482,6 +456,32 @@ pub(crate) mod wv2 {
                 .map_err(|e| PdfError::Failed(e.to_string())),
             Some(_) => Err(PdfError::Failed("PrintToPdf failed".into())),
             None => Err(PdfError::Timeout),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn failed_print_keeps_the_previous_pdf() {
+            let dir = std::env::temp_dir().join(format!("plume-pdf-partial-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let output = dir.join("报告.pdf");
+            std::fs::write(&output, "old").unwrap();
+            // 打印中途失败：临时文件清掉，原来的还在
+            let partial = PartialPdf::beside(&output);
+            std::fs::write(&partial.0, "half").unwrap();
+            drop(partial);
+            assert_eq!(std::fs::read(&output).unwrap(), b"old");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            // 打印成功：换成新的
+            let partial = PartialPdf::beside(&output);
+            std::fs::write(&partial.0, "new").unwrap();
+            partial.finish(&[], &output).unwrap();
+            assert_eq!(std::fs::read(&output).unwrap(), b"new");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 }

@@ -53,18 +53,6 @@ fn pipe_name_for(user: &str) -> String {
     name
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn users_do_not_share_a_pipe() {
-        assert_eq!(pipe_name_for("Jack"), r"\\.\pipe\Plume.SingleInstance.Jack");
-        assert_ne!(pipe_name_for("张三"), pipe_name_for("李四"));
-        assert!(pipe_name_for("张 三").is_ascii());
-    }
-}
-
 /// 尝试将待打开路径（可为空，仅唤醒窗口）发送给正在运行的 Plume 实例。
 /// 返回 `true` 表示已有实例接收成功，调用方可以直接退出。
 pub fn try_forward_to_existing(paths: &[PathBuf]) -> bool {
@@ -175,4 +163,16 @@ pub fn spawn_listener() -> mpsc::UnboundedReceiver<Vec<PathBuf>> {
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn users_do_not_share_a_pipe() {
+        assert_eq!(pipe_name_for("Jack"), r"\\.\pipe\Plume.SingleInstance.Jack");
+        assert_ne!(pipe_name_for("张三"), pipe_name_for("李四"));
+        assert!(pipe_name_for("张 三").is_ascii());
+    }
 }

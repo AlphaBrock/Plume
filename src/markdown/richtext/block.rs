@@ -749,11 +749,12 @@ impl RichBlock {
         }
     }
 
+    #[cfg(test)]
     pub fn searchable_text(&self) -> String {
         self.text_by(RichText::plain_text)
     }
 
-    /// 同 [`Self::searchable_text`]，但不把中间结果留在块里：只算一次的全文统计用，免得整篇的解析结果常驻内存
+    /// 块里的纯文字。不把中间结果留在块里：只算一次的全文统计用，免得整篇的解析结果常驻内存
     pub(super) fn searchable_text_once(&self) -> String {
         self.text_by(RichText::plain_text_once)
     }

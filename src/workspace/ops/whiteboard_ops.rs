@@ -1417,6 +1417,7 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn save_local_excalidraw_svg(
         &mut self,
         target: WhiteboardTarget,
