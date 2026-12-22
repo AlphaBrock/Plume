@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    App, AsyncWindowContext, Context, IntoElement, ParentElement, PathPromptOptions, PromptButton, PromptLevel,
-    Styled, Window, div, px,
+    App, Context, IntoElement, ParentElement, PathPromptOptions, Styled, Window, div, px,
 };
 use gpui_kit::component::{ActiveTheme, WindowExt};
 use gpui_kit::component::notification::{Notification, NotificationType};
@@ -20,6 +19,7 @@ use crate::{Shell, platform};
 use crate::storage::{self, fileio};
 use crate::storage::sidebar::{self, FileEntry, TreeNode, scan_tree_nodes, tree_nodes_to_items};
 use crate::ui::motion;
+use crate::ui::overwrite::may_write_to;
 use crate::workspace::{MarkdownWorkspace, PendingDocOpen, content_hash, recovered_doc};
 use crate::workspace::tabs::{self, PendingClose};
 use crate::workspace::types::{
@@ -34,25 +34,6 @@ static LARGE_PARSE_GATE: futures::lock::Mutex<()> = futures::lock::Mutex::new(()
 
 struct PdfExportProgressNotice;
 struct DocxExportProgressNotice;
-
-/// 系统的保存对话框只问过用户输入的那个名字；补上扩展名后指到别的已有文件时，覆盖前再问一次。
-async fn may_write_to(path: &Path, asked: &Path, cx: &mut AsyncWindowContext) -> bool {
-    if path == asked || !path.exists() {
-        return true;
-    }
-    let Ok(locale) = cx.update(|_, cx| MarkdownWorkspace::locale(cx)) else {
-        return false;
-    };
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let answer = cx.prompt(
-        PromptLevel::Warning,
-        &locale.format("overwrite_title", "name", &name),
-        None,
-        // 第一个是默认按钮：误按回车不该覆盖
-        &[PromptButton::cancel(locale.text("cancel")), PromptButton::new(locale.text("overwrite_ok"))],
-    );
-    answer.await == Ok(1)
-}
 
 /// 有图片没放进导出文件时说一声，不让用户发出去才发现缺图
 fn notify_skipped_images(count: usize, window: &mut Window, cx: &mut App) {

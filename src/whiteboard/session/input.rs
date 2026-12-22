@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 
 use crate::Shell;
+use crate::ui::overwrite::may_write_to;
 use crate::whiteboard::WbError;
 use crate::whiteboard::codec::{export, file, svg_embed};
 use crate::whiteboard::core::model::{Element, Kind, Picture, Style, Vec2, vec2};
@@ -631,6 +632,10 @@ impl WhiteboardSession {
             let Ok(Ok(Some(raw_path))) = dialog.await else {
                 return;
             };
+            let path = export::with_extension(&raw_path, ext);
+            if !may_write_to(&path, &raw_path, cx).await {
+                return;
+            }
             let res: Result<(), WbError> = cx
                 .background_spawn(async move {
                     match ext {
@@ -639,23 +644,18 @@ impl WhiteboardSession {
                             let mut renderer = Renderer::default();
                             let pixmap = crate::whiteboard::render::export(&mut renderer, &refs, scale, background)
                                 .ok_or(WbError::EmptyCanvas)?;
-                            export::write_png(&raw_path, &pixmap).map_err(WbError::Io)
+                            export::write_png(&path, &pixmap).map_err(WbError::Io)
                         }
                         "excalidraw.svg" => {
                             let outline = platform::is_hand_font_installed();
                             let svg_str = svg_embed::export_excalidraw_svg_with_extras(&elements, &extras, measure, background, outline)
                                 .ok_or(WbError::EmptyCanvas)?;
-                            let path = if raw_path.to_string_lossy().to_ascii_lowercase().ends_with(".svg") {
-                                raw_path
-                            } else {
-                                export::with_extension(&raw_path, "excalidraw.svg")
-                            };
                             crate::storage::fileio::write_atomic(&path, svg_str.as_bytes())?;
                             Ok(())
                         }
                         _ => {
                             let json = file::save_with_extras(&elements, &extras, measure);
-                            crate::storage::fileio::write_atomic(&export::with_extension(&raw_path, "excalidraw"), json.as_bytes())?;
+                            crate::storage::fileio::write_atomic(&path, json.as_bytes())?;
                             Ok(())
                         }
                     }

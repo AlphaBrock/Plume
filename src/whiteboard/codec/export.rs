@@ -16,11 +16,10 @@ pub fn encode_png(pixmap: &Pixmap) -> ImageResult<Vec<u8>> {
     Ok(bytes)
 }
 
-/// 保存框允许任意文件名，扩展名不对时补上。
+/// 保存框允许任意文件名，扩展名不对时补上。`excalidraw.svg` 这样的双扩展名，以 `.svg` 结尾就算对。
 pub fn with_extension(path: &Path, extension: &str) -> PathBuf {
-    let matches = path
-        .extension()
-        .is_some_and(|current| current.eq_ignore_ascii_case(extension));
+    let last = extension.rsplit('.').next().unwrap_or(extension);
+    let matches = path.extension().is_some_and(|current| current.eq_ignore_ascii_case(last));
     if matches {
         return path.to_path_buf();
     }
@@ -32,7 +31,7 @@ pub fn with_extension(path: &Path, extension: &str) -> PathBuf {
 
 pub fn write_png(path: &Path, pixmap: &Pixmap) -> Result<(), String> {
     let bytes = encode_png(pixmap).map_err(|error| error.to_string())?;
-    crate::storage::fileio::write_atomic(&with_extension(path, "png"), &bytes).map_err(|error| error.to_string())
+    crate::storage::fileio::write_atomic(path, &bytes).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -44,6 +43,8 @@ mod tests {
         assert_eq!(with_extension(Path::new("a/board"), "png"), PathBuf::from("a/board.png"));
         assert_eq!(with_extension(Path::new("a/board.PNG"), "png"), PathBuf::from("a/board.PNG"));
         assert_eq!(with_extension(Path::new("a/v1.2"), "excalidraw"), PathBuf::from("a/v1.2.excalidraw"));
+        assert_eq!(with_extension(Path::new("a/v1.2"), "excalidraw.svg"), PathBuf::from("a/v1.2.excalidraw.svg"));
+        assert_eq!(with_extension(Path::new("a/b.SVG"), "excalidraw.svg"), PathBuf::from("a/b.SVG"));
     }
 
     #[test]
