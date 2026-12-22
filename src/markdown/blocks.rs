@@ -419,6 +419,23 @@ pub fn block_structure_options() -> ParseOptions {
     opts
 }
 
+/// 引用最多认这么多层。解析和释放语法树都是逐层递归的，几百层就会把栈用光、整个程序退出
+const MAX_QUOTE_DEPTH: usize = 100;
+
+/// 有哪一行的引用套得太深，整篇就不按引用解析（`>` 当普通文字显示，原文不变）。正常文档不会走到这里
+pub(crate) fn limit_quote_depth(opts: &mut ParseOptions, src: &str) {
+    let too_deep = src.lines().any(|line| {
+        line.bytes()
+            .take_while(|b| matches!(b, b'>' | b' ' | b'\t' | b'-' | b'*' | b'+' | b'.' | b')' | b'0'..=b'9'))
+            .filter(|&b| b == b'>')
+            .count()
+            > MAX_QUOTE_DEPTH
+    });
+    if too_deep {
+        opts.constructs.block_quote = false;
+    }
+}
+
 /// 超过这么大的文档分段解析（见 [`parse_blocks`]）
 const PARSE_CHUNK_BYTES: usize = 256 * 1024;
 
@@ -437,6 +454,7 @@ pub fn parse_blocks(src: &str) -> Vec<Parsed> {
 pub(crate) fn parse_blocks_chunked(src: &str, chunk_bytes: usize) -> Vec<Parsed> {
     let mut opts = block_structure_options();
     opts.constructs.frontmatter = has_frontmatter(src);
+    limit_quote_depth(&mut opts, src);
     if src.len() <= chunk_bytes.saturating_mul(2) {
         return parse_blocks_with(src, &opts);
     }
@@ -621,6 +639,26 @@ mod tests {
                 format!("{name}{:?}@{:?}", p.path, p.lines)
             })
             .collect()
+    }
+
+    #[test]
+    fn absurdly_deep_quotes_do_not_overflow_the_stack() {
+        let src = format!("# t\n\n{} deep\n\nend\n", ">".repeat(5000));
+        // 和线程默认的栈一样大；导出走的是另外两处解析
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let doc = crate::markdown::richtext::RichDoc::from_markdown(&src, None);
+                assert_eq!(doc.to_markdown(), src);
+                assert_eq!(doc.blocks.len(), 3);
+                assert!(crate::export::html::render_pdf_html("t", &src, None).0.contains("deep"));
+                assert!(crate::export::docx::render_docx("t", &src, None).is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        // 正常的多层引用照旧
+        assert!(matches!(parse_blocks("> > > a\n")[0].block, Block::Blockquote { .. }));
     }
 
     #[test]

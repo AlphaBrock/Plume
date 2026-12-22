@@ -28,6 +28,7 @@ fn parse_options(md: &str) -> markdown::ParseOptions {
     options.constructs.math_text = true;
     options.constructs.math_flow = true;
     options.constructs.frontmatter = crate::markdown::blocks::has_frontmatter(md);
+    crate::markdown::blocks::limit_quote_depth(&mut options, md);
     options
 }
 

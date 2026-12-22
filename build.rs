@@ -217,6 +217,9 @@ fn main() {
         return;
     }
 
+    // 主线程默认只有 1 MB 栈，嵌套深一点的文档就会用光、整个程序退出。这里只是预留地址，用到才占内存
+    println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+
     let images: Vec<(u32, Vec<u8>)> = SIZES.into_iter().map(|s| (s, icon_image(s))).collect();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let res_path = out_dir.join("plume.res");
