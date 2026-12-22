@@ -7,11 +7,11 @@ use gpui_kit::{
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{ActiveTheme, Icon, Selectable, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::Input;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::separator::Separator;
 
+use crate::ui::text_field;
 use crate::markdown::richtext::{InlineFormat, LeafAddr, RichBlock};
 use crate::markdown::TableAlign;
 use crate::ui::{motion, theme};
@@ -236,6 +236,7 @@ impl MarkdownWorkspace {
                     .gap(px(10.))
                     .items_center()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(grid)
                     .child(Separator::horizontal())
                     .child(
@@ -243,14 +244,14 @@ impl MarkdownWorkspace {
                             .items_center()
                             .justify_center()
                             .gap(px(6.))
-                            .child(div().w(px(48.)).child(Input::new(&cols_in_view).xsmall()))
+                            .child(div().w(px(48.)).child(text_field::popover_field(&cols_in_view, text_field::input(&cols_in_view).xsmall())))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child("×"),
                             )
-                            .child(div().w(px(48.)).child(Input::new(&rows_in_view).xsmall()))
+                            .child(div().w(px(48.)).child(text_field::popover_field(&rows_in_view, text_field::input(&rows_in_view).xsmall())))
                             .child(
                                 Button::new(("tbl-resize-ok", block_id))
                                     .primary()

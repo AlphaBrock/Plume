@@ -1,6 +1,6 @@
 //! 全局与 WYSIWYG 模式快捷键分发（`on_key_down`）。
 
-use gpui_kit::{App, ClipboardEntry, Context, KeyDownEvent, Keystroke, Window};
+use gpui_kit::{App, Context, KeyDownEvent, Keystroke, Window};
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::WindowExt;
 
@@ -662,7 +662,7 @@ impl MarkdownWorkspace {
         }
 
         // 源码模式 Ctrl+Shift+V 粘贴纯文本（Ctrl+V 的格式转换在根节点截获输入框的 Paste 动作，见
-        // `paste_html_into_source`：按键绑定先于 on_key_down，走到这里时输入框早已粘贴过了）
+        // `paste_into_source`：按键绑定先于 on_key_down，走到这里时输入框早已粘贴过了）
         if self.mode == EditorViewMode::SourceCode
             && ctrl
             && shift
@@ -675,26 +675,17 @@ impl MarkdownWorkspace {
             return;
         }
 
-        // 源码模式下 Ctrl+V 若剪贴板为截图或本地图片/视频文件，自动缓存并插入对应 Markdown / <video> 语法
-        if self.mode == EditorViewMode::SourceCode && ctrl && !shift && !alt && key == "v" {
-            let has_media = cx.read_from_clipboard().is_some_and(|item| {
-                item.entries().iter().any(|entry| match entry {
-                    ClipboardEntry::Image(_) => true,
-                    ClipboardEntry::ExternalPaths(ext_paths) => ext_paths.paths().iter().any(|p| {
-                        p.is_file()
-                            && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-                                crate::markdown::richtext::is_image_extension(ext)
-                                    || crate::markdown::richtext::is_video_extension(ext)
-                            })
-                    }),
-                    _ => false,
-                })
-            });
-            if has_media {
-                self.paste_from_clipboard(window, cx);
-                cx.stop_propagation();
-                return;
-            }
+        // 焦点不在输入框里时，源码模式下 Ctrl+V 若剪贴板为截图或本地图片/视频文件，自动缓存并插入对应 Markdown / <video> 语法
+        if self.mode == EditorViewMode::SourceCode
+            && ctrl
+            && !shift
+            && !alt
+            && key == "v"
+            && !self.source_editor_focused(window, cx)
+            && self.paste_media_into_source(window, cx)
+        {
+            cx.stop_propagation();
+            return;
         }
 
         if self.mode != EditorViewMode::Wysiwyg || !self.focus_handle.is_focused(window) {

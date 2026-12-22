@@ -4,5 +4,6 @@ pub mod i18n;
 pub mod icon;
 pub mod motion;
 pub mod overwrite;
+pub mod text_field;
 pub mod theme;
 pub mod wysiwyg;

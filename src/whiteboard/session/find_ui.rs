@@ -4,7 +4,7 @@
 //! 查找栏下面列出全部结果，点一条跳过去。
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, ElementId, Entity, Focusable, FontWeight, HighlightStyle, ScrollHandle,
@@ -13,6 +13,7 @@ use gpui_kit::{
 
 use crate::ui::i18n::Locale;
 use crate::ui::motion::{self, PopoverDirection, Spring, SpringParams};
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{Kind, Vec2, vec2};
 use crate::whiteboard::interaction::editor::Editor;
@@ -354,7 +355,7 @@ impl WhiteboardSession {
             .items_center()
             .gap(px(4.))
             .child(Icon::default().path("icons/search.svg").size(px(15.)).text_color(muted))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.find_input).appearance(false)))
+            .child(div().flex_1().min_w_0().child(text_field::input(&self.find_input).appearance(false)))
             .child(div().flex_none().px(px(4.)).text_xs().text_color(muted).child(status))
             .child(previous)
             .child(next)

@@ -4,6 +4,7 @@ mod block_actions;
 mod ime;
 pub(crate) mod keymap;
 mod navigation;
+mod paste_kind;
 mod pointer_clipboard;
 
 use std::ops::Range;

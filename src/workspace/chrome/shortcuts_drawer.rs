@@ -9,12 +9,12 @@ use gpui_kit::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable, WindowExt, h_flex, v_flex};
-use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::prelude::*;
 
 use crate::ui::i18n::Locale;
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{PANEL_HEADER_BTN_SIZE, PANEL_HEADER_HEIGHT, SettingsPage};
@@ -931,7 +931,7 @@ impl MarkdownWorkspace {
                             )
                             .child(
                                 div().flex_1().min_w_0().child(
-                                    Input::new(&self.shortcuts_filter_input)
+                                    text_field::input(&self.shortcuts_filter_input)
                                         .small()
                                         .appearance(false)
                                         .bordered(false)

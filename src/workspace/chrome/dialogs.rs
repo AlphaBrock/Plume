@@ -12,9 +12,10 @@ use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::dialog::{DialogFooter, DialogTitle};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 
+use crate::ui::text_field;
 use crate::markdown::richtext::{LeafAddr, RichDoc};
 use crate::ui::{motion, theme};
 use crate::workspace::MarkdownWorkspace;
@@ -250,7 +251,7 @@ impl MarkdownWorkspace {
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(locale.text("table_cols_label")),
                                         )
-                                        .child(Input::new(&cols_input)),
+                                        .child(text_field::input(&cols_input)),
                                 )
                                 .child(
                                     div()
@@ -270,7 +271,7 @@ impl MarkdownWorkspace {
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(locale.text("table_rows_label")),
                                         )
-                                        .child(Input::new(&rows_input)),
+                                        .child(text_field::input(&rows_input)),
                                 ),
                         )
                         .child(
@@ -405,12 +406,12 @@ impl MarkdownWorkspace {
                 .child(
                     v_flex()
                         .gap_3()
-                        .child(Input::new(&text_input).cleanable(true))
+                        .child(text_field::input(&text_input).cleanable(true))
                         .child(motion::offset(
                             shake_x,
                             0.0,
                             div().w_full().child(
-                                Input::new(&url_input)
+                                text_field::input(&url_input)
                                     .prefix(lucide_icon("icons/globe.svg"))
                                     .cleanable(true),
                             ),
@@ -503,13 +504,13 @@ impl MarkdownWorkspace {
                             shake_x,
                             0.0,
                             div().w_full().child(
-                                Input::new(&label_input)
+                                text_field::input(&label_input)
                                     .prefix(lucide_icon("icons/hash.svg"))
                                     .cleanable(true),
                             ),
                         ))
                         .child(
-                            Input::new(&content_input)
+                            text_field::input(&content_input)
                                 .prefix(lucide_icon("icons/bookmark-plus.svg"))
                                 .cleanable(true),
                         ),
@@ -579,12 +580,12 @@ impl MarkdownWorkspace {
                             shake_x,
                             0.0,
                             div().w_full().child(
-                                Input::new(&url_input)
+                                text_field::input(&url_input)
                                     .prefix(lucide_icon("icons/globe.svg"))
                                     .cleanable(true),
                             ),
                         ))
-                        .child(Input::new(&alt_input).cleanable(true)),
+                        .child(text_field::input(&alt_input).cleanable(true)),
                 )
                 .footer(Self::dialog_action_footer(
                     "image-dlg",
@@ -600,6 +601,10 @@ impl MarkdownWorkspace {
 
     /// 在浮层外按下鼠标（左右键都算）时收起它。搜索框里已经输了内容就留着，结果还要看。
     pub(in crate::workspace) fn dismiss_on_outside(&mut self, kind: OverlayKind, window: &mut Window, cx: &mut Context<Self>) {
+        // 菜单自己只在真点到外面时才来
+        if !matches!(kind, OverlayKind::Menu(_)) && self.pressing_text_menu(window) {
+            return;
+        }
         let closed = match kind {
             OverlayKind::Slash => self.overlay.slash_menu.take().is_some(),
             OverlayKind::Fence => self.overlay.fence_menu.take().is_some(),

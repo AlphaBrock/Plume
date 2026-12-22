@@ -125,6 +125,152 @@ fn excel_rows_without_table_wrapper() {
     );
 }
 
+/// W3C clipboard-apis 第 150 号讨论里贴出的 Excel 原文（`<style>` 有删减），`<col>` 在 `<tr>` 前面
+const EXCEL_DOC: &str = r##"<html dir="ltr" lang="en">
+<head>
+<meta http-equiv=Content-Type content="text/html; charset=utf-8">
+<meta name=ProgId content=Excel.Sheet>
+<meta name=Generator content="Microsoft Excel 15">
+<style>
+table
+	{mso-displayed-decimal-separator:"\.";
+	mso-displayed-thousand-separator:"\,";}
+.xl16
+	{color:black;
+	background:#E7E6E6;
+	mso-pattern:black none;}
+</style>
+</head>
+<body link="#0563C1" vlink="#954F72">
+<table width=192 style='border-collapse:collapse;width:144pt'>
+<!--StartFragment-->
+ <col width=64 style='width:48pt' span=3>
+ <tr height=20 style='height:15.0pt'>
+  <td width=64 height=20 class=xl16 style='width:48pt;height:15.0pt'>One</td>
+  <td width=64 class=xl17 style='width:48pt'>Two</td>
+  <td width=64 class=xl18 style='width:48pt'>Three</td>
+ </tr>
+ <tr height=20 style='height:15.0pt'>
+  <td height=20 align=right style='height:15.0pt'>1</td>
+  <td align=right>2</td>
+  <td align=right>3</td>
+ </tr>
+<!--EndFragment-->
+</table>
+</body>
+</html>"##;
+
+#[test]
+fn a_whole_excel_clipboard_becomes_a_table() {
+    let header = |start: usize, end: usize, from: usize, to: usize| {
+        format!(
+            "Version:1.0\r\nStartHTML:{start:010}\r\nEndHTML:{end:010}\r\nStartFragment:{from:010}\r\nEndFragment:{to:010}\r\n"
+        )
+    };
+    let doc = EXCEL_DOC.replace("\r\n", "\n").replace('\n', "\r\n");
+    let len = header(0, 0, 0, 0).len();
+    let from = len + doc.find("<!--StartFragment-->").unwrap() + "<!--StartFragment-->".len();
+    let to = len + doc.find("<!--EndFragment-->").unwrap();
+    let raw = header(len, len + doc.len(), from, to) + &doc + "\0";
+    let html = crate::platform::clipboard_html::parse_cf_html(raw.as_bytes()).unwrap();
+    assert!(html.fragment.trim_start().starts_with("<col "));
+    assert_eq!(
+        conv(&html.fragment).unwrap(),
+        "| One | Two | Three |\n| --- | --- | --- |\n| 1 | 2 | 3 |"
+    );
+    assert_eq!(html_shape(&html.fragment), HtmlShape::Table { rows: 2, cells: 6 });
+}
+
+#[test]
+fn excel_columns_spaces_blanks_and_merges() {
+    // 合并单元格时 Excel 会补一行隐藏的空行来定列宽
+    let html = r#"
+ <col width=93 style='mso-width-source:userset;mso-width-alt:2986;width:70pt'>
+ <col width=64 span=2 style='width:48pt'>
+ <tr height=19 style='mso-height-source:userset;height:14.4pt'>
+  <td colspan=2 height=19 class=xl66 width=157 style='height:14.4pt;width:118pt;mso-ignore:colspan'>销售&nbsp;<span style='mso-spacerun:yes'>&nbsp;</span>额</td>
+  <td class=xl65 width=64 style='width:48pt'></td>
+ </tr>
+ <tr height=19 style='height:14.4pt'>
+  <td rowspan=2 height=38 class=xl65 style='height:28.8pt'>华东</td>
+  <td class=xl67 align=right x:num="1200">1,200</td>
+  <td class=xl65>&nbsp;</td>
+ </tr>
+ <tr height=19 style='height:14.4pt'>
+  <td height=19 class=xl67 style='height:14.4pt'></td>
+  <td class=xl65>a|b</td>
+ </tr>
+ <![if supportMisalignedColumns]>
+ <tr height=0 style='display:none'>
+  <td width=93 style='width:70pt'></td>
+  <td width=64 style='width:48pt'></td>
+  <td width=64 style='width:48pt'></td>
+ </tr>
+ <![endif]>
+"#;
+    assert_eq!(html_shape(html), HtmlShape::Table { rows: 3, cells: 7 });
+    let table = conv(html).unwrap();
+    let lines: Vec<_> = table.lines().collect();
+    assert_eq!(lines.len(), 4, "{table}");
+    assert_eq!(lines[0], "| 销售 额 |  |  |");
+    assert_eq!(lines[2], "| 华东 | 1,200 |  |");
+    assert_eq!(lines[3], "|  |  | a\\|b |");
+}
+
+#[test]
+fn a_lone_cell_is_not_a_table() {
+    // 没有格式：返回 None，由调用方用纯文本
+    assert_eq!(conv("<col width=64><tr height=20><td height=20 class=xl65>a*b</td></tr>"), None);
+    let merged = "<col width=64 span=2><tr><td colspan=2>x</td></tr><![if supportMisalignedColumns]>\
+                  <tr height=0 style='display:none'><td></td><td></td></tr><![endif]>";
+    assert_eq!(conv(merged), None);
+    assert_eq!(html_shape(merged), HtmlShape::Table { rows: 1, cells: 1 });
+    let lines = "<tr><td>a<br style='mso-data-placement:same-cell' />b</td></tr>";
+    assert_eq!(conv(lines), None);
+}
+
+#[test]
+fn hidden_rows_with_content_are_kept() {
+    let html = "<col width=64><tr><td>a</td><td>b</td></tr><tr height=0 style='display:none'><td>c</td><td>d</td></tr>";
+    assert_eq!(conv(html).unwrap(), "| a | b |\n| --- | --- |\n| c | d |");
+    assert_eq!(html_shape(html), HtmlShape::Table { rows: 2, cells: 4 });
+}
+
+#[test]
+fn every_way_a_table_fragment_can_start() {
+    let row = "<tr><td>a</td><td>b</td></tr>";
+    let want = conv(&format!("<table>{row}</table>")).unwrap();
+    for html in [
+        row.to_string(),
+        format!("\r\n <!-- x --> <COL width=64>{row}"),
+        format!("<colgroup><col width=64><col width=64></colgroup><tbody>{row}</tbody>"),
+        // `<colgroup>` 可以不写结束标签
+        format!("<colgroup><col width=64>{row}"),
+        format!("<table><colgroup width=64 span=2>{row}</table>"),
+        format!("<style>td {{ color: red }}</style><meta charset=utf-8><table border=0><colgroup><col></colgroup>{row}</table>"),
+        "<td>a</td><td>b</td>".to_string(),
+    ] {
+        assert_eq!(conv(&html).as_deref(), Some(want.as_str()), "{html}");
+        assert_eq!(html_shape(&html), HtmlShape::Table { rows: 1, cells: 2 }, "{html}");
+    }
+}
+
+#[test]
+fn shapes_of_other_fragments() {
+    for (html, want) in [
+        ("<img src='https://e.com/a.png' alt=x>", HtmlShape::Image),
+        ("<a href='https://e.com'><img src=a.png></a>", HtmlShape::Image),
+        ("<table><tr><td><img src=a.png></td></tr></table>", HtmlShape::Image),
+        ("<p>x</p><img src=a.png>", HtmlShape::Other),
+        ("<p>before</p><table><tr><td>a</td><td>b</td></tr></table>", HtmlShape::Other),
+        ("<p>text</p>", HtmlShape::Other),
+        ("<table><tr><td>a</td><td><img src=a.png></td></tr></table>", HtmlShape::Table { rows: 1, cells: 2 }),
+        ("<col width=64><tr height=20><td class=xl65>a</td></tr>", HtmlShape::Table { rows: 1, cells: 1 }),
+    ] {
+        assert_eq!(html_shape(html), want, "{html}");
+    }
+}
+
 #[test]
 fn layout_tables_are_unwrapped() {
     let html = "<table><tr><td><h2>Hi</h2><p>body <b>x</b></p></td></tr></table>";

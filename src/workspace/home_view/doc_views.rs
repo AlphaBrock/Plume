@@ -13,7 +13,6 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
-use gpui_kit::component::input::Input;
 use gpui_kit::component::{Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 
@@ -23,6 +22,7 @@ use crate::storage::home::{self, HomeDocItem, HomeFolderItem, HomeSort, PreviewL
 use crate::storage::sidebar;
 use crate::ui::i18n::Locale;
 use crate::ui::motion;
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::menu_key;
 use crate::workspace::MarkdownWorkspace;
@@ -123,7 +123,7 @@ impl MarkdownWorkspace {
             HomePage::Search => Some(items.docs.len()),
         };
         let in_folder = items.page == HomePage::Library && self.folder_root.is_some();
-        let search = Input::new(&self.home_search_input).text_size(px(13.)).cleanable(true).prefix(
+        let search = text_field::input(&self.home_search_input).text_size(px(13.)).cleanable(true).prefix(
             Icon::default()
                 .path("icons/search.svg")
                 .size(px(14.))

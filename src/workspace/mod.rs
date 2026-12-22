@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::command::CommandState;
 use gpui_kit::component::input::{
-    Editor, EditorState, Escape as InputEscape, GutterStyle, InputState, Paste as InputPaste,
+    EditorState, Escape as InputEscape, GutterStyle, InputState, Paste as InputPaste,
     Replace as InputReplace, Search as InputSearch,
 };
 use gpui_kit::component::notification::Notification;
@@ -60,6 +60,7 @@ use gpui_kit::{
     prelude::*, px, size, transparent_black,
 };
 
+use crate::ui::text_field::{self, TextMenuHost};
 use crate::Shell;
 use crate::markdown::richtext::{LeafAddr, RichDoc};
 use crate::media::{image_cache, mermaid_engine};
@@ -185,6 +186,10 @@ pub fn open(
             });
         }
         cx.set_global(ActiveWorkspace(Some(entity.downgrade())));
+        let weak = entity.downgrade();
+        cx.set_global(TextMenuHost(Rc::new(move |request, window, cx| {
+            let _ = weak.update(cx, |this, cx| this.open_text_menu(request, window, cx));
+        })));
         // 有未保存的修改时，关窗先问要不要保存
         let weak = entity.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -1077,7 +1082,7 @@ impl Render for MarkdownWorkspace {
                         .pt(px(14.))
                         .px(px(16.))
                         .child(
-                            Editor::new(&self.source_editor)
+                            text_field::editor(&self.source_editor)
                                 .appearance(false)
                                 .bordered(false)
                                 .font(theme::mono_font())
@@ -1401,9 +1406,9 @@ impl Render for MarkdownWorkspace {
                 }
                 this.open_find_panel(true, window, cx);
             }))
-            // 源码模式粘贴网页、Word 内容时先转成 Markdown；不是这种情况就放行给输入框
+            // 源码模式粘贴图片和网页、Word、Excel 的内容；不是这些就放行给输入框
             .capture_action(cx.listener(|this, _: &InputPaste, window, cx| {
-                if this.paste_html_into_source(window, cx) {
+                if this.paste_into_source(window, cx) {
                     cx.stop_propagation();
                 }
             }))

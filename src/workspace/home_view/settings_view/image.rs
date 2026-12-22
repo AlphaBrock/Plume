@@ -8,13 +8,13 @@ use gpui_kit::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
-use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 
 use crate::markdown::style::AlertKind;
 use crate::storage;
 use crate::ui::i18n::Locale;
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::{MenuEntry, menu_key};
 use crate::workspace::home_view::settings_view::{
@@ -92,7 +92,7 @@ impl MarkdownWorkspace {
             let custom_ctrl = h_flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().w(px(240.)).child(Input::new(&self.image_custom_path_input).h(px(34.))))
+                .child(div().w(px(240.)).child(text_field::input(&self.image_custom_path_input).h(px(34.))))
                 .child(
                     Button::new("set-img-custom-browse")
                         .outline()
@@ -227,7 +227,7 @@ impl MarkdownWorkspace {
         let picgo_path_ctrl = h_flex()
             .items_center()
             .gap(px(8.))
-            .child(div().w(px(270.)).child(Input::new(&self.picgo_path_input).h(px(34.))))
+            .child(div().w(px(270.)).child(text_field::input(&self.picgo_path_input).h(px(34.))))
             .child(
                 Button::new("set-picgo-browse")
                     .outline()

@@ -8,7 +8,6 @@ use gpui_kit::{
 };
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{ActiveTheme, Icon, WindowExt, h_flex, v_flex};
-use gpui_kit::component::input::Editor;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
 
@@ -17,6 +16,7 @@ use crate::markdown::richtext::{LeafAddr, RichBlock};
 use crate::media::mermaid_engine::{self, DiagramLabel, LabelAnchor, MathStatus, MermaidStatus};
 use crate::ui::i18n::Locale;
 use crate::ui::motion;
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::menu_key;
 use crate::workspace::MarkdownWorkspace;
@@ -285,7 +285,7 @@ impl MarkdownWorkspace {
                     // 输入框有自己的右键菜单，不再冒泡到编辑区弹第二个
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
-                        Editor::new(&self.mermaid_input)
+                        text_field::editor(&self.mermaid_input)
                             .h(px(rows as f32 * LINE_H + FRAME_PAD))
                             .font(theme::mono_font())
                             .text_size(px(14.))

@@ -6,12 +6,12 @@ use gpui_kit::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Selectable, Sizable, h_flex, v_flex};
-use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 
 use crate::markdown::emoji;
 use crate::ui::motion;
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{EmojiPickerState, EmojiTarget, OverlayKind};
@@ -240,6 +240,7 @@ impl MarkdownWorkspace {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 h_flex()
                     .w_full()
@@ -258,7 +259,7 @@ impl MarkdownWorkspace {
                             .border_color(pal.border)
                             .px(px(4.))
                             .child(
-                                Input::new(&self.emoji_search_input)
+                                text_field::input(&self.emoji_search_input)
                                     .small()
                                     .appearance(false)
                                     .bordered(false)

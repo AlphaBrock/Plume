@@ -7,7 +7,7 @@
 //! - 评论工具（C）下点画布，先出一个输入框，写了内容才真的留下评论。
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::{Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, Div, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent, SharedString, Stateful,
@@ -17,6 +17,7 @@ use gpui_kit::{
 use crate::Shell;
 use crate::ui::i18n::Locale;
 use crate::ui::motion::{self, PopoverDirection};
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{COMMENT_COLOR, Color, Element, Kind, Vec2, vec2};
 use crate::whiteboard::core::when;
@@ -479,7 +480,7 @@ impl WhiteboardSession {
             .bg(rgb(if dark { 0x2b2b2b } else { 0xffffff }))
             .border_1()
             .border_color(rgba(edge))
-            .child(Textarea::new(&self.comment_input).appearance(false));
+            .child(text_field::textarea(&self.comment_input).appearance(false));
         let empty = self.comment_input.read(cx).value().trim().is_empty();
         let editing = self.comments.editing.is_some();
         let send = Button::new("wb-comment-send")

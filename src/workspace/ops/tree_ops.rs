@@ -9,10 +9,11 @@ use std::rc::Rc;
 use gpui_kit::{App, Context, ParentElement, Styled, Window, div, px};
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{ActiveTheme, WindowExt, v_flex};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
 
+use crate::ui::text_field;
 use crate::{platform, storage};
 use crate::storage::sidebar::{self, scan_tree_nodes};
 use crate::ui::i18n::Locale;
@@ -174,7 +175,7 @@ impl MarkdownWorkspace {
                         .child(motion::offset(
                             shake_x,
                             0.0,
-                            div().w_full().child(Input::new(&input)),
+                            div().w_full().child(text_field::input(&input)),
                         ))
                         .when_some(cur_err, |d, msg| {
                             d.child(motion::animate_popover_dir(

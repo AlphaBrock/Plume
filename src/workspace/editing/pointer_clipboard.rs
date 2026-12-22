@@ -14,14 +14,56 @@ use gpui_kit::prelude::*;
 
 use crate::markdown::richtext::{
     HARD_BREAK, IMAGE_ATOM_CHAR, IMAGE_ATOM_LEN, InlineFormat, LeafAddr, RichBlock, RichText,
-    clamp_str_boundary, word_range_in,
+    clamp_str_boundary, grid_from_markdown, grid_from_sheet_text, grid_from_tsv, is_image_extension,
+    is_video_extension, single_cell_text, word_range_in,
 };
+use crate::markdown::html_to_md::{escape_inline_text, escape_plain_text};
 use crate::markdown::TableAlign;
 use crate::media::image_cache;
+use crate::platform::clipboard_html::ClipboardHtml;
 use crate::{platform, storage};
 use crate::ui::wysiwyg::hit_test_leaves;
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::editing::paste_kind::{ClipboardParts, PasteKind};
 use crate::workspace::types::EditorViewMode;
+
+fn clipboard_html() -> Option<ClipboardHtml> {
+    #[cfg(windows)]
+    return platform::clipboard_html::read_clipboard_html();
+    #[cfg(not(windows))]
+    None
+}
+
+/// 剪贴板里真正的文字；[`ClipboardItem::text`] 在只有文件时会给出路径
+fn clipboard_text(item: &ClipboardItem) -> Option<&str> {
+    item.entries().iter().find_map(|entry| match entry {
+        ClipboardEntry::String(text) => Some(text.text().as_str()),
+        _ => None,
+    })
+}
+
+fn clipboard_kind(item: &ClipboardItem, html: Option<&ClipboardHtml>, raw_block: bool) -> PasteKind {
+    let is_media = |path: &std::path::PathBuf| {
+        path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| is_image_extension(ext) || is_video_extension(ext))
+    };
+    let mut parts = ClipboardParts {
+        text: clipboard_text(item),
+        html: html.map(|html| html.fragment.as_str()),
+        ..Default::default()
+    };
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::Image(_) => parts.image = true,
+            ClipboardEntry::ExternalPaths(paths) => parts.media_files |= paths.paths().iter().any(is_media),
+            _ => {}
+        }
+    }
+    parts.kind(raw_block)
+}
 
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn on_wysiwyg_mouse_down(
@@ -568,24 +610,96 @@ impl MarkdownWorkspace {
     }
 
 
-    /// 统一剪贴板粘贴入口：优先粘贴图片与视频（支持截图位图与资源管理器复制的图片/视频文件，
-    /// 图片存到 `~/Pictures/Plume/YYYY/MM/DD/`、视频存到 `~/Videos/Plume/YYYY/MM/DD/`，文档里写绝对路径），否则粘贴文本/Markdown。
+    /// 统一剪贴板粘贴入口：是文字、表格还是图片由 [`ClipboardParts::kind`] 判断。
     pub(in crate::workspace) fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
-
-        // 0. 从网页、Word、Excel 复制的带格式内容：剪贴板里有 HTML 也有纯文本时转成 Markdown。
-        //    只有图片没有文字（浏览器"复制图片"）时仍走下面的位图粘贴；转不出结构时按纯文本粘贴
-        if self.prefs.paste_convert_html
-            && !self.cursor_in_raw_text_block()
-            && item.text().is_some_and(|t| !t.trim().is_empty())
-            && let Some(markdown) = self.clipboard_html_as_markdown()
-        {
-            self.paste_text(&markdown, window, cx);
-            return;
+        let html = clipboard_html();
+        let text = clipboard_text(&item);
+        match clipboard_kind(&item, html.as_ref(), self.cursor_in_raw_text_block()) {
+            PasteKind::Sheet { rows, cells } => {
+                self.paste_sheet(text.unwrap_or_default(), html.as_ref(), rows, cells, window, cx);
+                return;
+            }
+            // 图片解不开时还可以用文字
+            PasteKind::Media if self.paste_media(&item, window, cx) => return,
+            _ => {}
         }
 
+        // 从网页、Word 复制的带格式内容转成 Markdown；转不出结构时按纯文本粘贴
+        if self.prefs.paste_convert_html
+            && !self.cursor_in_raw_text_block()
+            && text.is_some_and(|t| !t.trim().is_empty())
+            && let Some(markdown) = html.as_ref().and_then(|html| self.html_as_markdown(html))
+        {
+            if !self.paste_grid(|| grid_from_markdown(&markdown), window, cx) {
+                self.paste_text(&markdown, window, cx);
+            }
+            return;
+        }
+        let Some(text) = item.text() else {
+            return;
+        };
+        if !self.paste_grid(|| grid_from_markdown(&text).or_else(|| grid_from_tsv(&text, false)), window, cx) {
+            self.paste_text(&text, window, cx);
+        }
+    }
+
+    /// 粘贴 Excel、WPS 或网页表格里的格子：光标在表格里按格填入，在表格外插成表格，只有一格时当文字插入。
+    fn paste_sheet(
+        &mut self,
+        text: &str,
+        html: Option<&ClipboardHtml>,
+        rows: usize,
+        cells: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cursor_in_raw_text_block() {
+            let text = if cells == 1 { single_cell_text(text) } else { text.to_string() };
+            self.paste_text(&text, window, cx);
+            return;
+        }
+        let markdown = html.filter(|_| self.prefs.paste_convert_html).and_then(|html| self.html_as_markdown(html));
+        if cells == 1 {
+            let in_cell = matches!(self.cursor_leaf, Some(LeafAddr::TableCell { .. }));
+            // 单元格里放不下多个段落
+            let markdown = markdown
+                .map(|md| if in_cell { md.trim_end().replace("\\\n", "<br>") } else { md })
+                .filter(|md| !(in_cell && md.contains('\n')));
+            let content = markdown.unwrap_or_else(|| {
+                let text = single_cell_text(text);
+                let literal = if in_cell { escape_inline_text(&text) } else { escape_plain_text(&text) };
+                literal.replace('\n', "<br>")
+            });
+            // 选中了单元格就整格换掉，否则插在光标处
+            let fill = in_cell && self.valid_table_sel().is_some();
+            if !(fill && self.paste_grid(|| Some(vec![vec![RichText::from_markdown(&content)]]), window, cx))
+                && !content.is_empty()
+            {
+                self.paste_text(&content, window, cx);
+            }
+            return;
+        }
+        let grid = || {
+            markdown
+                .as_deref()
+                .and_then(grid_from_markdown)
+                .or_else(|| grid_from_sheet_text(text, rows))
+                .or_else(|| grid_from_tsv(text, true))
+        };
+        if self.paste_grid(grid, window, cx) {
+            return;
+        }
+        let content = markdown.as_deref().unwrap_or(text);
+        if !content.trim().is_empty() {
+            self.paste_text(content, window, cx);
+        }
+    }
+
+    /// 粘贴剪贴板里的位图，或复制的图片、视频文件；都没有或解不开时返回 `false`。
+    fn paste_media(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // 1. 剪贴板含图片位图（如截图工具、微信、浏览器复制图片、或本编辑器复制的图片）
         for entry in item.entries() {
             if let ClipboardEntry::Image(clip_img) = entry {
@@ -601,7 +715,7 @@ impl MarkdownWorkspace {
                         }
                     };
                     self.insert_pasted_image_bytes(png_bytes, cached, stem, window, cx);
-                    return;
+                    return true;
                 }
             }
         }
@@ -645,15 +759,38 @@ impl MarkdownWorkspace {
                         };
                         window.push_notification(Notification::success(notice), cx);
                     }
-                    return;
+                    return true;
                 }
             }
         }
 
-        // 3. 回退为纯文本 / Markdown 粘贴
-        if let Some(text) = item.text() {
-            self.paste_text(&text, window, cx);
+        false
+    }
+
+    /// 光标在表格单元格里，而且剪贴板里是一片格子时按格填入，返回 `true`；否则什么都不做。
+    fn paste_grid(
+        &mut self,
+        grid: impl FnOnce() -> Option<Vec<Vec<RichText>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // 选区跨了好几块时照常先删掉选中的内容再粘贴
+        if self.mode != EditorViewMode::Wysiwyg
+            || !matches!(self.cursor_leaf, Some(LeafAddr::TableCell { .. }))
+            || self.cross_selection().is_some()
+        {
+            return false;
         }
+        let Some(grid) = grid() else {
+            return false;
+        };
+        self.caret_motion.borrow_mut().snap_next_move();
+        self.overlay.slash_menu = None;
+        if !self.paste_cells(&grid, cx) {
+            return false;
+        }
+        self.schedule_caret_reveal(window, cx);
+        true
     }
 
     /// 光标在代码块、公式块这类按原文编辑的块里（粘贴进去的就是字面文本）
@@ -664,13 +801,9 @@ impl MarkdownWorkspace {
         )
     }
 
-    /// 读剪贴板里的 HTML 并转成 Markdown；没有 HTML 或内容里没有任何结构、格式时返回 `None`。
+    /// 剪贴板里的 HTML 转成 Markdown；内容里没有任何结构、格式时返回 `None`。
     /// 结果是块级内容（标题、列表、表格……）时末尾补一个换行，让 [`Self::paste_text`] 按块拆分插入。
-    pub(in crate::workspace) fn clipboard_html_as_markdown(&self) -> Option<String> {
-        #[cfg(windows)]
-        let html = platform::clipboard_html::read_clipboard_html()?;
-        #[cfg(not(windows))]
-        let html: platform::clipboard_html::ClipboardHtml = None?;
+    fn html_as_markdown(&self, html: &ClipboardHtml) -> Option<String> {
         let mut resolve = |src: &str| self.store_pasted_html_image(src);
         let mut markdown = crate::markdown::html_to_md::html_to_markdown(
             &html.fragment,
@@ -697,25 +830,42 @@ impl MarkdownWorkspace {
         self.source_editor.focus_handle(cx).is_focused(window)
     }
 
-    /// 源码模式下输入框的 Paste 动作（Ctrl+V）在根节点先截获：剪贴板里是网页、Word 复制的带格式内容时
-    /// 插入转换后的 Markdown（一步撤销）并返回 `true`；否则返回 `false`，交给输入框照常粘贴纯文本。
-    pub(in crate::workspace) fn paste_html_into_source(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.mode != EditorViewMode::SourceCode
-            || !self.prefs.paste_convert_html
-            || !self.source_editor_focused(window, cx)
-            || !cx
-                .read_from_clipboard()
-                .and_then(|item| item.text())
-                .is_some_and(|t| !t.trim().is_empty())
-        {
+    /// 源码模式下输入框的 Paste 动作（Ctrl+V）在根节点先截获：图片插入对应的写法，网页、Word、Excel 的内容
+    /// 插入转换后的 Markdown（一步撤销），返回 `true`；其余返回 `false`，交给输入框照常粘贴纯文本。
+    pub(in crate::workspace) fn paste_into_source(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.mode != EditorViewMode::SourceCode || !self.source_editor_focused(window, cx) {
             return false;
         }
-        let Some(markdown) = self.clipboard_html_as_markdown() else {
+        let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
-        let markdown = markdown.trim_end_matches('\n').to_string();
-        self.source_editor.update(cx, |ed, cx| ed.replace(markdown, window, cx));
+        let html = clipboard_html();
+        let text = clipboard_text(&item).unwrap_or_default();
+        let kind = clipboard_kind(&item, html.as_ref(), false);
+        if kind == PasteKind::Media {
+            return self.paste_media(&item, window, cx);
+        }
+        let markdown = html
+            .as_ref()
+            .filter(|_| self.prefs.paste_convert_html && !text.trim().is_empty())
+            .and_then(|html| self.html_as_markdown(html));
+        let content = match (markdown, kind) {
+            (Some(markdown), _) => markdown.trim_end_matches('\n').to_string(),
+            (None, PasteKind::Sheet { cells: 1, .. }) => single_cell_text(text),
+            _ => return false,
+        };
+        if !content.is_empty() {
+            self.source_editor.update(cx, |ed, cx| ed.replace(content, window, cx));
+        }
         true
+    }
+
+    /// 源码模式：剪贴板里是截图或本地图片、视频文件时插入对应的写法并返回 `true`，否则什么都不做。
+    pub(in crate::workspace) fn paste_media_into_source(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        cx.read_from_clipboard().is_some_and(|item| {
+            clipboard_kind(&item, clipboard_html().as_ref(), false) == PasteKind::Media
+                && self.paste_media(&item, window, cx)
+        })
     }
 
     /// Ctrl+Shift+V：只取剪贴板里的纯文本，不转换 HTML、不插图片，Markdown 符号按字面显示。
@@ -729,6 +879,9 @@ impl MarkdownWorkspace {
         }
         if self.cursor_in_raw_text_block() {
             self.paste_text(&text, window, cx);
+            return;
+        }
+        if self.paste_grid(|| grid_from_tsv(&text, true), window, cx) {
             return;
         }
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");

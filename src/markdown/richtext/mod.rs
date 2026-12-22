@@ -108,6 +108,7 @@ mod reveal;
 mod rich_text;
 mod source_sync;
 mod table_and_query;
+mod table_data;
 mod text_util;
 #[cfg(test)]
 mod tests;
@@ -116,6 +117,7 @@ pub use block::{LeafAddr, RichBlock};
 pub use block_ops::WhiteboardUploadFinish;
 pub use rich_text::RichText;
 pub use source_sync::SourceSyncTarget;
+pub use table_data::{grid_from_markdown, grid_from_sheet_text, grid_from_tsv, single_cell_text};
 pub use text_util::{
     clamp_str_boundary, code_lang, is_image_extension, is_video_extension,
     next_word_in_str, ordered_marker, prev_word_in_str, utf16_to_utf8_in, utf8_to_utf16_in,

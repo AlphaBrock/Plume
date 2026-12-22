@@ -24,19 +24,7 @@ pub fn html_to_markdown(
     base_url: Option<&str>,
     resolve_image: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Option<String> {
-    // Excel 只把 `<tr>` 放在片段标记之间，外层 `<table>` 在标记外面：补回去
-    let head = html.trim_start().get(..8).unwrap_or("").to_ascii_lowercase();
-    let wrapped;
-    let source = if ["<tr", "<td", "<th", "<tbody", "<thead"]
-        .iter()
-        .any(|p| head.starts_with(p))
-    {
-        wrapped = format!("<table>{html}</table>");
-        wrapped.as_str()
-    } else {
-        html
-    };
-    let dom = parse_dom(source);
+    let dom = parse_fragment(html);
     if dom.iter().any(is_code_editor_markup) {
         return None;
     }
@@ -56,6 +44,79 @@ pub fn html_to_markdown(
     (!out.trim().is_empty()).then_some(out)
 }
 
+/// 剪贴板里那段 HTML 整体是什么
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HtmlShape {
+    /// 从头到尾就是一张表格（Excel、WPS、网页表格）
+    Table { rows: usize, cells: usize },
+    /// 只有一张图片，没有文字（浏览器的「复制图片」），外面套着排版表格也算
+    Image,
+    Other,
+}
+
+pub fn html_shape(html: &str) -> HtmlShape {
+    fn scan<'e>(nodes: &'e [DomNode], tables: &mut Vec<&'e DomElement>, images: &mut usize, text: &mut bool) {
+        for node in nodes {
+            match node {
+                DomNode::Text(_) => *text |= !is_whitespace_text(node),
+                DomNode::Element(el) if is_skipped_tag(&el.tag) || is_hidden(el) => {}
+                DomNode::Element(el) if el.tag == "img" => *images += 1,
+                DomNode::Element(el) if el.tag == "table" => tables.push(el),
+                DomNode::Element(el) => scan(&el.children, tables, images, text),
+            }
+        }
+    }
+    let dom = parse_fragment(html);
+    let (mut tables, mut images, mut text) = (Vec::new(), 0, false);
+    scan(&dom, &mut tables, &mut images, &mut text);
+    match (tables.as_slice(), images, text) {
+        ([], 1, false) => HtmlShape::Image,
+        ([table], 0, false) => {
+            let (mut inner, mut images, mut text) = (Vec::new(), 0, false);
+            scan(&table.children, &mut inner, &mut images, &mut text);
+            if !text && images > 0 {
+                return if images == 1 { HtmlShape::Image } else { HtmlShape::Other };
+            }
+            let (mut rows, mut caption, mut nested) = (Vec::new(), None, false);
+            collect_rows(table, &mut rows, &mut caption, &mut nested);
+            rows.retain(|row| !is_filler_row(row));
+            let cells = rows.iter().map(|row| row_cells(row).count()).sum();
+            if nested || caption.is_some() || cells == 0 {
+                HtmlShape::Other
+            } else {
+                HtmlShape::Table { rows: rows.len(), cells }
+            }
+        }
+        _ => HtmlShape::Other,
+    }
+}
+
+/// 解析剪贴板片段。Excel 的 `<table>` 写在片段标记外面，标记之间是 `<col>` 和 `<tr>`：把外层补回去
+fn parse_fragment(html: &str) -> Vec<DomNode> {
+    let dom = parse_dom(html);
+    let first = dom.iter().find(|n| match n {
+        DomNode::Text(_) => !is_whitespace_text(n),
+        DomNode::Element(el) => !is_skipped_tag(&el.tag),
+    });
+    let is_part = |n: &DomNode| {
+        matches!(n, DomNode::Element(el) if matches!(
+            el.tag.as_str(),
+            "tr" | "td" | "th" | "tbody" | "thead" | "tfoot" | "col" | "colgroup"
+        ))
+    };
+    if !first.is_some_and(is_part) {
+        return dom;
+    }
+    let element = |tag: &str, children| DomElement { tag: tag.to_string(), attrs: Default::default(), children };
+    let is_cell = |n: &DomNode| matches!(n, DomNode::Element(el) if matches!(el.tag.as_str(), "td" | "th"));
+    // 只选中一行里的几格时可能连 `<tr>` 都没有
+    let (cells, mut rows): (Vec<_>, Vec<_>) = dom.into_iter().partition(is_cell);
+    if !cells.is_empty() {
+        rows.insert(0, DomNode::Element(element("tr", cells)));
+    }
+    vec![DomNode::Element(element("table", rows))]
+}
+
 /// 把纯文本转成"按字面显示"的 Markdown：转义行内标记和行首块标记，供"粘贴为纯文本"使用。
 pub fn escape_plain_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 16);
@@ -67,6 +128,13 @@ pub fn escape_plain_text(text: &str) -> String {
         escape_text(line.trim_start().trim_end_matches('\r'), &mut esc);
         out.push_str(&escape_line_start(&esc));
     }
+    out
+}
+
+/// 只转义行内标记，用在表格单元格这类不会有块标记的地方。
+pub fn escape_inline_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    escape_text(text, &mut out);
     out
 }
 
@@ -195,6 +263,13 @@ fn css(el: &DomElement, prop: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 有合并单元格时 Excel 会在末尾补一行隐藏的空行来定列宽。隐藏的行里有内容就照常保留，不悄悄丢掉
+fn is_filler_row(row: &DomElement) -> bool {
+    let mut text = String::new();
+    raw_text(&row.children, &mut text);
+    is_hidden(row) && text.trim().is_empty()
 }
 
 fn is_hidden(el: &DomElement) -> bool {
@@ -808,7 +883,7 @@ impl Converter<'_> {
         let mut caption: Option<&DomElement> = None;
         let mut nested_table = false;
         collect_rows(el, &mut rows, &mut caption, &mut nested_table);
-        let cell_count: usize = rows.iter().map(|r| row_cells(r).count()).sum();
+        let cell_count: usize = rows.iter().filter(|r| !is_filler_row(r)).map(|r| row_cells(r).count()).sum();
         // 排版用的表格（嵌套表格、只有一格）：当成普通容器展开
         if nested_table || cell_count <= 1 {
             self.blocks(&el.children, out);
@@ -822,14 +897,26 @@ impl Converter<'_> {
         }
         let mut grid: Vec<Vec<String>> = Vec::new();
         let mut aligns: Vec<&'static str> = Vec::new();
+        // 每一列还要被上面跨行的单元格占几行：占着的位置留空，后面的格子才不会串列
+        let mut covered: Vec<usize> = Vec::new();
         for (ri, row) in rows.iter().enumerate() {
             let mut cells = Vec::new();
+            let skip_covered = |cells: &mut Vec<String>, covered: &mut Vec<usize>| {
+                while let Some(left) = covered.get_mut(cells.len()).filter(|left| **left > 0) {
+                    *left -= 1;
+                    cells.push(String::new());
+                }
+            };
             for cell in row_cells(row) {
+                skip_covered(&mut cells, &mut covered);
                 let text = self.cell_text(cell);
-                let span = attr(cell, "colspan")
-                    .and_then(|s| s.trim().parse::<usize>().ok())
-                    .unwrap_or(1)
-                    .clamp(1, 64);
+                let span_of = |name: &str| attr(cell, name).and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1);
+                let span = span_of("colspan").clamp(1, 64);
+                let below = span_of("rowspan").clamp(1, rows.len() - ri) - 1;
+                if below > 0 {
+                    covered.resize(covered.len().max(cells.len() + span), 0);
+                    covered[cells.len()..cells.len() + span].fill(below);
+                }
                 if ri == 0 {
                     let align = attr(cell, "align")
                         .map(str::to_ascii_lowercase)
@@ -849,7 +936,8 @@ impl Converter<'_> {
                     cells.push(String::new());
                 }
             }
-            if !cells.is_empty() {
+            skip_covered(&mut cells, &mut covered);
+            if !cells.is_empty() && !is_filler_row(row) {
                 grid.push(cells);
             }
         }
@@ -1120,7 +1208,7 @@ fn collect_rows<'e>(
                 }
                 rows.push(c);
             }
-            "thead" | "tbody" | "tfoot" => collect_rows(c, rows, caption, nested),
+            "thead" | "tbody" | "tfoot" | "colgroup" => collect_rows(c, rows, caption, nested),
             "caption" => *caption = Some(c),
             "table" => *nested = true,
             _ => {}

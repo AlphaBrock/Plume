@@ -6,7 +6,6 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::Input;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Disableable, FocusTrapElement, Icon, Selectable, Sizable, h_flex, v_flex};
@@ -20,6 +19,7 @@ use gpui_kit::{
 use crate::search::SearchOptions;
 use crate::storage::sidebar;
 use crate::ui::motion;
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::substates::GlobalSearchRow;
@@ -194,7 +194,7 @@ impl MarkdownWorkspace {
             )
             .child(
                 div().flex_1().min_w_0().child(
-                    Input::new(&self.global_search_input)
+                    text_field::input(&self.global_search_input)
                         .appearance(false)
                         .bordered(false)
                         .prefix(Icon::default().path("icons/search.svg").size(px(14.)).text_color(pal.text_dimmed))
@@ -270,7 +270,7 @@ impl MarkdownWorkspace {
                 .pl(px(26.))
                 .child(
                     div().flex_1().min_w_0().child(
-                        Input::new(&self.global_replace_input)
+                        text_field::input(&self.global_replace_input)
                             .appearance(false)
                             .bordered(false)
                             .prefix(Icon::default().path("icons/replace.svg").size(px(14.)).text_color(pal.text_dimmed)),

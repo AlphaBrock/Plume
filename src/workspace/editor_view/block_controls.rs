@@ -11,7 +11,6 @@ use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{Icon, Selectable, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::input::Input;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -22,6 +21,7 @@ use crate::markdown::richtext::{LeafAddr, RichBlock, clamp_str_boundary};
 use crate::media::image_cache;
 use crate::ui::i18n::Locale;
 use crate::ui::motion;
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::{
     floating_toolbar, menu_key, tool_cell, tool_divider, tool_icon, tool_icon_btn, tool_tip,
@@ -323,17 +323,20 @@ impl MarkdownWorkspace {
                                         .border_color(pal.border)
                                         .px(px(2.))
                                         .child(
-                                            Input::new(&lang_in_view)
-                                                .small()
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .cleanable(true)
-                                                .prefix(
-                                                    Icon::default()
-                                                        .path("icons/search.svg")
-                                                        .size(px(15.))
-                                                        .text_color(pal.text_dimmed),
-                                                ),
+                                            text_field::popover_field(
+                                                &lang_in_view,
+                                                text_field::input(&lang_in_view)
+                                                    .small()
+                                                    .appearance(false)
+                                                    .bordered(false)
+                                                    .cleanable(true)
+                                                    .prefix(
+                                                        Icon::default()
+                                                            .path("icons/search.svg")
+                                                            .size(px(15.))
+                                                            .text_color(pal.text_dimmed),
+                                                    ),
+                                            ),
                                         ),
                                 ),
                             )

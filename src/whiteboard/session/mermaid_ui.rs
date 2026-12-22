@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, Entity, FontWeight, ImageSource, RenderImage, SharedString, Window,
@@ -16,6 +16,7 @@ use gpui_kit::{
 use crate::media::image_cache;
 use crate::ui::i18n::Locale;
 use crate::ui::motion;
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{Element, Vec2, vec2};
 use crate::whiteboard::{mermaid, render};
@@ -261,7 +262,7 @@ impl WhiteboardSession {
             .border_color(pal.border)
             .bg(pal.paper_bg)
             .font_family(crate::platform::MONO_FONT)
-            .child(Textarea::new(&self.mermaid_input).appearance(false).h(px(PREVIEW.1 - 10.)));
+            .child(text_field::textarea(&self.mermaid_input).appearance(false).h(px(PREVIEW.1 - 10.)));
         // 预览区：图居中，放不满的地方用浅灰底；写错时显示出错说明
         let preview = div()
             .w(px(PREVIEW.0))

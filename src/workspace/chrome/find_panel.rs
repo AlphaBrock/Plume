@@ -9,13 +9,14 @@ use gpui_kit::{
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Selectable, Sizable, WindowExt, h_flex, v_flex};
-use gpui_kit::component::input::{Input, Position};
+use gpui_kit::component::input::Position;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::prelude::*;
 
 use crate::markdown::richtext::{LeafAddr, RichBlock, SearchHit, clamp_str_boundary};
 use crate::ui::motion;
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{EditorViewMode, OverlayKind, lucide_icon};
@@ -349,7 +350,7 @@ impl MarkdownWorkspace {
                             .border_color(pal.border)
                             .px(px(4.))
                             .child(
-                                Input::new(&self.find_input)
+                                text_field::input(&self.find_input)
                                     .appearance(false)
                                     .bordered(false)
                                     .suffix(
@@ -409,7 +410,7 @@ impl MarkdownWorkspace {
                             .border_color(pal.border)
                             .px(px(4.))
                             .child(
-                                Input::new(&self.replace_input)
+                                text_field::input(&self.replace_input)
                                     .appearance(false)
                                     .bordered(false)
                                     .cleanable(true),
@@ -479,6 +480,7 @@ impl MarkdownWorkspace {
                 .when(presence.open, |d| {
                     d.cursor_default()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                             this.dismiss_on_outside(OverlayKind::Find, window, cx)
                         }))

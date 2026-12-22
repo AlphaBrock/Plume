@@ -1,6 +1,5 @@
 //! 样式面板和它弹出的调色板、箭头面板：按选中的元素列出能改的颜色、线型、字体等。
 
-use gpui_kit::component::input::Input;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
@@ -11,6 +10,7 @@ use gpui_kit::{
 
 use crate::ui::i18n::Locale;
 use crate::ui::motion::{self, PopoverDirection};
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{
     ArrowKind, Color, FillStyle, Font, Head, Kind, StrokeStyle, Style,
@@ -416,7 +416,7 @@ impl WhiteboardSession {
 
         sections.push(title(t("wb_hex_color")).into_any_element());
         sections.push(
-            Input::new(&self.hex_input)
+            text_field::input(&self.hex_input)
                 .small()
                 .focus_bordered(false)
                 .prefix(div().text_color(muted).child("#"))
@@ -806,7 +806,7 @@ impl WhiteboardSession {
                         .child("100"),
                 );
             let input = div().w(px(OPACITY_INPUT_WIDTH)).flex_none().child(
-                Input::new(&self.opacity_input)
+                text_field::input(&self.opacity_input)
                     .small()
                     .focus_bordered(false)
                     .suffix(div().text_xs().text_color(muted).child("%")),

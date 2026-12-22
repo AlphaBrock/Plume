@@ -10,7 +10,6 @@ use gpui_kit::{
 use gpui_kit::component::{
     ActiveTheme, ElementExt, Icon, Sizable, WindowExt, h_flex, v_flex,
 };
-use gpui_kit::component::input::Editor;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
 
@@ -18,6 +17,7 @@ use crate::markdown::richtext::RichBlock;
 use crate::media::{image_cache, video_player};
 use crate::ui::i18n::Locale;
 use crate::ui::motion;
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
 
@@ -297,7 +297,7 @@ impl MarkdownWorkspace {
             };
             let editor_h = px(rows as f32 * LINE_H + FRAME_PAD);
             let drawer_inner: AnyElement = if is_editing_vid {
-                Editor::new(&self.video_source_input)
+                text_field::editor(&self.video_source_input)
                     .h(editor_h)
                     .overflow_hidden()
                     .font(theme::mono_font())

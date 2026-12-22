@@ -14,7 +14,6 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
-use gpui_kit::component::input::Input;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -23,6 +22,7 @@ use gpui_kit::prelude::*;
 
 use crate::storage::sidebar;
 use crate::ui::motion;
+use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::menu_key;
 use crate::workspace::MarkdownWorkspace;
@@ -350,7 +350,7 @@ impl MarkdownWorkspace {
                             .border_color(pal.border)
                             .px(px(2.))
                             .child(
-                                Input::new(&self.outline_filter_input)
+                                text_field::input(&self.outline_filter_input)
                                     .small()
                                     .appearance(false)
                                     .bordered(false)

@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use gpui_kit::base::text::editor_host::Caret;
 
-use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::markdown::richtext::{LeafAddr, RichBlock, RichText};
 use crate::ui::motion;
 use super::block_drag::neutral;
 use super::table_drag::{self, MotionChrome};
@@ -119,6 +119,11 @@ impl TableSpot {
 
     pub(in crate::workspace) fn can_remove_cols(&self) -> bool {
         self.cols.len() < self.ncols
+    }
+
+    /// 只按一列排序，而且至少要有两行数据
+    pub(in crate::workspace) fn can_sort(&self) -> bool {
+        self.cols.len() == 1 && self.nrows > 2
     }
 
     /// 能不能往前（上/左）或往后（下/右）挪一格；表头行不参与挪动
@@ -911,6 +916,12 @@ impl MarkdownWorkspace {
                 }
                 true
             }
+            ("v", true) => {
+                // 粘贴从选区左上角开始，接着按平常的粘贴处理
+                self.collapse_table_selection();
+                cx.notify();
+                false
+            }
             _ => {
                 self.table_ui.sel = None;
                 cx.notify();
@@ -1023,6 +1034,87 @@ impl MarkdownWorkspace {
         if matches!(spot.kind, Some(SelKind::Rows | SelKind::Cols)) {
             self.table_ui.sel = Some(CellSel::line(spot.block_id, cols, start, start + span.len() - 1));
         }
+    }
+
+    /// 把 `spot` 覆盖的整行或整列复制一份放在后面（下方/右侧），光标和整行整列选区落到副本上；表头行不能复制
+    pub(in crate::workspace) fn table_duplicate_lines(&mut self, spot: &TableSpot, cols: bool, cx: &mut Context<Self>) {
+        let Some(idx) = self.table_idx(spot.block_id) else {
+            return;
+        };
+        let copy = if cols {
+            self.doc.table_duplicate_cols(idx, spot.cols.clone())
+        } else if spot.rows.start >= 1 {
+            self.doc.table_duplicate_rows(idx, spot.rows.start - 1..spot.rows.end - 1).map(|s| s + 1)
+        } else {
+            None
+        };
+        let Some(start) = copy else {
+            return;
+        };
+        let (count, addr) = if cols {
+            (spot.cols.len(), cell_addr(idx, spot.rows.start, start))
+        } else {
+            self.trigger_flow_expand(idx + 1, Some(spot.rows.len() as f32 * 32.0), cx);
+            (spot.rows.len(), cell_addr(idx, start, spot.cols.start))
+        };
+        self.finish_table_edit(addr, cx);
+        if matches!(spot.kind, Some(SelKind::Rows | SelKind::Cols)) {
+            self.table_ui.sel = Some(CellSel::line(spot.block_id, cols, start, start + count - 1));
+        }
+    }
+
+    /// 按 `spot` 那一列给数据行排序；光标跟着它原来那一行走，整列选区不变
+    pub(in crate::workspace) fn table_sort_by_col(&mut self, spot: &TableSpot, descending: bool, cx: &mut Context<Self>) {
+        let Some(idx) = self.table_idx(spot.block_id).filter(|_| spot.can_sort()) else {
+            return;
+        };
+        #[cfg(windows)]
+        let text_key = |text: &str| crate::platform::text_sort_key(text);
+        #[cfg(not(windows))]
+        let text_key = |text: &str| text.to_lowercase().into_bytes();
+        let Some(order) = self.doc.table_sort_rows(idx, spot.cols.start, descending, &text_key) else {
+            return;
+        };
+        let sel = self.table_ui.sel;
+        let row = match spot.rows.start.checked_sub(1) {
+            Some(old) if spot.kind.is_none() => order.iter().position(|&r| r == old).map_or(0, |r| r + 1),
+            _ => spot.rows.start,
+        };
+        self.finish_table_edit(cell_addr(idx, row, spot.cols.start), cx);
+        self.table_ui.sel = sel;
+    }
+
+    /// 粘贴前收起单元格选区，光标落到它左上角那一格
+    pub(in crate::workspace) fn collapse_table_selection(&mut self) {
+        if let Some(spot) = self.table_spot().filter(|spot| spot.kind.is_some()) {
+            self.place_caret(cell_addr(spot.idx, spot.rows.start, spot.cols.start), Caret::new(0), false);
+        }
+        self.table_ui.sel = None;
+    }
+
+    /// 从光标所在的格子起按格填入 `grid`，填完选中填到的区域。光标不在表格里时什么都不做，返回 `false`
+    pub(in crate::workspace) fn paste_cells(&mut self, grid: &[Vec<RichText>], cx: &mut Context<Self>) -> bool {
+        let Some(LeafAddr::TableCell { block: idx, row, col }) = self.cursor_leaf else {
+            return false;
+        };
+        let Some((old_rows, _)) = self.table_dims(idx) else {
+            return false;
+        };
+        let Some((rows, cols)) = self.doc.table_paste_cells(idx, grid_row(row), col, grid) else {
+            return false;
+        };
+        let added = rows.end.saturating_sub(old_rows);
+        if added > 0 {
+            self.trigger_flow_expand(idx + 1, Some(added as f32 * 32.0), cx);
+        }
+        self.finish_table_edit(cell_addr(idx, rows.start, cols.start), cx);
+        self.table_ui.sel = Some(CellSel {
+            block_id: self.doc.blocks[idx].id(),
+            kind: SelKind::Range,
+            anchor: (rows.start, cols.start),
+            head: (rows.end - 1, cols.end - 1),
+        });
+        true
     }
 
     /// 选中 `spot` 所在的整行或整列

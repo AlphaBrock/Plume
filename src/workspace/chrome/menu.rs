@@ -11,20 +11,25 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Anchor, AnyElement, App, Bounds, Context, Entity, FontWeight, Hsla, InteractiveElement,
+    Action, Anchor, AnyElement, App, Bounds, Context, Entity, Focusable, FontWeight, Hsla, InteractiveElement,
     IntoElement, Keystroke, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle,
-    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px,
+    StatefulInteractiveElement, Styled, Subscription, Window, anchored, deferred, div, point, px,
 };
+use gpui_kit::base::{DeferredPopover, GlobalState, POPUP_PRIORITY};
 use gpui_kit::component::{ActiveTheme, ElementExt, Icon, Sizable, h_flex, v_flex};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{self, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 
 use crate::ui::motion;
+use crate::ui::text_field::{self, TextMenuRequest};
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::types::OverlayKind;
+use crate::workspace::types::{EditorViewMode, OverlayKind};
+
+/// 输入框的菜单要盖住它所在的弹窗和组件浮层
+const TEXT_MENU_PRIORITY: usize = POPUP_PRIORITY + 1;
 
 pub(in crate::workspace) type MenuAction = Rc<dyn Fn(&mut MarkdownWorkspace, &mut Window, &mut Context<MarkdownWorkspace>)>;
 
@@ -165,6 +170,15 @@ pub(in crate::workspace) struct AppMenuState {
     epoch: usize,
     scroll: ScrollHandle,
     sub_scroll: ScrollHandle,
+    /// 输入框的菜单才有
+    text_menu: Option<TextMenuHold>,
+}
+
+/// 输入框的菜单开着时要一直占着的东西。输入框可能在弹窗或浮层里，焦点不在工作区内：
+/// 按键要提前截下来，外层浮层也不能因为点了菜单就当成点到外面而关掉。
+struct TextMenuHold {
+    _keys: Subscription,
+    _popover: DeferredPopover,
 }
 
 impl AppMenuState {
@@ -205,6 +219,8 @@ pub(in crate::workspace) struct MenuGeometry {
     triggers: HashMap<u64, Bounds<Pixels>>,
     sub_rows: HashMap<usize, Bounds<Pixels>>,
     pub(in crate::workspace) sub_panel: Option<Bounds<Pixels>>,
+    /// 主菜单面板
+    panel: Option<Bounds<Pixels>>,
 }
 
 impl MarkdownWorkspace {
@@ -227,6 +243,98 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.show_app_menu(key, position, Anchor::TopLeft, px(196.), entries, cx);
+    }
+
+    /// 输入框的右键菜单。源码编辑器多出「粘贴为纯文本」和「切换到预览」
+    pub(in crate::workspace) fn open_text_menu(&mut self, request: TextMenuRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = Self::locale(cx);
+        let TextMenuRequest { focus, position, can_copy, can_edit } = request;
+        let is_source = focus == self.source_editor.focus_handle(cx);
+        // 动作会经过根节点的监听，等这次更新结束再派发
+        let send = |label: &'static str, action: fn() -> Box<dyn Action>| {
+            let focus = focus.clone();
+            MenuEntry::item(label, move |_, window, cx| {
+                window.focus(&focus, cx);
+                let focus = focus.clone();
+                window.defer(cx, move |window, cx| focus.dispatch_action(&*action(), window, cx));
+            })
+        };
+        let paste = if is_source {
+            let paste = send(locale.text("ctx_paste"), || Box::new(input::Paste));
+            MenuEntry::item(locale.text("ctx_paste"), move |this, window, cx| {
+                if this.paste_media_into_source(window, cx) {
+                    return;
+                }
+                if let MenuEntry::Item { action, .. } = &paste {
+                    action(this, window, cx);
+                }
+            })
+        } else {
+            send(locale.text("ctx_paste"), || Box::new(input::Paste))
+        };
+        let mut entries = vec![
+            send(locale.text("ctx_cut"), || Box::new(input::Cut))
+                .icon("icons/scissors.svg", None)
+                .shortcut("ctrl-x")
+                .disabled(!can_copy || !can_edit),
+            send(locale.text("ctx_copy"), || Box::new(input::Copy)).icon("icons/copy.svg", None).shortcut("ctrl-c").disabled(!can_copy),
+            paste.icon("icons/clipboard-paste.svg", None).shortcut("ctrl-v").disabled(!can_edit),
+        ];
+        if is_source {
+            entries.push(
+                MenuEntry::item(locale.text("ctx_paste_plain"), |this, window, cx| this.paste_plain_text(window, cx))
+                    .icon("icons/clipboard-paste.svg", None)
+                    .shortcut("ctrl-shift-v")
+                    .disabled(!can_edit),
+            );
+        }
+        entries.extend([
+            MenuEntry::separator(),
+            send(locale.text("ctx_select_all"), || Box::new(input::SelectAll)).icon("icons/scan-text.svg", None).shortcut("ctrl-a"),
+        ]);
+        if is_source {
+            entries.extend([
+                MenuEntry::separator(),
+                MenuEntry::item(locale.text("ctx_switch_preview"), |this, window, cx| {
+                    this.set_mode(EditorViewMode::Wysiwyg, window, cx);
+                })
+                .icon("icons/eye.svg", None)
+                .shortcut("ctrl-/"),
+            ]);
+        }
+
+        // 表情搜索框的菜单不能把选择器自己关掉
+        let emoji_picker = self.overlay.emoji_picker.take();
+        self.open_context_menu(menu_key("text-field", 0), position, entries, cx);
+        self.overlay.emoji_picker = emoji_picker;
+
+        let weak = cx.entity().downgrade();
+        let host = window.window_handle().window_id();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() != host {
+                return;
+            }
+            let handled = weak.update(cx, |this, cx| {
+                this.text_menu_open() && this.handle_app_menu_key(&event.keystroke.key, window, cx)
+            });
+            if handled.unwrap_or(false) {
+                cx.stop_propagation();
+            }
+        });
+        if let Some(menu) = self.app_menu.as_mut() {
+            menu.text_menu =
+                Some(TextMenuHold { _keys: keys, _popover: GlobalState::register_deferred_popover(cx) });
+        }
+    }
+
+    fn text_menu_open(&self) -> bool {
+        self.app_menu.as_ref().is_some_and(|menu| menu.text_menu.is_some())
+    }
+
+    /// 鼠标正按在输入框的菜单上：对菜单所属的浮层来说这不算点到外面
+    pub(in crate::workspace) fn pressing_text_menu(&self, window: &Window) -> bool {
+        let panel = self.menu_geometry.borrow().panel;
+        self.text_menu_open() && panel.is_some_and(|b| b.contains(&window.mouse_position()))
     }
 
     /// 下拉按钮：在按钮下方打开；菜单开着时再点就是关。
@@ -286,6 +394,7 @@ impl MarkdownWorkspace {
             epoch: self.app_menu_epoch,
             scroll: ScrollHandle::new(),
             sub_scroll: ScrollHandle::new(),
+            text_menu: None,
         });
         cx.notify();
     }
@@ -295,9 +404,13 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn close_app_menu(&mut self, cx: &mut Context<Self>) {
-        if let Some(prev) = self.app_menu.take() {
+        if let Some(mut prev) = self.app_menu.take() {
+            prev.text_menu = None;
             self.exiting_app_menu = Some(prev);
-            self.menu_geometry.borrow_mut().sub_panel = None;
+            let mut geometry = self.menu_geometry.borrow_mut();
+            geometry.sub_panel = None;
+            geometry.panel = None;
+            drop(geometry);
             cx.notify();
         }
     }
@@ -442,6 +555,7 @@ impl MarkdownWorkspace {
             cx,
         );
         let geometry = self.menu_geometry.clone();
+        let panel_bounds = self.menu_geometry.clone();
         let main_dir = match menu.corner {
             Anchor::BottomLeft | Anchor::BottomRight => motion::PopoverDirection::Up(6.0),
             _ => motion::PopoverDirection::Down(6.0),
@@ -451,6 +565,7 @@ impl MarkdownWorkspace {
                 .overflow_hidden()
                 .when(presence.open, |d| {
                     d.occlude()
+                        .on_prepaint(move |bounds, _, _| panel_bounds.borrow_mut().panel = Some(bounds))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         // 点在主菜单和子菜单以外的地方才关
@@ -471,7 +586,7 @@ impl MarkdownWorkspace {
                 .snap_to_window_with_margin(px(8.))
                 .child(main_panel),
         )
-        .with_priority(4);
+        .with_priority(if menu.key == menu_key("text-field", 0) { TEXT_MENU_PRIORITY } else { 4 });
 
         let sub_entries = menu.open_sub.and_then(|ix| match menu.entries.get(ix) {
             Some(MenuEntry::Submenu { entries, .. }) => Some((ix, entries.clone())),
@@ -776,7 +891,7 @@ pub(in crate::workspace) fn toolbar_input_box(
     input: &Entity<InputState>,
     prefix_icon: Option<&'static str>,
 ) -> Div {
-    let mut field = Input::new(input)
+    let mut field = text_field::input(input)
         .small()
         .appearance(false)
         .bordered(false)
@@ -798,7 +913,7 @@ pub(in crate::workspace) fn toolbar_input_box(
         .border_color(pal.subtle_border)
         .px(px(2.))
         .text_size(px(13.))
-        // 输入框有自己的右键菜单，不再冒泡到编辑区弹第二个
+        // 输入框有自己的右键菜单，不再冒泡到编辑区打开另一份
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(div().flex_1().min_w_0().child(field))
 }
@@ -892,6 +1007,7 @@ mod tests {
             epoch: 0,
             scroll: ScrollHandle::new(),
             sub_scroll: ScrollHandle::new(),
+            text_menu: None,
         };
         menu.sub_scroll.set_offset(point(px(0.), px(-40.)));
         menu.set_open_sub(Some(1));

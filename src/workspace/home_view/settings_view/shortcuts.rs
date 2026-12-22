@@ -4,10 +4,10 @@ use gpui_kit::BoxShadow;
 
 use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, div, px};
 use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::component::input::Input;
 use gpui_kit::prelude::*;
 
 use crate::ui::i18n::Locale;
+use crate::ui::text_field;
 use crate::ui::theme::Palette;
 use crate::workspace::MarkdownWorkspace;
 
@@ -50,7 +50,7 @@ impl MarkdownWorkspace {
             )
             .child(
                 div().flex_1().min_w_0().child(
-                    Input::new(&self.shortcuts_filter_input)
+                    text_field::input(&self.shortcuts_filter_input)
                         .appearance(false)
                         .bordered(false)
                         .cleanable(true),

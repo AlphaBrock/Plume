@@ -14,7 +14,10 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, HWND, LPARAM, LocalFree, WPARAM};
-use windows::Win32::Globalization::GetUserDefaultLocaleName;
+use windows::Win32::Globalization::{
+    GetUserDefaultLocaleName, LCMAP_SORTKEY, LCMapStringEx, LINGUISTIC_IGNORECASE, NORM_IGNOREWIDTH,
+    SORT_DIGITSASNUMBERS,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute,
 };
@@ -41,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
     USER_DEFAULT_SCREEN_DPI, WM_SETICON, WM_USER,
 };
-use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::core::{BOOL, HSTRING, PWSTR, w};
 
 use crate::ui::icon;
 
@@ -508,5 +511,41 @@ mod tests {
         assert!(!is_uma_gpu_name("NVIDIA GeForce RTX 4060 Laptop GPU", false));
         assert!(!is_uma_gpu_name("AMD Radeon RX 7800 XT", false));
         assert!(!is_uma_gpu_name("Intel(R) Arc(TM) A770 Graphics", false));
+    }
+}
+
+/// 文字的排序键，按字节比较就是给人看的顺序：汉字按拼音，不分大小写和全角半角，连着的数字按大小（`2` 在 `10` 前）。
+pub fn text_sort_key(text: &str) -> Vec<u8> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.is_empty() {
+        return Vec::new();
+    }
+    let flags = LCMAP_SORTKEY | LINGUISTIC_IGNORECASE.0 | NORM_IGNOREWIDTH.0 | SORT_DIGITSASNUMBERS.0;
+    // 带 LCMAP_SORTKEY 时返回的长度按字节算
+    let len = unsafe { LCMapStringEx(w!("zh-CN"), flags, &wide, None, None, None, LPARAM(0)) };
+    let fallback = || text.to_lowercase().into_bytes();
+    let Ok(len) = usize::try_from(len) else {
+        return fallback();
+    };
+    // 缓冲区大小这个参数也按字节算，而这里只能传 u16 的个数：按字节数要这么多个 u16，一定装得下
+    let mut buf = vec![0u16; len];
+    let written = unsafe { LCMapStringEx(w!("zh-CN"), flags, &wide, Some(&mut buf), None, None, LPARAM(0)) };
+    if written <= 0 {
+        return fallback();
+    }
+    buf.iter().flat_map(|unit| unit.to_le_bytes()).take(written as usize).collect()
+}
+
+#[cfg(test)]
+mod sort_key_tests {
+    use super::text_sort_key;
+
+    #[test]
+    fn text_sorts_by_pinyin_and_reads_digits_as_numbers() {
+        let mut list = vec!["赵", "item 10", "李", "Item 2", "安", "apple", "Banana", "王"];
+        list.sort_by_key(|t| text_sort_key(t));
+        assert_eq!(list, ["apple", "Banana", "Item 2", "item 10", "安", "李", "王", "赵"]);
+        assert_eq!(text_sort_key("ABC"), text_sort_key("abc"));
+        assert!(text_sort_key("").is_empty());
     }
 }

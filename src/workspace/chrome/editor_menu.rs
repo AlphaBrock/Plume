@@ -1,6 +1,7 @@
 //! 编辑区右键菜单：先判断点中了什么并把光标移过去，再按对象给对应的短菜单。
 
 use std::ops::Range;
+use std::path::PathBuf;
 
 use gpui_kit::{App, Context, MouseDownEvent, Pixels, Point, Window, point, px, rgb};
 use gpui_kit::base::text::editor_host::Caret;
@@ -479,6 +480,18 @@ impl MarkdownWorkspace {
 
     // ---- 图片、链接、脚注、公式 ----
 
+    /// 图片所在的位置：网络图片是「复制图片地址」，本地图片是「打开图片位置」（文件不在时置灰），内嵌的没有
+    fn image_place_entry(&self, locale: Locale, url: &str) -> Option<MenuEntry> {
+        if image_cache::is_remote_uri(url) {
+            return Some(copy_text_entry(locale.text("ctx_copy_image_url"), url.to_string()).icon("icons/link.svg", None));
+        }
+        if url.starts_with("data:") {
+            return None;
+        }
+        let path = image_cache::resolve_local_image_path(url, self.asset_base_dir().as_deref());
+        Some(reveal_entry(locale.text("ctx_reveal_image"), path))
+    }
+
     fn image_menu(&self, locale: Locale, source: SourceSpot) -> Vec<MenuEntry> {
         let Some((addr, _, alt, url)) = self.selected_image_info() else {
             return vec![locate_entry(locale, source)];
@@ -502,10 +515,16 @@ impl MarkdownWorkspace {
             paste_entry(locale),
             sep(),
         ];
+        let mut place = Vec::new();
         if self.is_whiteboard_image(&url)
             && let Some(id) = self.doc.blocks.get(addr.block_index()).map(RichBlock::id)
         {
-            out.extend([edit_whiteboard_image_entry(locale, id, alt, url), sep()]);
+            place.push(edit_whiteboard_image_entry(locale, id, alt, url.clone()));
+        }
+        place.extend(self.image_place_entry(locale, &url));
+        if !place.is_empty() {
+            out.append(&mut place);
+            out.push(sep());
         }
         if matches!(addr, LeafAddr::TableCell { .. }) {
             out.extend(self.nested_table_menu(locale));
@@ -531,14 +550,16 @@ impl MarkdownWorkspace {
     fn inline_entries(&self, locale: Locale, object: InlineObject) -> Vec<MenuEntry> {
         match object {
             InlineObject::Link { url } => vec![
-                MenuEntry::item(locale.text("link_open"), move |this, window, cx| {
-                    this.open_document_link(&url, None, window, cx);
+                MenuEntry::item(locale.text("link_open"), {
+                    let url = url.clone();
+                    move |this, window, cx| this.open_document_link(&url, None, window, cx)
                 })
                 .icon("icons/external-link.svg", None)
                 .hint(locale.text("hint_ctrl_click")),
                 MenuEntry::item(locale.text("link_edit"), |this, window, cx| this.open_link_dialog(window, cx))
                     .icon("icons/pencil.svg", None)
                     .shortcut("ctrl-k"),
+                copy_text_entry(locale.text("ctx_copy_link"), url),
                 MenuEntry::item(locale.text("link_remove"), |this, window, cx| {
                     let Some(addr) = this.cursor_leaf else {
                         return;
@@ -733,13 +754,21 @@ impl MarkdownWorkspace {
         } else {
             (locale.text("video_play"), "icons/play.svg")
         };
-        vec![
+        let place = (!image_cache::is_remote_uri(&src)).then(|| {
+            let path = video_player::resolve_local_video_path(&src, self.asset_base_dir().as_deref());
+            reveal_entry(locale.text("ctx_reveal_video"), path)
+        });
+        let mut out = vec![
             MenuEntry::item(label, move |this, _, cx| this.toggle_inline_video(id, src.clone(), cx)).icon(icon, None),
             MenuEntry::item(locale.text("video_open_external"), move |_, _, cx| cx.open_url(&open_target))
                 .icon("icons/external-link.svg", None),
+        ];
+        out.extend(place);
+        out.extend([
             MenuEntry::separator(),
             edit_source_entry(locale, editing, move |this, window, cx| this.toggle_video_edit(id, window, cx)),
-        ]
+        ]);
+        out
     }
 
     /// 没有选区时能不能剪切、复制，看设置里有没有开「无选区时复制整行」
@@ -775,6 +804,8 @@ impl MarkdownWorkspace {
         let mut col = self.shift_entries(locale, &spot, true);
         col.push(sep());
         col.extend(self.align_entries(locale, &spot));
+        col.push(sep());
+        col.extend(sort_entries(locale, &spot));
         col.extend([sep(), select_line_entry(locale, &spot, true)]);
         let table = vec![
             select_table_entry(locale, id),
@@ -816,17 +847,13 @@ impl MarkdownWorkspace {
         let sep = MenuEntry::separator;
         let mut out = vec![self.cut_entry(locale), self.copy_entry(locale)];
         if spot.kind == Some(SelKind::Range) {
-            let (id, row, col) = (spot.block_id, spot.rows.start, spot.cols.start);
             out.push(
-                MenuEntry::item(locale.text("ctx_paste"), move |this, window, cx| {
-                    let Some(idx) = this.block_index_of(id) else {
-                        return;
-                    };
-                    this.table_ui.sel = None;
-                    this.place_caret(cell_addr(idx, row, col), Caret::new(0), false);
+                MenuEntry::item(locale.text("ctx_paste"), |this, window, cx| {
+                    this.collapse_table_selection();
                     this.paste_from_clipboard(window, cx);
                 })
-                .icon("icons/clipboard-paste.svg", None),
+                .icon("icons/clipboard-paste.svg", None)
+                .shortcut("ctrl-v"),
             );
         }
         let clear = spot.clone();
@@ -844,7 +871,8 @@ impl MarkdownWorkspace {
             }
             Some(SelKind::Cols) => {
                 out.extend(self.shift_entries(locale, &spot, true));
-                out.push(align_menu(locale, self.align_entries(locale, &spot)));
+                out.extend([sep(), align_menu(locale, self.align_entries(locale, &spot))]);
+                out.extend(sort_entries(locale, &spot));
                 out.extend([sep(), remove_line_entry(locale, &spot, true)]);
             }
             _ => {
@@ -883,6 +911,7 @@ impl MarkdownWorkspace {
         Some(MenuEntry::submenu(locale.text("ctx_table"), items).icon("icons/table.svg", None))
     }
 
+    /// 整行/整列的「上移、下移」（或「左移、右移」）和「创建副本」
     fn shift_entries(&self, locale: Locale, spot: &TableSpot, cols: bool) -> Vec<MenuEntry> {
         let specs = if cols {
             [
@@ -903,6 +932,12 @@ impl MarkdownWorkspace {
                     .icon(icon, None)
                     .disabled(!spot.can_shift(cols, forward))
             })
+            .chain(std::iter::once_with(|| {
+                let at = spot.clone();
+                MenuEntry::item(locale.text("tree_duplicate"), move |this, _, cx| this.table_duplicate_lines(&at, cols, cx))
+                    .icon("icons/copy-plus.svg", None)
+                    .disabled(!cols && spot.rows.start == 0)
+            }))
             .collect()
     }
 
@@ -1052,6 +1087,19 @@ fn copy_text_entry(label: &'static str, text: String) -> MenuEntry {
 }
 
 /// 卡片的「编辑源码」；正在编辑时是「完成」
+/// 在资源管理器里选中文件；找不到文件时置灰
+fn reveal_entry(label: &'static str, path: Option<PathBuf>) -> MenuEntry {
+    let missing = path.is_none();
+    MenuEntry::item(label, move |_, _, _| {
+        #[cfg(windows)]
+        if let Some(path) = &path {
+            crate::platform::reveal_in_explorer(path);
+        }
+    })
+    .icon("icons/folder-open.svg", None)
+    .disabled(missing)
+}
+
 fn edit_source_entry(
     locale: Locale,
     editing: bool,
@@ -1074,6 +1122,20 @@ fn edit_whiteboard_image_entry(locale: Locale, block_id: u64, alt: String, url: 
 
 fn align_menu(locale: Locale, entries: Vec<MenuEntry>) -> MenuEntry {
     MenuEntry::submenu(locale.text("ctx_table_align"), entries).icon("icons/text-align-start.svg", None)
+}
+
+/// 按这一列升序、降序排；数据不到两行或选了好几列时置灰
+fn sort_entries(locale: Locale, spot: &TableSpot) -> [MenuEntry; 2] {
+    [
+        (locale.text("table_sort_asc"), "icons/arrow-down-narrow-wide.svg", false),
+        (locale.text("table_sort_desc"), "icons/arrow-down-wide-narrow.svg", true),
+    ]
+    .map(|(label, icon, descending)| {
+        let at = spot.clone();
+        MenuEntry::item(label, move |this, _, cx| this.table_sort_by_col(&at, descending, cx))
+            .icon(icon, None)
+            .disabled(!spot.can_sort())
+    })
 }
 
 fn select_table_entry(locale: Locale, block_id: u64) -> MenuEntry {
