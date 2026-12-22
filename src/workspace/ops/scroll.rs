@@ -466,8 +466,8 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
-    /// 算出让第 `pos` 行居中的大纲偏移，交给 `tick_outline_scroll` 逐帧缓动过去。
-    /// 还没量过行高（第一次显示）时退回到直接跳过去。
+    /// 算出让第 `pos` 行居中的大纲偏移，交给 `tick_outline_scroll` 逐帧滑过去。
+    /// 还没量过行高（第一次显示）或系统要求减少动画时直接跳过去。
     pub(in crate::workspace) fn follow_outline_row(&self, pos: usize, total: usize, window: &mut Window) {
         // last_item_size：item 是去掉内边距后的可视区，contents 是所有行的总高
         let (content_h, viewport_h, cur, real_max_y) = {
@@ -493,7 +493,7 @@ impl MarkdownWorkspace {
         if row_top >= vis_top && row_top + row_h <= vis_bottom {
             return;
         }
-        // 用真实 max_offset() 钳制目标，防止目标超出实际可滚范围导致 tick_outline_scroll 永久空转
+        // 用真实 max_offset() 钳制目标，不滑向滚不到的地方
         let max_scroll = if real_max_y > 0.5 {
             real_max_y.min((content_h - viewport_h).max(0.))
         } else {
@@ -504,35 +504,43 @@ impl MarkdownWorkspace {
             self.outline_scroll_anim.set(None);
             return;
         }
-        self.outline_scroll_anim.set(Some((target, cur)));
+        if self.last_reduce_motion {
+            self.outline_scroll_anim.set(None);
+            let handle = self.outline_scroll.0.borrow().base_handle.clone();
+            handle.set_offset(point(handle.offset().x, px(target)));
+            return;
+        }
+        // 还在滑就带着现在的速度转向新目标
+        let mut spring = match self.outline_scroll_anim.get() {
+            Some((spring, last)) if (cur - last).abs() <= 1.0 => spring,
+            _ => motion::Spring::new(cur, motion::SPRING_SCROLL).with_rest(motion::PIXEL_REST),
+        };
+        spring.animate_to(target);
+        self.outline_scroll_anim.set(Some((spring, cur)));
         window.request_animation_frame();
     }
 
-    /// 大纲平滑滚动的一帧：每帧走剩余距离的一部分（先快后慢），用户自己滚了或已被边界钳住就立刻停下。
+    /// 大纲平滑滚动的一帧：按弹簧现在的位置摆放，用户自己滚了就立刻停下。
     pub(in crate::workspace) fn tick_outline_scroll(&self, window: &mut Window) {
-        let Some((target, last)) = self.outline_scroll_anim.get() else {
+        let Some((mut spring, last)) = self.outline_scroll_anim.get() else {
             return;
         };
         let handle = self.outline_scroll.0.borrow().base_handle.clone();
         let cur = f32::from(handle.offset().y);
         let max_y = f32::from(handle.max_offset().y.abs());
-        let clamped_target = target.clamp(-max_y, 0.0);
         if (cur - last).abs() > 1.0 {
             self.outline_scroll_anim.set(None);
             return;
         }
-        let next = if (clamped_target - cur).abs() < 0.5 {
-            clamped_target
-        } else {
-            cur + (clamped_target - cur) * 0.22
-        };
-        handle.set_offset(point(handle.offset().x, px(next)));
-        let applied = f32::from(handle.offset().y);
-        if (applied - clamped_target).abs() < 0.5 || (applied - cur).abs() < 0.05 {
-            self.outline_scroll_anim.set(None);
-        } else {
-            self.outline_scroll_anim.set(Some((clamped_target, applied)));
+        spring.on_frame_render();
+        let moving = spring.is_moving() && !self.last_reduce_motion;
+        let next = if moving { spring.value() } else { spring.target() };
+        handle.set_offset(point(handle.offset().x, px(next.clamp(-max_y, 0.0))));
+        if moving {
+            self.outline_scroll_anim.set(Some((spring, f32::from(handle.offset().y))));
             window.request_animation_frame();
+        } else {
+            self.outline_scroll_anim.set(None);
         }
     }
 

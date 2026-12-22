@@ -55,6 +55,11 @@ impl<const N: usize> Spring<N> {
         Self { p, v: [0.0; N], target }
     }
 
+    /// 从 `p` 弹回原位，沿用 `prev` 现在的速度：连着触发时不会一顿一顿
+    fn home_from(p: [f32; N], prev: Option<&Self>) -> Self {
+        Self { p, v: prev.map_or([0.0; N], |s| s.v), target: [0.0; N] }
+    }
+
     fn resting(&self) -> bool {
         self.p == self.target && self.v == [0.0; N]
     }
@@ -408,9 +413,10 @@ impl MarkdownWorkspace {
         }
         let mut m = self.block_motion.borrow_mut();
         let accum = |shifts: &mut HashMap<u64, Spring<2>>, id: u64, dy: f32| {
-            let prev = shifts.get(&id).map_or([0.0, 0.0], |s| s.p);
-            let next_y = (prev[1] + dy).clamp(-260.0, 260.0);
-            shifts.insert(id, Spring::from_to([prev[0], next_y], [0.0, 0.0]));
+            let prev = shifts.get(&id).copied();
+            let [x, y] = prev.map_or([0.0, 0.0], |s| s.p);
+            let next_y = (y + dy).clamp(-260.0, 260.0);
+            shifts.insert(id, Spring::home_from([x, next_y], prev.as_ref()));
         };
         if moved_dy.abs() > 0.5 {
             accum(&mut m.shifts, moved_id, moved_dy);
@@ -432,10 +438,10 @@ impl MarkdownWorkspace {
             return;
         }
         let mut m = self.block_motion.borrow_mut();
-        let prev = m.shifts.get(&block_id).map_or([0.0, 0.0], |s| s.p);
-        let next_x = (prev[0] + start_dx).clamp(-72.0, 72.0);
-        m.shifts
-            .insert(block_id, Spring::from_to([next_x, prev[1]], [0.0, 0.0]));
+        let prev = m.shifts.get(&block_id).copied();
+        let [x, y] = prev.map_or([0.0, 0.0], |s| s.p);
+        let next_x = (x + start_dx).clamp(-72.0, 72.0);
+        m.shifts.insert(block_id, Spring::home_from([next_x, y], prev.as_ref()));
     }
 
     /// 还有块被拖拽浮起成卡片（拖拽期间先不画光标，键盘交换/缩进时仍保持光滑光标可见）
@@ -762,5 +768,27 @@ fn card_shadow(dark: bool, a: f32) -> Vec<BoxShadow> {
             s(black.opacity(0.18), 12.0, 32.0, -8.0),
             s(black.opacity(0.08), 3.0, 8.0, -2.0),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_moves_keep_the_speed_and_still_come_to_rest() {
+        let mut s = Spring::home_from([0.0, -40.0], None);
+        for _ in 0..5 {
+            s.step(1.0 / 60.0);
+        }
+        assert!(s.v[1] > 0.0);
+        // 还没停又换了一次：位置叠上新的一段，速度不清零
+        let again = Spring::home_from([s.p[0], s.p[1] - 40.0], Some(&s));
+        assert_eq!(again.v, s.v);
+        let mut s = again;
+        for _ in 0..120 {
+            s.step(1.0 / 60.0);
+        }
+        assert!(s.resting());
     }
 }

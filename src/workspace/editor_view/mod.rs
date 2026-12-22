@@ -1386,11 +1386,9 @@ impl MarkdownWorkspace {
         // 正文页宽切换时的纯 GPU 亚像素过渡（与全站 `animate_view_dir` 同源：零重排、零灰条、零跳行抖动）
         let surface_node: AnyElement = match &self.page_width_anim {
             Some(anim) => {
-                let p = anim.progress.value().clamp(0.0, 1.0);
-                let dx = (1.0 - p) * anim.start_dx;
-                let alpha = (0.28 + 0.72 * p).clamp(0.28, 1.0);
+                let alpha = anim.opacity();
                 motion::offset(
-                    dx,
+                    anim.dx(),
                     0.0,
                     div()
                         .w_full()

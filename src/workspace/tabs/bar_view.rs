@@ -14,6 +14,7 @@ use gpui_kit::prelude::*;
 
 use crate::platform;
 use crate::storage::sidebar;
+use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::chrome::menu::{MenuEntry, menu_key, tool_cell, tool_tip};
 use crate::workspace::MarkdownWorkspace;
@@ -33,16 +34,9 @@ impl LensAxis {
     }
 
     fn step(&mut self, target: f32, dt: f32) -> bool {
-        let omega = std::f32::consts::TAU / 0.25;
-        let zeta = 0.72;
-        let dt = dt.clamp(0.0, 1.0 / 30.0);
-        // 二阶半隐式子步进，任意刷新率下稳定不发散
-        let sub = dt * 0.5;
-        for _ in 0..2 {
-            let acc = -omega * omega * (self.pos - target) - 2.0 * zeta * omega * self.vel;
-            self.vel += acc * sub;
-            self.pos += self.vel * sub;
-        }
+        let (offset, vel) = motion::LENS.advance(self.pos - target, self.vel, dt.clamp(0.0, 1.0 / 30.0));
+        self.pos = target + offset;
+        self.vel = vel;
         let settled = (self.pos - target).abs() < 0.15 && self.vel.abs() < 2.0;
         if settled {
             self.pos = target;

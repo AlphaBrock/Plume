@@ -47,6 +47,24 @@ impl SpringParams {
     fn zeta(self) -> f32 {
         self.damping.clamp(0.05, 1.0)
     }
+
+    /// 相对目标的偏移 `x0`、速度 `v0`，过 `t` 秒后变成多少。按公式直接算，不受刷新率影响
+    pub fn advance(self, x0: f32, v0: f32, t: f32) -> (f32, f32) {
+        let w = self.omega();
+        let z = self.zeta();
+        if z >= 0.999 {
+            let b = v0 + w * x0;
+            let e = (-w * t).exp();
+            ((x0 + b * t) * e, (v0 - w * t * b) * e)
+        } else {
+            let wd = w * (1.0 - z * z).sqrt();
+            let e = (-z * w * t).exp();
+            let (sin, cos) = (wd * t).sin_cos();
+            let x = e * (x0 * cos + (v0 + z * w * x0) / wd * sin);
+            let v = e * (v0 * cos - (z * w * v0 + w * w * x0) / wd * sin);
+            (x, v)
+        }
+    }
 }
 
 /// 进场（看图弹开与还原、白板弹起、幻灯片）：柔润轻弹性（~3.8% 微弹，舒展不生硬）
@@ -96,9 +114,11 @@ pub const CONTROL_SPRING: BaseSpring =
 pub const MOVE_SPRING: BaseSpring = BaseSpring::new(Duration::from_millis(250))
     .with_damping(0.64)
     .with_epsilon(0.1);
-/// Traveling Lens 滑动胶囊/指示条（导航栏、标签栏、页宽卡片、大纲指示条、演示工具栏）
-pub const LENS_SPRING: BaseSpring = BaseSpring::new(Duration::from_millis(250))
-    .with_damping(0.64)
+/// Traveling Lens 滑动胶囊/指示条的手感（导航栏、标签栏、页宽卡片、大纲指示条、演示工具栏）
+pub const LENS: SpringParams = SpringParams::new(0.25, 0.64);
+/// `LENS` 的 `spring_px` 版本；标签栏的指示条在绘制阶段自己逐帧推进，直接用 `LENS`
+pub const LENS_SPRING: BaseSpring = BaseSpring::new(Duration::from_millis((LENS.response * 1000.0) as u64))
+    .with_damping(LENS.damping)
     .with_epsilon(0.15);
 /// 二级子菜单纵向滑移变形（在更多菜单不同行间切换时平滑随行）
 pub const SUBMENU_MORPH_SPRING: BaseSpring = BaseSpring::new(Duration::from_millis(235))
@@ -301,21 +321,7 @@ impl Spring {
 
     /// `t` 秒后相对目标的 (偏移, 速度)
     fn state_at(&self, t: f32) -> (f32, f32) {
-        let (x0, v0) = (self.x0, self.v0);
-        let w = self.params.omega();
-        let z = self.params.zeta();
-        if z >= 0.999 {
-            let b = v0 + w * x0;
-            let e = (-w * t).exp();
-            ((x0 + b * t) * e, (v0 - w * t * b) * e)
-        } else {
-            let wd = w * (1.0 - z * z).sqrt();
-            let e = (-z * w * t).exp();
-            let (sin, cos) = (wd * t).sin_cos();
-            let x = e * (x0 * cos + (v0 + z * w * x0) / wd * sin);
-            let v = e * (v0 * cos - (z * w * v0 + w * w * x0) / wd * sin);
-            (x, v)
-        }
+        self.params.advance(self.x0, self.v0, t)
     }
 
     fn current(&self) -> Option<(f32, f32)> {
@@ -1217,6 +1223,21 @@ mod tests {
         s.jump(0.0);
         assert!(!s.is_moving());
         assert_eq!(s.value(), 0.0);
+    }
+
+    #[test]
+    fn advancing_in_small_steps_lands_where_one_big_step_does() {
+        for p in [LENS, SPRING_SCROLL] {
+            let (x, v) = p.advance(-200.0, 300.0, 0.12);
+            for hz in [60.0f32, 144.0, 180.0] {
+                let n = (0.12 * hz).round();
+                let (mut sx, mut sv) = (-200.0, 300.0);
+                for _ in 0..n as usize {
+                    (sx, sv) = p.advance(sx, sv, 0.12 / n);
+                }
+                assert!((sx - x).abs() < 0.1 && (sv - v).abs() < 2.0, "{p:?} {hz} Hz: {sx} vs {x}");
+            }
+        }
     }
 
     #[test]

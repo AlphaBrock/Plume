@@ -429,9 +429,55 @@ pub(in crate::workspace) struct FlowShiftAnim {
 /// 实际列宽首帧一步到位（避免多行文字逐帧跳行与滚动锚点拉扯抖动），
 /// 以与全站视图切换同源的临界阻尼弹簧驱动纯 GPU 亚像素方向滑入 + 柔和显影。
 pub(in crate::workspace) struct PageWidthAnim {
-    pub(in crate::workspace) progress: motion::Spring,
-    /// 起始水平微偏移（px）：变宽时为正（从原较窄左缘方向向外舒展），变窄时为负（向内收敛）。
-    pub(in crate::workspace) start_dx: f32,
+    /// 显影进度 0..1
+    fade: motion::Spring,
+    /// 水平微偏移（px），弹回 0
+    slide: motion::Spring,
+}
+
+impl PageWidthAnim {
+    /// 上一次的偏移剩得比这多，就算还看得出在滑
+    const SLIDING: f32 = 2.0;
+
+    /// `start_dx` 为起始偏移：变宽时为正（从原较窄左缘方向向外舒展），变窄时为负（向内收敛）。
+    pub(in crate::workspace) fn new(start_dx: f32) -> Self {
+        let mut fade = motion::Spring::new(0.0, motion::SPRING_PAGE_WIDTH);
+        fade.animate_to(1.0);
+        Self { fade, slide: Self::slide_from(start_dx) }
+    }
+
+    fn slide_from(dx: f32) -> motion::Spring {
+        let mut slide = motion::Spring::new(dx, motion::SPRING_PAGE_WIDTH).with_rest(motion::PIXEL_REST);
+        slide.animate_to(0.0);
+        slide
+    }
+
+    /// 没播完又换了页宽：文字重新折行，要再显影一次；还在滑就让它从现在的位置接着滑完，不拽回起点
+    pub(in crate::workspace) fn restart(&mut self, start_dx: f32) {
+        let shown = self.fade.value().min(0.25);
+        self.fade.jump(shown);
+        self.fade.animate_to(1.0);
+        if self.dx().abs() < Self::SLIDING {
+            self.slide = Self::slide_from(start_dx);
+        }
+    }
+
+    pub(in crate::workspace) fn dx(&self) -> f32 {
+        self.slide.value()
+    }
+
+    pub(in crate::workspace) fn opacity(&self) -> f32 {
+        0.28 + 0.72 * self.fade.value().clamp(0.0, 1.0)
+    }
+
+    fn on_frame_render(&mut self) {
+        self.fade.on_frame_render();
+        self.slide.on_frame_render();
+    }
+
+    fn is_moving(&self) -> bool {
+        self.fade.is_moving() || self.slide.is_moving()
+    }
 }
 
 /// 源码切回所见即所得后的目标块瞬时定位信标（820ms 柔和淡出，纯覆盖层零重排）。
@@ -712,8 +758,8 @@ pub struct MarkdownWorkspace {
     outline_scroll: UniformListScrollHandle,
     /// 大纲上次跟随到的标题：编辑器滚到新章节时才把大纲滚过去，用户自己翻大纲不会被拽回
     outline_followed: Cell<Option<usize>>,
-    /// 大纲跟随的平滑滚动：(目标偏移, 上一帧设下的偏移)。用户自己滚了大纲（偏移对不上）就停
-    outline_scroll_anim: Cell<Option<(f32, f32)>>,
+    /// 大纲跟随的平滑滚动：(偏移的弹簧, 上一帧设下的偏移)。用户自己滚了大纲（偏移对不上）就停
+    outline_scroll_anim: Cell<Option<(motion::Spring, f32)>>,
     /// 是否优先按光标所在块高亮大纲（点击大纲项或在当前视口内编辑/点击时为 true，用户主动滚轮滚动后置为 false 交由 Scroll-Spy 接管）。
     outline_prefer_cursor: Cell<bool>,
     /// 上一次稳定帧记录的视口锚点与正在执行的缩放/改窗大小视口还原锚点。
@@ -754,7 +800,7 @@ impl MarkdownWorkspace {
             || self.focus_spot.as_ref().is_some_and(|(_, _, s)| s.is_moving())
             || self.scroll_anim_target.is_some()
             || self.flow_shift_anim.as_ref().is_some_and(|a| a.spring.is_moving())
-            || self.page_width_anim.as_ref().is_some_and(|a| a.progress.is_moving())
+            || self.page_width_anim.as_ref().is_some_and(PageWidthAnim::is_moving)
             || self.source.beacon_active()
             || self.agent.flash.as_ref().is_some_and(|f| f.is_active_at(now))
             || self
@@ -1099,8 +1145,8 @@ impl Render for MarkdownWorkspace {
             }
         }
         if let Some(anim) = &mut self.page_width_anim {
-            anim.progress.on_frame_render();
-            if anim.progress.is_moving()
+            anim.on_frame_render();
+            if anim.is_moving()
                 && !cx.reduce_motion()
                 && !self.show_home
                 && self.presentation.is_none()

@@ -1207,15 +1207,9 @@ impl MarkdownWorkspace {
                     if (old_col_w - new_col_w).abs() >= 1.5 {
                         // 变宽时左缘向外扩（+14px → 0 向左舒展），变窄时向内收（-14px → 0 向右收敛）
                         let start_dx = if new_col_w > old_col_w { 14.0 } else { -14.0 };
-                        if let Some(anim) = self.page_width_anim.as_mut() {
-                            let cur = anim.progress.value().min(0.25);
-                            anim.progress.jump(cur);
-                            anim.progress.animate_to_with(1.0, motion::SPRING_PAGE_WIDTH);
-                            anim.start_dx = start_dx;
-                        } else {
-                            let mut progress = motion::Spring::new(0.0, motion::SPRING_PAGE_WIDTH);
-                            progress.animate_to_with(1.0, motion::SPRING_PAGE_WIDTH);
-                            self.page_width_anim = Some(PageWidthAnim { progress, start_dx });
+                        match self.page_width_anim.as_mut() {
+                            Some(anim) => anim.restart(start_dx),
+                            None => self.page_width_anim = Some(PageWidthAnim::new(start_dx)),
                         }
                     } else {
                         self.page_width_anim = None;
@@ -1247,6 +1241,21 @@ mod tests {
         assert_eq!(next_page_width(PageWidth::Standard), PageWidth::Wide);
         assert_eq!(next_page_width(PageWidth::Wide), PageWidth::Full);
         assert_eq!(next_page_width(PageWidth::Full), PageWidth::Standard);
+    }
+
+    #[test]
+    fn switching_page_width_midway_keeps_the_offset_but_fades_again() {
+        let mut anim = PageWidthAnim::new(14.0);
+        // 还在滑：接着原来的位置，不跳到另一边
+        anim.slide.jump(8.0);
+        anim.fade.jump(0.9);
+        anim.restart(-14.0);
+        assert_eq!(anim.dx(), 8.0);
+        assert!(anim.opacity() < 0.9, "重新折行要用显影盖住");
+        // 已经看不出在滑：按新方向重新来
+        anim.slide.jump(0.5);
+        anim.restart(-14.0);
+        assert!(anim.dx() < 0.0, "{}", anim.dx());
     }
 
     #[test]

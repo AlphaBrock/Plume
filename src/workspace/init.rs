@@ -281,6 +281,8 @@ impl MarkdownWorkspace {
             this.memory.note_window_active(active);
             if active {
                 this.agent.last_active_ms = crate::agent::activity::now_ms();
+                // Windows 上改了系统的“动画效果”开关没有人通知，切回窗口时重新读一次
+                gpui_kit::base::apply_system_reduce_motion(cx);
                 // 切回窗口时立即后台核对所有已打开标签的 `(mtime, len)`（零 UI 阻塞，无 3 秒漏检），
                 // 支持外部编辑器/终端修改文件后即时自动重载（干净标签）或弹出可点击重载提示（未保存冲突）。
                 this.sync_open_tabs_from_disk(window, cx);
