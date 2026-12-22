@@ -113,7 +113,7 @@ impl MarkdownWorkspace {
             || self.overlay.block_menu.is_some()
             || self.overlay.emoji_picker.is_some()
             || self.app_menu.is_some()
-            || self.overlay.command_palette.is_some();
+            || self.centered_overlay_open();
 
         if blocked {
             if self.footnote.pill_hovered {
@@ -184,7 +184,7 @@ impl MarkdownWorkspace {
             || self.overlay.block_menu.is_some()
             || self.overlay.emoji_picker.is_some()
             || self.app_menu.is_some()
-            || self.overlay.command_palette.is_some()
+            || self.centered_overlay_open()
         {
             return None;
         }

@@ -128,6 +128,8 @@ impl MarkdownWorkspace {
                 let _ = w_open.update(cx, |ws, cx| {
                     ws.more_menu_open = open;
                     if open {
+                        // 顶栏不在遮罩里：菜单打开时收起命令面板和全局搜索，不叠在一起
+                        ws.dismiss_centered_overlays();
                         ws.more_menu_epoch = ws.more_menu_epoch.wrapping_add(1);
                     } else {
                         ws.more_submenu = None;
@@ -375,6 +377,8 @@ impl MarkdownWorkspace {
                 if !in_home {
                     let w_find = weak_more.clone();
                     let pop_find = pop_ent.clone();
+                    let w_global = weak_more.clone();
+                    let pop_global = pop_ent.clone();
                     let w_cmd = weak_more.clone();
                     let pop_cmd = pop_ent.clone();
 
@@ -447,6 +451,23 @@ impl MarkdownWorkspace {
                                 pop_find.update(cx, |s, cx| s.dismiss(window, cx));
                                 let _ = w_find.update(cx, |this, cx| {
                                     this.open_find_panel(false, window, cx);
+                                });
+                            }),
+                        )
+                        // 有的中文输入法把 Ctrl+Shift+F 用作简繁切换，快捷键到不了 Plume，这里给一个点得到的入口
+                        .child(
+                            main_row(
+                                "more-global-search",
+                                "icons/folder-search.svg",
+                                locale.text("menu_global_search"),
+                                Some(shortcut_hint("ctrl-shift-f")),
+                            )
+                            .on_click(move |_, window, cx| {
+                                pop_global.update(cx, |s, cx| s.dismiss(window, cx));
+                                let _ = w_global.update(cx, |this, cx| {
+                                    if !this.global_search.open {
+                                        this.open_global_search(window, cx);
+                                    }
                                 });
                             }),
                         )

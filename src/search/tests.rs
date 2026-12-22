@@ -127,6 +127,35 @@ fn replace_in_file_preserves_bom_and_mixed_line_endings() {
 }
 
 #[test]
+fn replace_in_gbk_file_keeps_gbk() {
+    let dir = temp_dir("replace-gbk");
+    let path = dir.join("doc.md");
+    // GBK：“中文 abc\r\n中文”
+    let original = [0xd6, 0xd0, 0xce, 0xc4, b' ', b'a', b'b', b'c', b'\r', b'\n', 0xd6, 0xd0, 0xce, 0xc4];
+    fs::write(&path, original).unwrap();
+    assert_eq!(replace_in_file(&path, &m("中文", true, false, false), "段落").unwrap(), 2);
+    // “段落”的 GBK 是 b6ce c2e4；其余字节和换行原样
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        [0xb6, 0xce, 0xc2, 0xe4, b' ', b'a', b'b', b'c', b'\r', b'\n', 0xb6, 0xce, 0xc2, 0xe4]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn oversized_files_are_reported_as_skipped() {
+    let dir = temp_dir("skip-big");
+    let big = dir.join("big.md");
+    let f = fs::File::create(&big).unwrap();
+    f.set_len(MAX_FILE_BYTES + 1).unwrap();
+    fs::write(dir.join("ok.md"), "x\n").unwrap();
+    let res = search_workspace(Some(&dir), &m("x", false, false, false), &[], &|| false);
+    assert_eq!(res.files.len(), 1);
+    assert_eq!(res.skipped, vec![big]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn workspace_scan_ignores_hidden_build_dirs_and_uses_open_docs() {
     let dir = temp_dir("scan");
     fs::create_dir_all(dir.join("notes/sub")).unwrap();
@@ -140,26 +169,48 @@ fn workspace_scan_ignores_hidden_build_dirs_and_uses_open_docs() {
     fs::write(dir.join("node_modules/pkg/readme.md"), "hello").unwrap();
     fs::write(dir.join("target/d.md"), "hello").unwrap();
     fs::write(dir.join("notes/draft.md.tmp"), "hello").unwrap();
+    // GBK 的“中”后面跟 hello：认得出，要搜到
     fs::write(dir.join("gbk.md"), [0xd6, 0xd0, b'h', b'e', b'l', b'l', b'o']).unwrap();
+    // 既不是 UTF-8 也不是 GBK：记为没有搜索
+    fs::write(dir.join("notes/bad.md"), [b'h', b'e', b'l', b'l', b'o', 0xff]).unwrap();
 
     let files = collect_markdown_files(&dir, &|| false);
     let names: Vec<String> = files
         .iter()
         .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"))
         .collect();
-    assert_eq!(names, vec!["a.md", "gbk.md", "notes/sub/b.markdown"]);
+    assert_eq!(names, vec!["a.md", "gbk.md", "notes/bad.md", "notes/sub/b.markdown"]);
 
     // a.md 已打开且未保存：搜内存内容
     let open = vec![OpenDocText { path: dir.join("a.md"), text: "unsaved hello\nhello\n".into() }];
     let res = search_workspace(Some(&dir), &m("hello", false, false, false), &open, &|| false);
-    assert_eq!(res.files.len(), 2);
+    assert_eq!(res.files.len(), 3);
     assert_eq!(res.files[0].path, dir.join("a.md"));
     assert_eq!(res.files[0].lines.len(), 2);
-    assert_eq!(res.files[1].lines[0].line, 1);
-    assert_eq!(res.match_count(), 3);
+    assert_eq!(res.files[1].path, dir.join("gbk.md"));
+    assert_eq!(res.files[1].lines[0].preview, "中hello");
+    assert_eq!(res.files[2].lines[0].line, 1);
+    assert_eq!(res.match_count(), 4);
+    assert_eq!(res.skipped, vec![dir.join("notes/bad.md")]);
     assert!(!res.truncated);
     // 取消后不再扫描
     let res = search_workspace(Some(&dir), &m("hello", false, false, false), &[], &|| true);
     assert!(res.files.is_empty());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hitting_the_line_limit_is_reported_even_in_the_last_file() {
+    let line_doc = |n: usize| vec![OpenDocText { path: PathBuf::from("big.md"), text: "x\n".repeat(n) }];
+    let run = |docs: &[OpenDocText]| search_workspace(None, &m("x", false, false, false), docs, &|| false);
+    // 刚好用满不算截断，多一行才算；这时后面没有别的文件也要说明
+    let full = run(&line_doc(MAX_MATCHED_LINES));
+    assert_eq!((full.files[0].lines.len(), full.truncated), (MAX_MATCHED_LINES, false));
+    let over = run(&line_doc(MAX_MATCHED_LINES + 1));
+    assert_eq!((over.files[0].lines.len(), over.truncated), (MAX_MATCHED_LINES, true));
+    // 第一个文件刚好用满，后面的文件还有命中
+    let mut two = line_doc(MAX_MATCHED_LINES);
+    two.push(OpenDocText { path: PathBuf::from("next.md"), text: "x\n".into() });
+    let two = run(&two);
+    assert_eq!((two.files.len(), two.truncated), (1, true));
 }

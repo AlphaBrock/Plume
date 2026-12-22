@@ -26,10 +26,7 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
         self.close_global_search(false, window, cx);
-        self.overlay.slash_menu = None;
-        self.overlay.fence_menu = None;
-        self.overlay.block_menu = None;
-        self.overlay.emoji_picker = None;
+        self.close_anchored_overlays();
         self.command_state
             .update(cx, |s, cx| s.set_query("", window, cx));
 

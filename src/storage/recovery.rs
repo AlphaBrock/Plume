@@ -24,6 +24,9 @@ pub struct RecoveryData {
     pub bom: bool,
     #[serde(default)]
     pub crlf: bool,
+    /// 原文件的编码（旧版本写的恢复数据没有这项，按 UTF-8）
+    #[serde(default)]
+    pub encoding: fileio::TextEncoding,
 }
 
 impl RecoveryData {
@@ -297,6 +300,7 @@ mod tests {
             saved_at: "now".into(),
             bom: false,
             crlf: true,
+            encoding: Default::default(),
         }
     }
 

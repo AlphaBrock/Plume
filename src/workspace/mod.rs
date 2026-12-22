@@ -102,6 +102,7 @@ fn recovered_doc(recovery: RecoveryData) -> RichDoc {
     doc.file_format = FileFormat {
         bom: recovery.bom,
         crlf: recovery.crlf,
+        encoding: recovery.encoding,
     };
     doc.dirty = true;
     doc
@@ -217,6 +218,13 @@ pub fn open(
                 root.style().text.font_family = Some(platform::UI_FONT.into());
                 root.style().text.font_fallbacks = Some(theme::ui_fallbacks());
             });
+        });
+
+        // 新窗口里谁都没有焦点时按键没有去处，要点一下编辑区快捷键才能用：先把焦点放到编辑区
+        let _ = handle.update(cx, |_, window, cx| {
+            if window.focused(cx).is_none() {
+                entity.update(cx, |this, cx| this.recover_lost_focus(window, cx));
+            }
         });
 
         if let Some((snap, token)) = handoff {
@@ -1230,15 +1238,7 @@ impl Render for MarkdownWorkspace {
                             }
                             let mut handled = false;
                             let _ = ws_scroll.update(cx, |this, cx| {
-                                if !this.show_home
-                                    && !this.presenting()
-                                    && this.pending_doc_open.is_none()
-                                    && this.image_viewer.is_none()
-                                    && this.whiteboard_editor.is_none()
-                                    && !this.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
-                                    && this.overlay.command_palette.is_none()
-                                    && this.app_menu.is_none()
-                                {
+                                if !this.show_home && !this.document_covered() && this.app_menu.is_none() {
                                     this.handle_editor_ctrl_wheel(event, cx);
                                     handled = true;
                                 }
@@ -1258,15 +1258,7 @@ impl Render for MarkdownWorkspace {
                             }
                             let mut handled = false;
                             let _ = ws_pinch.update(cx, |this, cx| {
-                                if !this.show_home
-                                    && !this.presenting()
-                                    && this.pending_doc_open.is_none()
-                                    && this.image_viewer.is_none()
-                                    && this.whiteboard_editor.is_none()
-                                    && !this.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
-                                    && this.overlay.command_palette.is_none()
-                                    && this.app_menu.is_none()
-                                {
+                                if !this.show_home && !this.document_covered() && this.app_menu.is_none() {
                                     this.handle_editor_pinch(event, cx);
                                     handled = true;
                                 }
@@ -1515,13 +1507,7 @@ impl Render for MarkdownWorkspace {
             .on_action(cx.listener(|this, _: &editing::keymap::EditorTab, window, cx| this.on_editor_tab(false, window, cx)))
             .on_action(cx.listener(|this, _: &editing::keymap::EditorShiftTab, window, cx| this.on_editor_tab(true, window, cx)))
             .on_action(cx.listener(|this, _: &InputSearch, window, cx| {
-                if window.has_active_dialog(cx)
-                    || this.presenting()
-                    || this.pending_doc_open.is_some()
-                    || this.image_viewer.is_some()
-                    || this.whiteboard_editor.is_some()
-                    || this.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
-                {
+                if window.has_active_dialog(cx) || this.document_covered() {
                     return;
                 }
                 if this.show_home && !this.home.settings_open {
@@ -1531,14 +1517,7 @@ impl Render for MarkdownWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &InputReplace, window, cx| {
-                if window.has_active_dialog(cx)
-                    || this.presenting()
-                    || this.show_home
-                    || this.pending_doc_open.is_some()
-                    || this.image_viewer.is_some()
-                    || this.whiteboard_editor.is_some()
-                    || this.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
-                {
+                if window.has_active_dialog(cx) || this.show_home || this.document_covered() {
                     return;
                 }
                 this.open_find_panel(true, window, cx);
@@ -1550,7 +1529,8 @@ impl Render for MarkdownWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
-                if this.find.open {
+                // 居中浮层开着时 Esc 归它，不能先关掉底下的查找条
+                if this.find.open && !this.centered_overlay_open() {
                     this.close_find_panel(true, window, cx);
                 } else {
                     cx.propagate();

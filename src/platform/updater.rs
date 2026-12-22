@@ -63,6 +63,9 @@ pub struct HandoffTabSnapshot {
     pub dirty: bool,
     pub bom: bool,
     pub crlf: bool,
+    /// 原文件的编码（旧版本的快照没有这项，按 UTF-8）
+    #[serde(default)]
+    pub encoding: crate::storage::fileio::TextEncoding,
     pub cursor_block: usize,
     pub cursor_offset: usize,
     pub scroll_y: f32,
@@ -1284,6 +1287,7 @@ mod tests {
                     dirty: true,
                     bom: false,
                     crlf: true,
+                    encoding: Default::default(),
                     cursor_block: 1,
                     cursor_offset: 5,
                     scroll_y: -120.5,
@@ -1296,6 +1300,7 @@ mod tests {
                     dirty: true,
                     bom: false,
                     crlf: false,
+                    encoding: Default::default(),
                     cursor_block: 0,
                     cursor_offset: 4,
                     scroll_y: 0.0,

@@ -5536,6 +5536,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "emojis",
+ "encoding_rs",
  "futures",
  "gpui-kit",
  "gpui_platform_windows",

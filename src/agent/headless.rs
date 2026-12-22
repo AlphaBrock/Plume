@@ -557,7 +557,7 @@ fn create_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    let bytes = fileio::encode(&text, fileio::FileFormat { bom: false, crlf: env.new_file_crlf });
+    let bytes = fileio::encode(&text, fileio::FileFormat { bom: false, crlf: env.new_file_crlf, ..Default::default() });
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(&e))?;
     }

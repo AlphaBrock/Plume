@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use regex::{Regex, RegexBuilder};
 
+use crate::storage::fileio;
 use crate::storage::sidebar::{is_ignored_entry_name, is_markdown_file, same_path};
 
 /// 单个文件超过这个大小就不搜（几十 MB 的日志改成 .md 之类）
@@ -161,6 +162,8 @@ pub struct SearchResults {
     pub scanned: usize,
     /// 命中太多被截断
     pub truncated: bool,
+    /// 没能搜索的文件：超过 `MAX_FILE_BYTES`、读不了，或编码既不是 UTF-8 也不是 GBK
+    pub skipped: Vec<PathBuf>,
 }
 
 impl SearchResults {
@@ -268,7 +271,7 @@ pub fn collect_markdown_files(root: &Path, cancelled: &dyn Fn() -> bool) -> Vec<
             }
         }
     }
-    out.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    out.sort_by_cached_key(|p| p.to_string_lossy().to_lowercase());
     out
 }
 
@@ -299,34 +302,39 @@ pub fn search_workspace(
         if cancelled() {
             break;
         }
-        if budget == 0 {
-            results.truncated = true;
-            break;
-        }
         let text = match open_docs.iter().find(|d| same_path(&d.path, &path)) {
             Some(doc) => doc.text.clone(),
             None => match read_text(&path) {
                 Some(t) => t,
-                None => continue,
+                None => {
+                    results.skipped.push(path);
+                    continue;
+                }
             },
         };
         results.scanned += 1;
-        let lines = search_text(&text, matcher, budget);
+        // 多要一行：刚好用满和还有剩的才分得开
+        let mut lines = search_text(&text, matcher, budget + 1);
+        results.truncated = lines.len() > budget;
+        lines.truncate(budget);
         if !lines.is_empty() {
             budget -= lines.len();
             results.files.push(FileMatches { path, lines });
+        }
+        if results.truncated {
+            break;
         }
     }
     results
 }
 
-/// 读 UTF-8 文本文件；太大、读不了或不是 UTF-8 时返回 `None`
+/// 读 UTF-8 或 GBK 文本文件；太大、读不了或编码认不出时返回 `None`
 fn read_text(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     if meta.len() > MAX_FILE_BYTES {
         return None;
     }
-    String::from_utf8(fs::read(path).ok()?).ok()
+    fileio::decode_text(fs::read(path).ok()?).ok().map(|(text, _)| text)
 }
 
 /// 替换一段文本里所有命中（按行，不跨行），返回新文本和替换次数。没命中的字节原样保留。
@@ -361,14 +369,14 @@ pub fn replace_in_text(text: &str, matcher: &Matcher, replacement: &str) -> (Str
     (out, count)
 }
 
-/// 替换磁盘上一个文件里的所有命中并原子写回；BOM 和每一处换行符都保持原样。返回替换次数（0 时不写盘）。
+/// 替换磁盘上一个文件里的所有命中并原子写回；编码、BOM 和每一处换行符都保持原样。返回替换次数（0 时不写盘）。
 pub fn replace_in_file(path: &Path, matcher: &Matcher, replacement: &str) -> io::Result<usize> {
     let meta = fs::metadata(path)?;
     if meta.len() > MAX_FILE_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
     }
-    let text = String::from_utf8(fs::read(path)?)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8 encoded"))?;
+    let (text, encoding) = fileio::decode_text(fs::read(path)?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "neither UTF-8 nor GBK encoded"))?;
     let (bom, body) = match text.strip_prefix(BOM) {
         Some(rest) => (BOM, rest),
         None => ("", text.as_str()),
@@ -376,9 +384,9 @@ pub fn replace_in_file(path: &Path, matcher: &Matcher, replacement: &str) -> io:
     let (replaced, count) = replace_in_text(body, matcher, replacement);
     if count > 0 {
         let mut bytes = Vec::with_capacity(bom.len() + replaced.len());
-        bytes.extend_from_slice(bom.as_bytes());
-        bytes.extend_from_slice(replaced.as_bytes());
-        crate::storage::fileio::write_atomic(path, &bytes)?;
+        bytes.extend_from_slice(&fileio::encode_text(bom, encoding));
+        bytes.extend_from_slice(&fileio::encode_text(&replaced, encoding));
+        fileio::write_atomic(path, &bytes)?;
     }
     Ok(count)
 }

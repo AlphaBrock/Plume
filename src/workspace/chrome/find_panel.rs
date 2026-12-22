@@ -63,6 +63,8 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn open_find_panel(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // 顶栏和菜单里的入口在命令面板、全局搜索开着时也点得到，先收起它们
+        self.dismiss_centered_overlays();
         self.find.open_tab(replace);
         self.overlay.slash_menu = None;
         self.overlay.fence_menu = None;

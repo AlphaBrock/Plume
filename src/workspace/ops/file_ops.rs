@@ -87,6 +87,7 @@ impl MarkdownWorkspace {
         if had {
             self.pending_doc_cancel_gen = self.pending_doc_cancel_gen.wrapping_add(1);
             self.pending_preview_gen = self.pending_preview_gen.wrapping_add(1);
+            self.global_search.pending_jump = None;
         }
     }
 
@@ -329,6 +330,7 @@ impl MarkdownWorkspace {
         let current_root = self.folder_root.clone();
         let workspaces = self.prefs.workspaces.clone();
         let need_initial_scan = current_root.is_some() && self.file_entries.is_empty();
+        let opening = path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let read_res = cx
                 .background_spawn(async move {
@@ -401,8 +403,15 @@ impl MarkdownWorkspace {
                         );
                     }
                     Err(error) => {
+                        // 没打开就不跳了，免得以后再打开同一个文件时突然跳走
+                        if this.global_search.pending_jump.as_ref().is_some_and(|j| j.path == opening) {
+                            this.global_search.pending_jump = None;
+                        }
                         if loaded_from_home {
                             this.toggle_home_page(true, window, cx);
+                        } else if this.focus_handle.is_focused(window) && !this.show_home && !this.document_covered() {
+                            // 载入期间焦点暂放在窗口上，没打开成就还给编辑区（源码模式下是源码编辑器）
+                            this.focus_active_editor(window, cx);
                         }
                         let msg = Self::locale(cx).format("error_notice", "error", &error);
                         window.push_notification(Notification::error(msg), cx);

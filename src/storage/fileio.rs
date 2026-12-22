@@ -1,26 +1,68 @@
-//! 读写 Markdown 文件：记住 BOM 和换行符，保存时原样还原；写入先写临时文件再替换，中途出错不会留下半截文件。
+//! 读写 Markdown 文件：记住编码、BOM 和换行符，保存时原样还原；写入先写临时文件再替换，中途出错不会留下半截文件。
 //! 内存里的文本一律是 LF、不带 BOM。
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use encoding_rs::GB18030;
+use serde::{Deserialize, Serialize};
+
 const BOM: &str = "\u{feff}";
 
-/// 文件的 BOM 和换行符。
+/// 文件的文字编码。不是 UTF-8 的中文文件多半是 GBK（旧版记事本等的默认编码）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextEncoding {
+    #[default]
+    Utf8,
+    Gbk,
+}
+
+/// 文件的编码、BOM 和换行符。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileFormat {
     pub bom: bool,
     pub crlf: bool,
+    pub encoding: TextEncoding,
 }
 
-/// 把读到的字节转成内存文本。不是 UTF-8 时报错，不能当成空文档打开，否则保存会覆盖原文件。
+/// 把字节解成文字：先按 UTF-8，不是的话按 GBK（用包含 GBK 的 GB18030 解码）。
+/// 只有解出来再编回去和原字节完全一样才认作 GBK，这样保存时没改过的地方一个字节都不会变。
+/// 两种都不是时原样还回字节
+pub fn decode_text(bytes: Vec<u8>) -> Result<(String, TextEncoding), Vec<u8>> {
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) => return Ok((text, TextEncoding::Utf8)),
+        Err(e) => e.into_bytes(),
+    };
+    let Some(text) = GB18030.decode_without_bom_handling_and_without_replacement(&bytes) else {
+        return Err(bytes);
+    };
+    let text = text.into_owned();
+    if *encode_text(&text, TextEncoding::Gbk) == *bytes {
+        Ok((text, TextEncoding::Gbk))
+    } else {
+        Err(bytes)
+    }
+}
+
+/// 把文字按编码转成字节。GBK 文件按 GB18030 写：GBK 里有的字写出来和 GBK 完全一样，
+/// GBK 里没有的字（如 emoji）也不会丢
+pub fn encode_text(text: &str, encoding: TextEncoding) -> Cow<'_, [u8]> {
+    match encoding {
+        TextEncoding::Utf8 => Cow::Borrowed(text.as_bytes()),
+        TextEncoding::Gbk => GB18030.encode(text).0,
+    }
+}
+
+/// 把读到的字节转成内存文本。编码认不出时报错，不能当成空文档打开，否则保存会覆盖原文件。
 pub fn decode(bytes: Vec<u8>) -> io::Result<(String, FileFormat)> {
-    let text = String::from_utf8(bytes).map_err(|_| {
+    let (text, encoding) = decode_text(bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "not UTF-8 encoded; convert it to UTF-8 first",
+            "neither UTF-8 nor GBK encoded; convert it to UTF-8 first",
         )
     })?;
     let (text, bom) = match text.strip_prefix(BOM) {
@@ -32,7 +74,7 @@ pub fn decode(bytes: Vec<u8>) -> io::Result<(String, FileFormat)> {
     let lf_count = text.matches('\n').count() - crlf_count;
     let crlf = crlf_count > 0 && crlf_count >= lf_count;
     let text = text.replace("\r\n", "\n");
-    Ok((text, FileFormat { bom, crlf }))
+    Ok((text, FileFormat { bom, crlf, encoding }))
 }
 
 pub fn read(path: &Path) -> io::Result<(String, FileFormat)> {
@@ -51,7 +93,10 @@ pub fn encode(text: &str, format: FileFormat) -> Vec<u8> {
     } else {
         out.push_str(&text);
     }
-    out.into_bytes()
+    match format.encoding {
+        TextEncoding::Utf8 => out.into_bytes(),
+        TextEncoding::Gbk => encode_text(&out, TextEncoding::Gbk).into_owned(),
+    }
 }
 
 pub fn write(path: &Path, text: &str, format: FileFormat) -> io::Result<()> {
@@ -93,7 +138,7 @@ mod tests {
         let original = "\u{feff}# 标题\r\n\r\n段落\r\n".as_bytes().to_vec();
         let (text, format) = decode(original.clone()).unwrap();
         assert_eq!(text, "# 标题\n\n段落\n");
-        assert_eq!(format, FileFormat { bom: true, crlf: true });
+        assert_eq!(format, FileFormat { bom: true, crlf: true, encoding: TextEncoding::Utf8 });
         assert_eq!(encode(&text, format), original);
     }
 
@@ -105,9 +150,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_utf8() {
-        // GBK 编码的“中文”
-        assert!(decode(vec![0xd6, 0xd0, 0xce, 0xc4]).is_err());
+    fn gbk_files_open_and_save_back_byte_for_byte() {
+        // GBK 编码的“# 中文\r\n\r\n段落”
+        let original = vec![b'#', b' ', 0xd6, 0xd0, 0xce, 0xc4, b'\r', b'\n', b'\r', b'\n', 0xb6, 0xce, 0xc2, 0xe4];
+        let (text, format) = decode(original.clone()).unwrap();
+        assert_eq!(text, "# 中文\n\n段落");
+        assert_eq!(format, FileFormat { bom: false, crlf: true, encoding: TextEncoding::Gbk });
+        assert_eq!(encode(&text, format), original);
+        // 改了内容按 GBK 写回；GBK 里没有的字也不丢
+        let edited = encode("中文 😀", format);
+        assert_eq!(&edited[..4], &[0xd6, 0xd0, 0xce, 0xc4]);
+        assert_eq!(decode(edited).unwrap().0, "中文 😀");
+    }
+
+    #[test]
+    fn rejects_bytes_that_are_neither_utf8_nor_gbk() {
+        // 0xff 在 GBK 里不能打头；0x80 解成 € 但编回去不是 0x80，认作 GBK 会改坏原文件
+        assert!(decode(vec![b'a', 0xff, 0xfe]).is_err());
+        assert!(decode(vec![b'a', 0x80, b'b']).is_err());
     }
 
     #[test]
@@ -116,7 +176,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("doc.md");
         fs::write(&path, "old").unwrap();
-        write(&path, "new\n", FileFormat { bom: false, crlf: true }).unwrap();
+        write(&path, "new\n", FileFormat { bom: false, crlf: true, ..Default::default() }).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new\r\n");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();

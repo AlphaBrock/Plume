@@ -444,6 +444,10 @@ impl MarkdownWorkspace {
 
     /// 把 `tabs[ix]` 放到工作区上成为当前标签（若为延迟加载标签则首次按需读盘解析）
     fn load_tab(&mut self, ix: usize, focus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // 焦点要给编辑区，盖在上面的命令面板和全局搜索就不能留着
+        if focus_editor {
+            self.dismiss_centered_overlays();
+        }
         self.active_tab = ix;
         let tab = &mut self.tabs[ix];
         let pending = tab.pending_path.take();
@@ -568,6 +572,7 @@ impl MarkdownWorkspace {
         if ix == self.active_tab {
             self.show_editor_area(window, cx);
             if focus_editor {
+                self.dismiss_centered_overlays();
                 self.focus_active_editor(window, cx);
             } else if !self.file_entries.is_empty() {
                 self.file_tree_state.update(cx, |s, cx| s.focus(window, cx));
@@ -998,7 +1003,7 @@ impl MarkdownWorkspace {
             return;
         }
         self.pending_close = Some(pending);
-        self.overlay.command_palette = None;
+        self.dismiss_centered_overlays();
         let locale = Self::locale(cx);
         let doc_title = self.document_title(locale);
         let save_weak = cx.entity().downgrade();
@@ -1201,6 +1206,7 @@ impl MarkdownWorkspace {
             saved_at: platform::now_string(),
             bom: tab.doc.file_format.bom,
             crlf: tab.doc.file_format.crlf,
+            encoding: tab.doc.file_format.encoding,
         }
     }
 
@@ -1361,6 +1367,7 @@ impl MarkdownWorkspace {
                     dirty: self.doc.dirty,
                     bom: self.doc.file_format.bom,
                     crlf: self.doc.file_format.crlf,
+                    encoding: self.doc.file_format.encoding,
                     cursor_block,
                     cursor_offset,
                     scroll_y: f32::from(self.scroll_handle.offset().y),
@@ -1375,6 +1382,7 @@ impl MarkdownWorkspace {
                     dirty: false,
                     bom: false,
                     crlf: false,
+                    encoding: Default::default(),
                     cursor_block: 0,
                     cursor_offset: 0,
                     scroll_y: 0.0,
@@ -1392,6 +1400,7 @@ impl MarkdownWorkspace {
                     dirty: tab.doc.dirty,
                     bom: tab.doc.file_format.bom,
                     crlf: tab.doc.file_format.crlf,
+                    encoding: tab.doc.file_format.encoding,
                     cursor_block: tab.cursor_leaf.map_or(0, LeafAddr::block_index),
                     cursor_offset: tab.cursor_head.index,
                     scroll_y: f32::from(tab.scroll.y),
@@ -1488,6 +1497,7 @@ impl MarkdownWorkspace {
             doc.file_format = FileFormat {
                 bom: item.bom,
                 crlf: item.crlf,
+                encoding: item.encoding,
             };
             doc.dirty = item.dirty;
             let mut tab = DocTab::new(id, doc, false);

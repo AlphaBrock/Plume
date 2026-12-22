@@ -273,6 +273,7 @@ impl MarkdownWorkspace {
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe_window_appearance(window, Self::on_appearance));
+        subscriptions.push(cx.on_focus_lost(window, Self::recover_lost_focus));
         // 切回窗口时：若 OS 文件监听未挂载（如网络盘/受限目录），按 3 秒防抖兜底重扫工作区；
         // 主页停留在「最近」标签时也刷新跨工作区最近文件；其余情况由 OS 文件监听实时驱动，避免 Alt-Tab 无谓扫盘。
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
@@ -343,10 +344,11 @@ impl MarkdownWorkspace {
         subscriptions.push(cx.subscribe_in(
             &global_search_input,
             window,
-            |this, _state, event: &InputEvent, _window, cx| match event {
-                InputEvent::Change => this.schedule_global_search(cx),
-                InputEvent::PressEnter { .. } => this.run_global_search(cx),
-                _ => {}
+            // 回车由浮层自己处理（打开命中），这里不再重搜
+            |this, _state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.schedule_global_search(cx);
+                }
             },
         ));
         subscriptions.push(cx.subscribe_in(

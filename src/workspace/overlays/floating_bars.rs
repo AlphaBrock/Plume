@@ -25,8 +25,9 @@ impl MarkdownWorkspace {
     /// 渲染浮动在当前表格左上角上方的工具条（绝不插入文档流，点击表格时页面零抖动）。
     /// 只在选中了单元格（点行列把手或跨格拖选）时出现，作用在选区上；平时在格子里打字不挡住表格上方的内容。
     pub(in crate::workspace) fn render_table_floating_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        // 看图查看器是普通图层，延迟浮层会画在它上面，打开时一律收起
+        // 看图查看器、命令面板、全局搜索都是普通图层，延迟浮层会画在它们上面，打开时一律收起
         if self.mode != EditorViewMode::Wysiwyg
+            || self.centered_overlay_open()
             || self.overlay.slash_menu.is_some()
             || self.image_viewer.is_some()
             || self.whiteboard_editor.is_some()
@@ -365,6 +366,7 @@ impl MarkdownWorkspace {
         let active_anchor: Option<(Anchor, gpui_kit::Point<Pixels>, motion::PopoverDirection)> =
             if self.mode != EditorViewMode::Wysiwyg
                 || self.dragging
+                || self.centered_overlay_open()
                 || self.overlay.slash_menu.is_some()
                 || self.selected_image.is_some()
                 || self.image_viewer.is_some()
@@ -526,6 +528,7 @@ impl MarkdownWorkspace {
         const BAR_H: f32 = 40.;
         const GAP: f32 = 6.;
         if self.mode != EditorViewMode::Wysiwyg
+            || self.centered_overlay_open()
             || self.overlay.slash_menu.is_some()
             || self.image_viewer.is_some()
             || self.whiteboard_editor.is_some()

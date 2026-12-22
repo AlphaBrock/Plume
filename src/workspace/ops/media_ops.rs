@@ -692,14 +692,9 @@ impl MarkdownWorkspace {
 
     pub(in crate::workspace) fn has_blocking_overlay_state(&self) -> bool {
         self.show_home
-            || self.presenting()
-            || self.pending_doc_open.is_some()
-            || self.image_viewer.is_some()
-            || self.whiteboard_editor.is_some()
-            || self.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
+            || self.document_covered()
             || self.block_drag_span().is_some()
             || self.mode != EditorViewMode::Wysiwyg
-            || self.overlay.command_palette.is_some()
             || self.overlay.slash_menu.is_some()
             || self.overlay.block_menu.is_some()
             || self.overlay.emoji_picker.is_some()

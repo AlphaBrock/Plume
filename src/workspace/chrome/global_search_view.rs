@@ -33,6 +33,8 @@ const LIST_H: f32 = 280.;
 const ROW_H: f32 = 28.;
 /// 预览区上下各显示几行
 const PREVIEW_CONTEXT: usize = 3;
+/// 预览里一行最多排版多少字符；内嵌图片之类的行可能有几 MB，整行排版会卡住界面
+const PREVIEW_LINE_CHARS: usize = 400;
 
 /// 搜索框右侧的一个选项开关
 fn option_toggle(
@@ -71,6 +73,8 @@ impl MarkdownWorkspace {
     ) -> Option<AnyElement> {
         let presence = motion::overlay_presence("global-search-presence", self.global_search.open, window, cx);
         if !presence.visible() {
+            // 预览留着整个文件的文本，浮层收起后不再占着
+            self.global_search.preview = None;
             return None;
         }
         let card = presence.apply(
@@ -141,7 +145,7 @@ impl MarkdownWorkspace {
                         "up" => this.move_global_selection(-1, cx),
                         "pagedown" => this.move_global_selection(8, cx),
                         "pageup" => this.move_global_selection(-8, cx),
-                        "enter" if !in_replace && !ks.modifiers.shift => this.open_selected_global_hit(window, cx),
+                        "enter" if !in_replace && !ks.modifiers.shift => this.confirm_global_search(window, cx),
                         _ => return,
                     }
                     cx.stop_propagation();
@@ -157,7 +161,14 @@ impl MarkdownWorkspace {
         let opts = gs.opts.clone();
         let match_count = gs.results.as_ref().map_or(0, |r| r.match_count());
         let file_count = gs.results.as_ref().map_or(0, |r| r.files.len());
-        let can_replace = match_count > 0 && !gs.replacing && !gs.running;
+        // 查询刚改、新结果还没出来时不让替换：显示的命中数是旧查询的
+        // 结果被截断时还有命中没列出来，不让全部替换
+        let truncated = gs.results.as_ref().is_some_and(|r| r.truncated);
+        let can_replace = match_count > 0
+            && !truncated
+            && !gs.replacing
+            && !gs.running()
+            && gs.answers(&self.global_search_input.read(cx).value());
 
         let search_row = h_flex()
             .w_full()
@@ -271,7 +282,11 @@ impl MarkdownWorkspace {
                         .xsmall()
                         .compact()
                         .icon(lucide_icon("icons/replace-all.svg"))
-                        .tooltip(locale.text("global_replace_all"))
+                        .tooltip(if truncated {
+                            locale.text("global_replace_too_many")
+                        } else {
+                            locale.text("global_replace_all")
+                        })
                         .disabled(!can_replace)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.global_search.confirm_replace = true;
@@ -283,7 +298,7 @@ impl MarkdownWorkspace {
 
         let status: SharedString = if let Some(err) = &gs.error {
             locale.format("search_regex_error", "error", err).into()
-        } else if gs.running && gs.results.is_none() {
+        } else if gs.running() && gs.results.is_none() {
             locale.text("search_running").into()
         } else if let Some(r) = &gs.results {
             let mut s = if r.files.is_empty() {
@@ -296,6 +311,24 @@ impl MarkdownWorkspace {
             };
             if r.truncated {
                 s.push_str(locale.text("search_truncated"));
+            }
+            if !r.skipped.is_empty() {
+                const SHOWN: usize = 3;
+                let mut names: Vec<String> = r
+                    .skipped
+                    .iter()
+                    .take(SHOWN)
+                    .map(|p| p.file_name().map_or_else(|| p.to_string_lossy(), |n| n.to_string_lossy()).into_owned())
+                    .collect();
+                if r.skipped.len() > SHOWN {
+                    names.push("…".into());
+                }
+                s.push_str(
+                    &locale
+                        .text("search_skipped")
+                        .replace("{count}", &r.skipped.len().to_string())
+                        .replace("{files}", &names.join(locale.text("list_separator"))),
+                );
             }
             s.into()
         } else if self.folder_root.is_none() {
@@ -321,7 +354,7 @@ impl MarkdownWorkspace {
                     .min_w_0()
                     .truncate()
                     .text_color(if gs.error.is_some() { pal.text } else { pal.text_dimmed })
-                    .opacity(if gs.running { 0.6 } else { 1.0 })
+                    .opacity(if gs.running() { 0.6 } else { 1.0 })
                     .child(status),
             )
             .child(
@@ -355,7 +388,7 @@ impl MarkdownWorkspace {
                         .child(self.render_global_search_results(pal, cx))
                         .vertical_scrollbar(&self.global_search_scroll),
                 )
-                .children(self.render_global_search_preview(pal, cx))
+                .children(self.render_global_search_preview(pal))
             })
             .child(footer)
             .into_any_element()
@@ -477,13 +510,13 @@ impl MarkdownWorkspace {
     }
 
     /// 选中命中处前后几行的预览；命中行高亮
-    fn render_global_search_preview(&self, pal: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_global_search_preview(&self, pal: Palette) -> Option<AnyElement> {
         let (fi, li) = self.global_search.selected?;
         let results = self.global_search.results.as_ref()?;
         let file = results.files.get(fi)?;
         let hit = file.lines.get(li)?;
         let preview = self.global_search.preview.as_ref().filter(|p| p.path == file.path);
-        let matcher = self.global_search_matcher(cx).ok().flatten();
+        let matcher = self.global_search.query.as_ref().map(|q| &q.matcher);
         let first = hit.line.saturating_sub(PREVIEW_CONTEXT);
         let hit_style = HighlightStyle {
             background_color: Some(pal.match_bg),
@@ -500,11 +533,16 @@ impl MarkdownWorkspace {
             };
             let Some(line) = line else { continue };
             let is_hit = n == hit.line;
-            let content: AnyElement = match (&matcher, is_hit) {
+            let clip = line.char_indices().nth(PREVIEW_LINE_CHARS).map(|(i, _)| i);
+            let content: AnyElement = match (matcher, is_hit) {
+                // 太长的命中行显示命中附近那一段（和结果列表里的一样）
+                (_, true) if clip.is_some() => StyledText::new(SharedString::from(hit.preview.clone()))
+                    .with_highlights(hit.ranges.iter().map(|r| (r.clone(), hit_style)))
+                    .into_any_element(),
                 (Some(m), true) => StyledText::new(SharedString::from(line.to_string()))
                     .with_highlights(m.find_in_line(line).into_iter().map(|r| (r, hit_style)))
                     .into_any_element(),
-                _ => SharedString::from(line.to_string()).into_any_element(),
+                _ => SharedString::from(line[..clip.unwrap_or(line.len())].to_string()).into_any_element(),
             };
             body = body.child(
                 h_flex()

@@ -103,6 +103,7 @@ impl MarkdownWorkspace {
             saved_at: platform::now_string(),
             bom: self.doc.file_format.bom,
             crlf: self.doc.file_format.crlf,
+            encoding: self.doc.file_format.encoding,
         }
     }
 
@@ -187,15 +188,58 @@ impl MarkdownWorkspace {
         had
     }
 
-    /// 收起全部瞬态浮层（含居中命令面板），返回是否有浮层被关闭。
-    pub(super) fn close_transient_overlays(&mut self) -> bool {
+    /// 居中的搜索类浮层（命令面板、全局搜索）是否开着。再加同类浮层时只改这里和
+    /// `dismiss_centered_overlays`，各处的拦截、让位、收起都跟着生效
+    pub(super) fn centered_overlay_open(&self) -> bool {
+        self.overlay.command_palette.is_some() || self.global_search.open
+    }
+
+    /// 编辑区是否被整屏或居中的浮层盖住：滚轮缩放、文档内查找等不该落到底下文档上的操作统一看它。
+    /// 主页和对话框由调用方另外判断
+    pub(super) fn document_covered(&self) -> bool {
+        self.presenting()
+            || self.pending_doc_open.is_some()
+            || self.image_viewer.is_some()
+            || self.whiteboard_editor.is_some()
+            || self.whiteboard_loading.as_ref().is_some_and(|l| l.is_active())
+            || self.centered_overlay_open()
+    }
+
+    /// 收起命令面板和全局搜索（不动焦点），返回是否有浮层被关闭
+    pub(super) fn dismiss_centered_overlays(&mut self) -> bool {
         let had_cmd = if let Some(cmd) = self.overlay.command_palette.take() {
             self.overlay.exiting_command_palette = Some(cmd);
             true
         } else {
             false
         };
-        self.close_anchored_overlays() || had_cmd
+        self.global_search.close() || had_cmd
+    }
+
+    /// 收起全部瞬态浮层（含命令面板和全局搜索），返回是否有浮层被关闭。
+    pub(super) fn close_transient_overlays(&mut self) -> bool {
+        let had_centered = self.dismiss_centered_overlays();
+        self.close_anchored_overlays() || had_centered
+    }
+
+    /// 持有焦点的元素已经不在界面上（浮层关掉、切到主页、按钮消失）时按键没有去处，
+    /// 所有快捷键都会失灵：把焦点交给当前该接键盘的地方
+    pub(super) fn recover_lost_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 对话框、白板、看图查看器自己管焦点
+        if window.has_active_dialog(cx) || self.whiteboard_editor.is_some() || self.image_viewer.is_some() {
+            return;
+        }
+        if self.global_search.open {
+            self.global_search_input.update(cx, |s, cx| s.focus(window, cx));
+        } else if self.overlay.command_palette.is_some() {
+            self.command_state.update(cx, |s, cx| s.focus(window, cx));
+        } else if self.show_home || self.document_covered() {
+            window.focus(&self.focus_handle, cx);
+        } else {
+            self.focus_active_editor(window, cx);
+        }
+        // 这里在绘制途中被调用，改焦点不会自动重画：补一帧让光标显示出来
+        cx.defer_in(window, |_, window, _| window.refresh());
     }
 
     /// 编程式更新输入框值时临时屏蔽 `InputEvent::Change` 反向写回（支持嵌套调用，杜绝早退漏复位）。
@@ -453,6 +497,8 @@ impl MarkdownWorkspace {
         if !folder.is_dir() {
             return;
         }
+        // 开着的搜索结果是旧工作区的
+        self.dismiss_centered_overlays();
         self.home.tab = HomeTab::AllDocs;
         self.home.browse_dir = Some(folder.clone());
         self.prefs.add_workspace(&folder.to_string_lossy());

@@ -96,6 +96,17 @@ impl MarkdownWorkspace {
             }
             return;
         }
+        // 全局搜索同样是模态：没被它处理的按键不落到文档上，只放行切到命令面板
+        if self.global_search.open {
+            match key {
+                "escape" => self.close_global_search(true, window, cx),
+                "f" if ctrl && shift && !alt => self.close_global_search(true, window, cx),
+                "p" if ctrl && !alt => self.open_command_palette(window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
 
         if key == "escape" && (self.overlay.emoji_picker.is_some() || self.overlay.block_menu.is_some()) {
             self.overlay.emoji_picker = None;
