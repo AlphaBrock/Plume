@@ -14,7 +14,7 @@ use crate::ui::motion;
 use crate::ui::theme::Palette;
 use crate::workspace::chrome::menu::{menu_key, tool_cell, tool_tip};
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::types::{EditorViewMode, lucide_icon};
+use crate::workspace::types::{EditorViewMode, HomeTab, lucide_icon};
 
 /// 顶栏高度
 pub(in crate::workspace) const TOP_BAR_HEIGHT: f32 = 38.0;
@@ -39,6 +39,7 @@ impl MarkdownWorkspace {
                     .home.browse_dir
                     .as_ref()
                     .or(self.folder_root.as_ref())
+                    .filter(|_| self.home.nav_tab() == HomeTab::AllDocs)
                     .and_then(|p| p.file_name())
                     .and_then(|n| n.to_str());
                 match folder_suffix {
@@ -169,36 +170,7 @@ impl MarkdownWorkspace {
         let reveal = self.top_bar_reveal();
         let exit_button = self.render_immersive_exit_button(pal, cx);
 
-        // 主页顶栏右侧「视图与排序」整合浮层（设置页不显示）
-        let home_view_popover = (self.show_home && !self.home.settings_open).then(|| {
-            let cur_grid = self.prefs.home_grid;
-            self.menu_trigger(
-                menu_key("home-view", 0),
-                Button::new("btn-home-view")
-                .ghost()
-                .w(px(32.))
-                .h(px(30.))
-                .p_0()
-                .tooltip(locale.text("tip_home_view"))
-                .child(top_icon(
-                    if cur_grid {
-                        "icons/layout-grid.svg"
-                    } else {
-                        "icons/list.svg"
-                    },
-                    pal.text,
-                ))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let entries = this.home_view_menu(cx);
-                    this.toggle_trigger_menu(menu_key("home-view", 0), Anchor::TopRight, entries, cx);
-                })),
-            )
-        });
-
-        let home_search_active =
-            self.home.search_open || !self.home_search_input.read(cx).value().trim().is_empty();
-
-        // 顶部右侧极简图标按钮：主页为 `+` / `⊞` / `🔍` / `…`，文档页为 `+` / `🔍` / `…`
+        // 顶部右侧极简图标按钮：主页只有白板和 `…`（搜索、排序在页头），文档页为 `+` / `🔍` / `…`
         // 右侧 AI 面板的开关：面板开着，或者本次运行里 AI 真的用过（有记录、待审阅、待确认）才出现，
         // 没用 AI 时不占顶栏位置；出现和消失按宽度展开收起
         let agent_icon_wanted = self.prefs.agent_enabled
@@ -250,18 +222,21 @@ impl MarkdownWorkspace {
             .pr(px(8.))
             .when_some(exit_button, |d, btn| d.child(btn))
             .children(agent_icon)
-            .child(
-                Button::new("btn-top-new")
-                    .ghost()
-                    .w(px(32.))
-                    .h(px(30.))
-                    .p_0()
-                    .tooltip(locale.text("tip_new_doc"))
-                    .child(top_icon("icons/plus.svg", pal.text))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.new_file_immediate(window, cx);
-                    })),
-            )
+            // 主页左栏已经有“新建文档”
+            .when(!self.show_home, |d| {
+                d.child(
+                    Button::new("btn-top-new")
+                        .ghost()
+                        .w(px(32.))
+                        .h(px(30.))
+                        .p_0()
+                        .tooltip(locale.text("tip_new_doc"))
+                        .child(top_icon("icons/plus.svg", pal.text))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.new_file_immediate(window, cx);
+                        })),
+                )
+            })
             // 白板草稿：不属于任何文档的独立白板
             .child(
                 Button::new("btn-top-whiteboard")
@@ -278,28 +253,6 @@ impl MarkdownWorkspace {
                         this.open_scratch_whiteboard(window, cx);
                     })),
             )
-            .when_some(home_view_popover, |d, pop| d.child(pop))
-            .when(self.show_home && !self.home.settings_open, |d| {
-                d.child(
-                    Button::new("btn-home-search")
-                        .ghost()
-                        .w(px(32.))
-                        .h(px(30.))
-                        .p_0()
-                        .tooltip(locale.text("tip_home_search"))
-                        .child(top_icon(
-                            "icons/search.svg",
-                            if home_search_active {
-                                pal.accent
-                            } else {
-                                pal.text
-                            },
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_home_search(window, cx);
-                        })),
-                )
-            })
             .when(!self.show_home, |d| {
                 d.child(
                     Button::new("btn-find")

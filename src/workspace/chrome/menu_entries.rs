@@ -15,7 +15,7 @@ use crate::storage::{self, sidebar};
 use crate::ui::theme;
 use crate::workspace::chrome::menu::MenuEntry;
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::types::{HomeTab, SLASH_SPECS, SlashKind, TableEdit, mermaid_template_source};
+use crate::workspace::types::{SLASH_SPECS, SlashKind, TableEdit, mermaid_template_source};
 
 impl MarkdownWorkspace {
     /// 格式栏“段落/标题”下拉，当前块类型打勾。
@@ -93,34 +93,13 @@ impl MarkdownWorkspace {
         ]
     }
 
-    /// 主页顶栏“视图与排序”下拉，当前选项打勾。
-    pub(in crate::workspace) fn home_view_menu(&self, cx: &App) -> Vec<MenuEntry> {
+    /// 主页“文件库”页头的排序下拉，当前选项打勾。
+    pub(in crate::workspace) fn home_sort_menu(&self, cx: &App) -> Vec<MenuEntry> {
         let locale = Self::locale(cx);
-        let grid = self.prefs.home_grid;
         let sort = self.prefs.home_sort;
         let desc = self.prefs.home_sort_desc;
         let save = |this: &mut Self| storage::save_prefs(&this.prefs);
-        let mut entries = vec![
-            MenuEntry::label(locale.text("home_view_heading")),
-            MenuEntry::item(locale.text("home_view_grid"), move |this, _, _| {
-                this.prefs.home_grid = true;
-                save(this);
-            })
-            .icon("icons/layout-grid.svg", None)
-            .checked(grid),
-            MenuEntry::item(locale.text("home_view_list"), move |this, _, _| {
-                this.prefs.home_grid = false;
-                save(this);
-            })
-            .icon("icons/list.svg", None)
-            .checked(!grid),
-        ];
-        // “最近打开”固定按打开顺序排，不显示排序选项
-        if self.home.tab == HomeTab::Recent {
-            return entries;
-        }
-        entries.extend([
-            MenuEntry::separator(),
+        vec![
             MenuEntry::label(locale.text("home_sort_heading")),
             MenuEntry::item(locale.text("home_sort_modified"), move |this, _, _| {
                 this.prefs.home_sort = HomeSort::Modified;
@@ -148,8 +127,18 @@ impl MarkdownWorkspace {
             })
             .icon("icons/arrow-up.svg", None)
             .checked(!desc),
-        ]);
-        entries
+        ]
+    }
+
+    /// 主页左栏“工作区”旁边的“+”
+    pub(in crate::workspace) fn home_add_menu(&self, cx: &App) -> Vec<MenuEntry> {
+        let locale = Self::locale(cx);
+        vec![
+            MenuEntry::item(locale.text("open_folder"), |this, window, cx| this.open_folder_dialog(window, cx))
+                .icon("icons/folder-open.svg", None),
+            MenuEntry::item(locale.text("home_open_doc"), |this, window, cx| this.open_file_dialog(window, cx))
+                .icon("icons/file-text.svg", None),
+        ]
     }
 
     /// 顶栏工作区名的下拉：已登记的工作区（当前的打勾）和“打开文件夹”。

@@ -122,6 +122,7 @@ impl MarkdownWorkspace {
             prefs.last_folder = Some(dir_str);
         }
         // 直接打开的文档在上次的工作区（或别的已登记工作区）里就沿用那个工作区，不把它所在的子文件夹当根目录
+        let initial_dir_given = initial_dir.as_ref().is_some_and(|d| d.is_dir());
         let last_root = initial_dir
             .filter(|p| p.is_dir())
             .or_else(|| prefs.last_folder.as_ref().map(PathBuf::from))
@@ -141,12 +142,11 @@ impl MarkdownWorkspace {
             prefs.add_workspace(&root.to_string_lossy());
         }
         let home_browse_dir = folder_root.clone();
-        let home_tab = if folder_root.is_some() {
+        // 指明打开某个文件夹时显示它的内容；平时从最近打开的文档接着写
+        let home_tab = if initial_dir_given || prefs.recent_files.is_empty() {
             HomeTab::AllDocs
-        } else if !prefs.recent_files.is_empty() {
-            HomeTab::Recent
         } else {
-            HomeTab::AllDocs
+            HomeTab::Recent
         };
 
         // 启动阶段不阻塞主线程全盘扫描目录树，放到异步任务加载（见 new() 尾部）
@@ -385,9 +385,9 @@ impl MarkdownWorkspace {
         subscriptions.push(cx.subscribe_in(
             &home_search_input,
             window,
-            |_this, _state, event: &InputEvent, _window, cx| {
+            |this, _state, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
-                    cx.notify();
+                    this.home_query_changed(cx);
                 }
             },
         ));

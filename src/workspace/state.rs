@@ -19,7 +19,7 @@ use crate::ui::{motion, theme};
 use crate::workspace::{FootnoteRefIndex, MarkdownWorkspace, content_hash, editor_view, tabs};
 use crate::workspace::substates::{ParkedSourceView, memo};
 use crate::workspace::types::{
-    DocBlockIndex, EditorViewMode, HomeTab, SettingsPage, SidebarTab,
+    DocBlockIndex, EditorViewMode, SettingsPage, SidebarTab,
 };
 
 impl MarkdownWorkspace {
@@ -504,6 +504,8 @@ impl MarkdownWorkspace {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.home.accept_scan(scan_gen, snapshot) {
+                    // 文件变了，正在显示的搜索结果也跟着更新
+                    this.run_home_search(std::time::Duration::ZERO, cx);
                     cx.notify();
                 }
             });
@@ -590,8 +592,8 @@ impl MarkdownWorkspace {
         }
         // 开着的搜索结果是旧工作区的
         self.dismiss_centered_overlays();
-        self.home.tab = HomeTab::AllDocs;
-        self.home.browse_dir = Some(folder.clone());
+        self.home.tree_collapsed = false;
+        self.home.go_to_dir(folder.clone(), true);
         self.prefs.add_workspace(&folder.to_string_lossy());
         self.prefs.last_folder = Some(folder.to_string_lossy().into_owned());
         self.folder_root = Some(folder.clone());
@@ -718,7 +720,6 @@ impl MarkdownWorkspace {
         self.cancel_pending_doc_open();
         self.close_transient_overlays();
         self.cancel_smooth_scroll();
-        self.home.search_open = false;
         if !self.show_home {
             self.close_inline_video_runtime();
             self.show_home = true;

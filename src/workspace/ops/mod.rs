@@ -4,6 +4,7 @@ pub(in crate::workspace) mod agent_ops;
 pub(in crate::workspace) mod block_drag;
 pub(in crate::workspace) mod file_ops;
 pub(in crate::workspace) mod global_search_ops;
+pub(in crate::workspace) mod home_ops;
 pub(in crate::workspace) mod media_ops;
 pub(in crate::workspace) mod scroll;
 pub(in crate::workspace) mod table_ui;

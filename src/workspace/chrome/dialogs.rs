@@ -618,14 +618,6 @@ impl MarkdownWorkspace {
             OverlayKind::Fence => self.overlay.fence_menu.take().is_some(),
             OverlayKind::Block(_) => self.overlay.block_menu.take().is_some(),
             OverlayKind::Emoji(_) => self.overlay.emoji_picker.take().is_some(),
-            OverlayKind::HomeSearch => {
-                let empty = self.home_search_input.read(cx).value().is_empty();
-                let close = self.home.search_open && empty;
-                if close {
-                    self.home.search_open = false;
-                }
-                close
-            }
             OverlayKind::Menu(key) => {
                 let open = self.app_menu_key() == Some(key);
                 if open {
@@ -652,7 +644,7 @@ impl MarkdownWorkspace {
             // 输入框随浮层收起了，焦点交回编辑区；点的是别的输入框时它随后会自己拿走焦点
             if matches!(kind, OverlayKind::Find) {
                 self.focus_active_editor(window, cx);
-            } else if matches!(kind, OverlayKind::Emoji(_) | OverlayKind::HomeSearch) {
+            } else if matches!(kind, OverlayKind::Emoji(_)) {
                 window.focus(&self.focus_handle, cx);
             }
             cx.notify();
@@ -665,31 +657,5 @@ impl MarkdownWorkspace {
             self.last_out_dismiss.take(),
             Some((k, at)) if k == kind && at.elapsed() < Duration::from_millis(600)
         )
-    }
-
-
-    pub(in crate::workspace) fn toggle_home_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.home.search_open {
-            self.close_home_search(window, cx);
-        } else if !self.just_dismissed(OverlayKind::HomeSearch) {
-            self.open_home_search(window, cx);
-        }
-    }
-
-    pub(in crate::workspace) fn open_home_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.home.open_search();
-        self.home_search_input.update(cx, |s, cx| s.focus(window, cx));
-        cx.notify();
-    }
-
-    pub(in crate::workspace) fn close_home_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.home.search_open = false;
-        let has_val = !self.home_search_input.read(cx).value().is_empty();
-        if has_val {
-            self.home_search_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
     }
 }

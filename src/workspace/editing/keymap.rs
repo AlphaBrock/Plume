@@ -321,6 +321,11 @@ impl MarkdownWorkspace {
             }
         }
 
+        if self.handle_home_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+
         match key {
             "f8" if !self.show_home && !ctrl && !alt => {
                 self.prefs.focus_mode = !self.prefs.focus_mode;
@@ -347,9 +352,7 @@ impl MarkdownWorkspace {
                 return;
             }
             "escape" => {
-                if self.show_home
-                    && (self.home.search_open || !self.home_search_input.read(cx).value().is_empty())
-                {
+                if self.show_home && !self.home.settings_open && !self.home_search_input.read(cx).value().is_empty() {
                     self.close_home_search(window, cx);
                     cx.stop_propagation();
                     return;
@@ -540,7 +543,7 @@ impl MarkdownWorkspace {
                     return;
                 }
                 "f" if !shift && !alt && self.show_home && !self.home.settings_open => {
-                    self.open_home_search(window, cx);
+                    self.focus_home_search(window, cx);
                     cx.stop_propagation();
                     return;
                 }

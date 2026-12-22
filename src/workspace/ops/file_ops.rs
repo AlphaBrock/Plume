@@ -105,7 +105,7 @@ impl MarkdownWorkspace {
 
     /// 在主页的某个文件夹里新建文档时，首次保存默认存到这个文件夹；其余情况沿用工作区根目录
     fn home_new_doc_dir(&self) -> Option<PathBuf> {
-        (self.show_home && !self.home.settings_open && self.home.tab == HomeTab::AllDocs)
+        (self.show_home && !self.home.settings_open && self.home.nav_tab() == HomeTab::AllDocs)
             .then(|| self.home.browse_dir.clone())
             .flatten()
     }
@@ -484,8 +484,8 @@ impl MarkdownWorkspace {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.home.browse_dir = Some(folder.clone());
-                this.home.tab = HomeTab::AllDocs;
+                this.home.tree_collapsed = false;
+                this.home.go_to_dir(folder.clone(), true);
                 this.tree_scan_gen = this.tree_scan_gen.wrapping_add(1);
                 this.sync_folder_views(folder, entries, nodes, true, cx);
                 if !this.show_home {

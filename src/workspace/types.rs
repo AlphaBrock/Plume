@@ -40,8 +40,9 @@ pub(super) enum EditorViewMode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HomeTab {
-    AllDocs,
     Recent,
+    /// 文件库：按文件夹浏览当前工作区
+    AllDocs,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -388,7 +389,6 @@ pub(super) enum OverlayKind {
     Fence,
     Block(u64),
     Emoji(EmojiTarget),
-    HomeSearch,
     Find,
     /// 自绘菜单（右键菜单、下拉按钮），带菜单键
     Menu(u64),

@@ -156,6 +156,16 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "home editor zhuye shouye fanhui",
                 ),
                 ShortcutRow::key(
+                    locale.text("sc_home_select"),
+                    &[&["↑", "↓", "←", "→"], &["Enter"]],
+                    "home select open arrows zhuye xuanze dakai",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_home_up"),
+                    &[&["Backspace"]],
+                    "home parent folder up zhuye shangji",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_scratch_board"),
                     &[&["Ctrl", "Shift", "B"]],
                     "whiteboard scratch draft excalidraw baiban caogao",

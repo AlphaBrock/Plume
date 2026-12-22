@@ -1550,7 +1550,7 @@ impl Render for MarkdownWorkspace {
                     return;
                 }
                 if this.show_home && !this.home.settings_open {
-                    this.open_home_search(window, cx);
+                    this.focus_home_search(window, cx);
                 } else if !this.show_home {
                     this.open_find_panel(false, window, cx);
                 }
