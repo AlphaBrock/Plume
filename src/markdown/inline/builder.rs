@@ -8,13 +8,17 @@ use markdown::mdast::Node;
 use crate::markdown::inline::{
     ATOM_CHAR, ATOM_LEN, Atom, Elem, InlineView, Kind, Seg, Style, html_attr, html_pair_end, is_br, pos,
 };
-use crate::markdown::inline::scan::{Piece, align, find_patterns};
+use crate::markdown::inline::scan::{Pattern, Piece, align, find_patterns};
+use crate::markdown::wikilink::{WikiLink, unmask};
 
 pub(super) struct Builder<'a> {
     pub(super) src: &'a str,
     pub(super) reveal: Option<usize>,
     pub(super) fn_numbers: HashMap<String, usize>,
     pub(super) defs_map: HashMap<String, (String, Option<String>)>,
+    /// 这段里的双链；`masked` 时语法树是盖住双链内部后解析的
+    pub(super) wikis: Vec<WikiLink>,
+    pub(super) masked: bool,
     pub(super) view: InlineView,
     /// 下一个待输出的源码偏移
     pub(super) cursor: usize,
@@ -240,15 +244,38 @@ impl<'a> Builder<'a> {
             }
         }
         self.gap_to(r.start, style);
-        let pieces = align(&self.src[r.clone()], r.start, value, true);
+        let wikis: Vec<&WikiLink> =
+            self.wikis.iter().filter(|w| r.start <= w.src.start && w.src.end <= r.end).collect();
+        let restored = (self.masked && !wikis.is_empty()).then(|| unmask(value, self.src, &wikis));
+        let pieces = align(&self.src[r.clone()], r.start, restored.as_deref().unwrap_or(value), true);
         let disp: String = pieces.iter().map(|p| p.disp.as_str()).collect();
-        let patterns = find_patterns(&disp);
+        let mut patterns = find_patterns(&disp);
         // 每个片段在显示里的起点
         let mut starts = Vec::with_capacity(pieces.len());
         let mut acc = 0;
         for p in &pieces {
             starts.push(acc);
             acc += p.disp.len();
+        }
+        if !wikis.is_empty() {
+            // 双链按源码认出来，换算成显示偏移；和它重叠的其他扩展语法（如 `[[a:smile:]]`）让位
+            let disp_at = |s: usize| pieces.iter().position(|p| p.src.start >= s).map_or(disp.len(), |ix| starts[ix]);
+            let links: Vec<Pattern> = wikis
+                .iter()
+                .map(|w| {
+                    let shown = w.shown();
+                    Pattern {
+                        kind: Kind::Link,
+                        open: disp_at(w.src.start)..disp_at(shown.start),
+                        close: disp_at(shown.end)..disp_at(w.src.end),
+                        emoji: None,
+                        url: Some(w.url(self.src)),
+                    }
+                })
+                .collect();
+            patterns.retain(|p| !links.iter().any(|l| p.open.start < l.close.end && l.open.start < p.close.end));
+            patterns.extend(links);
+            patterns.sort_by_key(|p| p.open.start);
         }
         let src_at = |d: usize, end: bool| -> usize {
             // 显示偏移 d（片段边界）对应的源码偏移
@@ -276,7 +303,7 @@ impl<'a> Builder<'a> {
                     let revealed = self.revealed(&el_src);
                     if d == pt.open.start {
                         let idx = self.elem(pt.kind, el_src.clone(), inner_src.clone());
-                        let _ = idx;
+                        self.view.elems[idx].url = pt.url.clone();
                         if !revealed && matches!(pt.kind, Kind::Sup | Kind::Emoji) {
                             let atom_text = disp[pt.open.end..pt.close.start].to_string();
                             if pt.kind == Kind::Emoji {
@@ -312,6 +339,7 @@ impl<'a> Builder<'a> {
                         if pt.kind == Kind::Highlight {
                             st.highlight = true;
                         }
+                        st.link = pt.url.clone().or(st.link);
                         self.piece(p, &st);
                     }
                     if d + p.disp.len() >= pt.close.end {

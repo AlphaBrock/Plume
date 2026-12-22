@@ -201,7 +201,7 @@ pub fn search_text(text: &str, matcher: &Matcher, limit: usize) -> Vec<LineMatch
 }
 
 /// 截出一行的预览：第一处命中前最多留 `PREVIEW_LEAD_CHARS` 个字符，总长不超过 `PREVIEW_CHARS`。
-fn make_preview(line: &str, ranges: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+pub(crate) fn make_preview(line: &str, ranges: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
     let first = ranges[0].start;
     let lead_start = {
         let before: Vec<(usize, char)> = line[..first].char_indices().collect();
@@ -240,6 +240,11 @@ fn make_preview(line: &str, ranges: &[Range<usize>]) -> (String, Vec<Range<usize
 /// 工作区里要搜的 Markdown 文件，忽略规则和文件监听一致（点开头的目录和文件、`target`、`node_modules`、临时文件）。
 /// 结果按路径排序；`cancelled` 返回真时尽快停下。
 pub fn collect_markdown_files(root: &Path, cancelled: &dyn Fn() -> bool) -> Vec<PathBuf> {
+    collect_markdown_entries(root, cancelled).into_iter().map(|(path, _)| path).collect()
+}
+
+/// 同 [`collect_markdown_files`]，另带上列目录时顺便拿到的大小和修改时间（Windows 上不用再访问文件本身）
+pub(crate) fn collect_markdown_entries(root: &Path, cancelled: &dyn Fn() -> bool) -> Vec<(PathBuf, Option<FileStamp>)> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
@@ -267,13 +272,17 @@ pub fn collect_markdown_files(root: &Path, cancelled: &dyn Fn() -> bool) -> Vec<
                     stack.push((path, depth + 1));
                 }
             } else if ft.is_file() && is_markdown_file(&path) {
-                out.push(path);
+                let stamp = entry.metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+                out.push((path, stamp));
             }
         }
     }
-    out.sort_by_cached_key(|p| p.to_string_lossy().to_lowercase());
+    out.sort_by_cached_key(|(p, _)| p.to_string_lossy().to_lowercase());
     out
 }
+
+/// 文件大小和修改时间
+pub(crate) type FileStamp = (u64, std::time::SystemTime);
 
 /// 已打开的文档。有未保存修改时带上内存内容，用它代替磁盘内容；没有修改的照样读磁盘
 pub struct OpenDocText {
@@ -329,7 +338,7 @@ pub fn search_workspace(
 }
 
 /// 读 UTF-8 或 GBK 文本文件；太大、读不了或编码认不出时返回 `None`
-fn read_text(path: &Path) -> Option<String> {
+pub(crate) fn read_text(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     if meta.len() > MAX_FILE_BYTES {
         return None;
@@ -375,13 +384,19 @@ pub fn replace_in_file(path: &Path, matcher: &Matcher, replacement: &str) -> io:
     if meta.len() > MAX_FILE_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
     }
+    edit_file(path, |body| replace_in_text(body, matcher, replacement))
+}
+
+/// 按 `edit` 改磁盘上的一个文件并原子写回，编码和 BOM 保持原样。`edit` 收到不带 BOM 的原文（换行符没动过），
+/// 返回新内容和改了几处；0 处时不写盘
+pub fn edit_file(path: &Path, edit: impl FnOnce(&str) -> (String, usize)) -> io::Result<usize> {
     let (text, encoding) = fileio::decode_text(fs::read(path)?)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "neither UTF-8 nor GBK encoded"))?;
     let (bom, body) = match text.strip_prefix(BOM) {
         Some(rest) => (BOM, rest),
         None => ("", text.as_str()),
     };
-    let (replaced, count) = replace_in_text(body, matcher, replacement);
+    let (replaced, count) = edit(body);
     if count > 0 {
         let mut bytes = Vec::with_capacity(bom.len() + replaced.len());
         bytes.extend_from_slice(&fileio::encode_text(bom, encoding));

@@ -244,6 +244,8 @@ impl MarkdownWorkspace {
 
     /// 处于主页时立即刷新主页快照；处于编辑模式时只标记脏，等切回主页再扫描（避免每次保存/Alt-Tab 扫 200+ 文件）。
     pub(super) fn mark_home_dirty_or_refresh(&mut self, cx: &mut Context<Self>) {
+        // 工作区里的文件变过了：大纲页显示着的话，下一帧重新查反向链接
+        self.links.backlinks.stale = true;
         if self.show_home {
             self.refresh_home_data(cx);
         } else {
@@ -251,7 +253,7 @@ impl MarkdownWorkspace {
         }
     }
 
-    /// 切换侧栏标签（大纲 / 文件 / 搜索），往右边的标签切时内容向左滑。已经是这个标签时返回 `false`。
+    /// 切换侧栏标签（大纲 / 文件），往右边的标签切时内容向左滑。已经是这个标签时返回 `false`。
     pub(super) fn switch_sidebar_tab(&mut self, tab: SidebarTab) -> bool {
         if self.sidebar_tab == tab {
             return false;

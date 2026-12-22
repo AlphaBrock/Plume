@@ -20,8 +20,10 @@ const MAX_EMOJI_SUGGESTIONS: usize = 8;
 
 impl MarkdownWorkspace {
     /// 根据当前叶子与光标位置同步 `:keyword` Emoji 自动补全浮层状态。
-    pub(in crate::workspace) fn sync_emoji_autocomplete(&mut self, addr: LeafAddr, caret: usize) {
-        if !self.prefs.emoji_autocomplete
+    pub(in crate::workspace) fn sync_emoji_autocomplete(&mut self, addr: LeafAddr, caret: usize, cx: &mut Context<Self>) {
+        // 光标在 `[[…` 里时补的是文件名
+        if self.sync_wiki_autocomplete(addr, caret, cx)
+            || !self.prefs.emoji_autocomplete
             || self.doc.leaf_rich_text(addr).is_none()
             || self.overlay.slash_menu.is_some()
             || self.overlay.fence_menu.is_some()

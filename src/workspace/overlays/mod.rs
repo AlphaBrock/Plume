@@ -2,6 +2,7 @@
 
 mod block_menu;
 mod emoji_autocomplete;
+mod wiki_autocomplete;
 mod emoji_picker;
 mod floating_bars;
 mod footnote_popover;

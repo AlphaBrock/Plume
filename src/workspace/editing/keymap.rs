@@ -124,6 +124,11 @@ impl MarkdownWorkspace {
             return;
         }
 
+        if self.handle_wiki_autocomplete_key(key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+
         // `:keyword` Emoji 自动补全菜单打开时优先接管上下方向键、回车、Tab 与 Esc
         if self.overlay.emoji_autocomplete.is_some() {
             let matches = self.emoji_autocomplete_matches();

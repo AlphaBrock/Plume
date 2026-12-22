@@ -135,7 +135,9 @@ impl MarkdownWorkspace {
             });
 
         // 检测当前光标是否位于超链接内（渲染无侵入浮动链接操作条）
-        let active_link_info = self.cursor_leaf.filter(|_| !presenting).and_then(|addr| {
+        // 正在补全双链的文件名时，浮层占着这个位置，先不显示
+        let completing = self.links.autocomplete.is_some();
+        let active_link_info = self.cursor_leaf.filter(|_| !presenting && !completing).and_then(|addr| {
             let rt = self.doc.leaf_rich_text(addr)?;
             let (range, _text, url) = rt.link_at(self.cursor_head.index)?;
             Some((addr.block_index(), addr, range, url))
@@ -1389,6 +1391,7 @@ impl MarkdownWorkspace {
         let block_menu_overlay = self.render_block_menu_overlay(pal, window, cx);
         let emoji_overlay = self.render_emoji_picker_overlay(pal, window, cx);
         let emoji_ac_overlay = self.render_emoji_autocomplete_overlay(pal, window, cx);
+        let wiki_ac_overlay = self.render_wiki_autocomplete_overlay(pal, window, cx);
 
         // 正文页宽切换时的纯 GPU 亚像素过渡（与全站 `animate_view_dir` 同源：零重排、零灰条、零跳行抖动）
         let surface_node: AnyElement = match &self.page_width_anim {
@@ -1480,6 +1483,7 @@ impl MarkdownWorkspace {
             .when_some(block_menu_overlay, |d, ov| d.child(ov))
             .when_some(emoji_overlay, |d, ov| d.child(ov))
             .when_some(emoji_ac_overlay, |d, ov| d.child(ov))
+            .when_some(wiki_ac_overlay, |d, ov| d.child(ov))
             .vertical_scrollbar(&self.scroll_handle)
             .into_any_element()
     }

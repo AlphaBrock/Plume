@@ -398,7 +398,7 @@ impl MarkdownWorkspace {
             self.selected_image = None;
             self.sync_slash_query_after_edit(addr, pos, cx);
             self.sync_fence_menu(addr, pos);
-            self.sync_emoji_autocomplete(addr, pos);
+            self.sync_emoji_autocomplete(addr, pos, cx);
             self.schedule_caret_reveal(window, cx);
             cx.notify();
             return;
@@ -451,7 +451,7 @@ impl MarkdownWorkspace {
             self.selected_image = None;
             self.sync_slash_query_after_edit(addr, pos, cx);
             self.sync_fence_menu(addr, pos);
-            self.sync_emoji_autocomplete(addr, pos);
+            self.sync_emoji_autocomplete(addr, pos, cx);
             self.schedule_caret_reveal(window, cx);
             cx.notify();
             return;

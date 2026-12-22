@@ -2,6 +2,7 @@
 
 pub(in crate::workspace) mod agent_panel;
 pub(in crate::workspace) mod agent_review_bar;
+pub(in crate::workspace) mod backlinks_view;
 pub(in crate::workspace) mod command_palette;
 pub(in crate::workspace) mod dialogs;
 pub(in crate::workspace) mod editor_menu;

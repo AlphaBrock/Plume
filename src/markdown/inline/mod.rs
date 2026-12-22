@@ -13,6 +13,8 @@ use std::sync::Arc;
 use markdown::mdast::Node;
 use markdown::{ParseOptions, to_mdast};
 
+use crate::markdown::wikilink;
+
 /// 原子（图片、公式、上下标、脚注编号）在显示文本里的占位符，和 editor_host 一致占 3 字节。
 pub const ATOM_CHAR: char = '\u{FFFC}';
 pub const ATOM_LEN: usize = 3;
@@ -129,6 +131,18 @@ pub struct Elem {
     pub alt: Option<String>,
     /// 引用式链接/图片的标签
     pub label: Option<String>,
+}
+
+impl Elem {
+    /// `[[双链]]`：地址写成 `[[文件名#标题]]`
+    pub fn is_wiki(&self) -> bool {
+        self.kind == Kind::Link && self.url.as_deref().is_some_and(|u| u.starts_with("[["))
+    }
+
+    /// 能在中间断开、两边各补符号。没有显示文本的双链断开就成了两个找不到的文件名，不能断
+    fn splittable(&self) -> bool {
+        self.kind.splittable() && !(self.is_wiki() && self.inner.start == self.src.start + 2)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -472,6 +486,8 @@ fn build_selected(
         reveal,
         fn_numbers,
         defs_map: HashMap::new(),
+        wikis: Vec::new(),
+        masked: false,
         view: InlineView {
             src_len: src.len(),
             ..Default::default()
@@ -484,7 +500,16 @@ fn build_selected(
         } else {
             format!("{src}\n\n{defs}")
         };
-        if let Ok(root) = to_mdast(&text, &inline_options()) {
+        if let Ok(mut root) = to_mdast(&text, &inline_options()) {
+            if src.contains("[[") {
+                let (wikis, needs_mask) =
+                    wikilink::confirm(root.children().map_or(&[][..], Vec::as_slice), wikilink::candidates(src));
+                if needs_mask && let Ok(again) = to_mdast(&wikilink::mask(&text, &wikis), &inline_options()) {
+                    root = again;
+                    b.masked = true;
+                }
+                b.wikis = wikis;
+            }
             let kids = root.children().cloned().unwrap_or_default();
             for k in &kids {
                 if let Node::Definition(d) = k {

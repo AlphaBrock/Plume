@@ -10,6 +10,7 @@ use gpui_kit::component::text::MarkdownNode;
 use crate::markdown::inline::build_shared as build_inline;
 use crate::markdown::inline::{self, ATOM_LEN, Atom, Elem, InlineView, Kind, Style, link_dest};
 use crate::markdown::richtext::{InlineContext, InlineFormat};
+use crate::markdown::wikilink;
 use crate::markdown::richtext::text_util::{
     clamp_str_boundary, escape_link_text, next_word_in_str, prev_word_in_str, set_html_attr,
     word_range_in,
@@ -713,12 +714,16 @@ impl RichText {
                     .find(|e| e.src.start <= a && b <= e.src.end)
                 {
                     let text = &self.src[e.inner.clone()];
-                    let rep = format!("[{text}]({})", link_dest(&url, e.title.as_deref()));
+                    // 双链只显示文件名时，改了目标文字也跟着变
+                    let label = if e.is_wiki() && e.inner.start == e.src.start + 2 { "" } else { text };
+                    let rep = wikilink::write(&url, label)
+                        .unwrap_or_else(|| format!("[{text}]({})", link_dest(&url, e.title.as_deref())));
                     src.replace_range(e.src.clone(), &rep);
                     caret = e.src.start + rep.len();
                 } else {
                     let text = self.src[a..b].to_string();
-                    let rep = format!("[{text}]({})", link_dest(&url, None));
+                    let rep = wikilink::write(&url, &text)
+                        .unwrap_or_else(|| format!("[{text}]({})", link_dest(&url, None)));
                     src.replace_range(a..b, &rep);
                     caret = a + rep.len();
                 }
@@ -731,7 +736,8 @@ impl RichText {
     pub fn replace_with_link(&mut self, range: Range<usize>, text: &str, url: &str) -> usize {
         let a = self.to_src(range.start, false);
         let b = self.to_src(range.end, true).max(a);
-        let md = format!("[{}]({})", escape_link_text(text), link_dest(url, None));
+        let md = wikilink::write(url, text)
+            .unwrap_or_else(|| format!("[{}]({})", escape_link_text(text), link_dest(url, None)));
         let mut src = self.src.clone();
         src.replace_range(a..b, &md);
         let caret = a + md.len();

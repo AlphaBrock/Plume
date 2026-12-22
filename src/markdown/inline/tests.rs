@@ -291,3 +291,55 @@ fn strikethrough_requires_double_tilde() {
     assert_eq!(double.display, "真正 删除线 文本");
     assert!(double.runs.iter().any(|(r, s)| &double.display[r.clone()] == "删除线" && s.strike));
 }
+
+#[test]
+fn wikilinks_hide_brackets_and_reveal_at_the_caret() {
+    let src = "看 [[笔记#标题|别名]] 和 [[文件_a_b]]";
+    let v = build(src, "", None);
+    assert_eq!(v.display, "看 别名 和 文件_a_b");
+    let links: Vec<_> = v.elems.iter().filter(|e| e.kind == Kind::Link).collect();
+    assert_eq!(links.iter().map(|e| e.url.as_deref().unwrap()).collect::<Vec<_>>(), ["[[笔记#标题]]", "[[文件_a_b]]"]);
+    assert!(links.iter().all(|e| e.is_wiki()));
+    assert_eq!(&src[links[0].inner.clone()], "别名");
+    assert!(v.runs.iter().any(|(r, s)| &v.display[r.clone()] == "别名" && s.link.as_deref() == Some("[[笔记#标题]]")));
+    // 光标在里面时整个露出来，另一个仍然隐藏
+    let v = build(src, "", Some(6));
+    assert_eq!(v.display, "看 [[笔记#标题|别名]] 和 文件_a_b");
+    for (s, d) in [(0, 0), (4, 4), (6, 6), (src.len(), v.display.len())] {
+        assert_eq!(v.to_disp(s), d);
+    }
+}
+
+#[test]
+fn wikilinks_survive_same_named_definitions_and_inline_syntax() {
+    let defs = "[a]: https://e.com\n";
+    let v = build("[[a]] 与 [a]", defs, None);
+    assert_eq!(v.display, "a 与 a");
+    let urls: Vec<_> = v.elems.iter().filter_map(|e| e.url.clone()).collect();
+    assert_eq!(urls, ["[[a]]", "https://e.com"]);
+    // 文件名里的强调符号、表情、网址都按原样
+    for name in ["a*b*c", "x :smile: y", "www.example.com", "a==b==c", "甲^乙丙^"] {
+        let src = format!("前 [[{name}]] **后**");
+        let v = build(&src, "", None);
+        assert_eq!(v.display, format!("前 {name} 后"), "{name}");
+        assert_eq!(v.elems.iter().filter(|e| e.is_wiki()).count(), 1, "{name}");
+    }
+    // 代码里的不是双链
+    let v = build("`[[a]]`", "", None);
+    assert_eq!(v.display, "[[a]]");
+    assert!(v.elems.iter().all(|e| !e.is_wiki()));
+    // 表格单元格里转义的竖线
+    let v = build("[[a\\|字]]", "", None);
+    assert_eq!(v.display, "字");
+}
+
+#[test]
+fn splitting_keeps_wikilinks_whole_unless_they_have_a_label() {
+    let src = "x [[文件]] y";
+    let v = build(src, "", None);
+    let (l, r) = split(src, &v, src.find("件").unwrap());
+    assert_eq!(l + &r, src);
+    let src = "[[f|甲乙]]";
+    let v = build(src, "", None);
+    assert_eq!(split(src, &v, src.find("乙").unwrap()), ("[[f|甲]]".into(), "[[f|乙]]".into()));
+}

@@ -12,7 +12,7 @@ fn normalize_split(view: &InlineView, mut at: usize) -> usize {
             if !(e.src.start < at && at < e.src.end) {
                 continue;
             }
-            if !e.kind.splittable() || e.inner == e.src {
+            if !e.splittable() || e.inner == e.src {
                 // 原子：落到离得近的一侧
                 at = if at - e.src.start <= e.src.end - at { e.src.start } else { e.src.end };
             } else if at <= e.inner.start {
@@ -34,7 +34,7 @@ fn split_parts(src: &str, view: &InlineView, at: usize) -> (String, String, usiz
     let open: Vec<&Elem> = view
         .elems
         .iter()
-        .filter(|e| e.kind.splittable() && e.inner.start < at && at < e.inner.end)
+        .filter(|e| e.splittable() && e.inner.start < at && at < e.inner.end)
         .collect();
     let mut left = src[..at].to_string();
     for e in open.iter().rev() {
@@ -108,14 +108,14 @@ pub fn slice(src: &str, view: &InlineView, a: usize, b: usize) -> String {
     let a = normalize_split(view, a);
     let b = normalize_split(view, b.max(a));
     let mut out = String::new();
-    for e in view.elems.iter().filter(|e| e.kind.splittable() && e.inner.start < a && a < e.inner.end) {
+    for e in view.elems.iter().filter(|e| e.splittable() && e.inner.start < a && a < e.inner.end) {
         out.push_str(&src[e.src.start..e.inner.start]);
     }
     out.push_str(&src[a..b]);
     let closing: Vec<&Elem> = view
         .elems
         .iter()
-        .filter(|e| e.kind.splittable() && e.inner.start < b && b < e.inner.end)
+        .filter(|e| e.splittable() && e.inner.start < b && b < e.inner.end)
         .collect();
     for e in closing.iter().rev() {
         out.push_str(&src[e.inner.end..e.src.end]);

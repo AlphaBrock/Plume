@@ -156,7 +156,7 @@ impl MarkdownWorkspace {
     }
 
     /// 一个标签的内存内容；休眠标签没有加载，返回 `None`
-    fn loaded_tab_text(&self, ix: usize, cx: &App) -> Option<String> {
+    pub(in crate::workspace) fn loaded_tab_text(&self, ix: usize, cx: &App) -> Option<String> {
         if ix == self.active_tab {
             Some(self.current_markdown(cx))
         } else {
@@ -167,7 +167,7 @@ impl MarkdownWorkspace {
 
     /// 已打开的文档（未命名的不算）。只有未保存的才把内存内容转成文字，其余按磁盘搜：
     /// 每次搜索都在界面线程上转换所有大文档会卡
-    fn open_doc_texts(&self, cx: &App) -> Vec<OpenDocText> {
+    pub(in crate::workspace) fn open_doc_texts(&self, cx: &App) -> Vec<OpenDocText> {
         (0..self.tabs.len())
             .filter_map(|ix| {
                 let doc = self.tab_doc(ix);

@@ -85,7 +85,12 @@ impl MarkdownWorkspace {
             .child(Tab::new().flex_1().label(locale.text("sidebar_files")));
 
         let body: AnyElement = match self.sidebar_tab {
-            SidebarTab::Outline => self.render_outline_list(pal, window, cx).into_any_element(),
+            SidebarTab::Outline => v_flex()
+                .size_full()
+                .min_h_0()
+                .child(self.render_outline_list(pal, window, cx))
+                .children(self.render_backlinks(pal, window, cx))
+                .into_any_element(),
             SidebarTab::Files => self.render_file_tree(pal, cx).into_any_element(),
         };
 

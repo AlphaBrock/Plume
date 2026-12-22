@@ -288,6 +288,21 @@ fn scan_inline_markdown(
                         continue;
                     }
                 }
+                // 双链 `[[文件名#标题|显示文本]]`
+                if !is_img && bytes.get(open_bracket + 1) == Some(&b'[')
+                    && let Some(rel) = line[open_bracket + 2..].find("]]")
+                {
+                    let inner = open_bracket + 2..open_bracket + 2 + rel;
+                    if rel > 0 && !line[inner.clone()].contains(['[', ']']) {
+                        flush_quote_gap(out, plain_start, i);
+                        push_span(out, offset + i, offset + inner.start, "md.syntax");
+                        push_span(out, offset + inner.start, offset + inner.end, "md.link.text");
+                        push_span(out, offset + inner.end, offset + inner.end + 2, "md.syntax");
+                        i = inner.end + 2;
+                        plain_start = i;
+                        continue;
+                    }
+                }
                 // 链接或图片 `[text](url)`
                 if let Some(rel_rb) = line[open_bracket + 1..].find("](") {
                     let rb = open_bracket + 1 + rel_rb;

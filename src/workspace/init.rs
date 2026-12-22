@@ -27,7 +27,7 @@ use crate::workspace::chrome::menu;
 use crate::workspace::{MarkdownWorkspace, recovered_doc};
 use crate::workspace::substates::{
     DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HomeSettingsState,
-    MemoryLifecycleState,
+    LinksState, MemoryLifecycleState,
     OverlayState, ReclaimTier, SourceModeState, ZoomState,
     source_beacon_line_decoration_provider,
 };
@@ -874,6 +874,8 @@ impl MarkdownWorkspace {
             image_custom_path_input,
             home_search_input,
             sidebar_tab: SidebarTab::Outline,
+            links: LinksState::default(),
+            backlinks_scroll: UniformListScrollHandle::new(),
             folder_root,
             fs_watcher,
             file_entries,

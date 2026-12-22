@@ -12,6 +12,7 @@ use crate::platform;
 use crate::storage::sidebar;
 use crate::workspace::MarkdownWorkspace;
 use crate::markdown::html_ast::{self, HtmlBlock, HtmlInline};
+use crate::markdown::wikilink;
 
 impl MarkdownWorkspace {
     /// 统一响应文档内链接点击（Markdown `Ctrl+点击`、浮动链接条「打开」按钮、HTML 块 `<a href>`）：
@@ -30,13 +31,15 @@ impl MarkdownWorkspace {
         if trimmed.is_empty() {
             return;
         }
+        // 0. 双链 `[[文件名#标题]]`
+        if let Some((target, heading)) = wikilink::parse_url(trimmed) {
+            self.open_wiki_link(target, heading, window, cx);
+            return;
+        }
+
         // 1. 文内标题锚点 `#功能` / `#performance`
         if let Some(anchor) = trimmed.strip_prefix('#') {
-            let decoded = percent_decode_utf8(anchor);
-            if let Some(target_idx) = self
-                .find_heading_index_by_anchor(&decoded)
-                .or_else(|| self.find_heading_index_by_anchor(anchor))
-            {
+            if let Some(target_idx) = self.heading_index(anchor) {
                 let target = LeafAddr::Block(target_idx);
                 self.place_caret(target, Caret::new(0), false);
                 window.focus(&self.focus_handle, cx);
@@ -101,7 +104,7 @@ impl MarkdownWorkspace {
                 self.open_document_link(&format!("#{frag}"), effective_base, window, cx);
                 return;
             }
-            self.open_file_from_path(candidate, window, cx);
+            self.open_link_target(candidate, fragment, window, cx);
         } else {
             #[cfg(windows)]
             if platform::is_dangerous_local_target(&candidate) {
@@ -134,6 +137,12 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.open_document_link(href, base_dir, window, cx);
+    }
+
+    /// 链接里 `#` 后面的部分（可能带百分号编码）指向哪个标题
+    pub(in crate::workspace) fn heading_index(&self, anchor: &str) -> Option<usize> {
+        self.find_heading_index_by_anchor(&percent_decode_utf8(anchor))
+            .or_else(|| self.find_heading_index_by_anchor(anchor))
     }
 
     fn find_heading_index_by_anchor(&self, raw_anchor: &str) -> Option<usize> {

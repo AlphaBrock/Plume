@@ -291,6 +291,7 @@ impl MarkdownWorkspace {
         match sidebar::move_entry(&src, &target_dir) {
             Ok(target) if target != src => {
                 self.after_entry_moved(&src, &target, cx);
+                self.offer_link_updates(src, target.clone(), window, cx);
                 self.refresh_workspace_tree(Some(target), cx);
             }
             Ok(_) => {}
@@ -478,7 +479,7 @@ impl MarkdownWorkspace {
             locale.text("tree_rename").to_string(),
             current,
             locale.text("tree_rename"),
-            move |this, raw, _, cx| {
+            move |this, raw, window, cx| {
                 let locale = Self::locale(cx);
                 let mut name = sidebar::validate_entry_name(raw).map_err(|e| Self::name_error_text(locale, e))?;
                 if let Some(ext) = &old_ext
@@ -488,6 +489,9 @@ impl MarkdownWorkspace {
                 }
                 let target = sidebar::rename_entry(&path, &name).map_err(|e| Self::io_error_text(locale, &e))?;
                 this.after_entry_moved(&path, &target, cx);
+                if target != path {
+                    this.offer_link_updates(path.clone(), target.clone(), window, cx);
+                }
                 this.refresh_workspace_tree(Some(target), cx);
                 Ok(())
             },

@@ -149,7 +149,7 @@ impl EntityInputHandler for MarkdownWorkspace {
                 if allow_skip {
                     let next_off = s_pos + ch.len_utf8();
                     self.place_caret(addr, Caret::new(next_off), false);
-                    self.sync_emoji_autocomplete(addr, next_off);
+                    self.sync_emoji_autocomplete(addr, next_off, cx);
                     self.schedule_caret_reveal(window, cx);
                     cx.notify();
                     return;
@@ -170,7 +170,7 @@ impl EntityInputHandler for MarkdownWorkspace {
                         if !transformed {
                             let mid = end_pos.saturating_sub(close.len_utf8());
                             self.place_caret(addr, Caret::new(mid), false);
-                            self.sync_emoji_autocomplete(addr, mid);
+                            self.sync_emoji_autocomplete(addr, mid, cx);
                             self.refresh_search(cx);
                             self.schedule_caret_reveal(window, cx);
                             cx.notify();
@@ -226,7 +226,7 @@ impl EntityInputHandler for MarkdownWorkspace {
             self.sync_slash_query_after_edit(addr, caret, cx);
         } else {
             self.sync_fence_menu(addr, caret);
-            self.sync_emoji_autocomplete(addr, caret);
+            self.sync_emoji_autocomplete(addr, caret, cx);
         }
 
         self.refresh_search(cx);

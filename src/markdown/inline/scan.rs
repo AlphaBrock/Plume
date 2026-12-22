@@ -99,7 +99,7 @@ pub(super) fn align(src: &str, base: usize, value: &str, allow_escapes: bool) ->
     out
 }
 
-/// 文本里 markdown-rs 未内置的行内扩展：`==高亮==`、`^上标^`、`:表情:`
+/// 文本里 markdown-rs 未内置的行内扩展（双链见 [`crate::markdown::wikilink`]）：`==高亮==`、`^上标^`、`:表情:`
 #[derive(Clone, Debug)]
 pub(crate) struct Pattern {
     pub(crate) kind: Kind,
@@ -107,6 +107,8 @@ pub(crate) struct Pattern {
     pub(crate) open: Range<usize>,
     pub(crate) close: Range<usize>,
     pub(crate) emoji: Option<&'static str>,
+    /// 双链的地址
+    pub(crate) url: Option<String>,
 }
 
 pub(crate) fn find_patterns(disp: &str) -> Vec<Pattern> {
@@ -125,6 +127,7 @@ pub(crate) fn find_patterns(disp: &str) -> Vec<Pattern> {
                     open: i..i + 2,
                     close: end..end + 2,
                     emoji: None,
+                    url: None,
                 });
                 i = end + 2;
                 continue;
@@ -141,6 +144,7 @@ pub(crate) fn find_patterns(disp: &str) -> Vec<Pattern> {
                     open: i..i + 1,
                     close: end..end + 1,
                     emoji: None,
+                    url: None,
                 });
                 i = end + 1;
                 continue;
@@ -160,6 +164,7 @@ pub(crate) fn find_patterns(disp: &str) -> Vec<Pattern> {
                     open: i..i + 1,
                     close: end..end + 1,
                     emoji: Some(emoji),
+                    url: None,
                 });
                 i = end + 1;
                 continue;

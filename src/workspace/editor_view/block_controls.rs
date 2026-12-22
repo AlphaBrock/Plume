@@ -625,7 +625,11 @@ impl MarkdownWorkspace {
                                             .pr(px(4.))
                                             .child(
                                                 Icon::default()
-                                                    .path("icons/globe.svg")
+                                                    .path(if link_url.starts_with("[[") {
+                                                        "icons/file-text.svg"
+                                                    } else {
+                                                        "icons/globe.svg"
+                                                    })
                                                     .size(px(15.))
                                                     .flex_shrink_0()
                                                     .text_color(pal.accent),

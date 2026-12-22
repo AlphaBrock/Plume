@@ -81,7 +81,25 @@ fn push_exported_notification(path: PathBuf, window: &mut Window, cx: &mut App) 
     );
 }
 
+/// 要导出的文档
+struct ExportSource {
+    text: String,
+    path: Option<PathBuf>,
+    root: Option<PathBuf>,
+}
+
+impl ExportSource {
+    /// 导出用的 Markdown，双链已经换成普通链接。要扫描工作区，在后台线程调用
+    fn read(self) -> String {
+        crate::links::for_export(self.text, self.path.as_deref(), self.root.as_deref())
+    }
+}
+
 impl MarkdownWorkspace {
+    fn export_source(&self, cx: &App) -> ExportSource {
+        ExportSource { text: self.current_markdown(cx), path: self.doc.file_path.clone(), root: self.folder_root.clone() }
+    }
+
     /// 除了文档目录，导出时还能从哪里取图：打开的工作区、设置里自定义的图片目录
     fn export_image_dirs(&self) -> Vec<PathBuf> {
         let custom = crate::media::picgo::resolve_copy_target_dir(
@@ -102,7 +120,7 @@ impl MarkdownWorkspace {
         let base_dir = self.asset_base_dir().filter(|p| p.is_dir());
         let start_dir = base_dir.clone().unwrap_or_default();
         let image_dirs = self.export_image_dirs();
-        let md = self.current_markdown(cx);
+        let md = self.export_source(cx);
         let dark = cx.global::<Shell>().dark;
 
         let dialog = cx.prompt_for_new_path(&start_dir, Some(&default_name));
@@ -125,7 +143,7 @@ impl MarkdownWorkspace {
                             locale,
                             skipped: Some(&skipped),
                         };
-                        let html = export::render_standalone_html(&title, &md, dark, &scope);
+                        let html = export::render_standalone_html(&title, &md.read(), dark, &scope);
                         fileio::write_atomic(&path, html.as_bytes()).map(|()| skipped.into_inner().len())
                     }
                 })
@@ -159,7 +177,7 @@ impl MarkdownWorkspace {
         let base_dir = self.asset_base_dir().filter(|p| p.is_dir());
         let start_dir = base_dir.clone().unwrap_or_default();
         let image_dirs = self.export_image_dirs();
-        let md = self.current_markdown(cx);
+        let md = self.export_source(cx);
 
         let dialog = cx.prompt_for_new_path(&start_dir, Some(&default_name));
         cx.spawn_in(window, async move |this, cx| {
@@ -187,7 +205,7 @@ impl MarkdownWorkspace {
                         locale,
                         skipped: Some(&skipped),
                     };
-                    let rendered = export::render_pdf_html(&title, &md, &scope);
+                    let rendered = export::render_pdf_html(&title, &md.read(), &scope);
                     (rendered, skipped.into_inner().len())
                 })
                 .await;
@@ -237,7 +255,7 @@ impl MarkdownWorkspace {
         let base_dir = self.asset_base_dir().filter(|p| p.is_dir());
         let start_dir = base_dir.clone().unwrap_or_default();
         let image_dirs = self.export_image_dirs();
-        let md = self.current_markdown(cx);
+        let md = self.export_source(cx);
 
         let dialog = cx.prompt_for_new_path(&start_dir, Some(&default_name));
         cx.spawn_in(window, async move |this, cx| {
@@ -267,7 +285,7 @@ impl MarkdownWorkspace {
                             locale,
                             skipped: Some(&skipped),
                         };
-                        let bytes = crate::export::docx::render_docx(&title, &md, &scope)?;
+                        let bytes = crate::export::docx::render_docx(&title, &md.read(), &scope)?;
                         fileio::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
                         Ok::<_, String>(skipped.into_inner().len())
                     }

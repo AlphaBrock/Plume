@@ -189,6 +189,8 @@ pub struct WorkspacePrefs {
     pub pinned_files: Vec<String>,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
+    /// 大纲页底部的反向链接是否展开
+    pub backlinks_open: bool,
     pub focus_mode: bool,
     pub typewriter_mode: bool,
     /// 在打字机模式下始终保持光标位于视口正中
@@ -294,6 +296,7 @@ impl Default for WorkspacePrefs {
             pinned_files: Vec::new(),
             sidebar_open: true,
             sidebar_width: 264.0,
+            backlinks_open: false,
             focus_mode: false,
             typewriter_mode: false,
             typewriter_keep_center: true,

@@ -26,7 +26,7 @@ mod types;
 use chrome::menu;
 use ops::{block_drag, table_drag, table_ui};
 use substates::{
-    DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HomeSettingsState,
+    DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HomeSettingsState, LinksState,
     MemoryLifecycleState, OverlayState, SourceModeState, ZoomState, jump_beacon_intensity,
 };
 use tabs::{DocTab, PendingClose};
@@ -524,6 +524,9 @@ pub struct MarkdownWorkspace {
     image_custom_path_input: Entity<InputState>,
     home_search_input: Entity<InputState>,
     sidebar_tab: SidebarTab,
+    /// 双链：`[[` 补全、反向链接、打开后要跳到的标题
+    links: LinksState,
+    backlinks_scroll: UniformListScrollHandle,
     folder_root: Option<PathBuf>,
     /// 操作系统级工作区目录监听器（Windows `ReadDirectoryChangesW` / Linux `inotify` / macOS `FSEvents`）
     fs_watcher: WorkspaceWatcher,
@@ -869,6 +872,8 @@ impl Render for MarkdownWorkspace {
         self.sync_immersive(window, cx);
         self.sync_presentation(window, cx);
         self.sync_placeholders(window, cx);
+        self.drop_stale_wiki_autocomplete();
+        self.sync_backlinks(!self.show_home && self.prefs.sidebar_open, cx);
         if let Some(vid_id) = self.playing_video_id
             && !self.doc.blocks.iter().any(|b| b.id() == vid_id && b.video_src().is_some())
         {

@@ -9,6 +9,7 @@ pub mod inline;
 pub mod lang;
 pub mod richtext;
 pub mod style;
+pub mod wikilink;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableAlign {

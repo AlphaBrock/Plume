@@ -452,11 +452,27 @@ pub fn parse_blocks(src: &str) -> Vec<Parsed> {
 }
 
 pub(crate) fn parse_blocks_chunked(src: &str, chunk_bytes: usize) -> Vec<Parsed> {
-    let mut opts = block_structure_options();
+    let mut out = Vec::new();
+    for_each_chunk(src, chunk_bytes, block_structure_options(), |chunk, _, start_line, root| {
+        append_walked(&mut out, chunk, root, start_line);
+    });
+    out
+}
+
+/// 按完整语法（含行内）解析全文，长文档分段进行。`f` 收到段的原文、在全文里的字节偏移和语法树
+pub(crate) fn for_each_parsed_chunk(src: &str, mut f: impl FnMut(&str, usize, &Node)) {
+    for_each_chunk(src, PARSE_CHUNK_BYTES, block_options(), |chunk, at, _, root| f(chunk, at, root));
+}
+
+/// 分段解析（切点规则见 [`parse_blocks`]），逐段交给 `f`：段的原文、起始字节偏移、起始行号、语法树
+fn for_each_chunk(src: &str, chunk_bytes: usize, mut opts: ParseOptions, mut f: impl FnMut(&str, usize, usize, &Node)) {
     opts.constructs.frontmatter = has_frontmatter(src);
     limit_quote_depth(&mut opts, src);
     if src.len() <= chunk_bytes.saturating_mul(2) {
-        return parse_blocks_with(src, &opts);
+        if let Ok(root) = to_mdast(src, &opts) {
+            f(src, 0, 0, &root);
+        }
+        return;
     }
     let line_starts: Vec<usize> = std::iter::once(0)
         .chain(src.match_indices('\n').map(|(i, _)| i + 1))
@@ -471,7 +487,6 @@ pub(crate) fn parse_blocks_chunked(src: &str, chunk_bytes: usize) -> Vec<Parsed>
         .filter(|&k| is_atx_heading_line(line(k)) && line(k - 1).trim().is_empty())
         .collect();
 
-    let mut out = Vec::new();
     let mut start_line = 0usize;
     let mut next = 0usize;
     loop {
@@ -516,15 +531,15 @@ pub(crate) fn parse_blocks_chunked(src: &str, chunk_bytes: usize) -> Vec<Parsed>
         }
         match accepted {
             Some((l, root)) => {
-                append_walked(&mut out, &src[start_off..line_starts[l]], &root, start_line);
+                f(&src[start_off..line_starts[l]], start_off, start_line, &root);
                 start_line = l;
             }
             None => {
                 let rest = &src[start_off..];
                 if let Ok(root) = to_mdast(rest, &opts) {
-                    append_walked(&mut out, rest, &root, start_line);
+                    f(rest, start_off, start_line, &root);
                 }
-                return out;
+                return;
             }
         }
         // 前言只可能在全文开头
@@ -606,6 +621,7 @@ fn append_walked(out: &mut Vec<Parsed>, chunk: &str, root: &Node, line_offset: u
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_blocks_with(src: &str, opts: &ParseOptions) -> Vec<Parsed> {
     match to_mdast(src, opts) {
         Ok(root) => walk_root(src, &root),
