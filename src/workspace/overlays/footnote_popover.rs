@@ -56,6 +56,28 @@ impl MarkdownWorkspace {
         self.footnote.dismiss();
     }
 
+    /// 光标跳到某个叶子的开头并平滑滚过去
+    pub(in crate::workspace) fn jump_to_leaf(&mut self, addr: LeafAddr, window: &mut Window, cx: &mut Context<Self>) {
+        self.place_caret(addr, Caret::new(0), false);
+        window.focus(&self.focus_handle, cx);
+        self.smooth_scroll_to_leaf(addr, window, cx);
+        cx.notify();
+    }
+
+    /// 给还没有定义的脚注补一条示例定义，光标跳到定义末尾
+    pub(in crate::workspace) fn create_footnote_def(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let sample = Self::locale(cx).text("footnote_sample");
+        let Some(idx) = self.doc.ensure_footnote_def(label, sample) else {
+            return;
+        };
+        let target = LeafAddr::Block(idx);
+        let end = self.doc.leaf_rendered_text(target).len();
+        self.place_caret(target, Caret::new(end), false);
+        window.focus(&self.focus_handle, cx);
+        self.smooth_scroll_to_leaf(target, window, cx);
+        cx.notify();
+    }
+
     /// 像素级命中测试：判断窗口坐标 `pos` 是否落在某个折叠态脚注胶囊的可点击/悬停区域内。
     /// 排除胶囊外侧左右外边距，确保指针移到脚注右侧边缘外 1px 即恢复文本输入光标。
     pub(in crate::workspace) fn footnote_atom_hit_at(
@@ -370,11 +392,7 @@ impl MarkdownWorkspace {
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.dismiss_footnote_popover();
-                                let jump_target = LeafAddr::Block(def_idx);
-                                this.place_caret(jump_target, Caret::new(0), false);
-                                window.focus(&this.focus_handle, cx);
-                                this.smooth_scroll_to_leaf(jump_target, window, cx);
-                                cx.notify();
+                                this.jump_to_leaf(LeafAddr::Block(def_idx), window, cx);
                             })),
                         )
                         .child(
@@ -412,7 +430,6 @@ impl MarkdownWorkspace {
                 }
                 None => {
                     let create_label = target.label.clone();
-                    let sample_text = locale.text("footnote_sample").to_string();
                     let warn_fg: Hsla = Hsla::from(rgb(if dark { 0xfbbf24 } else { 0xd97706 }));
 
                     let badge = div()
@@ -441,17 +458,7 @@ impl MarkdownWorkspace {
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.dismiss_footnote_popover();
-                                if let Some(new_idx) = this
-                                    .doc
-                                    .ensure_footnote_def(&create_label, &sample_text)
-                                {
-                                    let jump_target = LeafAddr::Block(new_idx);
-                                    let end = this.doc.leaf_rendered_text(jump_target).len();
-                                    this.place_caret(jump_target, Caret::new(end), false);
-                                    window.focus(&this.focus_handle, cx);
-                                    this.smooth_scroll_to_leaf(jump_target, window, cx);
-                                    cx.notify();
-                                }
+                                this.create_footnote_def(&create_label, window, cx);
                             })),
                         )
                         .into_any_element();

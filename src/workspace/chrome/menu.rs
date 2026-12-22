@@ -12,11 +12,12 @@ use std::rc::Rc;
 
 use gpui_kit::{
     Anchor, AnyElement, App, Bounds, Context, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    IntoElement, Keystroke, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle,
     StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px,
 };
 use gpui_kit::component::{ActiveTheme, ElementExt, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 
@@ -41,6 +42,8 @@ pub(in crate::workspace) enum MenuEntry {
         danger: bool,
         disabled: bool,
         checked: bool,
+        /// 右侧的快捷键提示
+        hint: Option<SharedString>,
         action: MenuAction,
     },
     Submenu {
@@ -63,6 +66,7 @@ impl MenuEntry {
             danger: false,
             disabled: false,
             checked: false,
+            hint: None,
             action: Rc::new(action),
         }
     }
@@ -114,6 +118,22 @@ impl MenuEntry {
         self
     }
 
+    /// 右侧显示快捷键，写法同 `Keystroke::parse`，比如 `"ctrl-shift-v"`
+    pub(in crate::workspace) fn shortcut(self, spec: &'static str) -> Self {
+        match Keystroke::parse(spec) {
+            Ok(key) => self.hint(Kbd::format(&key)),
+            Err(_) => self,
+        }
+    }
+
+    /// 右侧显示一段提示文字（快捷键不是单个按键时用，比如 Ctrl+点击）
+    pub(in crate::workspace) fn hint(mut self, text: impl Into<SharedString>) -> Self {
+        if let Self::Item { hint, .. } = &mut self {
+            *hint = Some(text.into());
+        }
+        self
+    }
+
     /// 键盘能停在上面的项（可点的菜单项和子菜单）
     fn is_actionable(&self) -> bool {
         match self {
@@ -143,6 +163,30 @@ pub(in crate::workspace) struct AppMenuState {
     /// 方向键正在子菜单里移动
     in_sub: bool,
     epoch: usize,
+    scroll: ScrollHandle,
+    sub_scroll: ScrollHandle,
+}
+
+impl AppMenuState {
+    /// 展开第 `ix` 项的子菜单（`None` 为收起）；换了一个就从头显示
+    fn set_open_sub(&mut self, ix: Option<usize>) {
+        if self.open_sub != ix {
+            self.open_sub = ix;
+            self.sub_scroll = ScrollHandle::new();
+        }
+    }
+
+    /// 键盘选中的项滚进可见范围
+    fn reveal_selected(&self) {
+        let (handle, ix) = if self.in_sub {
+            (&self.sub_scroll, self.sub_selected)
+        } else {
+            (&self.scroll, self.selected)
+        };
+        if let Some(ix) = ix {
+            handle.scroll_to_item(ix);
+        }
+    }
 }
 
 /// 菜单位置的唯一键：按标签和编号（比如块 id）算一个哈希
@@ -240,6 +284,8 @@ impl MarkdownWorkspace {
             sub_selected: None,
             in_sub: false,
             epoch: self.app_menu_epoch,
+            scroll: ScrollHandle::new(),
+            sub_scroll: ScrollHandle::new(),
         });
         cx.notify();
     }
@@ -289,7 +335,7 @@ impl MarkdownWorkspace {
             "escape" => {
                 if menu.in_sub {
                     menu.in_sub = false;
-                    menu.open_sub = None;
+                    menu.set_open_sub(None);
                     menu.sub_selected = None;
                     cx.notify();
                 } else {
@@ -304,8 +350,9 @@ impl MarkdownWorkspace {
                     }
                 } else {
                     menu.selected = step(&menu.entries, menu.selected, down);
-                    menu.open_sub = None;
+                    menu.set_open_sub(None);
                 }
+                menu.reveal_selected();
                 cx.notify();
             }
             "right" => {
@@ -314,7 +361,7 @@ impl MarkdownWorkspace {
                     && let Some(MenuEntry::Submenu { entries, .. }) = menu.entries.get(ix)
                 {
                     let first = step(entries, None, true);
-                    menu.open_sub = Some(ix);
+                    menu.set_open_sub(Some(ix));
                     menu.in_sub = true;
                     menu.sub_selected = first;
                     cx.notify();
@@ -339,7 +386,7 @@ impl MarkdownWorkspace {
                     }
                     Some(MenuEntry::Submenu { entries, .. }) => {
                         let first = step(&entries, None, true);
-                        menu.open_sub = menu.selected;
+                        menu.set_open_sub(menu.selected);
                         menu.in_sub = true;
                         menu.sub_selected = first;
                         cx.notify();
@@ -390,6 +437,7 @@ impl MarkdownWorkspace {
             false,
             menu.min_w,
             max_h,
+            &menu.scroll,
             pal,
             cx,
         );
@@ -450,7 +498,7 @@ impl MarkdownWorkspace {
                     motion::PopoverDirection::Right(10.0),
                 )
             };
-            let list = self.render_menu_list(entries, menu.sub_selected, None, true, px(168.), max_h, pal, cx);
+            let list = self.render_menu_list(entries, menu.sub_selected, None, true, px(168.), max_h, &menu.sub_scroll, pal, cx);
             let geometry = self.menu_geometry.clone();
             let panel = theme::floating_panel(cx)
                 .overflow_hidden()
@@ -488,13 +536,20 @@ impl MarkdownWorkspace {
         is_sub: bool,
         min_w: Pixels,
         max_h: Pixels,
+        scroll: &ScrollHandle,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let danger_c = cx.theme().danger;
         let reserve_icon = entries.iter().any(MenuEntry::has_icon);
+        // 既有快捷键又有打勾项时给勾留出一列，快捷键才能对齐
+        let reserve_check = entries.iter().any(|e| matches!(e, MenuEntry::Item { checked: true, .. }))
+            && entries.iter().any(|e| matches!(e, MenuEntry::Item { hint: Some(_), .. }));
+        // 每一项是滚动区的直接子元素，`scroll_to_item` 按项的下标滚动
         let mut list = v_flex()
             .id(if is_sub { "app-submenu-list" } else { "app-menu-list" })
+            .track_scroll(scroll)
+            .overflow_y_scroll()
             .min_w(min_w)
             .max_w(px(320.))
             .max_h(max_h)
@@ -505,6 +560,7 @@ impl MarkdownWorkspace {
                 MenuEntry::Label(text) => {
                     list = list.child(
                         div()
+                            .flex_none()
                             .px(px(4.))
                             .pt(px(if ix == 0 { 0. } else { 6. }))
                             .pb(px(4.))
@@ -515,9 +571,9 @@ impl MarkdownWorkspace {
                     );
                 }
                 MenuEntry::Separator => {
-                    list = list.child(div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(pal.subtle_border));
+                    list = list.child(div().flex_none().h(px(1.)).mx(px(4.)).my(px(4.)).bg(pal.subtle_border));
                 }
-                MenuEntry::Item { icon, label, danger, disabled, checked, action } => {
+                MenuEntry::Item { icon, label, danger, disabled, checked, hint, action } => {
                     let (danger, disabled, checked) = (*danger, *disabled, *checked);
                     let text_color = if disabled {
                         pal.text_dimmed
@@ -540,6 +596,7 @@ impl MarkdownWorkspace {
                     list = list.child(
                         h_flex()
                             .id(("app-menu-row", ix + if is_sub { 10_000 } else { 0 }))
+                            .flex_none()
                             .items_center()
                             .justify_between()
                             .gap(px(8.))
@@ -573,7 +630,7 @@ impl MarkdownWorkspace {
                                         m.sub_selected = Some(ix);
                                     } else {
                                         m.selected = Some(ix);
-                                        m.open_sub = None;
+                                        m.set_open_sub(None);
                                         m.in_sub = false;
                                     }
                                     cx.notify();
@@ -597,13 +654,25 @@ impl MarkdownWorkspace {
                                     })
                                     .child(div().truncate().child(label.clone())),
                             )
-                            .when(checked, |d| {
+                            .when(hint.is_some() || checked || reserve_check, |d| {
                                 d.child(
-                                    Icon::default()
-                                        .path("icons/check.svg")
-                                        .size(px(14.))
+                                    h_flex()
                                         .flex_shrink_0()
-                                        .text_color(pal.accent),
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .when_some(hint.clone(), |d, hint| {
+                                            d.child(
+                                                div()
+                                                    .pl(px(12.))
+                                                    .text_size(px(11.5))
+                                                    .text_color(pal.text_dimmed)
+                                                    .child(hint),
+                                            )
+                                        })
+                                        .when(checked, |d| {
+                                            d.child(Icon::default().path("icons/check.svg").size(px(14.)).text_color(pal.accent))
+                                        })
+                                        .when(!checked && reserve_check, |d| d.child(div().size(px(14.)))),
                                 )
                             }),
                     );
@@ -615,6 +684,7 @@ impl MarkdownWorkspace {
                     list = list.child(
                         h_flex()
                             .id(("app-menu-sub", ix))
+                            .flex_none()
                             .items_center()
                             .justify_between()
                             .gap(px(8.))
@@ -634,7 +704,7 @@ impl MarkdownWorkspace {
                                     && let Some(m) = &mut this.app_menu
                                     && m.open_sub != Some(ix)
                                 {
-                                    m.open_sub = Some(ix);
+                                    m.set_open_sub(Some(ix));
                                     m.selected = Some(ix);
                                     m.in_sub = false;
                                     m.sub_selected = None;
@@ -643,7 +713,7 @@ impl MarkdownWorkspace {
                             }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(m) = &mut this.app_menu {
-                                    m.open_sub = Some(ix);
+                                    m.set_open_sub(Some(ix));
                                     m.selected = Some(ix);
                                     cx.notify();
                                 }
@@ -677,7 +747,11 @@ impl MarkdownWorkspace {
                 }
             }
         }
-        list.overflow_y_scrollbar().into_any_element()
+        div()
+            .relative()
+            .child(list)
+            .vertical_scrollbar(scroll)
+            .into_any_element()
     }
 }
 
@@ -782,4 +856,47 @@ pub(in crate::workspace) fn tool_divider(pal: Palette) -> gpui_kit::component::s
         .h(px(18.))
         .mx(px(4.))
         .color(pal.subtle_border)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hint_of(entry: &MenuEntry) -> Option<&str> {
+        match entry {
+            MenuEntry::Item { hint, .. } => hint.as_ref().map(|h| h.as_ref()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn shortcut_is_shown_the_way_the_platform_writes_it() {
+        let entry = MenuEntry::item("x", |_, _, _| {}).shortcut("ctrl-shift-v");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(hint_of(&entry), Some("Ctrl+Shift+V"));
+        assert_eq!(hint_of(&MenuEntry::item("x", |_, _, _| {})), None);
+    }
+
+    #[test]
+    fn another_submenu_starts_from_the_top() {
+        let mut menu = AppMenuState {
+            key: 0,
+            anchor: Point::default(),
+            corner: Anchor::TopLeft,
+            entries: Rc::new(Vec::new()),
+            min_w: px(0.),
+            selected: None,
+            open_sub: Some(1),
+            sub_selected: None,
+            in_sub: false,
+            epoch: 0,
+            scroll: ScrollHandle::new(),
+            sub_scroll: ScrollHandle::new(),
+        };
+        menu.sub_scroll.set_offset(point(px(0.), px(-40.)));
+        menu.set_open_sub(Some(1));
+        assert_eq!(menu.sub_scroll.offset().y, px(-40.));
+        menu.set_open_sub(Some(2));
+        assert_eq!(menu.sub_scroll.offset().y, px(0.));
+    }
 }

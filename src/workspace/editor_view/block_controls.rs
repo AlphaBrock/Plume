@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use gpui_kit::{
     Anchor, AnyElement, ClipboardItem, Context, Focusable, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, StatefulInteractiveElement, Styled, div, point, px,
+    IntoElement, MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, div, point, px,
     rgb,
 };
 use gpui_kit::base::text::editor_host::Caret;
@@ -663,15 +663,7 @@ impl MarkdownWorkspace {
                                             locale.text("link_remove"),
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.doc.push_undo();
-                                            if let Some(rt) =
-                                                this.doc.leaf_rich_text_mut(link_addr)
-                                            {
-                                                rt.set_link(unlink_range.clone(), None);
-                                                this.doc.dirty = true;
-                                            }
-                                            window.focus(&this.focus_handle, cx);
-                                            cx.notify();
+                                            this.remove_link(link_addr, unlink_range.clone(), window, cx);
                                         })),
                                     ),
                             ),
@@ -699,6 +691,23 @@ impl MarkdownWorkspace {
             }
 
         item_box
+    }
+
+    /// 移除链接，保留文字
+    pub(in crate::workspace) fn remove_link(
+        &mut self,
+        addr: LeafAddr,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.doc.push_undo();
+        if let Some(rt) = self.doc.leaf_rich_text_mut(addr) {
+            rt.set_link(range, None);
+            self.doc.dirty = true;
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
     }
 
     /// 图片属性工具条：与格式栏同一套风格，支持编辑 alt/url、放大查看、复制图片像素、复制 Markdown 与带反馈重新加载

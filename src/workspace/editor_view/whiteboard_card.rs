@@ -245,7 +245,7 @@ impl MarkdownWorkspace {
     }
 
     /// 在图片查看器里放大看白板：后台出图，放大时重画看得见的那一块
-    fn open_board_in_viewer(&mut self, code: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::workspace) fn open_board_in_viewer(&mut self, code: String, window: &mut Window, cx: &mut Context<Self>) {
         let dark = crate::ui::theme::is_dark(cx);
         let locale = Self::locale(cx);
         self.open_rendered_lightbox(

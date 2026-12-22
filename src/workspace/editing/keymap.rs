@@ -706,6 +706,13 @@ impl MarkdownWorkspace {
             return;
         }
 
+        // 菜单键；很多笔记本没有这个键，Windows 里 Shift+F10 和它一样
+        if matches!((key, shift), ("menu", false) | ("f10", true)) && !ctrl && !alt {
+            self.open_editor_menu_at_caret(cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // 有单元格选区时 Esc / Delete / Ctrl+C / Ctrl+X 作用在选中的格子上
         if self.table_ui.sel.is_some() && self.table_ui_key(key, ctrl, window, cx) {
             cx.stop_propagation();

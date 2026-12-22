@@ -413,6 +413,17 @@ impl RichText {
         })
     }
 
+    /// 偏移在行内公式内部或边界时，返回 `(显示范围, 公式源码)`，源码不含两侧的 `$`。
+    pub fn math_at(&self, offset: usize) -> Option<(Range<usize>, String)> {
+        let v = self.view();
+        let pos = clamp_str_boundary(&v.display, offset);
+        v.elems.iter().rev().filter(|e| e.kind == Kind::Math).find_map(|e| {
+            let r = v.to_disp(e.src.start)..v.to_disp(e.src.end);
+            (r.start <= pos && pos <= r.end)
+                .then(|| (r, self.src[e.src.clone()].trim_matches('$').trim().to_string()))
+        })
+    }
+
     fn images(&self) -> Vec<&Elem> {
         self.view().elems.iter().filter(|e| e.kind == Kind::Image).collect()
     }

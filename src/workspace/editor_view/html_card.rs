@@ -120,7 +120,6 @@ impl MarkdownWorkspace {
             details_seq: 0,
         };
         let preview = self.render_html_blocks(&parsed, &mut hctx, cx);
-        let html_len = html.len();
 
         if !is_editing_html {
             rendered = div()
@@ -145,12 +144,8 @@ impl MarkdownWorkspace {
                             return;
                         }
                         // 若上方有别的已展开 HTML/公式块，先锁定当前视口再收起旧块并展开本块
-                        this.collapse_expanded_block_keeping_viewport(Some(idx));
-                        this.editing_html_id = Some(block_id);
+                        this.edit_html_source(block_id, window, cx);
                         this.trigger_flow_expand(idx + 1, Some(48.0), cx);
-                        this.place_caret(LeafAddr::Block(idx), Caret::new(html_len), false);
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
                     }),
                 )
                 .child(preview)
@@ -270,7 +265,6 @@ impl MarkdownWorkspace {
         } else {
             None
         };
-        let html_len = html.len();
         let edit_tip: SharedString = locale.text("details_edit_html").into();
 
         let header = h_flex()
@@ -369,11 +363,7 @@ impl MarkdownWorkspace {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.collapse_expanded_block_keeping_viewport(Some(idx));
-                            this.editing_html_id = Some(block_id);
-                            this.place_caret(LeafAddr::Block(idx), Caret::new(html_len), false);
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
+                            this.edit_html_source(block_id, window, cx);
                         }),
                     )
                     .child(
@@ -416,13 +406,12 @@ impl MarkdownWorkspace {
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let RichBlock::HtmlBlock { html, .. } = block else {
+        if !matches!(block, RichBlock::HtmlBlock { .. }) {
             return rendered;
-        };
+        }
         if is_cursor_in_this && self.editing_html_id == Some(block_id) {
             return rendered;
         }
-        let html_len = html.len();
         let edit_tip: SharedString = locale.text("details_edit_html").into();
         let collapse_label = locale.text("details_collapse");
 
@@ -495,11 +484,7 @@ impl MarkdownWorkspace {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.collapse_expanded_block_keeping_viewport(Some(idx));
-                            this.editing_html_id = Some(block_id);
-                            this.place_caret(LeafAddr::Block(idx), Caret::new(html_len), false);
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
+                            this.edit_html_source(block_id, window, cx);
                         }),
                     )
                     .child(
@@ -1430,6 +1415,22 @@ impl MarkdownWorkspace {
             )
             .child(inner)
             .into_any_element()
+    }
+
+    /// 展开 HTML 块的源码，光标放到末尾。上方若有别的已展开 HTML/公式块，先锁定当前视口再收起旧块
+    pub(in crate::workspace) fn edit_html_source(&mut self, block_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.doc.blocks.iter().enumerate().find_map(|(i, b)| match b {
+            RichBlock::HtmlBlock { id, html } if *id == block_id => Some((i, html.len())),
+            _ => None,
+        });
+        let Some((idx, len)) = found else {
+            return;
+        };
+        self.collapse_expanded_block_keeping_viewport(Some(idx));
+        self.editing_html_id = Some(block_id);
+        self.place_caret(LeafAddr::Block(idx), Caret::new(len), false);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
     }
 
     /// 统一响应文档内链接点击（Markdown `Ctrl+点击`、浮动链接条「打开」按钮、HTML 块 `<a href>`）：

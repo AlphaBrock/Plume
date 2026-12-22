@@ -1,21 +1,26 @@
 //! 编辑区右键菜单：先判断点中了什么并把光标移过去，再按对象给对应的短菜单。
 
-use gpui_kit::{App, Context, MouseDownEvent, Pixels, Point, Window, rgb};
+use std::ops::Range;
+
+use gpui_kit::{App, Context, MouseDownEvent, Pixels, Point, Window, point, px, rgb};
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::notification::Notification;
 
 use crate::markdown::TableAlign;
-use crate::markdown::richtext::{DocPos, LeafAddr, RichBlock, RichDoc};
+use crate::markdown::richtext::{DocPos, LeafAddr, RichBlock, RichDoc, RichText};
+use crate::media::{image_cache, mermaid_engine, video_player};
 use crate::ui::i18n::Locale;
+use crate::ui::theme;
 use crate::ui::wysiwyg::hit_test_leaves;
+use crate::whiteboard::codec::svg_embed;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::chrome::menu::{MenuEntry, menu_key};
 use crate::workspace::ops::table_ui::{CellSel, SelKind, TableSpot, Zone, cell_addr, grid_row};
 use crate::workspace::types::{EditorViewMode, SLASH_SPECS, SlashKind, TableEdit};
 
 /// 右键点中的对象，决定出哪份菜单
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum ContextTarget {
     /// 点在已有的文字选区里
     Selection,
@@ -23,6 +28,8 @@ enum ContextTarget {
     Cells,
     /// 已选中的图片
     Image,
+    /// 光标已移到点中的链接、脚注或行内公式
+    Inline(InlineObject),
     /// 光标已移到点中的单元格
     Cell,
     /// 光标已移到点中的文字块
@@ -33,6 +40,29 @@ enum ContextTarget {
     Card(u64),
     /// 文档末尾下面的空白
     Blank,
+}
+
+/// 文字里有自己菜单的对象
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum InlineObject {
+    Link { url: String },
+    Footnote { label: String },
+    Math { tex: String },
+}
+
+/// 「在源码中定位」的目标：叶子、偏移、在视口里的纵向比例
+type SourceSpot = Option<(LeafAddr, usize, f32)>;
+
+/// `offset` 处的链接、脚注或行内公式及其显示范围；紧贴边界也算
+fn inline_object_at(rt: &RichText, offset: usize) -> Option<(Range<usize>, InlineObject)> {
+    if let Some((range, label)) = rt.footnote_syntax_at(offset).filter(|(_, label)| !label.is_empty()) {
+        return Some((range, InlineObject::Footnote { label }));
+    }
+    if let Some((range, tex)) = rt.math_at(offset) {
+        return Some((range, InlineObject::Math { tex }));
+    }
+    let (range, _, url) = rt.link_at(offset)?;
+    Some((range, InlineObject::Link { url }))
 }
 
 /// `p` 是否在按文档顺序排好的 `start..=end` 之间
@@ -58,6 +88,23 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        self.settle_before_menu();
+        let target = self.take_context_target(event.position, window, cx);
+        self.show_editor_menu(target, event.position.y, event.position, cx);
+    }
+
+    /// 菜单键或 Shift+F10：不动光标和选区，在光标处打开它们对应的菜单
+    pub(in crate::workspace) fn open_editor_menu_at_caret(&mut self, cx: &mut Context<Self>) {
+        self.settle_before_menu();
+        let Some((x, y, line_h)) = self.caret_spot_in_view() else {
+            return;
+        };
+        let target = self.context_target_at_caret();
+        self.show_editor_menu(target, y + line_h / 2., point(x, y + line_h + px(4.)), cx);
+    }
+
+    /// 开菜单前收掉浮层和没做完的拖动
+    fn settle_before_menu(&mut self) {
         self.cancel_smooth_scroll();
         self.dismiss_footnote_popover();
         self.dragging = false;
@@ -66,17 +113,100 @@ impl MarkdownWorkspace {
         self.table_resize_hover = None;
         self.editing_code_lang_id = None;
         self.table_ui.press_cell = None;
+    }
 
-        let target = self.take_context_target(event.position, window, cx);
-        // 光标已经移到点中处，「在源码中定位」就按新光标算
-        let source = match target {
-            ContextTarget::Card(id) => self
-                .wysiwyg_source_target_at_window_y(event.position.y)
-                .and_then(|(_, _, rel_y)| Some((LeafAddr::Block(self.block_index_of(id)?), 0, rel_y))),
-            _ => self.wysiwyg_source_target_at_window_y(event.position.y),
+    /// `source_y` 是「在源码中定位」对应的窗口纵坐标。光标此时已经在目标上，按光标算
+    fn show_editor_menu(&mut self, target: ContextTarget, source_y: Pixels, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let source = self.wysiwyg_source_target_at_window_y(source_y);
+        let source = match &target {
+            ContextTarget::Card(id) => {
+                source.and_then(|(_, _, rel_y)| Some((LeafAddr::Block(self.block_index_of(*id)?), 0, rel_y)))
+            }
+            _ => source,
         };
         let entries = self.context_menu_entries(target, source, cx);
-        self.open_context_menu(editor_menu_key(), event.position, entries, cx);
+        self.open_context_menu(editor_menu_key(), at, entries, cx);
+    }
+
+    /// 光标在窗口里的位置和行高 `(x, y, 行高)`；不在视口里就先滚过去
+    fn caret_spot_in_view(&mut self) -> Option<(Pixels, Pixels, Pixels)> {
+        let addr = self.cursor_leaf?;
+        let viewport = self.scroll_handle.bounds();
+        let drawn = self.doc.leaf_key_for(addr).and_then(|key| {
+            let geoms = self.view_cache.geometries.borrow();
+            let geom = geoms.get(&key)?;
+            Some((geom.position_for_caret(self.cursor_head), geom.line_height().max(px(20.))))
+        });
+        let (x, y, line_h) = match drawn {
+            Some((pos, line_h)) => (pos.x, pos.y, line_h),
+            // 卡片，或在视口外还没排版：用块的顶边，横向和正文左边对齐
+            None => {
+                let top = self.view_cache.block_top(addr.block_index());
+                let geoms = self.view_cache.geometries.borrow();
+                let left = geoms.values().map(|g| g.bounds().left()).reduce(Pixels::min);
+                let y = viewport.top() + self.scroll_handle.offset().y + px(top);
+                (left.unwrap_or(viewport.left() + px(24.)), y, px(28.))
+            }
+        };
+        let old = self.scroll_handle.offset();
+        let new_y = if y < viewport.top() || y + line_h > viewport.bottom() {
+            let max = self.scroll_handle.max_offset().y.abs();
+            (old.y + viewport.top() + viewport.size.height * 0.3 - y).clamp(-max, px(0.))
+        } else {
+            old.y
+        };
+        self.scroll_handle.set_offset(point(old.x, new_y));
+        let y = (y + new_y - old.y).clamp(viewport.top(), (viewport.bottom() - line_h).max(viewport.top()));
+        Some((x, y, line_h))
+    }
+
+    /// 光标和选区现在在什么上面
+    fn context_target_at_caret(&self) -> ContextTarget {
+        if self.valid_table_sel().is_some() {
+            return ContextTarget::Cells;
+        }
+        if self.selected_image_info().is_some() {
+            return ContextTarget::Image;
+        }
+        if self.has_selection() {
+            return ContextTarget::Selection;
+        }
+        let Some(addr) = self.cursor_leaf else {
+            return ContextTarget::Blank;
+        };
+        if let Some(block) = self.doc.blocks.get(addr.block_index())
+            && self.shown_as_card(addr, block)
+        {
+            return ContextTarget::Card(block.id());
+        }
+        let object = self.doc.leaf_rich_text(addr).and_then(|rt| inline_object_at(rt, self.cursor_head.index));
+        self.plain_target(addr, object.map(|(_, object)| object))
+    }
+
+    /// 光标落在没有选区的 `addr` 里时的对象
+    fn plain_target(&self, addr: LeafAddr, object: Option<InlineObject>) -> ContextTarget {
+        if let Some(object) = object {
+            return ContextTarget::Inline(object);
+        }
+        match addr {
+            LeafAddr::TableCell { .. } => ContextTarget::Cell,
+            LeafAddr::Block(i) if self.doc.blocks.get(i).is_some_and(|b| b.raw_text().is_some()) => ContextTarget::Raw,
+            LeafAddr::Block(_) => ContextTarget::Text,
+        }
+    }
+
+    /// 块现在画成卡片，光标虽然记在它上面，但看不见也打不了字
+    fn shown_as_card(&self, addr: LeafAddr, block: &RichBlock) -> bool {
+        let drawn = self
+            .doc
+            .leaf_key_for(addr)
+            .is_some_and(|key| self.view_cache.geometries.borrow().contains_key(&key));
+        !drawn
+            && (block.is_card_block()
+                || block.video_src().is_some()
+                || self.collapsed_code_blocks.contains(&block.id())
+                || self.whiteboard_image_of(block).is_some()
+                || matches!(block, RichBlock::HtmlBlock { .. } | RichBlock::Toc { .. } | RichBlock::ThematicBreak { .. }))
     }
 
     /// 判断点中了什么，并把光标或选区移过去。点在已有选区里时选区不动。
@@ -114,12 +244,14 @@ impl MarkdownWorkspace {
                 _ => TableAlign::None,
             };
             hit_test_leaves(&geoms, &leaves, align, at).map(|(key, caret)| {
-                let atom = geoms.get(&key).and_then(|g| g.atom_at(at));
-                (key, caret, atom)
+                let geom = geoms.get(&key);
+                let atom = geom.and_then(|g| g.atom_at(at));
+                let before = geom.is_some_and(|g| at.x < g.position_for_caret(caret).x);
+                (key, caret, atom, before)
             })
         };
-        let Some((addr, caret, atom)) =
-            hit.and_then(|(key, caret, atom)| Some((self.doc.locate_leaf(key)?, caret, atom)))
+        let Some((addr, caret, atom, before)) =
+            hit.and_then(|(key, caret, atom, before)| Some((self.doc.locate_leaf(key)?, caret, atom, before)))
         else {
             let inside = self
                 .cross_selection()
@@ -155,14 +287,18 @@ impl MarkdownWorkspace {
             return ContextTarget::Image;
         }
 
-        // 5. 普通位置：光标移过去
+        // 5. 普通位置：光标移过去。链接、脚注、公式要指针真的压在上面才算，行尾空白处不算
+        let object = self.doc.leaf_rich_text(addr).and_then(|rt| {
+            let under = match (before, caret.index) {
+                (true, 0) => return None,
+                (true, ix) => rt.prev_boundary(ix),
+                (false, ix) => ix,
+            };
+            inline_object_at(rt, under).filter(|(range, _)| range.contains(&under)).map(|(_, object)| object)
+        });
         self.selected_image = None;
         self.place_caret(addr, caret, false);
-        match addr {
-            LeafAddr::TableCell { .. } => ContextTarget::Cell,
-            LeafAddr::Block(i) if self.doc.blocks.get(i).is_some_and(|b| b.raw_text().is_some()) => ContextTarget::Raw,
-            LeafAddr::Block(_) => ContextTarget::Text,
-        }
+        self.plain_target(addr, object)
     }
 
     /// 点中的是第几块；在最后一块下面返回 `None`
@@ -207,7 +343,7 @@ impl MarkdownWorkspace {
     fn context_menu_entries(
         &self,
         target: ContextTarget,
-        source: Option<(LeafAddr, usize, f32)>,
+        source: SourceSpot,
         cx: &App,
     ) -> Vec<MenuEntry> {
         let locale = Self::locale(cx);
@@ -231,7 +367,8 @@ impl MarkdownWorkspace {
                     out.extend([
                         sep(),
                         MenuEntry::item(locale.text("ctx_add_link"), |this, window, cx| this.open_link_dialog(window, cx))
-                            .icon("icons/link.svg", None),
+                            .icon("icons/link.svg", None)
+                            .shortcut("ctrl-k"),
                     ]);
                     if in_cell {
                         out.extend(self.nested_table_menu(locale));
@@ -239,24 +376,16 @@ impl MarkdownWorkspace {
                 }
                 out.extend([sep(), locate_entry(locale, source)]);
             }
-            ContextTarget::Image => {
-                if let Some((_, _, alt, url)) = self.selected_image_info() {
-                    let zoom_url = url.clone();
-                    out.extend([
-                        MenuEntry::item(locale.text("image_zoom"), move |this, window, cx| {
-                            this.open_image_lightbox(zoom_url.clone(), alt.clone(), window, cx);
-                        })
-                        .icon("icons/maximize-2.svg", None),
-                        sep(),
-                        self.cut_entry(locale),
-                        MenuEntry::item(locale.text("ctx_copy_image"), move |this, window, cx| {
-                            this.copy_image_to_clipboard(url.clone(), window, cx);
-                        })
-                        .icon("icons/copy.svg", None),
-                        copy_md_entry(locale),
-                        paste_entry(locale),
-                    ]);
-                }
+            ContextTarget::Image => out = self.image_menu(locale, source),
+            ContextTarget::Inline(object) => {
+                out = self.inline_entries(locale, object);
+                out.extend([
+                    sep(),
+                    self.cut_entry(locale),
+                    self.copy_entry(locale),
+                    paste_entry(locale),
+                    paste_plain_entry(locale),
+                ]);
                 if in_cell {
                     out.push(sep());
                     out.extend(self.nested_table_menu(locale));
@@ -266,6 +395,39 @@ impl MarkdownWorkspace {
             ContextTarget::Cell => out = self.cell_menu(locale, source),
             ContextTarget::Cells => out = self.cells_menu(locale, source),
             ContextTarget::Text => {
+                match block {
+                    Some(RichBlock::TaskListItem { id, checked, .. }) => {
+                        let id = *id;
+                        let (label, icon) = if *checked {
+                            (locale.text("ctx_task_undone"), "icons/square.svg")
+                        } else {
+                            (locale.text("ctx_task_done"), "icons/square-check.svg")
+                        };
+                        out.extend([
+                            MenuEntry::item(label, move |this, _, cx| {
+                                if let Some(idx) = this.block_index_of(id) {
+                                    this.toggle_task_checked(idx, cx);
+                                }
+                            })
+                            .icon(icon, None),
+                            sep(),
+                        ]);
+                    }
+                    Some(RichBlock::FootnoteDef { label, .. }) => {
+                        let first = self.doc_footnote_refs().get(&label.to_ascii_lowercase()).and_then(|refs| refs.first().copied());
+                        out.extend([
+                            MenuEntry::item(locale.text("footnote_jump_ref"), move |this, window, cx| {
+                                if let Some(addr) = first {
+                                    this.jump_to_leaf(addr, window, cx);
+                                }
+                            })
+                            .icon("icons/undo-2.svg", None)
+                            .disabled(first.is_none()),
+                            sep(),
+                        ]);
+                    }
+                    _ => {}
+                }
                 out.extend([
                     self.cut_entry(locale),
                     self.copy_entry(locale),
@@ -273,34 +435,28 @@ impl MarkdownWorkspace {
                     paste_plain_entry(locale),
                     sep(),
                 ]);
-                if let Some(block) = block.filter(|b| !matches!(b, RichBlock::FootnoteDef { .. })) {
-                    out.push(convert_menu(locale, block));
+                match block {
+                    // 提示块换类型比转成别的块常用
+                    Some(RichBlock::Alert { id, kind, .. }) => out.push(
+                        MenuEntry::submenu(locale.text("ctx_alert_kind"), self.alert_kind_menu(*id, *kind, cx))
+                            .icon("icons/lightbulb.svg", None),
+                    ),
+                    None | Some(RichBlock::FootnoteDef { .. }) => {}
+                    Some(block) => out.push(convert_menu(locale, block)),
                 }
                 out.extend([insert_menu(locale, false), sep(), locate_entry(locale, source)]);
             }
             ContextTarget::Raw => {
-                out.extend([
-                    self.cut_entry(locale),
-                    self.copy_entry(locale),
-                    paste_entry(locale),
-                    sep(),
-                    locate_entry(locale, source),
-                ]);
+                out.extend([self.cut_entry(locale), self.copy_entry(locale), paste_entry(locale), sep()]);
                 if let Some(block) = block {
-                    out.extend([sep(), delete_block_entry(locale.text("ctx_delete_block"), block.id())]);
+                    out.extend(copy_raw_entry(locale, block));
+                }
+                out.push(locate_entry(locale, source));
+                if let Some(block) = block {
+                    out.extend([sep(), delete_block_entry(delete_label(locale, block), block.id())]);
                 }
             }
-            ContextTarget::Card(id) => out.extend([
-                MenuEntry::item(locale.text("ctx_copy_md"), move |this, window, cx| {
-                    if let Some(block) = this.block_index_of(id).and_then(|i| this.doc.blocks.get(i)) {
-                        Self::copy_with_notice(block.to_markdown(), window, cx);
-                    }
-                })
-                .icon("icons/copy.svg", None),
-                locate_entry(locale, source),
-                sep(),
-                delete_block_entry(locale.text("ctx_delete_block"), id),
-            ]),
+            ContextTarget::Card(id) => out = self.card_menu(locale, id, source, cx),
             ContextTarget::Blank => out.extend([
                 MenuEntry::item(locale.text("ctx_paste"), |this, window, cx| {
                     this.at_trailing_paragraph(|this| this.paste_from_clipboard(window, cx));
@@ -314,10 +470,276 @@ impl MarkdownWorkspace {
                 insert_menu(locale, true),
                 sep(),
                 MenuEntry::item(locale.text("ctx_select_all"), |this, _, _| this.select_whole_document())
-                    .icon("icons/scan.svg", None),
+                    .icon("icons/scan.svg", None)
+                    .shortcut("ctrl-a"),
             ]),
         }
         out
+    }
+
+    // ---- 图片、链接、脚注、公式 ----
+
+    fn image_menu(&self, locale: Locale, source: SourceSpot) -> Vec<MenuEntry> {
+        let Some((addr, _, alt, url)) = self.selected_image_info() else {
+            return vec![locate_entry(locale, source)];
+        };
+        let sep = MenuEntry::separator;
+        let (zoom_url, zoom_alt, copy_url) = (url.clone(), alt.clone(), url.clone());
+        let copy = MenuEntry::item(locale.text("ctx_copy_image"), move |this, window, cx| {
+            this.copy_image_to_clipboard(copy_url.clone(), window, cx);
+        })
+        .icon("icons/copy.svg", None);
+        let mut out = vec![
+            MenuEntry::item(locale.text("image_zoom"), move |this, window, cx| {
+                this.open_image_lightbox(zoom_url.clone(), zoom_alt.clone(), window, cx);
+            })
+            .icon("icons/maximize-2.svg", None),
+            sep(),
+            self.cut_entry(locale),
+            // 设置成默认复制 Markdown 时，Ctrl+C 复制的不是图片
+            if self.prefs.copy_markdown_by_default { copy } else { copy.shortcut("ctrl-c") },
+            copy_md_entry(locale),
+            paste_entry(locale),
+            sep(),
+        ];
+        if self.is_whiteboard_image(&url)
+            && let Some(id) = self.doc.blocks.get(addr.block_index()).map(RichBlock::id)
+        {
+            out.extend([edit_whiteboard_image_entry(locale, id, alt, url), sep()]);
+        }
+        if matches!(addr, LeafAddr::TableCell { .. }) {
+            out.extend(self.nested_table_menu(locale));
+            out.push(sep());
+        }
+        out.extend([
+            locate_entry(locale, source),
+            sep(),
+            MenuEntry::item(locale.text("ctx_delete_image"), |this, window, cx| {
+                // 选区不在图片上时什么都不删，免得误删旁边的字
+                if this.selected_image_info().is_some() && this.has_selection() {
+                    this.handle_wysiwyg_delete(window, cx);
+                }
+            })
+            .icon("icons/trash.svg", None)
+            .shortcut("delete")
+            .danger(),
+        ]);
+        out
+    }
+
+    /// 链接、脚注、行内公式自己的几项。右键后光标已经在它里面
+    fn inline_entries(&self, locale: Locale, object: InlineObject) -> Vec<MenuEntry> {
+        match object {
+            InlineObject::Link { url } => vec![
+                MenuEntry::item(locale.text("link_open"), move |this, window, cx| {
+                    this.open_document_link(&url, None, window, cx);
+                })
+                .icon("icons/external-link.svg", None)
+                .hint(locale.text("hint_ctrl_click")),
+                MenuEntry::item(locale.text("link_edit"), |this, window, cx| this.open_link_dialog(window, cx))
+                    .icon("icons/pencil.svg", None)
+                    .shortcut("ctrl-k"),
+                MenuEntry::item(locale.text("link_remove"), |this, window, cx| {
+                    let Some(addr) = this.cursor_leaf else {
+                        return;
+                    };
+                    let link = this.doc.leaf_rich_text(addr).and_then(|rt| rt.link_at(this.cursor_head.index));
+                    if let Some((range, ..)) = link {
+                        this.remove_link(addr, range, window, cx);
+                    }
+                })
+                .icon("icons/unlink.svg", None),
+            ],
+            InlineObject::Footnote { label } => match self.doc.find_footnote_def(&label) {
+                Some((_, def_id, exact, _)) => vec![
+                    MenuEntry::item(locale.text("footnote_jump_def"), move |this, window, cx| {
+                        if let Some(idx) = this.block_index_of(def_id) {
+                            this.jump_to_leaf(LeafAddr::Block(idx), window, cx);
+                        }
+                    })
+                    .icon("icons/arrow-down.svg", None),
+                    MenuEntry::item(locale.text("footnote_edit"), move |this, window, cx| {
+                        this.open_footnote_dialog(Some(def_id), exact.clone(), window, cx);
+                    })
+                    .icon("icons/pencil.svg", None),
+                ],
+                None => vec![
+                    MenuEntry::item(locale.text("footnote_create_def"), move |this, window, cx| {
+                        this.create_footnote_def(&label, window, cx);
+                    })
+                    .icon("icons/plus.svg", None),
+                ],
+            },
+            InlineObject::Math { tex } => vec![copy_text_entry(locale.text("ctx_copy_math"), tex)],
+        }
+    }
+
+    /// 图片是不是带着场景数据的白板图片
+    fn is_whiteboard_image(&self, url: &str) -> bool {
+        svg_embed::is_excalidraw_svg_uri(url)
+            || image_cache::cached_image_has_embedded_scene(url, self.asset_base_dir().as_deref())
+    }
+
+    /// 整段只有一张白板图片时（它显示成白板卡片）返回 `(替代文字, 地址)`
+    fn whiteboard_image_of(&self, block: &RichBlock) -> Option<(String, String)> {
+        let RichBlock::Paragraph { content, .. } = block else {
+            return None;
+        };
+        let (alt, url) = content.sole_image()?;
+        self.is_whiteboard_image(url).then(|| (alt.to_string(), url.to_string()))
+    }
+
+    // ---- 卡片 ----
+
+    /// 没有文字光标可落的卡片：先是它自己的几项，再是定位和删除
+    fn card_menu(&self, locale: Locale, id: u64, source: SourceSpot, cx: &App) -> Vec<MenuEntry> {
+        let Some(block) = self.block_index_of(id).and_then(|i| self.doc.blocks.get(i)) else {
+            return Vec::new();
+        };
+        let sep = MenuEntry::separator;
+        let mut out = if let Some(src) = block.video_src() {
+            self.video_entries(locale, id, src)
+        } else if let Some((alt, url)) = self.whiteboard_image_of(block) {
+            self.whiteboard_image_entries(locale, id, alt, url)
+        } else {
+            match block {
+                RichBlock::CodeBlock { code, .. } if block.is_mermaid() => self.mermaid_entries(locale, id, code, cx),
+                RichBlock::CodeBlock { code, .. } if block.is_whiteboard() => self.whiteboard_entries(locale, id, code),
+                RichBlock::MathBlock { tex, .. } => {
+                    let end = tex.len();
+                    vec![
+                        MenuEntry::item(locale.text("ctx_edit_math"), move |this, window, cx| {
+                            if let Some(idx) = this.block_index_of(id) {
+                                this.place_caret(LeafAddr::Block(idx), Caret::new(end), false);
+                                window.focus(&this.focus_handle, cx);
+                            }
+                        })
+                        .icon("icons/pencil.svg", None),
+                        copy_text_entry(locale.text("ctx_copy_math"), tex.clone()),
+                        sep(),
+                    ]
+                }
+                RichBlock::HtmlBlock { .. } => vec![
+                    MenuEntry::item(locale.text("edit_mermaid"), move |this, window, cx| {
+                        this.edit_html_source(id, window, cx);
+                        if let Some(idx) = this.block_index_of(id) {
+                            this.trigger_flow_expand(idx + 1, Some(48.0), cx);
+                        }
+                    })
+                    .icon("icons/code.svg", None),
+                    copy_text_entry(locale.text("ctx_copy_source"), block.to_markdown()),
+                    sep(),
+                ],
+                RichBlock::Toc { .. } | RichBlock::ThematicBreak { .. } => Vec::new(),
+                _ => match copy_raw_entry(locale, block) {
+                    Some(copy) => vec![copy],
+                    None => vec![copy_text_entry(locale.text("ctx_copy_md"), block.to_markdown())],
+                },
+            }
+        };
+        let delete = if self.whiteboard_image_of(block).is_some() {
+            locale.text("ctx_delete_whiteboard")
+        } else {
+            delete_label(locale, block)
+        };
+        out.extend([locate_entry(locale, source), sep(), delete_block_entry(delete, id)]);
+        out
+    }
+
+    fn mermaid_entries(&self, locale: Locale, id: u64, code: &str, cx: &App) -> Vec<MenuEntry> {
+        // 语法有错还没画出过图时，放大和复制图片都没有内容
+        let drawn = self.last_mermaid_preview.borrow().contains_key(&id);
+        let dark = theme::is_dark(cx);
+        let editing = self.editing_mermaid_id == Some(id);
+        let (zoom_code, image_code) = (code.to_string(), code.to_string());
+        vec![
+            MenuEntry::item(locale.text("image_zoom"), move |this, window, cx| {
+                this.open_mermaid_in_viewer(zoom_code.clone(), dark, window, cx);
+            })
+            .icon("icons/maximize-2.svg", None)
+            .disabled(!drawn),
+            edit_source_entry(locale, editing, move |this, window, cx| this.toggle_mermaid_edit(id, window, cx)),
+            MenuEntry::separator(),
+            MenuEntry::item(locale.text("ctx_copy_image"), move |this, window, cx| {
+                if let Some(image) = mermaid_engine::get_cached_mermaid_image(&image_code, dark) {
+                    this.copy_cached_image_to_clipboard(image, window, cx);
+                }
+            })
+            .icon("icons/image.svg", None)
+            .disabled(!drawn),
+            copy_text_entry(locale.text("ctx_copy_source"), code.to_string()),
+            MenuEntry::separator(),
+        ]
+    }
+
+    fn whiteboard_entries(&self, locale: Locale, id: u64, code: &str) -> Vec<MenuEntry> {
+        let drawn = self.last_whiteboard_preview.borrow().contains_key(&id);
+        let code = code.to_string();
+        vec![
+            MenuEntry::item(locale.text("wb_edit"), move |this, window, cx| {
+                this.open_whiteboard_block_editor(id, window, cx);
+            })
+            .icon("icons/square-pen.svg", None),
+            MenuEntry::item(locale.text("image_zoom"), move |this, window, cx| {
+                this.open_board_in_viewer(code.clone(), window, cx);
+            })
+            .icon("icons/maximize-2.svg", None)
+            .disabled(!drawn),
+            MenuEntry::separator(),
+            MenuEntry::item(locale.text("ctx_copy_image"), move |this, window, cx| {
+                this.copy_whiteboard_block_image(id, window, cx);
+            })
+            .icon("icons/image.svg", None)
+            .disabled(!drawn),
+            MenuEntry::separator(),
+        ]
+    }
+
+    /// 单独成段的白板图片显示成白板卡片；取得到场景就用场景画，取不到用图片本身
+    fn whiteboard_image_entries(&self, locale: Locale, id: u64, alt: String, url: String) -> Vec<MenuEntry> {
+        let (zoom_alt, zoom_url, copy_url) = (alt.clone(), url.clone(), url.clone());
+        // 图片没加载出来时没有东西可看可复制
+        let drawn = self.whiteboard_image_scene_source(&url).is_some()
+            || image_cache::get_cached_image(&url, self.asset_base_dir().as_deref()).is_some();
+        vec![
+            edit_whiteboard_image_entry(locale, id, alt, url),
+            MenuEntry::item(locale.text("image_zoom"), move |this, window, cx| {
+                match this.whiteboard_image_scene_source(&zoom_url) {
+                    Some(scene) => this.open_board_in_viewer(scene.to_string(), window, cx),
+                    None => this.open_image_lightbox(zoom_url.clone(), zoom_alt.clone(), window, cx),
+                }
+            })
+            .icon("icons/maximize-2.svg", None)
+            .disabled(!drawn),
+            MenuEntry::separator(),
+            MenuEntry::item(locale.text("ctx_copy_image"), move |this, window, cx| {
+                match this.whiteboard_image_scene_source(&copy_url) {
+                    Some(scene) => this.copy_whiteboard_source_image(scene.to_string(), window, cx),
+                    None => this.copy_image_to_clipboard(copy_url.clone(), window, cx),
+                }
+            })
+            .icon("icons/image.svg", None)
+            .disabled(!drawn),
+            MenuEntry::separator(),
+        ]
+    }
+
+    fn video_entries(&self, locale: Locale, id: u64, src: String) -> Vec<MenuEntry> {
+        let playing = self.playing_video_id == Some(id);
+        let editing = self.editing_video_id == Some(id);
+        let open_target = Self::video_open_target(&src, self.asset_base_dir().as_deref());
+        let (label, icon) = if playing {
+            (locale.text("video_stop"), "icons/pause.svg")
+        } else {
+            (locale.text("video_play"), "icons/play.svg")
+        };
+        vec![
+            MenuEntry::item(label, move |this, _, cx| this.toggle_inline_video(id, src.clone(), cx)).icon(icon, None),
+            MenuEntry::item(locale.text("video_open_external"), move |_, _, cx| cx.open_url(&open_target))
+                .icon("icons/external-link.svg", None),
+            MenuEntry::separator(),
+            edit_source_entry(locale, editing, move |this, window, cx| this.toggle_video_edit(id, window, cx)),
+        ]
     }
 
     /// 没有选区时能不能剪切、复制，看设置里有没有开「无选区时复制整行」
@@ -328,19 +750,21 @@ impl MarkdownWorkspace {
     fn cut_entry(&self, locale: Locale) -> MenuEntry {
         MenuEntry::item(locale.text("ctx_cut"), |this, window, cx| this.cut_selection(window, cx))
             .icon("icons/scissors.svg", None)
+            .shortcut("ctrl-x")
             .disabled(!self.can_copy())
     }
 
     fn copy_entry(&self, locale: Locale) -> MenuEntry {
         MenuEntry::item(locale.text("ctx_copy"), |this, window, cx| this.copy_selection(false, window, cx))
             .icon("icons/copy.svg", None)
+            .shortcut("ctrl-c")
             .disabled(!self.can_copy())
     }
 
     // ---- 表格 ----
 
     /// 光标所在单元格的菜单
-    fn cell_menu(&self, locale: Locale, source: Option<(LeafAddr, usize, f32)>) -> Vec<MenuEntry> {
+    fn cell_menu(&self, locale: Locale, source: SourceSpot) -> Vec<MenuEntry> {
         let Some(spot) = self.table_spot() else {
             return Vec::new();
         };
@@ -385,7 +809,7 @@ impl MarkdownWorkspace {
     }
 
     /// 单元格选区的菜单：拖出来的区域给行列两套，把手选的整行/整列只给自己那一套
-    fn cells_menu(&self, locale: Locale, source: Option<(LeafAddr, usize, f32)>) -> Vec<MenuEntry> {
+    fn cells_menu(&self, locale: Locale, source: SourceSpot) -> Vec<MenuEntry> {
         let Some(spot) = self.table_spot() else {
             return Vec::new();
         };
@@ -406,11 +830,11 @@ impl MarkdownWorkspace {
             );
         }
         let clear = spot.clone();
-        out.extend([
-            MenuEntry::item(locale.text("table_clear_cells"), move |this, _, cx| this.table_clear_spot(&clear, cx))
-                .icon("icons/eraser.svg", None),
-            sep(),
-        ]);
+        let clear = MenuEntry::item(locale.text("table_clear_cells"), move |this, _, cx| this.table_clear_spot(&clear, cx))
+            .icon("icons/eraser.svg", None);
+        // 选中整行整列时 Delete 是删掉它们，不是清空
+        out.push(if spot.kind == Some(SelKind::Range) { clear.shortcut("delete") } else { clear });
+        out.push(sep());
         out.extend(insert_line_entries(locale, &spot));
         out.push(sep());
         match spot.kind {
@@ -528,6 +952,9 @@ impl MarkdownWorkspace {
         if self.editing_video_id == Some(block_id) {
             self.editing_video_id = None;
         }
+        if self.editing_mermaid_id == Some(block_id) {
+            self.editing_mermaid_id = None;
+        }
         self.table_ui.sel = None;
         self.selected_image = None;
         let height = self.measured_block_height(idx);
@@ -564,19 +991,22 @@ fn copy_md_entry(locale: Locale) -> MenuEntry {
         window.push_notification(Notification::success(locale.text("copied_notice")), cx);
     })
     .icon("icons/copy.svg", None)
+    .shortcut("ctrl-shift-c")
 }
 
 fn paste_entry(locale: Locale) -> MenuEntry {
     MenuEntry::item(locale.text("ctx_paste"), |this, window, cx| this.paste_from_clipboard(window, cx))
         .icon("icons/clipboard-paste.svg", None)
+        .shortcut("ctrl-v")
 }
 
 fn paste_plain_entry(locale: Locale) -> MenuEntry {
     MenuEntry::item(locale.text("ctx_paste_plain"), |this, window, cx| this.paste_plain_text(window, cx))
         .icon("icons/clipboard-paste.svg", None)
+        .shortcut("ctrl-shift-v")
 }
 
-fn locate_entry(locale: Locale, source: Option<(LeafAddr, usize, f32)>) -> MenuEntry {
+fn locate_entry(locale: Locale, source: SourceSpot) -> MenuEntry {
     MenuEntry::item(locale.text("ctx_locate_in_source"), move |this, window, cx| {
         if let Some((addr, offset, rel_y)) = source {
             this.locate_in_source(addr, offset, rel_y, window, cx);
@@ -591,6 +1021,55 @@ fn delete_block_entry(label: &'static str, block_id: u64) -> MenuEntry {
     MenuEntry::item(label, move |this, _, cx| this.delete_block_by_id(block_id, cx))
         .icon("icons/trash.svg", None)
         .danger()
+}
+
+/// 删除项写明删的是什么
+fn delete_label(locale: Locale, block: &RichBlock) -> &'static str {
+    match block {
+        _ if block.is_mermaid() => locale.text("ctx_delete_mermaid"),
+        _ if block.is_whiteboard() => locale.text("ctx_delete_whiteboard"),
+        RichBlock::CodeBlock { .. } => locale.text("ctx_delete_code"),
+        RichBlock::MathBlock { .. } => locale.text("ctx_delete_math"),
+        _ if block.video_src().is_some_and(|src| !video_player::is_audio_only(&src, None)) => {
+            locale.text("ctx_delete_video")
+        }
+        _ => locale.text("ctx_delete_block"),
+    }
+}
+
+/// 代码块、公式块复制全部源码；别的块没有这一项
+fn copy_raw_entry(locale: Locale, block: &RichBlock) -> Option<MenuEntry> {
+    match block {
+        RichBlock::CodeBlock { code, .. } => Some(copy_text_entry(locale.text("ctx_copy_all_code"), code.clone())),
+        RichBlock::MathBlock { tex, .. } => Some(copy_text_entry(locale.text("ctx_copy_math"), tex.clone())),
+        _ => None,
+    }
+}
+
+fn copy_text_entry(label: &'static str, text: String) -> MenuEntry {
+    MenuEntry::item(label, move |_, window, cx| MarkdownWorkspace::copy_with_notice(text.clone(), window, cx))
+        .icon("icons/copy.svg", None)
+}
+
+/// 卡片的「编辑源码」；正在编辑时是「完成」
+fn edit_source_entry(
+    locale: Locale,
+    editing: bool,
+    toggle: impl Fn(&mut MarkdownWorkspace, &mut Window, &mut Context<MarkdownWorkspace>) + 'static,
+) -> MenuEntry {
+    let (label, icon) = if editing {
+        (locale.text("done_edit"), "icons/check.svg")
+    } else {
+        (locale.text("edit_mermaid"), "icons/code.svg")
+    };
+    MenuEntry::item(label, toggle).icon(icon, None)
+}
+
+fn edit_whiteboard_image_entry(locale: Locale, block_id: u64, alt: String, url: String) -> MenuEntry {
+    MenuEntry::item(locale.text("wb_edit"), move |this, window, cx| {
+        this.open_excalidraw_svg_image_editor(block_id, alt.clone(), url.clone(), window, cx);
+    })
+    .icon("icons/square-pen.svg", None)
 }
 
 fn align_menu(locale: Locale, entries: Vec<MenuEntry>) -> MenuEntry {
@@ -697,7 +1176,7 @@ fn convert_menu(locale: Locale, block: &RichBlock) -> MenuEntry {
         RichBlock::Blockquote { .. } => Some(SlashKind::Quote),
         _ => None,
     };
-    let entry = |(kind, key, icon): (SlashKind, &'static str, &'static str)| {
+    let entry = |(kind, key, icon, shortcut): (SlashKind, &'static str, &'static str, &'static str)| {
         MenuEntry::item(locale.text(key), move |this, _, _| {
             // 已经是这种类型就不动（列表、引用的切换函数再调一次会变回正文）
             if current == Some(kind) {
@@ -718,25 +1197,26 @@ fn convert_menu(locale: Locale, block: &RichBlock) -> MenuEntry {
         })
         .icon(icon, None)
         .checked(current == Some(kind))
+        .shortcut(shortcut)
     };
     let mut items: Vec<MenuEntry> = [
-        (SlashKind::Paragraph, "blk_paragraph", "icons/pilcrow.svg"),
-        (SlashKind::Heading(1), "blk_h1", "icons/heading-1.svg"),
-        (SlashKind::Heading(2), "blk_h2", "icons/heading-2.svg"),
-        (SlashKind::Heading(3), "blk_h3", "icons/heading-3.svg"),
-        (SlashKind::Heading(4), "blk_h4", "icons/heading-4.svg"),
-        (SlashKind::Heading(5), "blk_h5", "icons/heading-5.svg"),
-        (SlashKind::Heading(6), "blk_h6", "icons/heading-6.svg"),
+        (SlashKind::Paragraph, "blk_paragraph", "icons/pilcrow.svg", "ctrl-0"),
+        (SlashKind::Heading(1), "blk_h1", "icons/heading-1.svg", "ctrl-1"),
+        (SlashKind::Heading(2), "blk_h2", "icons/heading-2.svg", "ctrl-2"),
+        (SlashKind::Heading(3), "blk_h3", "icons/heading-3.svg", "ctrl-3"),
+        (SlashKind::Heading(4), "blk_h4", "icons/heading-4.svg", "ctrl-4"),
+        (SlashKind::Heading(5), "blk_h5", "icons/heading-5.svg", "ctrl-5"),
+        (SlashKind::Heading(6), "blk_h6", "icons/heading-6.svg", "ctrl-6"),
     ]
     .map(entry)
     .into();
     items.push(MenuEntry::separator());
     items.extend(
         [
-            (SlashKind::Bullet, "blk_bullet", "icons/list.svg"),
-            (SlashKind::Ordered, "blk_ordered", "icons/list-ordered.svg"),
-            (SlashKind::Task, "blk_task", "icons/square-check.svg"),
-            (SlashKind::Quote, "blk_quote", "icons/quote.svg"),
+            (SlashKind::Bullet, "blk_bullet", "icons/list.svg", "ctrl-shift-8"),
+            (SlashKind::Ordered, "blk_ordered", "icons/list-ordered.svg", "ctrl-shift-7"),
+            (SlashKind::Task, "blk_task", "icons/square-check.svg", "ctrl-shift-9"),
+            (SlashKind::Quote, "blk_quote", "icons/quote.svg", "ctrl-shift-q"),
         ]
         .map(entry),
     );
@@ -746,28 +1226,33 @@ fn convert_menu(locale: Locale, block: &RichBlock) -> MenuEntry {
 /// 「插入」：名称、图标、执行都和 `/` 菜单同一套；`at_end` 时先在文档末尾备好空段落
 fn insert_menu(locale: Locale, at_end: bool) -> MenuEntry {
     let items = [
-        SlashKind::Link,
-        SlashKind::ImageLocal,
-        SlashKind::Table,
-        SlashKind::CodeBlock,
-        SlashKind::MathBlock,
-        SlashKind::Mermaid,
-        SlashKind::Whiteboard,
-        SlashKind::CalloutMenu,
-        SlashKind::Footnote,
-        SlashKind::Divider,
+        (SlashKind::Link, Some("ctrl-k")),
+        (SlashKind::ImageLocal, Some("ctrl-shift-i")),
+        (SlashKind::Table, Some("ctrl-t")),
+        (SlashKind::CodeBlock, Some("ctrl-shift-k")),
+        (SlashKind::MathBlock, Some("ctrl-shift-m")),
+        (SlashKind::Mermaid, Some("ctrl-shift-g")),
+        (SlashKind::Whiteboard, Some("ctrl-shift-d")),
+        (SlashKind::CalloutMenu, None),
+        (SlashKind::Footnote, None),
+        (SlashKind::Divider, None),
     ]
     .into_iter()
-    .map(|kind| {
+    .map(|(kind, shortcut)| {
         let spec = SLASH_SPECS.iter().find(|spec| spec.kind == kind);
-        MenuEntry::item(MarkdownWorkspace::slash_label(locale, kind), move |this, window, cx| {
+        let entry = MenuEntry::item(MarkdownWorkspace::slash_label(locale, kind), move |this, window, cx| {
             if at_end {
                 this.at_trailing_paragraph(|this| this.execute_slash_kind(kind, window, cx));
             } else {
                 this.execute_slash_kind(kind, window, cx);
             }
         })
-        .icon(spec.map_or("icons/plus.svg", |s| s.icon), spec.map(|s| rgb(s.color).into()))
+        .icon(spec.map_or("icons/plus.svg", |s| s.icon), spec.map(|s| rgb(s.color).into()));
+        // 快捷键插在光标处，和插到文档末尾不是一回事
+        match shortcut.filter(|_| !at_end) {
+            Some(spec) => entry.shortcut(spec),
+            None => entry,
+        }
     })
     .collect();
     MenuEntry::submenu(locale.text("ctx_insert"), items).icon("icons/plus.svg", None)
@@ -776,6 +1261,32 @@ fn insert_menu(locale: Locale, at_end: bool) -> MenuEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_objects_are_found_with_their_range() {
+        let doc = RichDoc::from_markdown("a [b](https://x.y) $z^2$ c[^1]\n\n[^1]: note", None);
+        let rt = doc.leaf_rich_text(LeafAddr::Block(0)).unwrap();
+        let text = rt.plain_text();
+        // 正文开头和普通字上没有对象
+        assert_eq!(inline_object_at(rt, 0), None, "{text}");
+        let link = inline_object_at(rt, 2).unwrap();
+        assert_eq!(link, (2..3, InlineObject::Link { url: "https://x.y".into() }));
+        let math = inline_object_at(rt, 4).unwrap();
+        assert_eq!(math, (4..7, InlineObject::Math { tex: "z^2".into() }));
+        let note = inline_object_at(rt, 9).unwrap();
+        assert_eq!(note, (9..12, InlineObject::Footnote { label: "1".into() }));
+    }
+
+    #[test]
+    fn delete_entry_names_the_block() {
+        let label = |md: &str| delete_label(Locale::Chinese, &RichDoc::from_markdown(md, None).blocks[0]);
+        assert_eq!(label("```rust\nx\n```"), "删除代码块");
+        assert_eq!(label("```mermaid\ngraph TD\n```"), "删除流程图");
+        assert_eq!(label("```excalidraw\n{}\n```"), "删除白板");
+        assert_eq!(label("$$\nx\n$$"), "删除公式");
+        assert_eq!(label("<video src=\"a.mp4\"></video>"), "删除视频");
+        assert_eq!(label("---"), "删除当前块");
+    }
 
     #[test]
     fn click_below_the_last_block_is_blank() {

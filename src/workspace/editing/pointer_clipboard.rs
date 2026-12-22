@@ -88,19 +88,12 @@ impl MarkdownWorkspace {
 
         // 检测任务列表复选框点击
         if let LeafAddr::Block(idx) = addr
-            && let Some(RichBlock::TaskListItem { id, checked, .. }) = self.doc.blocks.get(idx)
+            && matches!(self.doc.blocks.get(idx), Some(RichBlock::TaskListItem { .. }))
             && let Some(geom) = geoms.get(&leaf_key)
             && event.position.x < geom.bounds().left()
         {
-            let bid = *id;
-            let next_checked = !*checked;
             drop(geoms);
-            self.doc.set_task_checked(idx, next_checked);
-            if !cx.reduce_motion() {
-                let next_ep = self.task_check_anim.map_or(1, |(_, ep, _)| ep.wrapping_add(1));
-                self.task_check_anim = Some((bid, next_ep, std::time::Instant::now()));
-            }
-            cx.notify();
+            self.toggle_task_checked(idx, cx);
             return;
         }
 
@@ -360,6 +353,20 @@ impl MarkdownWorkspace {
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
+    }
+
+    /// 切换待办项的完成状态，带勾选动画
+    pub(in crate::workspace) fn toggle_task_checked(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(RichBlock::TaskListItem { id, checked, .. }) = self.doc.blocks.get(idx) else {
+            return;
+        };
+        let (id, next) = (*id, !*checked);
+        self.doc.set_task_checked(idx, next);
+        if !cx.reduce_motion() {
+            let epoch = self.task_check_anim.map_or(1, |(_, ep, _)| ep.wrapping_add(1));
+            self.task_check_anim = Some((id, epoch, std::time::Instant::now()));
+        }
+        cx.notify();
     }
 
     /// 获取当前选中的图片信息（点击图片原子或选区恰好覆盖单张图片时均有效）。

@@ -513,7 +513,7 @@ impl WhiteboardSession {
         let editing = self.comments.editing == Some(index);
         let group = SharedString::from(format!("wb-comment-message-{index}"));
         let content = text.to_string();
-        let edit = Self::mini_button(("wb-comment-edit", index), "icons/pencil.svg", t("wb_edit"), cx, move |this, window, cx| {
+        let edit = Self::mini_button(("wb-comment-edit", index), "icons/pencil.svg", t("wb_comment_edit"), cx, move |this, window, cx| {
             let locale = cx.global::<Shell>().locale;
             this.comments.editing = Some(index);
             this.comments.deleting = false;

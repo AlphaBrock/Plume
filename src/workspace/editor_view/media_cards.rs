@@ -1,6 +1,6 @@
 //! 媒体与富块卡片渲染：Mermaid 图表卡片、行内视频卡片、`[TOC]` 目录块与公式块。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     Anchor, AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, FontStyle, FontWeight, Hsla, ImageSource,
@@ -161,8 +161,6 @@ impl MarkdownWorkspace {
             .copied()
             .unwrap_or(est_avail_w);
         let code_for_copy = code.to_string();
-        let code_for_edit = code.to_string();
-        let code_for_dbl = code.to_string();
         let code_for_img_copy = code.to_string();
         let code_for_zoom = code.to_string();
         let grow = grow.max(1.0);
@@ -352,26 +350,7 @@ impl MarkdownWorkspace {
                 gpui_kit::component::tooltip::Tooltip::new(edit_tip).build(window, cx)
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                let b_idx = this.doc.blocks.iter().position(|b| b.id() == block_id);
-                if this.editing_mermaid_id == Some(block_id) {
-                    this.editing_mermaid_id = None;
-                    if let Some(i) = b_idx {
-                        this.trigger_flow_collapse(i + 1, Some(48.0), cx);
-                    }
-                    window.focus(&this.focus_handle, cx);
-                } else {
-                    this.editing_mermaid_id = Some(block_id);
-                    if let Some(i) = b_idx {
-                        this.trigger_flow_expand(i + 1, Some(48.0), cx);
-                    }
-                    this.with_sync_suppressed(|this| {
-                        this.mermaid_input.update(cx, |s, cx| {
-                            s.set_value(code_for_edit.clone(), window, cx);
-                            s.focus(window, cx);
-                        });
-                    });
-                }
-                cx.notify();
+                this.toggle_mermaid_edit(block_id, window, cx);
             }))
             .child(
                 Icon::default()
@@ -442,14 +421,7 @@ impl MarkdownWorkspace {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if ev.click_count >= 2 && this.editing_mermaid_id != Some(block_id) {
-                        this.editing_mermaid_id = Some(block_id);
-                        this.with_sync_suppressed(|this| {
-                            this.mermaid_input.update(cx, |s, cx| {
-                                s.set_value(code_for_dbl.clone(), window, cx);
-                                s.focus(window, cx);
-                            });
-                        });
-                        cx.notify();
+                        this.toggle_mermaid_edit(block_id, window, cx);
                     }
                 }),
             )
@@ -494,8 +466,81 @@ impl MarkdownWorkspace {
         )
     }
 
+    /// 打开或收起 Mermaid 卡片的源码编辑区
+    pub(in crate::workspace) fn toggle_mermaid_edit(&mut self, block_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.doc.blocks.iter().enumerate().find_map(|(i, b)| match b {
+            RichBlock::CodeBlock { id, code, .. } if *id == block_id => Some((i, code.clone())),
+            _ => None,
+        });
+        let Some((idx, code)) = found else {
+            return;
+        };
+        if self.editing_mermaid_id == Some(block_id) {
+            self.editing_mermaid_id = None;
+            self.trigger_flow_collapse(idx + 1, Some(48.0), cx);
+            window.focus(&self.focus_handle, cx);
+        } else {
+            self.editing_mermaid_id = Some(block_id);
+            self.trigger_flow_expand(idx + 1, Some(48.0), cx);
+            self.with_sync_suppressed(|this| {
+                this.mermaid_input.update(cx, |s, cx| {
+                    s.set_value(code, window, cx);
+                    s.focus(window, cx);
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    /// 打开或收起视频卡片的源码编辑区
+    pub(in crate::workspace) fn toggle_video_edit(&mut self, block_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_video_id == Some(block_id) {
+            self.editing_video_id = None;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        let raw_html = self.doc.blocks.iter().find(|b| b.id() == block_id).and_then(|b| match b {
+            RichBlock::HtmlBlock { html, .. } => Some(html.clone()),
+            RichBlock::Paragraph { content, .. } => Some(content.src().to_string()),
+            _ => None,
+        });
+        let Some(raw_html) = raw_html else {
+            return;
+        };
+        self.editing_video_id = Some(block_id);
+        self.with_sync_suppressed(|this| {
+            this.video_source_input.update(cx, |s, cx| {
+                s.set_value(raw_html, window, cx);
+                s.focus(window, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    /// 视频卡片的播放按钮：正在播就停，没在播就播
+    pub(in crate::workspace) fn toggle_inline_video(&mut self, block_id: u64, src: String, cx: &mut Context<Self>) {
+        if self.playing_video_id == Some(block_id) {
+            self.stop_inline_video();
+            cx.notify();
+        } else {
+            self.play_inline_video(block_id, src, cx);
+        }
+    }
+
+    /// 交给系统播放器或浏览器打开的地址：网络视频原样，本地文件转成 `file:///`
+    pub(in crate::workspace) fn video_open_target(src: &str, base_dir: Option<&Path>) -> String {
+        if image_cache::is_remote_uri(src) {
+            return src.to_string();
+        }
+        video_player::resolve_local_video_path(src, base_dir).map_or_else(
+            || src.to_string(),
+            |p| format!("file:///{}", p.to_string_lossy().replace('\\', "/")),
+        )
+    }
+
     /// 在图片查看器里放大看 Mermaid 图：后台出图，放大时重画看得见的那一块
-    fn open_mermaid_in_viewer(&mut self, code: String, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::workspace) fn open_mermaid_in_viewer(&mut self, code: String, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.open_rendered_lightbox(
             "Mermaid".to_string(),
             move || mermaid_engine::mermaid_for_viewer(&code, dark),
@@ -571,15 +616,7 @@ impl MarkdownWorkspace {
             .filter(|s| !s.is_empty())
             .unwrap_or("video")
             .to_string();
-        let open_target = if image_cache::is_remote_uri(&video_src) {
-            video_src.clone()
-        } else if let Some(p) =
-            video_player::resolve_local_video_path(&video_src, base_dir_for_video.as_deref())
-        {
-            format!("file:///{}", p.to_string_lossy().replace('\\', "/"))
-        } else {
-            video_src.clone()
-        };
+        let open_target = Self::video_open_target(&video_src, base_dir_for_video.as_deref());
 
         let src_for_play = video_src.clone();
         let src_for_btn = video_src.clone();
@@ -632,12 +669,7 @@ impl MarkdownWorkspace {
                 gpui_kit::component::tooltip::Tooltip::new(play_tip).build(window, cx)
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.playing_video_id == Some(block_id) {
-                    this.stop_inline_video();
-                    cx.notify();
-                } else {
-                    this.play_inline_video(block_id, src_for_btn.clone(), cx);
-                }
+                this.toggle_inline_video(block_id, src_for_btn.clone(), cx);
             }))
             .child(
                 Icon::default()
@@ -696,19 +728,7 @@ impl MarkdownWorkspace {
                 gpui_kit::component::tooltip::Tooltip::new(edit_tip).build(window, cx)
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                if this.editing_video_id == Some(block_id) {
-                    this.editing_video_id = None;
-                    window.focus(&this.focus_handle, cx);
-                } else {
-                    this.editing_video_id = Some(block_id);
-                    this.with_sync_suppressed(|this| {
-                        this.video_source_input.update(cx, |s, cx| {
-                            s.set_value(raw_html.clone(), window, cx);
-                            s.focus(window, cx);
-                        });
-                    });
-                }
-                cx.notify();
+                this.toggle_video_edit(block_id, window, cx);
             }))
             .child(
                 Icon::default()

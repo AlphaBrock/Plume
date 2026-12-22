@@ -204,10 +204,7 @@ impl MarkdownWorkspace {
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.place_caret(ref_addr, Caret::new(0), false);
-                            window.focus(&this.focus_handle, cx);
-                            this.smooth_scroll_to_leaf(ref_addr, window, cx);
-                            cx.notify();
+                            this.jump_to_leaf(ref_addr, window, cx);
                         }))
                         .child(Icon::default().path("icons/undo-2.svg").size(px(12.5)))
                         .when(ref_count > 1, |d| d.child(ref_count.to_string()))
