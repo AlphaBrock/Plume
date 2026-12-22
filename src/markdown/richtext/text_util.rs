@@ -13,7 +13,7 @@ pub(super) fn block_stats(block: &RichBlock) -> (usize, usize) {
     let mut words = 0usize;
     let mut chars = 0usize;
     let mut in_word = false;
-    for ch in block.searchable_text().chars() {
+    for ch in block.searchable_text_once().chars() {
         if !ch.is_whitespace() {
             chars += 1;
         }

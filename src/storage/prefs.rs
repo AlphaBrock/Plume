@@ -378,6 +378,11 @@ pub fn save_prefs(prefs: &WorkspacePrefs) {
     let on_disk = fs::read_to_string(&path).ok();
     let merged = merge_changed_prefs(prefs, on_disk.as_deref());
     if let Ok(json) = serde_json::to_string_pretty(&serde_json::Value::Object(merged.clone())) {
+        // 内容没变就不写：写盘要等数据落到磁盘上，切标签时会卡一下
+        if on_disk.as_deref() == Some(json.as_str()) {
+            prefs.synced.set(merged);
+            return;
+        }
         let _ = fileio::write_atomic(&path, json.as_bytes());
         prefs.synced.set(merged);
     }

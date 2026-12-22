@@ -409,15 +409,18 @@ impl RichDoc {
             return String::new();
         };
         let (sb, eb) = (Self::block_of(first.1), Self::block_of(last.1));
+        let mut ranges: Vec<Option<Range<usize>>> = vec![None; eb + 1 - sb];
+        for (_, addr, range) in &spans {
+            if let LeafAddr::Block(idx) = addr {
+                ranges[idx - sb] = Some(range.clone());
+            }
+        }
         let mut parts: Vec<(bool, String)> = Vec::new();
         for idx in sb..=eb {
             let Some(block) = self.blocks.get(idx) else {
                 continue;
             };
-            let range = spans
-                .iter()
-                .find(|(_, addr, _)| *addr == LeafAddr::Block(idx))
-                .map(|(_, _, r)| r.clone());
+            let range = ranges[idx - sb].take();
             let mut piece = block.clone();
             match (&mut piece, range) {
                 (RichBlock::CodeBlock { code, .. } | RichBlock::Frontmatter { yaml: code, .. } | RichBlock::MathBlock { tex: code, .. } | RichBlock::HtmlBlock { html: code, .. } | RichBlock::Definition { text: code, .. }, Some(r)) => {

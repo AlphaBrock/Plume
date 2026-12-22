@@ -182,7 +182,7 @@ fn workspace_scan_ignores_hidden_build_dirs_and_uses_open_docs() {
     assert_eq!(names, vec!["a.md", "gbk.md", "notes/bad.md", "notes/sub/b.markdown"]);
 
     // a.md 已打开且未保存：搜内存内容
-    let open = vec![OpenDocText { path: dir.join("a.md"), text: "unsaved hello\nhello\n".into() }];
+    let open = vec![OpenDocText { path: dir.join("a.md"), text: Some("unsaved hello\nhello\n".into()) }];
     let res = search_workspace(Some(&dir), &m("hello", false, false, false), &open, &|| false);
     assert_eq!(res.files.len(), 3);
     assert_eq!(res.files[0].path, dir.join("a.md"));
@@ -201,7 +201,7 @@ fn workspace_scan_ignores_hidden_build_dirs_and_uses_open_docs() {
 
 #[test]
 fn hitting_the_line_limit_is_reported_even_in_the_last_file() {
-    let line_doc = |n: usize| vec![OpenDocText { path: PathBuf::from("big.md"), text: "x\n".repeat(n) }];
+    let line_doc = |n: usize| vec![OpenDocText { path: PathBuf::from("big.md"), text: Some("x\n".repeat(n)) }];
     let run = |docs: &[OpenDocText]| search_workspace(None, &m("x", false, false, false), docs, &|| false);
     // 刚好用满不算截断，多一行才算；这时后面没有别的文件也要说明
     let full = run(&line_doc(MAX_MATCHED_LINES));
@@ -210,7 +210,7 @@ fn hitting_the_line_limit_is_reported_even_in_the_last_file() {
     assert_eq!((over.files[0].lines.len(), over.truncated), (MAX_MATCHED_LINES, true));
     // 第一个文件刚好用满，后面的文件还有命中
     let mut two = line_doc(MAX_MATCHED_LINES);
-    two.push(OpenDocText { path: PathBuf::from("next.md"), text: "x\n".into() });
+    two.push(OpenDocText { path: PathBuf::from("next.md"), text: Some("x\n".into()) });
     let two = run(&two);
     assert_eq!((two.files.len(), two.truncated), (1, true));
 }

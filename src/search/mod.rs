@@ -275,10 +275,10 @@ pub fn collect_markdown_files(root: &Path, cancelled: &dyn Fn() -> bool) -> Vec<
     out
 }
 
-/// 已打开文档的内存内容（有未保存修改时用它代替磁盘内容）
+/// 已打开的文档。有未保存修改时带上内存内容，用它代替磁盘内容；没有修改的照样读磁盘
 pub struct OpenDocText {
     pub path: PathBuf,
-    pub text: String,
+    pub text: Option<String>,
 }
 
 /// 在工作区里搜索。`open_docs` 里的文件用内存内容；不在工作区里的已打开文档也一并搜。
@@ -302,8 +302,8 @@ pub fn search_workspace(
         if cancelled() {
             break;
         }
-        let text = match open_docs.iter().find(|d| same_path(&d.path, &path)) {
-            Some(doc) => doc.text.clone(),
+        let text = match open_docs.iter().find(|d| same_path(&d.path, &path)).and_then(|d| d.text.clone()) {
+            Some(text) => text,
             None => match read_text(&path) {
                 Some(t) => t,
                 None => {

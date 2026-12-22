@@ -750,6 +750,15 @@ impl RichBlock {
     }
 
     pub fn searchable_text(&self) -> String {
+        self.text_by(RichText::plain_text)
+    }
+
+    /// 同 [`Self::searchable_text`]，但不把中间结果留在块里：只算一次的全文统计用，免得整篇的解析结果常驻内存
+    pub(super) fn searchable_text_once(&self) -> String {
+        self.text_by(RichText::plain_text_once)
+    }
+
+    fn text_by(&self, plain: fn(&RichText) -> String) -> String {
         match self {
             Self::Frontmatter { yaml, .. } => yaml.clone(),
             Self::Heading { content, .. }
@@ -758,19 +767,19 @@ impl RichBlock {
             | Self::Alert { content, .. }
             | Self::BulletListItem { content, .. }
             | Self::OrderedListItem { content, .. }
-            | Self::TaskListItem { content, .. } => content.plain_text(),
+            | Self::TaskListItem { content, .. } => plain(content),
             Self::CodeBlock { code, .. } => code.clone(),
             Self::Table { headers, rows, .. } => {
                 let mut out = headers
                     .iter()
-                    .map(RichText::plain_text)
+                    .map(plain)
                     .collect::<Vec<_>>()
                     .join(" ");
                 for row in rows {
                     out.push(' ');
                     out.push_str(
                         &row.iter()
-                            .map(RichText::plain_text)
+                            .map(plain)
                             .collect::<Vec<_>>()
                             .join(" "),
                     );
@@ -779,7 +788,7 @@ impl RichBlock {
             }
             Self::ThematicBreak { .. } | Self::Toc { .. } => String::new(),
             Self::MathBlock { tex: t, .. } | Self::HtmlBlock { html: t, .. } | Self::Definition { text: t, .. } => t.clone(),
-            Self::FootnoteDef { content, .. } => content.plain_text(),
+            Self::FootnoteDef { content, .. } => plain(content),
         }
     }
 

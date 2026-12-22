@@ -709,6 +709,10 @@ fn is_raw_ignored_tag(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "noscript" | "template")
 }
 
+/// 标签最多嵌套这么多层，再往里的标签忽略、内容留在当前层：
+/// 后面的处理和绘制都是逐层递归的，几千层的 HTML 会把栈用光、整个程序退出
+const MAX_DOM_DEPTH: usize = 128;
+
 pub(crate) fn parse_dom(input: &str) -> Vec<DomNode> {
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -858,7 +862,7 @@ pub(crate) fn parse_dom(input: &str) -> Vec<DomNode> {
             if let Some(top) = stack.last_mut() {
                 top.children.push(DomNode::Element(elem));
             }
-        } else {
+        } else if stack.len() < MAX_DOM_DEPTH {
             stack.push(elem);
         }
     }
@@ -2027,6 +2031,21 @@ fn normalize_inlines(raw: Vec<HtmlInline>) -> Vec<HtmlInline> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absurdly_deep_nesting_does_not_overflow_the_stack() {
+        let html = format!("{}x{}", "<div>".repeat(5000), "</div>".repeat(5000));
+        // 和 Windows 主线程默认的栈一样大
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let blocks = parse_html_block(&html);
+                assert!(has_visible_content(&blocks));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn parses_centered_heading_and_tagline_with_br() {

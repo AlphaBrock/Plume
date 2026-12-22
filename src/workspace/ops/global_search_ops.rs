@@ -159,12 +159,18 @@ impl MarkdownWorkspace {
         }
     }
 
-    /// 已加载标签的内存内容（休眠标签和未命名文档不算，前者按磁盘搜）
+    /// 已打开的文档（未命名的不算）。只有未保存的才把内存内容转成文字，其余按磁盘搜：
+    /// 每次搜索都在界面线程上转换所有大文档会卡
     fn open_doc_texts(&self, cx: &App) -> Vec<OpenDocText> {
         (0..self.tabs.len())
             .filter_map(|ix| {
-                let path = self.tab_doc(ix).file_path.clone()?;
-                Some(OpenDocText { path, text: self.loaded_tab_text(ix, cx)? })
+                let doc = self.tab_doc(ix);
+                let path = doc.file_path.clone()?;
+                if ix != self.active_tab && self.tabs[ix].is_lazy() {
+                    return None;
+                }
+                let text = if doc.dirty { Some(self.loaded_tab_text(ix, cx)?) } else { None };
+                Some(OpenDocText { path, text })
             })
             .collect()
     }

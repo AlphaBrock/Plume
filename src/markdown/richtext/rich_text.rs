@@ -215,6 +215,17 @@ impl RichText {
         self.view().display.len()
     }
 
+    /// 同 [`Self::plain_text`]，但现算的结果不缓存
+    pub(super) fn plain_text_once(&self) -> String {
+        if let Some(plain) = self.plain.get() {
+            return plain.to_string();
+        }
+        match self.view.get() {
+            Some(view) if self.reveal.is_none() => view.plain().to_string(),
+            _ => build_inline(&self.src, &self.defs, None).plain().to_string(),
+        }
+    }
+
     /// 纯文本内容（用于大纲、字数统计、搜索）：符号全部隐藏，原子换成文字。
     /// 经 `OnceLock<Arc<str>>` 缓存，避免每帧大纲/目录/统计重复触发 `markdown::to_mdast`。
     pub fn plain_text(&self) -> String {
