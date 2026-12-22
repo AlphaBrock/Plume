@@ -37,7 +37,7 @@ pub async fn export_pdf(
 
 #[cfg(target_os = "windows")]
 pub(crate) mod wv2 {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::fmt::Write as _;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
@@ -49,12 +49,13 @@ pub(crate) mod wv2 {
     use gpui_kit::AsyncApp;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_PRINT_ORIENTATION_PORTRAIT, CreateCoreWebView2EnvironmentWithOptions,
-        ICoreWebView2, ICoreWebView2_7, ICoreWebView2Controller, ICoreWebView2Environment,
+        ICoreWebView2, ICoreWebView2_2, ICoreWebView2_7, ICoreWebView2Controller, ICoreWebView2Environment,
         ICoreWebView2Environment6, ICoreWebView2EnvironmentOptions,
     };
     use webview2_com::{
         CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-        CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler,
+        CreateCoreWebView2EnvironmentCompletedHandler, DOMContentLoadedEventHandler,
+        NavigationCompletedEventHandler,
         PrintToPdfCompletedHandler,
     };
     use windows::Win32::Foundation::{E_POINTER, HWND, RECT};
@@ -312,6 +313,61 @@ pub(crate) mod wv2 {
         }
     }
 
+    /// 正在打印的 PDF 临时文件，和目标文件在同一目录（替换才是原子的）；没用上时自动删掉
+    struct PartialPdf(PathBuf);
+
+    impl PartialPdf {
+        fn beside(output: &Path) -> Self {
+            let seq = PDF_SEQ.fetch_add(1, Ordering::Relaxed);
+            let name = output.file_name().unwrap_or_default().to_string_lossy();
+            Self(output.with_file_name(format!(".{name}.{}-{seq}.tmp.pdf", std::process::id())))
+        }
+
+        /// 加上书签目录，然后替换目标文件
+        fn finish(self, headings: &[super::ExportHeading], output: &Path) -> std::io::Result<()> {
+            if !headings.is_empty()
+                && let Ok(raw) = std::fs::read(&self.0)
+                && let Ok(Some(with_outlines)) = crate::export::pdf_outline::inject_pdf_outlines(&raw, headings)
+            {
+                // 写坏了宁可报错，也不要用半截文件换掉原来的
+                std::fs::write(&self.0, with_outlines)?;
+            }
+            std::fs::rename(&self.0, output)
+        }
+    }
+
+    impl Drop for PartialPdf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn failed_print_keeps_the_previous_pdf() {
+            let dir = std::env::temp_dir().join(format!("plume-pdf-partial-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let output = dir.join("报告.pdf");
+            std::fs::write(&output, "old").unwrap();
+            // 打印中途失败：临时文件清掉，原来的还在
+            let partial = PartialPdf::beside(&output);
+            std::fs::write(&partial.0, "half").unwrap();
+            drop(partial);
+            assert_eq!(std::fs::read(&output).unwrap(), b"old");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            // 打印成功：换成新的
+            let partial = PartialPdf::beside(&output);
+            std::fs::write(&partial.0, "new").unwrap();
+            partial.finish(&[], &output).unwrap();
+            assert_eq!(std::fs::read(&output).unwrap(), b"new");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     pub(super) async fn export_pdf(
         html: String,
         headings: Vec<super::ExportHeading>,
@@ -327,7 +383,19 @@ pub(crate) mod wv2 {
 
         let (nav_tx, nav_rx) = oneshot_slot::<bool>();
         let mut token = 0i64;
+        let dom_ready = Rc::new(Cell::new(false));
         unsafe {
+            if let Ok(web2) = view.web.cast::<ICoreWebView2_2>() {
+                let ready = dom_ready.clone();
+                let mut dom_token = 0i64;
+                let _ = web2.add_DOMContentLoaded(
+                    &DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
+                        ready.set(true);
+                        Ok(())
+                    })),
+                    &mut dom_token,
+                );
+            }
             // 导出 PDF 渲染纯静态页面：强制禁用脚本与消息通道，防止不可信 Markdown 中的内联事件处理器（如 onerror/onload）执行 JS
             if let Ok(web_settings) = view.web.Settings() {
                 let _ = web_settings.SetIsScriptEnabled(false);
@@ -354,6 +422,10 @@ pub(crate) mod wv2 {
         match wait_oneshot(nav_rx, Some(INIT_TIMEOUT), cx).await {
             Some(true) => {}
             Some(false) => return Err(PdfError::Failed("navigation failed".into())),
+            // 正文早就排好了，只是有远程图片一直没下完：不等了，缺着图也比整个导不出来强
+            None if dom_ready.get() => unsafe {
+                let _ = view.web.Stop();
+            },
             None => return Err(PdfError::Timeout),
         }
 
@@ -383,7 +455,8 @@ pub(crate) mod wv2 {
             p
         };
 
-        let _ = std::fs::remove_file(&output_path);
+        // 先打印到同目录的临时文件，成功后再替换：中途失败时用户原来的那份 PDF 还在
+        let partial = PartialPdf::beside(&output_path);
         let (done_tx, done_rx) = oneshot_slot::<bool>();
         unsafe {
             let web7: ICoreWebView2_7 = view
@@ -391,7 +464,7 @@ pub(crate) mod wv2 {
                 .cast()
                 .map_err(|e| PdfError::Failed(e.to_string()))?;
             web7.PrintToPdf(
-                &HSTRING::from(output_path.as_os_str()),
+                &HSTRING::from(partial.0.as_os_str()),
                 &settings,
                 &PrintToPdfCompletedHandler::create(Box::new(move |hr, ok| {
                     let _ = send_slot(&done_tx, hr.is_ok() && ok);
@@ -402,23 +475,11 @@ pub(crate) mod wv2 {
         }
 
         match wait_oneshot(done_rx, Some(PRINT_TIMEOUT), cx).await {
-            Some(true) if output_path.is_file() => {
-                if !headings.is_empty() {
-                    let pdf_path = output_path.clone();
-                    let _ = cx
-                        .background_executor()
-                        .spawn(async move {
-                            if let Ok(raw) = std::fs::read(&pdf_path)
-                                && let Ok(Some(with_outlines)) =
-                                crate::export::pdf_outline::inject_pdf_outlines(&raw, &headings)
-                            {
-                                let _ = std::fs::write(&pdf_path, with_outlines);
-                            }
-                        })
-                        .await;
-                }
-                Ok(())
-            }
+            Some(true) if partial.0.is_file() => cx
+                .background_executor()
+                .spawn(async move { partial.finish(&headings, &output_path) })
+                .await
+                .map_err(|e| PdfError::Failed(e.to_string())),
             Some(_) => Err(PdfError::Failed("PrintToPdf failed".into())),
             None => Err(PdfError::Timeout),
         }

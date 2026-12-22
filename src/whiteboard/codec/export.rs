@@ -32,7 +32,7 @@ pub fn with_extension(path: &Path, extension: &str) -> PathBuf {
 
 pub fn write_png(path: &Path, pixmap: &Pixmap) -> Result<(), String> {
     let bytes = encode_png(pixmap).map_err(|error| error.to_string())?;
-    std::fs::write(with_extension(path, "png"), bytes).map_err(|error| error.to_string())
+    crate::storage::fileio::write_atomic(&with_extension(path, "png"), &bytes).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

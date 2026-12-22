@@ -104,7 +104,10 @@ pub fn write(path: &Path, text: &str, format: FileFormat) -> io::Result<()> {
 }
 
 /// 先写同目录下的临时文件并落盘，再替换目标文件。
+/// 目标是符号链接时替换它指向的那个文件，链接本身保留。
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let linked = path.is_symlink().then(|| fs::canonicalize(path).ok()).flatten();
+    let path = linked.as_deref().unwrap_or(path);
     let tmp = temp_path(path);
     let result = (|| {
         let mut file = fs::File::create(&tmp)?;
@@ -168,6 +171,25 @@ mod tests {
         // 0xff 在 GBK 里不能打头；0x80 解成 € 但编回去不是 0x80，认作 GBK 会改坏原文件
         assert!(decode(vec![b'a', 0xff, 0xfe]).is_err());
         assert!(decode(vec![b'a', 0x80, b'b']).is_err());
+    }
+
+    #[test]
+    fn atomic_write_goes_through_symlinks() {
+        let dir = std::env::temp_dir().join(format!("md-fileio-link-{}", std::process::id()));
+        fs::create_dir_all(dir.join("real")).unwrap();
+        let (target, link) = (dir.join("real/doc.md"), dir.join("link.md"));
+        fs::write(&target, "old").unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link);
+        // Windows 上没开开发者模式的普通账户建不了符号链接，测不了就跳过
+        if linked.is_ok() {
+            write_atomic(&link, b"new").unwrap();
+            assert!(link.is_symlink());
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

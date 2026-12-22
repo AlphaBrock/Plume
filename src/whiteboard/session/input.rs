@@ -581,12 +581,12 @@ impl WhiteboardSession {
                             } else {
                                 export::with_extension(&raw_path, "excalidraw.svg")
                             };
-                            std::fs::write(path, svg_str)?;
+                            crate::storage::fileio::write_atomic(&path, svg_str.as_bytes())?;
                             Ok(())
                         }
                         _ => {
                             let json = file::save(&elements, measure);
-                            std::fs::write(export::with_extension(&raw_path, "excalidraw"), json)?;
+                            crate::storage::fileio::write_atomic(&export::with_extension(&raw_path, "excalidraw"), json.as_bytes())?;
                             Ok(())
                         }
                     }
