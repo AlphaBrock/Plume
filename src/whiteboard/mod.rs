@@ -127,7 +127,7 @@ mod integration_tests {
     fn docx_export_embeds_whiteboard_svg_and_png() {
         let json = sample_whiteboard_json();
         let md = format!("# Spec\n\n```excalidraw\n{json}\n```\n");
-        let bytes = crate::export::docx::render_docx("Spec", &md, None).unwrap();
+        let bytes = crate::export::docx::render_docx("Spec", &md, &crate::export::scope::ExportScope::new(None)).unwrap();
         assert!(bytes.starts_with(b"PK\x03\x04"));
         assert!(bytes.len() > 2000);
     }
@@ -143,8 +143,8 @@ mod integration_tests {
         );
         assert!(!html.contains("\"type\":\"excalidraw\""));
 
-        let baseline_docx = crate::export::docx::render_docx("Empty", "", None).unwrap();
-        let with_empty_wb = crate::export::docx::render_docx("Empty", &md, None).unwrap();
+        let baseline_docx = crate::export::docx::render_docx("Empty", "", &crate::export::scope::ExportScope::new(None)).unwrap();
+        let with_empty_wb = crate::export::docx::render_docx("Empty", &md, &crate::export::scope::ExportScope::new(None)).unwrap();
         // 解压对比 word/document.xml：空白板不应生成任何代码块或原始 JSON
         assert_eq!(with_empty_wb.len(), baseline_docx.len());
     }

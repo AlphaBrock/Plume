@@ -13,10 +13,11 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::Path;
 
 use markdown::mdast::{AlignKind, Blockquote, Code, Heading, List, ListItem, Node, Table};
 
+use crate::export::html::heading_title;
+use crate::export::scope::{ExportScope, file_name_of};
 use crate::markdown::highlight;
 use crate::markdown::html_ast::{
     self, HtmlAlign, HtmlBlock, HtmlDim, HtmlImg, HtmlInline, HtmlTableCell, HtmlTextStyle,
@@ -111,8 +112,30 @@ struct ListContext {
     level: u32,
 }
 
+impl ListContext {
+    fn num_xml(self) -> String {
+        format!(
+            "<w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"{}\"/></w:numPr>",
+            self.level.min(8),
+            self.num_id
+        )
+    }
+}
+
+fn push_rel(rels: &mut Vec<DocRelationship>, next_id: &mut u32, mut rel: DocRelationship) -> String {
+    let id = format!("rId{next_id}");
+    *next_id += 1;
+    rel.id = id.clone();
+    rels.push(rel);
+    id
+}
+
+/// 垫在表格后面的窄空行：没有它，紧挨着的两张表会并成一张；单元格以表格结尾时 Word 会说文件损坏
+const TABLE_SPACER: &str =
+    "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"80\" w:line=\"120\" w:lineRule=\"exact\"/></w:pPr></w:p>\n";
+
 pub struct DocxBuilder<'a> {
-    base_dir: Option<&'a Path>,
+    scope: ExportScope<'a>,
     pub body_xml: String,
     pub rels: Vec<DocRelationship>,
     pub footnote_rels: Vec<DocRelationship>,
@@ -133,16 +156,23 @@ pub struct DocxBuilder<'a> {
     next_footnote_id: u32,
     headings: Vec<HeadingEntry>,
     heading_cursor: usize,
+    /// 标题（或含标题的 HTML 块）在源码里的位置 → 它的第一个标题是第几个。
+    /// 脚注里的标题写出来的先后和源码不同，不能只靠数数
+    heading_at: HashMap<usize, usize>,
     used_slugs: Vec<String>,
     link_defs: HashMap<String, String>,
     footnote_defs: HashMap<String, Vec<Node>>,
     assigned_footnotes: HashMap<String, u32>,
+    /// 正在写的脚注，防止脚注互相引用时转圈
+    open_footnotes: Vec<String>,
+    /// 正在写链接里的文字：Word 的链接不能套链接
+    in_link: bool,
 }
 
 impl<'a> DocxBuilder<'a> {
-    pub fn new(base_dir: Option<&'a Path>) -> Self {
+    pub fn new(scope: ExportScope<'a>) -> Self {
         Self {
-            base_dir,
+            scope,
             body_xml: String::with_capacity(32 * 1024),
             rels: Vec::new(),
             footnote_rels: Vec::new(),
@@ -160,27 +190,42 @@ impl<'a> DocxBuilder<'a> {
             next_footnote_id: 1,
             headings: Vec::new(),
             heading_cursor: 0,
+            heading_at: HashMap::new(),
             used_slugs: Vec::new(),
             link_defs: HashMap::new(),
             footnote_defs: HashMap::new(),
             assigned_footnotes: HashMap::new(),
+            open_footnotes: Vec::new(),
+            in_link: false,
         }
     }
 
-    fn add_rel(&mut self, mut rel: DocRelationship) -> String {
+    /// 正文和脚注各有一份关系表：返回当前该用的那份，和图片登记处一起借出来
+    fn rel_target(&mut self) -> (&mut MediaRegistry, &mut Vec<DocRelationship>, &mut u32) {
         if self.in_footnote {
-            let id = format!("rId{}", self.next_footnote_rid);
-            self.next_footnote_rid += 1;
-            rel.id = id.clone();
-            self.footnote_rels.push(rel);
-            id
+            (&mut self.media, &mut self.footnote_rels, &mut self.next_footnote_rid)
         } else {
-            let id = format!("rId{}", self.next_rid);
-            self.next_rid += 1;
-            rel.id = id.clone();
-            self.rels.push(rel);
-            id
+            (&mut self.media, &mut self.rels, &mut self.next_rid)
         }
+    }
+
+    fn add_rel(&mut self, rel: DocRelationship) -> String {
+        let (_, rels, next) = self.rel_target();
+        push_rel(rels, next, rel)
+    }
+
+    /// 把一张 SVG 居中放成单独一段，返回有没有放成
+    fn emit_svg_paragraph(&mut self, svg: &str, alt: &str, max_px: f32, scale: f32, out: &mut String) -> bool {
+        let (media, rels, next) = self.rel_target();
+        let Some(drawing) = media.embed_svg(svg, alt, max_px, scale, &mut |rel| push_rel(rels, next, rel)) else {
+            return false;
+        };
+        let ind = self.ind_xml();
+        let _ = writeln!(
+            out,
+            "<w:p><w:pPr><w:spacing w:before=\"120\" w:after=\"120\"/>{ind}<w:jc w:val=\"center\"/></w:pPr><w:r>{drawing}</w:r></w:p>"
+        );
+        true
     }
 
     fn alloc_bookmark_id(&mut self) -> u32 {
@@ -201,8 +246,9 @@ impl<'a> DocxBuilder<'a> {
     fn prescan(&mut self, node: &Node) {
         match node {
             Node::Heading(h) => {
+                self.note_heading_at(node);
                 let idx = self.headings.len() + 1;
-                let title = plain_text_of(node).trim().to_string();
+                let title = heading_title(node);
                 let slug = crate::export::html::slugify(&node.to_string(), &mut self.used_slugs);
                 self.headings.push(HeadingEntry {
                     depth: h.depth,
@@ -212,6 +258,7 @@ impl<'a> DocxBuilder<'a> {
                 });
             }
             Node::Html(h) => {
+                self.note_heading_at(node);
                 let parsed = html_ast::parse_html_block(&h.value);
                 self.prescan_html_headings(&parsed);
             }
@@ -229,6 +276,19 @@ impl<'a> DocxBuilder<'a> {
             for ch in children {
                 self.prescan(ch);
             }
+        }
+    }
+
+    fn note_heading_at(&mut self, node: &Node) {
+        if let Some(pos) = node.position() {
+            self.heading_at.insert(pos.start.offset, self.headings.len());
+        }
+    }
+
+    /// 写标题前对准它在 `headings` 里的位置
+    fn seek_heading(&mut self, node: &Node) {
+        if let Some(&index) = node.position().and_then(|pos| self.heading_at.get(&pos.start.offset)) {
+            self.heading_cursor = index;
         }
     }
 
@@ -254,6 +314,11 @@ impl<'a> DocxBuilder<'a> {
                         self.prescan_html_headings(item);
                     }
                 }
+                HtmlBlock::DefinitionList { items } => {
+                    for (_, desc) in items {
+                        self.prescan_html_headings(desc);
+                    }
+                }
                 _ => {}
             }
         }
@@ -270,7 +335,10 @@ impl<'a> DocxBuilder<'a> {
         for node in nodes {
             match node {
                 Node::Yaml(_) | Node::Toml(_) | Node::Definition(_) | Node::FootnoteDefinition(_) => {}
-                Node::Heading(h) => self.emit_heading(h, out),
+                Node::Heading(h) => {
+                    self.seek_heading(node);
+                    self.emit_heading(h, None, out);
+                }
                 Node::Paragraph(p) => {
                     if list_ctx.is_none()
                         && !in_quote
@@ -323,7 +391,10 @@ impl<'a> DocxBuilder<'a> {
                         "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"D0D7DE\"/></w:pBdr><w:spacing w:before=\"120\" w:after=\"160\"/>{ind}</w:pPr></w:p>"
                     );
                 }
-                Node::Html(html) => self.emit_html_block(&html.value, out),
+                Node::Html(html) => {
+                    self.seek_heading(node);
+                    self.emit_html_block(&html.value, out);
+                }
                 _ => {
                     if let Some(kids) = node.children() {
                         self.emit_blocks(kids, out, list_ctx, in_quote, tight_p_after);
@@ -333,7 +404,8 @@ impl<'a> DocxBuilder<'a> {
         }
     }
 
-    fn emit_heading(&mut self, h: &Heading, out: &mut String) {
+    /// `item`：标题写在列表项开头（`1. ## 标题`）时，带上列表编号
+    fn emit_heading(&mut self, h: &Heading, item: Option<ListContext>, out: &mut String) {
         let level = h.depth.clamp(1, 6);
         let bookmark = self
             .headings
@@ -342,10 +414,11 @@ impl<'a> DocxBuilder<'a> {
             .unwrap_or_else(|| format!("_Toc_{}", self.heading_cursor + 1));
         self.heading_cursor += 1;
         let bm_id = self.alloc_bookmark_id();
+        let num = item.map_or(String::new(), |ctx| ctx.num_xml());
 
         let _ = write!(
             out,
-            "<w:p><w:pPr><w:pStyle w:val=\"Heading{level}\"/></w:pPr><w:bookmarkStart w:id=\"{bm_id}\" w:name=\"{bookmark}\"/>"
+            "<w:p><w:pPr><w:pStyle w:val=\"Heading{level}\"/>{num}</w:pPr><w:bookmarkStart w:id=\"{bm_id}\" w:name=\"{bookmark}\"/>"
         );
         self.emit_inlines(&h.children, RunStyle::default(), out);
         let _ = writeln!(out, "<w:bookmarkEnd w:id=\"{bm_id}\"/></w:p>");
@@ -366,7 +439,7 @@ impl<'a> DocxBuilder<'a> {
         let entries: Vec<(u8, String, String)> = self
             .headings
             .iter()
-            .filter(|h| h.depth <= 3)
+            .filter(|h| h.depth <= 3 && !h.title.is_empty())
             .map(|h| (h.depth, h.title.clone(), h.bookmark.clone()))
             .collect();
         for (depth, title, bookmark) in entries {
@@ -440,11 +513,12 @@ impl<'a> DocxBuilder<'a> {
             }
             self.image_max_px = outer_max;
             self.leave_box(outer_box);
+            // 单元格最后必须是段落
+            if !out.trim_end().ends_with("</w:p>") {
+                out.push_str(TABLE_SPACER);
+            }
             out.push_str("</w:tc></w:tr></w:tbl>\n");
-            // 表格后补微距，避免紧邻下个表格合并
-            out.push_str(
-                "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"80\" w:line=\"120\" w:lineRule=\"exact\"/></w:pPr></w:p>\n",
-            );
+            out.push_str(TABLE_SPACER);
             return;
         }
         // 引用段落左右有缩进（Quote 样式），图片宽度跟着扣掉
@@ -564,16 +638,18 @@ impl<'a> DocxBuilder<'a> {
             return;
         }
 
-        let mut used_num = false;
-        for child in &item.children {
+        let ppr = format!("<w:pStyle w:val=\"ListParagraph\"/>{}", ctx.num_xml());
+        // 空的列表项，或开头是代码块、表格的：编号单独占一行，不然这一项没有编号，后面的也跟着错位
+        if !matches!(item.children.first(), Some(Node::Paragraph(_) | Node::Heading(_))) {
+            let _ = writeln!(out, "<w:p><w:pPr>{ppr}</w:pPr></w:p>");
+        }
+        for (i, child) in item.children.iter().enumerate() {
             match child {
-                Node::Paragraph(p) if !used_num => {
-                    used_num = true;
-                    let ppr = format!(
-                        "<w:pStyle w:val=\"ListParagraph\"/><w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"{}\"/></w:numPr>",
-                        ctx.level.min(8),
-                        ctx.num_id
-                    );
+                Node::Heading(h) if i == 0 => {
+                    self.seek_heading(child);
+                    self.emit_heading(h, Some(ctx), out);
+                }
+                Node::Paragraph(p) if i == 0 => {
                     // 列表段落左缩进和编号定义一致（`list_indent_dxa`），图片宽度跟着扣掉
                     let outer_max = self.shrink_image_max(list_indent_dxa(ctx.level));
                     self.emit_paragraph(&p.children, &ppr, RunStyle::default(), out);
@@ -590,30 +666,11 @@ impl<'a> DocxBuilder<'a> {
     fn emit_code_block(&mut self, code: &Code, out: &mut String) {
         let raw_lang = code.lang.as_deref().unwrap_or("").trim();
         if raw_lang.eq_ignore_ascii_case("mermaid") {
-            let trimmed = code.value.trim();
-            let svg = mermaid_engine::mermaid_svg_for_export(trimmed, false);
-            if let Some(svg_str) = svg {
-                let max_px = self.image_max_px;
-                let mut new_rels = Vec::new();
-                let mut alloc = |mut r: DocRelationship| {
-                    let id = format!("rId{}", self.next_rid);
-                    self.next_rid += 1;
-                    r.id = id.clone();
-                    new_rels.push(r);
-                    id
-                };
-                if let Some(drawing) =
-                    self.media
-                        .embed_svg(&svg_str, "Mermaid Diagram", max_px, 2.0, &mut alloc)
-                {
-                    self.rels.extend(new_rels);
-                    let ind = self.ind_xml();
-                    let _ = writeln!(
-                        out,
-                        "<w:p><w:pPr><w:spacing w:before=\"120\" w:after=\"120\"/>{ind}<w:jc w:val=\"center\"/></w:pPr><w:r>{drawing}</w:r></w:p>"
-                    );
-                    return;
-                }
+            let max_px = self.image_max_px;
+            if let Some(svg) = mermaid_engine::mermaid_svg_for_export(code.value.trim(), false)
+                && self.emit_svg_paragraph(&svg, "Mermaid Diagram", max_px, 2.0, out)
+            {
+                return;
             }
         }
         if raw_lang.eq_ignore_ascii_case("excalidraw")
@@ -621,26 +678,9 @@ impl<'a> DocxBuilder<'a> {
         {
             match crate::whiteboard::export_svg_for_document(code.value.trim(), true) {
                 crate::whiteboard::DocumentSvgExport::Empty => return,
-                crate::whiteboard::DocumentSvgExport::Svg(svg_str) => {
+                crate::whiteboard::DocumentSvgExport::Svg(svg) => {
                     let max_px = self.image_max_px;
-                    let mut new_rels = Vec::new();
-                    let mut alloc = |mut r: DocRelationship| {
-                        let id = format!("rId{}", self.next_rid);
-                        self.next_rid += 1;
-                        r.id = id.clone();
-                        new_rels.push(r);
-                        id
-                    };
-                    if let Some(drawing) =
-                        self.media
-                            .embed_svg(&svg_str, "Whiteboard", max_px, 2.0, &mut alloc)
-                    {
-                        self.rels.extend(new_rels);
-                        let ind = self.ind_xml();
-                        let _ = writeln!(
-                            out,
-                            "<w:p><w:pPr><w:spacing w:before=\"120\" w:after=\"120\"/>{ind}<w:jc w:val=\"center\"/></w:pPr><w:r>{drawing}</w:r></w:p>"
-                        );
+                    if self.emit_svg_paragraph(&svg, "Whiteboard", max_px, 2.0, out) {
                         return;
                     }
                 }
@@ -727,9 +767,7 @@ impl<'a> DocxBuilder<'a> {
             write_text_run(out, &base_rpr, &text[cursor..]);
         }
         out.push_str("</w:p></w:tc></w:tr></w:tbl>\n");
-        out.push_str(
-            "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"80\" w:line=\"120\" w:lineRule=\"exact\"/></w:pPr></w:p>\n",
-        );
+        out.push_str(TABLE_SPACER);
     }
 
     fn emit_display_math(&mut self, tex: &str, out: &mut String) {
@@ -747,21 +785,7 @@ impl<'a> DocxBuilder<'a> {
         if let Some(svg) = mermaid_engine::math_svg_for_export(trimmed, true) {
             let colored = svg.replace("currentColor", "#1F2328");
             let max_px = self.image_max_px.min(540.0);
-            let mut new_rels = Vec::new();
-            let mut alloc = |mut r: DocRelationship| {
-                let id = format!("rId{}", self.next_rid);
-                self.next_rid += 1;
-                r.id = id.clone();
-                new_rels.push(r);
-                id
-            };
-            if let Some(drawing) = self.media.embed_svg(&colored, trimmed, max_px, 3.0, &mut alloc) {
-                self.rels.extend(new_rels);
-                let ind = self.ind_xml();
-                let _ = writeln!(
-                    out,
-                    "<w:p><w:pPr><w:spacing w:before=\"120\" w:after=\"120\"/>{ind}<w:jc w:val=\"center\"/></w:pPr><w:r>{drawing}</w:r></w:p>"
-                );
+            if self.emit_svg_paragraph(&colored, trimmed, max_px, 3.0, out) {
                 return;
             }
         }
@@ -873,9 +897,7 @@ impl<'a> DocxBuilder<'a> {
             out.push_str("</w:tr>");
         }
         out.push_str("</w:tbl>\n");
-        out.push_str(
-            "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"80\" w:line=\"120\" w:lineRule=\"exact\"/></w:pPr></w:p>\n",
-        );
+        out.push_str(TABLE_SPACER);
     }
 
     fn emit_html_block(&mut self, html: &str, out: &mut String) {
@@ -1241,7 +1263,8 @@ impl<'a> DocxBuilder<'a> {
     }
 
     fn emit_html_table(&mut self, rows: &[Vec<HtmlTableCell>], out: &mut String) {
-        let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let span_of = |cell: &HtmlTableCell| cell.colspan.max(1);
+        let col_count = rows.iter().map(|row| row.iter().map(span_of).sum::<usize>()).max().unwrap_or(0);
         if col_count == 0 {
             return;
         }
@@ -1268,7 +1291,6 @@ impl<'a> DocxBuilder<'a> {
         out.push_str("</w:tblGrid>");
 
         let prev_max_px = self.image_max_px;
-        self.image_max_px = ((col_w.saturating_sub(240)) as f32 / 15.0).max(48.0);
         for row in rows {
             let is_header = row.iter().all(|c| c.header);
             out.push_str("<w:tr><w:trPr><w:cantSplit/>");
@@ -1276,31 +1298,35 @@ impl<'a> DocxBuilder<'a> {
                 out.push_str("<w:tblHeader/>");
             }
             out.push_str("</w:trPr>");
-            for c_idx in 0..col_count {
-                let cell = row.get(c_idx);
-                let shd = if cell.is_some_and(|c| c.header) {
-                    "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F4F6\"/>"
-                } else {
-                    ""
+            let mut free = col_count;
+            for cell in row {
+                let span = span_of(cell).min(free);
+                free -= span;
+                let width = col_w * span as u32;
+                let grid_span = if span > 1 { format!("<w:gridSpan w:val=\"{span}\"/>") } else { String::new() };
+                let fill = match cell.bg_color.filter(|c| c[3] > 0) {
+                    Some(color) => Some(html_ast::rgba_to_hex6(color)),
+                    None => cell.header.then(|| "F3F4F6".to_string()),
                 };
-                let jc = cell.map_or("", |c| html_align_jc(c.align));
+                let shd = fill.map_or(String::new(), |fill| format!("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{fill}\"/>"));
+                let jc = html_align_jc(cell.align);
                 let _ = write!(
                     out,
-                    "<w:tc><w:tcPr><w:tcW w:w=\"{col_w}\" w:type=\"dxa\"/>{shd}</w:tcPr><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/>{jc}</w:pPr>"
+                    "<w:tc><w:tcPr><w:tcW w:w=\"{width}\" w:type=\"dxa\"/>{grid_span}{shd}</w:tcPr><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/>{jc}</w:pPr>"
                 );
-                if let Some(c) = cell {
-                    let st = RunStyle {
-                        bold: c.header,
-                        ..RunStyle::default()
-                    };
-                    self.emit_html_inlines(&c.inlines, st, out);
-                }
+                self.image_max_px = (width.saturating_sub(240) as f32 / DXA_PER_PX).max(48.0);
+                let style = RunStyle { bold: cell.header, ..RunStyle::default() };
+                self.emit_html_inlines(&cell.inlines, style, out);
                 out.push_str("</w:p></w:tc>");
+            }
+            for _ in 0..free {
+                let _ = write!(out, "<w:tc><w:tcPr><w:tcW w:w=\"{col_w}\" w:type=\"dxa\"/></w:tcPr><w:p/></w:tc>");
             }
             out.push_str("</w:tr>");
         }
         self.image_max_px = prev_max_px;
         out.push_str("</w:tbl>\n");
+        out.push_str(TABLE_SPACER);
     }
 
     fn emit_paragraph(
@@ -1320,9 +1346,25 @@ impl<'a> DocxBuilder<'a> {
         out.push_str("</w:p>\n");
     }
 
-    fn emit_inlines(&mut self, nodes: &[Node], base_style: RunStyle, out: &mut String) {
-        let mut style = base_style;
-        for node in nodes {
+    fn emit_inlines(&mut self, nodes: &[Node], style: RunStyle, out: &mut String) {
+        let mut i = 0;
+        while i < nodes.len() {
+            let node = &nodes[i];
+            // `<b>…</b>`、`<a href>…</a>` 这类成对的标签：中间的内容带上它的样式，出来就还原
+            if let Node::Html(open) = node
+                && let Some((tag, end)) = inline::html_pair_end(nodes, i)
+            {
+                let parsed = html_ast::parse_inline_open_tag_style(&tag, &open.value);
+                let inner_style = merge_html_run_style(style, &parsed);
+                let inner = &nodes[i + 1..end];
+                match &parsed.link {
+                    Some(url) => self.emit_hyperlink(url, inner, inner_style, out),
+                    None => self.emit_inlines(inner, inner_style, out),
+                }
+                i = end + 1;
+                continue;
+            }
+            i += 1;
             match node {
                 Node::Text(t) => self.emit_styled_text_with_extras(&t.value, style, out),
                 Node::Strong(s) => {
@@ -1361,7 +1403,7 @@ impl<'a> DocxBuilder<'a> {
                     self.emit_footnote_ref(&fref.identifier, out);
                 }
                 Node::Html(html) => {
-                    self.apply_inline_html(&html.value, &mut style, out);
+                    self.emit_single_html_tag(&html.value, out);
                 }
                 _ => {
                     if let Some(kids) = node.children() {
@@ -1421,48 +1463,17 @@ impl<'a> DocxBuilder<'a> {
         }
     }
 
-    fn apply_inline_html(&mut self, raw: &str, style: &mut RunStyle, out: &mut String) {
+    /// 行内单个的标签：换行和图片；没配上对的标签忽略
+    fn emit_single_html_tag(&mut self, raw: &str, out: &mut String) {
         let trimmed = raw.trim();
-        let Some((is_close, tag)) = parse_inline_html_tag(trimmed) else {
-            return;
-        };
-        match (is_close, tag.as_str()) {
-            (false, "br") => out.push_str("<w:r><w:br/></w:r>"),
-            (false, "img") => {
+        match parse_inline_html_tag(trimmed) {
+            Some((false, tag)) if tag == "br" => out.push_str("<w:r><w:br/></w:r>"),
+            Some((false, tag)) if tag == "img" => {
                 if let Some(src) = extract_html_attr(trimmed, "src") {
                     let alt = extract_html_attr(trimmed, "alt").unwrap_or_default();
                     let want_px = html_img_width(trimmed, self.image_max_px);
                     self.emit_inline_image(&src, &alt, want_px, out);
                 }
-            }
-            (false, "u" | "ins") => style.underline = true,
-            (true, "u" | "ins") => style.underline = false,
-            (false, "b" | "strong") => style.bold = true,
-            (true, "b" | "strong") => style.bold = false,
-            (false, "i" | "em") => style.italic = true,
-            (true, "i" | "em") => style.italic = false,
-            (false, "s" | "del" | "strike") => style.strike = true,
-            (true, "s" | "del" | "strike") => style.strike = false,
-            (false, "sup") => style.sup = true,
-            (true, "sup") => style.sup = false,
-            (false, "sub") => style.sub = true,
-            (true, "sub") => style.sub = false,
-            (false, "mark") => style.highlight_bg = Some("FEF08A"),
-            (true, "mark") => style.highlight_bg = None,
-            (false, "kbd") => style.kbd = true,
-            (true, "kbd") => style.kbd = false,
-            (false, "font" | "span") => {
-                let parsed = html_ast::parse_inline_open_tag_style(&tag, trimmed);
-                if parsed.bold { style.bold = true; }
-                if parsed.italic { style.italic = true; }
-                if parsed.underline { style.underline = true; }
-                if parsed.strike { style.strike = true; }
-                if let Some(c) = parsed.color { style.custom_color = Some(c); }
-                if let Some(bg) = parsed.bg_color { style.custom_bg = Some(bg); }
-            }
-            (true, "font" | "span") => {
-                style.custom_color = None;
-                style.custom_bg = None;
             }
             _ => {}
         }
@@ -1487,35 +1498,43 @@ impl<'a> DocxBuilder<'a> {
 
     fn emit_hyperlink(&mut self, url: &str, children: &[Node], style: RunStyle, out: &mut String) {
         let trimmed = url.trim();
+        let anchor = trimmed.strip_prefix('#');
+        // 书签名是 `_Toc_N`，要先把锚点对到标题上
+        let bookmark = anchor.and_then(|anchor| self.heading_bookmark_for(anchor));
+        let lower = trimmed.to_ascii_lowercase();
+        let runs_script = ["javascript:", "vbscript:", "data:"].iter().any(|scheme| lower.starts_with(scheme));
+        // 对不上标题的锚点在 Word 里点了没反应，和空地址一样当普通文字
+        if self.in_link || trimmed.is_empty() || runs_script || (anchor.is_some() && bookmark.is_none()) {
+            self.emit_inlines(children, style, out);
+            return;
+        }
         let link_style = RunStyle {
             underline: true,
             color: Some("2563EB"),
             ..style
         };
-        if let Some(anchor) = trimmed.strip_prefix('#') {
-            // 书签名是 `_Toc_N`，要先把锚点对到标题上；对不上的锚点在 Word 里点了没反应，干脆当普通文字
-            let Some(bookmark) = self.heading_bookmark_for(anchor) else {
-                self.emit_inlines(children, style, out);
-                return;
-            };
-            let safe_anchor = xml_escape(&bookmark);
-            let _ = write!(out, "<w:hyperlink w:anchor=\"{safe_anchor}\" w:history=\"1\">");
-            self.emit_inlines(children, link_style, out);
-            out.push_str("</w:hyperlink>");
-            return;
+        let target = match bookmark {
+            Some(bookmark) => format!("w:anchor=\"{}\"", xml_escape(&bookmark)),
+            None => {
+                let rid = self.add_rel(DocRelationship {
+                    id: String::new(),
+                    rel_type: REL_HYPERLINK,
+                    target: trimmed.to_string(),
+                    external: true,
+                });
+                format!("r:id=\"{rid}\"")
+            }
+        };
+        let _ = write!(out, "<w:hyperlink {target} w:history=\"1\">");
+        self.in_link = true;
+        match children {
+            // 直接写出来的网址里的 `==`、`^` 是网址的一部分，不当高亮、上标
+            [Node::Text(text)] if trimmed.ends_with(&text.value) => {
+                write_text_run(out, &link_style.to_rpr_inner(), &text.value);
+            }
+            _ => self.emit_inlines(children, link_style, out),
         }
-        if trimmed.is_empty() {
-            self.emit_inlines(children, style, out);
-            return;
-        }
-        let rid = self.add_rel(DocRelationship {
-            id: String::new(),
-            rel_type: REL_HYPERLINK,
-            target: trimmed.to_string(),
-            external: true,
-        });
-        let _ = write!(out, "<w:hyperlink r:id=\"{rid}\" w:history=\"1\">");
-        self.emit_inlines(children, link_style, out);
+        self.in_link = false;
         out.push_str("</w:hyperlink>");
     }
 
@@ -1531,43 +1550,56 @@ impl<'a> DocxBuilder<'a> {
         want_px_h: Option<f32>,
         out: &mut String,
     ) {
-        let in_fn = self.in_footnote;
         let max_px = self.image_max_px;
-        let next_id_ref = if in_fn {
-            &mut self.next_footnote_rid
-        } else {
-            &mut self.next_rid
-        };
-        let mut new_rels = Vec::new();
-        let mut alloc = |mut r: DocRelationship| {
-            let id = format!("rId{}", *next_id_ref);
-            *next_id_ref += 1;
-            r.id = id.clone();
-            new_rels.push(r);
-            id
-        };
-        if let Some(drawing) = self.media.embed_image_src_sized(
-            src,
-            alt,
-            self.base_dir,
-            max_px,
-            want_px_w,
-            want_px_h,
-            &mut alloc,
-        ) {
-            if in_fn {
-                self.footnote_rels.extend(new_rels);
-            } else {
-                self.rels.extend(new_rels);
-            }
+        let scope = self.scope;
+        let (media, rels, next) = self.rel_target();
+        let drawing = media.embed_image_src_sized(src, alt, &scope, max_px, want_px_w, want_px_h, &mut |rel| {
+            push_rel(rels, next, rel)
+        });
+        if let Some(drawing) = drawing {
             let _ = write!(out, "<w:r>{drawing}</w:r>");
-        } else if !alt.is_empty() {
-            write_text_run(out, "<w:color w:val=\"6B7280\"/><w:i/>", &format!("[{alt}]"));
+            return;
         }
+        // 放不进去的图留下说明文字或文件名，看得出这里缺了一张
+        let label = match alt {
+            "" if src.trim_start().starts_with("data:") => String::new(),
+            "" => file_name_of(src),
+            _ => alt.to_string(),
+        };
+        if !label.is_empty() {
+            write_text_run(out, "<w:i/><w:color w:val=\"6B7280\"/>", &format!("[{label}]"));
+        }
+    }
+
+    /// 脚注里又引用脚注：Word 的脚注里不能再有脚注，把那条的文字接在括号里
+    fn emit_nested_footnote(&mut self, key: String, out: &mut String) {
+        let Some(def) = self.footnote_defs.get(&key).cloned() else {
+            return;
+        };
+        if self.open_footnotes.contains(&key) {
+            return;
+        }
+        self.open_footnotes.push(key);
+        write_text_run(out, "", " (");
+        for (i, node) in def.iter().enumerate() {
+            if i > 0 {
+                write_text_run(out, "", " ");
+            }
+            match node {
+                Node::Paragraph(p) => self.emit_inlines(&p.children, RunStyle::default(), out),
+                other => write_text_run(out, "", &plain_text_of(other)),
+            }
+        }
+        write_text_run(out, "", ")");
+        self.open_footnotes.pop();
     }
 
     fn emit_footnote_ref(&mut self, ident: &str, out: &mut String) {
         let key = ident.to_ascii_lowercase();
+        if self.in_footnote {
+            self.emit_nested_footnote(key, out);
+            return;
+        }
         let id = if let Some(&existing) = self.assigned_footnotes.get(&key) {
             existing
         } else {
@@ -1576,8 +1608,9 @@ impl<'a> DocxBuilder<'a> {
             self.assigned_footnotes.insert(key.clone(), id);
             let def_nodes = self.footnote_defs.get(&key).cloned().unwrap_or_default();
             let mut fn_xml = String::new();
-            let prev_in_fn = self.in_footnote;
             self.in_footnote = true;
+            self.open_footnotes.push(key);
+            let outer_link = std::mem::take(&mut self.in_link);
             if def_nodes.is_empty() {
                 fn_xml.push_str(
                     "<w:p><w:pPr><w:pStyle w:val=\"FootnoteText\"/></w:pPr><w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteRef/></w:r></w:p>",
@@ -1611,7 +1644,9 @@ impl<'a> DocxBuilder<'a> {
                     );
                 }
             }
-            self.in_footnote = prev_in_fn;
+            self.in_footnote = false;
+            self.open_footnotes.pop();
+            self.in_link = outer_link;
             self.footnotes.push(FootnoteItem {
                 id,
                 paragraphs_xml: fn_xml,

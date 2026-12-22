@@ -651,8 +651,8 @@ mod tests {
                 let doc = crate::markdown::richtext::RichDoc::from_markdown(&src, None);
                 assert_eq!(doc.to_markdown(), src);
                 assert_eq!(doc.blocks.len(), 3);
-                assert!(crate::export::html::render_pdf_html("t", &src, None).0.contains("deep"));
-                assert!(crate::export::docx::render_docx("t", &src, None).is_ok());
+                assert!(crate::export::html::render_pdf_html("t", &src, &crate::export::scope::ExportScope::new(None)).0.contains("deep"));
+                assert!(crate::export::docx::render_docx("t", &src, &crate::export::scope::ExportScope::new(None)).is_ok());
             })
             .unwrap()
             .join()

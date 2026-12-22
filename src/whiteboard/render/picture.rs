@@ -56,11 +56,24 @@ fn decoder(data: &[u8]) -> Option<(impl ImageDecoder + '_, Orientation)> {
     Some((decoder, orientation))
 }
 
-fn decode_upright(data: &[u8]) -> Option<DynamicImage> {
+/// 解码并按拍摄方向转正
+pub(crate) fn decode_upright(data: &[u8]) -> Option<DynamicImage> {
     let (decoder, orientation) = decoder(data)?;
     let mut image = DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
     Some(image)
+}
+
+/// 照片要转个方向才是正的（Word 不认 JPEG 里记的方向）：转正后重新存成 JPEG，连同宽高。不用转的返回 None。
+pub(crate) fn turned_upright(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    const QUALITY: u8 = 92;
+    if decoder(data)?.1 == Orientation::NoTransforms {
+        return None;
+    }
+    let image = decode_upright(data)?;
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, QUALITY).encode_image(&image).ok()?;
+    Some((out, image.width(), image.height()))
 }
 
 fn lies_sideways(orientation: Orientation) -> bool {

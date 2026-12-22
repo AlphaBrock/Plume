@@ -10,19 +10,20 @@
 //! - `[TOC]` 生成目录，标题带锚点；附带 `@media print` 样式供 WebView2 A4 打印为 PDF。
 
 use std::fmt::Write as _;
-use std::fs;
 use std::ops::Range;
+#[cfg(test)]
 use std::path::Path;
 
-use markdown::mdast::Node;
+use markdown::mdast::{Node, ReferenceKind};
 
 use crate::markdown::highlight;
 use crate::markdown::html_ast::{self, HtmlBlock, HtmlInline};
-use crate::media::image_cache;
 use crate::markdown::inline::{self, Kind};
 use crate::markdown::lang;
 use crate::media::mermaid_engine;
 use crate::markdown::style::AlertKind;
+use crate::ui::i18n::Locale;
+use super::scope::{ExportScope, file_name_of, looks_like_svg_bytes};
 
 /// 导出用统一标题大纲项（同时覆盖 Markdown 标题与 HTML 块 `<h1..h6>`，供 HTML 侧边栏目录与 PDF 书签树共用）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,8 +33,6 @@ pub struct ExportHeading {
     pub slug: String,
     pub pdf_anchor: String,
 }
-
-const MAX_INLINE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 fn parse_options(md: &str) -> markdown::ParseOptions {
     let mut options = markdown::ParseOptions::gfm();
@@ -61,88 +60,151 @@ fn unescape_html(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn walk<'a>(node: &'a Node, visit: &mut impl FnMut(&'a Node)) {
-    visit(node);
-    if let Some(children) = node.children() {
-        for child in children {
-            walk(child, visit);
-        }
-    }
+/// Markdown 标题：`raw` 用来算锚点，`title` 是目录里给人看的文字
+struct MdHeading {
+    raw: String,
+    title: String,
 }
 
-/// 编辑区额外认的行内写法（高亮、上标、表情短码）换成 HTML；
-/// 同时支持单行文本节点与多行/引用续行文本节点（逐行跳过 `>` 前缀避免破坏 Markdown 结构）。
-fn apply_text_extras(md: &str, tree: &Node) -> String {
-    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-    walk(tree, &mut |node| {
-        let Node::Text(text) = node else {
+/// 标题在渲染结果里的记号，`<!--plume-h3-->` 表示第 3 个 Markdown 标题
+const HEADING_MARK: &str = "<!--plume-h";
+
+/// 目录里显示的标题文字：`==重点==`、`x^2^`、`:smile:` 换成看到的样子，不露源码
+pub(crate) fn heading_title(node: &Node) -> String {
+    fn push(node: &Node, out: &mut String) {
+        match node {
+            Node::Text(t) => push_plain(&t.value, out),
+            Node::InlineCode(c) => out.push_str(&c.value),
+            Node::InlineMath(m) => out.push_str(&m.value),
+            Node::Image(img) => out.push_str(&img.alt),
+            Node::Break(_) => out.push(' '),
+            _ => node.children().into_iter().flatten().for_each(|child| push(child, out)),
+        }
+    }
+    fn push_plain(text: &str, out: &mut String) {
+        let mut at = 0;
+        for p in inline::find_patterns(text) {
+            out.push_str(&text[at..p.open.start]);
+            match p.emoji {
+                Some(emoji) => out.push_str(emoji),
+                None => out.push_str(&text[p.open.end..p.close.start]),
+            }
+            at = p.close.end;
+        }
+        out.push_str(&text[at..]);
+    }
+    let mut out = String::new();
+    push(node, &mut out);
+    out.replace('\n', " ").trim().to_string()
+}
+
+/// 渲染前对源码做的改动：编辑区额外认的行内写法换成 HTML、软换行换成 `<br>`、给标题做记号。
+struct SourceEdits<'a> {
+    md: &'a str,
+    edits: Vec<(Range<usize>, String)>,
+    headings: Vec<MdHeading>,
+}
+
+impl SourceEdits<'_> {
+    fn visit(&mut self, node: &Node, first_in_quote: bool) {
+        match node {
+            Node::Heading(h) => self.mark_heading(node, &h.children),
+            // 直接写出来的网址里的 `==`、`^` 是网址的一部分
+            Node::Link(link) => {
+                let source = link.position.as_ref().and_then(|p| self.md.get(p.start.offset..));
+                if !source.is_some_and(|s| s.starts_with('[')) {
+                    return;
+                }
+            }
+            // `[文字]` 本身就是引用的名字，改了就对不上定义
+            Node::LinkReference(link) if link.reference_kind != ReferenceKind::Full => return,
+            _ => {}
+        }
+        let Some(children) = node.children() else {
             return;
         };
+        for (i, child) in children.iter().enumerate() {
+            if let Node::Text(text) = child {
+                let marker_line = first_in_quote && i == 0 && starts_with_alert_marker(&text.value);
+                let after_break = i > 0 && matches!(&children[i - 1], Node::Html(h) if inline::is_br(&h.value));
+                self.text(text, marker_line || (after_break && text.value.starts_with('\n')));
+            } else {
+                self.visit(child, i == 0 && matches!(node, Node::Blockquote(_)));
+            }
+        }
+    }
+
+    fn mark_heading(&mut self, node: &Node, children: &[Node]) {
+        let Some(end) = children.last().and_then(|c| c.position()).map(|p| p.end.offset) else {
+            return;
+        };
+        // 末尾是反斜杠时隔一个空格，免得把记号的 `<` 转义掉
+        let gap = if self.md[..end].ends_with('\\') { " " } else { "" };
+        self.edits.push((end..end, format!("{gap}{HEADING_MARK}{}-->", self.headings.len())));
+        self.headings.push(MdHeading { raw: node.to_string(), title: heading_title(node) });
+    }
+
+    /// 逐行处理，续行跳过 `>` 前缀和缩进，避免破坏引用块的结构
+    fn text(&mut self, text: &markdown::mdast::Text, mut keep_newline: bool) {
         let Some(pos) = &text.position else {
             return;
         };
-        let start = pos.start.offset;
-        let end = pos.end.offset;
-        let Some(raw_slice) = md.get(start..end) else {
+        let Some(raw) = self.md.get(pos.start.offset..pos.end.offset) else {
             return;
         };
-        let mut push_segment = |seg_start: usize, seg: &str| {
-            for p in inline::find_patterns(seg) {
-                let open = seg_start + p.open.start..seg_start + p.open.end;
-                let close = seg_start + p.close.start..seg_start + p.close.end;
-                match p.kind {
-                    Kind::Highlight => {
-                        edits.push((open, "<mark>".into()));
-                        edits.push((close, "</mark>".into()));
-                    }
-                    Kind::Sup => {
-                        edits.push((open, "<sup>".into()));
-                        edits.push((close, "</sup>".into()));
-                    }
-                    Kind::Emoji => {
-                        if let Some(emoji) = p.emoji {
-                            edits.push((open.start..close.end, emoji.into()));
-                        }
-                    }
-                    _ => {}
+        let mut at = pos.start.offset;
+        for (i, line) in raw.split('\n').enumerate() {
+            if i > 0 {
+                // 编辑区里换行就是换行，不并成一行
+                if !std::mem::take(&mut keep_newline) {
+                    self.edits.push((at - 1..at - 1, "<br>".into()));
                 }
             }
-        };
-        if raw_slice == text.value.as_str() {
-            push_segment(start, raw_slice);
-        } else {
-            // 引用块/多行续行中 `raw_slice` 可能包含 `\n> ` 前缀，按行切分并在续行剥离前导 `>` 与空白后安全替换
-            let mut offset = 0usize;
-            for (line_idx, line) in raw_slice.split('\n').enumerate() {
-                let mut seg = line;
-                let mut lead = 0usize;
-                if line_idx > 0 {
-                    while let Some(b) = seg.as_bytes().first().copied() {
-                        if b == b' ' || b == b'\t' || b == b'>' {
-                            seg = &seg[1..];
-                            lead += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                if !seg.is_empty() {
-                    push_segment(start + offset + lead, seg);
-                }
-                offset += line.len() + 1;
-            }
-        }
-    });
-    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
-    let mut out = md.to_string();
-    let mut last_start = usize::MAX;
-    for (range, with) in edits {
-        if range.end <= last_start {
-            last_start = range.start;
-            out.replace_range(range, &with);
+            let body = if i > 0 { line.trim_start_matches([' ', '\t', '>']) } else { line };
+            self.patterns(at + line.len() - body.len(), body);
+            at += line.len() + 1;
         }
     }
-    out
+
+    fn patterns(&mut self, at: usize, line: &str) {
+        for p in inline::find_patterns(line) {
+            let open = at + p.open.start..at + p.open.end;
+            let close = at + p.close.start..at + p.close.end;
+            let tag = match p.kind {
+                Kind::Highlight => "mark",
+                Kind::Sup => "sup",
+                Kind::Emoji => {
+                    if let Some(emoji) = p.emoji {
+                        self.edits.push((open.start..close.end, emoji.into()));
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            self.edits.push((open, format!("<{tag}>")));
+            self.edits.push((close, format!("</{tag}>")));
+        }
+    }
+
+    fn apply(mut self) -> (String, Vec<MdHeading>) {
+        self.edits.sort_by_key(|(r, _)| (r.start, r.end));
+        let mut out = String::with_capacity(self.md.len() + self.edits.len() * 8);
+        let mut at = 0;
+        for (range, with) in self.edits {
+            if range.start >= at {
+                out.push_str(&self.md[at..range.start]);
+                out.push_str(&with);
+                at = range.end;
+            }
+        }
+        out.push_str(&self.md[at..]);
+        (out, self.headings)
+    }
+}
+
+/// `[!NOTE]` 这样的提示块标记开头：标记后面的换行只是分隔，不算正文里的换行
+fn starts_with_alert_marker(text: &str) -> bool {
+    text.starts_with("[!") && text.find(']').is_some_and(|end| AlertKind::parse_tag(&text[..=end]).is_some())
 }
 
 /// 标题锚点：小写，空白变 `-`，只留字母数字（含中文）和 `-` `_`，重名加序号。
@@ -269,43 +331,82 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub(in crate::export) fn path_within_allowed_roots(path: &Path, base_dir: Option<&Path>) -> bool {
-    let Ok(canon) = fs::canonicalize(path) else {
-        return false;
-    };
-    if let Some(base) = base_dir.and_then(|d| fs::canonicalize(d).ok())
-        && canon.starts_with(&base)
-    {
-        return true;
+/// 属性 `name` 的值在标签里的位置（不含引号）。标签须已经过 [`sanitize_exported_html`]，带值的属性都有引号。
+fn attr_value(tag: &str, name: &str) -> Option<Range<usize>> {
+    let bytes = tag.as_bytes();
+    let mut i = tag.find(|c: char| c.is_ascii_whitespace())?;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() || matches!(bytes[i], b'/' | b'>') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'>') {
+            i += 1;
+        }
+        let matched = tag[start..i].eq_ignore_ascii_case(name);
+        if bytes.get(i) != Some(&b'=') {
+            continue;
+        }
+        let quote = *bytes.get(i + 1)?;
+        if !matches!(quote, b'"' | b'\'') {
+            i += 1;
+            continue;
+        }
+        let end = i + 2 + tag[i + 2..].find(quote as char)?;
+        if matched {
+            return Some(i + 2..end);
+        }
+        i = end + 1;
     }
-    if let Some(data_dir) = crate::storage::data_dir().and_then(|d| fs::canonicalize(d).ok())
-        && canon.starts_with(&data_dir)
-    {
-        return true;
-    }
-    false
+    None
 }
 
-pub(in crate::export) fn looks_like_svg_bytes(bytes: &[u8]) -> bool {
-    let prefix = &bytes[..bytes.len().min(4096)];
-    let s = String::from_utf8_lossy(prefix);
-    let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    let lower = trimmed.to_ascii_lowercase();
-    (lower.starts_with("<svg") || lower.starts_with("<?xml") || lower.starts_with("<!doctype svg"))
-        && lower.contains("<svg")
+/// 从 `<` 起的整个标签的长度，引号里的 `>` 不算结尾
+fn tag_len(html: &str) -> Option<usize> {
+    let mut quote = None;
+    for (i, b) in html.bytes().enumerate() {
+        match (quote, b) {
+            (Some(q), _) if b == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(b),
+            (None, b'>') => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
 }
 
-fn local_image_data_uri(raw_src: &str, base_dir: Option<&Path>) -> Option<String> {
-    let path = image_cache::resolve_local_image_path(raw_src, base_dir)?;
-    // 限制本地图片内联范围：仅允许当前文档目录或 Plume 媒体数据目录内的真实图片文件，禁止借 `<img src>` 泄露任意本地敏感文件
-    if !path_within_allowed_roots(&path, base_dir) {
-        return None;
+/// 逐个改写名字在 `names` 里的开始标签，标签名不分大小写；`f` 返回 None 时原样保留。
+fn rewrite_tags(html: &str, names: &[&str], mut f: impl FnMut(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(at) = html[from..].find('<').map(|rel| from + rel) {
+        from = at + 1;
+        let is_target = names.iter().any(|name| {
+            html.as_bytes().get(from..from + name.len()).is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
+                && html.as_bytes().get(from + name.len()).is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+        });
+        if !is_target {
+            continue;
+        }
+        let Some(len) = tag_len(&html[at..]) else {
+            break;
+        };
+        from = at + len;
+        if let Some(new) = f(&html[at..from]) {
+            out.push_str(&html[copied..at]);
+            out.push_str(&new);
+            copied = from;
+        }
     }
-    let meta = fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_INLINE_IMAGE_BYTES {
-        return None;
-    }
-    let bytes = fs::read(&path).ok()?;
+    out.push_str(&html[copied..]);
+    out
+}
+
+fn local_image_data_uri(raw_src: &str, scope: &ExportScope) -> Option<String> {
+    let (_, bytes) = scope.read_image(raw_src)?;
     let mime = match image::guess_format(&bytes) {
         Ok(fmt) => fmt.to_mime_type(),
         Err(_) if looks_like_svg_bytes(&bytes) => "image/svg+xml",
@@ -314,37 +415,68 @@ fn local_image_data_uri(raw_src: &str, base_dir: Option<&Path>) -> Option<String
     Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
 }
 
-/// 将 `<img ... src="本地路径" ...>` 替换为内联 `data:` URI，
-/// 保证单文件 HTML 移动位置不丢图，且离屏 WebView2 打印 PDF 能正确加载相对路径资源。
-fn inline_local_images(html: &str, base_dir: Option<&Path>) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(img_at) = rest.find("<img ") {
-        let Some(tag_end_rel) = rest[img_at..].find('>') else {
-            break;
-        };
-        let tag_end = img_at + tag_end_rel + 1;
-        out.push_str(&rest[..img_at]);
-        let tag = &rest[img_at..tag_end];
-        if let Some(src_at) = tag.find("src=\"") {
-            let val_start = src_at + 5;
-            if let Some(val_end_rel) = tag[val_start..].find('"') {
-                let val_end = val_start + val_end_rel;
-                let raw_src = unescape_html(&tag[val_start..val_end]);
-                if let Some(uri) = local_image_data_uri(&raw_src, base_dir) {
-                    out.push_str(&tag[..val_start]);
-                    out.push_str(&uri);
-                    out.push_str(&tag[val_end..]);
-                    rest = &rest[tag_end..];
-                    continue;
-                }
-            }
-        }
-        out.push_str(tag);
-        rest = &rest[tag_end..];
+/// 导出后还能用的图片地址：网络图片、内嵌图片，和相对文档的路径。
+/// 本机绝对路径换台电脑就失效，还会带出用户名；`//主机/…` 会让浏览器去连网络共享。
+fn is_portable_image_src(src: &str) -> bool {
+    let src = src.trim();
+    let lower = src.to_ascii_lowercase();
+    if ["http:", "https:", "data:"].iter().any(|scheme| lower.starts_with(scheme)) {
+        return true;
     }
-    out.push_str(rest);
-    out
+    let scheme_end = src.find(':').filter(|&i| !src[..i].contains(['/', '\\', '?', '#']));
+    !src.starts_with(['/', '\\']) && scheme_end.is_none()
+}
+
+/// 本地图片换成 `data:` URI，单文件 HTML 移到别处、离屏打印 PDF 时都不丢图；
+/// 放不进去的用说明文字或文件名占位。
+fn inline_local_images(html: &str, scope: &ExportScope) -> String {
+    rewrite_tags(html, &["img", "source"], |tag| {
+        // `<picture>` 里的 `<source srcset>` 会顶替 `<img>`，也要内嵌
+        let is_img = tag.as_bytes()[1].eq_ignore_ascii_case(&b'i');
+        let value = attr_value(tag, if is_img { "src" } else { "srcset" })?;
+        let src = unescape_html(&tag[value.clone()]);
+        if let Some(uri) = local_image_data_uri(&src, scope) {
+            return Some(format!("{}{uri}{}", &tag[..value.start], &tag[value.end..]));
+        }
+        if !is_img || src.to_ascii_lowercase().starts_with("http") || src.starts_with("data:") {
+            return None;
+        }
+        let kept = if is_portable_image_src(&src) { value.clone() } else { value.start..value.start };
+        let mut new = format!("{}{}{}", &tag[..value.start], &tag[kept], &tag[value.end..]);
+        let name = escape_html(&file_name_of(&src));
+        match attr_value(&new, "alt") {
+            Some(alt) if alt.is_empty() => new.insert_str(alt.start, &name),
+            None => new.insert_str("<img".len(), &format!(" alt=\"{name}\"")),
+            Some(_) => {}
+        }
+        Some(new)
+    })
+}
+
+/// PDF 里只留得住网址、邮箱、电话和文内跳转；指向其他文档的相对链接会被浏览器补成本机临时目录的
+/// `file:///C:/Users/…`，点不开还带出用户名，所以去掉链接只留文字。
+fn drop_unreachable_links(html: &str) -> String {
+    let mut ids = std::collections::HashSet::new();
+    let mut from = 0;
+    while let Some(at) = html[from..].find(" id=").map(|rel| from + rel + 4) {
+        from = at;
+        if let Some(quote @ (b'"' | b'\'')) = html.as_bytes().get(at)
+            && let Some(len) = html[at + 1..].find(*quote as char)
+        {
+            ids.insert(unescape_html(&html[at + 1..at + 1 + len]));
+        }
+    }
+    rewrite_tags(html, &["a", "area"], |tag| {
+        let value = attr_value(tag, "href")?;
+        let href = unescape_html(&tag[value.clone()]);
+        let lower = href.trim().to_ascii_lowercase();
+        let reachable = match href.trim().strip_prefix('#') {
+            Some(id) => ids.contains(id) || ids.contains(&crate::media::image_cache::percent_decode_utf8(id)),
+            None => ["http://", "https://", "mailto:", "tel:"].iter().any(|scheme| lower.starts_with(scheme)),
+        };
+        // `href="` 前面连同空格一起去掉
+        (!reachable).then(|| format!("{}{}", tag[..value.start - "href=\"".len()].trim_end(), &tag[value.end + 1..]))
+    })
 }
 
 /// 把 GitHub 提示块（含可选自定义 Emoji，如 `> [!TIP] 🚀`，大小写不敏感）转换成带语义 class 的 callout HTML。
@@ -405,72 +537,146 @@ fn transform_alerts(html: &str) -> String {
     rebuilt
 }
 
-fn collect_html_headings_into(
-    blocks: &[HtmlBlock],
-    used: &mut Vec<String>,
-    out: &mut Vec<ExportHeading>,
-) {
-    for block in blocks {
-        match block {
-            HtmlBlock::Heading { level, inlines, .. } => {
-                let mut title = String::new();
-                for it in inlines {
-                    match it {
-                        HtmlInline::Text { text, .. } => title.push_str(text),
-                        HtmlInline::Image { img, .. } => title.push_str(&img.alt),
-                        HtmlInline::Break => title.push(' '),
-                    }
-                }
-                let title = title.trim().to_string();
-                let slug = slugify(&title, used);
-                let pdf_anchor = format!("plume-pdf-h{}", out.len());
-                out.push(ExportHeading {
-                    depth: (*level).clamp(1, 6),
-                    title,
-                    slug,
-                    pdf_anchor,
-                });
+/// HTML 标题 `<h2>…</h2>` 的文字
+fn html_heading_title(html: &str) -> String {
+    let mut title = String::new();
+    if let Some(HtmlBlock::Heading { inlines, .. }) = html_ast::parse_html_block(html).first() {
+        for it in inlines {
+            match it {
+                HtmlInline::Text { text, .. } => title.push_str(text),
+                HtmlInline::Image { img, .. } => title.push_str(&img.alt),
+                HtmlInline::Break => title.push(' '),
             }
-            HtmlBlock::Container { children, .. }
-            | HtmlBlock::Blockquote { children }
-            | HtmlBlock::Details { children, .. } => collect_html_headings_into(children, used, out),
-            HtmlBlock::List { items, .. } => {
-                for item in items {
-                    collect_html_headings_into(item, used, out);
-                }
-            }
-            _ => {}
         }
+    }
+    title.trim().to_string()
+}
+
+fn heading_depth(html: &str) -> Option<u8> {
+    match html.as_bytes() {
+        [b'<', b'h' | b'H', depth @ b'1'..=b'6', next, ..] if *next == b'>' || next.is_ascii_whitespace() => Some(depth - b'0'),
+        _ => None,
     }
 }
 
-/// 在 HTML 片段中自 `from` 起查找下一个 `<h{depth}>` 或 `<h{depth} ...>` 开启标签的字节区间 `(start, gt_pos)`，
-/// 自动跳过 `<!-- ... -->` HTML 注释，避免把被注释掉的标题误当正文标题注入 `id`。
-fn find_next_heading_open(html: &str, from: usize, depth: u8) -> Option<(usize, usize)> {
-    let bytes = html.as_bytes();
-    let d_byte = b'0' + depth;
-    let mut i = from;
-    while i + 3 < bytes.len() {
-        if html.get(i..i + 4) == Some("<!--") {
-            if let Some(end_rel) = html[i + 4..].find("-->") {
-                i += 4 + end_rel + 3;
-                continue;
+/// 按标题在页面里实际出现的顺序加上锚点，并收集成目录：Markdown 标题靠记号认，其余的是 HTML 标题。
+fn anchor_headings(body: &str, md_headings: &[MdHeading], for_pdf: bool) -> (String, Vec<ExportHeading>) {
+    let mut out = String::with_capacity(body.len() + md_headings.len() * 64);
+    let mut headings: Vec<ExportHeading> = Vec::new();
+    let mut used = Vec::new();
+    let mut rest = body;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->").map_or(rest.len(), |end| end + 3);
+            if !rest.starts_with(HEADING_MARK) {
+                out.push_str(&rest[..end]);
             }
-            return None;
+            rest = &rest[end..];
+            continue;
         }
-        if bytes[i] == b'<'
-            && (bytes[i + 1] == b'h' || bytes[i + 1] == b'H')
-            && bytes[i + 2] == d_byte
-            && (bytes[i + 3] == b'>' || bytes[i + 3].is_ascii_whitespace())
-        {
-            if let Some(rel_gt) = html[i + 3..].find('>') {
-                return Some((i, i + 3 + rel_gt));
+        let parsed = heading_depth(rest).and_then(|depth| {
+            let open_len = tag_len(rest)?;
+            let len = rest[open_len..].bytes().zip(open_len..).find_map(|(b, i)| {
+                (b == b'<' && rest.as_bytes().get(i + 1..i + 3).is_some_and(|n| n.eq_ignore_ascii_case(b"/h"))).then_some(i)
+            })?;
+            let inner = &rest[open_len..len];
+            // 没闭合的 `<h2>` 会一直连到下一个标题，不算
+            let nested = inner.match_indices('<').any(|(i, _)| heading_depth(&inner[i..]).is_some());
+            (!nested).then_some((depth, &rest[1..open_len - 1], inner))
+        });
+        let Some((depth, open_tag, inner)) = parsed else {
+            out.push('<');
+            rest = &rest[1..];
+            continue;
+        };
+        let consumed = open_tag.len() + 2 + inner.len();
+        let marked = inner.find(HEADING_MARK).and_then(|start| {
+            let digits = &inner[start + HEADING_MARK.len()..];
+            let len = digits.find("-->")?;
+            let heading = md_headings.get(digits[..len].parse::<usize>().ok()?)?;
+            Some((heading, start..start + HEADING_MARK.len() + len + 3))
+        });
+        let own_id = extract_html_id_attr(open_tag);
+        let (raw, title, inner) = match marked {
+            Some((heading, mark)) => (
+                heading.raw.clone(),
+                heading.title.clone(),
+                format!("{}{}", inner[..mark.start].trim_end(), &inner[mark.end..]),
+            ),
+            None => {
+                let title = html_heading_title(&format!("{}</h{depth}>", &rest[..consumed]));
+                (title.clone(), title, inner.to_string())
             }
-            return None;
+        };
+        rest = &rest[consumed..];
+        // 空标题没有可显示的目录项；脚注区自带的标题是给读屏软件的
+        if title.is_empty() || own_id.as_deref() == Some("footnote-label") {
+            let _ = write!(out, "<{open_tag}>{inner}");
+            continue;
         }
-        i += 1;
+        let slug = slugify(&raw, &mut used);
+        let pdf_anchor = format!("plume-pdf-h{}", headings.len());
+        let _ = write!(out, "<{open_tag}");
+        // 标题自带 id 时目录跟着用它，否则跳不过去
+        let slug = own_id.unwrap_or_else(|| {
+            let _ = write!(out, " id=\"{}\"", escape_html(&slug));
+            slug
+        });
+        out.push('>');
+        if for_pdf {
+            let _ = write!(out, "<span id=\"{pdf_anchor}\"></span>");
+        }
+        out.push_str(&inner);
+        headings.push(ExportHeading { depth, title, slug, pdf_anchor });
     }
-    None
+    out.push_str(rest);
+    (out, headings)
+}
+
+fn toc_html(headings: &[ExportHeading]) -> String {
+    let mut toc = String::from("<nav class=\"toc\"><ul>");
+    for h in headings {
+        let _ = write!(
+            toc,
+            "<li class=\"toc-h{}\"><a href=\"#{}\">{}</a></li>",
+            h.depth,
+            escape_html(&h.slug),
+            escape_html(&h.title)
+        );
+    }
+    toc.push_str("</ul></nav>");
+    toc
+}
+
+/// 换掉语言是 `langs` 之一的代码块，语言名不分大小写（和编辑区一致）；`f` 返回 None 时原样保留。
+fn replace_code_blocks(html: &str, langs: &[&str], mut f: impl FnMut(&str) -> Option<String>) -> String {
+    const OPEN: &str = "<pre><code class=\"language-";
+    const CLOSE: &str = "</code></pre>";
+    let mut out = String::with_capacity(html.len());
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(at) = html[from..].find(OPEN).map(|rel| from + rel) {
+        from = at + OPEN.len();
+        let Some(lang_end) = html[from..].find("\">").map(|rel| from + rel) else {
+            break;
+        };
+        if !langs.iter().any(|lang| html[from..lang_end].eq_ignore_ascii_case(lang)) {
+            continue;
+        }
+        let Some(end) = html[lang_end..].find(CLOSE).map(|rel| lang_end + rel) else {
+            break;
+        };
+        from = end + CLOSE.len();
+        if let Some(new) = f(&unescape_html(&html[lang_end + 2..end])) {
+            out.push_str(&html[copied..at]);
+            out.push_str(&new);
+            copied = from;
+        }
+    }
+    out.push_str(&html[copied..]);
+    out
 }
 
 fn extract_html_id_attr(open_tag: &str) -> Option<String> {
@@ -518,7 +724,7 @@ fn extract_html_id_attr(open_tag: &str) -> Option<String> {
 fn render_body_and_headings(
     markdown: &str,
     dark: bool,
-    base_dir: Option<&Path>,
+    scope: &ExportScope,
     for_pdf: bool,
 ) -> (String, Vec<ExportHeading>) {
     // 统一 CRLF -> LF，确保 Windows 文档的文本节点切片与 mdast 偏移精确对齐
@@ -531,78 +737,29 @@ fn render_body_and_headings(
     };
     let parse = parse_options(md);
     let tree = markdown::to_mdast(md, &parse).ok();
-    let source = match &tree {
-        Some(tree) => apply_text_extras(md, tree),
-        None => md.to_string(),
-    };
+    let mut edits = SourceEdits { md, edits: Vec::new(), headings: Vec::new() };
+    if let Some(tree) = &tree {
+        edits.visit(tree, false);
+    }
+    let (source, md_headings) = edits.apply();
     let options = markdown::Options {
         parse,
         compile: markdown::CompileOptions {
             allow_dangerous_html: true,
             gfm_tagfilter: true,
+            // 图片地址全放行，由下面的清理和内嵌两步把关；默认会把 `C:/…`、`file:`、`data:` 清空
+            allow_any_img_src: true,
             ..markdown::CompileOptions::gfm()
         },
     };
     let mut body = markdown::to_html_with_options(&source, &options)
         .unwrap_or_else(|_| format!("<pre>{}</pre>", escape_html(md)));
     // 清除原生 HTML 中的事件处理器（on*）、危险协议（javascript:/vbscript:/data:text/html）与高危嵌入标签，防御导出 HTML 存储型 XSS
-    body = sanitize_exported_html(&body);
+    body = sanitize_exported_html(&body, for_pdf);
 
-    // 标题锚点 + [TOC] 目录（按文档顺序同时收集 Markdown 标题与 HTML 块 <h1..h6>）
-    let mut headings: Vec<ExportHeading> = Vec::new();
-    let mut used = Vec::new();
-    if let Some(tree) = &tree {
-        walk(tree, &mut |node| match node {
-            Node::Heading(h) => {
-                let title = node.to_string();
-                let slug = slugify(&title, &mut used);
-                let pdf_anchor = format!("plume-pdf-h{}", headings.len());
-                headings.push(ExportHeading {
-                    depth: h.depth.clamp(1, 6),
-                    title,
-                    slug,
-                    pdf_anchor,
-                });
-            }
-            Node::Html(h) => {
-                let parsed = html_ast::parse_html_block(&h.value);
-                collect_html_headings_into(&parsed, &mut used, &mut headings);
-            }
-            _ => {}
-        });
-    }
-
-    let mut toc = String::from("<nav class=\"toc\"><ul>");
-    let mut cursor = 0usize;
-    for h in &mut headings {
-        if let Some((open_start, gt_pos)) = find_next_heading_open(&body, cursor, h.depth) {
-            let open_tag = &body[open_start..gt_pos];
-            let existing_id = extract_html_id_attr(open_tag);
-            let mut replacement = String::with_capacity(open_tag.len() + 64);
-            replacement.push_str(open_tag);
-            if let Some(custom_id) = existing_id {
-                // 标题自带 id="..." 时同步到 slug，保证 [TOC] 与侧栏目录跳转不失效
-                h.slug = custom_id;
-            } else {
-                let _ = write!(replacement, " id=\"{}\"", escape_html(&h.slug));
-            }
-            replacement.push('>');
-            if for_pdf {
-                let _ = write!(replacement, "<span id=\"{}\"></span>", h.pdf_anchor);
-            }
-            body.replace_range(open_start..=gt_pos, &replacement);
-            cursor = open_start + replacement.len();
-        }
-        let _ = write!(
-            toc,
-            "<li class=\"toc-h{}\"><a href=\"#{}\">{}</a></li>",
-            h.depth,
-            escape_html(&h.slug),
-            escape_html(&h.title)
-        );
-    }
-    toc.push_str("</ul></nav>");
-    body = body.replace("<p>[TOC]</p>", &toc);
+    let headings;
+    (body, headings) = anchor_headings(&body, &md_headings, for_pdf);
+    body = body.replace("<p>[TOC]</p>", &toc_html(&headings));
 
     // 公式：现排成 SVG，写错的保留源码
     body = replace_wrapped(
@@ -622,43 +779,32 @@ fn render_body_and_headings(
     );
     // Mermaid：内嵌矢量图；每张图的 id 换成唯一的，免得样式串到别的图上
     let mut diagram = 0;
-    body = replace_wrapped(
-        &body,
-        "<pre><code class=\"language-mermaid\">",
-        "</code></pre>",
-        |src| {
-            let svg = mermaid_engine::mermaid_svg_for_export(&unescape_html(src), dark)?;
-            diagram += 1;
-            Some(format!(
-                "<figure class=\"mermaid\">{}</figure>",
-                unique_svg_ids(&svg, diagram)
-            ))
-        },
-    );
+    body = replace_code_blocks(&body, &["mermaid"], |src| {
+        let svg = mermaid_engine::mermaid_svg_for_export(src, dark)?;
+        diagram += 1;
+        Some(format!("<figure class=\"mermaid\">{}</figure>", unique_svg_ids(&svg, diagram)))
+    });
     // 白板（Excalidraw）：导出为内嵌矢量 SVG，独立 HTML / PDF 离线清晰可读；有效空白板静默吞掉不泄露 JSON
-    for lang_cls in ["language-excalidraw", "language-whiteboard"] {
-        let open = format!("<pre><code class=\"{lang_cls}\">");
-        body = replace_wrapped(&body, &open, "</code></pre>", |src| {
-            match crate::whiteboard::export_svg_for_document(&unescape_html(src), true) {
-                crate::whiteboard::DocumentSvgExport::Svg(svg) => {
-                    diagram += 1;
-                    Some(format!(
-                        "<figure class=\"mermaid\">{}</figure>",
-                        unique_svg_ids(&svg, diagram)
-                    ))
-                }
-                crate::whiteboard::DocumentSvgExport::Empty => Some(String::new()),
-                crate::whiteboard::DocumentSvgExport::Invalid => None,
+    body = replace_code_blocks(&body, &["excalidraw", "whiteboard"], |src| {
+        match crate::whiteboard::export_svg_for_document(src, true) {
+            crate::whiteboard::DocumentSvgExport::Svg(svg) => {
+                diagram += 1;
+                Some(format!("<figure class=\"mermaid\">{}</figure>", unique_svg_ids(&svg, diagram)))
             }
-        });
-    }
+            crate::whiteboard::DocumentSvgExport::Empty => Some(String::new()),
+            crate::whiteboard::DocumentSvgExport::Invalid => None,
+        }
+    });
 
     // 其余带语言标识的代码块：用与编辑器同一套语法高亮着色
     body = highlight_code_blocks(&body, dark);
     // 本地图片自动转 data URI（导出 HTML 独立便携，WebView2 打印 PDF 也能正常出图）
-    body = inline_local_images(&body, base_dir);
+    body = inline_local_images(&body, scope);
     // 将 GitHub 提示块（含可选自定义 Emoji）转换成带语义 class 的 callout 样式
     body = transform_alerts(&body);
+    if for_pdf {
+        body = drop_unreachable_links(&body);
+    }
     (body, headings)
 }
 
@@ -673,7 +819,7 @@ pub fn markdown_to_html_body_with_base(
     dark: bool,
     base_dir: Option<&Path>,
 ) -> String {
-    render_body_and_headings(markdown, dark, base_dir, false).0
+    render_body_and_headings(markdown, dark, &ExportScope::new(base_dir), false).0
 }
 
 /// 解码常见 HTML 实体（含十进制/十六进制数字字符引用），用于检测 `java&#x09;script:` 等混淆协议。
@@ -726,7 +872,8 @@ fn is_safe_export_url(tag: &str, attr: &str, raw_val: &str) -> bool {
         .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
         .collect();
     if compact.is_empty() {
-        return true;
+        // 空的 `href` 点了会跳回页面自己
+        return attr != "href";
     }
     let Some(colon) = compact.find(':') else {
         return true;
@@ -746,6 +893,10 @@ fn is_safe_export_url(tag: &str, attr: &str, raw_val: &str) -> bool {
     }
     if scheme == "data" {
         let lower = compact.to_ascii_lowercase();
+        // `<img>` 里的 SVG 不会执行脚本，别处（如链接）的会
+        if tag == "img" && attr == "src" && lower.starts_with("data:image/svg+xml") {
+            return true;
+        }
         return matches!(
             lower.as_str(),
             s if s.starts_with("data:image/png;")
@@ -778,7 +929,8 @@ fn is_dangerous_html_tag(tag: &str) -> bool {
     )
 }
 
-fn sanitize_exported_html(html: &str) -> String {
+/// `open_details`：把折叠块都展开（PDF 里点不开，不展开正文就没了）
+fn sanitize_exported_html(html: &str, open_details: bool) -> String {
     let mut out = String::with_capacity(html.len());
     let bytes = html.as_bytes();
     let mut i = 0;
@@ -905,6 +1057,9 @@ fn sanitize_exported_html(html: &str) -> String {
                 (false, "", None)
             };
             let attr_lower = attr_raw.to_ascii_lowercase();
+            if open_details && tag_lower == "details" && attr_lower == "open" {
+                continue;
+            }
             if attr_lower.starts_with("on") || matches!(attr_lower.as_str(), "srcdoc" | "formaction") {
                 continue;
             }
@@ -932,6 +1087,9 @@ fn sanitize_exported_html(html: &str) -> String {
                     }
                 }
             }
+        }
+        if open_details && tag_lower == "details" {
+            out.push_str(" open");
         }
         if self_close {
             out.push_str(" /");
@@ -1086,7 +1244,7 @@ fn unique_svg_ids(svg: &str, n: usize) -> String {
     out
 }
 
-fn build_html_sidebar(headings: &[ExportHeading]) -> (String, String) {
+fn build_html_sidebar(headings: &[ExportHeading], locale: Locale) -> (String, String) {
     if headings.is_empty() {
         return (String::new(), String::new());
     }
@@ -1101,13 +1259,15 @@ fn build_html_sidebar(headings: &[ExportHeading]) -> (String, String) {
             "      <li class=\"outline-lv-{rel}\"><a href=\"#{slug}\" data-target=\"{slug}\" title=\"{title}\">{title}</a></li>"
         );
     }
+    let outline = locale.text("sidebar_outline");
+    let (open, close) = (locale.text("export_outline_open"), locale.text("export_outline_close"));
     let sidebar_html = format!(
-        r#"<button class="plume-sidebar-open" id="plume-sidebar-open" type="button" aria-label="展开目录" title="展开目录">☰ 目录</button>
+        r#"<button class="plume-sidebar-open" id="plume-sidebar-open" type="button" aria-label="{open}" title="{open}">☰ {outline}</button>
 <div class="plume-sidebar-backdrop" id="plume-sidebar-backdrop"></div>
-<aside class="plume-sidebar" id="plume-sidebar" aria-label="文档目录">
+<aside class="plume-sidebar" id="plume-sidebar" aria-label="{outline}">
   <div class="plume-sidebar-head">
-    <span class="plume-sidebar-title">目录</span>
-    <button class="plume-sidebar-close" id="plume-sidebar-close" type="button" aria-label="收起目录" title="收起目录">«</button>
+    <span class="plume-sidebar-title">{outline}</span>
+    <button class="plume-sidebar-close" id="plume-sidebar-close" type="button" aria-label="{close}" title="{close}">«</button>
   </div>
   <nav class="plume-outline">
     <ul>
@@ -1201,8 +1361,27 @@ fn render_html_document(
     headings: &[ExportHeading],
     dark: bool,
     for_pdf: bool,
+    locale: Locale,
 ) -> String {
     let escaped_title = escape_html(title);
+    let lang = match locale {
+        Locale::Chinese => "zh-CN",
+        Locale::English => "en",
+    };
+    // 深色页面打印在白纸上：正文换成浅色主题的颜色，代码和图表是按深色底配的色，保留各自的深色底
+    let print_colors = if dark {
+        r#"
+    body { color: #1f2328; }
+    h1, h2, th, td, hr, blockquote, kbd, section.footnotes { border-color: #e4e4e7; }
+    blockquote, section.footnotes { color: #64748b; }
+    blockquote, th, kbd, :not(pre) > code { background: #f8f9fa; }
+    a { color: #006cca; }
+    mark { background: #fff1a8; }
+    li:has(> input[type="checkbox"]:checked) { color: #64748b; }
+    figure.mermaid { background: #191a1c; border-radius: 8px; padding: 12px; }"#
+    } else {
+        ""
+    };
     let (bg, fg, muted, border, code_bg, link, mark_bg, side_bg, active_bg) = if dark {
         (
             "#191a1c", "#e4e6eb", "#9ca3af", "#33363d", "#222428", "#60a5fa",
@@ -1223,7 +1402,7 @@ fn render_html_document(
     let (sidebar_html, sidebar_js) = if for_pdf {
         (String::new(), String::new())
     } else {
-        build_html_sidebar(headings)
+        build_html_sidebar(headings, locale)
     };
     let pdf_anchors = if for_pdf {
         build_pdf_anchor_strip(headings)
@@ -1249,7 +1428,7 @@ fn render_html_document(
     );
     format!(
         r#"<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="{lang}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -1401,7 +1580,8 @@ fn render_html_document(
   h2 {{ font-size: 1.45em; padding-bottom: 0.25em; border-bottom: 1px solid {border}; }}
   h3 {{ font-size: 1.2em; }}
   a {{ color: {link}; text-decoration: none; }}
-  a:hover {{ text-decoration: underline; }}
+  a:not([href]) {{ color: inherit; }}
+  a[href]:hover {{ text-decoration: underline; }}
   mark {{ background: {mark_bg}; color: inherit; padding: 0 0.2em; border-radius: 3px; }}
   blockquote {{
     margin: 1em 0;
@@ -1498,6 +1678,8 @@ fn render_html_document(
     pre {{ white-space: pre-wrap; word-break: break-word; overflow-x: visible; }}
     pre, blockquote, table, figure.mermaid, .math-display, img {{ break-inside: avoid; }}
     h1, h2, h3, h4 {{ break-after: avoid; }}
+    /* 比一页还高的图缩到一页以内，不然会被切成两截 */
+    img, figure.mermaid svg {{ max-height: 94vh; object-fit: contain; }}{print_colors}
   }}
 </style>
 </head>
@@ -1514,30 +1696,22 @@ fn render_html_document(
     )
 }
 
-pub fn render_standalone_html(
-    title: &str,
-    markdown: &str,
-    dark: bool,
-    base_dir: Option<&Path>,
-) -> String {
-    let (body, headings) = render_body_and_headings(markdown, dark, base_dir, false);
-    render_html_document(title, &body, &headings, dark, false)
+pub fn render_standalone_html(title: &str, markdown: &str, dark: bool, scope: &ExportScope) -> String {
+    let (body, headings) = render_body_and_headings(markdown, dark, scope, false);
+    render_html_document(title, &body, &headings, dark, false, scope.locale)
 }
 
 /// 生成供离屏 WebView2 打印 A4 PDF 使用的浅色 HTML，同时返回完整 H1–H6 标题列表以注入原生 PDF `/Outlines` 书签。
-pub fn render_pdf_html(
-    title: &str,
-    markdown: &str,
-    base_dir: Option<&Path>,
-) -> (String, Vec<ExportHeading>) {
-    let (body, headings) = render_body_and_headings(markdown, false, base_dir, true);
-    let html = render_html_document(title, &body, &headings, false, true);
+pub fn render_pdf_html(title: &str, markdown: &str, scope: &ExportScope) -> (String, Vec<ExportHeading>) {
+    let (body, headings) = render_body_and_headings(markdown, false, scope, true);
+    let html = render_html_document(title, &body, &headings, false, true, scope.locale);
     (html, headings)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn html_export_renders_gfm_and_alerts() {
@@ -1545,7 +1719,7 @@ mod tests {
             "Demo",
             "# Hi\n\n> [!TIP]\n> Great tip\n\n| A | B |\n| - | - |\n| 1 | 2 |\n",
             false,
-            None,
+            &ExportScope::new(None),
         );
         assert!(html.contains("<h1 id=\"hi\">Hi</h1>"));
         assert!(html.contains("class=\"plume-sidebar\""));
@@ -1558,14 +1732,14 @@ mod tests {
     #[test]
     fn html_and_pdf_exports_include_outline_for_both_markdown_and_html_headings() {
         let md = "<h1 align=\"center\">Quiet</h1>\n\n## 功能\n\n### 性能\n";
-        let html = render_standalone_html("Quiet", md, false, None);
+        let html = render_standalone_html("Quiet", md, false, &ExportScope::new(None));
         assert!(html.contains("<h1 align=\"center\" id=\"quiet\">Quiet</h1>"));
         assert!(html.contains("class=\"plume-sidebar\""));
         assert!(html.contains("href=\"#quiet\""));
         assert!(html.contains("href=\"#功能\""));
         assert!(html.contains("href=\"#性能\""));
 
-        let (pdf_html, headings) = render_pdf_html("Quiet", md, None);
+        let (pdf_html, headings) = render_pdf_html("Quiet", md, &ExportScope::new(None));
         assert_eq!(headings.len(), 3);
         assert_eq!(headings[0].title, "Quiet");
         assert_eq!(headings[1].title, "功能");
@@ -1642,7 +1816,7 @@ mod tests {
             let md = locale.text("home_sample_md");
             let doc = crate::markdown::richtext::RichDoc::from_markdown(md, None);
             assert!(doc.blocks.len() > 25, "sample guide should cover rich syntax blocks");
-            let html = render_standalone_html("Guide", md, false, None);
+            let html = render_standalone_html("Guide", md, false, &ExportScope::new(None));
             assert!(html.contains("<nav class=\"toc\">"));
             assert!(html.contains("alert-note"));
             assert!(html.contains("alert-tip"));
@@ -1676,7 +1850,7 @@ mod tests {
 
         // 大小写不敏感提示块、注释内假标题不抢占 id、自带 id 同步目录、CRLF + 引用块内 ==高亮==
         let md = "<!-- <h1>Commented</h1> -->\r\n\r\n[TOC]\r\n\r\n# Real Title\r\n\r\n<h2 id=\"custom-sec\">Custom</h2>\r\n\r\n> [!note]\r\n> ==重点== 与 x^2^\r\n";
-        let html = render_standalone_html("Sec", md, false, None);
+        let html = render_standalone_html("Sec", md, false, &ExportScope::new(None));
         assert!(html.contains("<h1 id=\"real-title\">Real Title</h1>"), "{html}");
         assert!(html.contains("href=\"#custom-sec\""), "custom id must sync to TOC/sidebar: {html}");
         assert!(html.contains("alert-note"), "lowercase [!note] must render alert-note: {html}");
@@ -1703,7 +1877,7 @@ classDiagram
   C <|-- D
 ```
 "#;
-        let html = render_standalone_html("Sec", md, false, None);
+        let html = render_standalone_html("Sec", md, false, &ExportScope::new(None));
         assert!(!html.contains("onerror"), "inline event handler must be stripped: {html}");
         assert!(!html.contains("ontoggle"), "ontoggle handler must be stripped: {html}");
         assert!(!html.contains("java&#x09;script:"), "obfuscated javascript: URI must be stripped: {html}");
@@ -1721,5 +1895,92 @@ classDiagram
         let s2 = unique_svg_ids(wb_svg, 2);
         assert!(s1.contains("id=\"plume-svg-1-label-edge-0\"") && s1.contains("url(#plume-svg-1-label-edge-0)"));
         assert!(s2.contains("id=\"plume-svg-2-label-edge-0\"") && s2.contains("url(#plume-svg-2-label-edge-0)"));
+    }
+
+    fn pdf_body(md: &str) -> String {
+        render_body_and_headings(md, false, &ExportScope::new(None), true).0
+    }
+
+    #[test]
+    fn single_line_breaks_stay_breaks() {
+        let body = markdown_to_html_body("第一行\n第二行 **粗**\n第三行\n\n> 引用一\n> 引用二\n\n甲<br>\n乙\n\n> [!NOTE]\n> 说明\n> 续\n", false);
+        assert!(body.contains("第一行<br>\n第二行 <strong>粗</strong><br>\n第三行"), "{body}");
+        assert!(body.contains("引用一<br>\n引用二"), "{body}");
+        assert!(body.contains("甲<br>\n乙"), "an explicit <br> is not doubled: {body}");
+        assert!(body.contains("alert-title\">NOTE</p><p>说明<br>\n续</p>"), "{body}");
+    }
+
+    #[test]
+    fn headings_link_to_themselves_wherever_they_are_rendered() {
+        let md = "# 一 ==重点== :smile:\n\n<h2></h2>\n\n[^1]\n\n<table><tr><td><h2>格内</h2></td></tr></table>\n\n## 二\n\nSetext\n===\n\n[^1]: 脚注\n\n    ## 脚注标题\n\n## 三\n\n[TOC]\n";
+        let (body, headings) = render_body_and_headings(md, false, &ExportScope::new(None), false);
+        let titles: Vec<&str> = headings.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, ["一 重点 😄", "格内", "二", "Setext", "三", "脚注标题"]);
+        for heading in &headings {
+            let id = format!(" id=\"{}\">", heading.slug);
+            let at = body.find(&id).unwrap_or_else(|| panic!("no anchor for {}: {body}", heading.title));
+            let text = &body[at + id.len()..][..body[at + id.len()..].find("</h").unwrap()];
+            assert!(text.contains(heading.title.as_str()) || text.contains("<mark>"), "{text}");
+            assert!(body.contains(&format!("href=\"#{}\"", heading.slug)), "{body}");
+        }
+        assert_eq!(headings[0].slug, "一-重点-smile", "existing links to headings keep working");
+        assert!(!body.contains("plume-h"), "{body}");
+    }
+
+    #[test]
+    fn addresses_and_reference_names_are_not_treated_as_formatting() {
+        let body = markdown_to_html_body("https://e.com/?a=1==&b=2== 与 [a ==b==]\n\n[a ==b==]: https://e.com/r\n", false);
+        assert!(body.contains("href=\"https://e.com/?a=1==&amp;b=2==\""), "{body}");
+        assert!(body.contains("href=\"https://e.com/r\""), "{body}");
+    }
+
+    #[test]
+    fn images_are_embedded_however_they_are_written() {
+        let dir = std::env::temp_dir().join(format!("plume-export-forms-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let png = crate::media::image_cache::encode_rgba_to_png(&[255, 0, 0, 255], 1, 1).unwrap();
+        fs::write(dir.join("a.png"), png).unwrap();
+        let abs = dir.join("a.png").to_string_lossy().replace('\\', "/");
+        let md = format!(
+            "![x]({abs})\n\n![x](file:///{abs})\n\n<img alt=\"a>b\" src='a.png'>\n\n<IMG SRC=\"a.png\">\n\n<picture><source srcset=\"a.png\"><img src=\"a.png\"></picture>\n"
+        );
+        let body = markdown_to_html_body_with_base(&md, false, Some(&dir));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(body.matches("data:image/png;base64,").count(), 6, "{body}");
+    }
+
+    #[test]
+    fn unusable_image_addresses_leave_a_label_but_no_local_path() {
+        let body = markdown_to_html_body(
+            "![](C:/Users/me/a.png)\n\n![](file://evil/share/b.png)\n\n![](//evil/c.png)\n\n![x](javascript:alert(1))\n\n[x](data:image/svg+xml;base64,AAAA) ![s](data:image/svg+xml;base64,AAAA)\n\n![](pics/d.png)\n",
+            false,
+        );
+        for leaked in ["C:/Users", "evil/", "javascript:", "href=\"data:"] {
+            assert!(!body.contains(leaked), "{leaked}: {body}");
+        }
+        for kept in ["alt=\"a.png\"", "alt=\"b.png\"", "src=\"data:image/svg+xml;base64,AAAA\"", "src=\"pics/d.png\" alt=\"d.png\""] {
+            assert!(body.contains(kept), "{kept}: {body}");
+        }
+    }
+
+    #[test]
+    fn pdf_shows_folded_text_and_keeps_only_links_that_work() {
+        let body = pdf_body("# 甲 乙\n\n[a](other.md) [b](https://e.com) [c](#甲-乙) [d](#nope) [e](mailto:a@b.c) <a class='k' href='x.md'>f</a>\n\n<details>\n<summary>s</summary>\n\n正文\n\n</details>\n\n脚注[^1]\n\n[^1]: t\n");
+        assert!(body.contains("<details open>"), "{body}");
+        assert!(body.contains("<a>a</a> <a href=\"https://e.com\">b</a>"), "{body}");
+        assert!(body.contains("\">c</a> <a>d</a> <a href=\"mailto:a@b.c\">e</a> <a class='k'>f</a>"), "{body}");
+        assert!(body.contains("href=\"#%E7%94%B2-%E4%B9%99\"") && body.contains("href=\"#user-content-fn-1\""), "{body}");
+        assert!(markdown_to_html_body("[a](other.md)", false).contains("href=\"other.md\""));
+    }
+
+    #[test]
+    fn diagram_names_ignore_case_and_dark_pages_print_dark_text() {
+        assert!(markdown_to_html_body("```Mermaid\nflowchart LR\nA-->B\n```\n", false).contains("<figure class=\"mermaid\"><svg"));
+        let page = |dark, locale| render_standalone_html("t", "# a\n", dark, &ExportScope { locale, ..ExportScope::new(None) });
+        let print = |html: &str| html[html.find("@media print").unwrap()..].to_string();
+        assert!(print(&page(true, Locale::Chinese)).contains("body { color: #1f2328; }"));
+        assert!(!print(&page(false, Locale::Chinese)).contains("body { color"));
+        let english = page(false, Locale::English);
+        assert!(english.contains("<html lang=\"en\">") && english.contains("Outline") && !english.contains("目录"));
     }
 }

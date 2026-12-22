@@ -544,12 +544,30 @@ pub(super) fn action_button(id: impl Into<gpui_kit::ElementId>) -> Button {
         .text_size(px(14.))
 }
 
+/// 另存时补扩展名。`笔记 v1.2` 里的 `.2` 是版本号，不算扩展名。
 pub(super) fn ensure_extension(path: PathBuf, ext: &str) -> PathBuf {
-    if path.extension().is_none() {
-        path.with_extension(ext)
-    } else {
+    let has_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| !e.is_empty() && !e.starts_with(|c: char| c.is_ascii_digit()) && !e.contains(' '));
+    if has_ext { path } else { append_extension(path, ext) }
+}
+
+/// 导出的格式是定死的：文件名不以 `.ext` 结尾就补上，不管里面有没有别的点。
+pub(super) fn with_export_extension(path: PathBuf, ext: &str) -> PathBuf {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
         path
+    } else {
+        append_extension(path, ext)
     }
+}
+
+/// 接在整个文件名后面；`Path::with_extension` 会把 `v1.2` 变成 `v1.pdf`
+fn append_extension(path: PathBuf, ext: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(ext);
+    path.with_file_name(name)
 }
 
 pub(super) fn mermaid_template_source(kind: &str) -> &'static str {
@@ -923,3 +941,21 @@ pub(super) enum TableEdit {
     RemoveCol,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_names_keep_dots_and_always_get_the_right_extension() {
+        let export = |name: &str| with_export_extension(PathBuf::from(name), "pdf");
+        assert_eq!(export("plan v1.2"), PathBuf::from("plan v1.2.pdf"));
+        assert_eq!(export("v"), PathBuf::from("v.pdf"));
+        assert_eq!(export("a.PDF"), PathBuf::from("a.PDF"));
+        assert_eq!(export("notes.md"), PathBuf::from("notes.md.pdf"));
+
+        let save = |name: &str| ensure_extension(PathBuf::from(name), "md");
+        assert_eq!(save("plan v1.2"), PathBuf::from("plan v1.2.md"));
+        assert_eq!(save("notes.txt"), PathBuf::from("notes.txt"));
+        assert_eq!(save("notes"), PathBuf::from("notes.md"));
+    }
+}

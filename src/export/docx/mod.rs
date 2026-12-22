@@ -12,8 +12,8 @@ mod ooxml_parts;
 mod xml;
 pub(crate) mod zip_writer;
 
-use std::path::Path;
 
+use super::scope::ExportScope;
 use self::builder::DocxBuilder;
 use self::ooxml_parts::{
     app_props_xml, content_types_xml, core_props_xml, document_rels_xml, document_xml,
@@ -36,11 +36,11 @@ fn parse_options(md: &str) -> markdown::ParseOptions {
 pub fn render_docx(
     title: &str,
     md: &str,
-    base_dir: Option<&Path>,
+    scope: &ExportScope,
 ) -> Result<Vec<u8>, String> {
     let tree = markdown::to_mdast(md, &parse_options(md))
         .map_err(|e| format!("Markdown parse error: {e}"))?;
-    let mut builder = DocxBuilder::new(base_dir);
+    let mut builder = DocxBuilder::new(*scope);
     builder.build(&tree);
 
     let doc_xml = document_xml(&builder.body_xml);
@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn full_markdown_sample_exports_to_valid_ooxml_docx() {
         let zh_sample = crate::ui::i18n::Locale::Chinese.text("home_sample_md");
-        let bytes = render_docx("示例文档", zh_sample, None)
+        let bytes = render_docx("示例文档", zh_sample, &ExportScope::new(None))
             .expect("render_docx succeeds");
         if let Ok(dump) = std::env::var("PLUME_DUMP_TEST_DOCX") {
             let _ = std::fs::write(dump, &bytes);
@@ -275,7 +275,7 @@ mod tests {
 
         // 英文示例文档同样能无错导出
         let en_sample = crate::ui::i18n::Locale::English.text("home_sample_md");
-        let en_bytes = render_docx("Guide", en_sample, None)
+        let en_bytes = render_docx("Guide", en_sample, &ExportScope::new(None))
             .expect("english sample render_docx succeeds");
         let en_files = unzip_and_verify(&en_bytes);
         assert!(en_files.contains_key("word/document.xml"));
@@ -301,7 +301,7 @@ mod tests {
         .unwrap();
 
         let md = "正文含非法控制字符\x07和脚注[^ref]。\n\n![PNG](pixel.png)\n\n![SVG](icon.svg)\n\n[^ref]: 参考 [官网](https://example.com/spec)\n";
-        let bytes = render_docx("测试", md, Some(&dir)).unwrap();
+        let bytes = render_docx("测试", md, &ExportScope::new(Some(&dir))).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         assert!(!doc.contains('\x07'), "illegal XML 1.0 control char must be stripped");
@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn in_document_anchor_links_jump_to_heading_bookmarks() {
         let md = "# 安装 指南\n\n## Quick Start\n\n## Quick Start\n\n[去安装](#安装-指南) [编码的](#%E5%AE%89%E8%A3%85-%E6%8C%87%E5%8D%97) [第二个](#quick-start-1) [不存在](#nowhere)\n";
-        let bytes = render_docx("测试", md, None).unwrap();
+        let bytes = render_docx("测试", md, &ExportScope::new(None)).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         assert_eq!(doc.matches("w:anchor=\"_Toc_1\"").count(), 2, "slug and percent-encoded slug both hit heading 1");
@@ -334,7 +334,7 @@ mod tests {
         let wide = crate::media::image_cache::encode_rgba_to_png(&vec![200u8; 1600 * 400 * 4], 1600, 400).unwrap();
         std::fs::write(dir.join("wide.png"), &wide).unwrap();
         let md = "| 名称 | 截图 | 说明 |\n| --- | --- | --- |\n| 一 | ![a](wide.png) | 很长很长的一段说明文字用来抢列宽 |\n| 二 | <img src=\"wide.png\" width=\"320\" /> | x |\n\n<img src=\"wide.png\" width=\"320\" />\n";
-        let bytes = render_docx("测试", md, Some(&dir)).unwrap();
+        let bytes = render_docx("测试", md, &ExportScope::new(Some(&dir))).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         let nums = |key: &str| -> Vec<i64> {
@@ -366,7 +366,7 @@ mod tests {
         let wide = crate::media::image_cache::encode_rgba_to_png(&vec![90u8; 1600 * 300 * 4], 1600, 300).unwrap();
         std::fs::write(dir.join("wide.png"), &wide).unwrap();
         let md = "![body](wide.png)\n\n- 第一层 ![l0](wide.png)\n  - 第二层 ![l1](wide.png)\n- [ ] 任务 ![task](wide.png)\n\n> 引用 ![q](wide.png)\n\n> [!NOTE]\n> 提示 ![n](wide.png)\n";
-        let bytes = render_docx("测试", md, Some(&dir)).unwrap();
+        let bytes = render_docx("测试", md, &ExportScope::new(Some(&dir))).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         let extents: Vec<i64> = doc
@@ -397,7 +397,7 @@ mod tests {
         let wide = crate::media::image_cache::encode_rgba_to_png(&vec![90u8; 1600 * 300 * 4], 1600, 300).unwrap();
         std::fs::write(dir.join("wide.png"), &wide).unwrap();
         let md = "- 第一项\n\n  第二段文字\n\n  ![shot](wide.png)\n\n  ```rust\n  fn main() {}\n  ```\n\n  - 子项\n\n    子项第二段\n\n顶层段落\n";
-        let bytes = render_docx("测试", md, Some(&dir)).unwrap();
+        let bytes = render_docx("测试", md, &ExportScope::new(Some(&dir))).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         let content = xml::CONTENT_W_DXA;
@@ -447,7 +447,7 @@ mod tests {
 
 ## Features
 "##;
-        let bytes = render_docx("Quiet", md, Some(&dir)).unwrap();
+        let bytes = render_docx("Quiet", md, &ExportScope::new(Some(&dir))).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         let rels = String::from_utf8(files["word/_rels/document.xml.rels"].clone()).unwrap();
@@ -470,7 +470,7 @@ mod tests {
         std::fs::write(dir.join("badge.svg"), svg).unwrap();
 
         let md = "颜色 <span style=\"color:#ff0000\">红字</span> 脚注[^1] 与代码脚注[^2]\n\n1. 外层\n\n   5. 内层从5起\n\n![badge](badge.svg)\n\n[^1]: 带图脚注 ![b](badge.svg)\n\n[^2]:\n    ```rust\n    fn ok() {}\n    ```\n";
-        let bytes = render_docx("Reg", md, Some(&dir)).unwrap();
+        let bytes = render_docx("Reg", md, &ExportScope::new(Some(&dir))).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         let numbering = String::from_utf8(files["word/numbering.xml"].clone()).unwrap();
@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn strikethrough_requires_double_tilde_in_docx() {
         let md = "同城（~1 ms）放大 20~60 倍，真正 ~~删除~~。\n";
-        let bytes = render_docx("Strike", md, None).unwrap();
+        let bytes = render_docx("Strike", md, &ExportScope::new(None)).unwrap();
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         assert!(doc.contains("同城（~1 ms）放大 20~60 倍"), "single tilde text altered: {doc}");
@@ -536,7 +536,7 @@ mod tests {
         std::fs::write(doc_dir.join("notes.txt"), "PRIVATE_SECRET_DATA").unwrap();
 
         let md = "![outside](../outside/secret.png)\n\n![txt](notes.txt)\n";
-        let bytes = render_docx("Sec", md, Some(&doc_dir)).unwrap();
+        let bytes = render_docx("Sec", md, &ExportScope::new(Some(&doc_dir))).unwrap();
         let files = unzip_and_verify(&bytes);
         assert!(
             !files.keys().any(|k| k.starts_with("word/media/")),
@@ -544,5 +544,88 @@ mod tests {
             files.keys().collect::<Vec<_>>()
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn parts(md: &str) -> (String, String) {
+        let files = unzip_and_verify(&render_docx("t", md, &ExportScope::new(None)).unwrap());
+        let text = |name: &str| files.get(name).map(|b| String::from_utf8(b.clone()).unwrap()).unwrap_or_default();
+        let (doc, notes) = (text("word/document.xml"), text("word/footnotes.xml"));
+        // 每一处引用都要在本部分的关系表里有着落，不然 Word 显示空框或报损坏
+        for (part, rels) in [(&doc, text("word/_rels/document.xml.rels")), (&notes, text("word/_rels/footnotes.xml.rels"))] {
+            for attr in ["r:embed=\"", "r:id=\""] {
+                for (at, _) in part.match_indices(attr) {
+                    let id = part[at + attr.len()..].split('"').next().unwrap();
+                    assert!(rels.contains(&format!("Id=\"{id}\"")), "{id} missing in {rels}");
+                }
+            }
+        }
+        assert!(!doc.contains("</w:tbl>\n</w:tc>") && !doc.contains("</w:tbl></w:tc>"), "a cell must end with a paragraph");
+        assert!(!doc.contains("</w:tbl>\n<w:tbl>"), "tables next to each other would merge");
+        (doc, notes)
+    }
+
+    #[test]
+    fn html_tables_stay_apart_and_honour_colspan() {
+        let table = "<table><tr><th>A</th><th>B</th></tr><tr><td colspan=\"2\">合并</td></tr></table>\n";
+        let (doc, _) = parts(&format!("> [!NOTE]\n> x\n>\n> {table}\n{table}\n{table}\n```js\na\n```\n"));
+        assert_eq!(doc.matches("<w:gridSpan w:val=\"2\"/>").count(), 3, "{doc}");
+        assert_eq!(doc.matches("<w:tbl>").count(), 5, "{doc}");
+    }
+
+    #[test]
+    fn footnotes_may_mention_each_other_and_hold_diagrams() {
+        let md = "a[^1] b[^2] c[^3]\n\n[^1]: 一，见[^2]\n[^2]: 二，见[^1]，见[^2]\n[^3]: 图\n\n    ```mermaid\n    flowchart LR\n    A-->B\n    ```\n";
+        let (doc, notes) = parts(md);
+        assert_eq!(doc.matches("<w:footnoteReference ").count(), 3);
+        assert!(!notes.contains("<w:footnoteReference "), "{notes}");
+        assert_eq!(notes.matches("二，见").count(), 2, "{notes}");
+        assert!(notes.contains("asvg:svgBlip"), "{notes}");
+    }
+
+    #[test]
+    fn inline_html_keeps_links_code_and_the_style_around_it() {
+        let (doc, _) = parts("**甲 <b>乙</b> 丙** <a href=\"https://e.com\">链接</a> <code>代码</code> <b>没关\n\nhttps://e.com/?a==b==\n");
+        let run = |text: &str| {
+            let at = doc.find(&format!("{text}</w:t>")).unwrap_or_else(|| panic!("{text}: {doc}"));
+            doc[doc[..at].rfind("<w:r>").unwrap()..at].to_string()
+        };
+        assert!(run("丙").contains("<w:b/>"), "{doc}");
+        assert!(run("代码").contains("InlineCode"), "{doc}");
+        assert!(run("链接").contains("2563EB") && doc.matches("<w:hyperlink r:id").count() == 2, "{doc}");
+        assert!(!run("没关").contains("<w:b/>"), "{doc}");
+        assert!(doc.contains("https://e.com/?a==b==</w:t>"), "{doc}");
+    }
+
+    #[test]
+    fn every_list_item_gets_its_number() {
+        let (doc, _) = parts("1. 一\n2.\n3. ```js\n   a\n   ```\n4. ## 四\n5. 五\n");
+        assert_eq!(doc.matches("<w:numPr>").count(), 5, "{doc}");
+    }
+
+    #[test]
+    fn heading_links_survive_headings_in_footnotes_and_empty_ones() {
+        let (doc, _) = parts("# 一\n\n<h2></h2>\n\nx[^1]\n\n## 二\n\n[去三](#三)\n\n[^1]: 注\n\n    ### 注题\n\n## 三\n\n[TOC]\n");
+        let at = doc.find("去三").unwrap();
+        let link = &doc[doc[..at].rfind("w:anchor=\"").unwrap() + 10..];
+        let name = &link[..link.find('"').unwrap()];
+        let bookmark = doc.find(&format!("w:name=\"{name}\"")).unwrap();
+        assert!(doc[bookmark..].find("三</w:t>").unwrap() < 200, "{doc}");
+    }
+
+    #[test]
+    fn sideways_photos_are_turned_upright() {
+        // 2×1 的 JPEG，EXIF 记着要转 90°
+        let image = image::RgbImage::from_pixel(2, 1, image::Rgb([200, 10, 10]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image).unwrap();
+        let exif = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        jpeg.splice(2..2, exif.iter().copied());
+        let dir = std::env::temp_dir().join(format!("plume-docx-exif-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("p.jpg"), jpeg).unwrap();
+        let bytes = render_docx("t", "![p](p.jpg)\n", &ExportScope::new(Some(&dir))).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let photo = image::load_from_memory(&unzip_and_verify(&bytes)["word/media/image1.jpeg"]).unwrap();
+        assert_eq!((photo.width(), photo.height()), (1, 2));
     }
 }

@@ -7,15 +7,13 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::fs;
 use std::io::Cursor;
-use std::path::Path;
 
+use crate::export::scope::ExportScope;
 use crate::media::image_cache;
+use crate::whiteboard::render::picture::{decode_upright, turned_upright};
 use super::ooxml_parts::{DocRelationship, REL_IMAGE};
 use super::xml::{EMU_PER_PX, MAX_IMAGE_H_EMU, MAX_IMAGE_W_EMU, xml_escape};
-
-const MAX_IMAGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
 
 pub struct MediaAsset {
     pub zip_path: String,
@@ -117,14 +115,14 @@ impl MediaRegistry {
         &mut self,
         raw_src: &str,
         alt: &str,
-        base_dir: Option<&Path>,
+        scope: &ExportScope,
         max_px_w: f32,
         want_px_w: Option<f32>,
         want_px_h: Option<f32>,
         alloc_rid: &mut impl FnMut(DocRelationship) -> String,
     ) -> Option<String> {
         let effective_max_w = max_px_w.max(16.0);
-        let (bytes, hint_ext, logical_hint) = load_image_source(raw_src, base_dir)?;
+        let (bytes, hint_ext, logical_hint) = load_image_source(raw_src, scope)?;
         let trimmed = bytes.trim_ascii_start();
         let is_svg = hint_ext.as_deref() == Some("svg")
             || trimmed.starts_with(b"<svg")
@@ -150,7 +148,10 @@ impl MediaRegistry {
                 ("png", bytes, w, h)
             }
             Some(image::ImageFormat::Jpeg) => {
-                let (w, h) = image_dimensions(&bytes)?;
+                let (bytes, w, h) = match turned_upright(&bytes) {
+                    Some(upright) => upright,
+                    None => image_dimensions(&bytes).map(|(w, h)| (bytes, w, h))?,
+                };
                 ("jpeg", bytes, w, h)
             }
             Some(image::ImageFormat::Gif) => {
@@ -159,7 +160,7 @@ impl MediaRegistry {
             }
             // WebP / BMP / ICO 统一转码为 PNG，彻底消除旧版 Word / WPS 不识别问题
             _ => {
-                let img = image::load_from_memory(&bytes).ok()?;
+                let img = decode_upright(&bytes)?;
                 let (w, h) = (img.width(), img.height());
                 let mut png = Vec::new();
                 img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
@@ -294,7 +295,7 @@ type LoadedImage = (Vec<u8>, Option<String>, Option<(f32, f32)>);
 
 fn load_image_source(
     raw_src: &str,
-    base_dir: Option<&Path>,
+    scope: &ExportScope,
 ) -> Option<LoadedImage> {
     let trimmed = raw_src.trim();
     if let Some(rest) = trimmed.strip_prefix("data:") {
@@ -315,29 +316,16 @@ fn load_image_source(
         return Some((bytes, ext, None));
     }
 
-    if let Some(path) = image_cache::resolve_local_image_path(trimmed, base_dir)
-        && crate::export::html::path_within_allowed_roots(&path, base_dir)
-    {
-        let meta = fs::metadata(&path).ok()?;
-        if meta.is_file() && meta.len() <= MAX_IMAGE_FILE_BYTES {
-            let bytes = fs::read(&path).ok()?;
-            let is_valid_image =
-                image::guess_format(&bytes).is_ok() || crate::export::html::looks_like_svg_bytes(&bytes);
-            if !is_valid_image {
-                return None;
-            }
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase);
-            return Some((bytes, ext, None));
-        }
+    if !image_cache::is_remote_uri(&image_cache::normalize_uri(trimmed)) {
+        let (path, bytes) = scope.read_image(trimmed)?;
+        let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        return Some((bytes, ext, None));
     }
 
     // 远端图片如果编辑器已缓存过，直接转为 PNG 并保留逻辑尺寸（避免 2× SVG 徽章在 Word 里放大两倍）；
     // 缓存里那张若按屏幕少解了像素，从磁盘缓存重解一张清晰原图
-    if image_cache::get_cached_image(trimmed, base_dir).is_some()
-        && let Ok(cached) = image_cache::load_image_full(trimmed, base_dir)
+    if image_cache::get_cached_image(trimmed, scope.base_dir).is_some()
+        && let Ok(cached) = image_cache::load_image_full(trimmed, scope.base_dir)
         && let Ok(png) = cached.to_png()
     {
         return Some((
@@ -349,8 +337,7 @@ fn load_image_source(
 
     // 离屏远端图（如未滚动到的 Star History 或 shields.io 徽章）：导出在后台线程执行，按需读取磁盘缓存/拉取
     #[cfg(not(test))]
-    if image_cache::is_remote_uri(&image_cache::normalize_uri(trimmed))
-        && let Ok(cached) = image_cache::load_image_full(trimmed, base_dir)
+    if let Ok(cached) = image_cache::load_image_full(trimmed, scope.base_dir)
         && let Ok(png) = cached.to_png()
     {
         return Some((

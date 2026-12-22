@@ -6,8 +6,7 @@ use std::ops::Range;
 use markdown::mdast::Node;
 
 use crate::markdown::inline::{
-    ATOM_CHAR, ATOM_LEN, Atom, Elem, InlineView, Kind, Seg, Style, html_attr, is_br, is_close_tag,
-    open_tag, pos,
+    ATOM_CHAR, ATOM_LEN, Atom, Elem, InlineView, Kind, Seg, Style, html_attr, html_pair_end, is_br, pos,
 };
 use crate::markdown::inline::scan::{Piece, align, find_patterns};
 
@@ -122,33 +121,12 @@ impl<'a> Builder<'a> {
     pub(super) fn children(&mut self, kids: &[Node], style: &Style) {
         let mut i = 0;
         while i < kids.len() {
-            if let Node::Html(h) = &kids[i]
-                && let Some(tag) = open_tag(&h.value)
+            if let Some((tag, j)) = html_pair_end(kids, i)
+                && let (Some(open_r), Some(close_r)) = (pos(&kids[i]), pos(&kids[j]))
             {
-                // 支持同名嵌套标签（如 `<span>外 <span style="color:red">内</span></span>`）
-                let mut depth = 1usize;
-                let mut close = None;
-                for (rel, n) in kids[i + 1..].iter().enumerate() {
-                    if let Node::Html(c) = n {
-                        if open_tag(&c.value).as_deref() == Some(tag.as_str()) {
-                            depth += 1;
-                        } else if is_close_tag(&c.value, &tag) {
-                            depth -= 1;
-                            if depth == 0 {
-                                close = Some(rel);
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let (Some(rel), Some(open_r)) = (close, pos(&kids[i])) {
-                    let j = i + 1 + rel;
-                    if let Some(close_r) = pos(&kids[j]) {
-                        self.html_pair(&tag, open_r, close_r, &kids[i + 1..j], style);
-                        i = j + 1;
-                        continue;
-                    }
-                }
+                self.html_pair(&tag, open_r, close_r, &kids[i + 1..j], style);
+                i = j + 1;
+                continue;
             }
             self.node(&kids[i], style);
             i += 1;

@@ -1,17 +1,20 @@
 //! 异步文件/目录读写、拖拽与粘贴媒体缓存、行内视频覆盖层与文档查找替换。
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    App, Context, IntoElement, ParentElement, PathPromptOptions, Styled, Window, div, px,
+    App, AsyncWindowContext, Context, IntoElement, ParentElement, PathPromptOptions, PromptButton, PromptLevel,
+    Styled, Window, div, px,
 };
 use gpui_kit::component::{ActiveTheme, WindowExt};
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::prelude::*;
 
 use crate::export::html as export;
+use crate::export::scope::ExportScope;
 use crate::markdown::richtext::RichDoc;
 use crate::{Shell, platform};
 use crate::storage::{self, fileio};
@@ -21,6 +24,7 @@ use crate::workspace::{MarkdownWorkspace, PendingDocOpen, content_hash, recovere
 use crate::workspace::tabs::{self, PendingClose};
 use crate::workspace::types::{
     HomeTab, SidebarTab, action_button, ensure_extension, lucide_icon,
+    with_export_extension,
 };
 
 /// 不小于这个字节数的文档按顺序逐篇解析（见 [`LARGE_PARSE_GATE`]）
@@ -30,6 +34,33 @@ static LARGE_PARSE_GATE: futures::lock::Mutex<()> = futures::lock::Mutex::new(()
 
 struct PdfExportProgressNotice;
 struct DocxExportProgressNotice;
+
+/// 系统的保存对话框只问过用户输入的那个名字；补上扩展名后指到别的已有文件时，覆盖前再问一次。
+async fn may_write_to(path: &Path, asked: &Path, cx: &mut AsyncWindowContext) -> bool {
+    if path == asked || !path.exists() {
+        return true;
+    }
+    let Ok(locale) = cx.update(|_, cx| MarkdownWorkspace::locale(cx)) else {
+        return false;
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let answer = cx.prompt(
+        PromptLevel::Warning,
+        &locale.format("overwrite_title", "name", &name),
+        None,
+        // 第一个是默认按钮：误按回车不该覆盖
+        &[PromptButton::cancel(locale.text("cancel")), PromptButton::new(locale.text("overwrite_ok"))],
+    );
+    answer.await == Ok(1)
+}
+
+/// 有图片没放进导出文件时说一声，不让用户发出去才发现缺图
+fn notify_skipped_images(count: usize, window: &mut Window, cx: &mut App) {
+    if count > 0 {
+        let msg = MarkdownWorkspace::locale(cx).format("export_images_skipped", "count", &count);
+        window.push_notification(Notification::warning(msg).autohide(false), cx);
+    }
+}
 
 /// 导出 HTML / PDF 成功后弹出可点击的 `gpui-kit` 原生 `Notification`：
 /// 点击操作按钮或提示卡片均可在资源管理器中定位导出的文件并自动关闭提示。
@@ -561,7 +592,15 @@ impl MarkdownWorkspace {
                 });
                 return;
             };
-            let path = ensure_extension(raw_path, "md");
+            let path = ensure_extension(raw_path.clone(), "md");
+            if !may_write_to(&path, &raw_path, cx).await {
+                let _ = this.update(cx, |this, _| {
+                    if close_after {
+                        this.pending_close = None;
+                    }
+                });
+                return;
+            }
             let write_res = cx
                 .background_spawn({
                     let path = path.clone();
@@ -733,6 +772,16 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
+    /// 除了文档目录，导出时还能从哪里取图：打开的工作区、设置里自定义的图片目录
+    fn export_image_dirs(&self) -> Vec<PathBuf> {
+        let custom = crate::media::picgo::resolve_copy_target_dir(
+            storage::ImageInsertAction::CopyToCustomPath,
+            &self.prefs.image_custom_path,
+            self.doc.file_path.as_deref(),
+        );
+        self.folder_root.iter().cloned().chain(custom).collect()
+    }
+
     pub(in crate::workspace) fn export_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
         let title = self.document_title(locale);
@@ -742,6 +791,7 @@ impl MarkdownWorkspace {
         );
         let base_dir = self.asset_base_dir().filter(|p| p.is_dir());
         let start_dir = base_dir.clone().unwrap_or_default();
+        let image_dirs = self.export_image_dirs();
         let md = self.current_markdown(cx);
         let dark = cx.global::<Shell>().dark;
 
@@ -750,25 +800,33 @@ impl MarkdownWorkspace {
             let Ok(Ok(Some(raw_path))) = dialog.await else {
                 return;
             };
-            let path = ensure_extension(raw_path, "html");
+            let path = with_export_extension(raw_path.clone(), "html");
+            if !may_write_to(&path, &raw_path, cx).await {
+                return;
+            }
             let write_res = cx
                 .background_spawn({
                     let path = path.clone();
                     async move {
-                        let html = export::render_standalone_html(
-                            &title,
-                            &md,
-                            dark,
-                            base_dir.as_deref(),
-                        );
-                        fileio::write_atomic(&path, html.as_bytes())
+                        let skipped = RefCell::<BTreeSet<PathBuf>>::default();
+                        let scope = ExportScope {
+                            base_dir: base_dir.as_deref(),
+                            extra_roots: &image_dirs,
+                            locale,
+                            skipped: Some(&skipped),
+                        };
+                        let html = export::render_standalone_html(&title, &md, dark, &scope);
+                        fileio::write_atomic(&path, html.as_bytes()).map(|()| skipped.into_inner().len())
                     }
                 })
                 .await;
             let _ = this.update_in(cx, |_this, window, cx| {
                 let locale = Self::locale(cx);
                 match write_res {
-                    Ok(()) => push_exported_notification(path, window, cx),
+                    Ok(skipped) => {
+                        push_exported_notification(path, window, cx);
+                        notify_skipped_images(skipped, window, cx);
+                    }
                     Err(error) => {
                         let msg = locale.format("error_notice", "error", &error);
                         window.push_notification(Notification::error(msg), cx);
@@ -790,6 +848,7 @@ impl MarkdownWorkspace {
         );
         let base_dir = self.asset_base_dir().filter(|p| p.is_dir());
         let start_dir = base_dir.clone().unwrap_or_default();
+        let image_dirs = self.export_image_dirs();
         let md = self.current_markdown(cx);
 
         let dialog = cx.prompt_for_new_path(&start_dir, Some(&default_name));
@@ -797,7 +856,10 @@ impl MarkdownWorkspace {
             let Ok(Ok(Some(raw_path))) = dialog.await else {
                 return;
             };
-            let path = ensure_extension(raw_path, "pdf");
+            let path = with_export_extension(raw_path.clone(), "pdf");
+            if !may_write_to(&path, &raw_path, cx).await {
+                return;
+            }
             let _ = this.update_in(cx, |_this, window, cx| {
                 window.push_notification(
                     Notification::info(Self::locale(cx).text("exporting_pdf_notice"))
@@ -806,9 +868,17 @@ impl MarkdownWorkspace {
                     cx,
                 );
             });
-            let (html, headings) = cx
+            let ((html, headings), skipped) = cx
                 .background_spawn(async move {
-                    export::render_pdf_html(&title, &md, base_dir.as_deref())
+                    let skipped = RefCell::<BTreeSet<PathBuf>>::default();
+                    let scope = ExportScope {
+                        base_dir: base_dir.as_deref(),
+                        extra_roots: &image_dirs,
+                        locale,
+                        skipped: Some(&skipped),
+                    };
+                    let rendered = export::render_pdf_html(&title, &md, &scope);
+                    (rendered, skipped.into_inner().len())
                 })
                 .await;
             let pdf_res =
@@ -817,7 +887,10 @@ impl MarkdownWorkspace {
                 window.remove_notification::<PdfExportProgressNotice>(cx);
                 let locale = Self::locale(cx);
                 match pdf_res {
-                    Ok(()) => push_exported_notification(path, window, cx),
+                    Ok(()) => {
+                        push_exported_notification(path, window, cx);
+                        notify_skipped_images(skipped, window, cx);
+                    }
                     Err(crate::export::printing::PdfError::MissingRuntime) => {
                         window.push_notification(
                             Notification::error(locale.text("pdf_webview2_missing")),
@@ -853,6 +926,7 @@ impl MarkdownWorkspace {
         let default_name = format!("{stem}.docx");
         let base_dir = self.asset_base_dir().filter(|p| p.is_dir());
         let start_dir = base_dir.clone().unwrap_or_default();
+        let image_dirs = self.export_image_dirs();
         let md = self.current_markdown(cx);
 
         let dialog = cx.prompt_for_new_path(&start_dir, Some(&default_name));
@@ -860,7 +934,10 @@ impl MarkdownWorkspace {
             let Ok(Ok(Some(raw_path))) = dialog.await else {
                 return;
             };
-            let path = ensure_extension(raw_path, "docx");
+            let path = with_export_extension(raw_path.clone(), "docx");
+            if !may_write_to(&path, &raw_path, cx).await {
+                return;
+            }
             let _ = this.update_in(cx, |_this, window, cx| {
                 window.push_notification(
                     Notification::info(Self::locale(cx).text("exporting_docx_notice"))
@@ -873,12 +950,16 @@ impl MarkdownWorkspace {
                 .background_spawn({
                     let path = path.clone();
                     async move {
-                        let bytes = crate::export::docx::render_docx(
-                            &title,
-                            &md,
-                            base_dir.as_deref(),
-                        )?;
-                        fileio::write_atomic(&path, &bytes).map_err(|e| e.to_string())
+                        let skipped = RefCell::<BTreeSet<PathBuf>>::default();
+                        let scope = ExportScope {
+                            base_dir: base_dir.as_deref(),
+                            extra_roots: &image_dirs,
+                            locale,
+                            skipped: Some(&skipped),
+                        };
+                        let bytes = crate::export::docx::render_docx(&title, &md, &scope)?;
+                        fileio::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
+                        Ok::<_, String>(skipped.into_inner().len())
                     }
                 })
                 .await;
@@ -886,7 +967,10 @@ impl MarkdownWorkspace {
                 window.remove_notification::<DocxExportProgressNotice>(cx);
                 let locale = Self::locale(cx);
                 match write_res {
-                    Ok(()) => push_exported_notification(path, window, cx),
+                    Ok(skipped) => {
+                        push_exported_notification(path, window, cx);
+                        notify_skipped_images(skipped, window, cx);
+                    }
                     Err(error) => {
                         let msg = locale.format("error_notice", "error", &error);
                         window.push_notification(Notification::error(msg), cx);

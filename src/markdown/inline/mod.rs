@@ -370,12 +370,36 @@ fn open_tag(html: &str) -> Option<String> {
     FORMAT_TAGS.contains(&name.as_str()).then_some(name)
 }
 
+/// `kids[at]` 是 `<b>` 这样的行内开始标签时，返回标签名和配对的结束标签的下标。
+/// 认同名嵌套，如 `<span>外 <span style="color:red">内</span></span>`。
+pub(crate) fn html_pair_end(kids: &[Node], at: usize) -> Option<(String, usize)> {
+    let Node::Html(open) = kids.get(at)? else {
+        return None;
+    };
+    let tag = open_tag(&open.value)?;
+    let mut depth = 1usize;
+    for (i, node) in kids.iter().enumerate().skip(at + 1) {
+        let Node::Html(html) = node else {
+            continue;
+        };
+        if open_tag(&html.value).as_deref() == Some(tag.as_str()) {
+            depth += 1;
+        } else if is_close_tag(&html.value, &tag) {
+            depth -= 1;
+            if depth == 0 {
+                return Some((tag, i));
+            }
+        }
+    }
+    None
+}
+
 fn is_close_tag(html: &str, name: &str) -> bool {
     let lower = html.to_ascii_lowercase();
     lower.trim_end_matches('>').trim() == format!("</{name}")
 }
 
-fn is_br(html: &str) -> bool {
+pub(crate) fn is_br(html: &str) -> bool {
     let lower = html.to_ascii_lowercase();
     lower.starts_with("<br") && lower[3..].trim_start_matches(['/', ' ']).starts_with('>')
 }
