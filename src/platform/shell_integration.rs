@@ -259,6 +259,29 @@ fn register_application_entry(exe: &Path, locale: Locale) -> io::Result<()> {
     Ok(())
 }
 
+/// 要不要把扩展名的默认程序写成 Plume：没人占用、本来就是我们、或者占着的那个已经卸载了才写；
+/// 用户在用别的程序打开时不抢，Plume 照样出现在「打开方式」和「默认应用」里由用户选。
+fn should_claim_default(current: Option<&str>, installed: impl Fn(&str) -> bool) -> bool {
+    match current {
+        None | Some("") => true,
+        Some(current) => current == PROG_ID || !installed(current),
+    }
+}
+
+/// 扩展名现在的默认程序：每用户的设置优先于整机的，和 Windows 合并两处的规则一样。
+fn default_prog_id(ext: &str) -> Option<String> {
+    let path = format!(r"Software\Classes\{ext}");
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .filter_map(|root| read_sz(&open_key(root, &path, KEY_QUERY_VALUE)?, None))
+        .find(|value| !value.is_empty())
+}
+
+fn prog_id_exists(prog_id: &str) -> bool {
+    let path = format!(r"Software\Classes\{prog_id}");
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().any(|root| open_key(root, &path, KEY_QUERY_VALUE).is_some())
+}
+
 /// 注册 `.md` / `.markdown` / `.mdown` / `.mkd` 文件关联、`Plume.Markdown` ProgID 与「默认应用」能力。
 pub fn register_file_association(exe: &Path, locale: Locale) -> io::Result<()> {
     let icon = format_icon_location(exe);
@@ -283,8 +306,9 @@ pub fn register_file_association(exe: &Path, locale: Locale) -> io::Result<()> {
     // 3. 扩展名关联与 OpenWithProgids
     for ext in MARKDOWN_EXTS {
         let ext_base = format!(r"Software\Classes\{ext}");
-        let ext_key = create_key(HKEY_CURRENT_USER, &ext_base)?;
-        set_sz(&ext_key, None, PROG_ID)?;
+        if should_claim_default(default_prog_id(ext).as_deref(), prog_id_exists) {
+            set_sz(&create_key(HKEY_CURRENT_USER, &ext_base)?, None, PROG_ID)?;
+        }
 
         let owp = create_key(HKEY_CURRENT_USER, &format!(r"{ext_base}\OpenWithProgids"))?;
         set_sz(&owp, Some(PROG_ID), "")?;
@@ -396,6 +420,17 @@ mod tests {
             format_icon_location(exe),
             r#""C:\Program Files\Plume\Plume.exe",0"#
         );
+    }
+
+    #[test]
+    fn an_existing_default_program_is_left_alone() {
+        let installed = |prog_id: &str| prog_id == "VSCode.md";
+        assert!(should_claim_default(None, installed));
+        assert!(should_claim_default(Some(""), installed));
+        assert!(should_claim_default(Some(PROG_ID), installed));
+        assert!(!should_claim_default(Some("VSCode.md"), installed));
+        // 占着的程序已经卸载，留着也打不开
+        assert!(should_claim_default(Some("Typora.md"), installed));
     }
 
     #[test]
