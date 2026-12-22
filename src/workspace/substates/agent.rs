@@ -105,7 +105,7 @@ pub(in crate::workspace) struct BlockDiff {
 }
 
 /// 整块删掉的内容显示在哪
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::workspace) enum GhostAnchor {
     Before(u64),
     After(u64),

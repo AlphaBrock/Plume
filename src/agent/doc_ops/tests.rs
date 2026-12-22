@@ -222,6 +222,33 @@ fn block_matching_keeps_every_untouched_block() {
 }
 
 #[test]
+fn block_matching_aligns_big_documents_with_scattered_edits() {
+    let blocks = |text: &str| RichDoc::from_markdown(text, None).blocks;
+    // 首尾和中间都改过，中间部分超过做最长公共子序列的上限；夹着重复的段落
+    let text = |edited: bool| -> String {
+        (0..2_600)
+            .map(|i| match i {
+                _ if edited && (i == 1_300 || i == 1_301) => String::new(),
+                _ if edited && i % 650 == 0 || i == 2_599 && edited => format!("edited {i}\n\n"),
+                _ if i % 10 == 3 => "same everywhere\n\n".to_string(),
+                _ => format!("paragraph {i}\n\n"),
+            })
+            .collect()
+    };
+    let (old, new) = (blocks(&text(false)), blocks(&text(true)));
+    let pairs = match_blocks(&old, &new);
+    // 改掉 0、650、1950、2599，删掉 1300、1301
+    assert_eq!(pairs.len(), 2_600 - 6);
+    assert!(pairs.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1));
+    assert!(pairs.iter().all(|&(o, n)| {
+        old[o].content_fingerprint_ignoring_id() == new[n].content_fingerprint_ignoring_id()
+    }));
+    // 完全不同的大文档没有锚点，当作全部改变
+    let other = (0..2_600).map(|i| format!("other {i}\n\n")).collect::<String>();
+    assert!(match_blocks(&old, &blocks(&other)).is_empty());
+}
+
+#[test]
 fn rebuild_keeps_ids_of_untouched_blocks() {
     let doc = RichDoc::from_markdown(DOC, None);
     let (l, norm) = Layout::from_doc(doc.clone());

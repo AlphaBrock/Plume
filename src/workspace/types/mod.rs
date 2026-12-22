@@ -207,6 +207,7 @@ pub(super) enum PaletteAction {
     OpenDialog,
     Save,
     SaveAs,
+    History,
     ExportHtml,
     ExportPdf,
     ExportDocx,

@@ -26,7 +26,7 @@ mod types;
 use chrome::menu;
 use ops::{block_drag, table_drag, table_ui};
 use substates::{
-    DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HomeSettingsState, LinksState,
+    DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HistoryState, HomeSettingsState, LinksState,
     MemoryLifecycleState, OverlayState, SourceModeState, ZoomState, jump_beacon_intensity,
 };
 use tabs::{DocTab, PendingClose};
@@ -700,6 +700,9 @@ pub struct MarkdownWorkspace {
     /// 命令面板焦点陷阱句柄（搭配 `gpui-kit` `FocusTrapElement` 防止 Tab 逃逸到背后控件）。
     cmd_palette_focus: FocusHandle,
     global_search_focus: FocusHandle,
+    history_focus: FocusHandle,
+    /// 版本历史浮层
+    history: HistoryState,
     /// 行内视频播放器上次同步的 (block_id, rect, visible)，帧间未变时跳过冗余 HWND 同步。
     last_video_sync: Rc<Cell<Option<VideoSyncState>>>,
 
@@ -1038,6 +1041,7 @@ impl Render for MarkdownWorkspace {
         let shortcuts_outer_w = self.shortcuts_tween.value().max(0.0);
         let command_palette_overlay = self.render_command_palette_overlay(pal, anim_outer_w, window, cx);
         let global_search_overlay = self.render_global_search_overlay(pal, anim_outer_w, window, cx);
+        let history_overlay = self.render_history_overlay(pal, window, cx);
         let app_menu_overlay = self.render_app_menu(pal, window, cx);
         let shortcuts_drawer = self
             .render_shortcuts_drawer(pal, shortcuts_outer_w, cx)
@@ -1537,6 +1541,7 @@ impl Render for MarkdownWorkspace {
             .children(agent_review_bar)
             .when_some(command_palette_overlay, |d, ov| d.child(ov))
             .when_some(global_search_overlay, |d, ov| d.child(ov))
+            .when_some(history_overlay, |d, ov| d.child(ov))
             .children(app_menu_overlay)
             // 基准模式：最后画的元素，paint 时记下这一帧的耗时
             .when(platform::bench_log::enabled(), |d| {

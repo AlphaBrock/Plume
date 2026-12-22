@@ -25,7 +25,7 @@ use crate::agent::tools::{self, Args, ToolError, block_ref};
 use crate::agent::{activity, paths};
 use gpui_kit::base::text::editor_host::Caret;
 use crate::markdown::richtext::{LeafAddr, RichDoc};
-use crate::storage::{self, fileio, sidebar};
+use crate::storage::{self, fileio, history, sidebar};
 use crate::agent::word_diff;
 use crate::workspace::substates::agent::{
     ACTIVE_FOR, AgentActivity, AgentFlash, AgentLogItem, BlockDiff, ChangeDiff, EditTrace, GhostAnchor, GhostBlock,
@@ -53,7 +53,7 @@ pub(in crate::workspace) fn remap_leaf(addr: LeafAddr, pairs: &[(usize, usize)],
 }
 
 /// 一块显示的文字；表格这类没有纯文字的块用它的 Markdown 原文
-fn block_text(doc: &RichDoc, index: usize, markdown: Option<&str>) -> String {
+pub(in crate::workspace) fn block_text(doc: &RichDoc, index: usize, markdown: Option<&str>) -> String {
     let text = doc.leaf_rendered_text(LeafAddr::Block(index));
     if !text.trim().is_empty() {
         return text;
@@ -77,12 +77,14 @@ pub(in crate::workspace) fn change_diff(old: &Layout<'_>, old_norm: &str, new: &
         let new_texts: Vec<String> = news.clone().map(|ni| new.leaf_rendered_text(LeafAddr::Block(ni))).collect();
         // 两个对齐点之间：按顺序给每个旧块找后面第一个足够像的新块配对，找不到就是整块删掉；没配上的新块是整块新加
         let mut next_new = 0usize;
+        // 两边都有上千块要配时只往后找一段，免得比较次数按平方涨
+        let reach = (1_000_000 / old_texts.len().max(1)).max(50);
         let mut inserted_new: Vec<usize> = Vec::new();
         let bags = word_diff::word_bags(old_texts.iter().chain(&new_texts));
         let (old_bags, new_bags) = bags.split_at(old_texts.len());
         for (t, old_text) in old_texts.iter().enumerate() {
             let oi = olds.start + t;
-            let found = (next_new..new_texts.len()).find_map(|k| {
+            let found = (next_new..new_texts.len().min(next_new + reach)).find_map(|k| {
                 // 连共有的词都不够多，就不用逐词对比了
                 let bound = old_bags[t].similarity_bound(&new_bags[k]);
                 if bound < 0.3 {
@@ -808,7 +810,7 @@ impl MarkdownWorkspace {
         let failed = match path.as_deref() {
             Some(p) if !was_dirty => {
                 if tabs::file_disk_stamp(p) == self.active_disk_stamp {
-                    fileio::write(p, &new_text, self.doc.file_format).err().map(|e| not_saved_note(&e))
+                    history::write_detached(p, fileio::encode(&new_text, self.doc.file_format)).err().map(|e| not_saved_note(&e))
                 } else {
                     Some(not_saved_note(&"the file was changed on disk by another program"))
                 }
@@ -854,7 +856,7 @@ impl MarkdownWorkspace {
             return Err(std::io::Error::other("the file was changed on disk by another program"));
         }
         let doc = self.tab_doc(ix);
-        fileio::write(path, &doc.to_markdown(), doc.file_format)?;
+        history::write_detached(path, fileio::encode(&doc.to_markdown(), doc.file_format))?;
         let id = self.tabs[ix].id;
         self.set_tab_disk_stamp(id, tabs::file_disk_stamp(path));
         storage::clear_recovery_for(Some(&path.to_string_lossy()));

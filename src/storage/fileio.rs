@@ -99,6 +99,7 @@ pub fn encode(text: &str, format: FileFormat) -> Vec<u8> {
     }
 }
 
+#[cfg(test)]
 pub fn write(path: &Path, text: &str, format: FileFormat) -> io::Result<()> {
     write_atomic(path, &encode(text, format))
 }

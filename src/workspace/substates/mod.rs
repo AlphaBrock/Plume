@@ -6,6 +6,7 @@ mod doc_view_cache;
 mod find;
 mod footnote_hover;
 mod global_search;
+mod history;
 mod home_settings;
 mod links;
 mod memory_lifecycle;
@@ -20,6 +21,7 @@ pub(in crate::workspace) use find::FindState;
 pub(in crate::workspace) use footnote_hover::FootnoteHoverState;
 pub(in crate::workspace) use global_search::{GlobalSearchRow, GlobalSearchState, PendingSearchJump, SearchPreview, SearchQuery};
 pub(in crate::workspace) use home_settings::HomeSettingsState;
+pub(in crate::workspace) use history::{DiffRow, HistoryDiff, HistoryState};
 pub(in crate::workspace) use links::{LinksState, WikiAutocomplete, WikiSuggestion};
 pub(in crate::workspace) use memory_lifecycle::{
     ANIMATION_DEFER_RETRY, MAX_ANIMATION_RETRIES, MemoryLifecycleState,

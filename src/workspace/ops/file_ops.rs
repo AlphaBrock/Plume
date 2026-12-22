@@ -10,7 +10,7 @@ use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::*;
 
 use crate::markdown::richtext::RichDoc;
-use crate::storage::{self, fileio};
+use crate::storage::{self, fileio, history};
 use crate::storage::sidebar::{self, FileEntry, TreeNode, scan_tree_nodes, tree_nodes_to_items};
 use crate::ui::motion;
 use crate::ui::overwrite::may_write_to;
@@ -491,7 +491,7 @@ impl MarkdownWorkspace {
                     .background_spawn({
                         let path = path.clone();
                         async move {
-                            let res = fileio::write(&path, &content, format);
+                            let res = history::write_detached(&path, fileio::encode(&content, format));
                             let stamp = res.is_ok().then(|| tabs::file_disk_stamp(&path)).flatten();
                             (res, stamp)
                         }
@@ -534,7 +534,7 @@ impl MarkdownWorkspace {
                             _ => None,
                         };
                         let content = relocated.clone().unwrap_or(content);
-                        fileio::write(&path, &content, format)?;
+                        history::write_detached(&path, fileio::encode(&content, format))?;
                         let stamp = tabs::file_disk_stamp(&path);
                         let root = current_root.or_else(|| path.parent().map(Path::to_path_buf));
                         let scanned = root.map(|r| {

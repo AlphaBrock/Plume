@@ -96,6 +96,14 @@ impl MarkdownWorkspace {
             }
             return;
         }
+        // 版本历史也是模态：按键不落到文档上
+        if self.history.open {
+            if key == "escape" {
+                self.close_history(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         // 全局搜索同样是模态：没被它处理的按键不落到文档上，只放行切到命令面板
         if self.global_search.open {
             match key {

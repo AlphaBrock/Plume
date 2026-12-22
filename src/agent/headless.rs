@@ -16,7 +16,7 @@ use super::paths;
 use super::tools::{self, Args, MAX_BLOCKS, MAX_LIST_FILES, MAX_SEARCH_LINES, ToolError, block_kind, block_ref};
 use crate::markdown::richtext::{RichBlock, RichDoc};
 use crate::search::{Matcher, SearchOptions, collect_markdown_files, search_text};
-use crate::storage::{AgentConfirmLevel, fileio};
+use crate::storage::{AgentConfirmLevel, fileio, history};
 
 /// 默认按 Markdown 全文返回的最大字节数；更大的文档不指定 `view` 时先给大纲
 const DEFAULT_MARKDOWN_LIMIT: usize = 256 * 1024;
@@ -523,7 +523,7 @@ fn store(path: &Path, original: &[u8], new: &[u8]) -> Result<bool, ToolError> {
             "The file changed on disk while Plume was editing it. Read it again and retry.",
         ));
     }
-    fileio::write_atomic(path, new).map_err(|e| io_error(&e))?;
+    history::write(path, new).map_err(|e| io_error(&e))?;
     Ok(true)
 }
 
@@ -690,6 +690,7 @@ fn rename_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
         }
         return Err(err);
     }
+    history::relocate(&from, &to);
     Ok(json!({
         "path": paths::display(&from),
         "new_path": paths::display(&to),

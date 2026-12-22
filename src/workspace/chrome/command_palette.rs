@@ -303,6 +303,16 @@ impl MarkdownWorkspace {
             ),
         ];
         let mut actions = actions;
+        // 保存过的文档才有历史
+        if self.doc.file_path.is_some() {
+            actions.push((
+                CommandItem::new()
+                    .label(locale.text("history_title"))
+                    .icon(lucide_icon("icons/rotate-ccw-clock.svg"))
+                    .keywords(["version history", "banbenlishi"]),
+                PaletteAction::History,
+            ));
+        }
         // 右侧 AI 面板：允许 AI 工具连接时才有（顶栏图标只在用到 AI 时出现，这里随时能开）
         if self.prefs.agent_enabled {
             actions.push((
@@ -578,6 +588,7 @@ impl MarkdownWorkspace {
             PaletteAction::OpenDialog => self.open_file_dialog(window, cx),
             PaletteAction::Save => self.save_file(false, false, window, cx),
             PaletteAction::SaveAs => self.save_file(true, false, window, cx),
+            PaletteAction::History => self.open_history(window, cx),
             PaletteAction::ExportHtml => self.export_html(window, cx),
             PaletteAction::ExportPdf => self.export_pdf(window, cx),
             PaletteAction::ExportDocx => self.export_docx(window, cx),

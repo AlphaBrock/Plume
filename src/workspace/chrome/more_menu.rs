@@ -115,6 +115,7 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // 统一 `…` 菜单浮层（与左侧块菜单统一：floating_panel 12px 圆角 + 34px 行高 + 进场动效）
+        let never_saved = self.doc.file_path.is_none();
         let weak_more = cx.entity().downgrade();
         let w_open = weak_more.clone();
         let more_popover = Popover::new("doc-more-popover")
@@ -1024,6 +1025,16 @@ impl MarkdownWorkspace {
                                         false,
                                     )
                                     .on_click(close_and_run(PaletteAction::SaveAs)),
+                                )
+                                .child(
+                                    plain_row(
+                                        "more-history",
+                                        "icons/rotate-ccw-clock.svg",
+                                        locale.text("history_title"),
+                                        None,
+                                        never_saved,
+                                    )
+                                    .on_click(close_and_run(PaletteAction::History)),
                                 )
                                 .child(Separator::horizontal().my(px(4.)))
                                 .child(

@@ -54,7 +54,7 @@ pub(in crate::workspace) fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
 }
 
-fn when_text(ts_ms: u64, locale: Locale) -> String {
+pub(in crate::workspace) fn when_text(ts_ms: u64, locale: Locale) -> String {
     let words = when::Words {
         just_now: locale.text("wb_just_now"),
         minutes_ago: locale.text("wb_minutes_ago"),

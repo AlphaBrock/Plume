@@ -5,6 +5,7 @@ pub(in crate::workspace) mod block_drag;
 mod export_ops;
 pub(in crate::workspace) mod file_ops;
 pub(in crate::workspace) mod global_search_ops;
+pub(in crate::workspace) mod history_ops;
 pub(in crate::workspace) mod home_ops;
 pub(in crate::workspace) mod link_ops;
 pub(in crate::workspace) mod media_ops;

@@ -9,6 +9,7 @@ pub(in crate::workspace) mod editor_menu;
 pub(in crate::workspace) mod find_panel;
 pub(in crate::workspace) mod format_bar;
 pub(in crate::workspace) mod global_search_view;
+pub(in crate::workspace) mod history_view;
 pub(in crate::workspace) mod immersive;
 pub(in crate::workspace) mod menu;
 pub(in crate::workspace) mod menu_entries;

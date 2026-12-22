@@ -7,6 +7,7 @@
 //! 所以没被修改的部分（BOM、每一处 `\r\n` 或 `\n`）原样保留，Git diff 只有改动的那几行。
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 
 use super::tools::{ToolError, block_ref};
@@ -402,51 +403,105 @@ pub(crate) fn append_splice(layout: &Layout<'_>, norm: &str, markdown: &str, aft
     Ok(Splice { range: at..at, text: format!("\n\n{md}") })
 }
 
-/// 新旧块序列按内容指纹做最长公共子序列匹配，返回 (旧序号, 新序号) 对。
-/// 先去掉公共前后缀，中间部分太大时不做 DP，视为全部改变（只影响“哪些块变了”的提示，不影响正确性）。
+/// 新旧块序列按内容指纹匹配没变的块，返回按顺序排好的 (旧序号, 新序号) 对。
 pub(crate) fn match_blocks(old: &[RichBlock], new: &[RichBlock]) -> Vec<(usize, usize)> {
-    let fo: Vec<u128> = old.iter().map(RichBlock::content_fingerprint_ignoring_id).collect();
-    let fnw: Vec<u128> = new.iter().map(RichBlock::content_fingerprint_ignoring_id).collect();
+    let prints = |blocks: &[RichBlock]| blocks.iter().map(RichBlock::content_fingerprint_ignoring_id).collect::<Vec<u128>>();
     let mut pairs = Vec::new();
-    let mut pre = 0;
-    while pre < fo.len() && pre < fnw.len() && fo[pre] == fnw[pre] {
-        pairs.push((pre, pre));
-        pre += 1;
-    }
-    let mut suf = 0;
-    while suf < fo.len() - pre && suf < fnw.len() - pre && fo[fo.len() - 1 - suf] == fnw[fnw.len() - 1 - suf] {
-        suf += 1;
-    }
-    let (a, b) = (&fo[pre..fo.len() - suf], &fnw[pre..fnw.len() - suf]);
-    if !a.is_empty() && !b.is_empty() && a.len().saturating_mul(b.len()) <= 4_000_000 {
-        let (n, m) = (a.len(), b.len());
-        let mut dp = vec![0u32; (n + 1) * (m + 1)];
-        for i in (0..n).rev() {
-            for j in (0..m).rev() {
-                dp[i * (m + 1) + j] = if a[i] == b[j] {
-                    dp[(i + 1) * (m + 1) + j + 1] + 1
-                } else {
-                    dp[(i + 1) * (m + 1) + j].max(dp[i * (m + 1) + j + 1])
-                };
-            }
-        }
-        let (mut i, mut j) = (0, 0);
-        while i < n && j < m {
-            if a[i] == b[j] {
-                pairs.push((pre + i, pre + j));
-                i += 1;
-                j += 1;
-            } else if dp[(i + 1) * (m + 1) + j] >= dp[i * (m + 1) + j + 1] {
-                i += 1;
-            } else {
-                j += 1;
-            }
-        }
-    }
-    for k in 0..suf {
-        pairs.push((fo.len() - suf + k, fnw.len() - suf + k));
-    }
+    match_prints(&prints(old), &prints(new), (0, 0), &mut pairs);
     pairs
+}
+
+/// 先去掉公共前后缀，中间部分做最长公共子序列；太大时先用两边都只出现一次的块对齐，再逐段匹配。
+/// `at` 是 `a`、`b` 在整个序列里的起点
+fn match_prints(a: &[u128], b: &[u128], at: (usize, usize), pairs: &mut Vec<(usize, usize)>) {
+    let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
+    pairs.extend((0..pre).map(|k| (at.0 + k, at.1 + k)));
+    let (mid_a, mid_b) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    let mid_at = (at.0 + pre, at.1 + pre);
+    if !mid_a.is_empty() && !mid_b.is_empty() {
+        if mid_a.len().saturating_mul(mid_b.len()) <= 4_000_000 {
+            longest_common(mid_a, mid_b, mid_at, pairs);
+        } else {
+            let (mut i, mut j) = (0, 0);
+            // 没有锚点就视为全部改变，只影响“哪些块变了”的提示，不影响正确性
+            let anchors = unique_anchors(mid_a, mid_b);
+            let end = (!anchors.is_empty()).then_some((mid_a.len(), mid_b.len()));
+            for (x, y) in anchors.into_iter().chain(end) {
+                match_prints(&mid_a[i..x], &mid_b[j..y], (mid_at.0 + i, mid_at.1 + j), pairs);
+                if x < mid_a.len() {
+                    pairs.push((mid_at.0 + x, mid_at.1 + y));
+                }
+                (i, j) = (x + 1, y + 1);
+            }
+        }
+    }
+    pairs.extend((0..suf).map(|k| (at.0 + a.len() - suf + k, at.1 + b.len() - suf + k)));
+}
+
+fn longest_common(a: &[u128], b: &[u128], at: (usize, usize), pairs: &mut Vec<(usize, usize)>) {
+    let (n, m) = (a.len(), b.len());
+    let mut dp = vec![0u32; (n + 1) * (m + 1)];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * (m + 1) + j] = if a[i] == b[j] {
+                dp[(i + 1) * (m + 1) + j + 1] + 1
+            } else {
+                dp[(i + 1) * (m + 1) + j].max(dp[i * (m + 1) + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            pairs.push((at.0 + i, at.1 + j));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * (m + 1) + j] >= dp[i * (m + 1) + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+}
+
+/// 两边都恰好出现一次的块里，前后顺序一致的最长一串
+fn unique_anchors(a: &[u128], b: &[u128]) -> Vec<(usize, usize)> {
+    let once = |s: &[u128]| {
+        let mut seen: HashMap<u128, Option<usize>> = HashMap::with_capacity(s.len());
+        for (i, p) in s.iter().enumerate() {
+            seen.entry(*p).and_modify(|at| *at = None).or_insert(Some(i));
+        }
+        seen
+    };
+    let (in_a, in_b) = (once(a), once(b));
+    let both = a.iter().enumerate().filter_map(|(i, p)| {
+        in_a.get(p).copied().flatten()?;
+        Some((i, in_b.get(p).copied().flatten()?))
+    });
+    let both: Vec<(usize, usize)> = both.collect();
+    // 最长递增子序列：`tails[k]` 是长度 k+1 的递增串里结尾最小的那个
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev = vec![usize::MAX; both.len()];
+    for (ix, &(_, j)) in both.iter().enumerate() {
+        let k = tails.partition_point(|&t| both[t].1 < j);
+        if k > 0 {
+            prev[ix] = tails[k - 1];
+        }
+        if k == tails.len() {
+            tails.push(ix);
+        } else {
+            tails[k] = ix;
+        }
+    }
+    let mut out = Vec::with_capacity(tails.len());
+    let mut ix = tails.last().copied().unwrap_or(usize::MAX);
+    while ix != usize::MAX {
+        out.push(both[ix]);
+        ix = prev[ix];
+    }
+    out.reverse();
+    out
 }
 
 /// 在内存文档上应用拼接：重新解析新文本，按内容匹配沿用未变块的 ID。返回新文档、新文本和匹配对。

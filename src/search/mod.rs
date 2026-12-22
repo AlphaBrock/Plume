@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use regex::{Regex, RegexBuilder};
 
-use crate::storage::fileio;
+use crate::storage::{fileio, history};
 use crate::storage::sidebar::{is_ignored_entry_name, is_markdown_file, same_path};
 
 /// 单个文件超过这个大小就不搜（几十 MB 的日志改成 .md 之类）
@@ -401,7 +401,7 @@ pub fn edit_file(path: &Path, edit: impl FnOnce(&str) -> (String, usize)) -> io:
         let mut bytes = Vec::with_capacity(bom.len() + replaced.len());
         bytes.extend_from_slice(&fileio::encode_text(bom, encoding));
         bytes.extend_from_slice(&fileio::encode_text(&replaced, encoding));
-        fileio::write_atomic(path, &bytes)?;
+        history::write(path, &bytes)?;
     }
     Ok(count)
 }

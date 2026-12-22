@@ -3,6 +3,7 @@
 
 pub mod fileio;
 pub mod fs_watch;
+pub mod history;
 pub mod home;
 pub mod media_library;
 pub mod prefs;
