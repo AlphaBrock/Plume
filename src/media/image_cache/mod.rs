@@ -813,21 +813,26 @@ pub fn is_remote_uri(uri: &str) -> bool {
     uri.starts_with("http://") || uri.starts_with("https://")
 }
 
-/// 拦截 UNC 网络路径（`\\server\share`、`//server/share`）、Windows 设备/扩展路径（`\\?\`、`\\.\`）
-/// 以及指向远端主机的 `file://<host>/...`，避免渲染 Markdown 图片/音视频时触发零点击 SMB/NTLM 外连。
+/// 不分大小写去掉 ASCII 前缀。按字节下标直接切（`s[..7]`）会在中文路径上切到字符中间而 panic
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+}
+
+/// 拦截 UNC 网络路径（`\\server\share`、`//server/share`，两种斜杠混写也算）、Windows 设备/扩展路径
+/// （`\\?\`、`\\.\`）以及指向远端主机的 `file://<host>/...`，避免渲染 Markdown 图片/音视频时触发零点击 SMB/NTLM 外连。
+/// 只检查文档里写的地址：文档自己就在网络共享上时，拼好的完整路径当然以 `\\` 开头，不能拿来检查。
 fn is_blocked_local_image_ref(clean: &str) -> bool {
     let trimmed = clean.trim();
-    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+    if trimmed.starts_with(['/', '\\']) && trimmed[1..].starts_with(['/', '\\']) {
         return true;
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        let after = &trimmed[7..];
+    if let Some(after) = strip_ascii_prefix(trimmed, "file://") {
         if let Some(rest) = after.strip_prefix('/') {
             // `file:///...`：剥离一个 `/` 后若仍是 UNC/设备路径（如 `file://///host/share` 或 `file:///\\host\share`）同样拦截
             return rest.starts_with('/') || rest.starts_with('\\');
         }
-        if after.len() >= 10 && after[..10].eq_ignore_ascii_case("localhost/") {
-            let rest = &after[10..];
+        if let Some(rest) = strip_ascii_prefix(after, "localhost/") {
             return rest.starts_with('/') || rest.starts_with('\\');
         }
         // 兼容历史写法 `file://C:/...` 或 `file://C:\...`（盘符紧跟冒号与分隔符）
@@ -859,15 +864,9 @@ pub fn resolve_local_image_path(raw_uri: &str, base_dir: Option<&Path>) -> Optio
         if is_blocked_local_image_ref(clean) {
             return None;
         }
-        let stripped_file = if clean.len() >= 8 && clean[..8].eq_ignore_ascii_case("file:///") {
-            Some(&clean[8..])
-        } else if clean.len() >= 17 && clean[..17].eq_ignore_ascii_case("file://localhost/") {
-            Some(&clean[17..])
-        } else if clean.len() >= 7 && clean[..7].eq_ignore_ascii_case("file://") {
-            Some(&clean[7..])
-        } else {
-            None
-        };
+        let stripped_file = strip_ascii_prefix(clean, "file:///")
+            .or_else(|| strip_ascii_prefix(clean, "file://localhost/"))
+            .or_else(|| strip_ascii_prefix(clean, "file://"));
 
         if let Some(file_part) = stripped_file {
             if is_blocked_local_image_ref(file_part) {
@@ -896,12 +895,12 @@ pub fn resolve_local_image_path(raw_uri: &str, base_dir: Option<&Path>) -> Optio
 
         if let Some(dir) = base_dir {
             let joined = dir.join(clean);
-            if !is_blocked_local_image_ref(&joined.to_string_lossy()) && joined.is_file() {
+            if joined.is_file() {
                 return Some(joined);
             }
             let native = clean.replace('/', std::path::MAIN_SEPARATOR_STR);
             let joined_native = dir.join(native);
-            if !is_blocked_local_image_ref(&joined_native.to_string_lossy()) && joined_native.is_file() {
+            if joined_native.is_file() {
                 return Some(joined_native);
             }
         }
@@ -1098,6 +1097,9 @@ mod unc_security_tests {
             "FILE://10.0.0.1/share/pic.png",
             "file://///attacker/share/pic.png",
             r"file:///\\attacker\share\pic.png",
+            r"/\attacker/share/pic.png",
+            r"\/attacker/share/pic.png",
+            r"file:////\attacker/share/pic.png",
         ] {
             assert!(
                 is_blocked_local_image_ref(&percent_decode_utf8(bad)),
@@ -1112,5 +1114,43 @@ mod unc_security_tests {
         assert!(!is_blocked_local_image_ref("file://C:/notes/a.png"));
         assert!(!is_blocked_local_image_ref("file://localhost/C:/notes/a.png"));
         assert!(!is_blocked_local_image_ref("assets/a.png"));
+    }
+
+    /// 前缀长度（7、8、10、17 字节）正好落在汉字中间时不能 panic，而且要找得到图
+    #[test]
+    fn chinese_names_and_folders_resolve() {
+        let root = std::env::temp_dir().join(format!("plume-cjk-img-{}", std::process::id()));
+        for folder in ["笔记", "a笔记", "ab笔记"] {
+            let dir = root.join(folder);
+            std::fs::create_dir_all(dir.join("images")).unwrap();
+            for name in ["a.png", "图片一二.png", "架构图.png", "视频一二.mp4", "images/图.png", "images/架构图.png", "屏幕截图 2026.png"] {
+                std::fs::write(dir.join(name), b"x").unwrap();
+                assert_eq!(resolve_local_image_path(name, Some(&dir)), Some(dir.join(name)), "{name}");
+                let uri = format!("FILE:///{}", dir.join(name).to_string_lossy().replace('\\', "/"));
+                assert!(resolve_local_image_path(&uri, None).is_some_and(|p| p.is_file()), "{uri}");
+            }
+        }
+        // 每种前缀在每个字节位置都碰上汉字
+        for pad in 0..20 {
+            for lead in ["", "file://", "file:///", "file://localhost/"] {
+                let uri = format!("{lead}{}图片.png", "a".repeat(pad));
+                assert_eq!(resolve_local_image_path(&uri, Some(Path::new(r"D:\笔记\项目"))), None, "{uri}");
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 文档在网络共享上：旁边的图片要能显示，文档里直接写的网络地址照样拦
+    #[cfg(windows)]
+    #[test]
+    fn documents_on_a_network_share_find_their_own_images() {
+        let dir = std::env::temp_dir().join(format!("plume-unc-img-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        std::fs::write(dir.join("images/图.png"), b"x").unwrap();
+        // `\\?\` 开头的本机路径和网络共享一样以两个反斜杠开头，不需要真的共享
+        let shared = PathBuf::from(format!(r"\\?\{}", dir.display()));
+        assert!(resolve_local_image_path("images/图.png", Some(&shared)).is_some());
+        assert_eq!(resolve_local_image_path(r"\\attacker\share\pic.png", Some(&shared)), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
