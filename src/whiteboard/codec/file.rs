@@ -7,13 +7,14 @@
 //! - 评论在文件里是一个实心的小圆，内容和日期都在 customData 里。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
 use crate::whiteboard::core::elbow;
 use crate::whiteboard::core::layout::{self, Measure};
 use crate::whiteboard::core::model::{
-    ArrowKind, Bind, COMMENT_COLOR, Color, Element, FillStyle, Font, Head, Kind, Picture, Reply, STICKY_COLOR, StrokeStyle, Style, Vec2, vec2,
+    ArrowKind, Bind, COMMENT_COLOR, Color, Element, FillStyle, Font, Head, Kept, Kind, Picture, Reply, STICKY_COLOR, StrokeStyle, Style, Vec2, vec2,
 };
 use crate::whiteboard::render::picture;
 use crate::whiteboard::core::route;
@@ -48,8 +49,6 @@ pub struct SceneExtras {
     pub passthrough: Vec<Value>,
     pub passthrough_files: Map<String, Value>,
     pub app_state: Option<Value>,
-    /// 认识的元素身上、Plume 不用但 Excalidraw 要用的属性（链接、锁定、裁剪等），按元素 id 记
-    pub kept: HashMap<String, Map<String, Value>>,
 }
 
 /// Plume 不支持、只负责原样带回去的元素属性
@@ -63,6 +62,18 @@ fn kept_fields(item: &Map<String, Value>) -> Map<String, Value> {
         .filter_map(|name| Some((name.to_string(), item.get(*name)?.clone())))
         .filter(|(_, value)| !value.is_null() && *value != json!(false))
         .collect();
+    // 和我们自己会写的一样的不用记
+    let bound = item.get("containerId").is_some_and(|id| !id.is_null());
+    let (align, vertical) = if bound { ("center", "middle") } else { ("left", "top") };
+    for (name, usual) in [("scale", json!([1, 1])), ("textAlign", json!(align)), ("verticalAlign", json!(vertical))] {
+        if kept.get(name) == Some(&usual) {
+            kept.remove(name);
+        }
+    }
+    if kept.get("simulatePressure") == Some(&json!(true)) && kept.get("pressures").is_none_or(|pressures| *pressures == json!([])) {
+        kept.remove("simulatePressure");
+        kept.remove("pressures");
+    }
     if let Some(custom) = item.get("customData").and_then(Value::as_object) {
         let ours = [STICKY_MARK, STICKY_TEXT_COLOR, COMMENT_MARK, COMMENT_TEXT, COMMENT_REPLIES, COMMENT_RESOLVED, DATE, FRAME_FILL_MARK];
         let marked = [STICKY_MARK, COMMENT_MARK, FRAME_FILL_MARK].iter().any(|mark| custom.contains_key(*mark));
@@ -397,9 +408,22 @@ fn element_values(element: &Element, bound: &[&str], measure: Measure, values: &
         }
         _ => {}
     }
+    let kept = element.kept.as_deref();
+    if let Some(kept) = kept {
+        restore_kept(fields, &kept.own);
+    }
+    let room = label_room(fields);
     values.push(value);
     if labelled {
-        values.push(label_value(element, measure));
+        let mut label = label_value(element, measure);
+        if let Some(kept) = kept.filter(|kept| !kept.label.is_empty()) {
+            let fields = label.as_object_mut().expect("json! built an object");
+            restore_kept(fields, &kept.label);
+            if let Some(room) = room {
+                align_label(fields, room);
+            }
+        }
+        values.push(label);
     }
 }
 
@@ -577,7 +601,16 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
                 .collect();
         }
         // 找不到内容的图片没有东西可画
-        Kind::Image => element.picture = Some(files.get(text(fields, "fileId")?)?.clone()),
+        Kind::Image => {
+            let picture = files.get(text(fields, "fileId")?)?.clone();
+            let cropped = fields.get("crop").is_some_and(|crop| !crop.is_null());
+            if let Some((width, height)) = picture::upright_box(&picture, (element.width, element.height)).filter(|_| !cropped) {
+                let center = element.center();
+                (element.x, element.y) = (center.x - width / 2., center.y - height / 2.);
+                (element.width, element.height) = (width, height);
+            }
+            element.picture = Some(picture);
+        }
         _ => {}
     }
     if matches!(kind, Kind::Sticky | Kind::Comment) {
@@ -634,25 +667,6 @@ fn document(kind: &str, elements: &[Element], measure: Measure) -> Value {
 fn build_file_value(elements: &[Element], extras: &SceneExtras, measure: Measure) -> Value {
     let mut value = document(FILE_TYPE, elements, measure);
     let fields = value.as_object_mut().expect("document is an object");
-    if !extras.kept.is_empty()
-        && let Some(items) = fields.get_mut("elements").and_then(Value::as_array_mut)
-    {
-        // 形状里的字紧跟在形状后面
-        let mut shape: Option<(String, [f64; 4])> = None;
-        for item in items.iter_mut().filter_map(Value::as_object_mut) {
-            let kept = item.get("id").and_then(Value::as_str).and_then(|id| extras.kept.get(id));
-            if let Some(kept) = kept {
-                restore_kept(item, kept);
-            }
-            match (item.get("containerId").and_then(Value::as_str), &shape) {
-                (Some(container), Some((id, room))) if kept.is_some() && container == id => align_label(item, *room),
-                _ => {
-                    let id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                    shape = label_room(item).map(|room| (id, room));
-                }
-            }
-        }
-    }
     if !extras.passthrough.is_empty()
         && let Some(arr) = fields.get_mut("elements").and_then(Value::as_array_mut)
     {
@@ -713,15 +727,14 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
     let mut parsed: Vec<Parsed> = Vec::new();
     let mut passthrough: Vec<Value> = Vec::new();
     let mut passthrough_files: Map<String, Value> = Map::new();
-    let mut kept: HashMap<String, Map<String, Value>> = HashMap::new();
     for item in items {
         if item.get("isDeleted").and_then(Value::as_bool) == Some(true) {
             continue;
         }
-        if let Some(p) = element_from(item, &files) {
-            let fields = item.as_object().map(kept_fields).unwrap_or_default();
-            if !fields.is_empty() {
-                kept.insert(p.element.id.clone(), fields);
+        if let Some(mut p) = element_from(item, &files) {
+            let own = item.as_object().map(kept_fields).unwrap_or_default();
+            if !own.is_empty() {
+                p.element.kept = Some(Arc::new(Kept { own, ..Kept::default() }));
             }
             parsed.push(p);
         } else if let Some(obj) = item.as_object() {
@@ -745,20 +758,19 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
         .filter(|(_, item)| item.element.kind == Kind::Text)
         .filter_map(|(index, item)| Some((index, item.container.clone()?)))
         .collect();
-    let label_ids: HashMap<usize, String> = labels.iter().map(|(index, _)| (*index, parsed[*index].element.id.clone())).collect();
     let mut absorbed = Vec::new();
     for (index, container) in labels {
         let (content, font_size) = (parsed[index].element.text.clone(), parsed[index].element.style.font_size);
         let font = parsed[index].element.style.font;
         let color = parsed[index].element.style.stroke;
         let label_at = parsed[index].label_at;
+        let kept = parsed[index].element.kept.clone();
         let target = parsed
             .iter_mut()
             .find(|item| item.element.id == container && (item.element.kind.is_container() || item.element.kind.is_linear()));
         if let Some(target) = target {
-            // 文字存回去时换成我们的 id，留着的属性跟着换
-            if let Some(fields) = kept.remove(&label_ids[&index]) {
-                kept.insert(label_id(&target.element), fields);
+            if let Some(kept) = kept {
+                Arc::make_mut(target.element.kept.get_or_insert_default()).label = kept.own.clone();
             }
             target.element.text = content;
             target.element.style.font_size = font_size;
@@ -811,7 +823,6 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
             passthrough,
             passthrough_files,
             app_state,
-            kept,
         },
     })
 }
@@ -918,6 +929,29 @@ mod tests {
         let saved: Value = serde_json::from_str(&save_with_extras(&elements, &loaded.extras, measure)).unwrap();
         assert_eq!(saved["elements"][5]["pressures"], json!([]));
         assert_eq!(saved["elements"][5]["simulatePressure"], json!(true));
+    }
+
+    #[test]
+    fn copies_carry_links_and_label_alignment() {
+        let mut value: Value = serde_json::from_str(&save(&diagram(), measure)).unwrap();
+        for item in value["elements"].as_array_mut().unwrap() {
+            match item["id"].as_str().unwrap() {
+                "Rectangle-40-40" => item["link"] = json!("https://example.com"),
+                "Rectangle-40-40-label" => item["textAlign"] = json!("left"),
+                _ => {}
+            }
+        }
+        let loaded = load(&value.to_string()).unwrap();
+        let pasted = from_clipboard(&to_clipboard(&loaded.elements, measure)).unwrap();
+        assert_eq!(pasted, loaded.elements);
+
+        let mut editor = crate::whiteboard::interaction::editor::Editor::new(measure, 1);
+        editor.restore(loaded.elements);
+        editor.select_all();
+        editor.duplicate_selected();
+        let saved: Value = serde_json::from_str(&save(&editor.elements, measure)).unwrap();
+        let count = |name: &str, wanted: &str| saved["elements"].as_array().unwrap().iter().filter(|item| item[name] == wanted).count();
+        assert_eq!((count("link", "https://example.com"), count("textAlign", "left")), (2, 2));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! 白板会话输入处理：鼠标、滚轮、捏合、触控手势、激光笔、键盘快捷键、剪贴板、拖放与导入导出。
 
 use std::path::Path;
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AppContext as _, ClipboardEntry, ClipboardItem, Context, DispatchPhase, Entity, ExternalPaths, KeyDownEvent,
@@ -451,18 +452,36 @@ impl WhiteboardSession {
     /// 读文件、解码图片、排 Mermaid 都可能要好一会儿，放到后台做，读好了按原来的顺序加到画布上。
     fn import_in_background(&mut self, cx: &mut Context<Self>, read: impl FnOnce(Style) -> Vec<Imported> + Send + 'static) {
         let style = self.editor.style;
-        self.importing += 1;
+        let import = Arc::new(Import::default());
+        self.importing.push(import.clone());
         cx.spawn(async move |this, cx| {
-            let imported = cx.background_spawn(async move { read(style) }).await;
+            let reading = import.clone();
+            cx.background_spawn(async move { reading.finish(read(style)) }).await;
             let _ = this.update(cx, |this, cx| {
-                this.importing -= 1;
-                for item in imported {
-                    this.add_imported(item, cx);
-                }
-                this.after(cx);
+                // 会话收尾时已经等到并加上的，这里就没有了
+                let Some(at) = this.importing.iter().position(|waiting| Arc::ptr_eq(waiting, &import)) else {
+                    return;
+                };
+                this.importing.remove(at);
+                this.add_batch(import.wait(Duration::ZERO), cx);
             });
         })
         .detach();
+    }
+
+    fn add_batch(&mut self, batch: Vec<Imported>, cx: &mut Context<Self>) {
+        for item in batch {
+            self.add_imported(item, cx);
+        }
+        self.after(cx);
+    }
+
+    /// 切标签、关窗时内容要马上写回文档：刚贴的图、刚拖进来的文件还没读完就等一等，不能丢下。
+    pub(super) fn settle_imports(&mut self, cx: &mut Context<Self>) {
+        let deadline = Instant::now() + IMPORT_PATIENCE;
+        for import in std::mem::take(&mut self.importing) {
+            self.add_batch(import.wait(deadline.saturating_duration_since(Instant::now())), cx);
+        }
     }
 
     fn add_imported(&mut self, imported: Imported, cx: &mut Context<Self>) {
@@ -655,6 +674,33 @@ impl WhiteboardSession {
 
 }
 
+/// 收尾时最多等这么久：一张图不到一秒，等更久的多半是网络盘没有响应
+const IMPORT_PATIENCE: Duration = Duration::from_secs(10);
+
+/// 后台读的一批东西，读完放在这里等着加到画布上。
+#[derive(Default)]
+pub(super) struct Import {
+    read: Mutex<Option<Vec<Imported>>>,
+    ready: Condvar,
+}
+
+impl Import {
+    fn finish(&self, batch: Vec<Imported>) {
+        *self.read.lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
+        self.ready.notify_all();
+    }
+
+    /// 最多等 `patience`，等不到时是空的。
+    fn wait(&self, patience: Duration) -> Vec<Imported> {
+        let read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut read, _) = self
+            .ready
+            .wait_timeout_while(read, patience, |read| read.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        read.take().unwrap_or_default()
+    }
+}
+
 /// 从文件或剪贴板读进来、准备加到画布上的东西。
 enum Imported {
     /// 白板文件（.excalidraw、.excalidraw.svg）
@@ -741,6 +787,20 @@ fn edit_text_key(editor: &mut Editor, key: &str, ctrl: bool, shift: bool) -> boo
 mod tests {
     use super::*;
     use crate::whiteboard::interaction::editor::Modifiers;
+
+    #[test]
+    fn unfinished_imports_are_waited_for_and_added_once() {
+        let import = Arc::new(Import::default());
+        assert!(import.wait(Duration::ZERO).is_empty());
+        let reading = import.clone();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            reading.finish(vec![Imported::BadPicture]);
+        });
+        assert_eq!(import.wait(IMPORT_PATIENCE).len(), 1);
+        assert!(import.wait(Duration::ZERO).is_empty());
+        reader.join().unwrap();
+    }
 
     #[test]
     fn typing_keys_are_left_to_the_input_method() {

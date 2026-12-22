@@ -251,8 +251,8 @@ pub struct WhiteboardSession {
     default_dir: PathBuf,
     /// 从画布上按下、还没松开的鼠标键
     pressed: Option<MouseButton>,
-    /// 还在后台读、没加到画布上的东西有几批
-    importing: usize,
+    /// 还在后台读、没加到画布上的东西，一批一个
+    importing: Vec<Arc<input::Import>>,
     /// 要求完成并保存时还有东西没读完：等它们加上来再收尾
     finish_when_imported: Option<bool>,
     on_request_close: Option<RequestCloseCallback>,
@@ -401,7 +401,7 @@ impl WhiteboardSession {
             mermaid_input,
             default_dir,
             pressed: None,
-            importing: 0,
+            importing: Vec::new(),
             finish_when_imported: None,
             on_request_close: Some(on_request_close),
             _subscriptions: subs,
@@ -536,6 +536,9 @@ impl WhiteboardSession {
         }
         // 切标签、关窗也走这里：写了一半的评论或回复先发出去
         self.settle_comments(cx);
+        if !self.discarded {
+            self.settle_imports(cx);
+        }
         self.outcome_taken = true;
         self.on_request_close = None;
         self.editor.commit_text();
@@ -559,7 +562,7 @@ impl WhiteboardSession {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.importing > 0 && !self.discarded {
+        if !self.importing.is_empty() && !self.discarded {
             // 刚贴的图、刚拖进来的文件还在后台读：读完加上画布再收尾，不能丢下
             self.finish_when_imported = Some(open_font_settings);
             return;
@@ -1194,7 +1197,7 @@ impl Render for WhiteboardSession {
 
         platform::set_tool_cursor(window, self.tool_cursor());
         self.step_glide(window);
-        if self.importing == 0
+        if self.importing.is_empty()
             && let Some(open_font_settings) = self.finish_when_imported.take()
         {
             self.finish_session(open_font_settings, window, cx);

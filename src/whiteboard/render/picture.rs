@@ -6,6 +6,8 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use image::codecs::jpeg::JpegEncoder;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder};
 use resvg::usvg;
 use tiny_skia::{Pixmap, Transform};
 
@@ -22,7 +24,7 @@ const EMBED_MAX_EDGE: u32 = 1600;
 const EMBED_JPEG_QUALITY: u8 = 85;
 
 /// 把一个图片文件的内容变成画布上能用的图片，连同它本来的宽高。认 PNG、JPEG、WebP 和 SVG。
-/// 位图超过 1600px 时等比缩放（保留透明通道为 PNG，不透明按更小格式编码），并按内容 SHA-256 哈希去重。
+/// 照片按拍摄方向转正，位图超过 1600px 时等比缩放（保留透明通道为 PNG，不透明按更小格式编码），并按内容 SHA-256 哈希去重。
 pub fn from_bytes(data: Vec<u8>) -> Option<(Picture, (f32, f32))> {
     if data.is_empty() || data.len() > MAX_BYTES {
         return None;
@@ -47,6 +49,42 @@ pub fn from_bytes(data: Vec<u8>) -> Option<(Picture, (f32, f32))> {
     Some((picture, size))
 }
 
+/// 手机竖着拍的照片像素往往是横着存的，另记一个方向。
+fn decoder(data: &[u8]) -> Option<(impl ImageDecoder + '_, Orientation)> {
+    let mut decoder = image::ImageReader::new(Cursor::new(data)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    Some((decoder, orientation))
+}
+
+fn decode_upright(data: &[u8]) -> Option<DynamicImage> {
+    let (decoder, orientation) = decoder(data)?;
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    Some(image)
+}
+
+fn lies_sideways(orientation: Orientation) -> bool {
+    use Orientation::{Rotate90, Rotate90FlipH, Rotate270, Rotate270FlipH};
+    matches!(orientation, Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH)
+}
+
+/// 以前插入的竖拍照片，外框是按没转正的宽高算的，直接转正会被压扁：这样的把宽高对调。
+/// 返回 None 时外框不用改。
+pub fn upright_box(picture: &Picture, (width, height): (f32, f32)) -> Option<(f32, f32)> {
+    /// 方向写在 JPEG 开头的 64KB 里，没有就不必解析
+    const EXIF_REACH: usize = 64 * 1024;
+    let head = &picture.data[..picture.data.len().min(EXIF_REACH)];
+    if !head.starts_with(&[0xff, 0xd8]) || !head.windows(6).any(|window| window == b"Exif\0\0") {
+        return None;
+    }
+    let (decoder, orientation) = decoder(&picture.data)?;
+    let (stored_width, stored_height) = decoder.dimensions();
+    let near = |a: f32, b: f32| (a / b - 1.).abs() < 0.02;
+    let stored = stored_width as f32 / stored_height as f32;
+    let old = lies_sideways(orientation) && !near(stored, 1.) && height > 0. && near(width / height, stored);
+    old.then_some((height, width))
+}
+
 fn maybe_shrink_raster(data: Vec<u8>) -> Vec<u8> {
     let is_raster = data.starts_with(b"\x89PNG")
         || data.starts_with(&[0xff, 0xd8])
@@ -54,19 +92,17 @@ fn maybe_shrink_raster(data: Vec<u8>) -> Vec<u8> {
     if !is_raster {
         return data;
     }
-    let Ok(reader) = image::ImageReader::new(Cursor::new(data.as_slice())).with_guessed_format() else {
+    let Some(((w, h), orientation)) = decoder(&data).map(|(decoder, orientation)| (decoder.dimensions(), orientation)) else {
         return data;
     };
-    let Ok((w, h)) = reader.into_dimensions() else {
-        return data;
-    };
-    if w.max(h) <= EMBED_MAX_EDGE {
+    let fits = w.max(h) <= EMBED_MAX_EDGE;
+    if fits && orientation == Orientation::NoTransforms {
         return data;
     }
-    let Ok(img) = image::load_from_memory(&data) else {
+    let Some(img) = decode_upright(&data) else {
         return data;
     };
-    let resized = img.resize(EMBED_MAX_EDGE, EMBED_MAX_EDGE, image::imageops::FilterType::Triangle);
+    let resized = if fits { img } else { img.resize(EMBED_MAX_EDGE, EMBED_MAX_EDGE, image::imageops::FilterType::Triangle) };
     let has_transparency = resized.color().has_alpha()
         && resized.to_rgba8().pixels().any(|p| p[3] < 255);
     if has_transparency {
@@ -164,7 +200,7 @@ pub fn rasterize(picture: &Picture, width: u32, height: u32) -> Option<Pixmap> {
     if is_vector(picture) {
         return render_svg(&picture.data, width, height);
     }
-    let decoded = image::load_from_memory(&picture.data).ok()?.into_rgba8();
+    let decoded = decode_upright(&picture.data)?.into_rgba8();
     let mut pixmap = Pixmap::new(decoded.width().max(1), decoded.height().max(1))?;
     for (target, source) in pixmap
         .data_mut()
@@ -180,15 +216,14 @@ pub fn rasterize(picture: &Picture, width: u32, height: u32) -> Option<Pixmap> {
     Some(pixmap)
 }
 
-/// 位图本来的像素大小，矢量图是它声明的大小。
+/// 位图转正后的像素大小，矢量图是它声明的大小。
 pub fn natural_size(picture: &Picture) -> Option<(f32, f32)> {
     if is_vector(picture) {
         return svg_size(&picture.data);
     }
-    let reader = image::ImageReader::new(Cursor::new(picture.data.as_slice()))
-        .with_guessed_format()
-        .ok()?;
-    let (width, height) = reader.into_dimensions().ok()?;
+    let (decoder, orientation) = decoder(&picture.data)?;
+    let (width, height) = decoder.dimensions();
+    let (width, height) = if lies_sideways(orientation) { (height, width) } else { (width, height) };
     Some((width as f32, height as f32))
 }
 
@@ -246,6 +281,39 @@ pub fn from_data_url(id: &str, url: &str) -> Option<Picture> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 横着存 60×40、左半红右半蓝，标着要顺时针转 90 度的 JPEG
+    fn sideways_photo() -> Vec<u8> {
+        let pixels = image::RgbImage::from_fn(60, 40, |x, _| image::Rgb(if x < 30 { [250, 0, 0] } else { [0, 0, 250] }));
+        let mut jpg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpg, 95).encode_image(&pixels).unwrap();
+        // APP1：TIFF 头加一条方向为 6 的记录
+        let exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let mut marked = vec![0xff, 0xd8, 0xff, 0xe1];
+        marked.extend((exif.len() as u16 + 2).to_be_bytes());
+        marked.extend(exif);
+        marked.extend(&jpg[2..]);
+        marked
+    }
+
+    #[test]
+    fn photos_are_turned_upright_when_inserted_and_when_drawn() {
+        let upright = |pixmap: &Pixmap| {
+            assert_eq!((pixmap.width(), pixmap.height()), (40, 60));
+            let (top, bottom) = (pixmap.pixel(20, 5).unwrap(), pixmap.pixel(20, 55).unwrap());
+            assert!(top.red() > 200 && top.blue() < 60 && bottom.blue() > 200 && bottom.red() < 60);
+        };
+        let (inserted, size) = from_bytes(sideways_photo()).unwrap();
+        assert_eq!(size, (40., 60.));
+        upright(&rasterize(&inserted, 0, 0).unwrap());
+        // 已经存在文件里、还带着方向的
+        let stored = Picture { id: "a".into(), mime: "image/jpeg".into(), data: Arc::new(sideways_photo()) };
+        upright(&rasterize(&stored, 0, 0).unwrap());
+        assert_eq!(natural_size(&stored), Some((40., 60.)));
+        assert_eq!(upright_box(&stored, (120., 80.)), Some((80., 120.)));
+        assert_eq!(upright_box(&stored, (80., 120.)), None);
+        assert_eq!(upright_box(&inserted, (120., 80.)), None);
+    }
 
     #[test]
     fn oversized_transparent_png_resizes_to_1600_preserving_png_and_deduplicates() {

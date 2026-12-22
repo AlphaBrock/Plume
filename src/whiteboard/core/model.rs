@@ -6,6 +6,8 @@ use std::hash::{Hash, Hasher};
 use std::ops::{Add, Mul, Sub};
 use std::sync::Arc;
 
+use serde_json::{Map, Value};
+
 /// 圆角半径占短边的比例和上限
 const ROUND_RATIO: f32 = 0.25;
 const ROUND_LIMIT: f32 = 32.;
@@ -425,6 +427,14 @@ pub struct Reply {
     pub date: String,
 }
 
+/// Plume 不用、但 Excalidraw 要用的属性（链接、锁定、裁剪等），原样带着，保存和复制时一起写出去
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Kept {
+    pub own: Map<String, Value>,
+    /// 形状里、连线上的文字在文件里是单独的元素，它的属性记在这里
+    pub label: Map<String, Value>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Element {
     pub id: String,
@@ -464,6 +474,7 @@ pub struct Element {
     pub replies: Vec<Reply>,
     /// 评论已经处理完了。处理完的评论平时不显示
     pub resolved: bool,
+    pub kept: Option<Arc<Kept>>,
 }
 
 impl Element {
@@ -498,6 +509,7 @@ impl Element {
             date: String::new(),
             replies: Vec::new(),
             resolved: false,
+            kept: None,
         }
     }
 
