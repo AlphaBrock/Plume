@@ -120,6 +120,7 @@ fn tools_list_describes_every_tool() {
         let hint = t["annotations"]["readOnlyHint"] == true;
         assert!(hint || !crate::agent::tools::is_read_only(name), "{name}");
     }
+    assert!(crate::agent::tools::is_read_only(crate::agent::pipe::STATUS_TOOL));
     assert_eq!(tool("edit_doc")["annotations"]["readOnlyHint"], false);
     assert_eq!(tool("delete_doc")["annotations"]["destructiveHint"], true);
     assert_eq!(tool("create_doc")["annotations"]["destructiveHint"], false);

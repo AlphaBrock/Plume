@@ -115,9 +115,10 @@ pub(crate) fn is_write(name: &str) -> bool {
     )
 }
 
-/// 只读的工具：不改文档，用户还在考虑要不要允许别的操作时也可以先执行
+/// 只读的工具：不改文档，用户还在考虑要不要允许别的操作时也可以先执行。
+/// 桥接进程每次调用前先问一遍窗口状态，这一问被挡住的话，后面的只读调用也发不出来
 pub(crate) fn is_read_only(name: &str) -> bool {
-    matches!(name, "get_context" | "list_files" | "search" | "read_doc")
+    matches!(name, super::pipe::STATUS_TOOL | "get_context" | "list_files" | "search" | "read_doc")
 }
 
 fn tool(name: &str, title: &str, description: &str, input: Value, read_only: bool, destructive: bool) -> Value {
