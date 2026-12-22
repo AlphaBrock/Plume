@@ -514,8 +514,24 @@ pub fn spring_animation(params: SpringParams) -> Animation {
 
 #[derive(Clone, Copy)]
 struct SpringSlideState {
+    epoch: Option<u64>,
+    dir: PopoverDirection,
     accum_secs: f32,
     last_tick: Instant,
+}
+
+/// 换到第 `epoch` 份内容时动画从哪接着走，返回滑入方向和已经走过的时间。
+/// 上一次还没走完就沿原来的曲线走完，只换内容：连点切换时不会反复变暗、跳回起点；走完了才从头播
+fn slide_from(
+    prev: Option<(Option<u64>, PopoverDirection, f32)>,
+    epoch: Option<u64>,
+    dir: PopoverDirection,
+    settle: f32,
+) -> (PopoverDirection, f32) {
+    match prev {
+        Some((prev_epoch, prev_dir, secs)) if prev_epoch == epoch || secs < settle => (prev_dir, secs),
+        _ => (dir, 0.0),
+    }
 }
 
 /// 零重排弹簧滑入元素：在 `request_layout` 按单帧步长限幅（`dt ≤ 1/30s`）推进缓存解析弹簧，
@@ -523,11 +539,23 @@ struct SpringSlideState {
 /// 在 `prepaint` 通过 `window.with_element_offset` 施加亚像素位移，不触发布局重排。
 struct SpringSlide<E> {
     id: ElementId,
+    /// 同一个位置上换内容时的编号；`None` 表示这个元素只播放一次
+    epoch: Option<u64>,
     element: Option<E>,
     params: SpringParams,
     delay: Duration,
     dir: PopoverDirection,
     min_opacity: f32,
+}
+
+impl<E> SpringSlide<E> {
+    /// 换了内容，里面元素的状态（滚动、悬停）就不沿用上一份的
+    fn scoped<R>(&self, window: &mut Window, f: impl FnOnce(&mut Window) -> R) -> R {
+        match self.epoch {
+            Some(epoch) => window.with_id(ElementId::Integer(epoch), f),
+            None => f(window),
+        }
+    }
 }
 
 impl<E: IntoElement + Styled + 'static> Element for SpringSlide<E> {
@@ -551,21 +579,20 @@ impl<E: IntoElement + Styled + 'static> Element for SpringSlide<E> {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let params = self.params;
         let delay = self.delay;
-        let dir = self.dir;
+        let (epoch, next_dir) = (self.epoch, self.dir);
         window.with_element_state(
             global_id.unwrap(),
             |state: Option<SpringSlideState>, window| {
                 let now = Instant::now();
-                let mut accum_secs = match state {
-                    Some(prev) => {
-                        let dt = now
-                            .duration_since(prev.last_tick)
-                            .as_secs_f32()
-                            .clamp(0.0, 1.0 / 30.0);
-                        prev.accum_secs + dt
-                    }
-                    None => 0.0,
-                };
+                let prev = state.map(|prev| {
+                    let dt = now
+                        .duration_since(prev.last_tick)
+                        .as_secs_f32()
+                        .clamp(0.0, 1.0 / 30.0);
+                    (prev.epoch, prev.dir, prev.accum_secs + dt)
+                });
+                let ends_at = delay.as_secs_f32() + cached_settle_secs(params);
+                let (dir, mut accum_secs) = slide_from(prev, epoch, next_dir, ends_at);
                 let (delta, done) = if cx.reduce_motion() {
                     accum_secs = 10.0;
                     (1.0, true)
@@ -601,12 +628,14 @@ impl<E: IntoElement + Styled + 'static> Element for SpringSlide<E> {
                     let op = min_op + (1.0 - min_op) * delta.clamp(0.0, 1.0);
                     el.opacity(op).into_any_element()
                 };
-                let layout_id = child.request_layout(window, cx);
+                let layout_id = self.scoped(window, |window| child.request_layout(window, cx));
                 // 首帧在子元素布局完成后才记时，确保重型下拉列表首次渲染不会吃掉动画起手帧
-                let stamped = if state.is_none() { Instant::now() } else { now };
+                let stamped = if accum_secs == 0.0 { Instant::now() } else { now };
                 (
                     (layout_id, (child, off)),
                     SpringSlideState {
+                        epoch,
+                        dir,
                         accum_secs,
                         last_tick: stamped,
                     },
@@ -624,11 +653,13 @@ impl<E: IntoElement + Styled + 'static> Element for SpringSlide<E> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if off.x != px(0.) || off.y != px(0.) {
-            window.with_element_offset(*off, |window| child.prepaint(window, cx));
-        } else {
-            child.prepaint(window, cx);
-        }
+        self.scoped(window, |window| {
+            if off.x != px(0.) || off.y != px(0.) {
+                window.with_element_offset(*off, |window| child.prepaint(window, cx));
+            } else {
+                child.prepaint(window, cx);
+            }
+        });
     }
 
     fn paint(
@@ -641,7 +672,7 @@ impl<E: IntoElement + Styled + 'static> Element for SpringSlide<E> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        child.paint(window, cx);
+        self.scoped(window, |window| child.paint(window, cx));
     }
 }
 
@@ -805,6 +836,7 @@ where
 {
     SpringSlide {
         id: id.into(),
+        epoch: None,
         element: Some(el),
         params: SPRING_POPOVER,
         delay: Duration::ZERO,
@@ -824,6 +856,7 @@ where
 {
     SpringSlide {
         id: id.into(),
+        epoch: None,
         element: Some(el),
         params: SPRING_MENU,
         delay: Duration::ZERO,
@@ -833,9 +866,10 @@ where
 }
 
 /// 方向感知页面或页签切换入场动效（临界阻尼亚像素滑入，零文字回弹、零首帧白闪、零布局重排）。
+/// `epoch` 变了就是换了内容；上一次还没走完时接着走，不从头播。
 pub fn animate_view_dir<E>(
     el: E,
-    id: impl Into<ElementId>,
+    (id, epoch): (&'static str, u64),
     dir: ViewDirection,
 ) -> impl IntoElement
 where
@@ -849,6 +883,7 @@ where
     };
     SpringSlide {
         id: id.into(),
+        epoch: Some(epoch),
         element: Some(el),
         params: SPRING_VIEW,
         delay: Duration::ZERO,
@@ -871,6 +906,7 @@ where
     let delay = Duration::from_millis((index.min(max_stagger) as u64) * 16);
     SpringSlide {
         id: id.into(),
+        epoch: None,
         element: Some(el),
         params: SPRING_POPOVER,
         delay,
@@ -1175,6 +1211,21 @@ pub fn flip_item<E: IntoElement + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_again_midway_continues_and_only_a_finished_slide_starts_over() {
+        use PopoverDirection::{Down, Up};
+        const SETTLE: f32 = 0.3;
+        let (up, down) = (Up(10.0), Down(10.0));
+        assert_eq!(slide_from(None, Some(1), up, SETTLE), (up, 0.0));
+        // 同一份内容照常往前走，走完以后停在终点
+        assert_eq!(slide_from(Some((Some(1), up, 0.1)), Some(1), up, SETTLE), (up, 0.1));
+        assert_eq!(slide_from(Some((Some(1), up, 9.0)), Some(1), up, SETTLE), (up, 9.0));
+        // 没走完就换内容：进度和方向都不变
+        assert_eq!(slide_from(Some((Some(1), up, 0.1)), Some(2), down, SETTLE), (up, 0.1));
+        // 走完了再换：按新方向从头播
+        assert_eq!(slide_from(Some((Some(1), up, 0.4)), Some(2), down, SETTLE), (down, 0.0));
+    }
 
     fn settle(params: SpringParams, from: f32, to: f32) -> (f32, f32) {
         let mut s = Spring::new(from, params);
