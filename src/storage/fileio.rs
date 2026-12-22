@@ -105,6 +105,7 @@ pub fn write(path: &Path, text: &str, format: FileFormat) -> io::Result<()> {
 
 /// 先写同目录下的临时文件并落盘，再替换目标文件。
 /// 目标是符号链接时替换它指向的那个文件，链接本身保留。
+/// 替换进去的其实是另一个文件，所以先把原文件的创建时间、隐藏属性和单独设过的权限搬过去。
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let linked = path.is_symlink().then(|| fs::canonicalize(path).ok()).flatten();
     let path = linked.as_deref().unwrap_or(path);
@@ -112,6 +113,8 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let result = (|| {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(bytes)?;
+        #[cfg(windows)]
+        keep_attributes::copy(path, &tmp, &file);
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)
@@ -120,6 +123,81 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// 搬不过去就算了：内容能存下来更要紧。
+#[cfg(windows)]
+mod keep_attributes {
+    use std::fs::{self, File, FileTimes};
+    use std::os::windows::fs::{FileTimesExt, MetadataExt};
+    use std::path::Path;
+
+    use windows::Win32::Security::{
+        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetFileSecurityW, GetSecurityDescriptorControl,
+        GetSecurityDescriptorDacl, INHERITED_ACE, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SetFileSecurityW,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
+    };
+    use windows::core::{BOOL, HSTRING};
+
+    pub fn copy(from: &Path, to: &Path, file: &File) {
+        let Ok(original) = fs::metadata(from) else {
+            // 新文件，没有要保留的
+            return;
+        };
+        if let Ok(created) = original.created() {
+            let _ = file.set_times(FileTimes::new().set_created(created));
+        }
+        let hidden = original.file_attributes() & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0);
+        if hidden != 0 {
+            let _ = unsafe { SetFileAttributesW(&HSTRING::from(to), FILE_FLAGS_AND_ATTRIBUTES(hidden)) };
+        }
+        copy_permissions(from, to);
+    }
+
+    /// 从文件夹继承来的权限新文件自己就有，只有单独设过的才要搬。
+    fn copy_permissions(from: &Path, to: &Path) {
+        let mut needed = 0;
+        let from = HSTRING::from(from);
+        unsafe {
+            let _ = GetFileSecurityW(&from, DACL_SECURITY_INFORMATION.0, None, 0, &mut needed);
+            if needed == 0 {
+                return;
+            }
+            // 安全描述符要按 8 字节对齐
+            let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+            let descriptor = PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast());
+            if GetFileSecurityW(&from, DACL_SECURITY_INFORMATION.0, Some(descriptor), needed, &mut needed).as_bool()
+                && customized(descriptor)
+            {
+                let _ = SetFileSecurityW(&HSTRING::from(to), DACL_SECURITY_INFORMATION, descriptor);
+            }
+        }
+    }
+
+    /// 权限是不是单独设过：不再从文件夹继承，或者有不是继承来的条目。
+    unsafe fn customized(descriptor: PSECURITY_DESCRIPTOR) -> bool {
+        unsafe {
+            let (mut control, mut revision) = (0u16, 0u32);
+            if GetSecurityDescriptorControl(descriptor, &mut control, &mut revision).is_err() {
+                return false;
+            }
+            if control & SE_DACL_PROTECTED.0 != 0 {
+                return true;
+            }
+            let (mut present, mut defaulted) = (BOOL(0), BOOL(0));
+            let mut list: *mut ACL = std::ptr::null_mut();
+            if GetSecurityDescriptorDacl(descriptor, &mut present, &mut list, &mut defaulted).is_err() || list.is_null() {
+                return false;
+            }
+            (0..(*list).AceCount as u32).any(|index| {
+                let mut entry = std::ptr::null_mut();
+                GetAce(list, index, &mut entry).is_ok()
+                    && (*entry.cast::<ACE_HEADER>()).AceFlags as u32 & INHERITED_ACE.0 == 0
+            })
+        }
+    }
 }
 
 fn temp_path(path: &Path) -> PathBuf {
@@ -201,6 +279,41 @@ mod tests {
         write(&path, "new\n", FileFormat { bom: false, crlf: true, ..Default::default() }).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new\r\n");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saving_keeps_permissions_hidden_flag_and_creation_time() {
+        use std::os::windows::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("md-fileio-acl-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let icacls = |args: &[&std::ffi::OsStr]| {
+            let out = std::process::Command::new("icacls").args(args).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let shown = |path: &Path| icacls(&[path.as_os_str()]);
+        for (name, change) in [
+            ("granted.md", &["/grant", "*S-1-1-0:(R)"][..]),
+            // 断开继承，再单独给一条
+            ("protected.md", &["/inheritance:d", "/grant", "*S-1-1-0:(R)"][..]),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, "old").unwrap();
+            let mut args = vec![path.as_os_str()];
+            args.extend(change.iter().map(std::ffi::OsStr::new));
+            icacls(&args);
+            assert!(std::process::Command::new("attrib").arg("+h").arg(&path).status().unwrap().success());
+            let (before, metadata) = (shown(&path), fs::metadata(&path).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            write_atomic(&path, b"new").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            assert_eq!(shown(&path), before, "{name}");
+            let after = fs::metadata(&path).unwrap();
+            assert_eq!(after.creation_time(), metadata.creation_time());
+            assert_eq!(after.file_attributes() & 2, 2, "{name} is no longer hidden");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }
