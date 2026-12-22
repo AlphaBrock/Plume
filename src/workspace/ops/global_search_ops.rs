@@ -27,7 +27,7 @@ use crate::workspace::{MarkdownWorkspace, WysiwygJumpBeacon};
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(220);
 
 impl MarkdownWorkspace {
-    /// Ctrl+Shift+F：打开全局搜索浮层并聚焦搜索框（源码模式下选中的单行短词预填进去）；已打开时关掉
+    /// Ctrl+Shift+F：打开全局搜索浮层并聚焦搜索框（源码模式下选中的单行短词、主页搜索框里的词预填进去）；已打开时关掉
     pub(in crate::workspace) fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.global_search.open {
             self.close_global_search(true, window, cx);
@@ -41,7 +41,13 @@ impl MarkdownWorkspace {
         if self.global_search.query.as_ref().is_some_and(|q| q.root != self.folder_root) {
             self.global_search.clear(None);
         }
-        if self.mode != EditorViewMode::Wysiwyg && !self.show_home {
+        if self.show_home {
+            let typed = self.home_search_input.read(cx).value().trim().to_string();
+            if !self.home.settings_open && !typed.is_empty() {
+                self.global_search_input
+                    .update(cx, |s, cx| s.set_value(typed, window, cx));
+            }
+        } else if self.mode != EditorViewMode::Wysiwyg {
             let selected = self.source_editor.read(cx).selected_text().to_string();
             if !selected.is_empty() && !selected.contains(['\n', '\r']) && selected.len() <= 120 {
                 self.global_search_input

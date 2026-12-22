@@ -129,6 +129,13 @@ impl MarkdownWorkspace {
             crumb_row = crumb_row.child(BreadcrumbItem::new(locale.text("home_tab_recent")));
         }
 
+        // 没在筛选时写文件夹里的实际篇数；下面的列表最多只列 200 篇
+        let listed_total = if self.home.tab == HomeTab::AllDocs && query.is_empty() {
+            self.home.snapshot.dir_doc_total
+        } else {
+            docs.len()
+        };
+        let list_capped = listed_total > docs.len();
         // 透明页头行（面包屑 + 文档数量徽标），无底色条遮挡右侧大卡片顶部圆角；
         // 搜索、排序与视图切换已统一收进窗口顶栏右侧。
         let header_row = h_flex()
@@ -150,7 +157,7 @@ impl MarkdownWorkspace {
                             .px(px(8.))
                             .py(px(2.))
                             .text_size(px(11.5))
-                            .child(locale.format("home_doc_count", "count", &docs.len())),
+                            .child(locale.format("home_doc_count", "count", &listed_total)),
                     ),
             );
 
@@ -279,15 +286,74 @@ impl MarkdownWorkspace {
         let docs_body: AnyElement = if docs.is_empty() {
             let title_text = if !query.is_empty() {
                 locale.text("home_no_match")
-            } else if self.home.tab == HomeTab::AllDocs && self.folder_root.is_none() {
+            } else if self.home.tab == HomeTab::Recent {
+                locale.text("home_empty_recent_title")
+            } else if self.folder_root.is_none() {
                 locale.text("home_empty_folder_title")
             } else {
                 locale.text("home_empty_docs_title")
             };
-            let desc_text = if !query.is_empty() {
+            let can_search_workspace = self.folder_root.is_some();
+            let desc_text = if !query.is_empty() && can_search_workspace {
                 locale.text("home_no_match_desc")
+            } else if !query.is_empty() {
+                locale.text("home_no_match_desc_no_folder")
             } else {
                 locale.text("home_empty_desc")
+            };
+            let actions = h_flex().items_center().gap(px(10.));
+            let actions = if query.is_empty() {
+                actions
+                    .child(
+                        action_button("home-empty-new")
+                            .primary()
+                            .icon(lucide_icon("icons/file-plus.svg"))
+                            .label(locale.text("home_new_doc"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_file_immediate(window, cx);
+                            })),
+                    )
+                    .child(
+                        action_button("home-empty-folder")
+                            .outline()
+                            .icon(lucide_icon("icons/folder-open.svg"))
+                            .label(locale.text("open_folder"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_folder_dialog(window, cx);
+                            })),
+                    )
+                    .child(
+                        action_button("home-empty-sample")
+                            .ghost()
+                            .icon(lucide_icon("icons/sparkles.svg"))
+                            .label(locale.text("home_try_sample"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_welcome_sample(window, cx);
+                            })),
+                    )
+            } else {
+                // 这里只筛选了当前列表：没有结果时可以带着同一个词去搜整个工作区
+                actions
+                    .when(can_search_workspace, |d| {
+                        d.child(
+                            action_button("home-search-workspace")
+                                .primary()
+                                .icon(lucide_icon("icons/search.svg"))
+                                .label(locale.text("home_search_workspace"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_global_search(window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        action_button("home-clear-search")
+                            .outline()
+                            .icon(lucide_icon("icons/x.svg"))
+                            .label(locale.text("home_clear_search"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_home_search(window, cx);
+                            })),
+                    )
             };
             Empty::new()
                 .w_full()
@@ -329,38 +395,7 @@ impl MarkdownWorkspace {
                         ),
                 )
                 .content(
-                    EmptyContent::new().pt(px(4.)).child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(
-                                action_button("home-empty-new")
-                                    .primary()
-                                    .icon(lucide_icon("icons/file-plus.svg"))
-                                    .label(locale.text("home_new_doc"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_file_immediate(window, cx);
-                                    })),
-                            )
-                            .child(
-                                action_button("home-empty-folder")
-                                    .outline()
-                                    .icon(lucide_icon("icons/folder-open.svg"))
-                                    .label(locale.text("open_folder"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_folder_dialog(window, cx);
-                                    })),
-                            )
-                            .child(
-                                action_button("home-empty-sample")
-                                    .ghost()
-                                    .icon(lucide_icon("icons/sparkles.svg"))
-                                    .label(locale.text("home_try_sample"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_welcome_sample(window, cx);
-                                    })),
-                            ),
-                    ),
+                    EmptyContent::new().pt(px(4.)).child(actions),
                 )
                 .into_any_element()
         } else if self.prefs.home_grid {
@@ -370,6 +405,12 @@ impl MarkdownWorkspace {
                 let ctx_path = item.path.clone();
                 let card_key = flip_path_key(2, &item.path);
                 let time_str = home::format_relative_time(item.modified_secs, is_zh);
+                // “最近打开”跨工作区，底部写文档在哪；文件夹里的卡片写文件名
+                let footer_label = if self.home.tab == HomeTab::Recent {
+                    home::location_label(&item, &self.prefs.workspaces)
+                } else {
+                    item.file_name.clone()
+                };
                 let mut preview_lines = v_flex().gap(px(4.)).overflow_hidden();
                 for line in item.preview_lines.iter().take(4) {
                     preview_lines = preview_lines.child(
@@ -470,7 +511,7 @@ impl MarkdownWorkspace {
                                             .truncate()
                                             .text_size(px(11.5))
                                             .text_color(pal.text_dimmed)
-                                            .child(item.file_name),
+                                            .child(footer_label),
                                     ),
                             )
                             .child(
@@ -533,10 +574,11 @@ impl MarkdownWorkspace {
                                 .child(locale.text("home_docs_heading")),
                         )
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(pal.text_dimmed)
-                                .child(doc_count.to_string()),
+                            div().text_xs().text_color(pal.text_dimmed).child(if list_capped {
+                                locale.format("home_docs_capped", "count", &doc_count)
+                            } else {
+                                doc_count.to_string()
+                            }),
                         ),
                 ))
                 .child(grid)
@@ -581,6 +623,11 @@ impl MarkdownWorkspace {
                 let is_last = ix + 1 == total_rows;
                 let time_str = home::format_relative_time(item.modified_secs, is_zh);
                 let size_str = home::format_file_size(item.size_bytes);
+                let location = if self.home.tab == HomeTab::Recent {
+                    home::location_label(&item, &self.prefs.workspaces)
+                } else {
+                    item.parent_label.clone()
+                };
                 let first_line = item.preview_lines.first().cloned().unwrap_or_default();
                 table = table.child(
                     h_flex()
@@ -653,7 +700,7 @@ impl MarkdownWorkspace {
                                 .truncate()
                                 .text_size(px(12.))
                                 .text_color(pal.text_muted)
-                                .child(item.parent_label),
+                                .child(location),
                         )
                         .child(
                             div()
@@ -672,7 +719,19 @@ impl MarkdownWorkspace {
                         ),
                 );
             }
-            motion::flip_item(&flip_scope, DOCS_TABLE_FLIP_KEY, motion::SPRING_MORPH, table)
+            let table = motion::flip_item(&flip_scope, DOCS_TABLE_FLIP_KEY, motion::SPRING_MORPH, table);
+            v_flex()
+                .w_full()
+                .gap(px(10.))
+                .when(list_capped, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.text_dimmed)
+                            .child(locale.format("home_docs_capped", "count", &doc_count)),
+                    )
+                })
+                .child(table)
                 .into_any_element()
         };
 

@@ -30,7 +30,7 @@ pub(in crate::workspace) struct HomeSettingsState {
     pub(in crate::workspace) tab: HomeTab,
     pub(in crate::workspace) tab_anim_epoch: u64,
     pub(in crate::workspace) tab_nav_dir: ViewDirection,
-    /// 主页「全部文档」当前浏览的目录
+    /// 主页「文件库」当前浏览的目录
     pub(in crate::workspace) browse_dir: Option<PathBuf>,
     pub(in crate::workspace) snapshot: HomeSnapshot,
     /// 主页快照是否已过期（在编辑页保存/新建文件时不立即扫盘，切回主页再刷新）
@@ -117,7 +117,7 @@ impl HomeSettingsState {
         }
     }
 
-    /// 聚焦到主页「全部文档」下的指定目录（如右键新建文件夹/文件后立即显示目标目录）
+    /// 聚焦到主页「文件库」下的指定目录（如右键新建文件夹/文件后立即显示目标目录）
     pub(in crate::workspace) fn focus_dir(&mut self, dir: PathBuf) {
         self.select_tab(HomeTab::AllDocs);
         self.browse_dir = Some(dir);

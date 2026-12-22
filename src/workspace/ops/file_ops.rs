@@ -94,11 +94,20 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn new_file_immediate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_pending_doc_open();
         let locale = Self::locale(cx);
+        let save_dir = self.home_new_doc_dir();
         let mut doc = RichDoc::from_markdown("", None);
         doc.file_format.crlf = self.prefs.default_line_ending == storage::DefaultLineEnding::Crlf;
         doc.set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
         self.open_doc_in_tab(doc, false, window, cx);
+        self.tabs[self.active_tab].save_dir = save_dir;
         window.push_notification(Notification::info(locale.text("new_doc_notice")), cx);
+    }
+
+    /// 在主页的某个文件夹里新建文档时，首次保存默认存到这个文件夹；其余情况沿用工作区根目录
+    fn home_new_doc_dir(&self) -> Option<PathBuf> {
+        (self.show_home && !self.home.settings_open && self.home.tab == HomeTab::AllDocs)
+            .then(|| self.home.browse_dir.clone())
+            .flatten()
     }
 
     pub(in crate::workspace) fn sync_folder_views(
@@ -512,9 +521,11 @@ impl MarkdownWorkspace {
             self.doc.file_path.clone()
         };
         let suggested = self.document_title(Self::locale(cx));
-        let start_dir = self
-            .asset_base_dir()
-            .filter(|p| p.is_dir())
+        let start_dir = self.tabs[self.active_tab]
+            .save_dir
+            .clone()
+            .filter(|p| self.doc.file_path.is_none() && p.is_dir())
+            .or_else(|| self.asset_base_dir().filter(|p| p.is_dir()))
             .unwrap_or_default();
         let current_root = self.folder_root.clone();
         let first_save = self.doc.file_path.is_none();

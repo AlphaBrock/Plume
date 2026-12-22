@@ -313,13 +313,12 @@ impl WorkspacePrefs {
         self.recent_files.truncate(MAX_RECENT_FILES);
     }
 
+    /// 登记工作区：新的排在最前面，已经登记过的留在原来的位置（切换工作区时列表顺序不变）
     pub fn add_workspace(&mut self, path: &str) {
         let norm = path.trim();
-        if norm.is_empty() {
+        if norm.is_empty() || self.workspaces.iter().any(|w| w.eq_ignore_ascii_case(norm)) {
             return;
         }
-        self.workspaces
-            .retain(|existing| !existing.eq_ignore_ascii_case(norm));
         self.workspaces.insert(0, norm.to_string());
         self.workspaces.truncate(MAX_WORKSPACES);
     }
@@ -562,8 +561,9 @@ mod tests {
         let mut prefs = WorkspacePrefs::default();
         prefs.add_workspace("C:/Docs/A");
         prefs.add_workspace("C:/Docs/B");
+        // 再次切到已登记的工作区，顺序不变
         prefs.add_workspace("c:/docs/a");
-        assert_eq!(prefs.workspaces.len(), 2);
+        assert_eq!(prefs.workspaces, vec!["C:/Docs/B".to_string(), "C:/Docs/A".to_string()]);
         assert!(prefs.remove_workspace("C:/DOCS/A"));
         assert_eq!(prefs.workspaces, vec!["C:/Docs/B".to_string()]);
         assert!(!prefs.remove_workspace("C:/Docs/Nonexistent"));

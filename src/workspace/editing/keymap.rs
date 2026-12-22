@@ -476,7 +476,7 @@ impl MarkdownWorkspace {
                     return;
                 }
                 // 在整个工作区里搜索（Ctrl+Shift+F）
-                "f" if shift && !alt && !self.show_home => {
+                "f" if shift && !alt => {
                     self.open_global_search(window, cx);
                     cx.stop_propagation();
                     return;

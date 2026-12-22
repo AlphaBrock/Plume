@@ -10,11 +10,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::storage::sidebar::{is_ignored_entry_name, is_markdown_file, same_path};
+use crate::storage::sidebar::{is_ignored_entry_name, is_markdown_file, path_within, same_path};
 
 const MAX_SNIPPET_BYTES: usize = 3072;
 const MAX_SNIPPET_LINES: usize = 6;
 const MAX_HOME_ITEMS: usize = 200;
+/// 统计一个文件夹里的文档数时最多往下几层、最多看多少个目录项（和侧栏目录树的上限一致）
+const MAX_COUNT_DEPTH: usize = 8;
+const MAX_COUNT_ENTRIES: usize = 5000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeSort {
@@ -50,7 +53,13 @@ pub struct HomeSnapshot {
     pub root_folders: Vec<HomeFolderItem>,
     /// 当前浏览目录的直接子文件夹（供主页右侧文件夹卡片区展示）
     pub folders: Vec<HomeFolderItem>,
+    /// 当前浏览目录直接包含的文档，超过 `MAX_HOME_ITEMS` 篇时只有最近修改的那些
     pub docs: Vec<HomeDocItem>,
+    /// 当前浏览目录直接包含的文档总数（不受 `docs` 的上限影响）
+    pub dir_doc_total: usize,
+    /// 整个工作区的文档总数（含子文件夹）
+    pub workspace_doc_total: usize,
+    /// 按打开时间从新到旧
     pub recent_docs: Vec<HomeDocItem>,
 }
 
@@ -62,15 +71,24 @@ fn modified_unix_secs(meta: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-fn count_markdown_in_dir(dir: &Path, depth: usize) -> usize {
-    if depth > 2 {
+fn count_markdown_in_dir(dir: &Path) -> usize {
+    let mut budget = MAX_COUNT_ENTRIES;
+    count_markdown_within(dir, 0, &mut budget)
+}
+
+fn count_markdown_within(dir: &Path, depth: usize, budget: &mut usize) -> usize {
+    if depth > MAX_COUNT_DEPTH {
         return 0;
     }
     let Ok(rd) = fs::read_dir(dir) else {
         return 0;
     };
     let mut total = 0usize;
-    for entry in rd.flatten().take(120) {
+    for entry in rd.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -86,7 +104,7 @@ fn count_markdown_in_dir(dir: &Path, depth: usize) -> usize {
         }
         let path = entry.path();
         if ft.is_dir() {
-            total += count_markdown_in_dir(&path, depth + 1);
+            total += count_markdown_within(&path, depth + 1, budget);
         } else if ft.is_file() && is_markdown_file(&path) {
             total += 1;
         }
@@ -101,6 +119,29 @@ fn decode_snippet(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
         Err(e) if e.error_len().is_some() => encoding_rs::GB18030.decode_without_bom_handling(bytes).0,
         _ => String::from_utf8_lossy(bytes),
     }
+}
+
+/// 文档所在位置的显示名：在某个已登记工作区里时是「工作区 / 子文件夹」，否则只有所在文件夹名。
+/// “最近打开”跨工作区，只写文件夹名分不清是哪一个
+pub fn location_label(doc: &HomeDocItem, workspaces: &[String]) -> String {
+    let owner = workspaces
+        .iter()
+        .map(Path::new)
+        .filter(|ws| path_within(&doc.path, ws))
+        .max_by_key(|ws| ws.components().count());
+    let (Some(ws), Some(parent)) = (owner, doc.path.parent()) else {
+        return doc.parent_label.clone();
+    };
+    let ws_name = ws.file_name().unwrap_or(ws.as_os_str()).to_string_lossy().into_owned();
+    std::iter::once(ws_name)
+        .chain(
+            parent
+                .components()
+                .skip(ws.components().count())
+                .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+        )
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 /// 读取文件前 3 KB 提取文档标题、多行纯文本摘要及内容特征标签。
@@ -179,6 +220,16 @@ fn strip_inline_syntax(line: &str) -> String {
     out.trim().to_string()
 }
 
+/// 表格的一行写成「甲 · 乙」，不把竖线原样放进摘要
+fn table_row_text(row: &str) -> String {
+    let row = row.replace("\\|", "\u{0}");
+    row.split('|')
+        .map(|cell| strip_inline_syntax(cell).replace('\u{0}', "|"))
+        .filter(|cell| !cell.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 fn extract_summary(text: &str, fallback_title: &str) -> (String, Vec<String>, bool, bool, bool) {
     let mut title: Option<String> = None;
     let mut preview = Vec::new();
@@ -223,8 +274,8 @@ fn extract_summary(text: &str, fallback_title: &str) -> (String, Vec<String>, bo
         if t.contains("![") || t.to_ascii_lowercase().contains("<img ") {
             has_image = true;
         }
-        if t.starts_with('|') && t.ends_with('|') {
-            has_table = true;
+        if t.starts_with('|') {
+            has_table |= t.ends_with('|');
             if t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
                 continue;
             }
@@ -249,7 +300,12 @@ fn extract_summary(text: &str, fallback_title: &str) -> (String, Vec<String>, bo
             if cleaned_prefix.starts_with("[!") && cleaned_prefix.ends_with(']') {
                 continue;
             }
-            let plain = strip_inline_syntax(cleaned_prefix);
+            // 读到 3 KB 处截断的那一行可能没有结尾的竖线，只看开头
+            let plain = if t.starts_with('|') {
+                table_row_text(t)
+            } else {
+                strip_inline_syntax(cleaned_prefix)
+            };
             if !plain.is_empty() && !plain.starts_with("![") && !plain.starts_with("<img") {
                 let truncated: String = plain.chars().take(120).collect();
                 preview.push(truncated);
@@ -264,6 +320,20 @@ fn extract_summary(text: &str, fallback_title: &str) -> (String, Vec<String>, bo
         has_table,
         has_image,
     )
+}
+
+/// 目录直接包含的文档数（不进子文件夹）
+fn count_direct_markdown(dir: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|ft| ft.is_file())
+                && entry.file_name().to_str().is_some_and(|name| !is_ignored_entry_name(name))
+                && is_markdown_file(&entry.path())
+        })
+        .count()
 }
 
 fn scan_subfolders(dir: &Path) -> Vec<HomeFolderItem> {
@@ -291,7 +361,7 @@ fn scan_subfolders(dir: &Path) -> Vec<HomeFolderItem> {
     raw_dirs
         .into_iter()
         .map(|(name, path)| {
-            let doc_count = count_markdown_in_dir(&path, 0);
+            let doc_count = count_markdown_in_dir(&path);
             HomeFolderItem {
                 path,
                 name,
@@ -301,9 +371,10 @@ fn scan_subfolders(dir: &Path) -> Vec<HomeFolderItem> {
         .collect()
 }
 
-fn scan_browse_dir(dir: &Path) -> (Vec<HomeFolderItem>, Vec<HomeDocItem>) {
+/// 目录的直接子文件夹、直接包含的文档（有上限）和文档总数
+fn scan_browse_dir(dir: &Path) -> (Vec<HomeFolderItem>, Vec<HomeDocItem>, usize) {
     let Ok(rd) = fs::read_dir(dir) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), 0);
     };
     let mut raw_dirs = Vec::new();
     let mut md_paths = Vec::new();
@@ -333,7 +404,7 @@ fn scan_browse_dir(dir: &Path) -> (Vec<HomeFolderItem>, Vec<HomeDocItem>) {
     let folders: Vec<HomeFolderItem> = raw_dirs
         .into_iter()
         .map(|(name, path)| {
-            let doc_count = count_markdown_in_dir(&path, 0);
+            let doc_count = count_markdown_in_dir(&path);
             HomeFolderItem {
                 path,
                 name,
@@ -342,6 +413,7 @@ fn scan_browse_dir(dir: &Path) -> (Vec<HomeFolderItem>, Vec<HomeDocItem>) {
         })
         .collect();
 
+    let dir_doc_total = md_paths.len();
     // 文档超过上限时按修改时间保留最新的 MAX_HOME_ITEMS 篇，避免刚新建的中文/靠后文件被截断
     if md_paths.len() > MAX_HOME_ITEMS {
         let mut stamped: Vec<(u64, PathBuf)> = md_paths
@@ -362,7 +434,7 @@ fn scan_browse_dir(dir: &Path) -> (Vec<HomeFolderItem>, Vec<HomeDocItem>) {
         .iter()
         .filter_map(|path| inspect_doc(path))
         .collect();
-    (folders, docs)
+    (folders, docs, dir_doc_total)
 }
 
 /// 在后台线程扫描当前主页目录（含空子目录与文档）、工作区根子目录及最近打开列表。
@@ -371,17 +443,14 @@ pub fn scan_home_with_root(
     root_dir: Option<&Path>,
     recent_paths: &[String],
 ) -> HomeSnapshot {
-    let (folders, docs) = browse_dir.map(scan_browse_dir).unwrap_or_default();
-    let root_folders = match root_dir {
-        Some(root) => {
-            if browse_dir.is_some_and(|b| same_path(b, root)) {
-                folders.clone()
-            } else {
-                scan_subfolders(root)
-            }
+    let (folders, docs, dir_doc_total) = browse_dir.map(scan_browse_dir).unwrap_or_default();
+    let (root_folders, root_doc_total) = match root_dir {
+        Some(root) if !browse_dir.is_some_and(|b| same_path(b, root)) => {
+            (scan_subfolders(root), count_direct_markdown(root))
         }
-        None => folders.clone(),
+        _ => (folders.clone(), dir_doc_total),
     };
+    let workspace_doc_total = root_doc_total + root_folders.iter().map(|f| f.doc_count).sum::<usize>();
 
     let mut recent_docs = Vec::new();
     for raw in recent_paths {
@@ -397,6 +466,8 @@ pub fn scan_home_with_root(
         root_folders,
         folders,
         docs,
+        dir_doc_total,
+        workspace_doc_total,
         recent_docs,
     }
 }
@@ -476,6 +547,62 @@ mod tests {
         assert!(has_table);
         assert!(!has_image);
         assert!(preview.iter().any(|l| l.contains("这是 正文 和 链接")));
+        assert!(preview.iter().any(|l| l == "A · B"), "{preview:?}");
+        assert!(preview.iter().all(|l| !l.contains('|')), "{preview:?}");
+    }
+
+    #[test]
+    fn table_rows_in_summaries_have_no_pipes() {
+        assert_eq!(table_row_text("| **项目** | 状态 |"), "项目 · 状态");
+        assert_eq!(table_row_text("| 甲 |  | 完"), "甲 · 完");
+        assert_eq!(table_row_text(r"| a \| b | c |"), "a | b · c");
+    }
+
+    #[test]
+    fn recent_docs_keep_open_order_and_show_their_workspace() {
+        let root = temp_home_dir("recent-order");
+        let sub = root.join("归档").join("2025");
+        fs::create_dir_all(&sub).unwrap();
+        let (old, new) = (sub.join("old.md"), root.join("new.md"));
+        fs::write(&old, "# Old").unwrap();
+        fs::write(&new, "# New").unwrap();
+        // 先打开的文件修改时间更新，也不能排到前面
+        let f = fs::OpenOptions::new().write(true).open(&old).unwrap();
+        f.set_modified(SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        let recent = [&old, &new].map(|p| p.to_string_lossy().into_owned());
+
+        let snap = scan_home(Some(&root), &recent);
+        let names: Vec<&str> = snap.recent_docs.iter().map(|d| d.file_name.as_str()).collect();
+        assert_eq!(names, vec!["old.md", "new.md"]);
+
+        let ws_name = root.file_name().unwrap().to_string_lossy().into_owned();
+        let workspaces = [root.to_string_lossy().into_owned()];
+        assert_eq!(location_label(&snap.recent_docs[0], &workspaces), format!("{ws_name} / 归档 / 2025"));
+        assert_eq!(location_label(&snap.recent_docs[1], &workspaces), ws_name);
+        assert_eq!(location_label(&snap.recent_docs[0], &[]), "2025");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doc_totals_cover_the_whole_workspace() {
+        let root = temp_home_dir("totals");
+        let deep = root.join("a").join("b").join("c").join("d");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(root.join("top.md"), "# T").unwrap();
+        fs::write(deep.join("deep.md"), "# D").unwrap();
+        for i in 0..150 {
+            fs::write(root.join("a").join(format!("{i:03}.md")), "").unwrap();
+        }
+
+        let at_root = scan_home(Some(&root), &[]);
+        assert_eq!(at_root.root_folders[0].doc_count, 151);
+        assert_eq!((at_root.dir_doc_total, at_root.workspace_doc_total), (1, 152));
+        // 进了子文件夹，工作区总数不变
+        let in_sub = scan_home_with_root(Some(&root.join("a")), Some(&root), &[]);
+        assert_eq!((in_sub.dir_doc_total, in_sub.workspace_doc_total), (150, 152));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -550,6 +677,7 @@ mod tests {
 
         let snap = scan_home(Some(&dir), &[]);
         assert_eq!(snap.docs.len(), MAX_HOME_ITEMS);
+        assert_eq!(snap.dir_doc_total, 206);
         assert!(
             snap.docs.iter().any(|d| d.file_name == "新建笔记.md"),
             "newly created file must not be truncated by MAX_HOME_ITEMS"

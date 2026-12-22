@@ -15,7 +15,7 @@ use crate::storage::{self, sidebar};
 use crate::ui::theme;
 use crate::workspace::chrome::menu::MenuEntry;
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::types::{SLASH_SPECS, SlashKind, TableEdit, mermaid_template_source};
+use crate::workspace::types::{HomeTab, SLASH_SPECS, SlashKind, TableEdit, mermaid_template_source};
 
 impl MarkdownWorkspace {
     /// 格式栏“段落/标题”下拉，当前块类型打勾。
@@ -100,7 +100,7 @@ impl MarkdownWorkspace {
         let sort = self.prefs.home_sort;
         let desc = self.prefs.home_sort_desc;
         let save = |this: &mut Self| storage::save_prefs(&this.prefs);
-        vec![
+        let mut entries = vec![
             MenuEntry::label(locale.text("home_view_heading")),
             MenuEntry::item(locale.text("home_view_grid"), move |this, _, _| {
                 this.prefs.home_grid = true;
@@ -114,6 +114,12 @@ impl MarkdownWorkspace {
             })
             .icon("icons/list.svg", None)
             .checked(!grid),
+        ];
+        // “最近打开”固定按打开顺序排，不显示排序选项
+        if self.home.tab == HomeTab::Recent {
+            return entries;
+        }
+        entries.extend([
             MenuEntry::separator(),
             MenuEntry::label(locale.text("home_sort_heading")),
             MenuEntry::item(locale.text("home_sort_modified"), move |this, _, _| {
@@ -142,7 +148,8 @@ impl MarkdownWorkspace {
             })
             .icon("icons/arrow-up.svg", None)
             .checked(!desc),
-        ]
+        ]);
+        entries
     }
 
     /// 顶栏工作区名的下拉：已登记的工作区（当前的打勾）和“打开文件夹”。

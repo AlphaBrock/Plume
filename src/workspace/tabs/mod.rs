@@ -59,6 +59,8 @@ pub(in crate::workspace) struct DocTab {
     pending_path: Option<PathBuf>,
     /// 未命名标签独立恢复槽位 ID（多篇未命名草稿各写各的恢复文件，互不覆盖）
     pub(in crate::workspace) untitled_recovery_id: Option<String>,
+    /// 未命名文档首次保存时对话框默认打开的文件夹（从主页某个文件夹里新建时记下）
+    pub(in crate::workspace) save_dir: Option<PathBuf>,
     cursor_leaf: Option<LeafAddr>,
     anchor_leaf: Option<LeafAddr>,
     cursor_anchor: usize,
@@ -85,6 +87,7 @@ impl DocTab {
             disk_stamp,
             pending_path: None,
             untitled_recovery_id: Some(untitled_slot_id(id)),
+            save_dir: None,
             cursor_leaf: Some(LeafAddr::Block(0)),
             anchor_leaf: None,
             cursor_anchor: 0,
@@ -111,6 +114,7 @@ impl DocTab {
             disk_stamp: None,
             pending_path: Some(path),
             untitled_recovery_id: Some(untitled_slot_id(id)),
+            save_dir: None,
             cursor_leaf: Some(LeafAddr::Block(0)),
             anchor_leaf: None,
             cursor_anchor: 0,

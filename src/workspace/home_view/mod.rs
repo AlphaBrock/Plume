@@ -78,7 +78,9 @@ impl MarkdownWorkspace {
                 })
                 .cloned()
                 .collect();
+            // “最近打开”保持打开顺序，排序设置只管文件夹里的文档
             match self.prefs.home_sort {
+                _ if self.home.tab == HomeTab::Recent => {}
                 HomeSort::Modified => docs.sort_by(|a, b| {
                     let ord = a.modified_secs.cmp(&b.modified_secs);
                     if self.prefs.home_sort_desc {
