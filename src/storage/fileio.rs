@@ -285,15 +285,19 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn saving_keeps_permissions_hidden_flag_and_creation_time() {
+        use std::ffi::OsStr;
         use std::os::windows::fs::MetadataExt;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let dir = std::env::temp_dir().join(format!("md-fileio-acl-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let icacls = |args: &[&std::ffi::OsStr]| {
-            let out = std::process::Command::new("icacls").args(args).output().unwrap();
-            assert!(out.status.success());
+        // 测试程序没有控制台，不加这个标志每条命令都会弹出一个窗口，窗口一关命令就被中断，测试偶尔会失败
+        let run = |program: &str, args: &[&OsStr]| {
+            let out = std::process::Command::new(program).args(args).creation_flags(CREATE_NO_WINDOW).output().unwrap();
+            assert!(out.status.success(), "{program} {args:?}: {out:?}");
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        let shown = |path: &Path| icacls(&[path.as_os_str()]);
+        let shown = |path: &Path| run("icacls", &[path.as_os_str()]);
         for (name, change) in [
             ("granted.md", &["/grant", "*S-1-1-0:(R)"][..]),
             // 断开继承，再单独给一条
@@ -302,9 +306,9 @@ mod tests {
             let path = dir.join(name);
             fs::write(&path, "old").unwrap();
             let mut args = vec![path.as_os_str()];
-            args.extend(change.iter().map(std::ffi::OsStr::new));
-            icacls(&args);
-            assert!(std::process::Command::new("attrib").arg("+h").arg(&path).status().unwrap().success());
+            args.extend(change.iter().map(OsStr::new));
+            run("icacls", &args);
+            run("attrib", &[OsStr::new("+h"), path.as_os_str()]);
             let (before, metadata) = (shown(&path), fs::metadata(&path).unwrap());
             std::thread::sleep(std::time::Duration::from_millis(30));
             write_atomic(&path, b"new").unwrap();
