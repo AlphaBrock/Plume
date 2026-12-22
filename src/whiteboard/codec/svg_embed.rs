@@ -22,7 +22,8 @@ const PLUME_PREFIX: &str = "plume-excalidraw-v1:";
 /// 防压缩炸弹：解压后的 Excalidraw JSON 最大允许 32 MB
 const MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 
-/// 把白板元素导出为官方兼容的 `.excalidraw.svg`。
+/// 测试用：不带原文件里其他内容的导出
+#[cfg(test)]
 pub fn export_excalidraw_svg(
     elements: &[Element],
     measure: Measure,

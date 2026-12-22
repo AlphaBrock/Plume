@@ -1,6 +1,7 @@
 //! 把元素画到位图上。窗口里的画面和导出的图片用同一套代码，所见即所得。
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -35,8 +36,10 @@ use crate::whiteboard::render::rough::{self, Op};
 
 /// 字形位图的最大字号。放得再大就拉伸位图，避免占用过多内存
 const MAX_TEXT_RASTER: f32 = 256.;
-const TEXT_CACHE_LIMIT: usize = 512;
-const PICTURE_CACHE_LIMIT: usize = 24;
+const MB: usize = 1024 * 1024;
+/// 位图缓存平时最多占多少内存；这一帧正在用的可以超过，但不超过后面那个数
+const TEXT_CACHE_BYTES: (usize, usize) = (32 * MB, 128 * MB);
+const PICTURE_CACHE_BYTES: (usize, usize) = (96 * MB, 256 * MB);
 /// 矢量图按显示大小重新生成位图，最长边不超过这个像素数
 const PICTURE_MAX_EDGE: f32 = 4096.;
 const PLACEHOLDER_COLOR: Color = Color(0xad, 0xb5, 0xbd);
@@ -68,10 +71,56 @@ const LASER_STEPS: usize = 4;
 const LASER_TAPER: f32 = 0.6;
 pub const CANVAS_BACKGROUND: Color = Color::WHITE;
 
+/// 量过的字的宽高。点中判断、选中框、排版一遍遍量同样的字，每次都问系统的话几千个元素要几十毫秒。
+/// 满了就把上一批换掉，还在用的会挪到新的一批里。
+#[derive(Default)]
+struct MeasureCache {
+    epoch: u64,
+    recent: MeasuredSizes,
+    older: MeasuredSizes,
+    count: usize,
+}
+
+type MeasuredSizes = HashMap<(i32, Font), HashMap<Box<str>, (i32, i32)>>;
+
+const MEASURE_CACHE_LIMIT: usize = 8192;
+/// 更长的字不记，免得占内存
+const MEASURE_CACHE_MAX_TEXT: usize = 256;
+
+impl MeasureCache {
+    fn size(&mut self, text: &str, pixels: i32, font: Font) -> (i32, i32) {
+        // 装上或者删掉手写字体后，同样的字宽度变了
+        let epoch = platform::hand_font_epoch();
+        if self.epoch != epoch {
+            *self = Self { epoch, ..Self::default() };
+        }
+        let key = (pixels, font);
+        if let Some(size) = self.recent.get(&key).and_then(|sizes| sizes.get(text)) {
+            return *size;
+        }
+        let known = self.older.get(&key).and_then(|sizes| sizes.get(text)).copied();
+        let size = known.unwrap_or_else(|| platform::measure_text(text, pixels, font));
+        if text.len() <= MEASURE_CACHE_MAX_TEXT {
+            if self.count >= MEASURE_CACHE_LIMIT {
+                self.older = std::mem::take(&mut self.recent);
+                self.count = 0;
+            }
+            self.recent.entry(key).or_default().insert(text.into(), size);
+            self.count += 1;
+        }
+        size
+    }
+}
+
+thread_local! {
+    static MEASURED: RefCell<MeasureCache> = RefCell::default();
+}
+
 /// 用系统字体量文字，结果换算成画布单位。
 pub fn measure(text: &str, size: f32, font: Font) -> (f32, f32) {
     let pixels = size.round().max(1.);
-    let (width, height) = platform::measure_text(if text.is_empty() { "Ag" } else { text }, pixels as i32, font);
+    let sample = if text.is_empty() { "Ag" } else { text };
+    let (width, height) = MEASURED.with_borrow_mut(|cache| cache.size(sample, pixels as i32, font));
     let ratio = size / pixels;
     (if text.is_empty() { 0. } else { width as f32 * ratio }, height as f32 * ratio)
 }
@@ -219,16 +268,139 @@ fn round_stroke(width: f32) -> Stroke {
 /// 键是图片 id、位图宽高、是否深色、是否 BGRA。
 type PictureCacheKey = (String, u32, u32, bool, bool);
 
-#[derive(Default)]
+struct CachedPixmap {
+    /// 解码失败的是 None，也记下来，不用每帧重试
+    pixmap: Option<Rc<Pixmap>>,
+    /// 最近一次用到是第几次取用、第几帧
+    used: u64,
+    frame: u64,
+    /// 最近一次画出来有多宽（像素），同一帧画了几处时是最宽的那处
+    shown: u32,
+    /// 存的是缩小过的
+    reduced: bool,
+}
+
+impl CachedPixmap {
+    fn bytes(&self) -> usize {
+        // 小字的位图只有几十字节，条目本身也要算上
+        128 + self.pixmap.as_ref().map_or(0, |pixmap| pixmap.data().len())
+    }
+}
+
+/// 按占用的内存算大小的位图缓存，满了先扔最久没用的。
+struct PixmapCache<K> {
+    entries: HashMap<K, CachedPixmap>,
+    bytes: usize,
+    clock: u64,
+    frame: u64,
+    limits: (usize, usize),
+}
+
+impl<K: Clone + Eq + Hash> PixmapCache<K> {
+    fn new(limits: (usize, usize)) -> Self {
+        Self { entries: HashMap::new(), bytes: 0, clock: 0, frame: 0, limits }
+    }
+
+    /// 缩小过的那份不够大时当作没有，要重新生成。
+    fn get(&mut self, key: &K, shown: u32) -> Option<Option<Rc<Pixmap>>> {
+        let entry = self.entries.get_mut(key)?;
+        let shown = if entry.frame == self.frame { shown.max(entry.shown) } else { shown };
+        if entry.reduced && entry.pixmap.as_ref().is_some_and(|pixmap| pixmap.width() < shown) {
+            return None;
+        }
+        self.clock += 1;
+        (entry.used, entry.frame, entry.shown) = (self.clock, self.frame, shown);
+        Some(entry.pixmap.clone())
+    }
+
+    fn insert(&mut self, key: K, pixmap: Option<Rc<Pixmap>>, shown: u32) {
+        self.clock += 1;
+        let entry = CachedPixmap { pixmap, used: self.clock, frame: self.frame, shown, reduced: false };
+        self.bytes += entry.bytes();
+        if let Some(old) = self.entries.insert(key, entry) {
+            self.bytes -= old.bytes();
+        }
+        if self.bytes > self.limits.0 {
+            self.make_room();
+        }
+    }
+
+    fn make_room(&mut self) {
+        let mut oldest: Vec<(u64, K)> = self.entries.iter().map(|(key, entry)| (entry.used, key.clone())).collect();
+        oldest.sort_unstable_by_key(|(used, _)| *used);
+        // 刚放进来的那个留着
+        oldest.pop();
+        for (_, key) in oldest {
+            // 腾出四分之一再停，不然接下来每放一个都要再排一遍
+            if self.bytes <= self.limits.0 / 4 * 3 {
+                break;
+            }
+            let current = self.entries[&key].frame == self.frame;
+            if !current || self.bytes > self.limits.1 {
+                self.bytes -= self.entries.remove(&key).map_or(0, |entry| entry.bytes());
+            }
+        }
+    }
+}
+
+/// 缩到一半大小，直到再缩就比画出来的还小。
+fn halved(pixmap: &Pixmap, shown: u32) -> Option<Pixmap> {
+    let mut small: Option<Pixmap> = None;
+    loop {
+        let from = small.as_ref().unwrap_or(pixmap);
+        let (width, height) = (from.width() / 2, from.height() / 2);
+        if width < shown.max(1) || height == 0 {
+            return small;
+        }
+        let stride = from.width() as usize * 4;
+        let source = from.data();
+        let mut next = Pixmap::new(width, height)?;
+        for (index, pixel) in next.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (index % width as usize, index / width as usize);
+            let at = y * 2 * stride + x * 8;
+            for (channel, value) in pixel.iter_mut().enumerate() {
+                let at = at + channel;
+                let sum = source[at] as u32 + source[at + 4] as u32 + source[at + stride] as u32 + source[at + stride + 4] as u32;
+                *value = (sum / 4) as u8;
+            }
+        }
+        small = Some(next);
+    }
+}
+
 pub struct Renderer {
     shapes: HashMap<String, (u64, Rc<Vec<Op>>)>,
     layouts: HashMap<String, (u64, Rc<TextLayout>)>,
-    texts: HashMap<(String, i32, Font, Color), Rc<Pixmap>>,
-    /// 解码失败也记下来，不用每帧重试
-    pictures: HashMap<PictureCacheKey, Option<Rc<Pixmap>>>,
+    texts: PixmapCache<(String, i32, Font, Color)>,
+    pictures: PixmapCache<PictureCacheKey>,
+    /// 正在缩放：矢量图先拉伸手头已有的位图，停下来再按新大小画清楚
+    pub hurry: bool,
+    /// 这一帧有矢量图是拉伸的
+    pub stretched: bool,
+}
+
+impl Default for Renderer {
+    fn default() -> Self {
+        Self {
+            shapes: HashMap::new(),
+            layouts: HashMap::new(),
+            texts: PixmapCache::new(TEXT_CACHE_BYTES),
+            pictures: PixmapCache::new(PICTURE_CACHE_BYTES),
+            hurry: false,
+            stretched: false,
+        }
+    }
 }
 
 impl Renderer {
+    /// 开始画新的一帧。只有没在这一帧用到的位图才会被优先清掉。
+    pub fn begin_frame(&mut self, hurry: bool) {
+        self.texts.frame += 1;
+        self.pictures.frame += 1;
+        self.hurry = hurry;
+        self.stretched = false;
+    }
+
     fn shape(&mut self, element: &Element) -> Rc<Vec<Op>> {
         let mut hasher = DefaultHasher::new();
         element.hash_shape(&mut hasher);
@@ -271,25 +443,33 @@ impl Renderer {
 
     /// 删除的元素不再占缓存。
     pub fn trim(&mut self, elements: &[Element]) {
-        if self.shapes.len() > elements.len() + SHAPE_CACHE_SLACK {
-            self.shapes.retain(|id, _| elements.iter().any(|element| element.id == *id));
-        }
-        if self.layouts.len() > elements.len() + SHAPE_CACHE_SLACK {
-            self.layouts.retain(|id, _| elements.iter().any(|element| element.id == *id));
+        if self.shapes.len().max(self.layouts.len()) > elements.len() + SHAPE_CACHE_SLACK {
+            let kept: HashSet<&str> = elements.iter().map(|element| element.id.as_str()).collect();
+            self.shapes.retain(|id, _| kept.contains(id.as_str()));
+            self.layouts.retain(|id, _| kept.contains(id.as_str()));
         }
     }
 
     fn picture(&mut self, picture: &Picture, width: u32, height: u32, view: &View) -> Option<Rc<Pixmap>> {
         let vector = picture::is_vector(picture);
+        let shown = width;
         // 位图只解码一次，画的时候再缩放
         let (width, height) = if vector { (width, height) } else { (0, 0) };
         let dark = view.dark && vector;
         let key = (picture.id.clone(), width, height, dark, view.bgra);
-        if let Some(cached) = self.pictures.get(&key) {
-            return cached.clone();
+        if let Some(cached) = self.pictures.get(&key, shown) {
+            return cached;
         }
-        if self.pictures.len() >= PICTURE_CACHE_LIMIT {
-            self.pictures.clear();
+        if vector && self.hurry {
+            let same = |other: &&PictureCacheKey| other.0 == key.0 && (other.3, other.4) == (key.3, key.4);
+            let nearest = self.pictures.entries.keys().filter(same).max_by_key(|other| other.1).cloned();
+            if let Some(cached) = nearest.and_then(|other| self.pictures.get(&other, shown)) {
+                self.stretched = true;
+                return cached;
+            }
+        }
+        if !vector {
+            self.shrink_pictures();
         }
         let mut pixmap = picture::rasterize(picture, width, height);
         if let Some(pixmap) = pixmap.as_mut().filter(|_| dark || view.bgra) {
@@ -307,20 +487,33 @@ impl Renderer {
             }
         }
         let pixmap = pixmap.map(Rc::new);
-        self.pictures.insert(key, pixmap.clone());
+        self.pictures.insert(key, pixmap.clone(), shown);
         pixmap
+    }
+
+    /// 照片一多就把它们缩到画出来够用的大小，免得一屏缩略图占几百兆，也免得放不下的每帧重新解码。
+    fn shrink_pictures(&mut self) {
+        if self.pictures.bytes <= PICTURE_CACHE_BYTES.0 / 2 {
+            return;
+        }
+        for (key, entry) in &mut self.pictures.entries {
+            let Some(small) = entry.pixmap.as_ref().filter(|_| key.1 == 0).and_then(|pixmap| halved(pixmap, entry.shown)) else {
+                continue;
+            };
+            self.pictures.bytes -= entry.bytes();
+            entry.pixmap = Some(Rc::new(small));
+            self.pictures.bytes += entry.bytes();
+            entry.reduced = true;
+        }
     }
 
     fn text(&mut self, text: &str, size: i32, font: Font, color: Color) -> Rc<Pixmap> {
         let key = (text.to_string(), size, font, color);
-        if let Some(pixmap) = self.texts.get(&key) {
-            return pixmap.clone();
-        }
-        if self.texts.len() >= TEXT_CACHE_LIMIT {
-            self.texts.clear();
+        if let Some(Some(pixmap)) = self.texts.get(&key, 0) {
+            return pixmap;
         }
         let pixmap = Rc::new(tint(&platform::render_text(text, size, font), color));
-        self.texts.insert(key, pixmap.clone());
+        self.texts.insert(key, Some(pixmap.clone()), 0);
         pixmap
     }
 
@@ -338,25 +531,23 @@ impl Renderer {
         // 连线上写了字：线在字那里断开
         let gap = (element.kind.is_linear() && !element.text.is_empty()).then(|| {
             let area = layout::label_box(element, &self.layout(element), measure);
-            let origin = vec2(element.x, element.y);
-            let mut mask = Mask::new(target.width(), target.height())?;
-            let local = Rect { x: area.x - origin.x, y: area.y - origin.y, ..area };
-            mask.fill_path(&PathBuilder::from_rect(tiny_skia::Rect::from_xywh(local.x, local.y, local.w, local.h)?), FillRule::Winding, true, transform);
-            mask.invert();
-            Some(mask)
+            Gap::new(target, tiny_skia::Rect::from_xywh(area.x - element.x, area.y - element.y, area.w, area.h)?, transform)
         });
         let gap = gap.flatten();
         for op in self.shape(element).iter() {
             match op {
                 Op::Fill { path, color, alpha: own } => {
-                    target.fill_path(path, &view.paint(*color, alpha * own), FillRule::Winding, transform, gap.as_ref());
+                    target.fill_path(path, &view.paint(*color, alpha * own), FillRule::Winding, transform, None);
                 }
                 Op::Stroke { path, color, width, dash } => {
                     let mut stroke = round_stroke(*width);
                     stroke.dash = dash.and_then(|(on, off)| StrokeDash::new(vec![on, off], 0.));
-                    target.stroke_path(path, &view.paint(*color, alpha), &stroke, transform, gap.as_ref());
+                    target.stroke_path(path, &view.paint(*color, alpha), &stroke, transform, None);
                 }
             }
+        }
+        if let Some(gap) = gap {
+            gap.restore(target);
         }
         // 评论不画在画布上
         if element.kind != Kind::Comment {
@@ -642,22 +833,29 @@ impl Renderer {
 
     /// 在 quads 盖住的地方铺不透明的 color，再把这些地方的字重画一遍，字不会被底色盖住。
     fn draw_text_marks(&mut self, target: &mut Pixmap, element: &Element, quads: &[[Vec2; 4]], view: &View, color: Color) {
-        let paint = view.ui_paint(color, 255);
-        let Some(mut mask) = Mask::new(target.width(), target.height()) else {
+        let paths: Vec<_> = quads.iter().filter_map(|quad| polygon_path(&quad.map(|corner| view.device(corner)))).collect();
+        for path in &paths {
+            target.fill_path(path, &view.ui_paint(color, 255), FillRule::Winding, Transform::identity(), None);
+        }
+        let join = |a: tiny_skia::Rect, b: tiny_skia::Rect| {
+            tiny_skia::Rect::from_ltrb(a.left().min(b.left()), a.top().min(b.top()), a.right().max(b.right()), a.bottom().max(b.bottom())).unwrap_or(a)
+        };
+        let covered = paths.iter().map(tiny_skia::Path::bounds).reduce(join);
+        let Some(area) = covered.and_then(|bounds| PixelArea::covering(target, bounds)).filter(|_| element.kind != Kind::Comment) else {
             return;
         };
-        for quad in quads {
-            let corners = quad.map(|corner| view.device(corner));
-            let Some(path) = polygon_path(&corners) else {
-                continue;
-            };
-            target.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-            mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+        // 只开颜色那么大的一小块来画字
+        let (Some(mut words), Some(mut mask)) = (Pixmap::new(area.w, area.h), Mask::new(area.w, area.h)) else {
+            return;
+        };
+        for path in &paths {
+            mask.fill_path(path, FillRule::Winding, true, Transform::from_translate(-(area.x as f32), -(area.y as f32)));
         }
-        if element.kind != Kind::Comment {
-            let alpha = element.style.opacity as f32 / 100.;
-            self.draw_text(target, element, view, element_transform(element, view), alpha, Some(&mask));
-        }
+        let corner = vec2(area.x as f32, area.y as f32) * (1. / view.factor());
+        let near = View { camera: Camera { scroll: view.camera.scroll - corner, ..view.camera }, ..*view };
+        let alpha = element.style.opacity as f32 / 100.;
+        self.draw_text(&mut words, element, &near, element_transform(element, &near), alpha, Some(&mask));
+        target.draw_pixmap(area.x as i32, area.y as i32, words.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     }
 
     /// 框选的矩形，或者多选时围住全部元素的虚线框。
@@ -688,6 +886,69 @@ impl Renderer {
                 ..Default::default()
             };
             target.stroke_path(&path, &view.paint(color, 1.), &stroke, Transform::identity(), None);
+        }
+    }
+}
+
+/// 位图里的一块，单位是像素。
+#[derive(Clone, Copy)]
+struct PixelArea {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl PixelArea {
+    /// 盖住 bounds 的那些像素，超出位图的不算；全在外面时是 None。
+    fn covering(target: &Pixmap, bounds: tiny_skia::Rect) -> Option<Self> {
+        let edge = |value: f32, limit: u32| value.clamp(0., limit as f32) as u32;
+        let (x, y) = (edge(bounds.left().floor(), target.width()), edge(bounds.top().floor(), target.height()));
+        let (right, bottom) = (edge(bounds.right().ceil(), target.width()), edge(bounds.bottom().ceil(), target.height()));
+        (right > x && bottom > y).then(|| Self { x, y, w: right - x, h: bottom - y })
+    }
+
+    /// 每一行在位图数据里的范围。
+    fn rows(self, target: &Pixmap) -> impl Iterator<Item = std::ops::Range<usize>> + use<> {
+        let width = target.width() as usize;
+        (self.y..self.y + self.h).map(move |y| {
+            let start = (y as usize * width + self.x as usize) * 4;
+            start..start + self.w as usize * 4
+        })
+    }
+}
+
+/// 连线在字那里断开：先记下字底下原来的画面，画完线再把那一块还原。
+/// 只动字那么大的一块，不用给每条线准备一张整屏的遮罩。
+struct Gap {
+    area: PixelArea,
+    mask: Mask,
+    backdrop: Vec<u8>,
+}
+
+impl Gap {
+    fn new(target: &Pixmap, label: tiny_skia::Rect, transform: Transform) -> Option<Self> {
+        let path = PathBuilder::from_rect(label).transform(transform)?;
+        let area = PixelArea::covering(target, path.bounds())?;
+        let mut mask = Mask::new(area.w, area.h)?;
+        mask.fill_path(&path, FillRule::Winding, true, Transform::from_translate(-(area.x as f32), -(area.y as f32)));
+        let mut backdrop = Vec::with_capacity(area.w as usize * area.h as usize * 4);
+        for row in area.rows(target) {
+            backdrop.extend_from_slice(&target.data()[row]);
+        }
+        Some(Self { area, mask, backdrop })
+    }
+
+    fn restore(self, target: &mut Pixmap) {
+        let old = self.backdrop.as_chunks::<4>().0;
+        let mut pixels = old.iter().zip(self.mask.data());
+        for row in self.area.rows(target) {
+            for (pixel, (old, coverage)) in target.data_mut()[row].as_chunks_mut::<4>().0.iter_mut().zip(&mut pixels) {
+                let coverage = *coverage as u32;
+                for (value, old) in pixel.iter_mut().zip(old) {
+                    *value = ((*old as u32 * coverage + *value as u32 * (255 - coverage) + 127) / 255) as u8;
+                }
+            }
         }
     }
 }
@@ -792,6 +1053,17 @@ pub fn export_region_bgra(elements: &[Element], from: Rect, scale: f32, size: (u
     Some(pixmap)
 }
 
+/// 导出时真正用的倍率：画布太大时压低，免得图片大到存不下。
+fn export_scale(area: Rect, scale: f32) -> f32 {
+    scale.min(EXPORT_MAX_EDGE / area.w.max(area.h)).max(0.01)
+}
+
+/// 按 scale 导出这块范围，图片有多少像素宽、多少像素高。
+pub fn export_size(area: Rect, scale: f32) -> (u32, u32) {
+    let scale = export_scale(area, scale);
+    ((area.w * scale).ceil() as u32, (area.h * scale).ceil() as u32)
+}
+
 fn export_with_format(
     renderer: &mut Renderer,
     elements: &[&Element],
@@ -801,8 +1073,9 @@ fn export_with_format(
     bgra: bool,
 ) -> Option<Pixmap> {
     let area = export_area(elements)?;
-    let scale = scale.min(EXPORT_MAX_EDGE / area.w.max(area.h)).max(0.01);
-    let mut pixmap = Pixmap::new((area.w * scale).ceil() as u32, (area.h * scale).ceil() as u32)?;
+    let (width, height) = export_size(area, scale);
+    let scale = export_scale(area, scale);
+    let mut pixmap = Pixmap::new(width, height)?;
     let view = View {
         camera: Camera {
             scroll: vec2(-area.x, -area.y),
@@ -891,6 +1164,86 @@ mod tests {
         shape.style.roughness = 0;
         shape.style.round = false;
         shape
+    }
+
+    #[test]
+    fn the_gap_for_a_label_leaves_what_was_behind_the_line() {
+        // 透明底和有底色时，字那一块都和没画线时一模一样；离字远的地方线还在
+        let mut line = Element::new(Kind::Arrow, "l".into(), 1, crate::whiteboard::core::model::Style { opacity: 60, ..Default::default() }, vec2(20., 60.));
+        line.points = vec![vec2(0., 0.), vec2(300., 0.)];
+        line.refresh_size();
+        line.text = "Yes".into();
+        for scale in [1., 1.5] {
+            let view = View { camera: Camera::default(), scale, dark: false, bgra: false };
+            for fill in [tiny_skia::Color::TRANSPARENT, tiny_skia::Color::from_rgba8(90, 160, 220, 255)] {
+                let mut before = Pixmap::new(520, 180).unwrap();
+                before.fill(fill);
+                let mut after = before.clone();
+                Renderer::default().draw(&mut after, &line, &view, 1.);
+                let label = layout::label_box(&line, &layout::layout(&line, measure), measure);
+                let y = (60. * scale) as u32;
+                let left = (label.x * scale).ceil() as u32 + 1;
+                assert_eq!(after.pixel(left, y), before.pixel(left, y));
+                assert_ne!(after.pixel((60. * scale) as u32, y), before.pixel((60. * scale) as u32, y));
+            }
+        }
+    }
+
+    #[test]
+    fn pixmap_cache_stays_within_its_budget_but_keeps_what_the_frame_uses() {
+        let pixmap = || Some(Rc::new(Pixmap::new(16, 16).unwrap()));
+        let one = 128 + 16 * 16 * 4;
+        let mut cache = PixmapCache::new((one * 4, one * 8));
+        for n in 0..4 {
+            cache.insert(n, pixmap(), 0);
+        }
+        // 新的一帧用到了 0，挤掉的是没用到的
+        cache.frame += 1;
+        assert!(cache.get(&0, 0).is_some());
+        cache.insert(4, pixmap(), 0);
+        assert!(cache.get(&0, 0).is_some() && cache.get(&4, 0).is_some());
+        assert!(cache.get(&1, 0).is_none());
+        // 一帧里要用的比平时的上限多，先都留着
+        cache.frame += 1;
+        for n in 10..17 {
+            cache.insert(n, pixmap(), 0);
+        }
+        assert!((10..17).all(|n| cache.get(&n, 0).is_some()));
+        // 再多也不超过硬上限
+        for n in 20..60 {
+            cache.insert(n, pixmap(), 0);
+            assert!(cache.bytes <= one * 8, "{}", cache.bytes);
+        }
+        assert_eq!(cache.bytes, cache.entries.values().map(CachedPixmap::bytes).sum::<usize>());
+    }
+
+    #[test]
+    fn halving_stops_before_the_picture_gets_smaller_than_shown() {
+        let mut big = Pixmap::new(400, 200).unwrap();
+        big.fill(tiny_skia::Color::from_rgba8(200, 100, 50, 255));
+        let small = halved(&big, 90).unwrap();
+        assert_eq!((small.width(), small.height()), (100, 50));
+        assert_eq!(small.pixel(99, 49), big.pixel(0, 0));
+        assert!(halved(&big, 201).is_none());
+        // 缩小过的那份不够大了，要重新解码
+        let mut cache = PixmapCache::new(PICTURE_CACHE_BYTES);
+        cache.insert(1, Some(Rc::new(small)), 90);
+        cache.entries.get_mut(&1).unwrap().reduced = true;
+        assert!(cache.get(&1, 100).is_some());
+        assert!(cache.get(&1, 101).is_none());
+    }
+
+    #[test]
+    fn measured_sizes_match_the_system_after_the_cache_turns_over() {
+        for n in 0..MEASURE_CACHE_LIMIT + 10 {
+            measure(&n.to_string(), 20., Font::Normal);
+        }
+        for text in ["0", "8200", "中文 mixed"] {
+            for _ in 0..2 {
+                let (width, height) = platform::measure_text(text, 20, Font::Normal);
+                assert_eq!(measure(text, 20., Font::Normal), (width as f32, height as f32));
+            }
+        }
     }
 
     #[test]
@@ -1114,5 +1467,15 @@ mod tests {
         assert_eq!(pixel(&pixmap, 60, 22), [0x2f, 0x6f, 0xed, 255]);
         assert_eq!(pixel(&pixmap, 32, 22), [255, 255, 255, 255]);
         assert_eq!(pixel(&pixmap, 28, 22), [0x2f, 0x6f, 0xed, 255]);
+    }
+
+    #[test]
+    fn export_size_matches_the_image_even_for_huge_boards() {
+        let far = [clean(Kind::Rectangle, 0., 0., 10., 10.), clean(Kind::Rectangle, 30_000., 100., 10., 10.)];
+        let shown: Vec<&Element> = far.iter().collect();
+        let size = export_size(export_area(&shown).unwrap(), 3.);
+        assert!(size.0 <= 8193, "{size:?}");
+        let pixmap = export(&mut Renderer::default(), &shown, 3., true).unwrap();
+        assert_eq!(size, (pixmap.width(), pixmap.height()));
     }
 }

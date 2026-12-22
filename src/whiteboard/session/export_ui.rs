@@ -180,10 +180,7 @@ impl WhiteboardSession {
                 image_cache::queue_drop_image(old);
             }
             dialog.size = vec2(area.w * fit, area.h * fit);
-            dialog.pixels = (
-                (area.w * dialog.scale).ceil() as u32,
-                (area.h * dialog.scale).ceil() as u32,
-            );
+            dialog.pixels = render::export_size(area, dialog.scale);
         }
     }
 

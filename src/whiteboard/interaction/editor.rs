@@ -1,5 +1,6 @@
 //! 画布的全部操作：工具、选择、拖动、文字编辑、撤销。不依赖窗口，board.rs 只负责把事件转过来再把结果画出来。
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::whiteboard::core::elbow;
@@ -162,6 +163,11 @@ pub struct Editor {
     disturbed: Vec<Rect>,
 }
 
+/// 按 id 查有没有，比在列表里一个个找快得多：全选几千个元素拖动时差别很大。
+fn id_set(ids: &[String]) -> HashSet<&str> {
+    ids.iter().map(String::as_str).collect()
+}
+
 impl Editor {
     pub fn new(measure: Measure, seed: u64) -> Self {
         Self {
@@ -214,7 +220,8 @@ impl Editor {
     }
 
     pub fn selected_elements(&self) -> impl Iterator<Item = &Element> {
-        self.elements.iter().filter(|element| self.is_selected(&element.id))
+        let selected = id_set(&self.selected);
+        self.elements.iter().filter(move |element| selected.contains(element.id.as_str()))
     }
 
     fn reach(&self, pixels: f32) -> f32 {
@@ -260,20 +267,24 @@ impl Editor {
 
     /// ids 连同它们所在的最外层编组里的其他元素：点中编组里的一个就是选中整组。
     fn with_groups(&self, mut ids: Vec<String>) -> Vec<String> {
-        let groups: Vec<String> = self
+        let chosen = id_set(&ids);
+        let groups: HashSet<&str> = self
             .elements
             .iter()
-            .filter(|element| ids.contains(&element.id))
-            .filter_map(|element| element.groups.last().cloned())
+            .filter(|element| chosen.contains(element.id.as_str()))
+            .filter_map(|element| element.groups.last().map(String::as_str))
             .collect();
         if groups.is_empty() {
             return ids;
         }
-        for element in &self.elements {
-            if element.groups.last().is_some_and(|group| groups.contains(group)) && !ids.contains(&element.id) {
-                ids.push(element.id.clone());
-            }
-        }
+        let added: Vec<String> = self
+            .elements
+            .iter()
+            .filter(|element| element.groups.last().is_some_and(|group| groups.contains(group.as_str())))
+            .filter(|element| !chosen.contains(element.id.as_str()))
+            .map(|element| element.id.clone())
+            .collect();
+        ids.extend(added);
         ids
     }
 
@@ -311,14 +322,10 @@ impl Editor {
 
     /// 选中的元素，加上选中的画框里面的元素。移动、复制、删除都按这个范围。
     fn grouped_ids(&self) -> Vec<String> {
-        let mut ids = self.selected.clone();
-        for element in &self.elements {
-            let inside = element.frame.as_ref().is_some_and(|frame| self.is_selected(frame));
-            if inside && !ids.contains(&element.id) {
-                ids.push(element.id.clone());
-            }
-        }
-        ids
+        let selected = id_set(&self.selected);
+        let inside = |element: &&Element| element.frame.as_ref().is_some_and(|frame| selected.contains(frame.as_str()));
+        let added = self.elements.iter().filter(inside).filter(|element| !selected.contains(element.id.as_str()));
+        self.selected.iter().cloned().chain(added.map(|element| element.id.clone())).collect()
     }
 
     /// 导出的范围：选中了元素时只导出选中的（连同画框里的），否则导出整个画布。
@@ -326,7 +333,8 @@ impl Editor {
     pub fn export_set(&self) -> Vec<&Element> {
         let drawn = || self.elements.iter().filter(|element| element.kind != Kind::Comment);
         let ids = self.grouped_ids();
-        let chosen: Vec<&Element> = drawn().filter(|element| ids.contains(&element.id)).collect();
+        let ids = id_set(&ids);
+        let chosen: Vec<&Element> = drawn().filter(|element| ids.contains(element.id.as_str())).collect();
         if chosen.is_empty() { drawn().collect() } else { chosen }
     }
 
@@ -410,12 +418,15 @@ impl Editor {
     /// 两端挪得一样多的（连同两头的形状一起拖走）整条平移，不改样子。
     fn sync_bindings(&mut self) {
         let mut updates = Vec::new();
+        let shapes: HashMap<&str, &Element> =
+            self.elements.iter().filter(|element| element.kind.can_bind()).map(|element| (element.id.as_str(), element)).collect();
+        let active = self.active();
         for (index, element) in self.elements.iter().enumerate() {
             if !element.kind.is_linear() || element.points.len() < 2 {
                 continue;
             }
             let resolve = |bind: &Option<Bind>| {
-                bind.as_ref().map(|bind| self.element(&bind.id).filter(|target| target.kind.can_bind()).map(|target| (target.point_at(bind.ratio), target.aabb())))
+                bind.as_ref().map(|bind| shapes.get(bind.id.as_str()).map(|target| (target.point_at(bind.ratio), target.aabb())))
             };
             let (start, end) = (resolve(&element.start_bind), resolve(&element.end_bind));
             let points = element.absolute_points();
@@ -457,7 +468,7 @@ impl Editor {
                     let reach = element.bounds().expanded(REROUTE_REACH);
                     let stale = moved
                         || !route::orthogonal(&points)
-                        || self.active(&element.id)
+                        || active.contains(element.id.as_str())
                         || self.disturbed.iter().any(|area| area.intersects(reach))
                         || route::blocked(&points, &obstacles);
                     if stale {
@@ -535,9 +546,10 @@ impl Editor {
 
     /// 要移动的连线如果另一头连着不动的形状，就从那个形状上断开。
     fn detach(&mut self, moving: &[String]) {
-        for element in self.elements.iter_mut().filter(|element| moving.contains(&element.id)) {
+        let moving = id_set(moving);
+        for element in self.elements.iter_mut().filter(|element| moving.contains(element.id.as_str())) {
             for bind in [&mut element.start_bind, &mut element.end_bind] {
-                if bind.as_ref().is_some_and(|bind| !moving.contains(&bind.id)) {
+                if bind.as_ref().is_some_and(|bind| !moving.contains(bind.id.as_str())) {
                     *bind = None;
                 }
             }
@@ -546,18 +558,19 @@ impl Editor {
 
     /// 拖动 ids 这些元素时会跟着变的连线：连在它们上面的，和从它们旁边经过的折线。
     fn bound_to(&self, ids: &[String]) -> Vec<String> {
+        let ids = id_set(ids);
         let moving: Vec<Rect> = self
             .elements
             .iter()
-            .filter(|element| ids.contains(&element.id) && Self::is_obstacle(element.kind))
+            .filter(|element| ids.contains(element.id.as_str()) && Self::is_obstacle(element.kind))
             .map(Element::aabb)
             .collect();
         self.elements
             .iter()
             .filter(|element| {
-                let bound = [&element.start_bind, &element.end_bind].into_iter().flatten().any(|bind| ids.contains(&bind.id));
+                let bound = [&element.start_bind, &element.end_bind].into_iter().flatten().any(|bind| ids.contains(bind.id.as_str()));
                 let reach = element.bounds().expanded(REROUTE_REACH);
-                bound || (element.is_elbow() && !ids.contains(&element.id) && moving.iter().any(|area| area.intersects(reach)))
+                bound || (element.is_elbow() && !ids.contains(element.id.as_str()) && moving.iter().any(|area| area.intersects(reach)))
             })
             .map(|element| element.id.clone())
             .collect()
@@ -565,22 +578,17 @@ impl Editor {
 
     /// 这次操作前后形状不一样的地方：动过的、新加的、删掉的形状各自占的范围。
     fn changed_areas(before: &[Element], after: &[Element]) -> Vec<Rect> {
-        let shapes = |elements: &[Element]| -> Vec<(String, Rect)> {
-            elements.iter().filter(|element| Self::is_obstacle(element.kind)).map(|element| (element.id.clone(), element.aabb())).collect()
-        };
+        fn shapes(elements: &[Element]) -> HashMap<&str, Rect> {
+            elements.iter().filter(|element| Editor::is_obstacle(element.kind)).map(|element| (element.id.as_str(), element.aabb())).collect()
+        }
         let (old, new) = (shapes(before), shapes(after));
         // 整个画布换掉了（打开文件）：新内容的连线原样留着
-        if !old.iter().any(|(id, _)| new.iter().any(|(other, _)| other == id)) {
+        if !old.keys().any(|id| new.contains_key(id)) {
             return Vec::new();
         }
-        let missing = |from: &[(String, Rect)], other: &[(String, Rect)]| -> Vec<Rect> {
-            from.iter().filter(|entry| !other.contains(entry)).map(|(_, area)| *area).collect()
-        };
         // 新加的形状不算：它真挡了路的话，被挡的折线自己会发现
-        let added = |(id, _): &(String, Rect)| !old.iter().any(|(other, _)| other == id);
-        let mut areas = missing(&old, &new);
-        areas.extend(new.iter().filter(|entry| !added(entry) && !old.contains(entry)).map(|(_, area)| *area));
-        areas
+        let moved = old.iter().filter(|(id, area)| new.get(*id) != Some(area));
+        moved.flat_map(|(id, area)| [Some(*area), new.get(id).copied()]).flatten().collect()
     }
 
     /// 围住全部选中元素的框。
@@ -660,19 +668,26 @@ impl Editor {
     }
 
     /// 正在被拖动或编辑的元素。其余元素这段时间不会变，画面可以复用。
-    pub fn active(&self, id: &str) -> bool {
-        let editing = self.editing.as_ref().is_some_and(|edit| edit.id == id);
-        editing
-            || self.followers.iter().any(|follower| follower == id)
-            || match &self.drag {
-                Drag::Create { id: active, .. } | Drag::Draw { id: active } | Drag::Rotate { id: active } => active == id,
-                Drag::Point { id: active, .. } | Drag::Segment { id: active, .. } | Drag::Insert { id: active, .. } => active == id,
-                Drag::Polyline { id: active } => active == id,
-                Drag::Resize { original, .. } => original.id == id,
-                Drag::Move { ids, .. } => ids.iter().any(|moving| moving == id),
-                Drag::Erase { ids } => ids.iter().any(|erased| erased == id),
-                _ => false,
+    pub fn active(&self) -> HashSet<&str> {
+        let mut active = id_set(&self.followers);
+        active.extend(self.editing.as_ref().map(|edit| edit.id.as_str()));
+        match &self.drag {
+            Drag::Create { id, .. }
+            | Drag::Draw { id }
+            | Drag::Rotate { id }
+            | Drag::Point { id, .. }
+            | Drag::Segment { id, .. }
+            | Drag::Insert { id, .. }
+            | Drag::Polyline { id } => {
+                active.insert(id);
             }
+            Drag::Resize { original, .. } => {
+                active.insert(&original.id);
+            }
+            Drag::Move { ids, .. } | Drag::Erase { ids } => active.extend(ids.iter().map(String::as_str)),
+            _ => {}
+        }
+        active
     }
 
     // ---- 撤销 ----
@@ -1183,7 +1198,8 @@ impl Editor {
                 if delta != Vec2::default() {
                     self.detach(ids);
                 }
-                for element in self.elements.iter_mut().filter(|element| ids.contains(&element.id)) {
+                let moving = id_set(ids);
+                for element in self.elements.iter_mut().filter(|element| moving.contains(element.id.as_str())) {
                     element.translate(delta);
                 }
                 relink = true;
@@ -3504,9 +3520,9 @@ mod tests {
         let still = draw(&mut editor, Kind::Rectangle, (0., 0.), (50., 50.));
         let moving = draw(&mut editor, Kind::Rectangle, (100., 0.), (150., 50.));
         editor.pointer_down(vec2(100., 25.), Button::Left, PLAIN, 1);
-        assert!(editor.active(&moving) && !editor.active(&still));
+        assert!(editor.active().contains(moving.as_str()) && !editor.active().contains(still.as_str()));
         editor.pointer_up();
-        assert!(!editor.active(&moving));
+        assert!(!editor.active().contains(moving.as_str()));
     }
 
     /// 沿着一圈点拖一遍套索。

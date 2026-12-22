@@ -31,7 +31,7 @@ use gpui_kit::component::{ActiveTheme, Sizable, WindowExt, v_flex};
 use gpui_kit::{
     Bounds, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, Hsla, MouseButton, Pixels, Point as GpuiPoint, Render, RenderImage,
-    Rgba, ScrollHandle, SharedString, Subscription, UTF16Selection, Window, canvas, div, point,
+    Rgba, ScrollHandle, SharedString, Subscription, Task, UTF16Selection, Window, canvas, div, point,
     prelude::*, px, rgba, size,
 };
 use image::{Frame, RgbaImage};
@@ -73,6 +73,8 @@ const WHEEL_ZOOM: f32 = 1.1;
 const BUTTON_ZOOM: f32 = 1.25;
 const NUDGE: f32 = 1.;
 const NUDGE_FAST: f32 = 10.;
+/// 缩放停下来多久后把矢量图重画清楚
+const SHARPEN_DELAY: Duration = Duration::from_millis(120);
 const NOTICE_TIME: Duration = Duration::from_secs(3);
 
 /// 选了填充方式但还没有背景色时用的颜色，否则点了看不出变化
@@ -198,6 +200,10 @@ pub struct WhiteboardSession {
     hover: Hover,
     /// 底图层（静态非活动元素），仅当底图元素或镜头变化时重画并上传 GPU
     base_layer: Option<(u64, Arc<RenderImage>)>,
+    /// 底图里有矢量图是缩放途中拉伸的，停下来要重画清楚
+    base_stretched: bool,
+    last_zoom: Option<f32>,
+    sharpen: Option<Task<()>>,
     /// 活动/浮层（拖拽元素、选框、手柄、套索、吸附、查找高亮、文字选区/光标、激光笔），仅覆盖紧贴脏矩形
     overlay_layer: Option<(u64, Bounds<Pixels>, Arc<RenderImage>)>,
     extras: SceneExtras,
@@ -355,6 +361,9 @@ impl WhiteboardSession {
             mouse: Vec2::default(),
             hover: Hover::Nothing,
             base_layer: None,
+            base_stretched: false,
+            last_zoom: None,
+            sharpen: None,
             overlay_layer: None,
             extras,
             initial_save_hash,
@@ -761,6 +770,9 @@ impl WhiteboardSession {
             bgra: true,
         };
         let font_epoch = platform::hand_font_epoch();
+        let active = editor.active();
+        let zooming = self.last_zoom.replace(view.camera.zoom).is_some_and(|zoom| zoom != view.camera.zoom);
+        self.renderer.begin_frame(zooming);
 
         // 1. 底图层：仅包含非活动元素，拖动/选框/光标闪烁/激光笔均不触发底图重绘与上传
         let mut base_hasher = DefaultHasher::new();
@@ -768,22 +780,24 @@ impl WhiteboardSession {
         for value in [view.camera.scroll.x, view.camera.scroll.y, view.camera.zoom] {
             value.to_bits().hash(&mut base_hasher);
         }
-        for element in editor.elements.iter().filter(|el| !editor.active(&el.id)) {
+        for element in editor.elements.iter().filter(|el| !active.contains(el.id.as_str())) {
             element.hash_all(&mut base_hasher);
         }
         let base_key = base_hasher.finish();
 
         let base_image = if let Some((cached, img)) = &self.base_layer
             && *cached == base_key
+            && (zooming || !self.base_stretched)
         {
             img.clone()
         } else {
             let mut pixmap = Pixmap::new(width, height)?;
             view.clear_color(&mut pixmap, canvas_bg);
-            for element in editor.elements.iter().filter(|el| !editor.active(&el.id)) {
+            for element in editor.elements.iter().filter(|el| !active.contains(el.id.as_str())) {
                 self.renderer.draw(&mut pixmap, element, &view, 1.);
             }
             self.renderer.trim(&editor.elements);
+            self.base_stretched = self.renderer.stretched;
             let img = RgbaImage::from_raw(width, height, pixmap.take())?;
             let img = Arc::new(RenderImage::new(vec![Frame::new(img)]));
             if let Some((_, old)) = self.base_layer.replace((base_key, img.clone())) {
@@ -793,7 +807,7 @@ impl WhiteboardSession {
         };
 
         // 2. 活动层：收集本帧需叠加绘制的动态内容并计算紧贴脏矩形
-        let has_active = editor.elements.iter().any(|el| editor.active(&el.id));
+        let has_active = !active.is_empty();
         let show_selection = editor.selects() && editor.editing.is_none() && !editor.selected.is_empty();
         let text_sel = editor.text_selection();
         let caret = editor.caret().filter(|_| caret_shown);
@@ -832,7 +846,7 @@ impl WhiteboardSession {
         for value in [view.camera.scroll.x, view.camera.scroll.y, view.camera.zoom] {
             value.to_bits().hash(&mut ov_hasher);
         }
-        for element in editor.elements.iter().filter(|el| editor.active(&el.id)) {
+        for element in editor.elements.iter().filter(|el| active.contains(el.id.as_str())) {
             element.hash_all(&mut ov_hasher);
         }
         editor.selected.hash(&mut ov_hasher);
@@ -929,7 +943,7 @@ impl WhiteboardSession {
                 }
             }
         }
-        for element in editor.elements.iter().filter(|el| editor.active(&el.id)) {
+        for element in editor.elements.iter().filter(|el| active.contains(el.id.as_str())) {
             expand_rect(&mut dirty, scene_rect_to_screen(footprint(element), cam).expanded(24.));
         }
         let mut single_sel = false;
@@ -1054,7 +1068,7 @@ impl WhiteboardSession {
             }
         }
         let erasing = editor.erasing();
-        for element in editor.elements.iter().filter(|el| editor.active(&el.id)) {
+        for element in editor.elements.iter().filter(|el| active.contains(el.id.as_str())) {
             let fade = if erasing.contains(&element.id) { ERASE_FADE } else { 1. };
             self.renderer.draw(&mut ov, element, &ov_view, fade);
         }
@@ -1189,7 +1203,17 @@ impl Render for WhiteboardSession {
         let entity_pre = entity.clone();
         let surface = canvas(
             move |bounds, _, cx| {
-                entity_pre.update(cx, |this, _| this.frame(bounds, scale, dark, accent, canvas_bg))
+                entity_pre.update(cx, |this, cx| {
+                    let layers = this.frame(bounds, scale, dark, accent, canvas_bg);
+                    // 缩放停下来一会儿后再画一遍清楚的；还在缩放时这个计时每帧重新开始
+                    this.sharpen = this.base_stretched.then(|| {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(SHARPEN_DELAY).await;
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        })
+                    });
+                    layers
+                })
             },
             move |bounds, layers, window, cx| {
                 if let Some(layers) = layers {

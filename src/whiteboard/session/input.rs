@@ -439,7 +439,7 @@ impl WhiteboardSession {
             self.import_in_background(cx, move |_| {
                 let picture = match picture::from_bytes(bytes) {
                     Some((picture, size)) => Imported::Picture(picture, size),
-                    None => text.map_or(Imported::Failed("wb_image_failed"), Imported::Pasted),
+                    None => text.map_or(Imported::BadPicture, Imported::Pasted),
                 };
                 vec![picture]
             });
@@ -476,7 +476,8 @@ impl WhiteboardSession {
                 self.glide_change(cx, |editor, viewport| editor.insert_picture(picture, size, viewport));
             }
             Imported::Pasted(text) => self.editor.paste(&text),
-            Imported::Failed(message) => self.notify_user(locale.text(message), cx),
+            Imported::BadPicture => self.notify_user(locale.text("wb_image_failed"), cx),
+            Imported::BadFile => self.notify_user(locale.text("wb_open_failed"), cx),
         }
     }
 
@@ -505,7 +506,7 @@ impl WhiteboardSession {
             let _ = this.update(cx, |this, cx| {
                 this.import_in_background(cx, move |_| {
                     let picture = read_limited(&path).and_then(picture::from_bytes);
-                    vec![picture.map_or(Imported::Failed("wb_image_failed"), |(picture, size)| Imported::Picture(picture, size))]
+                    vec![picture.map_or(Imported::BadPicture, |(picture, size)| Imported::Picture(picture, size))]
                 });
             });
         })
@@ -662,8 +663,9 @@ enum Imported {
     Elements(Vec<Element>),
     Picture(Picture, (f32, f32)),
     Pasted(String),
-    /// 读不出来，提示哪句话
-    Failed(&'static str),
+    /// 图片、文件读不出来
+    BadPicture,
+    BadFile,
 }
 
 /// 比这还大的文件不读：图片和白板都不会这么大，全读进内存只会卡住
@@ -678,7 +680,7 @@ impl Imported {
     /// 按内容认，认不出再看扩展名：带场景的 SVG 和 JSON 是白板，其余依次当图片、Mermaid。
     fn read(path: &Path, style: Style) -> Self {
         let Some(bytes) = read_limited(path) else {
-            return Self::Failed("wb_open_failed");
+            return Self::BadFile;
         };
         let extension = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
         if let Some(loaded) = svg_embed::extract_scene_json(&bytes).and_then(|scene| file::load(&scene)) {
@@ -687,7 +689,7 @@ impl Imported {
         if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "svg") {
             return match picture::from_bytes(bytes) {
                 Some((picture, size)) => Self::Picture(picture, size),
-                None => Self::Failed("wb_image_failed"),
+                None => Self::BadPicture,
             };
         }
         let text = match String::from_utf8(bytes) {
@@ -696,14 +698,14 @@ impl Imported {
             Err(error) => {
                 return match picture::from_bytes(error.into_bytes()) {
                     Some((picture, size)) => Self::Picture(picture, size),
-                    None => Self::Failed("wb_open_failed"),
+                    None => Self::BadFile,
                 };
             }
         };
         if let Some(loaded) = file::load(&text) {
             return Self::Scene(loaded);
         }
-        mermaid::import(&text, style).map_or(Self::Failed("wb_open_failed"), Self::Elements)
+        mermaid::import(&text, style).map_or(Self::BadFile, Self::Elements)
     }
 }
 

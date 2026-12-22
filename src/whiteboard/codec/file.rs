@@ -670,6 +670,8 @@ fn build_file_value(elements: &[Element], extras: &SceneExtras, measure: Measure
     value
 }
 
+/// 测试用：不带原文件里其他内容的保存
+#[cfg(test)]
 pub fn save(elements: &[Element], measure: Measure) -> String {
     save_with_extras(elements, &SceneExtras::default(), measure)
 }
