@@ -678,10 +678,18 @@ fn rename_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     if !case_only && fs::symlink_metadata(&to).is_ok() {
         return Err(ToolError::new("already_exists", format!("`{}` already exists", paths::display(&to))));
     }
+    // 新建出来的目录，改名没成的话要删掉
+    let missing: Vec<&Path> = to.ancestors().skip(1).take_while(|dir| !dir.exists()).collect();
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(&e))?;
     }
-    rename_no_clobber(&from, &to, case_only)?;
+    if let Err(err) = rename_no_clobber(&from, &to, case_only) {
+        for dir in missing {
+            // 只删得掉空目录
+            let _ = fs::remove_dir(dir);
+        }
+        return Err(err);
+    }
     Ok(json!({
         "path": paths::display(&from),
         "new_path": paths::display(&to),

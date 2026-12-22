@@ -304,8 +304,17 @@ pub fn open(
                     this.agent.load_history(&history);
                     cx.notify();
                 });
-                while let Some(req) = requests.next().await {
-                    // 设置要求确认的操作：先弹卡片，等用户答复（最多 60 秒），期间别的调用排队等着
+                // 等用户确认时先到的、不能插队的调用
+                let mut waiting = std::collections::VecDeque::new();
+                loop {
+                    let req = match waiting.pop_front() {
+                        Some(req) => req,
+                        None => match requests.next().await {
+                            Some(req) => req,
+                            None => break,
+                        },
+                    };
+                    // 设置要求确认的操作：先弹卡片，等用户答复（最多 60 秒）。期间只读的调用照常处理，其余排队等着
                     let ask = handle
                         .update(cx, |_, window, cx| {
                             weak.update(cx, |this, cx| {
@@ -316,13 +325,29 @@ pub fn open(
                         .and_then(Result::ok)
                         .flatten();
                     if let Some((key, answer)) = ask {
-                        let timeout = cx.background_executor().timer(ops::agent_ops::CONFIRM_TIMEOUT);
-                        let outcome = match futures::future::select(answer, Box::pin(timeout)).await {
-                            futures::future::Either::Left((Ok(true), _)) => ops::agent_ops::ConfirmAnswer::Allowed,
-                            futures::future::Either::Left(_) => ops::agent_ops::ConfirmAnswer::Declined,
-                            futures::future::Either::Right(_) => {
-                                let _ = weak.update(cx, |this, cx| this.agent_clear_confirm(key, cx));
-                                ops::agent_ops::ConfirmAnswer::TimedOut
+                        use futures::future::{Either, select};
+                        let timeout = Box::pin(cx.background_executor().timer(ops::agent_ops::CONFIRM_TIMEOUT));
+                        let mut answered = select(answer, timeout);
+                        let mut open = true;
+                        let outcome = loop {
+                            let event = if open {
+                                select(&mut answered, requests.next()).await
+                            } else {
+                                Either::Left(((&mut answered).await, requests.next()))
+                            };
+                            match event {
+                                Either::Left((Either::Left((Ok(true), _)), _)) => break ops::agent_ops::ConfirmAnswer::Allowed,
+                                Either::Left((Either::Left(_), _)) => break ops::agent_ops::ConfirmAnswer::Declined,
+                                Either::Left((Either::Right(_), _)) => {
+                                    let _ = weak.update(cx, |this, cx| this.agent_clear_confirm(key, cx));
+                                    break ops::agent_ops::ConfirmAnswer::TimedOut;
+                                }
+                                Either::Right((Some(next), _)) if crate::agent::tools::is_read_only(&next.tool) => {
+                                    let result = run_agent_call(&next, handle, &weak, cx).await;
+                                    let _ = next.reply.send(result);
+                                }
+                                Either::Right((Some(next), _)) => waiting.push_back(next),
+                                Either::Right((None, _)) => open = false,
                             }
                         };
                         if let Some(err) = outcome.error() {
@@ -334,25 +359,7 @@ pub fn open(
                             continue;
                         }
                     }
-                    let outcome = handle
-                        .update(cx, |_, window, cx| {
-                            weak.update(cx, |this, cx| {
-                                this.agent_begin_call(&req.tool, &req.args, req.client.as_deref(), req.session, window, cx)
-                            })
-                        })
-                        .ok()
-                        .and_then(Result::ok);
-                    let result = match outcome {
-                        Some(ops::agent_ops::AgentCallOutcome::Ready(res)) => res,
-                        Some(ops::agent_ops::AgentCallOutcome::Disk(job)) => {
-                            let (meta, disk_res) = cx.background_executor().spawn(async move { job.execute() }).await;
-                            weak.update(cx, |this, cx| this.agent_finish_disk_call(meta, disk_res, cx))
-                                .unwrap_or_else(|_| {
-                                    Err(crate::agent::tools::ToolError::new("unavailable", "The Plume window is closing"))
-                                })
-                        }
-                        None => Err(crate::agent::tools::ToolError::new("unavailable", "The Plume window is closing")),
-                    };
+                    let result = run_agent_call(&req, handle, &weak, cx).await;
                     let _ = req.reply.send(result);
                 }
             })
@@ -360,6 +367,34 @@ pub fn open(
         }
     })
     .detach();
+}
+
+/// 执行一次 AI 工具调用：先在界面线程上处理，要读写磁盘的部分放到后台
+#[cfg(windows)]
+async fn run_agent_call(
+    req: &crate::agent::host::AgentRequest,
+    handle: gpui_kit::AnyWindowHandle,
+    weak: &WeakEntity<MarkdownWorkspace>,
+    cx: &mut gpui_kit::AsyncApp,
+) -> Result<serde_json::Value, crate::agent::tools::ToolError> {
+    let closing = || crate::agent::tools::ToolError::new("unavailable", "The Plume window is closing");
+    let outcome = handle
+        .update(cx, |_, window, cx| {
+            weak.update(cx, |this, cx| {
+                this.agent_begin_call(&req.tool, &req.args, req.client.as_deref(), req.session, window, cx)
+            })
+        })
+        .ok()
+        .and_then(Result::ok);
+    match outcome {
+        Some(ops::agent_ops::AgentCallOutcome::Ready(res)) => res,
+        Some(ops::agent_ops::AgentCallOutcome::Disk(job)) => {
+            let (meta, disk_res) = cx.background_executor().spawn(async move { job.execute() }).await;
+            weak.update(cx, |this, cx| this.agent_finish_disk_call(meta, disk_res, cx))
+                .unwrap_or_else(|_| Err(closing()))
+        }
+        None => Err(closing()),
+    }
 }
 
 /// 全文脚注引用索引：ASCII 小写标签 → 引用它的叶子（文档顺序）。

@@ -114,6 +114,12 @@ fn tools_list_describes_every_tool() {
     let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
     assert_eq!(tool("read_doc")["inputSchema"]["required"], json!(["path"]));
     assert_eq!(tool("read_doc")["annotations"]["readOnlyHint"], true);
+    // 声明成只读的工具才能在等确认时插队；report_progress 不改文档，但有先后顺序，照常排队
+    for t in tools {
+        let name = t["name"].as_str().unwrap();
+        let hint = t["annotations"]["readOnlyHint"] == true;
+        assert!(hint || !crate::agent::tools::is_read_only(name), "{name}");
+    }
     assert_eq!(tool("edit_doc")["annotations"]["readOnlyHint"], false);
     assert_eq!(tool("delete_doc")["annotations"]["destructiveHint"], true);
     assert_eq!(tool("create_doc")["annotations"]["destructiveHint"], false);
