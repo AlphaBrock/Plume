@@ -327,6 +327,18 @@ mod tests {
     }
 
     #[test]
+    fn only_code_that_fits_a_page_is_kept_together() {
+        let kept = |line: &str, lines: usize| {
+            let md = format!("```\n{}```\n", format!("{line}\n").repeat(lines));
+            let bytes = render_docx("测试", &md, &ExportScope::new(None)).unwrap();
+            String::from_utf8(unzip_and_verify(&bytes)["word/document.xml"].clone()).unwrap().contains("<w:cantSplit/>")
+        };
+        assert!(kept("let a = 1;", 30));
+        assert!(!kept("let a = 1;", 31));
+        assert!(!kept(&"很长的一行 ".repeat(40), 15), "wrapped lines count too");
+    }
+
+    #[test]
     fn images_in_table_cells_shrink_to_column_width() {
         let dir = std::env::temp_dir().join(format!("md-docx-tblimg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

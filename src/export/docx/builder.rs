@@ -405,7 +405,6 @@ impl<'a> DocxBuilder<'a> {
         }
     }
 
-    /// `item`：标题写在列表项开头（`1. ## 标题`）时，带上列表编号
     /// 正文开头的一级标题是文档标题，用更大的 `Title` 样式，和网页、PDF 一样
     fn heading_style(&self, level: u8, out: &str) -> String {
         if level == 1 && out.is_empty() && !self.in_footnote {
@@ -415,6 +414,7 @@ impl<'a> DocxBuilder<'a> {
         }
     }
 
+    /// `item`：标题写在列表项开头（`1. ## 标题`）时，带上列表编号
     fn emit_heading(&mut self, h: &Heading, item: Option<ListContext>, out: &mut String) {
         let level = h.depth.clamp(1, 6);
         let bookmark = self
@@ -735,7 +735,13 @@ impl<'a> DocxBuilder<'a> {
         let gap = if show_lang { "<w:tcMar><w:top w:w=\"120\" w:type=\"dxa\"/></w:tcMar>" } else { "" };
         let text = code.value.trim_end_matches('\n');
         // 不长的代码整块放在一页，太长的允许跨页，免得前一页空一大片
-        let keep = if text.lines().count() <= 30 { "<w:trPr><w:cantSplit/></w:trPr>" } else { "" };
+        // 按折行后的行数算：9pt 的 Consolas 每个字符宽约 99 dxa，汉字算两个
+        let columns = (tbl_w.saturating_sub(ALERT_INSET_X_DXA) / 99).max(1) as usize;
+        let rows: usize = text
+            .lines()
+            .map(|line| line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>().div_ceil(columns).max(1))
+            .sum();
+        let keep = if rows <= 30 { "<w:trPr><w:cantSplit/></w:trPr>" } else { "" };
         // 行高固定：雅黑比 Consolas 高，不然有中文的行会比别的行宽
         let _ = write!(
             out,
