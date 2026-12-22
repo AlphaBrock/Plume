@@ -1,6 +1,6 @@
 //! 表格行列把手、插入点与单元格区域选择：
-//! - 光标在表格里时，表格上方画列把手、左侧画行把手；点一段选中整列/整行，Shift 点或沿把手拖动扩选
-//! - 按住已选中的把手拖动，整行/整列挪到新位置（表头不参与挪行）
+//! - 光标在表格里时，表格上方画列把手、左侧画行把手；点一段选中整列/整行，Shift 点（或按住 Shift 拖）扩选
+//! - 按住把手拖动，整行/整列挪到新位置；选中了多行多列就一起挪（见 table_drag.rs）。表头不参与挪行，从它拖起是扩选
 //! - 把手段与段之间的小圆点是插入点，悬停变成「+」并画出插入线，点击就在那条线的位置插入行/列
 //! - 从一个单元格拖到另一个单元格（或 Shift 点）选中矩形区域；Delete 清空/删除、Ctrl+C/X 复制成 Markdown 表格、Esc 取消
 //!
@@ -12,13 +12,15 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    App, Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollHandle, Window, point, px, rgb, rgba, size,
 };
 use gpui_kit::base::text::editor_host::Caret;
 
 use crate::markdown::richtext::{LeafAddr, RichBlock};
 use crate::ui::motion;
+use super::block_drag::neutral;
+use super::table_drag::{self, MotionChrome};
 use crate::ui::theme::Palette;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{EditorViewMode, TableEdit};
@@ -33,8 +35,6 @@ const BAR_HIT: f32 = 13.0;
 /// 插入点就在把手条上、两段之间的缝里；离分割线这么近算点在插入点上
 const DOT_OFF: f32 = BAR_GAP + BAR_W / 2.0;
 const DOT_HIT: f32 = 4.5;
-/// 按下已选中的把手后挪动超过这个距离才算开始拖动
-const MOVE_THRESHOLD: f32 = 3.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SelKind {
@@ -144,11 +144,12 @@ pub(crate) enum Zone {
 pub(crate) enum TableDrag {
     /// 沿把手拖动扩选
     Bars { cols: bool },
-    /// 按住已选中的把手：没挪动松开就是单选这一段，挪动了就是整段搬家
+    /// 按住能搬家的把手：没挪动松开就是单选这一段，挪动了就是整段搬家
     Move {
         cols: bool,
         span: (usize, usize),
         origin: Point<Pixels>,
+        pointer: Point<Pixels>,
         started: bool,
         drop: Option<usize>,
         click_idx: usize,
@@ -193,6 +194,10 @@ pub(crate) struct TableUi {
 pub(crate) struct TableGeom {
     pub block_id: u64,
     pub edges: TableEdges,
+    /// 画这一帧时内容原点在窗口里的位置（随滚动变）
+    pub scroll: [f32; 2],
+    /// 画的是真正的表格，不是拖动预览
+    pub live: bool,
 }
 
 pub(crate) type TableGeomSlot = Rc<RefCell<Option<TableGeom>>>;
@@ -251,25 +256,14 @@ fn zone_at(edges: &TableEdges, p: Point<Pixels>) -> Option<Zone> {
     None
 }
 
-/// 拖动整行/整列时的落点：离指针最近的分割线；落在原区间两头之内算没挪
-fn drop_target(edges: &TableEdges, cols: bool, span: (usize, usize), p: Point<Pixels>) -> Option<usize> {
-    let (lines, v, lo) = if cols {
-        (&edges.cols, f32::from(p.x), 0)
-    } else {
-        (&edges.rows, f32::from(p.y), 1)
-    };
-    let k = (lo..lines.len()).min_by(|&a, &b| {
-        (lines[a] - v).abs().total_cmp(&(lines[b] - v).abs())
-    })?;
-    (k < span.0 || k > span.1 + 1).then_some(k)
-}
-
 struct ChromeColors {
     accent: Hsla,
     bar: Hsla,
     bar_hover: Hsla,
     dot: Hsla,
     on_accent: Hsla,
+    /// 悬停在把手上时整行/整列的浅灰底
+    wash: Hsla,
 }
 
 fn rect(l: f32, t: f32, r: f32, b: f32) -> Bounds<Pixels> {
@@ -282,7 +276,7 @@ fn paint_chrome(
     edges: &TableEdges,
     sel: Option<CellSel>,
     hover: Option<Zone>,
-    drag: Option<TableDrag>,
+    moving: Option<&MotionChrome>,
     sel_anim: &Rc<RefCell<TableSelAnim>>,
     scroll: &ScrollHandle,
     reduce_motion: bool,
@@ -385,23 +379,55 @@ fn paint_chrome(
             colors.bar
         }
     };
+    // 指着没选中的把手：先用浅灰底标出按下去会选中、会拖走的是哪一行/列
+    if let Some(Zone::Bar { cols, idx }) = hover
+        && moving.is_none()
+        && !selected(cols, idx)
+        && idx < if cols { ncols } else { nrows }
+    {
+        let area = if cols {
+            rect(edges.cols[idx], t, edges.cols[idx + 1], b)
+        } else {
+            rect(l, edges.rows[idx], r, edges.rows[idx + 1])
+        };
+        window.paint_quad(fill(area, colors.wash));
+    }
+    // 拖动行列时把手跟着各自的行列走：(主方向, 另一个方向)
+    let shift = |cols: bool, i: usize| {
+        moving
+            .filter(|m| m.cols == cols)
+            .and_then(|m| m.offsets.get(i).copied())
+            .unwrap_or((0.0, 0.0))
+    };
+    let bar_color = |cols: bool, i: usize| match moving {
+        Some(m) if m.cols == cols && m.lifted.contains(&i) => colors.accent,
+        _ => bar_color(cols, i),
+    };
     let radius = px(BAR_W / 2.0);
+    // 拖着的那几段画在别的上面
+    let order = |cols: bool, n: usize| {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|i| moving.is_some_and(|m| m.cols == cols && m.lifted.contains(i)));
+        order
+    };
     // 列把手：每列一段，段与段之间留 2px
-    for c in 0..ncols {
+    for c in order(true, ncols) {
+        let (dx, dy) = shift(true, c);
         let seg = rect(
-            edges.cols[c] + 1.0,
-            t - BAR_GAP - BAR_W,
-            edges.cols[c + 1] - 1.0,
-            t - BAR_GAP,
+            edges.cols[c] + 1.0 + dx,
+            t - BAR_GAP - BAR_W + dy,
+            edges.cols[c + 1] - 1.0 + dx,
+            t - BAR_GAP + dy,
         );
         window.paint_quad(fill(seg, bar_color(true, c)).corner_radii(radius));
     }
-    for g in 0..nrows {
+    for g in order(false, nrows) {
+        let (dy, dx) = shift(false, g);
         let seg = rect(
-            l - BAR_GAP - BAR_W,
-            edges.rows[g] + 1.0,
-            l - BAR_GAP,
-            edges.rows[g + 1] - 1.0,
+            l - BAR_GAP - BAR_W + dx,
+            edges.rows[g] + 1.0 + dy,
+            l - BAR_GAP + dx,
+            edges.rows[g + 1] - 1.0 + dy,
         );
         window.paint_quad(fill(seg, bar_color(false, g)).corner_radii(radius));
     }
@@ -418,8 +444,7 @@ fn paint_chrome(
             window.paint_quad(fill(rect(cx - rad, cy - rad, cx + rad, cy + rad), colors.dot).corner_radii(px(rad)));
         }
     };
-    let moving = matches!(drag, Some(TableDrag::Move { started: true, .. }));
-    if !moving {
+    if moving.is_none() {
         for (k, &x) in edges.cols.iter().enumerate().take(ncols + 1) {
             let active = hover == Some(Zone::Insert { cols: true, at: k });
             dot(x, t - DOT_OFF, active, window);
@@ -433,30 +458,6 @@ fn paint_chrome(
             if active {
                 window.paint_quad(fill(rect(l, y - 1.0, r, y + 1.0), colors.accent));
             }
-        }
-    }
-
-    // 拖动整行/整列：落点画一条粗线（使用边界安全访问，防止表格撤销/修改瞬间越界 panic）
-    if let Some(TableDrag::Move {
-        cols,
-        started: true,
-        drop: Some(k),
-        ..
-    }) = drag
-    {
-        let line = if cols {
-            edges
-                .cols
-                .get(k)
-                .map(|&x| rect(x - 1.5, t - BAR_GAP - BAR_W, x + 1.5, b))
-        } else {
-            edges
-                .rows
-                .get(k)
-                .map(|&y| rect(l - BAR_GAP - BAR_W, y - 1.5, r, y + 1.5))
-        };
-        if let Some(line) = line {
-            window.paint_quad(fill(line, colors.accent).corner_radii(px(1.5)));
         }
     }
 }
@@ -515,16 +516,20 @@ impl MarkdownWorkspace {
     /// 换文档、切模式时清掉表格交互状态
     pub(in crate::workspace) fn reset_table_ui(&mut self) {
         self.table_ui = TableUi::default();
+        *self.table_motion.borrow_mut() = None;
         *self.table_geom.borrow_mut() = None;
         self.table_frames.borrow_mut().clear();
     }
 
-    /// 编辑区鼠标样式：悬停把手/插入点是手形，拖动整行整列时是抓手
+    /// 编辑区鼠标样式：能拖的把手上是张开的手，拖动整行整列时握住；插入点和表头行把手是手形
     pub(in crate::workspace) fn table_ui_cursor(&self) -> Option<CursorStyle> {
         match self.table_ui.drag {
             Some(TableDrag::Move { started: true, .. }) => Some(CursorStyle::ClosedHand),
             Some(_) => Some(CursorStyle::PointingHand),
-            None => self.table_ui.hover.map(|_| CursorStyle::PointingHand),
+            None => self.table_ui.hover.map(|z| match z {
+                Zone::Bar { cols, idx } if cols || idx > 0 => CursorStyle::OpenHand,
+                _ => CursorStyle::PointingHand,
+            }),
         }
     }
 
@@ -551,9 +556,10 @@ impl MarkdownWorkspace {
         }
         let aligns = alignments.clone();
         let frames = self.table_frames.clone();
-        let sel = self.valid_table_sel().map(|(_, s, ..)| s);
+        let moving = self.table_motion_chrome(block_id);
+        // 选区框等卡片落稳了再画
+        let sel = self.valid_table_sel().map(|(_, s, ..)| s).filter(|_| moving.is_none());
         let hover = self.table_ui.hover;
-        let drag = self.table_ui.drag;
         let sel_anim = self.table_ui.sel_anim.clone();
         let scroll = self.scroll_handle.clone();
         let reduce_motion = self.last_reduce_motion;
@@ -563,8 +569,26 @@ impl MarkdownWorkspace {
             bar_hover: if dark { rgba(0xffffff40).into() } else { rgb(0xc4cdd8).into() },
             dot: if dark { rgba(0xffffff38).into() } else { rgb(0xcbd5e1).into() },
             on_accent: rgb(0xffffff).into(),
+            wash: neutral(dark, 0.045),
         };
         Some(Box::new(move |geoms, window, _cx| {
+            let (sb, off) = (scroll.bounds(), scroll.offset());
+            let origin = [f32::from(sb.left() + off.x), f32::from(sb.top() + off.y)];
+            // 拖动预览只画了看得见的格子，行列位置用拖起来时记下的
+            if let Some(m) = moving {
+                let frame = frames.borrow().get(&block_id).map(|f| (f32::from(f.left()), f32::from(f.top())));
+                *slot.borrow_mut() = frame.map(|(x, y)| {
+                    let edges = TableEdges {
+                        rows: m.edges.rows.iter().map(|v| v + y).collect(),
+                        cols: m.edges.cols.iter().map(|v| v + x).collect(),
+                    };
+                    paint_chrome(
+                        block_id, &edges, None, None, Some(&m), &sel_anim, &scroll, reduce_motion, &colors, window,
+                    );
+                    TableGeom { block_id, edges, scroll: origin, live: false }
+                });
+                return;
+            }
             let entries: Vec<_> = cells
                 .iter()
                 .filter_map(|&(row, col, key)| geoms.get(&key).map(|g| (row, col, key, g.bounds())))
@@ -577,23 +601,27 @@ impl MarkdownWorkspace {
                 .then(|| table_edges(&entries, &aligns, frame_x))
                 .flatten()
                 .filter(|e| e.rows.len() == nrows + 1 && e.cols.len() == ncols + 1);
-            let Some(edges) = edges else {
+            let Some(mut edges) = edges else {
                 *slot.borrow_mut() = None;
                 return;
             };
+            if frame_x.is_some() {
+                let cells: Vec<_> = entries.iter().map(|e| (e.1, e.3)).collect();
+                table_drag::exact_cols(&cells, &aligns, &mut edges.cols);
+            }
             paint_chrome(
                 block_id,
                 &edges,
                 sel,
                 hover,
-                drag,
+                None,
                 &sel_anim,
                 &scroll,
                 reduce_motion,
                 &colors,
                 window,
             );
-            *slot.borrow_mut() = Some(TableGeom { block_id, edges });
+            *slot.borrow_mut() = Some(TableGeom { block_id, edges, scroll: origin, live: true });
         }))
     }
 
@@ -613,6 +641,8 @@ impl MarkdownWorkspace {
         self.dragging = false;
         self.table_ui.press_cell = None;
         self.selected_image = None;
+        // 上一次拖动还在落位：直接到位
+        *self.table_motion.borrow_mut() = None;
         match zone {
             Zone::Insert { cols: true, at } => {
                 self.doc.table_insert_col(idx, at);
@@ -645,14 +675,22 @@ impl MarkdownWorkspace {
                     let anchor = if cols { s.anchor.1 } else { s.anchor.0 };
                     self.table_ui.sel = Some(CellSel::line(block_id, cols, anchor, i));
                     self.table_ui.drag = Some(TableDrag::Bars { cols });
-                } else if let Some(s) = same.filter(|s| s.line_span(cols).contains(&i)) {
-                    let span = s.line_span(cols);
-                    let movable = cols || span.start >= 1;
+                } else {
+                    // 按在选区里就连同选区一起拖；没选中的（或选区带着表头、选了全部，整个搬不动）先单选这一段，接着拖就是搬它
+                    let span = same
+                        .map(|s| s.line_span(cols))
+                        .filter(|s| s.contains(&i) && table_drag::movable(cols, s, nrows, ncols));
+                    let movable = span.is_some() || table_drag::movable(cols, &(i..i + 1), nrows, ncols);
+                    if span.is_none() {
+                        self.table_ui.sel = Some(CellSel::line(block_id, cols, i, i));
+                    }
+                    let span = span.map_or((i, i), |s| (s.start, s.end - 1));
                     self.table_ui.drag = Some(if movable {
                         TableDrag::Move {
                             cols,
-                            span: (span.start, span.end - 1),
+                            span,
                             origin: event.position,
+                            pointer: event.position,
                             started: false,
                             drop: None,
                             click_idx: i,
@@ -660,12 +698,6 @@ impl MarkdownWorkspace {
                     } else {
                         TableDrag::Bars { cols }
                     });
-                    if !movable {
-                        self.table_ui.sel = Some(CellSel::line(block_id, cols, i, i));
-                    }
-                } else {
-                    self.table_ui.sel = Some(CellSel::line(block_id, cols, i, i));
-                    self.table_ui.drag = Some(TableDrag::Bars { cols });
                 }
                 // 光标放进选区第一格，当前块就是这张表（工具条、撤销都按它来）
                 let (rr, cc) = self.table_ui.sel.map_or((0..1, 0..1), |s| s.rect(nrows, ncols));
@@ -681,8 +713,15 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn table_ui_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
         if let Some(drag) = self.table_ui.drag {
             if event.pressed_button != Some(MouseButton::Left) {
-                self.table_ui.drag = None;
-                cx.notify();
+                // 在编辑区外松开了鼠标，没收到抬起事件：当作取消
+                if !self.cancel_table_drag(cx) {
+                    self.table_ui.drag = None;
+                    cx.notify();
+                }
+                return true;
+            }
+            if matches!(drag, TableDrag::Move { .. }) {
+                self.table_move_drag(event, cx);
                 return true;
             }
             let geom = self.table_geom.borrow();
@@ -706,30 +745,7 @@ impl MarkdownWorkspace {
                         }
                     }
                 }
-                TableDrag::Move {
-                    cols,
-                    span,
-                    origin,
-                    started,
-                    click_idx,
-                    ..
-                } => {
-                    let moved = (event.position.x - origin.x).abs().max((event.position.y - origin.y).abs());
-                    let started = started || f32::from(moved) > MOVE_THRESHOLD;
-                    let drop = started.then(|| drop_target(&edges, cols, span, event.position)).flatten();
-                    let next = TableDrag::Move {
-                        cols,
-                        span,
-                        origin,
-                        started,
-                        drop,
-                        click_idx,
-                    };
-                    if self.table_ui.drag != Some(next) {
-                        self.table_ui.drag = Some(next);
-                        cx.notify();
-                    }
-                }
+                TableDrag::Move { .. } => {}
             }
             return true;
         }
@@ -746,38 +762,28 @@ impl MarkdownWorkspace {
 
     /// 松开鼠标：结束把手拖动；整行整列拖到了新位置就真正挪过去
     pub(in crate::workspace) fn table_ui_mouse_up(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(drag) = self.table_ui.drag.take() else {
+        let Some(drag) = self.table_ui.drag else {
             self.table_ui.press_cell = None;
             return false;
         };
-        if let TableDrag::Move {
-            cols,
-            span: (a, b),
-            started,
-            drop,
-            click_idx,
-            ..
-        } = drag
-            && let Some((idx, sel, ..)) = self.valid_table_sel()
-        {
-            if !started {
+        if let TableDrag::Move { cols, span, started, drop, click_idx, .. } = drag {
+            if started {
+                self.drop_table_lines(cols, span, drop, cx);
+            } else if let Some((_, sel, ..)) = self.valid_table_sel() {
                 self.table_ui.sel = Some(CellSel::line(sel.block_id, cols, click_idx, click_idx));
-            } else if let Some(to) = drop {
-                let moved = if cols {
-                    self.doc.table_move_cols(idx, a..b + 1, to)
-                } else {
-                    self.doc.table_move_rows(idx, a - 1..b, to - 1).map(|s| s + 1)
-                };
-                if let Some(start) = moved {
-                    let end = start + (b - a);
-                    self.table_ui.sel = Some(CellSel::line(sel.block_id, cols, start, end));
-                    let addr = if cols { cell_addr(idx, 0, start) } else { cell_addr(idx, start, 0) };
-                    self.place_caret(addr, Caret::new(0), false);
-                }
             }
         }
+        self.table_ui.drag = None;
         cx.notify();
         true
+    }
+
+    /// 在编辑区外面（标题栏、状态栏、侧边栏）松开鼠标：拖着的把手也要收尾，离表格太远照样算取消
+    pub(in crate::workspace) fn table_ui_mouse_up_out(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.table_drag_point(event.position);
+        if self.table_ui.drag.is_some() && self.table_ui_mouse_up(cx) {
+            self.dragging = false;
+        }
     }
 
     /// 拖选文字时跨到同一张表的另一个格子：改成单元格区域选择。处理了返回 true
@@ -1190,19 +1196,6 @@ mod tests {
         assert_eq!(zone_at(&e, at(250.0, 240.0)), None);
         assert_eq!(zone_at(&e, at(300.0, 180.0)), None);
         assert_eq!(zone_at(&e, at(80.0, 230.0)), None);
-    }
-
-    #[test]
-    fn drop_target_skips_positions_that_do_not_move() {
-        let e = edges();
-        // 选中第 1 行（网格行 1），拖到最后
-        assert_eq!(drop_target(&e, false, (1, 1), at(90.0, 288.0)), Some(3));
-        // 拖到原位置上下沿都算没挪
-        assert_eq!(drop_target(&e, false, (1, 1), at(90.0, 231.0)), None);
-        assert_eq!(drop_target(&e, false, (1, 1), at(90.0, 259.0)), None);
-        // 行不能拖到表头上面
-        assert_eq!(drop_target(&e, false, (2, 2), at(90.0, 150.0)), Some(1));
-        assert_eq!(drop_target(&e, true, (2, 2), at(95.0, 190.0)), Some(0));
     }
 
     #[test]

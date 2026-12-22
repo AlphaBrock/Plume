@@ -454,6 +454,29 @@ fn table_move_rows_and_cols_keep_header_and_alignment() {
 }
 
 #[test]
+fn moving_several_columns_keeps_their_alignment_and_undoes_in_one_step() {
+    use crate::markdown::TableAlign::{Center, Left, None as Plain, Right};
+
+    let md = "| a | b | c | d |\n| --- | :---: | ---: | :--- |\n| 1 | **2** | `3` | 4 |\n";
+    let mut doc = RichDoc::from_markdown(md, None);
+    let before = doc.to_markdown();
+    let depth = doc.undo_depth();
+    // 中间两列一起挪到最后
+    assert_eq!(doc.table_move_cols(0, 1..3, 4), Some(2));
+    assert_eq!(doc.undo_depth(), depth + 1);
+    assert_eq!(table_cells(&doc), [vec!["a", "d", "b", "c"], vec!["1", "4", "**2**", "`3`"]]);
+    let RichBlock::Table { alignments, .. } = &doc.blocks[0] else { unreachable!() };
+    assert_eq!(alignments, &[Plain, Left, Center, Right]);
+    doc.undo();
+    assert_eq!(doc.to_markdown(), before);
+    // 越界、落在原处都不改文档
+    assert_eq!(doc.table_move_cols(0, 1..3, 2), None);
+    assert_eq!(doc.table_move_cols(0, 1..3, 9), None);
+    assert_eq!(doc.table_move_rows(0, 0..1, 9), None);
+    assert_eq!((doc.to_markdown(), doc.undo_depth()), (before, depth));
+}
+
+#[test]
 fn steps_after_a_depth_merge_into_one_undo_step() {
     let mut doc = RichDoc::from_markdown("a", None);
     let depth = doc.undo_depth();

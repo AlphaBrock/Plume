@@ -339,6 +339,7 @@ impl MarkdownWorkspace {
         }
         if !presenting {
             self.tick_block_motion(window);
+            self.tick_table_motion(window);
         }
         if !presenting && self.reveal_after_render.take() {
             let entity = cx.entity().downgrade();
@@ -542,8 +543,13 @@ impl MarkdownWorkspace {
                 let is_folded_code = matches!(block, RichBlock::CodeBlock { .. })
                     && !block.is_card_block()
                     && self.collapsed_code_blocks.contains(&block_id);
+                let table_motion = (!presenting && matches!(block, RichBlock::Table { .. }))
+                    .then(|| self.render_table_motion(block_id, &node, &rcx, font_size, pal, dark, window, cx))
+                    .flatten();
                 if is_folded_code {
                     div().into_any_element()
+                } else if let Some(preview) = table_motion {
+                    preview
                 } else {
                     // 逐块渲染时每块都算“第一块”，分割线上方不留白、下方却留 1.6 倍字号，上窄下宽；
                     // 分割线按最后一块画（不加下方留白），上下间距统一交给 block_margins
@@ -1436,6 +1442,7 @@ impl MarkdownWorkspace {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_wysiwyg_mouse_down))
             .on_mouse_move(cx.listener(Self::on_wysiwyg_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_wysiwyg_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, event, _, cx| this.table_ui_mouse_up_out(event, cx)))
             .child(surface_node)
             .on_mouse_down(
                 MouseButton::Right,

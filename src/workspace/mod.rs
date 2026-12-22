@@ -22,7 +22,7 @@ mod tabs;
 mod types;
 
 use chrome::menu;
-use ops::{block_drag, table_ui};
+use ops::{block_drag, table_drag, table_ui};
 use substates::{
     ANIMATION_DEFER_RETRY, DocViewCache, FindState, FootnoteHoverState, GlobalSearchState,
     HomeSettingsState,
@@ -618,6 +618,8 @@ pub struct MarkdownWorkspace {
     table_ui: table_ui::TableUi,
     table_geom: table_ui::TableGeomSlot,
     table_frames: table_ui::TableFrames,
+    /// 拖动表格行列时的预览和落位动画（见 table_drag.rs）
+    table_motion: RefCell<Option<table_drag::TableMotion>>,
     /// 拖动块手柄调整块位置（见 block_drag.rs）
     block_drag: Option<block_drag::BlockDrag>,
     /// 拖动的动画（让位、卡片浮起、空位、落下后的底色），渲染时每帧走一步

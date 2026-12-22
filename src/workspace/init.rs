@@ -932,6 +932,7 @@ impl MarkdownWorkspace {
             table_ui: Default::default(),
             table_geom: Rc::default(),
             table_frames: Rc::default(),
+            table_motion: RefCell::default(),
             block_drag: None,
             block_motion: RefCell::new(Default::default()),
             pending_scroll_leaf: None,

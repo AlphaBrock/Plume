@@ -42,9 +42,9 @@ const HEADING_RULE: f32 = 7.0;
 /// 块的位移（x, y），单位是像素
 type Shift = FrameSpring<2>;
 /// 0 到 1 之间的程度：浮起、透明度
-type Fade = FrameSpring<1>;
+pub(super) type Fade = FrameSpring<1>;
 
-fn slide<const N: usize>(from: [f32; N], to: [f32; N]) -> FrameSpring<N> {
+pub(super) fn slide<const N: usize>(from: [f32; N], to: [f32; N]) -> FrameSpring<N> {
     FrameSpring::new(from, to, motion::SPRING_DRAG).with_rest(0.05)
 }
 
@@ -55,11 +55,11 @@ fn slide_home(from: [f32; 2], prev: Option<&Shift>) -> Shift {
     s
 }
 
-fn fade(from: f32, to: f32, params: SpringParams) -> Fade {
+pub(super) fn fade(from: f32, to: f32, params: SpringParams) -> Fade {
     FrameSpring::new([from], [to], params)
 }
 
-fn unit(f: &Fade) -> f32 {
+pub(super) fn unit(f: &Fade) -> f32 {
     f.pos[0].clamp(0.0, 1.0)
 }
 
@@ -369,10 +369,10 @@ impl MarkdownWorkspace {
         self.block_motion.borrow().lift.is_some()
     }
 
-    /// 块拖拽/换序/缩进/落点微光是否有任意动画仍在推进（用于暂停离屏首测以保障动画帧率）
+    /// 块拖拽/换序/缩进/落点微光、表格行列拖动是否有任意动画仍在推进（用于暂停离屏首测以保障动画帧率）
     pub(in crate::workspace) fn block_motion_animating(&self) -> bool {
         let m = self.block_motion.borrow();
-        !m.shifts.is_empty() || m.lift.is_some() || m.slot.is_some() || m.glow.is_some()
+        !m.shifts.is_empty() || m.lift.is_some() || m.slot.is_some() || m.glow.is_some() || self.table_motion_active()
     }
 
     /// 卡片底板：页面底色 + 随浮起渐显的阴影，比块略宽一圈；画在一组块的第一块身上、盖住整组
@@ -545,8 +545,11 @@ impl MarkdownWorkspace {
         true
     }
 
-    /// 拖着块时按 Esc：取消拖动。没在拖时返回 false，按键照常处理
+    /// 拖着块或表格行列时按 Esc：取消拖动。没在拖时返回 false，按键照常处理
     pub(in crate::workspace) fn block_drag_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.cancel_table_drag(cx) {
+            return true;
+        }
         let dragging = self.block_drag.is_some();
         self.cancel_block_drag(cx);
         dragging
@@ -637,8 +640,16 @@ impl MarkdownWorkspace {
         let Some(drag) = self.block_drag.filter(|d| d.started) else {
             return false;
         };
+        if self.edge_scroll_step(f32::from(drag.pointer.y)) {
+            self.refresh_block_drop();
+            cx.notify();
+        }
+        true
+    }
+
+    /// 指针在编辑区上下边缘附近时滚一小步（越靠边越快）；真的滚动了返回 true
+    pub(super) fn edge_scroll_step(&self, y: f32) -> bool {
         let viewport = self.scroll_handle.bounds();
-        let y = f32::from(drag.pointer.y);
         let (top, bottom) = (f32::from(viewport.top()) + EDGE, f32::from(viewport.bottom()) - EDGE);
         let speed = if y < top {
             -((top - y).min(EDGE) / EDGE) * EDGE_SPEED
@@ -648,16 +659,15 @@ impl MarkdownWorkspace {
             0.0
         };
         if speed.abs() < 0.5 {
-            return true;
+            return false;
         }
         let offset = self.scroll_handle.offset();
         let max = f32::from(self.scroll_handle.max_offset().y).abs();
         let next = (f32::from(offset.y) - speed).clamp(-max, 0.0);
-        if (next - f32::from(offset.y)).abs() >= 0.5 {
-            self.scroll_handle.set_offset(point(offset.x, px(next)));
-            self.refresh_block_drop();
-            cx.notify();
+        if (next - f32::from(offset.y)).abs() < 0.5 {
+            return false;
         }
+        self.scroll_handle.set_offset(point(offset.x, px(next)));
         true
     }
 
@@ -669,12 +679,12 @@ fn heading_with_rule(block: &RichBlock) -> bool {
 }
 
 /// 中性的灰（亮色主题是黑、暗色主题是白，按透明度叠）：空位和落下后的底色都用它，不抢正文的颜色
-fn neutral(dark: bool, alpha: f32) -> Hsla {
+pub(super) fn neutral(dark: bool, alpha: f32) -> Hsla {
     if dark { gpui_kit::white().opacity(alpha) } else { gpui_kit::black().opacity(alpha) }
 }
 
 /// 卡片阴影：一圈细描边 + 柔和的投影，随浮起程度 `a` 渐显
-fn card_shadow(dark: bool, a: f32) -> Vec<BoxShadow> {
+pub(super) fn card_shadow(dark: bool, a: f32) -> Vec<BoxShadow> {
     let s = |color: Hsla, y: f32, blur: f32, spread: f32| BoxShadow {
         color: color.opacity(color.a * a),
         offset: point(px(0.), px(y)),

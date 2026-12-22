@@ -749,6 +749,7 @@ impl MarkdownWorkspace {
         self.show_home
             || self.document_covered()
             || self.block_drag_span().is_some()
+            || self.table_dragging()
             || self.mode != EditorViewMode::Wysiwyg
             || self.overlay.slash_menu.is_some()
             || self.overlay.block_menu.is_some()

@@ -38,6 +38,7 @@ impl MarkdownWorkspace {
             || self.overlay.slash_menu.is_some()
             || self.image_viewer.is_some()
             || self.whiteboard_editor.is_some()
+            || self.table_motion_active()
         {
             return None;
         }
