@@ -455,6 +455,7 @@
   "link_open": "Open Link",
   "link_edit": "Edit Link…",
   "link_remove": "Remove Link",
+  "link_changed_notice": "This text has changed, so the link was not updated",
   "ctx_cut": "Cut",
   "ctx_copy": "Copy",
   "ctx_copy_image": "Copy Image",

@@ -139,8 +139,8 @@ impl MarkdownWorkspace {
         let completing = self.links.autocomplete.is_some();
         let active_link_info = self.cursor_leaf.filter(|_| !presenting && !completing).and_then(|addr| {
             let rt = self.doc.leaf_rich_text(addr)?;
-            let (range, _text, url) = rt.link_at(self.cursor_head.index)?;
-            Some((addr.block_index(), addr, range, url))
+            let (_, _, url) = rt.link_at(self.cursor_head.index)?;
+            Some((addr.block_index(), url))
         });
 
         // ---- 虚拟化：只画视口上下各一屏以内的块，其余换成量好高度的占位 ----

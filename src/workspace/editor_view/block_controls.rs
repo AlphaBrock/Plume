@@ -1,6 +1,5 @@
 //! 块级交互控件：高亮提示块（Alert）、代码块头与语言选择浮层、源码块头，以及超链接/图片行内属性条。
 
-use std::ops::Range;
 
 use gpui_kit::{
     Anchor, AnyElement, ClipboardItem, Context, Focusable, FontWeight, Hsla, InteractiveElement,
@@ -597,87 +596,83 @@ impl MarkdownWorkspace {
         mut item_box: gpui_kit::Stateful<gpui_kit::Div>,
         idx: usize,
         block_id: u64,
-        active_link_info: &Option<(usize, LeafAddr, Range<usize>, String)>,
+        active_link_info: &Option<(usize, String)>,
         pal: Palette,
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
             // 光标位于超链接内时，展示与格式栏同一套风格的链接操作条（打开 / 编辑 / 移除链接）
-            if let Some((link_blk, link_addr, link_range, link_url)) = active_link_info.as_ref() {
-                let (link_blk, link_addr) = (*link_blk, *link_addr);
-                if link_blk == idx && self.selected_byte_range().is_empty() && self.selected_image.is_none() {
-                    let open_url = link_url.clone();
-                    let unlink_range = link_range.clone();
-                    item_box = item_box.child(motion::animate_popover_dir(
-                        h_flex()
-                            .mt(px(6.))
-                            .child(
-                                floating_toolbar(cx, true)
-                                    .max_w(px(560.))
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h(px(30.))
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .pl(px(8.))
-                                            .pr(px(4.))
-                                            .child(
-                                                Icon::default()
-                                                    .path(if link_url.starts_with("[[") {
-                                                        "icons/file-text.svg"
-                                                    } else {
-                                                        "icons/globe.svg"
-                                                    })
-                                                    .size(px(15.))
-                                                    .flex_shrink_0()
-                                                    .text_color(pal.accent),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(12.5))
-                                                    .text_color(pal.text_muted)
-                                                    .child(link_url.clone()),
-                                            ),
-                                    )
-                                    .child(tool_divider(pal))
-                                    .child(
-                                        tool_cell(("lnk-open", block_id), pal, false)
-                                            .child(tool_icon("icons/external-link.svg"))
-                                            .child(locale.text("link_open"))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_document_link(&open_url, None, window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        tool_cell(("lnk-edit", block_id), pal, false)
-                                            .child(tool_icon("icons/pencil.svg"))
-                                            .child(locale.text("link_edit"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_link_dialog(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        tool_icon_btn(
-                                            ("lnk-remove", block_id),
-                                            pal,
-                                            false,
-                                            "icons/unlink.svg",
-                                            locale.text("link_remove"),
+            if let Some((link_blk, link_url)) = active_link_info.as_ref()
+                && *link_blk == idx && self.selected_byte_range().is_empty() && self.selected_image.is_none()
+            {
+                let open_url = link_url.clone();
+                item_box = item_box.child(motion::animate_popover_dir(
+                    h_flex()
+                        .mt(px(6.))
+                        .child(
+                            floating_toolbar(cx, true)
+                                .max_w(px(560.))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(30.))
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .pl(px(8.))
+                                        .pr(px(4.))
+                                        .child(
+                                            Icon::default()
+                                                .path(if link_url.starts_with("[[") {
+                                                    "icons/file-text.svg"
+                                                } else {
+                                                    "icons/globe.svg"
+                                                })
+                                                .size(px(15.))
+                                                .flex_shrink_0()
+                                                .text_color(pal.accent),
                                         )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .text_color(pal.text_muted)
+                                                .child(link_url.clone()),
+                                        ),
+                                )
+                                .child(tool_divider(pal))
+                                .child(
+                                    tool_cell(("lnk-open", block_id), pal, false)
+                                        .child(tool_icon("icons/external-link.svg"))
+                                        .child(locale.text("link_open"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.remove_link(link_addr, unlink_range.clone(), window, cx);
+                                            this.open_document_link(&open_url, None, window, cx);
                                         })),
-                                    ),
-                            ),
-                        ("lnk-bar-anim", block_id),
-                        motion::PopoverDirection::Down(6.0),
-                    ));
-                }
+                                )
+                                .child(
+                                    tool_cell(("lnk-edit", block_id), pal, false)
+                                        .child(tool_icon("icons/pencil.svg"))
+                                        .child(locale.text("link_edit"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_link_dialog(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    tool_icon_btn(
+                                        ("lnk-remove", block_id),
+                                        pal,
+                                        false,
+                                        "icons/unlink.svg",
+                                        locale.text("link_remove"),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| this.remove_link(window, cx))),
+                                ),
+                        ),
+                    ("lnk-bar-anim", block_id),
+                    motion::PopoverDirection::Down(6.0),
+                ));
             }
 
             // 选中图片时在块下方展示属性工具条；表格单元格里的图片改由浮动栏贴着图片显示
@@ -700,18 +695,14 @@ impl MarkdownWorkspace {
         item_box
     }
 
-    /// 移除链接，保留文字
-    pub(in crate::workspace) fn remove_link(
-        &mut self,
-        addr: LeafAddr,
-        range: Range<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.doc.push_undo();
-        if let Some(rt) = self.doc.leaf_rich_text_mut(addr) {
-            rt.set_link(range, None);
-            self.doc.dirty = true;
+    /// 移除光标处的链接，保留文字
+    pub(in crate::workspace) fn remove_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let change = self.cursor_leaf.and_then(|addr| {
+            let (src, caret) = self.doc.leaf_rich_text(addr)?.unlink_change(self.cursor_head.index)?;
+            Some((addr, src, caret))
+        });
+        if let Some((addr, src, caret)) = change {
+            self.replace_leaf_source(addr, src, caret);
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();

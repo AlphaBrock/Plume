@@ -103,6 +103,9 @@ mod codec;
 mod footnote_ops;
 mod history;
 mod leaf_edit;
+mod link_edit;
+#[cfg(test)]
+mod link_edit_tests;
 mod list_ops;
 mod reveal;
 mod rich_text;
@@ -115,6 +118,7 @@ mod tests;
 
 pub use block::{LeafAddr, RichBlock};
 pub use block_ops::WhiteboardUploadFinish;
+pub use link_edit::{LinkChange, LinkDraft};
 pub use rich_text::RichText;
 pub use source_sync::SourceSyncTarget;
 pub use table_data::{grid_from_markdown, grid_from_sheet_text, grid_from_tsv, single_cell_text};

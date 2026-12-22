@@ -10,7 +10,6 @@ use gpui_kit::component::text::MarkdownNode;
 use crate::markdown::inline::build_shared as build_inline;
 use crate::markdown::inline::{self, ATOM_LEN, Atom, Elem, InlineView, Kind, Style, link_dest};
 use crate::markdown::richtext::{InlineContext, InlineFormat};
-use crate::markdown::wikilink;
 use crate::markdown::richtext::text_util::{
     clamp_str_boundary, escape_link_text, next_word_in_str, prev_word_in_str, set_html_attr,
     word_range_in,
@@ -126,6 +125,10 @@ impl RichText {
 
     pub fn src(&self) -> &str {
         &self.src
+    }
+
+    pub(super) fn defs(&self) -> &Arc<str> {
+        &self.defs
     }
 
     fn view(&self) -> &InlineView {
@@ -501,10 +504,10 @@ impl RichText {
             set_html_attr(&set_html_attr(old, "src", &url), "alt", &alt)
         } else if e.label.is_some() && e.url.as_deref() == Some(url.as_str()) && e.inner != e.src {
             let mut s = old.to_string();
-            s.replace_range(e.inner.start - e.src.start..e.inner.end - e.src.start, &alt);
+            s.replace_range(e.inner.start - e.src.start..e.inner.end - e.src.start, &escape_link_text(&alt));
             s
         } else {
-            format!("![{alt}]({})", link_dest(&url, e.title.as_deref()))
+            format!("![{}]({})", escape_link_text(&alt), link_dest(&url, e.title.as_deref()))
         };
         let mut src = self.src.clone();
         src.replace_range(e.src.clone(), &replacement);
@@ -560,7 +563,7 @@ impl RichText {
     }
 
     pub fn insert_image(&mut self, offset: usize, alt: String, url: String) -> usize {
-        let md = format!("![{alt}]({})", link_dest(&url, None));
+        let md = format!("![{}]({})", escape_link_text(&alt), link_dest(&url, None));
         let at = self.to_src(offset, false);
         let mut src = self.src.clone();
         src.insert_str(at, &md);
@@ -678,69 +681,8 @@ impl RichText {
         new_start..new_end
     }
 
-    /// 给显示范围加链接（已在链接里就改地址），`None` 去掉链接保留文字。
-    pub fn set_link(&mut self, range: Range<usize>, url: Option<String>) {
-        let a = clamp_str_boundary(&self.src, self.to_src(range.start, false));
-        let b = clamp_str_boundary(&self.src, self.to_src(range.end, true).max(a));
-        let v = self.view();
-        let mut hits: Vec<Elem> = v
-            .elems
-            .iter()
-            .filter(|e| e.kind == Kind::Link && e.src.start < b.max(a + 1) && a < e.src.end)
-            .cloned()
-            .collect();
-        // 过滤被外层包含的嵌套链接命中，防止从后往前替换缩短字符串后外层区间越界 panic
-        hits.sort_by_key(|e| (e.src.start, std::cmp::Reverse(e.src.end)));
-        let mut disjoint: Vec<Elem> = Vec::with_capacity(hits.len());
-        for e in hits {
-            if disjoint.last().is_some_and(|prev| e.src.start < prev.src.end) {
-                continue;
-            }
-            disjoint.push(e);
-        }
-        let mut src = self.src.clone();
-        let mut caret = a;
-        match url {
-            None => {
-                for e in disjoint.iter().rev() {
-                    let inner = self.src[e.inner.clone()].to_string();
-                    src.replace_range(e.src.clone(), &inner);
-                    caret = e.src.start + inner.len();
-                }
-            }
-            Some(url) => {
-                if let Some(e) = disjoint
-                    .iter()
-                    .find(|e| e.src.start <= a && b <= e.src.end)
-                {
-                    let text = &self.src[e.inner.clone()];
-                    // 双链只显示文件名时，改了目标文字也跟着变
-                    let label = if e.is_wiki() && e.inner.start == e.src.start + 2 { "" } else { text };
-                    let rep = wikilink::write(&url, label)
-                        .unwrap_or_else(|| format!("[{text}]({})", link_dest(&url, e.title.as_deref())));
-                    src.replace_range(e.src.clone(), &rep);
-                    caret = e.src.start + rep.len();
-                } else {
-                    let text = self.src[a..b].to_string();
-                    let rep = wikilink::write(&url, &text)
-                        .unwrap_or_else(|| format!("[{text}]({})", link_dest(&url, None)));
-                    src.replace_range(a..b, &rep);
-                    caret = a + rep.len();
-                }
-            }
-        }
-        self.set_src(src, caret);
-    }
-
-    /// 用链接替换显示范围（链接对话框）：文字是纯文字，返回链接后的显示偏移
-    pub fn replace_with_link(&mut self, range: Range<usize>, text: &str, url: &str) -> usize {
-        let a = self.to_src(range.start, false);
-        let b = self.to_src(range.end, true).max(a);
-        let md = wikilink::write(url, text)
-            .unwrap_or_else(|| format!("[{}]({})", escape_link_text(text), link_dest(url, None)));
-        let mut src = self.src.clone();
-        src.replace_range(a..b, &md);
-        let caret = a + md.len();
+    /// 换成新的源码，光标放在源码偏移 `caret`，返回它的显示偏移
+    pub fn replace_source(&mut self, src: String, caret: usize) -> usize {
         self.set_src(src, caret);
         self.to_disp(caret)
     }

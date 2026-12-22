@@ -250,6 +250,10 @@ impl<'a> Builder<'a> {
         let pieces = align(&self.src[r.clone()], r.start, restored.as_deref().unwrap_or(value), true);
         let disp: String = pieces.iter().map(|p| p.disp.as_str()).collect();
         let mut patterns = find_patterns(&disp);
+        if style.link.is_some() {
+            // 链接不能套链接：文字本身是网址时，点击去的是外层的地址
+            patterns.retain(|p| p.url.is_none());
+        }
         // 每个片段在显示里的起点
         let mut starts = Vec::with_capacity(pieces.len());
         let mut acc = 0;
@@ -382,6 +386,8 @@ impl<'a> Builder<'a> {
                 let inner = Style { strike: true, ..style.clone() };
                 self.wrap(Kind::Delete, r, &d.children, style, &inner);
             }
+            // markdown-rs 会在链接文字里再认出网址；链接不能套链接，按普通文字显示
+            Node::Link(l) if style.link.is_some() => self.children(&l.children, style),
             Node::Link(l) => {
                 let inner = Style {
                     link: Some(l.url.clone()),

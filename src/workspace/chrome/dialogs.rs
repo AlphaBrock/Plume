@@ -13,10 +13,11 @@ use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::dialog::{DialogFooter, DialogTitle};
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
 
 use crate::ui::text_field;
-use crate::markdown::richtext::{LeafAddr, RichDoc};
+use crate::markdown::richtext::{LeafAddr, LinkChange, LinkDraft, RichDoc};
 use crate::ui::{motion, theme};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{EditorViewMode, OverlayKind, action_button, lucide_icon};
@@ -319,38 +320,29 @@ impl MarkdownWorkspace {
         let Some(addr) = self.cursor_leaf else {
             return;
         };
-        let sel = self.selected_byte_range();
-        let (target_range, init_text, init_url) = if let Some(rt) = self.doc.leaf_rich_text(addr) {
-            if !sel.is_empty() {
-                let text = rt.slice(sel.clone()).plain_text();
-                let existing_url = rt.link_at(sel.start).map(|(_, _, u)| u).unwrap_or_default();
-                (sel, text, existing_url)
-            } else if let Some((lrange, ltext, lurl)) = rt.link_at(self.cursor_head.index) {
-                (lrange, ltext, lurl)
-            } else {
-                let pos = self.cursor_head.index;
-                (pos..pos, String::new(), "https://".to_string())
-            }
-        } else {
+        let (Some(rt), Some(block)) = (self.doc.leaf_rich_text(addr), self.doc.blocks.get(addr.block_index())) else {
             return;
         };
+        let block_id = block.id();
+        let mut draft = rt.link_draft(self.selected_byte_range(), self.cursor_head.index);
+        if draft.url.is_empty() {
+            draft.url = "https://".to_string();
+        }
+        let draft = Rc::new(draft);
 
         let text_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(locale.text("link_text_placeholder"))
-                .default_value(init_text)
+                .default_value(draft.text.clone())
         });
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(locale.text("link_url_placeholder"))
-                .default_value(if init_url.is_empty() {
-                    "https://".to_string()
-                } else {
-                    init_url
-                })
+                .default_value(draft.url.clone())
         });
         let focus_guard = Rc::new(Cell::new(true));
         let shake_epoch = Rc::new(Cell::new(0u64));
+        let text_shake_epoch = Rc::new(Cell::new(0u64));
         let weak = cx.entity().downgrade();
 
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -367,10 +359,11 @@ impl MarkdownWorkspace {
             let text_in = text_input.clone();
             let url_in = url_input.clone();
             let weak_ok = weak.clone();
-            let range_ok = target_range.clone();
+            let draft = draft.clone();
             let shake_submit = shake_epoch.clone();
+            let text_shake_submit = text_shake_epoch.clone();
             let submit: SubmitFn = Rc::new(move |window, cx| {
-                let link_text = text_in.read(cx).value().trim().to_string();
+                let display = text_in.read(cx).value().trim().to_string();
                 let link_url = url_in.read(cx).value().trim().to_string();
                 if link_url.is_empty() {
                     shake_submit.set(shake_submit.get().wrapping_add(1));
@@ -378,26 +371,18 @@ impl MarkdownWorkspace {
                     window.refresh();
                     return false;
                 }
-                let display = if link_text.is_empty() {
-                    link_url.clone()
-                } else {
-                    link_text
-                };
-                let _ = weak_ok.update(cx, |this, cx| {
-                    this.doc.push_undo();
-                    if let Some(rt) = this.doc.leaf_rich_text_mut(addr) {
-                        let end = rt.replace_with_link(range_ok.clone(), &display, &link_url);
-                        this.doc.dirty = true;
-                        this.doc.bump_revision();
-                        this.place_caret(addr, Caret::new(end), false);
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    }
-                });
+                let done = weak_ok.update(cx, |this, cx| this.apply_link(block_id, addr, &draft, &display, &link_url, window, cx));
+                if matches!(done, Ok(false)) {
+                    text_shake_submit.set(text_shake_submit.get().wrapping_add(1));
+                    text_in.update(cx, |s, cx| s.focus(window, cx));
+                    window.refresh();
+                    return false;
+                }
                 true
             });
             let submit_enter = submit.clone();
             let shake_x = motion::shake_offset_px("link-url-shake", shake_epoch.get(), window, cx);
+            let text_shake_x = motion::shake_offset_px("link-text-shake", text_shake_epoch.get(), window, cx);
             theme::dialog_surface(dialog, cx)
                 .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .centered()
@@ -406,7 +391,11 @@ impl MarkdownWorkspace {
                 .child(
                     v_flex()
                         .gap_3()
-                        .child(text_field::input(&text_input).cleanable(true))
+                        .child(motion::offset(
+                            text_shake_x,
+                            0.0,
+                            div().w_full().child(text_field::input(&text_input).cleanable(true)),
+                        ))
                         .child(motion::offset(
                             shake_x,
                             0.0,
@@ -426,6 +415,49 @@ impl MarkdownWorkspace {
                 ))
                 .on_ok(move |_, window, cx| submit_enter(window, cx))
         });
+    }
+
+    /// 应用链接对话框。显示文字写不成链接时返回 `false`，对话框留着让用户改
+    #[allow(clippy::too_many_arguments)]
+    fn apply_link(
+        &mut self,
+        block_id: u64,
+        addr: LeafAddr,
+        draft: &LinkDraft,
+        text: &str,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // 对话框开着时 AI 或外部程序可能改过文档：按块 ID 重新找到这一段
+        let addr = self.block_index_of(block_id).map(|ix| match addr {
+            LeafAddr::Block(_) => LeafAddr::Block(ix),
+            LeafAddr::TableCell { row, col, .. } => LeafAddr::TableCell { block: ix, row, col },
+        });
+        let found = addr.and_then(|addr| Some((addr, self.doc.leaf_rich_text(addr)?.link_change(draft, text, url))));
+        match found {
+            Some((_, LinkChange::BadText)) => return false,
+            Some((_, LinkChange::Unchanged)) => {}
+            Some((addr, LinkChange::Replace { src, caret })) => self.replace_leaf_source(addr, src, caret),
+            Some((_, LinkChange::Stale)) | None => {
+                window.push_notification(Notification::warning(Self::locale(cx).text("link_changed_notice")), cx);
+            }
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+        true
+    }
+
+    /// 换掉一段的源码，记一步撤销，光标放在源码偏移 `caret`
+    pub(in crate::workspace) fn replace_leaf_source(&mut self, addr: LeafAddr, src: String, caret: usize) {
+        self.doc.push_undo();
+        let Some(rt) = self.doc.leaf_rich_text_mut(addr) else {
+            return;
+        };
+        let at = rt.replace_source(src, caret);
+        self.doc.dirty = true;
+        self.doc.bump_revision();
+        self.place_caret(addr, Caret::new(at), false);
     }
 
     /// 打开脚注编辑对话框：同时支持修改脚注标识与说明内容，并自动同步全文所有 `[^label]` 引用与目标定义。

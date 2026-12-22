@@ -455,6 +455,7 @@
   "link_open": "打开链接",
   "link_edit": "编辑链接…",
   "link_remove": "移除链接",
+  "link_changed_notice": "这段文字已经变化，链接没有修改",
   "ctx_cut": "剪切",
   "ctx_copy": "复制",
   "ctx_copy_image": "复制图片",

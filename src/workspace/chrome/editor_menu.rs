@@ -342,7 +342,7 @@ impl MarkdownWorkspace {
         }
     }
 
-    fn block_index_of(&self, block_id: u64) -> Option<usize> {
+    pub(in crate::workspace) fn block_index_of(&self, block_id: u64) -> Option<usize> {
         self.doc.blocks.iter().position(|b| b.id() == block_id)
     }
 
@@ -565,15 +565,7 @@ impl MarkdownWorkspace {
                     .icon("icons/pencil.svg", None)
                     .shortcut("ctrl-k"),
                 copy_text_entry(locale.text("ctx_copy_link"), url),
-                MenuEntry::item(locale.text("link_remove"), |this, window, cx| {
-                    let Some(addr) = this.cursor_leaf else {
-                        return;
-                    };
-                    let link = this.doc.leaf_rich_text(addr).and_then(|rt| rt.link_at(this.cursor_head.index));
-                    if let Some((range, ..)) = link {
-                        this.remove_link(addr, range, window, cx);
-                    }
-                })
+                MenuEntry::item(locale.text("link_remove"), |this, window, cx| this.remove_link(window, cx))
                 .icon("icons/unlink.svg", None),
             ],
             InlineObject::Footnote { label } => match self.doc.find_footnote_def(&label) {
