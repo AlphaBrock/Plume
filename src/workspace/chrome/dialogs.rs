@@ -11,7 +11,7 @@ use gpui_kit::{
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{ActiveTheme, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::component::button::ButtonVariants;
-use gpui_kit::component::dialog::{DialogDescription, DialogFooter, DialogTitle};
+use gpui_kit::component::dialog::{DialogFooter, DialogTitle};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
 
@@ -56,7 +56,6 @@ impl MarkdownWorkspace {
 
     pub(in crate::workspace) fn open_confirm_alert_dialog<F>(
         title: String,
-        desc: &'static str,
         build_footer: F,
         window: &mut Window,
         cx: &mut App,
@@ -97,7 +96,6 @@ impl MarkdownWorkspace {
                         v_flex()
                             .font(theme::ui_font())
                             .w_full()
-                            .gap(px(8.))
                             .px(px(24.))
                             .pt(px(24.))
                             .child(
@@ -107,13 +105,6 @@ impl MarkdownWorkspace {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text)
                                     .child(title.clone()),
-                            )
-                            .child(
-                                DialogDescription::new()
-                                    .text_size(px(13.5))
-                                    .line_height(px(21.))
-                                    .text_color(pal.text_muted)
-                                    .child(desc),
                             ),
                     )
                 })

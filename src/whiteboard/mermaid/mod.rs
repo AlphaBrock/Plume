@@ -867,6 +867,7 @@ pub struct Diagram {
 
 impl Diagram {
     /// 能不能转成可以编辑的图形。
+    #[cfg(test)]
     pub fn editable(&self) -> bool {
         self.own.is_some() || self.graph.as_ref().is_some_and(|graph| !graph.nodes.is_empty())
     }

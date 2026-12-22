@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::dialog::{DialogDescription, DialogFooter, DialogTitle};
+use gpui_kit::component::dialog::{DialogFooter, DialogTitle};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme, Sizable, WindowExt, v_flex};
@@ -440,8 +440,7 @@ impl WhiteboardSession {
             return;
         }
         let locale = cx.global::<Shell>().locale;
-        let title = locale.text("wb_discard").to_string();
-        let desc = locale.text("wb_discard_confirm");
+        let title = locale.text("wb_discard_confirm");
         let cancel_label = locale.text("cancel");
         let discard_label = locale.text("wb_discard");
         let weak = cx.entity().downgrade();
@@ -449,7 +448,6 @@ impl WhiteboardSession {
             let dark = theme::is_dark(cx);
             let border_c = rgba(if dark { 0xffffff1a } else { 0x0f172a14 });
             let weak_ok = weak.clone();
-            let title = title.clone();
             let footer = DialogFooter::new()
                 .font(theme::ui_font())
                 .w_full()
@@ -497,7 +495,6 @@ impl WhiteboardSession {
                         v_flex()
                             .font(theme::ui_font())
                             .w_full()
-                            .gap(px(8.))
                             .px(px(24.))
                             .pt(px(24.))
                             .child(
@@ -506,14 +503,7 @@ impl WhiteboardSession {
                                     .line_height(px(24.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text)
-                                    .child(title.clone()),
-                            )
-                            .child(
-                                DialogDescription::new()
-                                    .text_size(px(13.5))
-                                    .line_height(px(21.))
-                                    .text_color(pal.text_muted)
-                                    .child(desc),
+                                    .child(title),
                             ),
                     )
                 })

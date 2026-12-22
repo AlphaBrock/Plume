@@ -36,7 +36,6 @@ const SAMPLE_EN: &str = "flowchart TD\n    A[Start] --> B{Condition?}\n    B -->
 pub(super) struct MermaidDialog {
     /// 要放进画布的元素，写错了画不出来时是空的
     elements: Vec<Element>,
-    editable: bool,
     preview: Option<Arc<RenderImage>>,
     /// 预览图显示多大
     size: Vec2,
@@ -136,7 +135,6 @@ impl WhiteboardSession {
                 .background_executor()
                 .spawn(async move {
                     let diagram = mermaid::render(&source)?;
-                    let editable = diagram.editable();
                     let elements = mermaid::lay_out(&diagram, style)?;
                     let shown: Vec<&Element> = elements.iter().collect();
                     let area = render::export_area(&shown).unwrap_or_default();
@@ -144,7 +142,7 @@ impl WhiteboardSession {
                     let mut renderer = render::Renderer::default();
                     let preview = render::export_toned(&mut renderer, &shown, fit * scale, true, dark).and_then(to_image);
                     let size = vec2(area.w * fit, area.h * fit);
-                    Ok::<_, String>((elements, editable, preview, size))
+                    Ok::<_, String>((elements, preview, size))
                 })
                 .await;
 
@@ -160,16 +158,14 @@ impl WhiteboardSession {
                     dialog.release();
                     dialog.rendering = false;
                     match res {
-                        Ok((elements, editable, preview, size)) => {
+                        Ok((elements, preview, size)) => {
                             dialog.elements = elements;
-                            dialog.editable = editable;
                             dialog.preview = preview;
                             dialog.size = size;
                             dialog.error = None;
                         }
                         Err(error) => {
                             dialog.elements.clear();
-                            dialog.editable = false;
                             dialog.insert_when_ready = false;
                             dialog.size = Vec2::default();
                             dialog.error = Some(error.into());
@@ -179,7 +175,7 @@ impl WhiteboardSession {
                 }
             });
             // 对话框已关或被更新的输入取代：交还多余预览纹理
-            if let Some(Ok((_, _, Some(image), _))) = pending {
+            if let Some(Ok((_, Some(image), _))) = pending {
                 image_cache::queue_drop_image(image);
             }
         })
@@ -255,11 +251,6 @@ impl WhiteboardSession {
         }
         let dialog = self.mermaid.as_ref()?;
         let t = |key| locale.text(key);
-        let hint = match (dialog.elements.is_empty(), dialog.editable) {
-            (true, _) => t("wb_mermaid_invalid"),
-            (false, true) => t("wb_mermaid_editable"),
-            (false, false) => t("wb_mermaid_picture"),
-        };
         let editor = div()
             .w(px(INPUT_WIDTH))
             .h(px(PREVIEW.1))
@@ -293,8 +284,7 @@ impl WhiteboardSession {
             });
         let actions = h_flex()
             .gap(px(8.))
-            .items_center()
-            .child(div().flex_1().text_xs().text_color(pal.text_muted).child(hint))
+            .justify_end()
             .child(
                 Button::new("wb-mermaid-cancel")
                     .outline()

@@ -1048,7 +1048,6 @@ impl MarkdownWorkspace {
         let save_label = locale.text("close_save");
         Self::open_confirm_alert_dialog(
             locale.format("unsaved_title", "name", &doc_title),
-            locale.text("close_unsaved_desc"),
             move |footer, _, cx| {
                 let danger_c = cx.theme().danger;
                 let save_w = save_weak.clone();

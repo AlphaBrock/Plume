@@ -3,7 +3,7 @@
 //! - 主页文档总览（`Breadcrumb` 面包屑、`Empty` 空状态卡片、`Tag` 数量徽章与统一菜单浮层）
 //! - 编辑器顶部居中 `Toolbar` / `ToolbarGroup` 格式工具栏 + `Command` / `Kbd` / `FocusTrapElement` 命令面板
 //! - `/` 斜杠快速插入面板、块级操作菜单、Emoji 选择器、代码块语言检索与统一右键菜单
-//! - `AlertDialog` + `DialogTitle` / `DialogDescription` / `DialogFooter` 未保存与删除确认，链接/图片/表格弹窗
+//! - `AlertDialog` + `DialogTitle` / `DialogFooter` 未保存与删除确认，链接/图片/表格弹窗
 //! - 原生 `Tree` 文件树、`TabBar`（segmented / underline）、`Clipboard`、`Notification`、`StatusBar`、`Scrollbar`、`Popover`、`Switch`、`Separator`、`Icon`
 //! - 所有文件/目录对话框均为 GPUI 原生异步调用 + 后台线程读写，零卡顿、零重入崩溃
 

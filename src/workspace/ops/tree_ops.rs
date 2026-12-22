@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use gpui_kit::{App, Context, ParentElement, Styled, Window, div, px};
 use gpui_kit::component::button::ButtonVariants;
-use gpui_kit::component::{ActiveTheme, Icon, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, WindowExt, v_flex};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
@@ -16,7 +16,7 @@ use gpui_kit::prelude::*;
 use crate::{platform, storage};
 use crate::storage::sidebar::{self, scan_tree_nodes};
 use crate::ui::i18n::Locale;
-use crate::ui::{motion, theme};
+use crate::ui::motion;
 use crate::workspace::chrome::menu::MenuEntry;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{SidebarTab, action_button};
@@ -60,7 +60,7 @@ impl MarkdownWorkspace {
         .detach();
     }
 
-    /// 弹窗里显示的位置：相对工作区根目录的路径，根目录本身（或非当前工作区）显示它自己的名字。
+    /// 弹窗标题里显示的位置：相对工作区根目录的路径，根目录本身（或非当前工作区）显示它自己的名字。
     fn tree_location_label(&self, dir: &Path) -> String {
         if let Some(root) = self.folder_root.as_deref()
             && sidebar::path_within(dir, root)
@@ -109,8 +109,7 @@ impl MarkdownWorkspace {
     #[allow(clippy::too_many_arguments)]
     fn open_name_dialog(
         &mut self,
-        title: &'static str,
-        location: Option<String>,
+        title: String,
         initial: String,
         ok_text: &'static str,
         on_ok: impl Fn(&mut Self, &str, &mut Window, &mut Context<Self>) -> Result<(), String> + 'static,
@@ -118,7 +117,6 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         let locale = Self::locale(cx);
-        let pal = theme::palette(cx);
         let select_initial = !initial.is_empty();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
         let focus_guard = Rc::new(Cell::new(true));
@@ -169,28 +167,10 @@ impl MarkdownWorkspace {
                 .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .centered()
                 .w(px(400.))
-                .title(title)
+                .title(div().pr(px(24.)).truncate().child(title.clone()))
                 .child(
                     v_flex()
                         .gap_2()
-                        .when_some(location.clone(), |d, loc| {
-                            d.child(
-                                h_flex()
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .min_w_0()
-                                    .text_size(px(12.5))
-                                    .text_color(pal.text_muted)
-                                    .child(
-                                        Icon::default()
-                                            .path("icons/folder.svg")
-                                            .size(px(13.))
-                                            .flex_shrink_0()
-                                            .text_color(pal.text_muted),
-                                    )
-                                    .child(div().min_w_0().truncate().child(loc)),
-                            )
-                        })
                         .child(motion::offset(
                             shake_x,
                             0.0,
@@ -433,10 +413,9 @@ impl MarkdownWorkspace {
     /// 在 `dir` 里新建 Markdown 文件，建好后打开它。
     pub(in crate::workspace) fn new_file_in(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
-        let location = Some(self.tree_location_label(&dir));
+        let folder = self.tree_location_label(&dir);
         self.open_name_dialog(
-            locale.text("tree_new_file"),
-            location,
+            locale.format("tree_new_file_in", "folder", &folder),
             String::new(),
             locale.text("tree_create"),
             move |this, raw, window, cx| {
@@ -462,10 +441,9 @@ impl MarkdownWorkspace {
     /// 在 `dir` 里新建文件夹。
     pub(in crate::workspace) fn new_folder_in(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
-        let location = Some(self.tree_location_label(&dir));
+        let folder = self.tree_location_label(&dir);
         self.open_name_dialog(
-            locale.text("tree_new_folder"),
-            location,
+            locale.format("tree_new_folder_in", "folder", &folder),
             String::new(),
             locale.text("tree_create"),
             move |this, raw, _, cx| {
@@ -496,8 +474,7 @@ impl MarkdownWorkspace {
             .filter(|_| !is_dir)
             .map(|e| e.to_string_lossy().into_owned());
         self.open_name_dialog(
-            locale.text("tree_rename"),
-            None,
+            locale.text("tree_rename").to_string(),
             current,
             locale.text("tree_rename"),
             move |this, raw, _, cx| {
@@ -567,23 +544,16 @@ impl MarkdownWorkspace {
     /// 确认后把文件或文件夹移到回收站（使用统一的确认对话框）。
     pub(in crate::workspace) fn delete_tree_entry(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
-        let is_dir = path.is_dir();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let title = locale.format("tree_delete_title", "name", &name);
-        let desc = if is_dir {
-            locale.text("tree_delete_folder_desc")
-        } else {
-            locale.text("tree_delete_file_desc")
-        };
         let weak = cx.entity().downgrade();
         // 同 open_name_dialog：先把焦点放回工作区或文件树，关掉确认框后快捷键还能用
         self.restore_tree_or_workspace_focus(window, cx);
         Self::open_confirm_alert_dialog(
             title,
-            desc,
             move |footer, _, _| {
                 let weak_ok = weak.clone();
                 let path = path.clone();

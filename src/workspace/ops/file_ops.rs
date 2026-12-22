@@ -5,11 +5,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui_kit::{
-    App, Context, IntoElement, ParentElement, PathPromptOptions, Styled, Window, div, px,
-};
-use gpui_kit::component::{ActiveTheme, WindowExt};
-use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::{App, Context, FontWeight, IntoElement, ParentElement, PathPromptOptions, Styled, Window, div, rems};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme, Icon, IconName, WindowExt, h_flex};
 use gpui_kit::prelude::*;
 
 use crate::export::html as export;
@@ -52,7 +50,6 @@ fn push_exported_notification(path: PathBuf, window: &mut Window, cx: &mut App) 
         .and_then(|n| n.to_str())
         .unwrap_or_default();
     let title = locale.format("exported_notice", "name", &file_name);
-    let hint = locale.text("exported_reveal_hint");
     let action_label = locale.text("exported_reveal_action");
     let btn_id: gpui_kit::SharedString = format!("export-reveal-{}", path.display()).into();
     let btn_path = path.clone();
@@ -60,15 +57,21 @@ fn push_exported_notification(path: PathBuf, window: &mut Window, cx: &mut App) 
 
     window.push_notification(
         Notification::new()
-            .with_type(NotificationType::Success)
             .items_center()
-            .title(title)
+            // 组件自带的图标固定在顶部，只有一行字时会比文字和按钮高；自己把图标和文字放在一行里
             .content(move |_, _, cx| {
-                div()
-                    .mt(px(2.))
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(hint)
+                h_flex()
+                    .items_start()
+                    .gap_3()
+                    .text_sm()
+                    .line_height(rems(1.25))
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .h(rems(1.25))
+                            .child(Icon::new(IconName::CircleCheck).text_color(cx.theme().success)),
+                    )
+                    .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
                     .into_any_element()
             })
             .cursor_pointer()
