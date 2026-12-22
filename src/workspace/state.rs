@@ -17,7 +17,7 @@ use crate::storage::sidebar::{self, scan_tree_nodes, tree_nodes_to_items};
 use crate::ui::i18n::Locale;
 use crate::ui::{motion, theme};
 use crate::workspace::{FootnoteRefIndex, MarkdownWorkspace, content_hash, editor_view, tabs};
-use crate::workspace::substates::memo;
+use crate::workspace::substates::{ParkedSourceView, memo};
 use crate::workspace::types::{
     DocBlockIndex, EditorViewMode, HomeTab, SettingsPage, SidebarTab,
 };
@@ -110,11 +110,12 @@ impl MarkdownWorkspace {
         if !self.doc.dirty {
             return;
         }
-        // WYSIWYG 模式下内容未变化直接 O(1) 跳过，避免每 2 秒全量序列化文档
-        if self.mode == EditorViewMode::Wysiwyg && self.last_recovery_rev == Some(self.doc.revision) {
+        // 正文在文档里（WYSIWYG，或源码编辑器已清空）且未变化时直接 O(1) 跳过，避免每 2 秒全量序列化文档
+        let in_doc = !self.source_editor_live();
+        if in_doc && self.last_recovery_rev == Some(self.doc.revision) {
             return;
         }
-        let rev = (self.mode == EditorViewMode::Wysiwyg).then_some(self.doc.revision);
+        let rev = in_doc.then_some(self.doc.revision);
         let data = self.recovery_data(cx);
         let hash = content_hash(&data.content);
         if self.last_recovery_hash == Some(hash) {
@@ -223,16 +224,47 @@ impl MarkdownWorkspace {
             return;
         }
         self.source.prev_len.set(md.len());
+        let parked = self.source.note_loaded(key);
         self.with_sync_suppressed(|this| {
             this.source_editor.update(cx, |s, cx| {
                 s.set_value(md, window, cx);
+                // 主页上清空过：光标、选区和滚动放回原处（文档变短了由编辑器自己夹到末尾）
+                if let Some(view) = parked {
+                    s.set_selections(view.selections, cx);
+                    s.set_scroll_y_f64(view.scroll_y, cx);
+                }
                 if focus {
                     s.focus(window, cx);
                 }
             });
         });
-        self.source.synced_key = Some(key);
-        self.source.edited_since_sync = false;
+    }
+
+    /// 源码编辑器里现在是不是当前文档的正文。所见即所得下，或主页久置后被清空时都不是，正文以 `doc` 为准。
+    /// 要读源码正文的地方看它（或直接用 `current_markdown`），不能只看 `mode`
+    pub(super) fn source_editor_live(&self) -> bool {
+        self.mode != EditorViewMode::Wysiwyg && self.source.parked.is_none()
+    }
+
+    /// 源码编辑器在主页上被清空过就从文档重新载入，光标和滚动放回原处；没清空过是 O(1) 空操作。
+    /// 要显示源码编辑器、或往里面写东西之前调用
+    pub(super) fn ensure_source_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == EditorViewMode::Wysiwyg || self.source.parked.is_none() {
+            return;
+        }
+        self.load_source_editor_from_doc(false, window, cx);
+        self.refresh_search(cx);
+    }
+
+    /// 从主页回到编辑区。凡是把 `show_home` 改回 `false`、接着显示或操作当前文档的地方都走这里，
+    /// 免得漏掉重新载入源码编辑器（换文档的路径由 `after_doc_swapped` 同步）
+    pub(super) fn show_editor_area(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_home {
+            self.show_home = false;
+            self.memory.note_left_home();
+            cx.notify();
+        }
+        self.ensure_source_loaded(window, cx);
     }
 
     /// 将当前文档内容同步到源码编辑器（不触发反向脏标记）。
@@ -242,6 +274,14 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 停在主页且编辑器已清空（磁盘重载、白板写回等）：正文已在文档里，等离开主页再载入
+        if self.show_home && self.source.parked.is_some() {
+            return;
+        }
+        self.load_source_editor_from_doc(focus, window, cx);
+    }
+
+    fn load_source_editor_from_doc(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.doc_cache_key();
         if self.source.synced_key == Some(key) && !self.source.edited_since_sync {
             if focus {
@@ -258,6 +298,9 @@ impl MarkdownWorkspace {
 
     /// 处于 WYSIWYG 模式或主页时，清空 `source_editor` 里滞留的旧文档 Rope/高亮缓冲，
     /// 消除“切过源码模式后关闭大文档永久常驻数 MB”的内存残留。
+    ///
+    /// 源码模式停在主页时，先把还没解析进文档的编辑同步回 `doc`，再记为已清空（`source.parked`）；
+    /// 离开主页时由 `show_editor_area` 重新载入。
     pub(in crate::workspace) fn clear_unused_source_editor(
         &mut self,
         window: &mut Window,
@@ -269,16 +312,22 @@ impl MarkdownWorkspace {
         if self.source_editor.read(cx).text().len() == 0 && self.source.synced_key.is_none() {
             return;
         }
-        self.source.prev_len.set(0);
+        if self.source_editor_live() {
+            self.sync_source_into_doc(cx);
+            let view = {
+                let ed = self.source_editor.read(cx);
+                ParkedSourceView { selections: ed.selections(), scroll_y: ed.scroll_y_f64() }
+            };
+            self.source.park(view);
+        } else {
+            self.source.note_cleared();
+        }
         self.with_sync_suppressed(|this| {
             this.source_editor.update(cx, |s, cx| {
                 s.set_value(String::new(), window, cx);
             });
         });
         self.source.clear_beacon(cx);
-        self.source.heading_lines.clear();
-        self.source.synced_key = None;
-        self.source.edited_since_sync = false;
     }
 
     /// 写入剪贴板并弹出统一的「已复制」轻提示。
@@ -514,11 +563,8 @@ impl MarkdownWorkspace {
             self.schedule_memory_reclaim(crate::workspace::substates::ReclaimTier::HomeIdle, window, cx);
         } else {
             self.memory.note_left_home();
-            if self.mode == EditorViewMode::Wysiwyg {
-                window.focus(&self.focus_handle, cx);
-            } else {
-                self.source_editor.update(cx, |s, cx| s.focus(window, cx));
-            }
+            self.ensure_source_loaded(window, cx);
+            self.focus_active_editor(window, cx);
         }
         cx.notify();
     }
@@ -569,7 +615,7 @@ impl MarkdownWorkspace {
     }
 
     pub(super) fn current_markdown(&self, cx: &App) -> String {
-        if self.mode != EditorViewMode::Wysiwyg {
+        if self.source_editor_live() {
             self.source_editor.read(cx).text().to_string()
         } else {
             self.doc.to_markdown()

@@ -277,7 +277,7 @@ impl MarkdownWorkspace {
             .get(self.active_tab)
             .is_some_and(|t| t.id == tab_id);
         if is_active {
-            if self.mode != EditorViewMode::Wysiwyg {
+            if self.source_editor_live() {
                 let cur = self.source_editor.read(cx).text().to_string();
                 let angle_needle = format!("(<{old_url}>)");
                 let plain_needle = format!("({old_url})");
@@ -341,7 +341,7 @@ impl MarkdownWorkspace {
         let mut collect_texts = || {
             let mut out = Vec::new();
             for ix in 0..self.tabs.len() {
-                if ix == self.active_tab && self.mode != EditorViewMode::Wysiwyg {
+                if ix == self.active_tab && self.source_editor_live() {
                     out.push(self.source_editor.read(cx).text().to_string());
                 } else if let Some(path) = self.tabs[ix].lazy_path() {
                     out.push(fs::read_to_string(path).unwrap_or_default());
@@ -541,6 +541,7 @@ impl MarkdownWorkspace {
     ) {
         if self.mode != EditorViewMode::Wysiwyg {
             let escaped = src.replace('&', "&amp;").replace('"', "&quot;");
+            self.ensure_source_loaded(window, cx);
             let snippet = format!("<video src=\"{escaped}\" controls></video>\n");
             self.source_editor.update(cx, |s, cx| {
                 s.insert(snippet, window, cx);
@@ -858,6 +859,7 @@ impl MarkdownWorkspace {
             } else {
                 format!("![{alt}]({url})")
             };
+            self.ensure_source_loaded(window, cx);
             self.source_editor.update(cx, |s, cx| {
                 s.insert(snippet, window, cx);
                 s.focus(window, cx);

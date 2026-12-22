@@ -1064,6 +1064,15 @@ impl Render for MarkdownWorkspace {
                 self.page_width_anim = None;
             }
         }
+        // 兜底：离开了主页却没走 `show_editor_area`（例如从主页打开文件、没换成就停在原文档上）时，
+        // 不能让清空过的源码编辑器露出来接输入
+        if !self.show_home && self.source.parked.is_some() && self.pending_doc_open.is_none() {
+            cx.defer_in(window, |this, window, cx| {
+                if !this.show_home {
+                    this.ensure_source_loaded(window, cx);
+                }
+            });
+        }
         // 源码模式与 WYSIWYG 双向切换的目标行/块定位信标逐帧淡出，结束后零开销归零
         let now = Instant::now();
         if self.mode == EditorViewMode::SourceCode && !self.show_home {

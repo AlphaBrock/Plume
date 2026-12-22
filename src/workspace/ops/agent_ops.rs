@@ -31,6 +31,7 @@ use crate::workspace::substates::agent::{
     ACTIVE_FOR, AgentActivity, AgentFlash, AgentLogItem, BlockDiff, ChangeDiff, EditTrace, GhostAnchor, GhostBlock,
     PROGRESS_FOR, PendingConfirm, ProgressNote, ReviewChange, friendly_client_name,
 };
+use crate::workspace::substates::ReclaimTier;
 use crate::workspace::{EditorViewMode, MarkdownWorkspace, tabs};
 
 /// 按块序号把旧文档里的位置映射到新文档：块没变就是它的新序号（`true`），
@@ -738,6 +739,14 @@ impl MarkdownWorkspace {
 
     /// 源码模式的当前标签：在源码文本上拼接，合成一次替换交给编辑器（一步撤销），用户的选区按偏移挪回去
     fn agent_edit_source(&mut self, tool: &str, a: &Args, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, ToolError> {
+        // 停在主页且源码编辑器已清空：先载入，下面算出的偏移才和编辑器里的文本对得上；改完再排一次主页回收
+        if self.source.parked.is_some() {
+            self.ensure_source_loaded(window, cx);
+            if self.show_home {
+                self.memory.home_idle_trimmed = false;
+                self.schedule_memory_reclaim(ReclaimTier::HomeIdle, window, cx);
+            }
+        }
         let text = self.current_markdown(cx);
         let layout = match Layout::parse(&text) {
             Some(l) => l,

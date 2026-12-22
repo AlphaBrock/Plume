@@ -586,7 +586,8 @@ impl MarkdownWorkspace {
             &source_editor,
             window,
             |this, _state, event: &InputEvent, window, cx| {
-                if this.suppress_sync || this.mode == EditorViewMode::Wysiwyg {
+                // 主页上清空过的编辑器里的文本不是正文，不能解析进文档
+                if this.suppress_sync || !this.source_editor_live() {
                     return;
                 }
                 if matches!(event, InputEvent::Change) {

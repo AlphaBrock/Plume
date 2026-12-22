@@ -127,6 +127,14 @@ pub(in crate::workspace) fn resolve_source_outline_heading(
     }
 }
 
+/// 主页久置回收清空源码编辑器前记下的光标、选区和滚动位置，重新载入时放回去
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(in crate::workspace) struct ParkedSourceView {
+    /// 与 `EditorState::selections` 相同：字节区间和光标是否在选区开头，第一个是活动选区
+    pub(in crate::workspace) selections: Vec<(Range<usize>, bool)>,
+    pub(in crate::workspace) scroll_y: f64,
+}
+
 #[derive(Default)]
 pub(in crate::workspace) struct SourceModeState {
     /// 源码模式输入防抖序列号（避免逐键全量重解析与推送整文档撤销快照）
@@ -145,6 +153,9 @@ pub(in crate::workspace) struct SourceModeState {
     pub(in crate::workspace) synced_key: Option<(u64, u64)>,
     /// 自上次同步入源码模式后用户是否实际编辑过源码；未编辑时切回 WYSIWYG 跳过整篇重解析
     pub(in crate::workspace) edited_since_sync: bool,
+    /// 仍是源码模式、但源码编辑器在主页上被清空省内存了。此时编辑器里的空文本不是正文，
+    /// 一切读写以 `doc` 为准，回到编辑区前由 `ensure_source_loaded` 重新载入
+    pub(in crate::workspace) parked: Option<ParkedSourceView>,
     /// 进入源码模式的时间戳：停留超过 6 秒后延迟释放 WYSIWYG 图片 GPU 纹理，既保短时秒切又不常驻显存/系统内存
     pub(in crate::workspace) mode_entered_at: Option<Instant>,
     /// 源码模式跳转定位信标（与 `EditorState` 的 `LineDecorationProvider` 共享）
@@ -174,6 +185,36 @@ impl SourceModeState {
         self.sync_seq
     }
 
+    /// 编辑器已清空：正文改由文档持有，没有未同步的编辑，在等的停顿解析也不必再跑
+    pub(in crate::workspace) fn park(&mut self, view: ParkedSourceView) {
+        self.parked = Some(view);
+        self.note_cleared();
+    }
+
+    /// 编辑器清空后复位同步状态
+    pub(in crate::workspace) fn note_cleared(&mut self) {
+        self.prev_len.set(0);
+        self.heading_lines.clear();
+        self.synced_key = None;
+        self.edited_since_sync = false;
+        self.unsynced_since = None;
+        self.parse_pending = None;
+    }
+
+    /// 编辑器已换成文档版本 `key` 的全文，返回清空前记下的视图位置（没有清空过为 `None`）
+    pub(in crate::workspace) fn note_loaded(&mut self, key: (u64, u64)) -> Option<ParkedSourceView> {
+        self.synced_key = Some(key);
+        self.edited_since_sync = false;
+        self.parked.take()
+    }
+
+    /// 换了文档：清空前记下的位置属于旧文档，不能放到新文档上（编辑器仍是空的，标记要留着）
+    pub(in crate::workspace) fn forget_parked_view(&mut self) {
+        if let Some(view) = &mut self.parked {
+            *view = ParkedSourceView::default();
+        }
+    }
+
     /// 持续打字（一直等不到 350ms 停顿）时，距第一笔未同步编辑或上次采用过期结果
     /// 已过 max(1s, 2 × 上次解析耗时)，就该强制解析一次，让大纲和统计跟上。
     pub(in crate::workspace) fn parse_due(&self, now: Instant) -> bool {
@@ -184,10 +225,10 @@ impl SourceModeState {
 
     /// 决定这次要不要开一个后台解析；要开就记为在跑并返回本次解析对应的输入序号。
     ///
-    /// 已切回所见即所得（`wysiwyg`）或源码已全部同步时清掉补跑请求；解析在跑时，
+    /// 编辑器里不是正文（`not_live`：已切回所见即所得，或在主页上清空了）或源码已全部同步时清掉补跑请求；解析在跑时，
     /// 停顿触发（`force == false`）只记一笔补跑，定时强制触发直接放弃。
-    pub(in crate::workspace) fn begin_parse(&mut self, force: bool, wysiwyg: bool) -> Option<u64> {
-        if wysiwyg || !self.edited_since_sync {
+    pub(in crate::workspace) fn begin_parse(&mut self, force: bool, not_live: bool) -> Option<u64> {
+        if not_live || !self.edited_since_sync {
             self.parse_pending = None;
             return None;
         }
@@ -340,6 +381,35 @@ mod tests {
         assert!(!s.edited_since_sync);
         assert_eq!(s.synced_key, Some((1, 6)));
         assert_eq!(s.unsynced_since, None);
+    }
+
+    #[test]
+    fn park_marks_editor_empty_until_reloaded() {
+        let mut s = SourceModeState { heading_lines: vec![(0, 0)], ..Default::default() };
+        s.note_edit(Instant::now());
+        s.begin_parse(false, false);
+        s.begin_parse(false, false);
+        let view = ParkedSourceView { selections: vec![(3..5, true)], scroll_y: -120.0 };
+        s.park(view.clone());
+        assert!(s.parked.is_some() && s.synced_key.is_none() && !s.edited_since_sync);
+        assert!(s.heading_lines.is_empty());
+        assert!(!s.take_rerun(), "清空后不能再拿空编辑器去解析");
+        assert_eq!(s.begin_parse(false, false), None);
+
+        assert_eq!(s.note_loaded((1, 7)), Some(view), "重新载入时交还清空前的位置");
+        assert_eq!(s.synced_key, Some((1, 7)));
+        assert!(s.parked.is_none());
+        assert_eq!(s.note_loaded((1, 8)), None, "位置只还一次");
+    }
+
+    #[test]
+    fn switching_document_forgets_view_but_stays_parked() {
+        let mut s = SourceModeState::default();
+        s.forget_parked_view();
+        assert!(s.parked.is_none(), "没清空过不会凭空标记成已清空");
+        s.park(ParkedSourceView { selections: vec![(3..3, false)], scroll_y: -40.0 });
+        s.forget_parked_view();
+        assert_eq!(s.parked, Some(ParkedSourceView::default()));
     }
 
     #[test]

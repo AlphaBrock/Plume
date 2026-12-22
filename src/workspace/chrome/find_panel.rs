@@ -206,7 +206,8 @@ impl MarkdownWorkspace {
     ) {
         self.doc.replace_from_markdown(&markdown);
         self.doc.dirty = true;
-        if self.mode != EditorViewMode::Wysiwyg {
+        // 主页上源码编辑器已清空时只改文档，回到编辑区再载入
+        if self.source_editor_live() {
             self.doc.bump_revision();
             self.source.prev_len.set(markdown.len());
             self.with_sync_suppressed(|this| {

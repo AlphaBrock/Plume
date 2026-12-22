@@ -34,6 +34,7 @@ impl MarkdownWorkspace {
             return false;
         }
         let text = snippet.to_string();
+        self.ensure_source_loaded(window, cx);
         self.source_editor.update(cx, |s, cx| {
             s.insert(text, window, cx);
             s.focus(window, cx);
@@ -120,6 +121,7 @@ impl MarkdownWorkspace {
                 md.push_str(&header);
                 md.push('\n');
             }
+            self.ensure_source_loaded(window, cx);
             self.source_editor.update(cx, |s, cx| {
                 s.insert(md, window, cx);
                 s.focus(window, cx);

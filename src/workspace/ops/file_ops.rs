@@ -21,7 +21,7 @@ use crate::ui::motion;
 use crate::workspace::{MarkdownWorkspace, PendingDocOpen, content_hash, recovered_doc};
 use crate::workspace::tabs::{self, PendingClose};
 use crate::workspace::types::{
-    EditorViewMode, HomeTab, SidebarTab, action_button, ensure_extension, lucide_icon,
+    HomeTab, SidebarTab, action_button, ensure_extension, lucide_icon,
 };
 
 /// 不小于这个字节数的文档按顺序逐篇解析（见 [`LARGE_PARSE_GATE`]）
@@ -305,6 +305,8 @@ impl MarkdownWorkspace {
             preview,
         });
         if was_home {
+            // 马上要换成新文档，不必先把当前文档重新载入源码编辑器；没打开成会退回主页，
+            // 其余没换成的情况由渲染时的兜底检查补上
             self.show_home = false;
             self.home.leave_home();
             self.view_anim_epoch = self.view_anim_epoch.wrapping_add(1);
@@ -589,7 +591,8 @@ impl MarkdownWorkspace {
     fn adopt_saved_markdown(&mut self, md: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.doc.replace_from_markdown(md);
         self.clamp_cursor_after_doc_change();
-        if self.mode != EditorViewMode::Wysiwyg {
+        // 主页上源码编辑器已清空时只改文档，回到编辑区再载入
+        if self.source_editor_live() {
             let value = md.to_string();
             self.with_sync_suppressed(|this| {
                 this.source_editor

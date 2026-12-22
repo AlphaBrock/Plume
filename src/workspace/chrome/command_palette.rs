@@ -568,7 +568,7 @@ impl MarkdownWorkspace {
             PaletteAction::GoHome => self.toggle_home_page(true, window, cx),
             PaletteAction::OpenSettings => self.open_settings_page(None, window, cx),
             PaletteAction::JumpHeading(idx) => {
-                self.show_home = false;
+                self.show_editor_area(window, cx);
                 self.jump_to_outline_block(idx, window, cx);
             }
             PaletteAction::OpenFile(path) => {
@@ -585,11 +585,11 @@ impl MarkdownWorkspace {
             PaletteAction::ExportDocx => self.export_docx(window, cx),
             PaletteAction::OpenSample => self.open_welcome_sample(window, cx),
             PaletteAction::ToggleFind => {
-                self.show_home = false;
+                self.show_editor_area(window, cx);
                 self.toggle_find_bar(window, cx);
             }
             PaletteAction::SetMode(m) => {
-                self.show_home = false;
+                self.show_editor_area(window, cx);
                 self.set_mode(m, window, cx);
             }
             PaletteAction::ToggleSidebar => {
@@ -612,12 +612,12 @@ impl MarkdownWorkspace {
             PaletteAction::OpenScratchBoard => self.open_scratch_whiteboard(window, cx),
             // 没有打开的文档时进不了专注模式，也就别从主页切走
             PaletteAction::ToggleFocusMode if !self.tabs.is_empty() => {
-                self.show_home = false;
+                self.show_editor_area(window, cx);
                 self.toggle_immersive(ImmersiveKind::Focus, window, cx);
             }
             PaletteAction::ToggleFocusMode => {}
             PaletteAction::StartPresentation(from_current) if !self.tabs.is_empty() => {
-                self.show_home = false;
+                self.show_editor_area(window, cx);
                 self.start_presentation(from_current, window, cx);
             }
             PaletteAction::StartPresentation(_) => {}
@@ -629,27 +629,27 @@ impl MarkdownWorkspace {
             }
             PaletteAction::SetPageWidth(w) => self.set_page_width(w, cx),
             PaletteAction::InsertCodeBlock => {
-                self.show_home = false;
+                self.show_editor_area(window, cx);
                 self.insert_code_block(window, cx);
             }
             PaletteAction::InsertMermaid => {
-                self.show_home = false;
+                self.show_editor_area(window, cx);
                 self.insert_mermaid(window, cx);
             }
             PaletteAction::InsertMathBlock => {
-                self.show_home = false;
+                self.show_editor_area(window, cx);
                 self.insert_math_block(window, cx);
             }
             PaletteAction::InsertTable => {
-                self.show_home = false;
+                self.show_editor_area(window, cx);
                 self.open_table_dialog(window, cx);
             }
             PaletteAction::InsertAlert(k) => {
-                self.show_home = false;
+                self.show_editor_area(window, cx);
                 self.insert_alert(k, window, cx);
             }
             PaletteAction::InsertDivider => {
-                self.show_home = false;
+                self.show_editor_area(window, cx);
                 self.insert_divider(window, cx);
             }
         }

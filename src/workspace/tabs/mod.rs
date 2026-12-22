@@ -286,8 +286,8 @@ impl MarkdownWorkspace {
     }
 
     /// 源码模式下以源码为准：收起标签前先把源码同步回文档（未在源码区编辑过则直接 O(1) 跳过）
-    fn sync_source_into_doc(&mut self, cx: &App) {
-        if self.mode == EditorViewMode::Wysiwyg || !self.source.edited_since_sync {
+    pub(in crate::workspace) fn sync_source_into_doc(&mut self, cx: &App) {
+        if !self.source_editor_live() || !self.source.edited_since_sync {
             return;
         }
         let raw = self.source_editor.read(cx).text().to_string();
@@ -309,10 +309,10 @@ impl MarkdownWorkspace {
     /// 大纲和统计至少跟到解析开始时的源码，但仍记着源码有未同步的编辑；
     /// 没有新输入的结果采用后记为已同步，之后切回所见即所得或切标签都不用再同步解析。
     pub(in crate::workspace) fn start_source_parse(&mut self, force: bool, cx: &mut Context<Self>) {
-        // 已切回所见即所得，或源码已全部同步进文档（补跑请求可能晚于一次已经最新的解析）
+        // 已切回所见即所得，编辑器在主页上清空了，或源码已全部同步进文档（补跑请求可能晚于一次已经最新的解析）
         let Some(seq) = self
             .source
-            .begin_parse(force, self.mode == EditorViewMode::Wysiwyg)
+            .begin_parse(force, !self.source_editor_live())
         else {
             return;
         };
@@ -392,6 +392,7 @@ impl MarkdownWorkspace {
         self.view_cache.clear_doc();
         self.source.synced_key = None;
         self.source.edited_since_sync = false;
+        self.source.forget_parked_view();
         self.source.heading_lines.clear();
         self.source.beacon.borrow_mut().take();
         self.source.ruler_clear_at = None;
@@ -565,11 +566,7 @@ impl MarkdownWorkspace {
             return;
         }
         if ix == self.active_tab {
-            if self.show_home {
-                self.show_home = false;
-                self.memory.note_left_home();
-                cx.notify();
-            }
+            self.show_editor_area(window, cx);
             if focus_editor {
                 self.focus_active_editor(window, cx);
             } else if !self.file_entries.is_empty() {
