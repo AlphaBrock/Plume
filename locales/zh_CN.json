@@ -491,6 +491,7 @@
   "image_pasted_notice": "已插入图片",
   "fmt_video_local": "视频",
   "video_inserted_notice": "已插入视频",
+  "video_copy_failed_notice": "视频没能复制到媒体库，文档里用的是原文件：{error}",
   "video_loading": "正在加载行内视频播放器…",
   "audio_loading": "正在加载行内音频播放器…",
   "video_play": "播放",

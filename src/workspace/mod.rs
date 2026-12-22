@@ -551,6 +551,10 @@ pub struct MarkdownWorkspace {
 
     /// 上一次已写盘的文档版本（WYSIWYG 模式下 O(1) 跳过重复序列化）
     last_recovery_rev: Option<u64>,
+    /// 源码编辑器上次写恢复数据之后有没有动静（改字、移光标都算）
+    source_touched: bool,
+    /// 正在后台写源码编辑器的恢复数据
+    source_autosaving: bool,
     /// 窗口切回时的工作区重扫防抖时间戳
     last_activation_rescan: Cell<Option<Instant>>,
     /// 源码模式的同步与后台解析调度状态（源码编辑器实体见 `source_editor`）

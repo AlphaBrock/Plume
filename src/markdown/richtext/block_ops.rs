@@ -7,7 +7,7 @@ use crate::markdown::blocks::Ctn;
 use crate::markdown::richtext::block::{LeafAddr, RichBlock};
 use crate::markdown::richtext::rich_text::RichText;
 use crate::markdown::richtext::RichDoc;
-use crate::markdown::richtext::text_util::html_attr_escape;
+use crate::markdown::richtext::text_util::video_html;
 use crate::markdown::style::AlertKind;
 use crate::markdown::TableAlign;
 
@@ -782,9 +782,27 @@ impl RichDoc {
 
     pub fn insert_video_block(&mut self, index: usize, src: &str) -> usize {
         let id = self.alloc_id();
-        let escaped = html_attr_escape(src.trim());
-        let html = format!("<video src=\"{escaped}\" controls></video>");
-        self.insert_block_at_or_after(index, RichBlock::HtmlBlock { id, html })
+        self.insert_block_at_or_after(index, RichBlock::HtmlBlock { id, html: video_html(src) })
+    }
+
+    /// 插入的视频在后台复制好了，把指向原文件的那些换成指向复制出来的。没有找到时返回 false。
+    /// 只认 [`Self::insert_video_block`] 写的那种，用户自己写的标签不动。不进撤销：两个地址都能放。
+    pub fn replace_video_src(&mut self, old: &str, new: &str) -> bool {
+        let (old, new) = (video_html(old), video_html(new));
+        let mut changed = false;
+        for block in &mut self.blocks {
+            if let RichBlock::HtmlBlock { html, .. } = block
+                && *html == old
+            {
+                html.clone_from(&new);
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.bump_revision();
+        }
+        changed
     }
 
     pub fn insert_mermaid_block(&mut self, index: usize) -> usize {

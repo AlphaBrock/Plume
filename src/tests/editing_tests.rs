@@ -1072,3 +1072,21 @@ fn typora_subcontent_shortcuts_enter_with_children_and_orphan_safety() {
     assert_eq!(ordered_numbers(&merge_doc), [(0, 1)]);
     let _ = doc;
 }
+
+#[test]
+fn copied_video_replaces_only_the_tag_that_was_inserted() {
+    let handmade = "<video src=\"C:/v/a.mp4\" width=\"300\" controls></video>";
+    let mut doc = RichDoc::from_markdown(&format!("开头\n\n{handmade}\n"), None);
+    let at = doc.insert_video_block(0, "C:/v/a.mp4");
+    let revision = doc.revision;
+    assert!(doc.replace_video_src("C:/v/a.mp4", "C:/lib/a & b.mp4"));
+    assert_ne!(doc.revision, revision);
+    let text = doc.to_markdown();
+    assert!(text.contains("<video src=\"C:/lib/a &amp; b.mp4\" controls></video>"), "{text}");
+    assert!(text.contains(handmade), "{text}");
+    assert!(!doc.replace_video_src("C:/v/a.mp4", "C:/lib/b.mp4"));
+    // 撤销的是整次插入，换地址不算一步
+    assert!(doc.undo().is_some());
+    assert!(!doc.to_markdown().contains("C:/lib/"));
+    let _ = at;
+}

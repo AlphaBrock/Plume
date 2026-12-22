@@ -664,6 +664,7 @@ impl MarkdownWorkspace {
         // 源码模式大纲实时 Scroll-Spy：仅当滚动或移动光标实际跨越章节标题时才通知工作区刷新，
         // 同章节内连续滚动/打字零多余重绘，保 120fps+ 帧率。
         subscriptions.push(cx.observe(&source_editor, |this, ed, cx| {
+            this.source_touched = true;
             if this.suppress_sync || this.show_home || this.mode != EditorViewMode::SourceCode {
                 return;
             }
@@ -915,6 +916,8 @@ impl MarkdownWorkspace {
             editor_area_bounds: Rc::default(),
             body_area_bounds: Rc::default(),
             last_recovery_rev: None,
+            source_touched: true,
+            source_autosaving: false,
             last_activation_rescan: Cell::new(None),
             source: source_state,
             overlay: OverlayState::default(),

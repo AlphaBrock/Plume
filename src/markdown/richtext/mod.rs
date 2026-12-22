@@ -114,7 +114,7 @@ pub use rich_text::RichText;
 pub use text_util::{
     clamp_str_boundary, code_lang, is_image_extension, is_video_extension,
     next_word_in_str, ordered_marker, prev_word_in_str, utf16_to_utf8_in, utf8_to_utf16_in,
-    word_range_in,
+    video_html, word_range_in,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

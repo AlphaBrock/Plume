@@ -10,7 +10,7 @@ use crate::markdown::{DocStats, OutlineItem, TableAlign};
 use crate::markdown::richtext::block::{LeafAddr, RichBlock};
 use crate::markdown::richtext::rich_text::RichText;
 use crate::markdown::richtext::{RichDoc, SearchHit};
-use crate::markdown::richtext::text_util::block_stats;
+use crate::markdown::richtext::text_util::{block_stats, parallel_map};
 
 /// 仅当文本中每个字符转为小写后的 UTF-8 字节总长均与原字符一致时，小写串字节偏移才严格等于原串字节偏移。
 fn lowercase_preserves_byte_offsets(text: &str) -> bool {
@@ -356,18 +356,19 @@ impl RichDoc {
     pub fn stats_with(&self, cache: &mut HashMap<u128, (usize, usize)>) -> DocStats {
         let mut words = 0usize;
         let mut chars = 0usize;
-        for block in &self.blocks {
-            let fp = block.content_fingerprint_ignoring_id();
-            let (w, c) = *cache.entry(fp).or_insert_with(|| block_stats(block));
+        let prints: Vec<u128> = self.blocks.iter().map(RichBlock::content_fingerprint_ignoring_id).collect();
+        // 刚打开大文档时每块都没算过，一块块解析要零点几秒，分给几个线程
+        let mut wanted = HashSet::new();
+        let missing: Vec<(u128, &RichBlock)> =
+            prints.iter().copied().zip(&self.blocks).filter(|(fp, _)| !cache.contains_key(fp) && wanted.insert(*fp)).collect();
+        cache.extend(parallel_map(missing, |(fp, block)| (fp, block_stats(block))));
+        for fp in &prints {
+            let (w, c) = cache[fp];
             words += w;
             chars += c;
         }
         if cache.len() > self.blocks.len() * 2 + 64 {
-            let live: HashSet<u128> = self
-                .blocks
-                .iter()
-                .map(RichBlock::content_fingerprint_ignoring_id)
-                .collect();
+            let live: HashSet<u128> = prints.into_iter().collect();
             cache.retain(|fp, _| live.contains(fp));
         }
         DocStats {

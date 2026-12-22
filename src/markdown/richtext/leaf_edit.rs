@@ -10,7 +10,7 @@ use crate::markdown::richtext::block::{
     LeafAddr, RichBlock, encode_block_leaf_key, encode_table_cell_key,
 };
 use crate::markdown::richtext::rich_text::RichText;
-use crate::markdown::richtext::text_util::clamp_str_boundary;
+use crate::markdown::richtext::text_util::{clamp_str_boundary, parallel_map};
 use crate::markdown::style::AlertKind;
 
 impl RichDoc {
@@ -73,6 +73,14 @@ impl RichDoc {
     }
 
     /// 读取指定叶子的渲染态 UTF-8 文本（与 `LeafGeometry` 偏移严格一致）。
+    fn leaf_rendered_len(&self, addr: LeafAddr) -> usize {
+        let raw = match addr {
+            LeafAddr::Block(idx) => self.blocks.get(idx).and_then(RichBlock::raw_text),
+            LeafAddr::TableCell { .. } => None,
+        };
+        raw.map_or_else(|| self.leaf_rich_text(addr).map_or(0, RichText::rendered_len), |raw| raw.len())
+    }
+
     pub fn leaf_rendered_text(&self, addr: LeafAddr) -> String {
         match addr {
             LeafAddr::Block(idx) => match self.blocks.get(idx) {
@@ -386,11 +394,13 @@ impl RichDoc {
             }
         }
         let last_ix = range_leaves.len().saturating_sub(1);
+        // 没解析过的段落要解析了才知道有多长，全选大文档时分给几个线程
+        let lens = parallel_map(range_leaves.iter().map(|(_, addr)| *addr).collect(), |addr| self.leaf_rendered_len(addr));
         range_leaves
             .into_iter()
+            .zip(lens)
             .enumerate()
-            .map(|(k, (key, addr))| {
-                let len = self.leaf_rendered_text(addr).len();
+            .map(|(k, ((key, addr), len))| {
                 let s = if k == 0 { start.offset.min(len) } else { 0 };
                 let e = if k == last_ix { end.offset.min(len) } else { len };
                 (key, addr, s..e.max(s))
@@ -550,15 +560,26 @@ impl RichDoc {
         if spans.is_empty() {
             return;
         }
-        let all_on = spans.iter().all(|(addr, range)| {
-            self.leaf_rich_text(*addr)
-                .is_some_and(|rt| rt.has_format(range.clone(), format))
-        });
+        // 每一段都要重新解析，全选很长的文档时分给几个线程
+        let texts = spans.iter().map(|(addr, range)| (self.leaf_rich_text(*addr), range)).collect();
+        let all_on = parallel_map(texts, |(rt, range): (Option<&RichText>, &Range<usize>)| {
+            rt.is_some_and(|rt| rt.has_format(range.clone(), format))
+        })
+        .into_iter()
+        .all(|on| on);
         self.push_undo();
         self.dirty = true;
-        for (addr, range) in spans {
-            if let Some(rt) = self.leaf_rich_text_mut(addr) {
-                rt.set_format(range, format, !all_on);
+        let taken = spans
+            .into_iter()
+            .filter_map(|(addr, range)| Some((addr, range, std::mem::take(self.leaf_rich_text_mut(addr)?))))
+            .collect();
+        let changed = parallel_map(taken, |(addr, range, mut rt): (LeafAddr, Range<usize>, RichText)| {
+            rt.set_format(range, format, !all_on);
+            (addr, rt)
+        });
+        for (addr, rt) in changed {
+            if let Some(place) = self.leaf_rich_text_mut(addr) {
+                *place = rt;
             }
         }
     }

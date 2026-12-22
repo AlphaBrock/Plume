@@ -491,6 +491,7 @@
   "image_pasted_notice": "Image inserted",
   "fmt_video_local": "Video",
   "video_inserted_notice": "Video inserted",
+  "video_copy_failed_notice": "Couldn't copy the video to the media library, so the document uses the original file: {error}",
   "video_loading": "Loading inline video player…",
   "audio_loading": "Loading inline audio player…",
   "video_play": "Play",

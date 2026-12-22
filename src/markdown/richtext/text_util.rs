@@ -36,6 +36,35 @@ pub(super) fn block_stats(block: &RichBlock) -> (usize, usize) {
     (words, chars)
 }
 
+/// 少于这么多件就在当前线程做，开线程不划算
+const PARALLEL_FROM: usize = 1024;
+const PARALLEL_THREADS: usize = 8;
+
+/// 对每一件做同样的事，件数多时分给几个线程，结果的次序不变。
+pub(super) fn parallel_map<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(PARALLEL_THREADS);
+    if items.len() < PARALLEL_FROM || threads == 1 {
+        return items.into_iter().map(work).collect();
+    }
+    let share = items.len().div_ceil(threads);
+    let mut items = items.into_iter();
+    let work = &work;
+    std::thread::scope(|scope| {
+        let mut running = Vec::with_capacity(threads);
+        loop {
+            let part: Vec<T> = items.by_ref().take(share).collect();
+            if part.is_empty() {
+                break;
+            }
+            running.push(scope.spawn(move || part.into_iter().map(work).collect::<Vec<R>>()));
+        }
+        running
+            .into_iter()
+            .flat_map(|part| part.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    })
+}
+
 pub fn utf8_to_utf16_in(text: &str, byte_offset: usize) -> usize {
     let pos = clamp_str_boundary(text, byte_offset);
     text[..pos].encode_utf16().count()
@@ -192,6 +221,11 @@ pub fn extract_video_src(html: &str) -> Option<String> {
 
 pub(super) fn html_attr_escape(value: &str) -> String {
     value.replace('&', "&amp;").replace('"', "&quot;")
+}
+
+/// 插入视频时写进文档的那一段 HTML
+pub fn video_html(src: &str) -> String {
+    format!("<video src=\"{}\" controls></video>", html_attr_escape(src.trim()))
 }
 
 /// 改 `<img>` 标签的一个属性，其余原样保留；没有这个属性就加在标签名后面

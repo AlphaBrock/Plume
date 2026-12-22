@@ -165,10 +165,14 @@ impl MarkdownWorkspace {
         }
         // 正文在文档里（WYSIWYG，或源码编辑器已清空）且未变化时直接 O(1) 跳过，避免每 2 秒全量序列化文档
         let in_doc = !self.source_editor_live();
-        if in_doc && self.last_recovery_rev == Some(self.doc.revision) {
+        if !in_doc {
+            self.autosave_source_text(cx);
             return;
         }
-        let rev = in_doc.then_some(self.doc.revision);
+        if self.last_recovery_rev == Some(self.doc.revision) {
+            return;
+        }
+        let rev = Some(self.doc.revision);
         let data = self.recovery_data(cx);
         let hash = content_hash(&data.content);
         if self.last_recovery_hash == Some(hash) {
@@ -193,6 +197,41 @@ impl MarkdownWorkspace {
                     }
                 });
             }
+        })
+        .detach();
+    }
+
+    /// 源码编辑器里的正文。整篇拼成字符串、算哈希都在后台做，界面线程只复制一份共享的文本结构；
+    /// 编辑器上次之后没有任何动静就什么都不做。
+    fn autosave_source_text(&mut self, cx: &mut Context<Self>) {
+        let known = self.last_recovery_hash;
+        // 上一次还没写完就等下个周期，免得先后顺序乱了
+        if self.source_autosaving || (known.is_some() && !self.source_touched) {
+            return;
+        }
+        self.source_touched = false;
+        self.source_autosaving = true;
+        let text = self.source_editor.read(cx).text().clone();
+        let mut data = self.recovery_data_with(String::new());
+        let epoch = storage::reserve_recovery_write(data.storage_key());
+        let tab_id = self.active_tab_id();
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_spawn(async move {
+                    data.content = text.to_string();
+                    let hash = content_hash(&data.content);
+                    let current = known == Some(hash) || storage::save_recovery_reserved(&data, epoch).unwrap_or(false);
+                    current.then_some(hash)
+                })
+                .await;
+            let _ = this.update(cx, |this, _| {
+                this.source_autosaving = false;
+                // 期间保存过、放弃过或者换了标签，记下的哈希已经不是这篇的了
+                if this.last_recovery_hash == known && this.active_tab_id() == tab_id && this.source_editor_live() && this.doc.dirty {
+                    this.last_recovery_hash = saved;
+                    this.last_recovery_rev = None;
+                }
+            });
         })
         .detach();
     }

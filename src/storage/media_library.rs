@@ -282,9 +282,37 @@ pub fn copy_media_file_to(dir: &Path, kind: MediaKind, source: &Path) -> io::Res
         same_file_content(p, source)
     })?;
     if !reused {
-        fs::copy(source, &target)?;
+        copy_whole(source, dir, &target)?;
     }
     Ok(target)
+}
+
+const PARTIAL_COPY_PREFIX: &str = ".plume-copy-";
+
+/// 先复制成临时文件再改名：视频很大，复制到一半退出了，也不会留下一个名字正确、内容只有半截的文件。
+fn copy_whole(source: &Path, dir: &Path, target: &Path) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    remove_abandoned_copies(dir);
+    let name = format!("{PARTIAL_COPY_PREFIX}{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let partial = dir.join(name);
+    let result = fs::copy(source, &partial).and_then(|_| fs::rename(&partial, target));
+    if result.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    result
+}
+
+/// 清掉以前没复制完的临时文件。一天以内的可能是另一个窗口正在复制，不动。
+fn remove_abandoned_copies(dir: &Path) {
+    const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with(PARTIAL_COPY_PREFIX);
+        let age = || entry.metadata().and_then(|metadata| metadata.created()).ok()?.elapsed().ok();
+        if ours && age().is_some_and(|age| age > ABANDONED_AFTER) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// 未命名文档第一次保存时用：旧版本把粘贴的媒体先放在应用数据目录的缓存里，
@@ -494,6 +522,11 @@ mod tests {
         let b1 = copy_media_file_to(&out, MediaKind::Video, &b).unwrap();
         assert_ne!(a1, b1);
         assert_eq!(fs::read(&b1).unwrap(), b_bytes);
+
+        assert!(
+            fs::read_dir(&out).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(PARTIAL_COPY_PREFIX)),
+            "no partial copy is left behind"
+        );
 
         let small = dir.join("shot.png");
         fs::write(&small, b"real-image").unwrap();

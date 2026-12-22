@@ -166,12 +166,13 @@ async fn receive_inbox<T>(
 /// 将 `image_cache` 发现的复杂 SVG（含 `@font-face` / `<feDisplacementMap>` / `<foreignObject>` 等）
 /// 投递到共享离屏 WebView2 工作线程升级为浏览器级 2× 光栅图；无待办时零开销直接返回。
 pub fn drain_svg_raster_queue(cx: &mut gpui_kit::App) {
-    let pending = image_cache::take_browser_svg_upgrades();
-    if pending.is_empty() || webview2_disabled() {
-        return;
-    }
+    // 还没到重试的时候：任务留在队列里，到时候再取
     let waiting = ENGINE.with(|s| s.borrow().webview2_retry_at.is_some_and(|at| std::time::Instant::now() < at));
     if waiting {
+        return;
+    }
+    let pending = image_cache::take_browser_svg_upgrades();
+    if pending.is_empty() || webview2_disabled() {
         return;
     }
     let mut should_spawn = false;
@@ -289,12 +290,16 @@ pub(super) async fn run_webview2_worker(cx: &mut AsyncApp) {
                 match wv2::OffscreenView::open(cx).await {
                     Ok(v) => view = Some(v),
                     Err(_) => {
-                        ENGINE.with(|s| {
+                        let unfinished = ENGINE.with(|s| {
                             let mut s = s.borrow_mut();
                             s.webview2_retry_at = Some(std::time::Instant::now() + WEBVIEW2_RETRY_DELAY);
-                            s.queue.clear();
                             s.worker_running = false;
+                            std::mem::take(&mut s.queue)
                         });
+                        // 排着的都放回去，重试时一起画
+                        for job in std::iter::once(job).chain(unfinished) {
+                            image_cache::queue_browser_svg_upgrade(job.cache_key, job.svg_bytes);
+                        }
                         cx.update(|cx| cx.refresh_windows());
                         image_cache::notify_ui_refresh();
                         return;

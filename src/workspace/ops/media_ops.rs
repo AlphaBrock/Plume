@@ -9,11 +9,14 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::*;
 
-use crate::markdown::richtext::{IMAGE_ATOM_LEN, LeafAddr, RichBlock, RichText};
+use crate::markdown::richtext::{IMAGE_ATOM_LEN, LeafAddr, RichBlock, RichText, video_html};
 use crate::media::{image_cache, video_player};
 use crate::storage::{self, sidebar};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{EditorViewMode, UploadCleanup};
+
+/// 不超过这么大的视频当场复制，感觉不到卡
+const VIDEO_COPY_INLINE_BYTES: u64 = 8 * 1024 * 1024;
 
 impl MarkdownWorkspace {
     // ---- 异步无卡死文件操作（GPUI 原生异步对话框 + 后台线程读写） ----
@@ -528,9 +531,62 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn insert_video_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let (_, display_path) =
-            self.cache_and_format_media_path(storage::MediaKind::Video, &path);
-        self.insert_video_raw(display_path, window, cx);
+        let in_library = storage::media_library_root(storage::MediaKind::Video).is_some_and(|root| path.starts_with(root));
+        let small = fs::metadata(&path).is_ok_and(|meta| meta.len() <= VIDEO_COPY_INLINE_BYTES);
+        if in_library || small {
+            let (_, display_path) = self.cache_and_format_media_path(storage::MediaKind::Video, &path);
+            self.insert_video_raw(display_path, window, cx);
+            return;
+        }
+        // 大文件要复制好几秒：先指向原文件插进去，后台复制好了再换成媒体库里的那份。
+        // 中途退出、撤销、标签关掉或者复制失败，文档里都还是能放的原文件
+        let original = storage::markdown_abs_path(&path);
+        self.insert_video_raw(original.clone(), window, cx);
+        let Some(dir) = storage::media_library_dated_dir(storage::MediaKind::Video) else {
+            return;
+        };
+        let tab_id = self.tabs.get(self.active_tab).map_or(0, |tab| tab.id);
+        cx.spawn_in(window, async move |this, cx| {
+            let copied = cx
+                .background_spawn(async move { storage::copy_media_file_to(&dir, storage::MediaKind::Video, &path) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match copied {
+                Ok(stored) => this.replace_video_src(tab_id, &original, &storage::markdown_abs_path(&stored), window, cx),
+                Err(error) => {
+                    let msg = Self::locale(cx).format("video_copy_failed_notice", "error", &error);
+                    window.push_notification(Notification::warning(msg), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 视频复制好了，把那个标签里指向原文件的换过来。标签关了或者正休眠就不换，原文件的地址一样能放。
+    fn replace_video_src(&mut self, tab_id: u64, old: &str, new: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let is_active = self.tabs.get(self.active_tab).is_some_and(|tab| tab.id == tab_id);
+        if !is_active {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                tab.doc.replace_video_src(old, new);
+            }
+        } else if self.source_editor_live() {
+            let (old, new) = (video_html(old), video_html(new));
+            // 从后往前逐处换，光标和滚动位置不动
+            let text = self.source_editor.read(cx).text().to_string();
+            let found: Vec<usize> = text.match_indices(&old).map(|(at, _)| at).collect();
+            self.source_editor.update(cx, |editor, cx| {
+                for start in found.into_iter().rev() {
+                    let (end, new_end) = (start + old.len(), start + new.len());
+                    let user = editor.selections();
+                    editor.set_selected_range(start..end, cx);
+                    editor.replace(new.clone(), window, cx);
+                    let shift = |at: usize| if at >= end { at - end + new_end } else { at.min(new_end) };
+                    editor.set_selections(user.into_iter().map(|(range, reversed)| (shift(range.start)..shift(range.end), reversed)).collect(), cx);
+                }
+            });
+        } else if self.doc.replace_video_src(old, new) {
+            self.refresh_search(cx);
+        }
+        cx.notify();
     }
 
     pub(in crate::workspace) fn insert_video_raw(
@@ -540,9 +596,8 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         if self.mode != EditorViewMode::Wysiwyg {
-            let escaped = src.replace('&', "&amp;").replace('"', "&quot;");
             self.ensure_source_loaded(window, cx);
-            let snippet = format!("<video src=\"{escaped}\" controls></video>\n");
+            let snippet = format!("{}\n", video_html(&src));
             self.source_editor.update(cx, |s, cx| {
                 s.insert(snippet, window, cx);
                 s.focus(window, cx);
