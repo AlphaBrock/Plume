@@ -7,7 +7,10 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use super::xml::{CONTENT_W_DXA, MARGIN_DXA, PAGE_H_DXA, PAGE_W_DXA, xml_escape};
+use super::xml::{
+    ACCENT, CJK, CONTENT_W_DXA, FILL, HAIRLINE, INK, LATIN, LINE, MARGIN_DXA, MONO, MUTED, PAGE_H_DXA, PAGE_W_DXA,
+    QUOTE_INDENT_DXA, xml_escape,
+};
 
 /// 供 `word/_rels/document.xml.rels` 注册的文档级关系。
 pub struct DocRelationship {
@@ -195,17 +198,17 @@ pub fn theme_xml() -> &'static str {
 <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Plume Modern">
   <a:themeElements>
     <a:clrScheme name="Plume">
-      <a:dk1><a:srgbClr val="1F2328"/></a:dk1>
+      <a:dk1><a:srgbClr val="1D1D1F"/></a:dk1>
       <a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
-      <a:dk2><a:srgbClr val="374151"/></a:dk2>
-      <a:lt2><a:srgbClr val="F6F8FA"/></a:lt2>
-      <a:accent1><a:srgbClr val="2563EB"/></a:accent1>
-      <a:accent2><a:srgbClr val="16A34A"/></a:accent2>
+      <a:dk2><a:srgbClr val="6E6E73"/></a:dk2>
+      <a:lt2><a:srgbClr val="F5F5F7"/></a:lt2>
+      <a:accent1><a:srgbClr val="0066CC"/></a:accent1>
+      <a:accent2><a:srgbClr val="1A7F37"/></a:accent2>
       <a:accent3><a:srgbClr val="7C3AED"/></a:accent3>
-      <a:accent4><a:srgbClr val="D97706"/></a:accent4>
-      <a:accent5><a:srgbClr val="DC2626"/></a:accent5>
+      <a:accent4><a:srgbClr val="A85400"/></a:accent4>
+      <a:accent5><a:srgbClr val="C9252D"/></a:accent5>
       <a:accent6><a:srgbClr val="0EA5E9"/></a:accent6>
-      <a:hlink><a:srgbClr val="2563EB"/></a:hlink>
+      <a:hlink><a:srgbClr val="0066CC"/></a:hlink>
       <a:folHlink><a:srgbClr val="6D28D9"/></a:folHlink>
     </a:clrScheme>
     <a:fontScheme name="Plume">
@@ -280,255 +283,111 @@ pub fn settings_xml() -> &'static str {
 /// - 正文 10.5pt（五号），1.5 倍行距，Calibri + 微软雅黑
 /// - 原生 `Heading1`–`Heading6`（绑定 `outlineLvl` 与 `keepNext`，Word 导航窗格和自动目录即开即用）
 /// - `Hyperlink`、`InlineCode`、`Quote`、`ListParagraph`、`FootnoteText`、`FootnoteReference`、`TOC1`–`TOC3`
-pub fn styles_xml() -> &'static str {
-    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+pub fn styles_xml() -> String {
+    // 名称、样式号、大纲级别、段前、段后（dxa）、字号（半磅）、颜色
+    const HEADINGS: [(&str, &str, u8, u32, u32, u32, &str); 7] = [
+        ("Title", "Title", 0, 0, 360, 51, INK),
+        ("heading 1", "Heading1", 0, 720, 240, 42, INK),
+        ("heading 2", "Heading2", 1, 540, 180, 32, INK),
+        ("heading 3", "Heading3", 2, 390, 120, 26, INK),
+        ("heading 4", "Heading4", 3, 300, 90, 23, INK),
+        ("heading 5", "Heading5", 4, 270, 90, 21, INK),
+        ("heading 6", "Heading6", 5, 270, 90, 21, MUTED),
+    ];
+    let mut headings = String::new();
+    for (name, id, outline, before, after, size, color) in HEADINGS {
+        let _ = write!(
+            headings,
+            r#"
+  <w:style w:type="paragraph" w:styleId="{id}">
+    <w:name w:val="{name}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/>
+    <w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="{before}" w:after="{after}" w:line="240" w:lineRule="auto"/><w:outlineLvl w:val="{outline}"/></w:pPr>
+    <w:rPr><w:b/><w:bCs/><w:color w:val="{color}"/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/></w:rPr>
+  </w:style>"#
+        );
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:docDefaults>
     <w:rPrDefault>
       <w:rPr>
-        <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei" w:cs="Calibri"/>
-        <w:color w:val="1F2328"/>
+        <w:rFonts w:ascii="{LATIN}" w:hAnsi="{LATIN}" w:eastAsia="{CJK}" w:cs="{LATIN}"/>
+        <w:color w:val="{INK}"/>
         <w:sz w:val="21"/>
         <w:szCs w:val="21"/>
         <w:lang w:val="en-US" w:eastAsia="zh-CN"/>
       </w:rPr>
     </w:rPrDefault>
     <w:pPrDefault>
-      <w:pPr>
-        <w:spacing w:after="120" w:line="360" w:lineRule="auto"/>
-      </w:pPr>
+      <w:pPr><w:spacing w:after="210" w:line="{LINE}" w:lineRule="atLeast"/></w:pPr>
     </w:pPrDefault>
   </w:docDefaults>
-
   <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
     <w:name w:val="Normal"/>
     <w:qFormat/>
-  </w:style>
-
-  <w:style w:type="paragraph" w:styleId="Heading1">
-    <w:name w:val="heading 1"/>
-    <w:basedOn w:val="Normal"/>
-    <w:next w:val="Normal"/>
-    <w:qFormat/>
-    <w:pPr>
-      <w:keepNext/>
-      <w:keepLines/>
-      <w:pBdr>
-        <w:bottom w:val="single" w:sz="6" w:space="6" w:color="E5E7EB"/>
-      </w:pBdr>
-      <w:spacing w:before="320" w:after="160" w:line="300" w:lineRule="auto"/>
-      <w:outlineLvl w:val="0"/>
-    </w:pPr>
-    <w:rPr>
-      <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei" w:cs="Calibri"/>
-      <w:b/>
-      <w:bCs/>
-      <w:color w:val="111827"/>
-      <w:sz w:val="36"/>
-      <w:szCs w:val="36"/>
-    </w:rPr>
-  </w:style>
-
-  <w:style w:type="paragraph" w:styleId="Heading2">
-    <w:name w:val="heading 2"/>
-    <w:basedOn w:val="Normal"/>
-    <w:next w:val="Normal"/>
-    <w:qFormat/>
-    <w:pPr>
-      <w:keepNext/>
-      <w:keepLines/>
-      <w:spacing w:before="280" w:after="120" w:line="300" w:lineRule="auto"/>
-      <w:outlineLvl w:val="1"/>
-    </w:pPr>
-    <w:rPr>
-      <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei" w:cs="Calibri"/>
-      <w:b/>
-      <w:bCs/>
-      <w:color w:val="111827"/>
-      <w:sz w:val="30"/>
-      <w:szCs w:val="30"/>
-    </w:rPr>
-  </w:style>
-
-  <w:style w:type="paragraph" w:styleId="Heading3">
-    <w:name w:val="heading 3"/>
-    <w:basedOn w:val="Normal"/>
-    <w:next w:val="Normal"/>
-    <w:qFormat/>
-    <w:pPr>
-      <w:keepNext/>
-      <w:keepLines/>
-      <w:spacing w:before="220" w:after="100" w:line="300" w:lineRule="auto"/>
-      <w:outlineLvl w:val="2"/>
-    </w:pPr>
-    <w:rPr>
-      <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei" w:cs="Calibri"/>
-      <w:b/>
-      <w:bCs/>
-      <w:color w:val="1F2328"/>
-      <w:sz w:val="26"/>
-      <w:szCs w:val="26"/>
-    </w:rPr>
-  </w:style>
-
-  <w:style w:type="paragraph" w:styleId="Heading4">
-    <w:name w:val="heading 4"/>
-    <w:basedOn w:val="Normal"/>
-    <w:next w:val="Normal"/>
-    <w:qFormat/>
-    <w:pPr>
-      <w:keepNext/>
-      <w:keepLines/>
-      <w:spacing w:before="180" w:after="80" w:line="300" w:lineRule="auto"/>
-      <w:outlineLvl w:val="3"/>
-    </w:pPr>
-    <w:rPr>
-      <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei" w:cs="Calibri"/>
-      <w:b/>
-      <w:bCs/>
-      <w:color w:val="1F2328"/>
-      <w:sz w:val="23"/>
-      <w:szCs w:val="23"/>
-    </w:rPr>
-  </w:style>
-
-  <w:style w:type="paragraph" w:styleId="Heading5">
-    <w:name w:val="heading 5"/>
-    <w:basedOn w:val="Normal"/>
-    <w:next w:val="Normal"/>
-    <w:qFormat/>
-    <w:pPr>
-      <w:keepNext/>
-      <w:keepLines/>
-      <w:spacing w:before="160" w:after="60" w:line="300" w:lineRule="auto"/>
-      <w:outlineLvl w:val="4"/>
-    </w:pPr>
-    <w:rPr>
-      <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei" w:cs="Calibri"/>
-      <w:b/>
-      <w:bCs/>
-      <w:color w:val="374151"/>
-      <w:sz w:val="21"/>
-      <w:szCs w:val="21"/>
-    </w:rPr>
-  </w:style>
-
-  <w:style w:type="paragraph" w:styleId="Heading6">
-    <w:name w:val="heading 6"/>
-    <w:basedOn w:val="Normal"/>
-    <w:next w:val="Normal"/>
-    <w:qFormat/>
-    <w:pPr>
-      <w:keepNext/>
-      <w:keepLines/>
-      <w:spacing w:before="140" w:after="60" w:line="300" w:lineRule="auto"/>
-      <w:outlineLvl w:val="5"/>
-    </w:pPr>
-    <w:rPr>
-      <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei" w:cs="Calibri"/>
-      <w:b/>
-      <w:bCs/>
-      <w:color w:val="57606A"/>
-      <w:sz w:val="20"/>
-      <w:szCs w:val="20"/>
-    </w:rPr>
-  </w:style>
-
+  </w:style>{headings}
   <w:style w:type="paragraph" w:styleId="ListParagraph">
     <w:name w:val="List Paragraph"/>
     <w:basedOn w:val="Normal"/>
-    <w:pPr>
-      <w:spacing w:after="60" w:line="340" w:lineRule="auto"/>
-    </w:pPr>
+    <w:pPr><w:spacing w:line="417" w:lineRule="atLeast"/><w:contextualSpacing/></w:pPr>
   </w:style>
-
   <w:style w:type="paragraph" w:styleId="Quote">
     <w:name w:val="Quote"/>
     <w:basedOn w:val="Normal"/>
     <w:qFormat/>
     <w:pPr>
-      <w:pBdr>
-        <w:left w:val="single" w:sz="18" w:space="10" w:color="D0D7DE"/>
-      </w:pBdr>
-      <w:shd w:val="clear" w:color="auto" w:fill="F9FAFB"/>
-      <w:spacing w:before="80" w:after="100" w:line="340" w:lineRule="auto"/>
-      <w:ind w:left="240" w:right="120"/>
+      <w:pBdr><w:left w:val="single" w:sz="18" w:space="18" w:color="{HAIRLINE}"/></w:pBdr>
+      <w:ind w:left="{QUOTE_INDENT_DXA}"/>
     </w:pPr>
-    <w:rPr>
-      <w:color w:val="57606A"/>
-    </w:rPr>
+    <w:rPr><w:color w:val="{MUTED}"/></w:rPr>
   </w:style>
-
   <w:style w:type="character" w:styleId="Hyperlink">
     <w:name w:val="Hyperlink"/>
-    <w:rPr>
-      <w:color w:val="2563EB"/>
-      <w:u w:val="single"/>
-    </w:rPr>
+    <w:rPr><w:color w:val="{ACCENT}"/></w:rPr>
   </w:style>
-
   <w:style w:type="character" w:styleId="InlineCode">
     <w:name w:val="Inline Code"/>
     <w:rPr>
-      <w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:eastAsia="Microsoft YaHei" w:cs="Consolas"/>
-      <w:color w:val="1F2328"/>
+      <w:rFonts w:ascii="{MONO}" w:hAnsi="{MONO}" w:eastAsia="{CJK}" w:cs="{MONO}"/>
       <w:sz w:val="19"/>
       <w:szCs w:val="19"/>
-      <w:shd w:val="clear" w:color="auto" w:fill="F3F4F6"/>
+      <w:shd w:val="clear" w:color="auto" w:fill="{FILL}"/>
     </w:rPr>
   </w:style>
-
   <w:style w:type="character" w:styleId="FootnoteReference">
     <w:name w:val="footnote reference"/>
-    <w:rPr>
-      <w:color w:val="2563EB"/>
-      <w:vertAlign w:val="superscript"/>
-    </w:rPr>
+    <w:rPr><w:color w:val="{ACCENT}"/><w:vertAlign w:val="superscript"/></w:rPr>
   </w:style>
-
   <w:style w:type="paragraph" w:styleId="FootnoteText">
     <w:name w:val="footnote text"/>
     <w:basedOn w:val="Normal"/>
-    <w:pPr>
-      <w:spacing w:after="60" w:line="280" w:lineRule="auto"/>
-    </w:pPr>
-    <w:rPr>
-      <w:color w:val="57606A"/>
-      <w:sz w:val="18"/>
-      <w:szCs w:val="18"/>
-    </w:rPr>
+    <w:pPr><w:spacing w:after="60" w:line="306" w:lineRule="atLeast"/></w:pPr>
+    <w:rPr><w:color w:val="{MUTED}"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
   </w:style>
-
   <w:style w:type="paragraph" w:styleId="TOC1">
     <w:name w:val="toc 1"/>
     <w:basedOn w:val="Normal"/>
-    <w:pPr><w:spacing w:after="60" w:line="300" w:lineRule="auto"/></w:pPr>
+    <w:pPr><w:spacing w:after="60"/></w:pPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="TOC2">
     <w:name w:val="toc 2"/>
     <w:basedOn w:val="Normal"/>
-    <w:pPr><w:spacing w:after="40" w:line="300" w:lineRule="auto"/><w:ind w:left="280"/></w:pPr>
+    <w:pPr><w:spacing w:after="60"/><w:ind w:left="280"/></w:pPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="TOC3">
     <w:name w:val="toc 3"/>
     <w:basedOn w:val="Normal"/>
-    <w:pPr><w:spacing w:after="40" w:line="300" w:lineRule="auto"/><w:ind w:left="560"/></w:pPr>
+    <w:pPr><w:spacing w:after="60"/><w:ind w:left="560"/></w:pPr>
   </w:style>
-
   <w:style w:type="paragraph" w:styleId="Footer">
     <w:name w:val="footer"/>
     <w:basedOn w:val="Normal"/>
-    <w:pPr>
-      <w:spacing w:after="0" w:line="240" w:lineRule="auto"/>
-      <w:jc w:val="center"/>
-    </w:pPr>
-    <w:rPr>
-      <w:color w:val="8C959F"/>
-      <w:sz w:val="18"/>
-      <w:szCs w:val="18"/>
-    </w:rPr>
+    <w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr>
+    <w:rPr><w:color w:val="{MUTED}"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
   </w:style>
 </w:styles>"#
+    )
 }
 
 /// 生成标准多级列表 `word/numbering.xml`：
@@ -555,7 +414,7 @@ pub fn numbering_xml(ordered_lists: &[OrderedListDef]) -> String {
              <w:lvlText w:val=\"{ch}\"/>\
              <w:lvlJc w:val=\"left\"/>\
              <w:pPr><w:ind w:left=\"{left}\" w:hanging=\"260\"/></w:pPr>\
-             <w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Microsoft YaHei\"/></w:rPr>\
+             <w:rPr><w:rFonts w:ascii=\"{LATIN}\" w:hAnsi=\"{LATIN}\" w:eastAsia=\"{CJK}\"/><w:color w:val=\"{MUTED}\"/></w:rPr>\
              </w:lvl>"
         );
     }
@@ -578,6 +437,7 @@ pub fn numbering_xml(ordered_lists: &[OrderedListDef]) -> String {
              <w:lvlText w:val=\"%{marker}.\"/>\
              <w:lvlJc w:val=\"left\"/>\
              <w:pPr><w:ind w:left=\"{left}\" w:hanging=\"280\"/></w:pPr>\
+             <w:rPr><w:color w:val=\"{MUTED}\"/></w:rPr>\
              </w:lvl>"
         );
     }

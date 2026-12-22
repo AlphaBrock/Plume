@@ -244,7 +244,7 @@ mod tests {
         let rels = String::from_utf8(files["word/_rels/document.xml.rels"].clone()).unwrap();
 
         // 原生标题 + 原生 TOC 内容控件 + 零弹窗打开（不写 updateFields） + CJK 字体声明
-        assert!(doc.contains("<w:pStyle w:val=\"Heading1\"/>"));
+        assert!(doc.contains("<w:pStyle w:val=\"Title\"/>"));
         assert!(doc.contains("<w:pStyle w:val=\"Heading2\"/>"));
         assert!(doc.contains("Table of Contents"));
         assert!(doc.contains("TOC \\o \"1-3\" \\h \\z \\u"));
@@ -252,8 +252,8 @@ mod tests {
         assert!(styles.contains("w:eastAsia=\"Microsoft YaHei\""));
         // 语法高亮代码块着色 + 提示块 + 表格（tblGrid / tblHeader / cantSplit）
         assert!(doc.contains("<w:color w:val=\""));
-        assert!(doc.contains("EFF6FF"), "NOTE alert soft fill");
-        assert!(doc.contains("F0FDF4"), "TIP alert soft fill");
+        assert!(doc.contains("w:fill=\"F5F5F7\""), "alert and code fill");
+        assert!(doc.contains("<w:color w:val=\"1A7F37\"/>"), "TIP title color");
         assert!(doc.contains("🚀 TIP"), "custom emoji callout title");
         assert!(doc.contains("<w:tblGrid>"));
         assert!(doc.contains("<w:tblHeader/>"));
@@ -271,7 +271,7 @@ mod tests {
         assert!(rels.contains("https://commonmark.org"));
         assert!(doc.contains("☑ "));
         assert!(doc.contains("☐ "));
-        assert!(doc.contains("FEF08A"));
+        assert!(doc.contains(xml::MARK));
 
         // 英文示例文档同样能无错导出
         let en_sample = crate::ui::i18n::Locale::English.text("home_sample_md");
@@ -349,8 +349,8 @@ mod tests {
         let extents = nums("<wp:extent cx=\"");
         assert_eq!(cols.len(), 3);
         assert_eq!(extents.len(), 3, "two cell images + one body image");
-        // 截图列的内容宽度（减去左右各 130 dxa 内边距），1 dxa = 635 EMU
-        let cell_max = (cols[1] - 260) * 635;
+        // 截图列的内容宽度（减去左右各 120 dxa 内边距），1 dxa = 635 EMU
+        let cell_max = (cols[1] - 240) * 635;
         assert!(extents[0] <= cell_max, "cell image {} overflows column {}", extents[0], cell_max);
         assert!(extents[1] <= cell_max, "width=320 in a narrow cell still fits the cell");
         assert!(cols[1] > 1500, "image-only column must not get the minimum width: {cols:?}");
@@ -385,8 +385,8 @@ mod tests {
         assert!(l1 <= room(780), "level-1 list image {l1} > {}", room(780));
         assert!(l1 < l0, "deeper list level leaves less room");
         assert!(task <= room(420), "task item image {task}");
-        assert!(quote <= room(360), "quote image {quote}");
-        assert!(note <= room(400), "alert image {note}");
+        assert!(quote <= room(i64::from(xml::QUOTE_INDENT_DXA)), "quote image {quote}");
+        assert!(note <= room(540), "alert image {note}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -451,7 +451,7 @@ mod tests {
         let files = unzip_and_verify(&bytes);
         let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
         let rels = String::from_utf8(files["word/_rels/document.xml.rels"].clone()).unwrap();
-        assert!(doc.contains("Heading1") && doc.contains("Quiet"), "HTML h1 heading exported");
+        assert!(doc.contains("\"Title\"") && doc.contains("Quiet"), "HTML h1 heading exported");
         assert!(doc.contains("Fast, quiet notes."), "HTML bold tagline exported");
         assert!(doc.contains("Built with Rust + GPUI."), "HTML second line after <br> exported");
         assert!(doc.contains("<w:br/>"), "HTML <br> exported");
@@ -591,7 +591,7 @@ mod tests {
         };
         assert!(run("丙").contains("<w:b/>"), "{doc}");
         assert!(run("代码").contains("InlineCode"), "{doc}");
-        assert!(run("链接").contains("2563EB") && doc.matches("<w:hyperlink r:id").count() == 2, "{doc}");
+        assert!(run("链接").contains(xml::ACCENT) && doc.matches("<w:hyperlink r:id").count() == 2, "{doc}");
         assert!(!run("没关").contains("<w:b/>"), "{doc}");
         assert!(doc.contains("https://e.com/?a==b==</w:t>"), "{doc}");
     }

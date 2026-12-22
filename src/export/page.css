@@ -121,6 +121,8 @@ li > input[type="checkbox"]:checked {
 blockquote { margin: 32px 0; padding: 2px 0 2px 24px; border-left: 3px solid var(--hairline); color: var(--muted); }
 blockquote > :last-child { margin-bottom: 0; }
 blockquote.alert { margin: 24px 0; padding: 20px 24px; border: none; border-radius: 18px; background: var(--surface); color: inherit; }
+/* 灰底里的代码块换个底色才分得出来 */
+blockquote.alert pre { background: var(--canvas); }
 blockquote.alert .alert-title { margin: 0 0 6px; font-size: 14px; font-weight: 600; letter-spacing: 0.02em; }
 .alert-note .alert-title { color: var(--note); }
 .alert-tip .alert-title { color: var(--tip); }

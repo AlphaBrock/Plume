@@ -33,7 +33,10 @@ use super::ooxml_parts::{
     BULLET_NUM_ID, DocRelationship, FIRST_DYNAMIC_RID, FIRST_ORDERED_NUM_ID, FootnoteItem,
     OrderedListDef, REL_HYPERLINK,
 };
-use super::xml::{CONTENT_W_DXA, write_rfonts, write_text_run, write_w_t, xml_escape};
+use super::xml::{
+    ACCENT, CJK, CONTENT_W_DXA, HAIRLINE, INK, MARK, MONO, MUTED, QUOTE_INDENT_DXA, SURFACE, write_rfonts,
+    write_text_run, write_w_t, xml_escape,
+};
 
 #[derive(Clone, Copy, Default)]
 struct RunStyle {
@@ -47,6 +50,8 @@ struct RunStyle {
     inline_code: bool,
     kbd: bool,
     color: Option<&'static str>,
+    /// 字号（半磅），不写就跟随段落
+    size: Option<u8>,
     custom_color: Option<[u8; 4]>,
     custom_bg: Option<[u8; 4]>,
 }
@@ -57,7 +62,7 @@ impl RunStyle {
         if self.inline_code {
             s.push_str("<w:rStyle w:val=\"InlineCode\"/>");
         } else if self.kbd {
-            write_rfonts(&mut s, "Consolas", "Microsoft YaHei");
+            write_rfonts(&mut s, MONO, CJK);
         }
         if self.bold {
             s.push_str("<w:b/><w:bCs/>");
@@ -74,15 +79,15 @@ impl RunStyle {
         } else if let Some(color) = self.color {
             let _ = write!(s, "<w:color w:val=\"{color}\"/>");
         }
-        if self.kbd {
-            s.push_str("<w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/>");
+        let size = if self.kbd { Some(18) } else { self.size.filter(|_| !self.inline_code) };
+        if let Some(size) = size {
+            let _ = write!(s, "<w:sz w:val=\"{size}\"/><w:szCs w:val=\"{size}\"/>");
         }
         if self.underline {
             s.push_str("<w:u w:val=\"single\"/>");
         }
         if self.kbd {
-            s.push_str("<w:bdr w:val=\"single\" w:sz=\"4\" w:space=\"1\" w:color=\"D0D7DE\"/>");
-            s.push_str("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F4F6\"/>");
+            let _ = write!(s, "<w:bdr w:val=\"single\" w:sz=\"6\" w:space=\"1\" w:color=\"{HAIRLINE}\"/>");
         } else if let Some(rgba) = self.custom_bg.filter(|c| c[3] > 0) {
             let hex = html_ast::rgba_to_hex6(rgba);
             let _ = write!(s, "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{hex}\"/>");
@@ -132,7 +137,7 @@ fn push_rel(rels: &mut Vec<DocRelationship>, next_id: &mut u32, mut rel: DocRela
 
 /// 垫在表格后面的窄空行：没有它，紧挨着的两张表会并成一张；单元格以表格结尾时 Word 会说文件损坏
 const TABLE_SPACER: &str =
-    "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"80\" w:line=\"120\" w:lineRule=\"exact\"/></w:pPr></w:p>\n";
+    "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"160\" w:line=\"120\" w:lineRule=\"exact\"/></w:pPr></w:p>\n";
 
 pub struct DocxBuilder<'a> {
     scope: ExportScope<'a>,
@@ -350,12 +355,8 @@ impl<'a> DocxBuilder<'a> {
                         if in_quote {
                             ppr.push_str("<w:pStyle w:val=\"Quote\"/>");
                             if self.block_indent_dxa > 0 {
-                                // Quote 样式自带左 240 右 120，叠加列表缩进
-                                let _ = write!(
-                                    ppr,
-                                    "<w:ind w:left=\"{}\" w:right=\"120\"/>",
-                                    240 + self.block_indent_dxa
-                                );
+                                // Quote 样式自带左缩进，叠加列表缩进
+                                let _ = write!(ppr, "<w:ind w:left=\"{}\"/>", QUOTE_INDENT_DXA + self.block_indent_dxa);
                             }
                         } else if let Some(ctx) = list_ctx {
                             let _ = write!(
@@ -370,7 +371,7 @@ impl<'a> DocxBuilder<'a> {
                         if let Some(after) = tight_p_after {
                             let _ = write!(
                                 ppr,
-                                "<w:spacing w:before=\"0\" w:after=\"{after}\" w:line=\"320\" w:lineRule=\"auto\"/>"
+                                "<w:spacing w:before=\"0\" w:after=\"{after}\"/>"
                             );
                         }
                         self.emit_paragraph(&p.children, &ppr, RunStyle::default(), out);
@@ -388,7 +389,7 @@ impl<'a> DocxBuilder<'a> {
                     let ind = self.ind_xml();
                     let _ = writeln!(
                         out,
-                        "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"D0D7DE\"/></w:pBdr><w:spacing w:before=\"120\" w:after=\"160\"/>{ind}</w:pPr></w:p>"
+                        "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"{HAIRLINE}\"/></w:pBdr><w:spacing w:before=\"120\" w:after=\"360\"/>{ind}</w:pPr></w:p>"
                     );
                 }
                 Node::Html(html) => {
@@ -405,6 +406,15 @@ impl<'a> DocxBuilder<'a> {
     }
 
     /// `item`：标题写在列表项开头（`1. ## 标题`）时，带上列表编号
+    /// 正文开头的一级标题是文档标题，用更大的 `Title` 样式，和网页、PDF 一样
+    fn heading_style(&self, level: u8, out: &str) -> String {
+        if level == 1 && out.is_empty() && !self.in_footnote {
+            "Title".to_string()
+        } else {
+            format!("Heading{level}")
+        }
+    }
+
     fn emit_heading(&mut self, h: &Heading, item: Option<ListContext>, out: &mut String) {
         let level = h.depth.clamp(1, 6);
         let bookmark = self
@@ -415,10 +425,11 @@ impl<'a> DocxBuilder<'a> {
         self.heading_cursor += 1;
         let bm_id = self.alloc_bookmark_id();
         let num = item.map_or(String::new(), |ctx| ctx.num_xml());
+        let style = self.heading_style(level, out);
 
         let _ = write!(
             out,
-            "<w:p><w:pPr><w:pStyle w:val=\"Heading{level}\"/>{num}</w:pPr><w:bookmarkStart w:id=\"{bm_id}\" w:name=\"{bookmark}\"/>"
+            "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/>{num}</w:pPr><w:bookmarkStart w:id=\"{bm_id}\" w:name=\"{bookmark}\"/>"
         );
         self.emit_inlines(&h.children, RunStyle::default(), out);
         let _ = writeln!(out, "<w:bookmarkEnd w:id=\"{bm_id}\"/></w:p>");
@@ -463,9 +474,8 @@ impl<'a> DocxBuilder<'a> {
 
     fn emit_blockquote(&mut self, bq: &Blockquote, out: &mut String) {
         if let Some((kind, emoji, mut first_rest)) = detect_alert_blockquote(bq) {
-            let (accent_hex, fill_hex) = alert_hex_colors(kind);
-            // Word 会把 3pt 左侧色条算在表格宽度外，右边缘因此多出约 1pt，宽度先扣掉这部分
-            let tbl_w = self.block_w().saturating_sub(ALERT_BAR_OVERHANG_DXA);
+            let accent_hex = alert_color(kind);
+            let tbl_w = self.block_w();
             let tbl_ind = self.tbl_ind_xml();
             let title_text = match emoji {
                 Some(em) => format!("{em} {}", kind.label()),
@@ -476,23 +486,17 @@ impl<'a> DocxBuilder<'a> {
                 "<w:tbl>\
                  <w:tblPr>\
                  <w:tblW w:w=\"{tbl_w}\" w:type=\"dxa\"/>{tbl_ind}\
-                 <w:tblBorders>\
-                 <w:top w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>\
-                 <w:left w:val=\"single\" w:sz=\"24\" w:space=\"0\" w:color=\"{accent_hex}\"/>\
-                 <w:bottom w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>\
-                 <w:right w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>\
-                 </w:tblBorders>\
                  <w:tblLayout w:type=\"fixed\"/>\
-                 <w:tblCellMar><w:top w:w=\"120\" w:type=\"dxa\"/><w:left w:w=\"180\" w:type=\"dxa\"/><w:bottom w:w=\"120\" w:type=\"dxa\"/><w:right w:w=\"160\" w:type=\"dxa\"/></w:tblCellMar>\
+                 {CARD_MARGINS}\
                  </w:tblPr>\
                  <w:tblGrid><w:gridCol w:w=\"{tbl_w}\"/></w:tblGrid>\
                  <w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc>\
-                 <w:tcPr><w:tcW w:w=\"{tbl_w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{fill_hex}\"/></w:tcPr>"
+                 <w:tcPr><w:tcW w:w=\"{tbl_w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{SURFACE}\"/></w:tcPr>"
             );
             // 提示块标题行
             let _ = write!(
                 out,
-                "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"60\" w:line=\"300\" w:lineRule=\"auto\"/></w:pPr><w:r><w:rPr><w:b/><w:bCs/><w:color w:val=\"{accent_hex}\"/></w:rPr>"
+                "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"60\"/></w:pPr><w:r><w:rPr><w:b/><w:bCs/><w:color w:val=\"{accent_hex}\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr>"
             );
             write_w_t(out, &title_text);
             out.push_str("</w:r></w:p>");
@@ -503,7 +507,7 @@ impl<'a> DocxBuilder<'a> {
             if !first_rest.is_empty() {
                 let after = if has_more_blocks { 80 } else { 0 };
                 let ppr = format!(
-                    "<w:spacing w:before=\"0\" w:after=\"{after}\" w:line=\"340\" w:lineRule=\"auto\"/>"
+                    "<w:spacing w:before=\"0\" w:after=\"{after}\"/>"
                 );
                 let rest_nodes = std::mem::take(&mut first_rest);
                 self.emit_paragraph(&rest_nodes, &ppr, RunStyle::default(), out);
@@ -521,8 +525,8 @@ impl<'a> DocxBuilder<'a> {
             out.push_str(TABLE_SPACER);
             return;
         }
-        // 引用段落左右有缩进（Quote 样式），图片宽度跟着扣掉
-        let outer_max = self.shrink_image_max(QUOTE_INSET_X_DXA);
+        // 引用段落有缩进（Quote 样式），图片宽度跟着扣掉
+        let outer_max = self.shrink_image_max(QUOTE_INDENT_DXA);
         self.emit_blocks(&bq.children, out, None, true, None);
         self.image_max_px = outer_max;
     }
@@ -617,15 +621,16 @@ impl<'a> DocxBuilder<'a> {
                             "<w:p><w:pPr><w:pStyle w:val=\"ListParagraph\"/><w:ind w:left=\"{indent_left}\" w:hanging=\"280\"/></w:pPr>"
                         );
                         let (glyph, color) = if checked {
-                            ("☑ ", "2563EB")
+                            ("☑ ", ACCENT)
                         } else {
-                            ("☐ ", "6B7280")
+                            ("☐ ", MUTED)
                         };
                         let _ = write!(out, "<w:r><w:rPr><w:color w:val=\"{color}\"/></w:rPr>");
                         write_w_t(out, glyph);
                         out.push_str("</w:r>");
                         let outer_max = self.shrink_image_max(indent_left);
-                        self.emit_inlines(&p.children, RunStyle::default(), out);
+                        let style = RunStyle { strike: checked, color: checked.then_some(MUTED), ..RunStyle::default() };
+                        self.emit_inlines(&p.children, style, out);
                         self.image_max_px = outer_max;
                         out.push_str("</w:p>\n");
                     }
@@ -702,20 +707,15 @@ impl<'a> DocxBuilder<'a> {
 
         let tbl_w = self.block_w();
         let tbl_ind = self.tbl_ind_xml();
+        // 提示块自己是灰底，里面的代码块换成白底才分得出来
+        let fill = if self.container_w_dxa < CONTENT_W_DXA { "FFFFFF" } else { SURFACE };
         let _ = write!(
             out,
             "<w:tbl>\
              <w:tblPr>\
              <w:tblW w:w=\"{tbl_w}\" w:type=\"dxa\"/>{tbl_ind}\
-             <w:tblBorders>\
-             <w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
-             <w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
-             <w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
-             <w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
-             <w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
-             </w:tblBorders>\
              <w:tblLayout w:type=\"fixed\"/>\
-             <w:tblCellMar><w:top w:w=\"120\" w:type=\"dxa\"/><w:left w:w=\"180\" w:type=\"dxa\"/><w:bottom w:w=\"120\" w:type=\"dxa\"/><w:right w:w=\"180\" w:type=\"dxa\"/></w:tblCellMar>\
+             {CARD_MARGINS}\
              </w:tblPr>\
              <w:tblGrid><w:gridCol w:w=\"{tbl_w}\"/></w:tblGrid>"
         );
@@ -724,25 +724,30 @@ impl<'a> DocxBuilder<'a> {
             let _ = write!(
                 out,
                 "<w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc>\
-                 <w:tcPr><w:tcW w:w=\"{tbl_w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"EEF2F6\"/><w:tcMar><w:top w:w=\"60\" w:type=\"dxa\"/><w:bottom w:w=\"60\" w:type=\"dxa\"/></w:tcMar></w:tcPr>\
-                 <w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/></w:pPr>\
-                 <w:r><w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:eastAsia=\"Microsoft YaHei\"/><w:b/><w:color w:val=\"6B7280\"/><w:sz w:val=\"16\"/><w:szCs w:val=\"16\"/></w:rPr>"
+                 <w:tcPr><w:tcW w:w=\"{tbl_w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{fill}\"/><w:tcMar><w:bottom w:w=\"0\" w:type=\"dxa\"/></w:tcMar></w:tcPr>\
+                 <w:p><w:pPr><w:keepNext/><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/></w:pPr>\
+                 <w:r><w:rPr><w:color w:val=\"{MUTED}\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr>"
             );
             write_w_t(out, &display_lang);
             out.push_str("</w:r></w:p></w:tc></w:tr>");
         }
 
+        let gap = if show_lang { "<w:tcMar><w:top w:w=\"120\" w:type=\"dxa\"/></w:tcMar>" } else { "" };
+        let text = code.value.trim_end_matches('\n');
+        // 不长的代码整块放在一页，太长的允许跨页，免得前一页空一大片
+        let keep = if text.lines().count() <= 30 { "<w:trPr><w:cantSplit/></w:trPr>" } else { "" };
+        // 行高固定：雅黑比 Consolas 高，不然有中文的行会比别的行宽
         let _ = write!(
             out,
-            "<w:tr><w:tc><w:tcPr><w:tcW w:w=\"{tbl_w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F6F8FA\"/></w:tcPr>\
-             <w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"276\" w:lineRule=\"auto\"/></w:pPr>"
+            "<w:tr>{keep}<w:tc><w:tcPr><w:tcW w:w=\"{tbl_w}\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{fill}\"/>{gap}</w:tcPr>\
+             <w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"290\" w:lineRule=\"exact\"/></w:pPr>"
         );
 
-        let text = code.value.trim_end_matches('\n');
         let spans = highlight::spans(raw_lang, text, false);
         let mut base_rpr = String::new();
-        write_rfonts(&mut base_rpr, "Consolas", "Microsoft YaHei");
-        base_rpr.push_str("<w:color w:val=\"24292F\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/>");
+        write_rfonts(&mut base_rpr, MONO, CJK);
+        let plain = highlight::palette(false).text;
+        let _ = write!(base_rpr, "<w:color w:val=\"{plain:06X}\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/>");
 
         let mut cursor = 0usize;
         for (range, hex, italic) in spans {
@@ -751,7 +756,7 @@ impl<'a> DocxBuilder<'a> {
             }
             if range.end > range.start {
                 let mut rpr = String::new();
-                write_rfonts(&mut rpr, "Consolas", "Microsoft YaHei");
+                write_rfonts(&mut rpr, MONO, CJK);
                 if italic {
                     rpr.push_str("<w:i/><w:iCs/>");
                 }
@@ -783,14 +788,14 @@ impl<'a> DocxBuilder<'a> {
         }
         // 第三级兜底：公式 SVG 光栅化 3× 高清图嵌入
         if let Some(svg) = mermaid_engine::math_svg_for_export(trimmed, true) {
-            let colored = svg.replace("currentColor", "#1F2328");
+            let colored = svg.replace("currentColor", &format!("#{INK}"));
             let max_px = self.image_max_px.min(540.0);
             if self.emit_svg_paragraph(&colored, trimmed, max_px, 3.0, out) {
                 return;
             }
         }
         let mut rpr = String::new();
-        write_rfonts(&mut rpr, "Cambria Math", "Microsoft YaHei");
+        write_rfonts(&mut rpr, "Cambria Math", CJK);
         rpr.push_str("<w:i/>");
         let ind = self.ind_xml();
         let _ = write!(out, "<w:p><w:pPr><w:spacing w:before=\"100\" w:after=\"100\"/>{ind}<w:jc w:val=\"center\"/></w:pPr>");
@@ -806,7 +811,7 @@ impl<'a> DocxBuilder<'a> {
             return;
         }
         let mut rpr = String::new();
-        write_rfonts(&mut rpr, "Cambria Math", "Microsoft YaHei");
+        write_rfonts(&mut rpr, "Cambria Math", CJK);
         rpr.push_str("<w:i/>");
         write_text_run(out, &rpr, trimmed);
     }
@@ -836,16 +841,9 @@ impl<'a> DocxBuilder<'a> {
             "<w:tbl>\
              <w:tblPr>\
              <w:tblW w:w=\"{tbl_w}\" w:type=\"dxa\"/>{tbl_ind}\
-             <w:tblBorders>\
-             <w:top w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"D0D7DE\"/>\
-             <w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D0D7DE\"/>\
-             <w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"D0D7DE\"/>\
-             <w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D0D7DE\"/>\
-             <w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
-             <w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
-             </w:tblBorders>\
+             {ROW_LINES}\
              <w:tblLayout w:type=\"fixed\"/>\
-             <w:tblCellMar><w:top w:w=\"90\" w:type=\"dxa\"/><w:left w:w=\"130\" w:type=\"dxa\"/><w:bottom w:w=\"90\" w:type=\"dxa\"/><w:right w:w=\"130\" w:type=\"dxa\"/></w:tblCellMar>\
+             {CELL_MARGINS}\
              </w:tblPr><w:tblGrid>"
         );
         for &w in &col_widths {
@@ -871,17 +869,12 @@ impl<'a> DocxBuilder<'a> {
                     out,
                     "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>"
                 );
-                if is_header {
-                    out.push_str("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F6F8FA\"/>");
-                }
+                out.push_str(&edge_margins(is_header, col == 0, col + 1 == col_count));
                 out.push_str("<w:vAlign w:val=\"center\"/></w:tcPr>");
                 let ppr = format!(
-                    "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"300\" w:lineRule=\"auto\"/><w:jc w:val=\"{jc}\"/>"
+                    "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"300\" w:lineRule=\"atLeast\"/><w:jc w:val=\"{jc}\"/>"
                 );
-                let style = RunStyle {
-                    bold: is_header,
-                    ..RunStyle::default()
-                };
+                let style = cell_style(is_header);
                 if let Some(Node::TableCell(cell)) = row_cells.get(col) {
                     // 表格是固定列宽，图片要缩到单元格内容宽度以内，否则会撑出单元格被裁掉
                     let body_max = std::mem::replace(&mut self.image_max_px, cell_image_max_px(w));
@@ -909,9 +902,9 @@ impl<'a> DocxBuilder<'a> {
             let ind = self.ind_xml();
             let _ = write!(
                 out,
-                "<w:p><w:pPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F3F4F6\"/>{ind}</w:pPr>"
+                "<w:p><w:pPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{SURFACE}\"/>{ind}</w:pPr>"
             );
-            write_text_run(out, "<w:color w:val=\"57606A\"/>", &label);
+            write_text_run(out, &format!("<w:color w:val=\"{MUTED}\"/>"), &label);
             out.push_str("</w:p>\n");
             return;
         }
@@ -939,9 +932,10 @@ impl<'a> DocxBuilder<'a> {
                     self.heading_cursor += 1;
                     let bm_id = self.alloc_bookmark_id();
                     let jc = html_align_jc(*align);
+                    let style = self.heading_style(lv, out);
                     let _ = write!(
                         out,
-                        "<w:p><w:pPr><w:pStyle w:val=\"Heading{lv}\"/>{jc}</w:pPr><w:bookmarkStart w:id=\"{bm_id}\" w:name=\"{bookmark}\"/>"
+                        "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/>{jc}</w:pPr><w:bookmarkStart w:id=\"{bm_id}\" w:name=\"{bookmark}\"/>"
                     );
                     self.emit_html_inlines(inlines, RunStyle::default(), out);
                     let _ = writeln!(out, "<w:bookmarkEnd w:id=\"{bm_id}\"/></w:p>");
@@ -952,7 +946,7 @@ impl<'a> DocxBuilder<'a> {
                     let ppr = if in_quote {
                         format!("<w:pStyle w:val=\"Quote\"/>{jc}")
                     } else {
-                        format!("<w:spacing w:before=\"60\" w:after=\"100\"/>{ind}{jc}")
+                        format!("{ind}{jc}")
                     };
                     let _ = write!(out, "<w:p><w:pPr>{ppr}</w:pPr>");
                     self.emit_html_inlines(inlines, RunStyle::default(), out);
@@ -973,7 +967,7 @@ impl<'a> DocxBuilder<'a> {
                             out,
                             "<w:p><w:pPr><w:spacing w:before=\"80\" w:after=\"60\"/>{ind}</w:pPr>"
                         );
-                        write_text_run(out, "<w:b/><w:bCs/><w:color w:val=\"374151\"/>", "▸ ");
+                        write_text_run(out, &format!("<w:b/><w:bCs/><w:color w:val=\"{MUTED}\"/>"), "▸ ");
                         self.emit_html_inlines(
                             summary,
                             RunStyle {
@@ -1007,7 +1001,7 @@ impl<'a> DocxBuilder<'a> {
                                 out,
                                 "<w:p><w:pPr><w:spacing w:before=\"20\" w:after=\"40\"/>{ind}{jc}</w:pPr>"
                             );
-                            write_text_run(out, "<w:color w:val=\"4B5563\"/>", &prefix);
+                            write_text_run(out, &format!("<w:color w:val=\"{MUTED}\"/>"), &prefix);
                             self.emit_html_inlines(inlines, RunStyle::default(), out);
                             out.push_str("</w:p>\n");
                             if item_blocks.len() > 1 {
@@ -1068,10 +1062,10 @@ impl<'a> DocxBuilder<'a> {
                     let ind = self.ind_xml();
                     let _ = write!(
                         out,
-                        "<w:p><w:pPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F6F8FA\"/><w:spacing w:before=\"80\" w:after=\"100\"/>{ind}</w:pPr>"
+                        "<w:p><w:pPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{SURFACE}\"/><w:spacing w:before=\"80\" w:after=\"210\"/>{ind}</w:pPr>"
                     );
                     let mut rpr = String::new();
-                    write_rfonts(&mut rpr, "Consolas", "Microsoft YaHei");
+                    write_rfonts(&mut rpr, MONO, CJK);
                     rpr.push_str("<w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/>");
                     for (li, line) in code.lines().enumerate() {
                         if li > 0 {
@@ -1093,7 +1087,7 @@ impl<'a> DocxBuilder<'a> {
                         out,
                         "<w:p><w:pPr><w:spacing w:before=\"40\" w:after=\"60\"/>{ind}</w:pPr>"
                     );
-                    write_text_run(out, "<w:color w:val=\"4B5563\"/>", &text);
+                    write_text_run(out, &format!("<w:color w:val=\"{MUTED}\"/>"), &text);
                     out.push_str("</w:p>\n");
                 }
                 HtmlBlock::MediaLink { src, title, .. } => {
@@ -1106,8 +1100,7 @@ impl<'a> DocxBuilder<'a> {
                     self.emit_html_linked_run(
                         src,
                         RunStyle {
-                            underline: true,
-                            color: Some("2563EB"),
+                            color: Some(ACCENT),
                             ..RunStyle::default()
                         },
                         out,
@@ -1119,7 +1112,7 @@ impl<'a> DocxBuilder<'a> {
                     let ind = self.ind_xml();
                     let _ = writeln!(
                         out,
-                        "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"D0D7DE\"/></w:pBdr><w:spacing w:before=\"120\" w:after=\"160\"/>{ind}</w:pPr></w:p>"
+                        "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"{HAIRLINE}\"/></w:pBdr><w:spacing w:before=\"120\" w:after=\"360\"/>{ind}</w:pPr></w:p>"
                     );
                 }
             }
@@ -1189,8 +1182,7 @@ impl<'a> DocxBuilder<'a> {
     ) {
         let trimmed = url.trim();
         let link_style = RunStyle {
-            underline: true,
-            color: Some("2563EB"),
+            color: Some(ACCENT),
             ..style
         };
         if let Some(anchor) = trimmed.strip_prefix('#') {
@@ -1274,15 +1266,7 @@ impl<'a> DocxBuilder<'a> {
         let _ = write!(
             out,
             "<w:tbl><w:tblPr><w:tblW w:w=\"{tbl_w}\" w:type=\"dxa\"/>{tbl_ind}\
-             <w:tblBorders>\
-               <w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D0D7DE\"/>\
-               <w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D0D7DE\"/>\
-               <w:left w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D0D7DE\"/>\
-               <w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D0D7DE\"/>\
-               <w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
-               <w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"E5E7EB\"/>\
-             </w:tblBorders>\
-             <w:tblCellMar><w:top w:w=\"80\" w:type=\"dxa\"/><w:bottom w:w=\"80\" w:type=\"dxa\"/><w:left w:w=\"120\" w:type=\"dxa\"/><w:right w:w=\"120\" w:type=\"dxa\"/></w:tblCellMar>\
+             {ROW_LINES}{CELL_MARGINS}\
              </w:tblPr><w:tblGrid>"
         );
         for _ in 0..col_count {
@@ -1290,6 +1274,8 @@ impl<'a> DocxBuilder<'a> {
         }
         out.push_str("</w:tblGrid>");
 
+        // 有底色的单元格两侧要留边，文字不能贴着色块的边
+        let filled = rows.iter().flatten().any(|cell| cell.bg_color.is_some_and(|c| c[3] > 0));
         let prev_max_px = self.image_max_px;
         for row in rows {
             let is_header = row.iter().all(|c| c.header);
@@ -1301,21 +1287,21 @@ impl<'a> DocxBuilder<'a> {
             let mut free = col_count;
             for cell in row {
                 let span = span_of(cell).min(free);
+                let first = free == col_count;
                 free -= span;
                 let width = col_w * span as u32;
                 let grid_span = if span > 1 { format!("<w:gridSpan w:val=\"{span}\"/>") } else { String::new() };
-                let fill = match cell.bg_color.filter(|c| c[3] > 0) {
-                    Some(color) => Some(html_ast::rgba_to_hex6(color)),
-                    None => cell.header.then(|| "F3F4F6".to_string()),
-                };
-                let shd = fill.map_or(String::new(), |fill| format!("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{fill}\"/>"));
+                let shd = cell.bg_color.filter(|c| c[3] > 0).map_or(String::new(), |color| {
+                    format!("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{}\"/>", html_ast::rgba_to_hex6(color))
+                });
+                let margins = if filled { String::new() } else { edge_margins(is_header, first, free == 0) };
                 let jc = html_align_jc(cell.align);
                 let _ = write!(
                     out,
-                    "<w:tc><w:tcPr><w:tcW w:w=\"{width}\" w:type=\"dxa\"/>{grid_span}{shd}</w:tcPr><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/>{jc}</w:pPr>"
+                    "<w:tc><w:tcPr><w:tcW w:w=\"{width}\" w:type=\"dxa\"/>{grid_span}{shd}{margins}</w:tcPr><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"300\" w:lineRule=\"atLeast\"/>{jc}</w:pPr>"
                 );
-                self.image_max_px = (width.saturating_sub(240) as f32 / DXA_PER_PX).max(48.0);
-                let style = RunStyle { bold: cell.header, ..RunStyle::default() };
+                self.image_max_px = (width.saturating_sub(CELL_MARGIN_X_DXA) as f32 / DXA_PER_PX).max(48.0);
+                let style = cell_style(cell.header);
                 self.emit_html_inlines(&cell.inlines, style, out);
                 out.push_str("</w:p></w:tc>");
             }
@@ -1435,7 +1421,7 @@ impl<'a> DocxBuilder<'a> {
                 InlineKind::Highlight => {
                     let inner = &text[pat.open.end..pat.close.start];
                     let next = RunStyle {
-                        highlight_bg: Some("FEF08A"),
+                        highlight_bg: Some(MARK),
                         ..style
                     };
                     write_text_run(out, &next.to_rpr_inner(), inner);
@@ -1509,8 +1495,7 @@ impl<'a> DocxBuilder<'a> {
             return;
         }
         let link_style = RunStyle {
-            underline: true,
-            color: Some("2563EB"),
+            color: Some(ACCENT),
             ..style
         };
         let target = match bookmark {
@@ -1567,7 +1552,7 @@ impl<'a> DocxBuilder<'a> {
             _ => alt.to_string(),
         };
         if !label.is_empty() {
-            write_text_run(out, "<w:i/><w:color w:val=\"6B7280\"/>", &format!("[{label}]"));
+            write_text_run(out, &format!("<w:i/><w:color w:val=\"{MUTED}\"/>"), &format!("[{label}]"));
         }
     }
 
@@ -1680,6 +1665,25 @@ fn parse_inline_html_tag(raw: &str) -> Option<(bool, String)> {
     Some((is_close, after[..name_len].to_ascii_lowercase()))
 }
 
+/// 表格单元格里的字：正文小一号，表头是灰色小字
+fn cell_style(header: bool) -> RunStyle {
+    RunStyle {
+        bold: header,
+        color: header.then_some(MUTED),
+        size: Some(if header { 18 } else { 20 }),
+        ..RunStyle::default()
+    }
+}
+
+/// 表格首尾两列贴齐正文左右边缘，表头上方不留空
+fn edge_margins(header: bool, first: bool, last: bool) -> String {
+    let side = |on: bool, name: &str| if on { format!("<w:{name} w:w=\"0\" w:type=\"dxa\"/>") } else { String::new() };
+    if !(header || first || last) {
+        return String::new();
+    }
+    format!("<w:tcMar>{}{}{}</w:tcMar>", side(header, "top"), side(first, "left"), side(last, "right"))
+}
+
 fn html_align_jc(align: HtmlAlign) -> &'static str {
     match align {
         HtmlAlign::Left => "",
@@ -1706,12 +1710,13 @@ fn merge_html_run_style(base: RunStyle, st: &HtmlTextStyle) -> RunStyle {
         italic: base.italic || st.italic,
         strike: base.strike || st.strike,
         underline: base.underline || st.underline,
-        highlight_bg: if st.mark { Some("FEF08A") } else { base.highlight_bg },
+        highlight_bg: if st.mark { Some(MARK) } else { base.highlight_bg },
         sup: base.sup || st.sup,
         sub: base.sub || st.sub,
         inline_code: base.inline_code || st.code,
         kbd: base.kbd || st.kbd,
         color: base.color,
+        size: base.size,
         custom_color: st.color.or(base.custom_color),
         custom_bg: st.bg_color.or(base.custom_bg),
     }
@@ -1733,13 +1738,13 @@ fn html_img_target_dims(
     (w, h)
 }
 
-fn alert_hex_colors(kind: AlertKind) -> (&'static str, &'static str) {
+fn alert_color(kind: AlertKind) -> &'static str {
     match kind {
-        AlertKind::Note => ("2563EB", "EFF6FF"),
-        AlertKind::Tip => ("16A34A", "F0FDF4"),
-        AlertKind::Important => ("7C3AED", "F5F3FF"),
-        AlertKind::Warning => ("D97706", "FFFBEB"),
-        AlertKind::Caution => ("DC2626", "FEF2F2"),
+        AlertKind::Note => ACCENT,
+        AlertKind::Tip => "1A7F37",
+        AlertKind::Important => "7C3AED",
+        AlertKind::Warning => "A85400",
+        AlertKind::Caution => "C9252D",
     }
 }
 
@@ -1834,14 +1839,15 @@ const BODY_IMAGE_MAX_PX: f32 = 600.0;
 const DXA_PER_PX: f32 = 15.0;
 /// 图片缩得再小也保留的宽度（px），避免层层缩进后变成 0
 const MIN_IMAGE_PX: f32 = 16.0;
-/// 表格单元格左右内边距之和（dxa），和 `tblCellMar` 一致
-const CELL_MARGIN_X_DXA: u32 = 130 * 2;
-/// 引用块 Quote 样式的左右缩进（dxa），和 `ooxml_parts` 里的样式一致
-const QUOTE_INSET_X_DXA: u32 = 240 + 120;
-/// 提示块单元格左右内边距 180 + 160，加上 3pt 左侧色条（dxa）
-const ALERT_INSET_X_DXA: u32 = 180 + 160 + 60;
-/// 提示块左侧 3pt 色条让表格右边缘超出版心的量（dxa，Word 2013+ 排版实测约 1.1pt）
-const ALERT_BAR_OVERHANG_DXA: u32 = 24;
+/// 表格单元格左右内边距之和（dxa），和 `CELL_MARGINS` 一致
+const CELL_MARGIN_X_DXA: u32 = 120 * 2;
+/// 提示块、代码块左右内边距之和（dxa），和 `CARD_MARGINS` 一致
+const ALERT_INSET_X_DXA: u32 = 270 * 2;
+/// 提示块和代码块：灰底，四周留白
+const CARD_MARGINS: &str = "<w:tblCellMar><w:top w:w=\"210\" w:type=\"dxa\"/><w:left w:w=\"270\" w:type=\"dxa\"/><w:bottom w:w=\"210\" w:type=\"dxa\"/><w:right w:w=\"270\" w:type=\"dxa\"/></w:tblCellMar>";
+const CELL_MARGINS: &str = "<w:tblCellMar><w:top w:w=\"135\" w:type=\"dxa\"/><w:left w:w=\"120\" w:type=\"dxa\"/><w:bottom w:w=\"135\" w:type=\"dxa\"/><w:right w:w=\"120\" w:type=\"dxa\"/></w:tblCellMar>";
+/// 普通表格只有横线。颜色是 `HAIRLINE`
+const ROW_LINES: &str = "<w:tblBorders><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"E0E0E0\"/><w:insideH w:val=\"single\" w:sz=\"6\" w:space=\"0\" w:color=\"E0E0E0\"/></w:tblBorders>";
 
 /// 列表第 `level` 层段落的左缩进（dxa）：编号定义（`ooxml_parts`）和图片限宽共用
 pub(super) fn list_indent_dxa(level: u32) -> u32 {

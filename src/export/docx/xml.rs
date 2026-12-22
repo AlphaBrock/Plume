@@ -14,6 +14,24 @@ pub const EMU_PER_PX: f64 = 9_525.0;
 pub const MAX_IMAGE_W_EMU: i64 = (CONTENT_W_DXA as i64) * 635;
 pub const MAX_IMAGE_H_EMU: i64 = ((PAGE_H_DXA - MARGIN_DXA * 2 - 720) as i64) * 635;
 
+// 颜色和网页、PDF 导出的 `page.css` 是同一套
+pub const INK: &str = "1D1D1F";
+pub const MUTED: &str = "6E6E73";
+pub const SURFACE: &str = "F5F5F7";
+pub const HAIRLINE: &str = "E0E0E0";
+pub const FILL: &str = "F2F2F2";
+pub const ACCENT: &str = "0066CC";
+pub const MARK: &str = "FFF1A8";
+/// 西文和代码字体，中文一律用雅黑
+pub const LATIN: &str = "Segoe UI";
+pub const MONO: &str = "Consolas";
+pub const CJK: &str = "Microsoft YaHei";
+/// 正文行高（二十分之一磅），和 `lineRule="atLeast"` 一起用：雅黑在 Word 里自带的行高已经接近 1.7 倍，
+/// 用倍数行距会过松，单倍又让纯英文过紧
+pub const LINE: u32 = 357;
+/// 引用块的左缩进（dxa）：左边的竖线正好和正文对齐
+pub const QUOTE_INDENT_DXA: u32 = 405;
+
 /// 过滤 XML 1.0 非法控制字符（`\x00-\x08`、`\x0B`、`\x0C`、`\x0E-\x1F`、`\u{FFFE}`、`\u{FFFF}`）并做实体转义。
 /// 保证生成的 `.docx` 绝不会因异常控制字符导致 Microsoft Word 报错「文件已损坏」。
 pub fn write_xml_escaped(out: &mut String, text: &str) {

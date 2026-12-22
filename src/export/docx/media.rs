@@ -211,6 +211,13 @@ impl MediaRegistry {
         } else {
             let _ = write!(blip, "<a:blip r:embed=\"{blip_rid}\"/>");
         }
+        // 照片和截图带 8px 圆角；矢量图是图表和公式，保持直角
+        let geometry = if svg_rid.is_some() {
+            "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>".to_string()
+        } else {
+            let radius = (8 * 9525 * 100_000 / cx_emu.min(cy_emu).max(1)).min(50_000);
+            format!("<a:prstGeom prst=\"roundRect\"><a:avLst><a:gd name=\"adj\" fmla=\"val {radius}\"/></a:avLst></a:prstGeom>")
+        };
         format!(
             "<w:drawing>\
              <wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">\
@@ -223,7 +230,7 @@ impl MediaRegistry {
              <pic:nvPicPr><pic:cNvPr id=\"{doc_id}\" name=\"{name}\" descr=\"{descr}\"/><pic:cNvPicPr/></pic:nvPicPr>\
              <pic:blipFill>{blip}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>\
              <pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx_emu}\" cy=\"{cy_emu}\"/></a:xfrm>\
-             <a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>\
+             {geometry}</pic:spPr>\
              </pic:pic>\
              </a:graphicData></a:graphic>\
              </wp:inline>\
