@@ -76,6 +76,13 @@ fn kept_fields(item: &Map<String, Value>) -> Map<String, Value> {
             kept.insert("customData".into(), foreign.into());
         }
     }
+    // 认不出的字体和填充方式按最接近的画，原来写的是什么记下来
+    if let Some(number) = item.get("fontFamily").filter(|number| !matches!(number.as_u64(), Some(FONT_HAND | FONT_HAND_LEGACY | FONT_NORMAL) | None)) {
+        kept.insert("fontFamily".into(), number.clone());
+    }
+    if let Some(name) = item.get("fillStyle").filter(|name| !matches!(name.as_str(), Some("hachure" | "cross-hatch" | "solid") | None)) {
+        kept.insert("fillStyle".into(), name.clone());
+    }
     if kept.contains_key("pressures") {
         // false 在上面当成默认值滤掉了，但有压力数据时它说明压力是真的
         kept.insert("simulatePressure".into(), item.get("simulatePressure").cloned().unwrap_or(json!(false)));
@@ -91,6 +98,9 @@ fn restore_kept(item: &mut Map<String, Value>, kept: &Map<String, Value>) {
     for (name, value) in kept {
         match name.as_str() {
             "pressures" | "simulatePressure" if !pressures_fit => {}
+            // 在 Plume 里换过字体、填充方式的，以换过的为准
+            "fontFamily" if item.get(name) != Some(&json!(FONT_NORMAL)) => {}
+            "fillStyle" if item.get(name) != Some(&json!("hachure")) => {}
             "customData" => match item.get_mut("customData").and_then(Value::as_object_mut) {
                 Some(ours) => {
                     for (key, value) in value.as_object().into_iter().flatten() {
@@ -105,6 +115,41 @@ fn restore_kept(item: &mut Map<String, Value>, kept: &Map<String, Value>) {
                 item.insert(name.clone(), value.clone());
             }
         }
+    }
+}
+
+/// 形状里能写字的地方（左上角和宽高），和 Excalidraw 的算法一样：椭圆和菱形取里面最大的那块矩形，四周再留边。
+fn label_room(shape: &Map<String, Value>) -> Option<[f64; 4]> {
+    const PADDING: f64 = 5.;
+    let get = |name: &str| shape.get(name)?.as_f64();
+    let (x, y, w, h) = (get("x")?, get("y")?, get("width")?, get("height")?);
+    let inset = match shape.get("type")?.as_str()? {
+        "rectangle" => 0.,
+        "ellipse" => (1. - std::f64::consts::FRAC_1_SQRT_2) / 2.,
+        "diamond" => 0.25,
+        _ => return None,
+    };
+    Some([x + w * inset + PADDING, y + h * inset + PADDING, w * (1. - 2. * inset) - PADDING * 2., h * (1. - 2. * inset) - PADDING * 2.])
+}
+
+/// 形状里的字我们都按居中排。原来靠边对齐的，存回去时起点也要放到那一边，不然对齐方式和位置对不上。
+fn align_label(label: &mut Map<String, Value>, [x, y, w, h]: [f64; 4]) {
+    let size = |label: &Map<String, Value>, name: &str| label.get(name).and_then(Value::as_f64).unwrap_or(0.);
+    let left = match label.get("textAlign").and_then(Value::as_str) {
+        Some("left") => Some(x),
+        Some("right") => Some(x + w - size(label, "width")),
+        _ => None,
+    };
+    let top = match label.get("verticalAlign").and_then(Value::as_str) {
+        Some("top") => Some(y),
+        Some("bottom") => Some(y + h - size(label, "height")),
+        _ => None,
+    };
+    if let Some(left) = left {
+        label.insert("x".into(), json!(left));
+    }
+    if let Some(top) = top {
+        label.insert("y".into(), json!(top));
     }
 }
 
@@ -585,9 +630,19 @@ fn build_file_value(elements: &[Element], extras: &SceneExtras, measure: Measure
     if !extras.kept.is_empty()
         && let Some(items) = fields.get_mut("elements").and_then(Value::as_array_mut)
     {
+        // 形状里的字紧跟在形状后面
+        let mut shape: Option<(String, [f64; 4])> = None;
         for item in items.iter_mut().filter_map(Value::as_object_mut) {
-            if let Some(kept) = item.get("id").and_then(Value::as_str).and_then(|id| extras.kept.get(id)) {
+            let kept = item.get("id").and_then(Value::as_str).and_then(|id| extras.kept.get(id));
+            if let Some(kept) = kept {
                 restore_kept(item, kept);
+            }
+            match (item.get("containerId").and_then(Value::as_str), &shape) {
+                (Some(container), Some((id, room))) if kept.is_some() && container == id => align_label(item, *room),
+                _ => {
+                    let id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                    shape = label_room(item).map(|room| (id, room));
+                }
             }
         }
     }
@@ -661,19 +716,14 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
             }
             parsed.push(p);
         } else if let Some(obj) = item.as_object() {
-            // 未知元素类型（如 embeddable / iframe / 未来扩展元素）原样保留，避免往返丢数据
-            let unknown_kind = obj
-                .get("type")
-                .and_then(Value::as_str)
-                .is_none_or(|t| kind_from(t).is_none());
-            if unknown_kind {
-                if let Some(fid) = obj.get("fileId").and_then(Value::as_str)
-                    && let Some(raw_entry) = raw_files.and_then(|m| m.get(fid))
-                {
-                    passthrough_files.insert(fid.to_string(), raw_entry.clone());
-                }
-                passthrough.push(item.clone());
+            // 读不进来的原样保留，避免往返丢数据：未知类型（embeddable、iframe、未来的新元素），
+            // 也包括内容还没同步下来的图片、缺字段的元素
+            if let Some(fid) = obj.get("fileId").and_then(Value::as_str)
+                && let Some(raw_entry) = raw_files.and_then(|m| m.get(fid))
+            {
+                passthrough_files.insert(fid.to_string(), raw_entry.clone());
             }
+            passthrough.push(item.clone());
         }
     }
     let app_state = value.get("appState").cloned();
@@ -686,6 +736,7 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
         .filter(|(_, item)| item.element.kind == Kind::Text)
         .filter_map(|(index, item)| Some((index, item.container.clone()?)))
         .collect();
+    let label_ids: HashMap<usize, String> = labels.iter().map(|(index, _)| (*index, parsed[*index].element.id.clone())).collect();
     let mut absorbed = Vec::new();
     for (index, container) in labels {
         let (content, font_size) = (parsed[index].element.text.clone(), parsed[index].element.style.font_size);
@@ -696,6 +747,10 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
             .iter_mut()
             .find(|item| item.element.id == container && (item.element.kind.is_container() || item.element.kind.is_linear()));
         if let Some(target) = target {
+            // 文字存回去时换成我们的 id，留着的属性跟着换
+            if let Some(fields) = kept.remove(&label_ids[&index]) {
+                kept.insert(label_id(&target.element), fields);
+            }
             target.element.text = content;
             target.element.style.font_size = font_size;
             target.element.style.font = font;
@@ -1134,5 +1189,55 @@ mod tests {
         assert_eq!(reparsed["appState"]["viewBackgroundColor"], "#fefce8");
         assert_eq!(reparsed["appState"]["gridSize"], 20);
         assert_eq!(reparsed["appState"]["customKey"], 42);
+    }
+
+    /// 打开再保存，返回保存后的元素列表。
+    fn reopened(elements: Value) -> Vec<Value> {
+        let content = json!({ "type": "excalidraw", "version": 2, "elements": elements, "files": {} }).to_string();
+        let loaded = load(&content).unwrap();
+        let saved = save_with_extras(&loaded.elements, &loaded.extras, measure);
+        serde_json::from_str::<Value>(&saved).unwrap()["elements"].as_array().unwrap().clone()
+    }
+
+    fn by_id<'a>(items: &'a [Value], id: &str) -> &'a Value {
+        items.iter().find(|item| item["id"] == id).unwrap_or_else(|| panic!("{id} is gone"))
+    }
+
+    #[test]
+    fn an_image_whose_content_is_missing_is_not_deleted_on_save() {
+        let image = json!({ "id": "pic", "type": "image", "x": 1, "y": 2, "width": 30, "height": 40, "fileId": "gone" });
+        assert_eq!(by_id(&reopened(json!([image.clone()])), "pic"), &image);
+    }
+
+    #[test]
+    fn label_alignment_fonts_and_fills_from_excalidraw_survive() {
+        let items = reopened(json!([
+            { "id": "box", "type": "rectangle", "x": 10, "y": 20, "width": 200, "height": 100, "fillStyle": "zigzag",
+              "boundElements": [{ "type": "text", "id": "words" }] },
+            { "id": "words", "type": "text", "x": 15, "y": 25, "width": 40, "height": 25, "text": "hi", "originalText": "hi",
+              "containerId": "box", "fontFamily": 8, "fontSize": 20, "textAlign": "left", "verticalAlign": "top", "link": "https://a.b" },
+            { "id": "free", "type": "text", "x": 0, "y": 0, "width": 40, "height": 25, "text": "x", "fontFamily": 3, "fontSize": 20 },
+        ]));
+        assert_eq!(by_id(&items, "box")["fillStyle"], "zigzag");
+        assert_eq!(by_id(&items, "free")["fontFamily"], 3);
+        let label = items.iter().find(|item| item["containerId"] == "box").unwrap();
+        assert_eq!((&label["textAlign"], &label["verticalAlign"]), (&json!("left"), &json!("top")));
+        assert_eq!((label["fontFamily"].as_u64(), label["link"].as_str()), (Some(8), Some("https://a.b")));
+        // 靠左上时起点也在左上，不是居中的位置
+        assert_eq!((label["x"].as_f64(), label["y"].as_f64()), (Some(15.), Some(25.)));
+    }
+
+    #[test]
+    fn changing_font_or_fill_in_plume_wins_over_the_kept_one() {
+        let content = json!({ "type": "excalidraw", "elements": [
+            { "id": "free", "type": "text", "x": 0, "y": 0, "width": 40, "height": 25, "text": "x", "fontFamily": 3, "fontSize": 20 },
+            { "id": "box", "type": "rectangle", "x": 0, "y": 0, "width": 20, "height": 10, "fillStyle": "zigzag" },
+        ] }).to_string();
+        let mut loaded = load(&content).unwrap();
+        loaded.elements[0].style.font = Font::Hand;
+        loaded.elements[1].style.fill = FillStyle::Solid;
+        let saved: Value = serde_json::from_str(&save_with_extras(&loaded.elements, &loaded.extras, measure)).unwrap();
+        assert_eq!(saved["elements"][0]["fontFamily"], 5);
+        assert_eq!(saved["elements"][1]["fillStyle"], "solid");
     }
 }

@@ -43,6 +43,8 @@ pub fn escape(text: &str) -> String {
             '<' => escaped.push_str("&lt;"),
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
+            // XML 里不许出现别的控制字符（从 Word 粘来的软换行就是一个），留着整张图都打不开
+            _ if character.is_control() && !matches!(character, '\t' | '\n' | '\r') => {}
             _ => escaped.push(character),
         }
     }
@@ -319,5 +321,11 @@ mod tests {
         image.picture = picture::from_data_url("p", "data:image/svg+xml;base64,PHN2Zy8+");
         let svg = export(&[&image], measure, false).unwrap();
         assert!(svg.contains(r#"href="data:image/svg+xml;base64,PHN2Zy8+""#));
+    }
+
+    #[test]
+    fn control_characters_do_not_break_the_svg() {
+        // 从 Word 粘过来的软换行是 \u{b}，XML 里不允许出现
+        assert_eq!(escape("a\u{b}b\u{0}<\t\n"), "ab&lt;\t\n");
     }
 }

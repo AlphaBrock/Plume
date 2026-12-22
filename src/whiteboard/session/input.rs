@@ -600,6 +600,12 @@ impl WhiteboardSession {
         } else {
             self.editor.export_set().into_iter().cloned().collect()
         };
+        // Plume 不认识、只负责带着走的内容也要写进导出的文件；只导出选中的时，别的元素不混进去
+        let mut extras = self.extras.clone();
+        if elements.len() < self.editor.elements.iter().filter(|element| element.kind != Kind::Comment).count() {
+            extras.passthrough.clear();
+            extras.passthrough_files.clear();
+        }
         let dialog = cx.prompt_for_new_path(&start_dir, Some(&suggested));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(raw_path))) = dialog.await else {
@@ -617,7 +623,7 @@ impl WhiteboardSession {
                         }
                         "excalidraw.svg" => {
                             let outline = platform::is_hand_font_installed();
-                            let svg_str = svg_embed::export_excalidraw_svg(&elements, measure, background, outline)
+                            let svg_str = svg_embed::export_excalidraw_svg_with_extras(&elements, &extras, measure, background, outline)
                                 .ok_or(WbError::EmptyCanvas)?;
                             let path = if raw_path.to_string_lossy().to_ascii_lowercase().ends_with(".svg") {
                                 raw_path
@@ -628,7 +634,7 @@ impl WhiteboardSession {
                             Ok(())
                         }
                         _ => {
-                            let json = file::save(&elements, measure);
+                            let json = file::save_with_extras(&elements, &extras, measure);
                             crate::storage::fileio::write_atomic(&export::with_extension(&raw_path, "excalidraw"), json.as_bytes())?;
                             Ok(())
                         }
