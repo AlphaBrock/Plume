@@ -403,6 +403,36 @@ mod tests {
     }
 
     #[test]
+    fn quotes_keep_their_bar_and_grey_text_around_lists_and_code() {
+        let export = |md: &str| {
+            let bytes = render_docx("测试", md, &ExportScope::new(None)).unwrap();
+            String::from_utf8(unzip_and_verify(&bytes)["word/document.xml"].clone()).unwrap()
+        };
+        let bar = "<w:tblBorders><w:left ";
+        let grey = |text: &str| format!("<w:color w:val=\"{}\"/></w:rPr><w:t>{text}</w:t>", xml::MUTED);
+
+        let plain = export("> 只有段落\n>\n> 第二段\n");
+        assert!(plain.contains("<w:pStyle w:val=\"Quote\"/>") && !plain.contains(bar), "text-only quotes stay paragraphs");
+
+        for md in [
+            "> 引言\n>\n> - 一级\n>   - 二级\n>\n> ```\n> code\n> ```\n\n后面\n",
+            "<blockquote><p>引言</p><ul><li>一级<ul><li>二级</li></ul></li></ul></blockquote>\n\n后面\n",
+        ] {
+            let doc = export(md);
+            let quote = &doc[doc.find(bar).expect("one box around the whole quote")..doc.rfind("</w:tbl>").unwrap()];
+            for text in ["引言", "一级", "二级"] {
+                assert!(quote.contains(&grey(text)), "{text}: {quote}");
+            }
+            assert!(doc.contains("后面") && !doc.contains(&grey("后面")), "text after the quote is not grey");
+        }
+        let code = export("> - 一\n>\n> ```\n> code\n> ```\n");
+        assert!(code.contains("w:fill=\"F5F5F7\"") && !code.contains("w:fill=\"FFFFFF\""), "only code in callouts is white");
+        // 套得再深也只用有限层表格
+        let deep = export(&format!("{}文字\n", "> ".repeat(40)));
+        assert_eq!(deep.matches(bar).count(), 8);
+    }
+
+    #[test]
     fn list_item_continuation_blocks_follow_the_list_indent() {
         let dir = std::env::temp_dir().join(format!("md-docx-listcont-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

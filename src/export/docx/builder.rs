@@ -156,6 +156,12 @@ pub struct DocxBuilder<'a> {
     container_w_dxa: u32,
     /// 在当前框里的左缩进（dxa）：列表项里第二段起的内容要跟着列表缩进
     block_indent_dxa: u32,
+    /// 正文颜色，不写就是默认的黑色；引用里是灰色
+    text_color: Option<&'static str>,
+    /// 正在写提示块里的内容
+    in_alert: bool,
+    /// 外面套了几层引用框
+    quote_boxes: u32,
     next_ordered_num_id: u32,
     next_bookmark_id: u32,
     next_footnote_id: u32,
@@ -190,6 +196,9 @@ impl<'a> DocxBuilder<'a> {
             image_max_px: BODY_IMAGE_MAX_PX,
             container_w_dxa: CONTENT_W_DXA,
             block_indent_dxa: 0,
+            text_color: None,
+            in_alert: false,
+            quote_boxes: 0,
             next_ordered_num_id: FIRST_ORDERED_NUM_ID,
             next_bookmark_id: 1,
             next_footnote_id: 1,
@@ -347,6 +356,7 @@ impl<'a> DocxBuilder<'a> {
                 Node::Paragraph(p) => {
                     if list_ctx.is_none()
                         && !in_quote
+                        && self.quote_boxes == 0
                         && plain_text_of(node).trim().eq_ignore_ascii_case("[TOC]")
                     {
                         self.emit_toc(out);
@@ -374,7 +384,7 @@ impl<'a> DocxBuilder<'a> {
                                 "<w:spacing w:before=\"0\" w:after=\"{after}\"/>"
                             );
                         }
-                        self.emit_paragraph(&p.children, &ppr, RunStyle::default(), out);
+                        self.emit_paragraph(&p.children, &ppr, self.base_style(), out);
                     }
                 }
                 Node::Blockquote(bq) => self.emit_blockquote(bq, out),
@@ -431,7 +441,7 @@ impl<'a> DocxBuilder<'a> {
             out,
             "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/>{num}</w:pPr><w:bookmarkStart w:id=\"{bm_id}\" w:name=\"{bookmark}\"/>"
         );
-        self.emit_inlines(&h.children, RunStyle::default(), out);
+        self.emit_inlines(&h.children, self.base_style(), out);
         let _ = writeln!(out, "<w:bookmarkEnd w:id=\"{bm_id}\"/></w:p>");
     }
 
@@ -503,6 +513,7 @@ impl<'a> DocxBuilder<'a> {
             // 提示块首段余下内容 + 后续块：内容在单元格里，图片宽度要扣掉左右内边距和左侧色条
             let outer_max = self.shrink_image_max(ALERT_INSET_X_DXA);
             let outer_box = self.enter_box(tbl_w.saturating_sub(ALERT_INSET_X_DXA));
+            let outer_alert = std::mem::replace(&mut self.in_alert, true);
             let has_more_blocks = bq.children.len() > 1;
             if !first_rest.is_empty() {
                 let after = if has_more_blocks { 80 } else { 0 };
@@ -510,11 +521,12 @@ impl<'a> DocxBuilder<'a> {
                     "<w:spacing w:before=\"0\" w:after=\"{after}\"/>"
                 );
                 let rest_nodes = std::mem::take(&mut first_rest);
-                self.emit_paragraph(&rest_nodes, &ppr, RunStyle::default(), out);
+                self.emit_paragraph(&rest_nodes, &ppr, self.base_style(), out);
             }
             if has_more_blocks {
                 self.emit_blocks(&bq.children[1..], out, None, false, Some(60));
             }
+            self.in_alert = outer_alert;
             self.image_max_px = outer_max;
             self.leave_box(outer_box);
             // 单元格最后必须是段落
@@ -525,10 +537,62 @@ impl<'a> DocxBuilder<'a> {
             out.push_str(TABLE_SPACER);
             return;
         }
-        // 引用段落有缩进（Quote 样式），图片宽度跟着扣掉
+        let only_text = bq.children.iter().all(|node| matches!(node, Node::Paragraph(_)));
+        self.emit_quote(only_text, out, |this, in_quote, out| this.emit_blocks(&bq.children, out, None, in_quote, None));
+    }
+
+    /// 普通引用。只有段落的用 `Quote` 样式；还有列表、代码块等内容的整个放进一个只有左边线的框里，
+    /// 竖线才能一直画到底：Word 的段落边线最多离文字 31 磅，缩进深的列表够不着
+    fn emit_quote(&mut self, only_text: bool, out: &mut String, body: impl FnOnce(&mut Self, bool, &mut String)) {
         let outer_max = self.shrink_image_max(QUOTE_INDENT_DXA);
-        self.emit_blocks(&bq.children, out, None, true, None);
+        if only_text || self.quote_boxes >= MAX_QUOTE_BOXES {
+            body(self, true, out);
+            self.image_max_px = outer_max;
+            return;
+        }
+        let width = self.block_w();
+        // 往左让出半根竖线，和只有段落的引用对齐
+        let half_bar = QUOTE_BAR_DXA / 2;
+        let left = i64::from(self.block_indent_dxa) - i64::from(half_bar);
+        let (box_w, padding) = (width + half_bar, QUOTE_INDENT_DXA + half_bar);
+        let _ = write!(
+            out,
+            "<w:tbl><w:tblPr><w:tblW w:w=\"{box_w}\" w:type=\"dxa\"/><w:tblInd w:w=\"{left}\" w:type=\"dxa\"/>\
+             <w:tblBorders><w:left w:val=\"single\" w:sz=\"18\" w:space=\"0\" w:color=\"{HAIRLINE}\"/></w:tblBorders>\
+             <w:tblLayout w:type=\"fixed\"/>\
+             <w:tblCellMar><w:left w:w=\"{padding}\" w:type=\"dxa\"/><w:right w:w=\"0\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr>\
+             <w:tblGrid><w:gridCol w:w=\"{box_w}\"/></w:tblGrid>\
+             <w:tr><w:tc><w:tcPr><w:tcW w:w=\"{box_w}\" w:type=\"dxa\"/></w:tcPr>"
+        );
+        let outer_box = self.enter_box(width.saturating_sub(QUOTE_INDENT_DXA));
+        let outer_color = self.text_color.replace(MUTED);
+        self.quote_boxes += 1;
+        body(self, false, out);
+        self.quote_boxes -= 1;
+        self.text_color = outer_color;
+        self.leave_box(outer_box);
         self.image_max_px = outer_max;
+        // 单元格最后必须是段落
+        if !out.trim_end().ends_with("</w:p>") {
+            out.push_str(TABLE_SPACER);
+        }
+        out.push_str("</w:tc></w:tr></w:tbl>\n");
+        out.push_str(TABLE_SPACER);
+    }
+
+    /// 表格单元格里的字：正文小一号，表头是灰色小字
+    fn cell_style(&self, header: bool) -> RunStyle {
+        RunStyle {
+            bold: header,
+            color: if header { Some(MUTED) } else { self.text_color },
+            size: Some(if header { 18 } else { 20 }),
+            ..RunStyle::default()
+        }
+    }
+
+    /// 正文文字的样式
+    fn base_style(&self) -> RunStyle {
+        RunStyle { color: self.text_color, ..RunStyle::default() }
     }
 
     /// 进入有缩进的容器前，把图片最大宽度扣掉 `inset_dxa`，返回原值，出容器时还原
@@ -629,7 +693,7 @@ impl<'a> DocxBuilder<'a> {
                         write_w_t(out, glyph);
                         out.push_str("</w:r>");
                         let outer_max = self.shrink_image_max(indent_left);
-                        let style = RunStyle { strike: checked, color: checked.then_some(MUTED), ..RunStyle::default() };
+                        let style = RunStyle { strike: checked, color: if checked { Some(MUTED) } else { self.text_color }, ..self.base_style() };
                         self.emit_inlines(&p.children, style, out);
                         self.image_max_px = outer_max;
                         out.push_str("</w:p>\n");
@@ -657,7 +721,7 @@ impl<'a> DocxBuilder<'a> {
                 Node::Paragraph(p) if i == 0 => {
                     // 列表段落左缩进和编号定义一致（`list_indent_dxa`），图片宽度跟着扣掉
                     let outer_max = self.shrink_image_max(list_indent_dxa(ctx.level));
-                    self.emit_paragraph(&p.children, &ppr, RunStyle::default(), out);
+                    self.emit_paragraph(&p.children, &ppr, self.base_style(), out);
                     self.image_max_px = outer_max;
                 }
                 Node::List(sub) => {
@@ -708,7 +772,7 @@ impl<'a> DocxBuilder<'a> {
         let tbl_w = self.block_w();
         let tbl_ind = self.tbl_ind_xml();
         // 提示块自己是灰底，里面的代码块换成白底才分得出来
-        let fill = if self.container_w_dxa < CONTENT_W_DXA { "FFFFFF" } else { SURFACE };
+        let fill = if self.in_alert { "FFFFFF" } else { SURFACE };
         let _ = write!(
             out,
             "<w:tbl>\
@@ -880,7 +944,7 @@ impl<'a> DocxBuilder<'a> {
                 let ppr = format!(
                     "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"300\" w:lineRule=\"atLeast\"/><w:jc w:val=\"{jc}\"/>"
                 );
-                let style = cell_style(is_header);
+                let style = self.cell_style(is_header);
                 if let Some(Node::TableCell(cell)) = row_cells.get(col) {
                     // 表格是固定列宽，图片要缩到单元格内容宽度以内，否则会撑出单元格被裁掉
                     let body_max = std::mem::replace(&mut self.image_max_px, cell_image_max_px(w));
@@ -943,7 +1007,7 @@ impl<'a> DocxBuilder<'a> {
                         out,
                         "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/>{jc}</w:pPr><w:bookmarkStart w:id=\"{bm_id}\" w:name=\"{bookmark}\"/>"
                     );
-                    self.emit_html_inlines(inlines, RunStyle::default(), out);
+                    self.emit_html_inlines(inlines, self.base_style(), out);
                     let _ = writeln!(out, "<w:bookmarkEnd w:id=\"{bm_id}\"/></w:p>");
                 }
                 HtmlBlock::Paragraph { align, inlines } => {
@@ -955,14 +1019,15 @@ impl<'a> DocxBuilder<'a> {
                         format!("{ind}{jc}")
                     };
                     let _ = write!(out, "<w:p><w:pPr>{ppr}</w:pPr>");
-                    self.emit_html_inlines(inlines, RunStyle::default(), out);
+                    self.emit_html_inlines(inlines, self.base_style(), out);
                     out.push_str("</w:p>\n");
                 }
                 HtmlBlock::Container { children, .. } => {
                     self.emit_html_blocks(children, in_quote, out);
                 }
                 HtmlBlock::Blockquote { children } => {
-                    self.emit_html_blocks(children, true, out);
+                    let only_text = children.iter().all(|block| matches!(block, HtmlBlock::Paragraph { .. }));
+                    self.emit_quote(only_text, out, |this, in_quote, out| this.emit_html_blocks(children, in_quote, out));
                 }
                 HtmlBlock::Details {
                     summary, children, ..
@@ -978,7 +1043,7 @@ impl<'a> DocxBuilder<'a> {
                             summary,
                             RunStyle {
                                 bold: true,
-                                ..RunStyle::default()
+                                ..self.base_style()
                             },
                             out,
                         );
@@ -1008,7 +1073,7 @@ impl<'a> DocxBuilder<'a> {
                                 "<w:p><w:pPr><w:spacing w:before=\"20\" w:after=\"40\"/>{ind}{jc}</w:pPr>"
                             );
                             write_text_run(out, &format!("<w:color w:val=\"{MUTED}\"/>"), &prefix);
-                            self.emit_html_inlines(inlines, RunStyle::default(), out);
+                            self.emit_html_inlines(inlines, self.base_style(), out);
                             out.push_str("</w:p>\n");
                             if item_blocks.len() > 1 {
                                 self.emit_html_blocks(&item_blocks[1..], in_quote, out);
@@ -1031,7 +1096,7 @@ impl<'a> DocxBuilder<'a> {
                                 term,
                                 RunStyle {
                                     bold: true,
-                                    ..RunStyle::default()
+                                    ..self.base_style()
                                 },
                                 out,
                             );
@@ -1056,7 +1121,7 @@ impl<'a> DocxBuilder<'a> {
                             cap,
                             RunStyle {
                                 bold: true,
-                                ..RunStyle::default()
+                                ..self.base_style()
                             },
                             out,
                         );
@@ -1107,7 +1172,7 @@ impl<'a> DocxBuilder<'a> {
                         src,
                         RunStyle {
                             color: Some(ACCENT),
-                            ..RunStyle::default()
+                            ..self.base_style()
                         },
                         out,
                         |out, st| write_text_run(out, &st.to_rpr_inner(), label),
@@ -1307,7 +1372,7 @@ impl<'a> DocxBuilder<'a> {
                     "<w:tc><w:tcPr><w:tcW w:w=\"{width}\" w:type=\"dxa\"/>{grid_span}{shd}{margins}</w:tcPr><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"300\" w:lineRule=\"atLeast\"/>{jc}</w:pPr>"
                 );
                 self.image_max_px = (width.saturating_sub(CELL_MARGIN_X_DXA) as f32 / DXA_PER_PX).max(48.0);
-                let style = cell_style(cell.header);
+                let style = self.cell_style(cell.header);
                 self.emit_html_inlines(&cell.inlines, style, out);
                 out.push_str("</w:p></w:tc>");
             }
@@ -1602,6 +1667,9 @@ impl<'a> DocxBuilder<'a> {
             self.in_footnote = true;
             self.open_footnotes.push(key);
             let outer_link = std::mem::take(&mut self.in_link);
+            // 脚注写在页面底部，不跟着正文所在的框变窄、变色
+            let outer_box = self.enter_box(CONTENT_W_DXA);
+            let outer_look = (self.text_color.take(), std::mem::take(&mut self.in_alert), std::mem::take(&mut self.quote_boxes));
             if def_nodes.is_empty() {
                 fn_xml.push_str(
                     "<w:p><w:pPr><w:pStyle w:val=\"FootnoteText\"/></w:pPr><w:r><w:rPr><w:rStyle w:val=\"FootnoteReference\"/></w:rPr><w:footnoteRef/></w:r></w:p>",
@@ -1638,6 +1706,8 @@ impl<'a> DocxBuilder<'a> {
             self.in_footnote = false;
             self.open_footnotes.pop();
             self.in_link = outer_link;
+            self.leave_box(outer_box);
+            (self.text_color, self.in_alert, self.quote_boxes) = outer_look;
             self.footnotes.push(FootnoteItem {
                 id,
                 paragraphs_xml: fn_xml,
@@ -1669,16 +1739,6 @@ fn parse_inline_html_tag(raw: &str) -> Option<(bool, String)> {
         return None;
     }
     Some((is_close, after[..name_len].to_ascii_lowercase()))
-}
-
-/// 表格单元格里的字：正文小一号，表头是灰色小字
-fn cell_style(header: bool) -> RunStyle {
-    RunStyle {
-        bold: header,
-        color: header.then_some(MUTED),
-        size: Some(if header { 18 } else { 20 }),
-        ..RunStyle::default()
-    }
 }
 
 /// 表格首尾两列贴齐正文左右边缘，表头上方不留空
@@ -1847,6 +1907,10 @@ const DXA_PER_PX: f32 = 15.0;
 const MIN_IMAGE_PX: f32 = 16.0;
 /// 表格单元格左右内边距之和（dxa），和 `CELL_MARGINS` 一致
 const CELL_MARGIN_X_DXA: u32 = 120 * 2;
+/// 引用竖线的粗细（dxa），即 `w:sz="18"`
+const QUOTE_BAR_DXA: u32 = 45;
+/// 引用框最多套这么多层，再深的按普通引用段落写，免得表格套得太深 Word 打不开
+const MAX_QUOTE_BOXES: u32 = 8;
 /// 提示块、代码块左右内边距之和（dxa），和 `CARD_MARGINS` 一致
 const ALERT_INSET_X_DXA: u32 = 270 * 2;
 /// 提示块和代码块：灰底，四周留白
