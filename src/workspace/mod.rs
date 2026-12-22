@@ -1613,6 +1613,12 @@ impl Render for MarkdownWorkspace {
                     cx.stop_propagation();
                 }
             }))
+            // 焦点在输入框里时 Esc 走的是这个动作，不会变成下面的按键事件
+            .capture_action(cx.listener(|this, _: &InputEscape, _, cx| {
+                if this.block_drag_escape(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
                 // 居中浮层开着时 Esc 归它，不能先关掉底下的查找条
                 if this.find.open && !this.centered_overlay_open() {
@@ -1627,6 +1633,11 @@ impl Render for MarkdownWorkspace {
             .on_drop(cx.listener(Self::on_external_paths_drop))
             // 菜单开着时先接管方向键、回车和 Esc（焦点留在原处，和斜杠菜单一样）
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                // 正拖着块时 Esc 先取消拖动，不能同时关掉别的东西或退出专注模式
+                if ev.keystroke.key == "escape" && this.block_drag_escape(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.app_menu.is_some() && this.handle_app_menu_key(ev.keystroke.key.as_str(), window, cx) {
                     cx.stop_propagation();
                 }

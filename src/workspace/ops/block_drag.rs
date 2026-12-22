@@ -545,6 +545,13 @@ impl MarkdownWorkspace {
         true
     }
 
+    /// 拖着块时按 Esc：取消拖动。没在拖时返回 false，按键照常处理
+    pub(in crate::workspace) fn block_drag_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        let dragging = self.block_drag.is_some();
+        self.cancel_block_drag(cx);
+        dragging
+    }
+
     /// 取消拖动：卡片滑回原处、阴影收回，让位的块滑回去，空位淡出
     fn cancel_block_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.block_drag.take() else {
