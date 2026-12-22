@@ -1244,6 +1244,10 @@ fn unique_svg_ids(svg: &str, n: usize) -> String {
     out
 }
 
+const COMMON_CSS: &str = include_str!("common.css");
+const PAGE_CSS: &str = include_str!("page.css");
+const PDF_CSS: &str = include_str!("pdf.css");
+
 fn build_html_sidebar(headings: &[ExportHeading], locale: Locale) -> (String, String) {
     if headings.is_empty() {
         return (String::new(), String::new());
@@ -1262,12 +1266,12 @@ fn build_html_sidebar(headings: &[ExportHeading], locale: Locale) -> (String, St
     let outline = locale.text("sidebar_outline");
     let (open, close) = (locale.text("export_outline_open"), locale.text("export_outline_close"));
     let sidebar_html = format!(
-        r#"<button class="plume-sidebar-open" id="plume-sidebar-open" type="button" aria-label="{open}" title="{open}">☰ {outline}</button>
+        r#"<button class="plume-sidebar-open" id="plume-sidebar-open" type="button" aria-label="{open}" title="{open}"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4h12M2 8h8M2 12h10"/></svg>{outline}</button>
 <div class="plume-sidebar-backdrop" id="plume-sidebar-backdrop"></div>
 <aside class="plume-sidebar" id="plume-sidebar" aria-label="{outline}">
   <div class="plume-sidebar-head">
     <span class="plume-sidebar-title">{outline}</span>
-    <button class="plume-sidebar-close" id="plume-sidebar-close" type="button" aria-label="{close}" title="{close}">«</button>
+    <button class="plume-sidebar-close" id="plume-sidebar-close" type="button" aria-label="{close}" title="{close}"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 3.5L5 8l4.5 4.5"/></svg></button>
   </div>
   <nav class="plume-outline">
     <ul>
@@ -1368,37 +1372,14 @@ fn render_html_document(
         Locale::Chinese => "zh-CN",
         Locale::English => "en",
     };
-    // 深色页面打印在白纸上：正文换成浅色主题的颜色，代码和图表是按深色底配的色，保留各自的深色底
-    let print_colors = if dark {
-        r#"
-    body { color: #1f2328; }
-    h1, h2, th, td, hr, blockquote, kbd, section.footnotes { border-color: #e4e4e7; }
-    blockquote, section.footnotes { color: #64748b; }
-    blockquote, th, kbd, :not(pre) > code { background: #f8f9fa; }
-    a { color: #006cca; }
-    mark { background: #fff1a8; }
-    li:has(> input[type="checkbox"]:checked) { color: #64748b; }
-    figure.mermaid { background: #191a1c; border-radius: 8px; padding: 12px; }"#
+    let class = if dark { " class=\"dark\"" } else { "" };
+    // 代码里没上色的字与编辑器同一个颜色，语法高亮色才有正确对比
+    let code = highlight::palette(dark).text;
+    let (vars, css) = if for_pdf {
+        (format!("--code: #{code:06x}; --code-bg: #{:06x};", highlight::LIGHT_CODE_BG), PDF_CSS)
     } else {
-        ""
+        (format!("--code: #{code:06x};"), PAGE_CSS)
     };
-    let (bg, fg, muted, border, code_bg, link, mark_bg, side_bg, active_bg) = if dark {
-        (
-            "#191a1c", "#e4e6eb", "#9ca3af", "#33363d", "#222428", "#60a5fa",
-            "#5b4a12", "#141518", "rgba(96, 165, 250, 0.14)",
-        )
-    } else {
-        (
-            "#ffffff", "#1f2328", "#64748b", "#e4e4e7", "#f8f9fa", "#006cca",
-            "#fff1a8", "#f7f8fa", "rgba(0, 108, 202, 0.09)",
-        )
-    };
-    // 代码块与编辑器同一套暖色代码底 / 正文色，语法高亮色才有正确对比；行内代码、表头仍用中性 code_bg
-    let pre_bg = format!(
-        "#{:06x}",
-        if dark { highlight::DARK_CODE_BG } else { highlight::LIGHT_CODE_BG }
-    );
-    let pre_fg = format!("#{:06x}", highlight::palette(dark).text);
     let (sidebar_html, sidebar_js) = if for_pdf {
         (String::new(), String::new())
     } else {
@@ -1428,260 +1409,15 @@ fn render_html_document(
     );
     format!(
         r#"<!DOCTYPE html>
-<html lang="{lang}">
+<html lang="{lang}"{class}>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta http-equiv="Content-Security-Policy" content="{csp}" />
 <title>{escaped_title}</title>
 <style>
-  * {{ box-sizing: border-box; }}
-  html {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; scroll-behavior: smooth; }}
-  body {{
-    margin: 0;
-    padding: 0;
-    background: {bg};
-    color: {fg};
-    font-family: "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
-    font-size: 15.5px;
-    line-height: 1.7;
-  }}
-  .plume-page {{
-    padding: 40px 28px 80px;
-    transition: margin-left 0.2s ease;
-  }}
-  body.has-sidebar:not(.sidebar-collapsed) .plume-page {{
-    margin-left: 268px;
-  }}
-  main {{
-    max-width: 820px;
-    margin: 0 auto;
-    word-wrap: break-word;
-  }}
-  .plume-sidebar {{
-    position: fixed;
-    top: 0;
-    left: 0;
-    bottom: 0;
-    width: 268px;
-    background: {side_bg};
-    border-right: 1px solid {border};
-    display: flex;
-    flex-direction: column;
-    z-index: 40;
-    transition: transform 0.2s ease;
-  }}
-  body.sidebar-collapsed .plume-sidebar {{
-    transform: translateX(-100%);
-  }}
-  .plume-sidebar-head {{
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 14px 14px 10px 16px;
-    border-bottom: 1px solid {border};
-    flex-shrink: 0;
-  }}
-  .plume-sidebar-title {{
-    font-size: 13px;
-    font-weight: 600;
-    color: {muted};
-    letter-spacing: 0.02em;
-  }}
-  .plume-sidebar-close {{
-    border: none;
-    background: transparent;
-    color: {muted};
-    cursor: pointer;
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
-    font-size: 15px;
-    line-height: 1;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }}
-  .plume-sidebar-close:hover {{ background: {active_bg}; color: {fg}; }}
-  .plume-sidebar-open {{
-    position: fixed;
-    top: 14px;
-    left: 14px;
-    z-index: 35;
-    display: none;
-    align-items: center;
-    gap: 5px;
-    padding: 6px 11px;
-    border-radius: 8px;
-    border: 1px solid {border};
-    background: {side_bg};
-    color: {fg};
-    font-size: 12.5px;
-    font-family: inherit;
-    cursor: pointer;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
-  }}
-  .plume-sidebar-open:hover {{ border-color: {link}; color: {link}; }}
-  body.sidebar-collapsed .plume-sidebar-open {{ display: inline-flex; }}
-  .plume-sidebar-backdrop {{
-    display: none;
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.35);
-    z-index: 38;
-  }}
-  .plume-outline {{
-    flex: 1;
-    overflow-y: auto;
-    padding: 10px 10px 24px;
-  }}
-  .plume-outline ul {{ list-style: none; margin: 0; padding: 0; }}
-  .plume-outline li {{ margin: 1px 0; }}
-  .plume-outline a {{
-    display: block;
-    padding: 5px 10px;
-    border-radius: 6px;
-    font-size: 13px;
-    line-height: 1.45;
-    color: {muted};
-    text-decoration: none;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    border-left: 2px solid transparent;
-  }}
-  .plume-outline a:hover {{ background: {active_bg}; color: {fg}; text-decoration: none; }}
-  .plume-outline a.active {{
-    background: {active_bg};
-    color: {link};
-    font-weight: 600;
-    border-left-color: {link};
-  }}
-  .plume-outline .outline-lv-0 a {{ font-weight: 500; color: {fg}; }}
-  .plume-outline .outline-lv-1 a {{ padding-left: 20px; }}
-  .plume-outline .outline-lv-2 a {{ padding-left: 32px; font-size: 12.5px; }}
-  .plume-outline .outline-lv-3 a {{ padding-left: 44px; font-size: 12.5px; }}
-  .plume-outline .outline-lv-4 a, .plume-outline .outline-lv-5 a {{ padding-left: 54px; font-size: 12px; }}
-  @media (max-width: 1079px) {{
-    body.has-sidebar:not(.sidebar-collapsed) .plume-page {{ margin-left: 0; padding-top: 56px; }}
-    .plume-sidebar {{ transform: translateX(-100%); box-shadow: 4px 0 20px rgba(0, 0, 0, 0.16); }}
-    .plume-sidebar-open {{ display: inline-flex; }}
-    body.sidebar-mobile-open .plume-sidebar {{ transform: translateX(0); }}
-    body.sidebar-mobile-open .plume-sidebar-backdrop {{ display: block; }}
-  }}
-  h1, h2, h3, h4, h5, h6 {{
-    margin-top: 1.55em;
-    margin-bottom: 0.55em;
-    font-weight: 600;
-    line-height: 1.3;
-    scroll-margin-top: 20px;
-  }}
-  h1 {{ font-size: 1.85em; padding-bottom: 0.3em; border-bottom: 1px solid {border}; }}
-  h2 {{ font-size: 1.45em; padding-bottom: 0.25em; border-bottom: 1px solid {border}; }}
-  h3 {{ font-size: 1.2em; }}
-  a {{ color: {link}; text-decoration: none; }}
-  a:not([href]) {{ color: inherit; }}
-  a[href]:hover {{ text-decoration: underline; }}
-  mark {{ background: {mark_bg}; color: inherit; padding: 0 0.2em; border-radius: 3px; }}
-  blockquote {{
-    margin: 1em 0;
-    padding: 0.55em 1em;
-    border-left: 4px solid {border};
-    color: {muted};
-    background: {code_bg};
-    border-radius: 0 8px 8px 0;
-  }}
-  blockquote > :first-child {{ margin-top: 0; }}
-  blockquote > :last-child {{ margin-bottom: 0; }}
-  blockquote.alert .alert-title {{ font-weight: 700; margin: 0 0 0.35em 0; }}
-  blockquote.alert-note {{ border-left-color: #2563eb; }}
-  blockquote.alert-note .alert-title {{ color: #2563eb; }}
-  blockquote.alert-tip {{ border-left-color: #16a34a; }}
-  blockquote.alert-tip .alert-title {{ color: #16a34a; }}
-  blockquote.alert-important {{ border-left-color: #7c3aed; }}
-  blockquote.alert-important .alert-title {{ color: #7c3aed; }}
-  blockquote.alert-warning {{ border-left-color: #d97706; }}
-  blockquote.alert-warning .alert-title {{ color: #d97706; }}
-  blockquote.alert-caution {{ border-left-color: #dc2626; }}
-  blockquote.alert-caution .alert-title {{ color: #dc2626; }}
-  code {{
-    font-family: Consolas, "SF Mono", Menlo, "Microsoft YaHei UI", monospace;
-    font-size: 0.88em;
-    background: {code_bg};
-    padding: 0.14em 0.38em;
-    border-radius: 4px;
-  }}
-  pre {{
-    background: {pre_bg};
-    color: {pre_fg};
-    border: 1px solid {border};
-    border-radius: 8px;
-    padding: 12px 16px;
-    overflow-x: auto;
-    line-height: 1.55;
-  }}
-  pre .code-lang {{
-    font-family: "Microsoft YaHei UI", -apple-system, sans-serif;
-    font-size: 12px;
-    line-height: 1.4;
-    color: {muted};
-    margin-bottom: 6px;
-    user-select: none;
-  }}
-  pre code {{ background: none; padding: 0; font-size: 13.5px; color: inherit; }}
-  table {{
-    border-collapse: collapse;
-    width: 100%;
-    margin: 1.2em 0;
-  }}
-  th, td {{
-    border: 1px solid {border};
-    padding: 8px 12px;
-  }}
-  th:not([align]), td:not([align]) {{ text-align: left; }}
-  th {{ background: {code_bg}; font-weight: 600; }}
-  kbd {{
-    font-family: Consolas, "Microsoft YaHei UI", monospace;
-    font-size: 0.85em;
-    padding: 0.1em 0.45em;
-    border: 1px solid {border};
-    border-bottom-width: 2px;
-    border-radius: 4px;
-    background: {code_bg};
-  }}
-  hr {{ border: none; border-top: 1px solid {border}; margin: 2em 0; }}
-  img {{ max-width: 100%; border-radius: 6px; }}
-  img:not([height]) {{ height: auto; }}
-  video {{ max-width: 100%; border-radius: 10px; background: #000; display: block; margin: 12px 0; }}
-  li:has(> input[type="checkbox"]:checked) {{ text-decoration: line-through; color: {muted}; }}
-  figure.mermaid {{ margin: 1.2em 0; text-align: center; overflow-x: auto; }}
-  figure.mermaid svg {{ max-width: 100%; height: auto; }}
-  .math-display {{ margin: 1em 0; text-align: center; overflow-x: auto; }}
-  :is(ol, ul) ol {{ list-style-type: lower-alpha; }}
-  :is(ol, ul) :is(ol, ul) ol {{ list-style-type: lower-roman; }}
-  :is(ol, ul) :is(ol, ul) :is(ol, ul) ol {{ list-style-type: decimal; }}
-  :is(ol, ul) :is(ol, ul) :is(ol, ul) :is(ol, ul) ol {{ list-style-type: lower-alpha; }}
-  :is(ol, ul) :is(ol, ul) :is(ol, ul) :is(ol, ul) :is(ol, ul) ol {{ list-style-type: lower-roman; }}
-  nav.toc ul {{ list-style: none; padding-left: 0; }}
-  nav.toc .toc-h2 {{ padding-left: 1.2em; }}
-  nav.toc .toc-h3 {{ padding-left: 2.4em; }}
-  nav.toc .toc-h4, nav.toc .toc-h5, nav.toc .toc-h6 {{ padding-left: 3.6em; }}
-  li:has(> input[type="checkbox"]) {{ list-style: none; margin-left: -1.4em; }}
-  li > input[type="checkbox"] {{ margin: 0 0.45em 0 0; vertical-align: -0.1em; }}
-  section.footnotes {{ margin-top: 2.5em; padding-top: 0.5em; border-top: 1px solid {border}; color: {muted}; font-size: 0.92em; }}
-  .sr-only {{ position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }}
-  @media print {{
-    body {{ padding: 0; background: #ffffff; }}
-    .plume-sidebar, .plume-sidebar-open, .plume-sidebar-backdrop {{ display: none !important; }}
-    .plume-page {{ margin-left: 0 !important; padding: 0 !important; }}
-    main {{ max-width: none; }}
-    pre {{ white-space: pre-wrap; word-break: break-word; overflow-x: visible; }}
-    pre, blockquote, table, figure.mermaid, .math-display, img {{ break-inside: avoid; }}
-    h1, h2, h3, h4 {{ break-after: avoid; }}
-    /* 比一页还高的图缩到一页以内，不然会被切成两截 */
-    img, figure.mermaid svg {{ max-height: 94vh; object-fit: contain; }}{print_colors}
-  }}
-</style>
+:root {{ {vars} }}
+{COMMON_CSS}{css}</style>
 </head>
 <body{body_class}>
 {sidebar_html}<div class="plume-page">
@@ -1977,9 +1713,9 @@ classDiagram
     fn diagram_names_ignore_case_and_dark_pages_print_dark_text() {
         assert!(markdown_to_html_body("```Mermaid\nflowchart LR\nA-->B\n```\n", false).contains("<figure class=\"mermaid\"><svg"));
         let page = |dark, locale| render_standalone_html("t", "# a\n", dark, &ExportScope { locale, ..ExportScope::new(None) });
-        let print = |html: &str| html[html.find("@media print").unwrap()..].to_string();
-        assert!(print(&page(true, Locale::Chinese)).contains("body { color: #1f2328; }"));
-        assert!(!print(&page(false, Locale::Chinese)).contains("body { color"));
+        let dark = page(true, Locale::Chinese);
+        assert!(dark.contains("<html lang=\"zh-CN\" class=\"dark\">") && !page(false, Locale::Chinese).contains("class=\"dark\""));
+        assert!(dark[dark.rfind("@media print").unwrap()..].contains("--ink: #1d1d1f"));
         let english = page(false, Locale::English);
         assert!(english.contains("<html lang=\"en\">") && english.contains("Outline") && !english.contains("目录"));
     }

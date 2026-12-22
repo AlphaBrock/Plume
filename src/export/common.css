@@ -1,0 +1,33 @@
+/* HTML 和 PDF 导出共用：只管结构，不管长相 */
+* { box-sizing: border-box; }
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+main { margin: 0 auto; overflow-wrap: break-word; }
+a { text-decoration: none; }
+a:not([href]) { color: inherit; }
+img, video, figure.mermaid svg { max-width: 100%; }
+img:not([height]), figure.mermaid svg { height: auto; }
+video { display: block; background: #000; }
+pre, figure.mermaid, .math-display { overflow-x: auto; }
+figure.mermaid, .math-display { text-align: center; }
+pre .code-lang { user-select: none; }
+table { border-collapse: collapse; }
+th:not([align]), td:not([align]) { text-align: left; }
+:is(ol, ul) ol { list-style-type: lower-alpha; }
+:is(ol, ul) :is(ol, ul) ol { list-style-type: lower-roman; }
+:is(ol, ul) :is(ol, ul) :is(ol, ul) ol { list-style-type: decimal; }
+:is(ol, ul) :is(ol, ul) :is(ol, ul) :is(ol, ul) ol { list-style-type: lower-alpha; }
+:is(ol, ul) :is(ol, ul) :is(ol, ul) :is(ol, ul) :is(ol, ul) ol { list-style-type: lower-roman; }
+li:has(> input[type="checkbox"]) { list-style: none; }
+nav.toc ul { list-style: none; padding-left: 0; }
+nav.toc .toc-h2 { padding-left: 1.2em; }
+nav.toc .toc-h3 { padding-left: 2.4em; }
+nav.toc .toc-h4, nav.toc .toc-h5, nav.toc .toc-h6 { padding-left: 3.6em; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+@media print {
+  main { max-width: none; }
+  pre { white-space: pre-wrap; word-break: break-word; overflow-x: visible; }
+  pre, blockquote, table, figure.mermaid, .math-display, img { break-inside: avoid; }
+  h1, h2, h3, h4 { break-after: avoid; }
+  /* 比一页还高的图缩到一页以内，不然会被切成两截 */
+  img, figure.mermaid svg { max-height: 94vh; object-fit: contain; }
+}
