@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, StatefulInteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, StatefulInteractiveElement,
     Styled, Window, deferred, div, point, px, rgba, transparent_black,
 };
 use gpui_kit::base::text::editor_host::{Caret, FlowPosition, RenderContext};
@@ -29,7 +29,6 @@ use crate::ui::i18n::Locale;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::ui::wysiwyg::WysiwygSurface;
-use crate::workspace::chrome::menu;
 use crate::workspace::{MarkdownWorkspace, ops};
 use crate::workspace::present::SlideFrame;
 use crate::workspace::types::{
@@ -1394,7 +1393,7 @@ impl MarkdownWorkspace {
             None => div().w_full().flex_none().child(surface).into_any_element(),
         };
 
-        // 统一右键上下文菜单（原生 ContextMenuExt）+ 记录视口边界供嵌入式视频播放器裁剪跟随
+        // 右键菜单（见 editor_menu.rs）+ 记录视口边界供嵌入式视频播放器裁剪跟随
         let scroll_bounds_slot = self.editor_scroll_bounds.clone();
         let scroll_area = div()
             .id("wysiwyg-scroll")
@@ -1440,11 +1439,7 @@ impl MarkdownWorkspace {
             .child(surface_node)
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    let target = this.wysiwyg_source_target_at_window_y(ev.position.y);
-                    let entries = this.editor_context_menu_entries(target, cx);
-                    this.open_context_menu(menu::menu_key("editor", 0), ev.position, entries, cx);
-                }),
+                cx.listener(Self::on_wysiwyg_right_mouse_down),
             );
 
         // 必须在非滚动外层容器上测量视口边界：挂在 `scroll_area` 上会被 GPUI 累加 `scroll_handle.offset()`，

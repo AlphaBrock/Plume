@@ -285,8 +285,8 @@ fn table_rows_and_columns_change_at_any_position() {
         doc.to_markdown(),
         "| A | Column 3 | B |\n| --- | --- | :---: |\n| 1 |  | 2 |\n|  |  |  |\n| 3 |  | 4 |\n"
     );
-    assert!(doc.table_remove_row(0, 0));
-    assert!(doc.table_remove_col(0, 0));
+    assert!(doc.table_remove_rows(0, 0..1));
+    assert!(doc.table_remove_cols(0, 0..1));
     assert_eq!(doc.to_markdown(), "| Column 3 | B |\n| --- | :---: |\n|  |  |\n|  | 4 |\n");
     // 一步撤销回到上一步
     doc.undo();
@@ -451,6 +451,56 @@ fn table_move_rows_and_cols_keep_header_and_alignment() {
     }
     assert!(doc.undo().is_some());
     assert_eq!(table_cells(&doc)[0], ["a", "b", "c"]);
+}
+
+#[test]
+fn steps_after_a_depth_merge_into_one_undo_step() {
+    let mut doc = RichDoc::from_markdown("a", None);
+    let depth = doc.undo_depth();
+    let idx = doc.append_trailing_paragraph();
+    doc.set_heading_level(idx, 2);
+    doc.merge_undo_since(depth);
+    doc.undo();
+    assert_eq!(doc.blocks.len(), 1);
+    assert_eq!(doc.undo_depth(), depth);
+    doc.redo();
+    assert!(matches!(doc.blocks[1], RichBlock::Heading { level: 2, .. }));
+}
+
+#[test]
+fn converting_a_callout_to_a_quote_keeps_it_a_quote() {
+    let mut doc = RichDoc::from_markdown("> [!NOTE]\n> hi", None);
+    doc.convert_to_blockquote(0);
+    assert!(matches!(doc.blocks[0], RichBlock::Blockquote { .. }));
+    doc.undo();
+    assert!(matches!(doc.blocks[0], RichBlock::Alert { .. }));
+}
+
+#[test]
+fn inserting_several_table_rows_or_cols_is_one_undo_step() {
+    let mut doc = RichDoc::from_markdown("| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |", None);
+    let size = |doc: &RichDoc| match &doc.blocks[0] {
+        RichBlock::Table { alignments, headers, rows, .. } => {
+            assert!(alignments.len() == headers.len() && rows.iter().all(|r| r.len() == headers.len()));
+            (rows.len(), headers.len())
+        }
+        _ => panic!("expected table"),
+    };
+    doc.table_insert_rows(0, 1, 3);
+    assert_eq!(size(&doc), (5, 2));
+    if let RichBlock::Table { rows, .. } = &doc.blocks[0] {
+        assert_eq!((rows[0][0].to_markdown(), rows[4][0].to_markdown()), ("1".into(), "3".into()));
+        assert!(rows[1..4].iter().flatten().all(|c| c.is_empty()));
+    }
+    doc.undo();
+    assert_eq!(size(&doc), (2, 2));
+    doc.table_insert_cols(0, 1, 2);
+    assert_eq!(size(&doc), (2, 4));
+    if let RichBlock::Table { headers, .. } = &doc.blocks[0] {
+        assert_eq!((headers[0].to_markdown(), headers[3].to_markdown()), ("a".into(), "b".into()));
+    }
+    doc.undo();
+    assert_eq!(size(&doc), (2, 2));
 }
 
 #[test]

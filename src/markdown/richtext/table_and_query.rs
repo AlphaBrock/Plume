@@ -30,20 +30,31 @@ impl RichDoc {
 
     /// 在第 `at` 个数据行的位置插入空行（at 等于行数时加在末尾）。
     pub fn table_insert_row(&mut self, block_index: usize, at: usize) {
-        if !matches!(self.blocks.get(block_index), Some(RichBlock::Table { .. })) {
+        self.table_insert_rows(block_index, at, 1);
+    }
+
+    /// 在第 `at` 个数据行的位置一次插入 `count` 个空行（单步撤销）。
+    pub fn table_insert_rows(&mut self, block_index: usize, at: usize, count: usize) {
+        if count == 0 || !matches!(self.blocks.get(block_index), Some(RichBlock::Table { .. })) {
             return;
         }
         self.push_undo();
         if let Some(RichBlock::Table { headers, rows, .. }) = self.blocks.get_mut(block_index) {
             let at = at.min(rows.len());
-            rows.insert(at, vec![RichText::default(); headers.len()]);
+            let empty = vec![RichText::default(); headers.len()];
+            rows.splice(at..at, std::iter::repeat_n(empty, count));
         }
         self.dirty = true;
     }
 
     /// 在第 `at` 列的位置插入一列（表头写 Column N，对齐方式默认）。
     pub fn table_insert_col(&mut self, block_index: usize, at: usize) {
-        if !matches!(self.blocks.get(block_index), Some(RichBlock::Table { .. })) {
+        self.table_insert_cols(block_index, at, 1);
+    }
+
+    /// 在第 `at` 列的位置一次插入 `count` 列（单步撤销）。
+    pub fn table_insert_cols(&mut self, block_index: usize, at: usize, count: usize) {
+        if count == 0 || !matches!(self.blocks.get(block_index), Some(RichBlock::Table { .. })) {
             return;
         }
         self.push_undo();
@@ -55,56 +66,16 @@ impl RichDoc {
         }) = self.blocks.get_mut(block_index)
         {
             let at = at.min(headers.len());
-            alignments.insert(at.min(alignments.len()), TableAlign::None);
-            headers.insert(at, RichText::plain(format!("Column {}", headers.len() + 1)));
-            for row in rows.iter_mut() {
-                let at = at.min(row.len());
-                row.insert(at, RichText::default());
-            }
-        }
-        self.dirty = true;
-    }
-
-    /// 删掉第 `row` 个数据行；只剩一行时不删。返回是否删了。
-    pub fn table_remove_row(&mut self, block_index: usize, row: usize) -> bool {
-        match self.blocks.get(block_index) {
-            Some(RichBlock::Table { rows, .. }) if rows.len() > 1 && row < rows.len() => {}
-            _ => return false,
-        }
-        self.push_undo();
-        if let Some(RichBlock::Table { rows, .. }) = self.blocks.get_mut(block_index) {
-            rows.remove(row);
-        }
-        self.dirty = true;
-        true
-    }
-
-    /// 删掉第 `col` 列；只剩一列时不删。返回是否删了。
-    pub fn table_remove_col(&mut self, block_index: usize, col: usize) -> bool {
-        match self.blocks.get(block_index) {
-            Some(RichBlock::Table { headers, .. }) if headers.len() > 1 && col < headers.len() => {}
-            _ => return false,
-        }
-        self.push_undo();
-        if let Some(RichBlock::Table {
-            alignments,
-            headers,
-            rows,
-            ..
-        }) = self.blocks.get_mut(block_index)
-        {
-            if col < alignments.len() {
-                alignments.remove(col);
-            }
-            headers.remove(col);
-            for row in rows.iter_mut() {
-                if col < row.len() {
-                    row.remove(col);
+            for k in at..at + count {
+                alignments.insert(k.min(alignments.len()), TableAlign::None);
+                headers.insert(k, RichText::plain(format!("Column {}", headers.len() + 1)));
+                for row in rows.iter_mut() {
+                    let k = k.min(row.len());
+                    row.insert(k, RichText::default());
                 }
             }
         }
         self.dirty = true;
-        true
     }
 
     /// 自由调整表格行列尺寸（`new_total_rows` 包含表头行，最少 1 列 2 行；保留已有单元格内容）。

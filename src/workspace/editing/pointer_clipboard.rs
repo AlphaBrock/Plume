@@ -1,5 +1,6 @@
 //! 鼠标点选/拖拽选区、行内格式切换、图片与文本复制/剪切/智能粘贴。
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui_kit::{
@@ -150,20 +151,7 @@ impl MarkdownWorkspace {
                 let url_s = url.to_string();
                 let zoom_alt = alt_s.clone();
                 let zoom_url = url_s.clone();
-                self.selected_image = Some((addr, piece_idx));
-                self.with_sync_suppressed(|this| {
-                    this.image_alt_input
-                        .update(cx, |s, cx| s.set_value(alt_s, window, cx));
-                    this.image_url_input
-                        .update(cx, |s, cx| s.set_value(url_s, window, cx));
-                });
-                self.collapse_expanded_block_keeping_viewport(Some(addr.block_index()));
-                self.cursor_leaf = Some(addr);
-                self.anchor_leaf = None;
-                self.cursor_anchor = range.start;
-                self.cursor_head = Caret::new(range.end);
-                self.sync_doc_cursor();
-                self.reset_caret_blink();
+                self.select_image_atom(addr, piece_idx, range, alt_s, url_s, window, cx);
                 if event.click_count >= 2 {
                     self.open_image_lightbox(zoom_url, zoom_alt, window, cx);
                 }
@@ -214,6 +202,34 @@ impl MarkdownWorkspace {
             }
         }
         cx.notify();
+    }
+
+    /// 选中一张图片：属性条填上它的 alt 和地址，选区正好盖住这张图
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::workspace) fn select_image_atom(
+        &mut self,
+        addr: LeafAddr,
+        piece_idx: usize,
+        range: Range<usize>,
+        alt: String,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_image = Some((addr, piece_idx));
+        self.with_sync_suppressed(|this| {
+            this.image_alt_input
+                .update(cx, |s, cx| s.set_value(alt, window, cx));
+            this.image_url_input
+                .update(cx, |s, cx| s.set_value(url, window, cx));
+        });
+        self.collapse_expanded_block_keeping_viewport(Some(addr.block_index()));
+        self.cursor_leaf = Some(addr);
+        self.anchor_leaf = None;
+        self.cursor_anchor = range.start;
+        self.cursor_head = Caret::new(range.end);
+        self.sync_doc_cursor();
+        self.reset_caret_blink();
     }
 
     pub(in crate::workspace) fn on_wysiwyg_mouse_move(

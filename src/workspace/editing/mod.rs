@@ -22,7 +22,7 @@ use crate::markdown::richtext::{
 use crate::markdown::style as plugins_md;
 use crate::ui::motion;
 use crate::workspace::{MarkdownWorkspace, WysiwygJumpBeacon};
-use crate::workspace::types::{EditorViewMode, FenceMenuState, TableEdit, estimate_block_height};
+use crate::workspace::types::{EditorViewMode, FenceMenuState, estimate_block_height};
 
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn reset_caret_blink(&mut self) {
@@ -303,63 +303,6 @@ impl MarkdownWorkspace {
             .map(|(_, a)| *a)?;
         let len = self.doc.leaf_rendered_text(target).len();
         Some((target, len))
-    }
-
-    /// 表格工具条：在光标所在单元格处插入/删除行列（光标不在这张表里时按末尾处理），
-    /// 做完后光标落到原来那一格（或它挪到的位置）。
-    pub(in crate::workspace) fn table_edit_at_cursor(&mut self, block: usize, edit: TableEdit) {
-        let (rows, cols) = match self.doc.blocks.get(block) {
-            Some(RichBlock::Table { rows, headers, .. }) => (rows.len(), headers.len()),
-            _ => return,
-        };
-        let (row, col) = match self.cursor_leaf {
-            Some(LeafAddr::TableCell { block: b, row, col }) if b == block => (row, col),
-            _ => (rows.checked_sub(1), cols.saturating_sub(1)),
-        };
-        let target = match edit {
-            // 在当前行上面/下面插一行（表头上面没有行，按第一行处理），光标跟到新行
-            TableEdit::RowAbove | TableEdit::RowBelow => {
-                let at = match (edit, row) {
-                    (TableEdit::RowAbove, Some(r)) => r,
-                    (_, None) => 0,
-                    (_, Some(r)) => r + 1,
-                };
-                self.doc.table_insert_row(block, at);
-                self.trigger_flow_expand_inner(block + 1, None, self.last_reduce_motion);
-                (Some(at), col)
-            }
-            // 在当前列左边/右边插一列，光标跟到新列
-            TableEdit::ColLeft | TableEdit::ColRight => {
-                let at = if matches!(edit, TableEdit::ColLeft) { col } else { col + 1 };
-                self.doc.table_insert_col(block, at);
-                (row, at)
-            }
-            // 删当前行（表头不能删，此时删最后一行）
-            TableEdit::RemoveRow => {
-                let r = row.unwrap_or(rows.saturating_sub(1));
-                if !self.doc.table_remove_row(block, r) {
-                    return;
-                }
-                self.trigger_flow_collapse_inner(block + 1, None, self.last_reduce_motion);
-                (row.map(|_| r.min(rows - 2)), col)
-            }
-            TableEdit::RemoveCol => {
-                if !self.doc.table_remove_col(block, col) {
-                    return;
-                }
-                (row, col.min(cols - 2))
-            }
-        };
-        self.place_caret(
-            LeafAddr::TableCell {
-                block,
-                row: target.0,
-                col: target.1,
-            },
-            Caret::new(0),
-            false,
-        );
-        self.clamp_cursor_after_doc_change();
     }
 
     pub(in crate::workspace) fn clamp_cursor_after_doc_change(&mut self) {

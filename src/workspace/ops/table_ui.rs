@@ -21,7 +21,7 @@ use crate::markdown::richtext::{LeafAddr, RichBlock};
 use crate::ui::motion;
 use crate::ui::theme::Palette;
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::types::EditorViewMode;
+use crate::workspace::types::{EditorViewMode, TableEdit};
 use crate::ui::wysiwyg::{SurfaceOverlay, TableEdges, table_edges};
 use gpui_kit::{CursorStyle, fill};
 
@@ -83,7 +83,7 @@ impl CellSel {
         }
     }
 
-    fn line(block_id: u64, cols: bool, anchor: usize, head: usize) -> Self {
+    pub(crate) fn line(block_id: u64, cols: bool, anchor: usize, head: usize) -> Self {
         let (kind, a, h) = if cols {
             (SelKind::Cols, (0, anchor), (0, head))
         } else {
@@ -94,6 +94,40 @@ impl CellSel {
             kind,
             anchor: a,
             head: h,
+        }
+    }
+}
+
+/// 表格操作的作用范围。行号同 [`CellSel`]：0 是表头。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(in crate::workspace) struct TableSpot {
+    pub block_id: u64,
+    pub idx: usize,
+    pub rows: Range<usize>,
+    pub cols: Range<usize>,
+    pub nrows: usize,
+    pub ncols: usize,
+    /// `None`：没有单元格选区，就是光标所在的那一格
+    pub kind: Option<SelKind>,
+}
+
+impl TableSpot {
+    /// 不含表头，且删完至少还剩一行数据
+    pub(in crate::workspace) fn can_remove_rows(&self) -> bool {
+        self.rows.start >= 1 && self.rows.len() < self.nrows - 1
+    }
+
+    pub(in crate::workspace) fn can_remove_cols(&self) -> bool {
+        self.cols.len() < self.ncols
+    }
+
+    /// 能不能往前（上/左）或往后（下/右）挪一格；表头行不参与挪动
+    pub(in crate::workspace) fn can_shift(&self, cols: bool, forward: bool) -> bool {
+        match (cols, forward) {
+            (true, false) => self.cols.start > 0,
+            (true, true) => self.cols.end < self.ncols,
+            (false, false) => self.rows.start >= 2,
+            (false, true) => self.rows.start >= 1 && self.rows.end < self.nrows,
         }
     }
 }
@@ -165,11 +199,11 @@ pub(crate) type TableGeomSlot = Rc<RefCell<Option<TableGeom>>>;
 /// 各表格块外框（含 1px 边框）的窗口坐标，排版时写入
 pub(crate) type TableFrames = Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>;
 
-fn grid_row(row: Option<usize>) -> usize {
+pub(in crate::workspace) fn grid_row(row: Option<usize>) -> usize {
     row.map_or(0, |r| r + 1)
 }
 
-fn cell_addr(block: usize, grow: usize, col: usize) -> LeafAddr {
+pub(in crate::workspace) fn cell_addr(block: usize, grow: usize, col: usize) -> LeafAddr {
     LeafAddr::TableCell {
         block,
         row: grow.checked_sub(1),
@@ -471,7 +505,7 @@ impl MarkdownWorkspace {
     }
 
     /// 坐标落在当前表格的哪个把手/插入点上（用上一帧画出来的位置）
-    fn table_zone_at(&self, p: Point<Pixels>) -> Option<(usize, u64, Zone)> {
+    pub(in crate::workspace) fn table_zone_at(&self, p: Point<Pixels>) -> Option<(usize, u64, Zone)> {
         let (idx, block_id) = self.active_table()?;
         let geom = self.table_geom.borrow();
         let geom = geom.as_ref().filter(|g| g.block_id == block_id)?;
@@ -890,6 +924,141 @@ impl MarkdownWorkspace {
         }
     }
 
+    /// 表格操作作用在哪几行哪几列：有单元格选区按选区，否则是光标所在的那一格
+    pub(in crate::workspace) fn table_spot(&self) -> Option<TableSpot> {
+        if let Some((idx, sel, nrows, ncols)) = self.valid_table_sel() {
+            let (rows, cols) = sel.rect(nrows, ncols);
+            return Some(TableSpot { block_id: sel.block_id, idx, rows, cols, nrows, ncols, kind: Some(sel.kind) });
+        }
+        let Some(LeafAddr::TableCell { block: idx, row, col }) = self.cursor_leaf else {
+            return None;
+        };
+        let (nrows, ncols) = self.table_dims(idx)?;
+        let r = grid_row(row);
+        if r >= nrows || col >= ncols {
+            return None;
+        }
+        Some(TableSpot {
+            block_id: self.doc.blocks[idx].id(),
+            idx,
+            rows: r..r + 1,
+            cols: col..col + 1,
+            nrows,
+            ncols,
+            kind: None,
+        })
+    }
+
+    /// 在 `spot` 旁边插入和它一样多的行或列，光标跟到新插入的第一行/列
+    pub(in crate::workspace) fn table_insert_beside(&mut self, spot: &TableSpot, edit: TableEdit, cx: &mut Context<Self>) {
+        let Some(idx) = self.table_idx(spot.block_id) else {
+            return;
+        };
+        let addr = match edit {
+            TableEdit::RowAbove | TableEdit::RowBelow => {
+                // 行号 0 是表头，上面不能插
+                let at = if matches!(edit, TableEdit::RowAbove) { spot.rows.start.max(1) } else { spot.rows.end };
+                let n = spot.rows.len();
+                self.doc.table_insert_rows(idx, at - 1, n);
+                self.trigger_flow_expand(idx + 1, (n > 1).then_some(n as f32 * 32.0), cx);
+                cell_addr(idx, at, spot.cols.start)
+            }
+            TableEdit::ColLeft | TableEdit::ColRight => {
+                let at = if matches!(edit, TableEdit::ColLeft) { spot.cols.start } else { spot.cols.end };
+                self.doc.table_insert_cols(idx, at, spot.cols.len());
+                cell_addr(idx, spot.rows.start, at)
+            }
+        };
+        self.finish_table_edit(addr, cx);
+    }
+
+    /// 删掉 `spot` 覆盖的整行或整列；表头行和最后剩下的行列删不了，什么都不做
+    pub(in crate::workspace) fn table_remove_lines(&mut self, spot: &TableSpot, cols: bool, cx: &mut Context<Self>) {
+        let Some(idx) = self.table_idx(spot.block_id) else {
+            return;
+        };
+        let addr = if cols {
+            if !self.doc.table_remove_cols(idx, spot.cols.clone()) {
+                return;
+            }
+            let left = spot.ncols - spot.cols.len();
+            cell_addr(idx, spot.rows.start, spot.cols.start.min(left - 1))
+        } else {
+            if !spot.can_remove_rows() || !self.doc.table_remove_rows(idx, spot.rows.start - 1..spot.rows.end - 1) {
+                return;
+            }
+            self.trigger_flow_collapse(idx + 1, Some(spot.rows.len() as f32 * 32.0), cx);
+            let left = spot.nrows - spot.rows.len();
+            cell_addr(idx, spot.rows.start.min(left - 1), spot.cols.start)
+        };
+        self.finish_table_edit(addr, cx);
+    }
+
+    /// `spot` 覆盖的整行或整列往前/往后挪一格；整行整列选区跟着走
+    pub(in crate::workspace) fn table_shift_lines(&mut self, spot: &TableSpot, cols: bool, forward: bool, cx: &mut Context<Self>) {
+        if !spot.can_shift(cols, forward) {
+            return;
+        }
+        let Some(idx) = self.table_idx(spot.block_id) else {
+            return;
+        };
+        let span = if cols { spot.cols.clone() } else { spot.rows.clone() };
+        let to = if forward { span.end + 1 } else { span.start - 1 };
+        let moved = if cols {
+            self.doc.table_move_cols(idx, span.clone(), to)
+        } else {
+            self.doc.table_move_rows(idx, span.start - 1..span.end - 1, to - 1).map(|s| s + 1)
+        };
+        let Some(start) = moved else {
+            return;
+        };
+        let addr = if cols { cell_addr(idx, spot.rows.start, start) } else { cell_addr(idx, start, spot.cols.start) };
+        self.finish_table_edit(addr, cx);
+        if matches!(spot.kind, Some(SelKind::Rows | SelKind::Cols)) {
+            self.table_ui.sel = Some(CellSel::line(spot.block_id, cols, start, start + span.len() - 1));
+        }
+    }
+
+    /// 选中 `spot` 所在的整行或整列
+    pub(in crate::workspace) fn table_select_lines(&mut self, spot: &TableSpot, cols: bool, cx: &mut Context<Self>) {
+        let Some(idx) = self.table_idx(spot.block_id) else {
+            return;
+        };
+        let (span, addr) = if cols {
+            (&spot.cols, cell_addr(idx, 0, spot.cols.start))
+        } else {
+            (&spot.rows, cell_addr(idx, spot.rows.start, 0))
+        };
+        self.place_caret(addr, Caret::new(0), false);
+        self.table_ui.sel = Some(CellSel::line(spot.block_id, cols, span.start, span.end - 1));
+        cx.notify();
+    }
+
+    /// 清空选中单元格的内容，选区保留
+    pub(in crate::workspace) fn table_clear_spot(&mut self, spot: &TableSpot, cx: &mut Context<Self>) {
+        let Some(idx) = self.table_idx(spot.block_id) else {
+            return;
+        };
+        self.doc.table_clear_cells(idx, spot.rows.clone(), spot.cols.clone());
+        self.place_caret(cell_addr(idx, spot.rows.start, spot.cols.start), Caret::new(0), false);
+        cx.notify();
+    }
+
+    fn table_idx(&self, block_id: u64) -> Option<usize> {
+        self.doc
+            .blocks
+            .iter()
+            .position(|b| b.id() == block_id && matches!(b, RichBlock::Table { .. }))
+    }
+
+    fn finish_table_edit(&mut self, addr: LeafAddr, cx: &mut Context<Self>) {
+        self.table_ui.sel = None;
+        self.table_ui.hover = None;
+        self.place_caret(addr, Caret::new(0), false);
+        self.clamp_cursor_after_doc_change();
+        cx.notify();
+    }
+
     /// 删除选区：整行/整列直接删掉（表头和最后剩下的行列删不了，改成清空），区域选择清空内容
     pub(in crate::workspace) fn delete_table_selection(&mut self, cx: &mut Context<Self>) {
         let Some((idx, sel, nrows, ncols)) = self.valid_table_sel() else {
@@ -981,6 +1150,30 @@ mod tests {
         assert!(CellSel::line(1, false, 0, 2).covers_all(3, 2));
         assert!(CellSel::line(1, true, 1, 0).covers_all(3, 2));
         assert!(!CellSel::line(1, false, 1, 2).covers_all(3, 2));
+    }
+
+    #[test]
+    fn header_row_can_be_neither_removed_nor_moved() {
+        // 3 行（含表头）× 2 列
+        let spot = |rows: Range<usize>, cols: Range<usize>| TableSpot {
+            block_id: 1,
+            idx: 0,
+            rows,
+            cols,
+            nrows: 3,
+            ncols: 2,
+            kind: None,
+        };
+        let header = spot(0..1, 0..1);
+        assert!(!header.can_remove_rows() && !header.can_shift(false, true) && !header.can_shift(false, false));
+        assert!(header.can_remove_cols() && header.can_shift(true, true) && !header.can_shift(true, false));
+        // 第一行数据不能越过表头，最后一行不能再往下
+        let first = spot(1..2, 1..2);
+        assert!(first.can_remove_rows() && !first.can_shift(false, false) && first.can_shift(false, true));
+        let last = spot(2..3, 1..2);
+        assert!(last.can_shift(false, false) && !last.can_shift(false, true) && !last.can_shift(true, true));
+        // 不能把数据行或列删光
+        assert!(!spot(1..3, 0..2).can_remove_rows() && !spot(1..3, 0..2).can_remove_cols());
     }
 
     #[test]

@@ -921,15 +921,13 @@ pub(super) fn block_margins(block: &RichBlock) -> (f32, f32) {
     }
 }
 
-/// 表格工具条的四个操作。
+/// 在表格当前行列旁边插入的四个方向。
 #[derive(Clone, Copy)]
 pub(super) enum TableEdit {
     RowAbove,
     RowBelow,
     ColLeft,
     ColRight,
-    RemoveRow,
-    RemoveCol,
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ pub(in crate::workspace) mod agent_panel;
 pub(in crate::workspace) mod agent_review_bar;
 pub(in crate::workspace) mod command_palette;
 pub(in crate::workspace) mod dialogs;
+pub(in crate::workspace) mod editor_menu;
 pub(in crate::workspace) mod find_panel;
 pub(in crate::workspace) mod format_bar;
 pub(in crate::workspace) mod global_search_view;

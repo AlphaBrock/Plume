@@ -724,6 +724,8 @@ pub(in crate::workspace) fn toolbar_input_box(
         .border_color(pal.subtle_border)
         .px(px(2.))
         .text_size(px(13.))
+        // 输入框有自己的右键菜单，不再冒泡到编辑区弹第二个
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(div().flex_1().min_w_0().child(field))
 }
 

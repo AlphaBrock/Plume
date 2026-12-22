@@ -418,6 +418,8 @@ impl MarkdownWorkspace {
                     .p(px(10.))
                     .border_b_1()
                     .border_color(pal.subtle_border)
+                    // 输入框有自己的右键菜单，不再冒泡到编辑区弹第二个
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
                         Editor::new(&self.mermaid_input)
                             .h(px(rows as f32 * LINE_H + FRAME_PAD))
@@ -786,6 +788,8 @@ impl MarkdownWorkspace {
                     .p(px(10.))
                     .border_b_1()
                     .border_color(pal.subtle_border)
+                    // 输入框有自己的右键菜单，不再冒泡到编辑区弹第二个
+                    .when(is_editing_vid, |d| d.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()))
                     .child(drawer_inner),
                 window,
                 cx,

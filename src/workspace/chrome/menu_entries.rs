@@ -2,12 +2,9 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::{App, Context, Window, rgb};
-use gpui_kit::base::text::editor_host::Caret;
-use gpui_kit::component::WindowExt;
-use gpui_kit::component::notification::Notification;
+use gpui_kit::{App, rgb};
 
-use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::markdown::richtext::RichBlock;
 use crate::markdown::style::AlertKind;
 use crate::platform;
 use crate::storage::home::HomeSort;
@@ -15,7 +12,7 @@ use crate::storage::{self, sidebar};
 use crate::ui::theme;
 use crate::workspace::chrome::menu::MenuEntry;
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::types::{SLASH_SPECS, SlashKind, TableEdit, mermaid_template_source};
+use crate::workspace::types::mermaid_template_source;
 
 impl MarkdownWorkspace {
     /// 格式栏“段落/标题”下拉，当前块类型打勾。
@@ -264,27 +261,6 @@ impl MarkdownWorkspace {
         ]
     }
 
-    /// 表格浮动栏“插入”下拉。
-    pub(in crate::workspace) fn table_insert_menu(&self, cur_idx: usize, cx: &App) -> Vec<MenuEntry> {
-        let locale = Self::locale(cx);
-        let items = [
-            (TableEdit::RowAbove, locale.text("table_row_above"), "icons/arrow-up.svg"),
-            (TableEdit::RowBelow, locale.text("table_row_below"), "icons/arrow-down.svg"),
-            (TableEdit::ColLeft, locale.text("table_col_left"), "icons/chevron-left.svg"),
-            (TableEdit::ColRight, locale.text("table_col_right"), "icons/chevron-right.svg"),
-        ];
-        items
-            .into_iter()
-            .map(|(edit, label, icon)| {
-                MenuEntry::item(label, move |this, window, cx| {
-                    this.table_edit_at_cursor(cur_idx, edit);
-                    window.focus(&this.focus_handle, cx);
-                })
-                .icon(icon, None)
-            })
-            .collect()
-    }
-
     /// Mermaid 块“模板”下拉。
     pub(in crate::workspace) fn mermaid_template_menu(&self, block_id: u64, cx: &App) -> Vec<MenuEntry> {
         let locale = Self::locale(cx);
@@ -335,192 +311,5 @@ impl MarkdownWorkspace {
                 .checked(kind == current)
             })
             .collect()
-    }
-
-    /// 编辑区右键菜单的内容（打开时按当时有没有选中文字、选中图片以及右键命中的块生成）。
-    pub(in crate::workspace) fn editor_context_menu_entries(
-        &self,
-        clicked_source_target: Option<(LeafAddr, usize, f32)>,
-        cx: &App,
-    ) -> Vec<MenuEntry> {
-        let locale = Self::locale(cx);
-        let dark = theme::is_dark(cx);
-        let has_sel = self.has_selection() || self.valid_table_sel().is_some();
-        let selected_img = self.selected_image_info().map(|(_, _, alt, url)| (alt, url));
-
-        let mut entries = Vec::new();
-        if let Some((img_alt, img_url)) = selected_img {
-            let zoom_url = img_url.clone();
-            let zoom_alt = img_alt.clone();
-            entries.push(
-                MenuEntry::item(locale.text("image_zoom"), move |this, window, cx| {
-                    this.open_image_lightbox(zoom_url.clone(), zoom_alt.clone(), window, cx);
-                })
-                .icon("icons/maximize-2.svg", None),
-            );
-            entries.push(
-                MenuEntry::item(locale.text("ctx_copy_image"), move |this, window, cx| {
-                    this.copy_image_to_clipboard(img_url.clone(), window, cx);
-                })
-                .icon("icons/image.svg", Some(rgb(0xf59e0b).into())),
-            );
-            entries.push(MenuEntry::separator());
-        }
-
-        let set_level = |level: u8| {
-            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                let idx = this.current_block_index();
-                this.doc.set_heading_level(idx, level);
-                window.focus(&this.focus_handle, cx);
-            }
-        };
-
-        // 插入项与 `/` 菜单共用同一套名称、图标、配色和执行逻辑
-        let slash_item = |kind: SlashKind| {
-            let spec = SLASH_SPECS.iter().find(|spec| spec.kind == kind);
-            MenuEntry::item(Self::slash_label(locale, kind), move |this, window, cx| {
-                this.execute_slash_kind(kind, window, cx)
-            })
-            .icon(
-                spec.map_or("icons/plus.svg", |spec| spec.icon),
-                spec.map(|spec| rgb(spec.color).into()),
-            )
-        };
-
-        let mut callouts: Vec<MenuEntry> = AlertKind::ALL
-            .into_iter()
-            .map(|kind| {
-                let (accent, _) = kind.colors(dark);
-                MenuEntry::item(kind.localized_label(locale), move |this, window, cx| {
-                    this.execute_slash_kind(SlashKind::Alert(kind), window, cx)
-                })
-                .icon(kind.icon_path(), Some(accent))
-            })
-            .collect();
-        callouts.push(MenuEntry::separator());
-        callouts.push(
-            MenuEntry::item(locale.text("slash_callout_emoji"), |this, window, cx| {
-                this.execute_slash_kind(SlashKind::AlertEmoji, window, cx)
-            })
-            .icon("icons/sparkles.svg", Some(rgb(0xf97316).into())),
-        );
-
-        // 光标在表格里：插入/删除行列放进「表格」子菜单
-        if let Some(LeafAddr::TableCell { block, .. }) = self.cursor_leaf
-            && matches!(self.doc.blocks.get(block), Some(RichBlock::Table { .. }))
-        {
-            let mut table_items = self.table_insert_menu(block, cx);
-            table_items.push(MenuEntry::separator());
-            for (edit, label) in [
-                (TableEdit::RemoveRow, locale.text("table_del_row")),
-                (TableEdit::RemoveCol, locale.text("table_del_col")),
-            ] {
-                table_items.push(
-                    MenuEntry::item(label, move |this, window, cx| {
-                        this.table_edit_at_cursor(block, edit);
-                        window.focus(&this.focus_handle, cx);
-                    })
-                    .icon("icons/minus.svg", None),
-                );
-            }
-            entries.push(
-                MenuEntry::submenu(locale.text("ctx_table"), table_items)
-                    .icon("icons/table.svg", Some(rgb(0x10b981).into())),
-            );
-            entries.push(MenuEntry::separator());
-        }
-
-        entries.extend([
-            MenuEntry::item(locale.text("ctx_cut"), |this, window, cx| this.cut_selection(window, cx))
-                .icon("icons/scissors.svg", None)
-                .disabled(!has_sel),
-            MenuEntry::item(locale.text("ctx_copy"), |this, window, cx| {
-                this.copy_selection(false, window, cx)
-            })
-            .icon("icons/copy.svg", None)
-            .disabled(!has_sel),
-            MenuEntry::item(locale.text("ctx_copy_md"), move |this, window, cx| {
-                this.copy_selection(true, window, cx);
-                window.push_notification(Notification::success(locale.text("copied_notice")), cx);
-            })
-            .icon("icons/copy.svg", None),
-            MenuEntry::item(locale.text("ctx_paste"), |this, window, cx| {
-                this.paste_from_clipboard(window, cx)
-            })
-            .icon("icons/clipboard-paste.svg", None),
-            MenuEntry::item(locale.text("ctx_paste_plain"), |this, window, cx| {
-                this.paste_plain_text(window, cx)
-            })
-            .icon("icons/clipboard-paste.svg", None),
-            MenuEntry::separator(),
-            MenuEntry::label(locale.text("ctx_convert_to")),
-            MenuEntry::item(locale.text("blk_h1"), set_level(1)).icon("icons/heading-1.svg", None),
-            MenuEntry::item(locale.text("blk_h2"), set_level(2)).icon("icons/heading-2.svg", None),
-            MenuEntry::item(locale.text("blk_paragraph"), set_level(0)).icon("icons/pilcrow.svg", None),
-            MenuEntry::separator(),
-            MenuEntry::label(locale.text("ctx_insert")),
-            slash_item(SlashKind::Link),
-            slash_item(SlashKind::Footnote),
-            // 图片与视频：和格式栏的媒体下拉一样
-            MenuEntry::submenu(locale.text("fmt_image"), self.toolbar_media_menu(cx))
-                .icon("icons/image.svg", Some(rgb(0xf59e0b).into())),
-            slash_item(SlashKind::Table),
-            slash_item(SlashKind::CodeBlock),
-            MenuEntry::submenu(
-                locale.text("fmt_math_block"),
-                vec![slash_item(SlashKind::MathBlock), slash_item(SlashKind::InlineMath)],
-            )
-            .icon("icons/sigma.svg", Some(rgb(0xec4899).into())),
-            slash_item(SlashKind::Mermaid),
-            // 高亮块：和输入 / 时的高亮块子菜单一样
-            MenuEntry::submenu(locale.text("slash_callout"), callouts)
-                .icon("icons/sparkles.svg", Some(rgb(0xf97316).into())),
-            slash_item(SlashKind::Divider),
-            MenuEntry::submenu(
-                locale.text("ctx_insert_more"),
-                vec![
-                    slash_item(SlashKind::Quote),
-                    slash_item(SlashKind::Bullet),
-                    slash_item(SlashKind::Ordered),
-                    slash_item(SlashKind::Task),
-                    MenuEntry::separator(),
-                    slash_item(SlashKind::Toc),
-                    slash_item(SlashKind::Emoji),
-                    slash_item(SlashKind::Whiteboard),
-                    slash_item(SlashKind::HtmlBlock),
-                ],
-            )
-            .icon("icons/plus.svg", None),
-            MenuEntry::separator(),
-            MenuEntry::item(locale.text("ctx_locate_in_source"), move |this, window, cx| {
-                if let Some((addr, disp_off, rel_y)) = clicked_source_target {
-                    this.locate_in_source(addr, disp_off, rel_y, window, cx);
-                } else {
-                    this.set_mode(
-                        crate::workspace::types::EditorViewMode::SourceCode,
-                        window,
-                        cx,
-                    );
-                }
-            })
-            .icon("icons/code-xml.svg", None),
-            MenuEntry::item(locale.text("ctx_duplicate_block"), |this, window, cx| {
-                let idx = this.current_block_index();
-                if let Some(n) = this.doc.duplicate_block(idx) {
-                    this.place_caret(LeafAddr::Block(n), Caret::new(0), false);
-                    window.focus(&this.focus_handle, cx);
-                }
-            })
-            .icon("icons/copy-plus.svg", None),
-            MenuEntry::item(locale.text("ctx_delete_block"), |this, window, cx| {
-                let idx = this.current_block_index();
-                let n = this.doc.delete_block(idx);
-                this.place_caret(LeafAddr::Block(n), Caret::new(0), false);
-                window.focus(&this.focus_handle, cx);
-            })
-            .icon("icons/trash.svg", None)
-            .danger(),
-        ]);
-        entries
     }
 }

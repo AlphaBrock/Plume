@@ -1072,6 +1072,21 @@ impl RichDoc {
         }
     }
 
+    /// 转成引用块；提示块也转成普通引用（[`Self::toggle_blockquote`] 会把它变回正文）。
+    pub fn convert_to_blockquote(&mut self, index: usize) {
+        let Some(block) = self.blocks.get(index) else {
+            return;
+        };
+        let Some(content) = block.rich_text().cloned() else {
+            return;
+        };
+        let id = block.id();
+        self.push_undo();
+        self.detach_children_of_former_item(index);
+        self.blocks[index] = RichBlock::Blockquote { id, content };
+        self.dirty = true;
+    }
+
     pub fn toggle_blockquote(&mut self, index: usize) {
         let Some(block) = self.blocks.get(index).cloned() else {
             return;

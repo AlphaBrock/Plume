@@ -1360,6 +1360,11 @@ impl RichDoc {
         self.undo_stack.len()
     }
 
+    /// 把撤销栈到了 `depth` 层之后的几步并成一步（一个菜单动作里先后改了几次文档时用）。
+    pub fn merge_undo_since(&mut self, depth: usize) {
+        self.undo_stack.truncate(depth + 1);
+    }
+
     /// 测试用：返回最后两个撤销快照共享同一 `Arc<RichBlock>` 指针的块数。
     #[cfg(test)]
     pub(crate) fn undo_shared_block_count(&self) -> usize {

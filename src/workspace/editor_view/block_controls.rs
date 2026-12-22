@@ -311,6 +311,8 @@ impl MarkdownWorkspace {
                             .flex_col()
                             .overflow_hidden()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            // 输入框有自己的右键菜单，不再冒泡到编辑区弹第二个
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                             .child(
                                 div().p(px(8.)).text_size(px(14.)).line_height(px(20.)).child(
                                     div()

@@ -34,6 +34,7 @@ impl MarkdownWorkspace {
         if self.mode != EditorViewMode::Wysiwyg
             || self.centered_overlay_open()
             || window.has_active_dialog(cx)
+            || self.editor_menu_open()
             || self.overlay.slash_menu.is_some()
             || self.image_viewer.is_some()
             || self.whiteboard_editor.is_some()
@@ -294,7 +295,7 @@ impl MarkdownWorkspace {
             .child(locale.text("table_insert"))
             .child(Icon::default().path("icons/chevron-down.svg").size(px(12.)).text_color(pal.text_dimmed))
             .on_click(cx.listener(move |this, _, _, cx| {
-                let entries = this.table_insert_menu(cur_idx, cx);
+                let entries = this.table_insert_menu(cx);
                 this.toggle_trigger_menu(insert_key, Anchor::TopLeft, entries, cx);
             }));
         let copy_btn = tool_icon_btn(
@@ -374,6 +375,7 @@ impl MarkdownWorkspace {
                 || self.dragging
                 || self.centered_overlay_open()
                 || window.has_active_dialog(cx)
+                || self.editor_menu_open()
                 || self.overlay.slash_menu.is_some()
                 || self.selected_image.is_some()
                 || self.image_viewer.is_some()
@@ -541,6 +543,7 @@ impl MarkdownWorkspace {
         if self.mode != EditorViewMode::Wysiwyg
             || self.centered_overlay_open()
             || window.has_active_dialog(cx)
+            || self.editor_menu_open()
             || self.overlay.slash_menu.is_some()
             || self.image_viewer.is_some()
             || self.whiteboard_editor.is_some()
