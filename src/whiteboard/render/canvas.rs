@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use tiny_skia::{
     FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, StrokeDash,
@@ -36,6 +37,12 @@ use crate::whiteboard::render::rough::{self, Op};
 
 /// 字形位图的最大字号。放得再大就拉伸位图，避免占用过多内存
 const MAX_TEXT_RASTER: f32 = 256.;
+/// 缩放途中每一帧最多花多久画新的字，超过了就先用手头的
+const HURRY_TEXT_TIME: Duration = Duration::from_millis(8);
+/// 手头的字比要画的大或者小这么多倍以内，缩放途中直接拉伸
+const HURRY_STRETCH: f32 = 2.;
+/// 缩放途中来不及画的字先画成一条淡色，占住位置
+const TEXT_BAR_ALPHA: f32 = 0.2;
 const MB: usize = 1024 * 1024;
 /// 位图缓存平时最多占多少内存；这一帧正在用的可以超过，但不超过后面那个数
 const TEXT_CACHE_BYTES: (usize, usize) = (32 * MB, 128 * MB);
@@ -245,15 +252,24 @@ impl View {
     }
 
     /// 位图范围对应的画布区域，用来跳过看不见的元素。
-    fn visible(&self, target: &Pixmap) -> Rect {
+    fn visible(&self, width: u32, height: u32) -> Rect {
         let factor = self.factor();
         Rect {
             x: -self.camera.scroll.x,
             y: -self.camera.scroll.y,
-            w: target.width() as f32 / factor,
-            h: target.height() as f32 / factor,
+            w: width as f32 / factor,
+            h: height as f32 / factor,
         }
     }
+}
+
+fn on_screen(element: &Element, visible: Rect) -> bool {
+    footprint(element).expanded(element.style.stroke_width * 4.).intersects(visible)
+}
+
+/// 画布上这么大的字按多大的字号生成位图。
+fn raster_size(font_size: f32, view: &View) -> i32 {
+    (font_size * view.factor()).round().clamp(1., MAX_TEXT_RASTER) as i32
 }
 
 fn round_stroke(width: f32) -> Stroke {
@@ -264,6 +280,9 @@ fn round_stroke(width: f32) -> Stroke {
         ..Default::default()
     }
 }
+
+/// 键是内容、字号、字体、颜色。
+type TextKey = (String, i32, Font, Color);
 
 /// 键是图片 id、位图宽高、是否深色、是否 BGRA。
 type PictureCacheKey = (String, u32, u32, bool, bool);
@@ -371,11 +390,15 @@ fn halved(pixmap: &Pixmap, shown: u32) -> Option<Pixmap> {
 pub struct Renderer {
     shapes: HashMap<String, (u64, Rc<Vec<Op>>)>,
     layouts: HashMap<String, (u64, Rc<TextLayout>)>,
-    texts: PixmapCache<(String, i32, Font, Color)>,
+    texts: PixmapCache<TextKey>,
+    /// 每段字最近一次画的字号，缩放途中靠它找手头已有的那份
+    text_sizes: HashMap<(String, Font, Color), i32>,
+    /// 这一帧画新的字已经花了多久
+    text_time: Duration,
     pictures: PixmapCache<PictureCacheKey>,
-    /// 正在缩放：矢量图先拉伸手头已有的位图，停下来再按新大小画清楚
+    /// 正在缩放：矢量图和字先拉伸手头已有的位图，停下来再按新大小画清楚
     pub hurry: bool,
-    /// 这一帧有矢量图是拉伸的
+    /// 这一帧有矢量图或者字是拉伸的
     pub stretched: bool,
 }
 
@@ -385,6 +408,8 @@ impl Default for Renderer {
             shapes: HashMap::new(),
             layouts: HashMap::new(),
             texts: PixmapCache::new(TEXT_CACHE_BYTES),
+            text_sizes: HashMap::new(),
+            text_time: Duration::ZERO,
             pictures: PixmapCache::new(PICTURE_CACHE_BYTES),
             hurry: false,
             stretched: false,
@@ -399,6 +424,7 @@ impl Renderer {
         self.pictures.frame += 1;
         self.hurry = hurry;
         self.stretched = false;
+        self.text_time = Duration::ZERO;
     }
 
     fn shape(&mut self, element: &Element) -> Rc<Vec<Op>> {
@@ -512,14 +538,83 @@ impl Renderer {
         if let Some(Some(pixmap)) = self.texts.get(&key, 0) {
             return pixmap;
         }
+        let started = Instant::now();
         let pixmap = Rc::new(tint(&platform::render_text(text, size, font), color));
         self.texts.insert(key, Some(pixmap.clone()), 0);
+        self.text_sizes.insert((text.to_string(), font, color), size);
+        // 位图早被清掉的字不用再记着字号
+        if self.text_sizes.len() > self.texts.entries.len() * 2 + SHAPE_CACHE_SLACK {
+            let texts = &self.texts.entries;
+            self.text_sizes.retain(|(text, font, color), size| texts.contains_key(&(text.clone(), *size, *font, *color)));
+        }
+        self.text_time += started.elapsed();
         pixmap
+    }
+
+    /// 缩放途中用的字：大小合适的现成就用，差得不多的拿来拉伸，其余的在时间用完之前画新的。
+    /// 返回位图和它的字号，时间用完了手头又没有时返回 None。
+    fn hurried_text(&mut self, text: &str, size: i32, font: Font, color: Color) -> Option<(Rc<Pixmap>, i32)> {
+        if let Some(Some(pixmap)) = self.texts.get(&(text.to_string(), size, font, color), 0) {
+            return Some((pixmap, size));
+        }
+        let late = self.text_time >= HURRY_TEXT_TIME;
+        let known = self.text_sizes.get(&(text.to_string(), font, color)).copied().filter(|known| {
+            let ratio = size as f32 / *known as f32;
+            late || (1. / HURRY_STRETCH..=HURRY_STRETCH).contains(&ratio)
+        });
+        if let Some(known) = known
+            && let Some(Some(pixmap)) = self.texts.get(&(text.to_string(), known, font, color), 0)
+        {
+            self.stretched = true;
+            return Some((pixmap, known));
+        }
+        if late {
+            self.stretched = true;
+            return None;
+        }
+        Some((self.text(text, size, font, color), size))
+    }
+
+    /// 缩放停下来以后，趁画清楚之前把看得见的字按现在的大小分几次备好，免得一下子卡住。
+    /// 从第 `from` 个元素开始，最多花 `limit`；没备完时返回下次从哪个开始。
+    pub fn prepare_texts(
+        &mut self,
+        elements: &[Element],
+        from: usize,
+        view: &View,
+        (width, height): (u32, u32),
+        limit: Duration,
+    ) -> Option<usize> {
+        let started = Instant::now();
+        let visible = view.visible(width, height);
+        for (index, element) in elements.iter().enumerate().skip(from) {
+            // 每次至少备好一个，不会原地打转
+            if index > from && started.elapsed() >= limit {
+                return Some(index);
+            }
+            if !on_screen(element, visible) || matches!(element.kind, Kind::Image | Kind::Comment) {
+                continue;
+            }
+            if !element.text.is_empty() {
+                let layout = self.layout(element);
+                for line in &layout.lines {
+                    let content = element.text[line.range.clone()].trim_end();
+                    if !content.is_empty() {
+                        self.text(content, raster_size(layout.font_size, view), layout.font, view.color(layout.color));
+                    }
+                }
+            }
+            if element.kind == Kind::Sticky && layout::date_origin(element, measure).is_some() {
+                let color = view.color(element.style.stroke);
+                self.text(element.date.trim_end(), raster_size(layout::DATE_SIZE, view), element.style.font, color);
+            }
+        }
+        None
     }
 
     /// fade 小于 1 时元素变淡，橡皮擦划过还没松手的元素这样显示。
     pub fn draw(&mut self, target: &mut Pixmap, element: &Element, view: &View, fade: f32) {
-        if !footprint(element).expanded(element.style.stroke_width * 4.).intersects(view.visible(target)) {
+        if !on_screen(element, view.visible(target.width(), target.height())) {
             return;
         }
         let alpha = element.style.opacity as f32 / 100. * fade;
@@ -579,10 +674,21 @@ impl Renderer {
         }
         let factor = view.factor();
         let wanted = font_size * factor;
-        let size = wanted.round().clamp(1., MAX_TEXT_RASTER);
-        let stretch = wanted / size;
+        let size = raster_size(font_size, view);
+        let shown = if self.hurry {
+            self.hurried_text(content, size, font, view.color(color))
+        } else {
+            Some((self.text(content, size, font, view.color(color)), size))
+        };
+        let Some((pixmap, size)) = shown else {
+            let (width, height) = measure(content, font_size, font);
+            if let Some(bar) = tiny_skia::Rect::from_xywh(origin.x, origin.y + height * 0.3, width, height * 0.4) {
+                target.fill_rect(bar, &view.paint(color, alpha * TEXT_BAR_ALPHA), transform, mask);
+            }
+            return;
+        };
+        let stretch = wanted / size as f32;
         let exact = element.angle == 0. && (stretch - 1.).abs() < 0.02;
-        let pixmap = self.text(content, size as i32, font, view.color(color));
         let (transform, quality) = if exact {
             // 没有旋转和拉伸时对齐到整数像素，字不会发虚
             let origin = view.device(vec2(element.x, element.y) + origin);
@@ -1371,6 +1477,63 @@ mod tests {
         let before = renderer.layout(&line).lines[0].origin;
         line.points = vec![vec2(0., 0.), vec2(0., 80.), vec2(100., 80.), vec2(100., 100.)];
         assert_ne!(renderer.layout(&line).lines[0].origin.y, before.y);
+    }
+
+    #[test]
+    fn zooming_stretches_text_until_the_sharp_one_is_prepared() {
+        let labelled = |id: usize| {
+            let mut element = clean(Kind::Rectangle, 10. + id as f32 * 30., 10., 28., 40.);
+            (element.id, element.text) = (format!("e{id}"), format!("字{id}"));
+            element
+        };
+        let elements: Vec<Element> = (0..3).map(labelled).collect();
+        let draw = |renderer: &mut Renderer, view: &View, hurry: bool| {
+            let mut target = canvas(view);
+            renderer.begin_frame(hurry);
+            for element in &elements {
+                renderer.draw(&mut target, element, view, 1.);
+            }
+            target
+        };
+        let near = View { camera: Camera { zoom: 0.8, ..LIGHT.camera }, ..LIGHT };
+        let mut renderer = Renderer::default();
+        draw(&mut renderer, &LIGHT, false);
+        let drawn = renderer.texts.entries.len();
+        // 缩放途中拿原来的字拉伸，不画新的
+        draw(&mut renderer, &near, true);
+        assert!(renderer.stretched);
+        assert_eq!(renderer.texts.entries.len(), drawn);
+
+        // 一次备一个也能备完，备好以后画出来和直接画一样，也不再画新的字
+        let size = (canvas(&near).width(), canvas(&near).height());
+        let (mut next, mut rounds) = (Some(0), 0);
+        while let Some(from) = next {
+            next = renderer.prepare_texts(&elements, from, &near, size, Duration::ZERO);
+            rounds += 1;
+        }
+        assert_eq!(rounds, elements.len());
+        let prepared = renderer.texts.entries.len();
+        let sharp = draw(&mut renderer, &near, false);
+        assert!(!renderer.stretched);
+        assert_eq!(renderer.texts.entries.len(), prepared);
+        assert_eq!(sharp.data(), draw(&mut Renderer::default(), &near, false).data());
+    }
+
+    #[test]
+    fn text_that_does_not_fit_in_the_time_of_a_frame_is_held_by_a_bar() {
+        let mut element = clean(Kind::Text, 10., 10., 60., 30.);
+        element.text = "占位".into();
+        let mut renderer = Renderer::default();
+        let mut target = canvas(&LIGHT);
+        renderer.begin_frame(true);
+        renderer.text_time = HURRY_TEXT_TIME;
+        renderer.draw(&mut target, &element, &LIGHT, 1.);
+        assert!(renderer.stretched && renderer.texts.entries.is_empty());
+        assert_ne!(target.data(), canvas(&LIGHT).data());
+        // 下一帧时间够了就画真的
+        renderer.begin_frame(true);
+        renderer.draw(&mut target, &element, &LIGHT, 1.);
+        assert!(!renderer.stretched && renderer.texts.entries.len() == 1);
     }
 
     #[test]

@@ -73,8 +73,11 @@ const WHEEL_ZOOM: f32 = 1.1;
 const BUTTON_ZOOM: f32 = 1.25;
 const NUDGE: f32 = 1.;
 const NUDGE_FAST: f32 = 10.;
-/// 缩放停下来多久后把矢量图重画清楚
+/// 缩放停下来多久后把矢量图和字重画清楚
 const SHARPEN_DELAY: Duration = Duration::from_millis(120);
+/// 重画之前分几次备好清楚的字：每次最多花多久，两次之间让出多久
+const SHARPEN_SLICE: Duration = Duration::from_millis(6);
+const SHARPEN_PAUSE: Duration = Duration::from_millis(4);
 const NOTICE_TIME: Duration = Duration::from_secs(3);
 
 /// 选了填充方式但还没有背景色时用的颜色，否则点了看不出变化
@@ -200,8 +203,10 @@ pub struct WhiteboardSession {
     hover: Hover,
     /// 底图层（静态非活动元素），仅当底图元素或镜头变化时重画并上传 GPU
     base_layer: Option<(u64, Arc<RenderImage>)>,
-    /// 底图里有矢量图是缩放途中拉伸的，停下来要重画清楚
+    /// 底图里有矢量图或者字是缩放途中拉伸的，停下来要重画清楚
     base_stretched: bool,
+    /// 清楚的字备好了，下一帧可以重画
+    sharp_ready: bool,
     last_zoom: Option<f32>,
     sharpen: Option<Task<()>>,
     /// 活动/浮层（拖拽元素、选框、手柄、套索、吸附、查找高亮、文字选区/光标、激光笔），仅覆盖紧贴脏矩形
@@ -362,6 +367,7 @@ impl WhiteboardSession {
             hover: Hover::Nothing,
             base_layer: None,
             base_stretched: false,
+            sharp_ready: false,
             last_zoom: None,
             sharpen: None,
             overlay_layer: None,
@@ -737,6 +743,31 @@ impl WhiteboardSession {
 
     // ---- 双层合成绘制（底图层 + 脏矩形活动层） ----
 
+    /// 等缩放停稳，一小段一小段地备好清楚的字，再重画。
+    fn sharpen_later(scale: f32, dark: bool, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SHARPEN_DELAY).await;
+            let mut next = Some(0);
+            while let Some(from) = next {
+                let Ok(rest) = this.update(cx, |this, _| {
+                    let view = View { camera: this.editor.camera, scale, dark, bgra: true };
+                    let area = ((this.size.x * scale).round() as u32, (this.size.y * scale).round() as u32);
+                    this.renderer.prepare_texts(&this.editor.elements, from, &view, area, SHARPEN_SLICE)
+                }) else {
+                    return;
+                };
+                next = rest;
+                if next.is_some() {
+                    cx.background_executor().timer(SHARPEN_PAUSE).await;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.sharp_ready = true;
+                cx.notify();
+            });
+        })
+    }
+
     fn frame(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -775,7 +806,12 @@ impl WhiteboardSession {
         let font_epoch = platform::hand_font_epoch();
         let active = editor.active();
         let zooming = self.last_zoom.replace(view.camera.zoom).is_some_and(|zoom| zoom != view.camera.zoom);
-        self.renderer.begin_frame(zooming);
+        if zooming {
+            self.sharp_ready = false;
+        }
+        // 停下来到备好清楚的字之前也先用拉伸的，不然鼠标一动就会提前重画全部的字
+        let hurry = zooming || (self.base_stretched && !self.sharp_ready);
+        self.renderer.begin_frame(hurry);
 
         // 1. 底图层：仅包含非活动元素，拖动/选框/光标闪烁/激光笔均不触发底图重绘与上传
         let mut base_hasher = DefaultHasher::new();
@@ -790,7 +826,7 @@ impl WhiteboardSession {
 
         let base_image = if let Some((cached, img)) = &self.base_layer
             && *cached == base_key
-            && (zooming || !self.base_stretched)
+            && (hurry || !self.base_stretched)
         {
             img.clone()
         } else {
@@ -808,6 +844,12 @@ impl WhiteboardSession {
             }
             img
         };
+        if !self.base_stretched || zooming {
+            // 不缺清楚的字了，或者又开始缩放，之前备的不算
+            self.sharpen = None;
+        }
+        // 活动层只有正在改的几个元素，直接画清楚；导出预览也用同一个 renderer
+        self.renderer.hurry = false;
 
         // 2. 活动层：收集本帧需叠加绘制的动态内容并计算紧贴脏矩形
         let has_active = !active.is_empty();
@@ -1209,12 +1251,9 @@ impl Render for WhiteboardSession {
                 entity_pre.update(cx, |this, cx| {
                     let layers = this.frame(bounds, scale, dark, accent, canvas_bg);
                     // 缩放停下来一会儿后再画一遍清楚的；还在缩放时这个计时每帧重新开始
-                    this.sharpen = this.base_stretched.then(|| {
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor().timer(SHARPEN_DELAY).await;
-                            let _ = this.update(cx, |_, cx| cx.notify());
-                        })
-                    });
+                    if this.base_stretched && this.sharpen.is_none() {
+                        this.sharpen = Some(Self::sharpen_later(scale, dark, cx));
+                    }
                     layers
                 })
             },
