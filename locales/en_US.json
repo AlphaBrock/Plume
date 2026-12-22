@@ -687,6 +687,7 @@
   "wb_copy_image": "Copy Image",
   "wb_upload_picgo": "Upload via PicGo (.excalidraw.svg)",
   "wb_uploading_picgo": "Uploading whiteboard via PicGo…",
+  "wb_file_save_fallback": "Could not write the image file; the board was saved into the document instead: {reason}",
   "wb_upload_fallback": "PicGo upload failed; saved inline so nothing was lost: {reason}",
   "wb_upload_superseded": "Whiteboard uploaded, but it was edited, removed or its tab closed meanwhile; kept the inline version",
   "wb_uploaded_notice": "Whiteboard uploaded via PicGo and linked",

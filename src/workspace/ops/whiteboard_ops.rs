@@ -5,7 +5,8 @@
 //!   未开启 → 内联 JSON）。先写内联保证文档立即变脏，关窗/关标签/磁盘重载的未保存保护全部生效，上传途中退出也不丢画作；
 //! - 解析失败拒绝覆盖原块；目标块被删除时兜底插到该文档末尾并提示，绝不静默丢弃。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::button::Button;
@@ -37,6 +38,53 @@ fn scratch_board_path() -> Option<PathBuf> {
     crate::storage::data_dir().map(|dir| dir.join("whiteboard").join("scratch.excalidraw"))
 }
 
+/// 白板草稿编辑期间的自动保存。正常关闭时删掉；下次打开时它还在，说明上次没能正常关闭
+struct ScratchAutosave {
+    path: PathBuf,
+    /// 收尾之后还没写完的那次自动保存不能再落盘
+    epoch: Mutex<u64>,
+}
+
+impl ScratchAutosave {
+    fn new(board: &Path) -> Self {
+        Self { path: board.with_extension("autosave.excalidraw"), epoch: Mutex::new(0) }
+    }
+
+    fn global() -> Option<&'static Self> {
+        static SLOT: OnceLock<Option<ScratchAutosave>> = OnceLock::new();
+        SLOT.get_or_init(|| scratch_board_path().as_deref().map(Self::new)).as_ref()
+    }
+
+    fn epoch(&self) -> u64 {
+        *self.epoch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self, epoch: u64, json: &str) -> std::io::Result<()> {
+        let current = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        if *current != epoch {
+            return Ok(());
+        }
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        crate::storage::fileio::write_atomic(&self.path, json.as_bytes())
+    }
+
+    fn clear(&self) {
+        let mut current = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        *current += 1;
+        let _ = std::fs::remove_file(&self.path);
+    }
+
+    /// 上次没正常关闭时留下的内容读得出来就转正成草稿
+    fn promote(&self, board: &Path) {
+        let _guard = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        if std::fs::read_to_string(&self.path).is_ok_and(|text| file::load(text.trim()).is_some()) {
+            let _ = std::fs::rename(&self.path, board);
+        }
+    }
+}
+
 type WhiteboardDoneHandler =
     Box<dyn FnOnce(&mut MarkdownWorkspace, SessionOutcome, &mut Window, &mut Context<MarkdownWorkspace>)>;
 
@@ -55,6 +103,10 @@ pub(in crate::workspace) struct ActiveWhiteboard {
     from_loading: bool,
     /// 这块白板从哪儿打开的：从白板跳去设置下载手写体后，凭它回到同一块白板
     origin: WhiteboardReturn,
+    /// 画完要写回文档的哪里；崩溃恢复按同样的方式把画作放进恢复数据
+    target: Option<WhiteboardTarget>,
+    /// 恢复数据里已经有这块白板没写回的内容
+    recovery_written: bool,
 }
 
 /// 从设置中心「返回白板」要回到哪里。
@@ -292,6 +344,7 @@ impl MarkdownWorkspace {
             new_after: Some(after_block_id),
         };
         self.close_transient_overlays();
+        let recover = target.clone();
         self.open_whiteboard_session_with(
             Vec::new(),
             SceneExtras::default(),
@@ -314,6 +367,7 @@ impl MarkdownWorkspace {
                 }
             },
         );
+        self.set_whiteboard_target(recover);
     }
 
     /// 白板草稿：不属于任何文档的独立白板，单独画图、记临时草稿用。主页和文档页都能打开（顶栏按钮、命令面板），
@@ -323,6 +377,9 @@ impl MarkdownWorkspace {
             return;
         }
         let path = scratch_board_path();
+        if let (Some(autosave), Some(path)) = (ScratchAutosave::global(), path.as_deref()) {
+            autosave.promote(path);
+        }
         let saved = path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
         let (elements, extras) = match saved.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             None => (Vec::new(), SceneExtras::default()),
@@ -339,6 +396,9 @@ impl MarkdownWorkspace {
         let origin = WhiteboardReturn::Scratch { from_home: self.show_home };
         self.open_whiteboard_session_with(elements, extras, origin, window, cx, move |_, outcome, window, cx| {
             let (Some(elements), Some(path)) = (outcome.saved_elements, path) else {
+                if let Some(autosave) = ScratchAutosave::global() {
+                    autosave.clear();
+                }
                 return;
             };
             let json = file::save_with_extras(&elements, &outcome.extras, measure);
@@ -346,9 +406,17 @@ impl MarkdownWorkspace {
                 .parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
                 .and_then(|()| crate::storage::fileio::write_atomic(&path, json.as_bytes()));
-            if let Err(err) = written {
-                let msg = format!("{}: {err}", Self::locale(cx).text("wb_scratch_save_failed"));
-                window.push_notification(Notification::error(msg), cx);
+            match written {
+                Ok(()) => {
+                    if let Some(autosave) = ScratchAutosave::global() {
+                        autosave.clear();
+                    }
+                }
+                // 自动保存的那份留着，下次打开还能找回来
+                Err(err) => {
+                    let msg = format!("{}: {err}", Self::locale(cx).text("wb_scratch_save_failed"));
+                    window.push_notification(Notification::error(msg), cx);
+                }
             }
         });
     }
@@ -391,6 +459,7 @@ impl MarkdownWorkspace {
             new_after: None,
         };
         self.close_transient_overlays();
+        let recover = target.clone();
         self.open_whiteboard_session_with(
             elements,
             extras,
@@ -409,6 +478,7 @@ impl MarkdownWorkspace {
                 }
             },
         );
+        self.set_whiteboard_target(recover);
     }
 
     /// 打开含内嵌白板数据的 SVG 图片（本地相对路径或 PicGo 远程 URL）进行二次无损编辑。
@@ -499,6 +569,7 @@ impl MarkdownWorkspace {
                             blocks: vec![block_id],
                             new_after: None,
                         };
+                        let recover = target.clone();
                         this.open_whiteboard_session_internal(
                             loaded.elements,
                             loaded.extras,
@@ -512,6 +583,7 @@ impl MarkdownWorkspace {
                                 };
                                 if let Some(path) = local_target {
                                     this.save_local_excalidraw_svg(
+                                        target,
                                         path,
                                         uri_for_save,
                                         elements,
@@ -545,6 +617,7 @@ impl MarkdownWorkspace {
                                 }
                             },
                         );
+                        this.set_whiteboard_target(recover);
                     }
                     Err(err) => {
                         this.cancel_whiteboard_loading(cx);
@@ -683,7 +756,7 @@ impl MarkdownWorkspace {
         let Some(mut active) = self.whiteboard_editor.take() else {
             return;
         };
-        let outcome = active.session.update(cx, |s, _| s.take_outcome());
+        let outcome = active.session.update(cx, |s, cx| s.take_outcome(cx));
         wb_platform::set_whiteboard_active(false);
         // 数据已经同步取出：画面留下来淡出（回到首页/设置时看不见，直接销毁）
         let shown = active.open.value();
@@ -706,7 +779,13 @@ impl MarkdownWorkspace {
         if let (Some(on_done), Some(outcome)) = (active.on_done.take(), outcome) {
             let open_settings = outcome.open_font_settings;
             self.whiteboard_last_write = None;
+            let changed = outcome.saved_elements.is_some();
             on_done(self, outcome, window, cx);
+            // 放弃了修改：恢复数据里的画作也不要了。文档有别的未保存修改时下个周期会用正文盖掉它；
+            // 改过的画作写进本地图片文件时，等写成了再删（见 `save_local_excalidraw_svg`）
+            if active.recovery_written && !changed && !self.doc.dirty {
+                self.discard_recovery();
+            }
             if open_settings {
                 // 记下回来的路：刚写回的块排在最前（新建的白板写回后才有块 ID）
                 let mut origin = active.origin;
@@ -875,8 +954,81 @@ impl MarkdownWorkspace {
             started: reduce,
             from_loading,
             origin,
+            target: None,
+            recovery_written: false,
         });
         cx.notify();
+    }
+
+    fn set_whiteboard_target(&mut self, target: WhiteboardTarget) {
+        if let Some(active) = &mut self.whiteboard_editor {
+            active.target = Some(target);
+        }
+    }
+
+    /// 画作已经写进图片文件：文档本身没有未保存的修改时，恢复数据里那份就不需要了
+    fn drop_clean_tab_recovery(&mut self, tab_id: u64) {
+        let Some(ix) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        if self.tab_doc(ix).dirty {
+            return;
+        }
+        if ix == self.active_tab {
+            // 又打开了白板接着画：恢复数据现在归它管
+            if !self.whiteboard_editor.as_ref().is_some_and(|a| a.recovery_written) {
+                self.discard_recovery();
+            }
+        } else if let Some(path) = self.tab_doc(ix).file_path.as_deref() {
+            crate::storage::clear_recovery_for(Some(&path.to_string_lossy()));
+            self.tabs[ix].forget_recovery();
+        }
+    }
+
+    /// 白板画到一半也写进恢复数据：文档里的白板按写回时的样子放进正文，白板草稿单独存一份。
+    /// 返回当前标签的恢复数据是不是归这块白板管（是的话不能再用不含画作的正文盖掉）
+    pub(in crate::workspace) fn autosave_whiteboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(active) = &self.whiteboard_editor else {
+            return false;
+        };
+        let scratch = matches!(active.origin, WhiteboardReturn::Scratch { .. });
+        let session = active.session.clone();
+        let target = active.target.clone().filter(|t| t.tab_id() == self.active_tab_id());
+        if !scratch && target.is_none() {
+            return false;
+        }
+        let Some((elements, extras)) = session.update(cx, |s, _| s.autosave_snapshot()) else {
+            return self.whiteboard_editor.as_ref().is_some_and(|a| a.recovery_written);
+        };
+        let Some(target) = target else {
+            if let Some(autosave) = ScratchAutosave::global() {
+                let epoch = autosave.epoch();
+                cx.background_spawn(async move {
+                    let json = file::save_with_extras(&elements, &extras, measure);
+                    let _ = autosave.write(epoch, &json);
+                })
+                .detach();
+            }
+            return false;
+        };
+        self.sync_source_into_doc(cx);
+        let mut doc = self.doc.copy_without_history();
+        let mut data = self.recovery_data_with(String::new());
+        let epoch = crate::storage::reserve_recovery_write(data.storage_key());
+        // 白板关掉以后，正文要重新写一次恢复数据
+        self.last_recovery_hash = None;
+        self.last_recovery_rev = None;
+        if let Some(active) = &mut self.whiteboard_editor {
+            active.recovery_written = true;
+        }
+        cx.background_spawn(async move {
+            let json = file::save_compact_with_extras(&elements, &extras, measure);
+            apply_write_to_doc(&mut doc, &target, WhiteboardWrite::InlineJson(json));
+            data.content = doc.to_markdown();
+            let _ = crate::storage::save_recovery_reserved(&data, epoch);
+        })
+        .detach();
+        true
     }
 
     fn drop_leaving_whiteboard(&mut self, window: &mut Window) {
@@ -1267,6 +1419,7 @@ impl MarkdownWorkspace {
 
     fn save_local_excalidraw_svg(
         &mut self,
+        target: WhiteboardTarget,
         path: PathBuf,
         uri: String,
         elements: Vec<Element>,
@@ -1275,15 +1428,18 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         cx.spawn_in(window, async move |this, cx| {
-            let res: Result<(), WbError> = cx
+            let (res, inline): (Result<(), WbError>, _) = cx
                 .background_spawn(async move {
                     let outline = wb_platform::is_hand_font_installed();
-                    let svg_str = svg_embed::export_excalidraw_svg_with_extras(
+                    let res = svg_embed::export_excalidraw_svg_with_extras(
                         &elements, &extras, measure, true, outline,
                     )
-                    .ok_or(WbError::EmptyCanvas)?;
-                    std::fs::write(&path, svg_str)?;
-                    Ok(())
+                    .ok_or(WbError::EmptyCanvas)
+                    .and_then(|svg| Ok(crate::storage::fileio::write_atomic(&path, svg.as_bytes())?));
+                    // 写不进图片文件（只读、被占用、盘满）：画作改存到文档里，不能就这么丢了
+                    let inline = (res.is_err() && !elements.is_empty())
+                        .then(|| file::save_compact_with_extras(&elements, &extras, measure));
+                    (res, inline)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1291,10 +1447,19 @@ impl MarkdownWorkspace {
                 match res {
                     Ok(()) => {
                         image_cache::reload_image(&uri, base_dir.as_deref());
+                        this.drop_clean_tab_recovery(target.tab_id());
                         cx.notify();
                     }
                     Err(err) => {
-                        let msg = err.display(Self::locale(cx));
+                        let locale = Self::locale(cx);
+                        let reason = err.display(locale);
+                        let msg = match inline {
+                            Some(json) => {
+                                this.apply_whiteboard_result(target, WhiteboardWrite::InlineJson(json), window, cx);
+                                locale.format("wb_file_save_fallback", "reason", &reason)
+                            }
+                            None => reason.to_string(),
+                        };
                         window.push_notification(Notification::warning(msg), cx);
                     }
                 }
@@ -1396,6 +1561,32 @@ mod tests {
         assert!(fallback);
         assert_eq!(idx, doc.blocks.len() - 1);
         assert!(matches!(&doc.blocks[idx], RichBlock::CodeBlock { code, .. } if *code == json));
+    }
+
+    #[test]
+    fn scratch_autosave_survives_a_crash_but_not_a_normal_close() {
+        let dir = std::env::temp_dir().join(format!("plume-scratch-autosave-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = dir.join("scratch.excalidraw");
+        let autosave = ScratchAutosave::new(&board);
+        assert_ne!(autosave.path, board);
+        std::fs::write(&board, "old").unwrap();
+        let json = crate::whiteboard::empty_board_json();
+        let epoch = autosave.epoch();
+        autosave.write(epoch, &json).unwrap();
+        // 没有正常关闭：下次打开时转正
+        autosave.promote(&board);
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), json);
+        assert!(!autosave.path.exists());
+        // 正常关闭后，迟到的那次写入不落盘
+        autosave.clear();
+        autosave.write(epoch, &json).unwrap();
+        assert!(!autosave.path.exists());
+        // 写坏的不转正
+        std::fs::write(&autosave.path, "{").unwrap();
+        autosave.promote(&board);
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), json);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

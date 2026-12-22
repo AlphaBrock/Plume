@@ -67,6 +67,8 @@ pub(in crate::workspace) struct DocTab {
     collapsed_code_blocks: HashSet<u64>,
     measured: MeasureCache,
     pub(in crate::workspace) recovery_hash: Option<u64>,
+    /// 恢复数据写到了文档的哪个版本，没变就不用再序列化一遍
+    pub(in crate::workspace) recovery_rev: Option<u64>,
     /// 最近一次作为活动标签被收起/创建时的单调序号，供后台干净标签休眠按 LRU 淘汰。
     last_active_seq: u64,
 }
@@ -91,6 +93,7 @@ impl DocTab {
             collapsed_code_blocks: HashSet::new(),
             measured: MeasureCache::default(),
             recovery_hash: None,
+            recovery_rev: None,
             last_active_seq: next_tab_access_seq(),
         }
     }
@@ -116,12 +119,24 @@ impl DocTab {
             collapsed_code_blocks: HashSet::new(),
             measured: MeasureCache::default(),
             recovery_hash: None,
+            recovery_rev: None,
             last_active_seq: 0,
         }
     }
 
     pub(in crate::workspace) fn is_lazy(&self) -> bool {
         self.pending_path.is_some()
+    }
+
+    /// 后台标签里有还没写进恢复数据的修改
+    pub(in crate::workspace) fn needs_recovery_write(&self) -> bool {
+        !self.is_lazy() && self.doc.dirty && self.recovery_rev != Some(self.doc.revision)
+    }
+
+    /// 恢复数据已删掉或没写成：下次有未保存的修改时重新写
+    pub(in crate::workspace) fn forget_recovery(&mut self) {
+        self.recovery_hash = None;
+        self.recovery_rev = None;
     }
 
     /// 文档被整体换掉后（AI 修改了这个后台标签）挪回光标。`remap` 返回新位置和块是否原样保留：
@@ -373,6 +388,7 @@ impl MarkdownWorkspace {
         tab.collapsed_code_blocks = std::mem::take(&mut self.collapsed_code_blocks);
         tab.measured = measured;
         tab.recovery_hash = self.last_recovery_hash;
+        tab.recovery_rev = None;
         tab.disk_stamp = self.active_disk_stamp;
         tab.last_active_seq = next_tab_access_seq();
     }
@@ -1216,7 +1232,7 @@ impl MarkdownWorkspace {
     }
 
     /// 后台（非当前）且已加载的标签的恢复数据，用内存里的正文。
-    fn stashed_recovery_data(&self, ix: usize) -> RecoveryData {
+    pub(in crate::workspace) fn stashed_recovery_data(&self, ix: usize) -> RecoveryData {
         let tab = &self.tabs[ix];
         let file_path = tab
             .doc
@@ -1272,7 +1288,7 @@ impl MarkdownWorkspace {
             self.last_recovery_hash = None;
             self.last_recovery_rev = None;
         } else {
-            self.tabs[ix].recovery_hash = None;
+            self.tabs[ix].forget_recovery();
         }
     }
 
@@ -1896,6 +1912,22 @@ See ![logo](img/logo.png) here.
         assert_eq!(evicted, 1);
         assert!(!tabs[0].is_lazy(), "tab with pending upload must stay loaded");
         assert!(tabs[1].is_lazy());
+    }
+
+    #[test]
+    fn dirty_background_tab_asks_for_a_recovery_write_once_per_change() {
+        let mut tab = DocTab::new(1, RichDoc::from_markdown("a\n", None), false);
+        assert!(!tab.needs_recovery_write());
+        // 全局替换改了后台标签
+        tab.doc.replace_from_markdown("b\n");
+        tab.doc.dirty = true;
+        assert!(tab.needs_recovery_write());
+        tab.recovery_rev = Some(tab.doc.revision);
+        assert!(!tab.needs_recovery_write());
+        tab.doc.replace_from_markdown("c\n");
+        tab.doc.dirty = true;
+        assert!(tab.needs_recovery_write());
+        assert!(!DocTab::lazy(2, "x.md".into()).needs_recovery_write());
     }
 
     #[test]

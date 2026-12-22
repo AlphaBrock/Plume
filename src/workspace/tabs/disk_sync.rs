@@ -218,6 +218,14 @@ impl MarkdownWorkspace {
                         self.tab_doc(ix).to_markdown()
                     };
                     if current_md == text {
+                        // 正文没变，但编码或换行符可能被别的程序改了：记下来，之后按新的格式保存
+                        let format = reloaded.file_format;
+                        if let Some((_, doc)) = self.tab_doc_mut_by_id(tab_id)
+                            && doc.file_format != format
+                        {
+                            doc.file_format = format;
+                            ui_changed = true;
+                        }
                         continue;
                     }
                     // 和重载前按块比较：没变的块沿用原来的块 ID（排版缓存不失效、页面不跳），变了的块闪一下，
@@ -420,7 +428,7 @@ impl MarkdownWorkspace {
                     }
                 } else {
                     storage::clear_recovery_for(Some(&path.to_string_lossy()));
-                    this.tabs[ix].recovery_hash = None;
+                    this.tabs[ix].forget_recovery();
                     this.tabs[ix].doc = reloaded;
                     this.tabs[ix].measured.blocks.clear();
                     this.tabs[ix].collapsed_code_blocks.clear();

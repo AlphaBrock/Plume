@@ -88,6 +88,11 @@ impl MarkdownWorkspace {
     }
 
     pub(super) fn recovery_data(&self, cx: &App) -> RecoveryData {
+        self.recovery_data_with(self.current_markdown(cx))
+    }
+
+    /// 当前标签的恢复数据，正文用给出的这份
+    pub(super) fn recovery_data_with(&self, content: String) -> RecoveryData {
         let file_path = self.doc_path_key();
         let untitled_id = if file_path.is_none() {
             self.tabs
@@ -99,7 +104,7 @@ impl MarkdownWorkspace {
         RecoveryData {
             file_path,
             untitled_id,
-            content: self.current_markdown(cx),
+            content,
             saved_at: platform::now_string(),
             bom: self.doc.file_format.bom,
             crlf: self.doc.file_format.crlf,
@@ -107,7 +112,54 @@ impl MarkdownWorkspace {
         }
     }
 
+    /// 每 2 秒一次：当前标签、正在画的白板、后台标签里没保存的修改都写进恢复数据
     pub(super) fn autosave_recovery(&mut self, cx: &mut Context<Self>) {
+        if !self.autosave_whiteboard(cx) {
+            self.autosave_active_doc(cx);
+        }
+        self.autosave_background_tabs(cx);
+    }
+
+    /// 后台标签也会有没落盘的修改：全局替换、AI 编辑，或刚改完不到 2 秒就切走了。
+    /// 序列化在界面线程上做，一次最多占用几毫秒，剩下的留到下个周期
+    fn autosave_background_tabs(&mut self, cx: &mut Context<Self>) {
+        const BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+        let started = std::time::Instant::now();
+        for ix in 0..self.tabs.len() {
+            if ix == self.active_tab || !self.tabs[ix].needs_recovery_write() {
+                continue;
+            }
+            let data = self.stashed_recovery_data(ix);
+            let hash = content_hash(&data.content);
+            let tab = &mut self.tabs[ix];
+            tab.recovery_rev = Some(tab.doc.revision);
+            if tab.recovery_hash != Some(hash) {
+                tab.recovery_hash = Some(hash);
+                let tab_id = tab.id;
+                let epoch = storage::reserve_recovery_write(data.storage_key());
+                cx.spawn(async move |this, cx| {
+                    let saved = cx
+                        .background_spawn(async move { storage::save_recovery_reserved(&data, epoch) })
+                        .await;
+                    if saved.is_err() {
+                        let _ = this.update(cx, |this, _| {
+                            if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
+                                && tab.recovery_hash == Some(hash)
+                            {
+                                tab.forget_recovery();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+            if started.elapsed() > BUDGET {
+                break;
+            }
+        }
+    }
+
+    fn autosave_active_doc(&mut self, cx: &mut Context<Self>) {
         if !self.doc.dirty {
             return;
         }

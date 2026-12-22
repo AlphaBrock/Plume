@@ -687,6 +687,7 @@
   "wb_copy_image": "复制图片",
   "wb_upload_picgo": "上传至图床 (.excalidraw.svg)",
   "wb_uploading_picgo": "正在通过 PicGo 上传白板…",
+  "wb_file_save_fallback": "图片文件写不进去，画作已改存到文档里：{reason}",
   "wb_upload_fallback": "PicGo 上传失败，已自动改为内联保存，画作未丢失：{reason}",
   "wb_upload_superseded": "白板已上传，但上传期间原白板被修改、删除或所在标签已关闭，已保留内联版本",
   "wb_uploaded_notice": "白板已上传至图床并更新链接",

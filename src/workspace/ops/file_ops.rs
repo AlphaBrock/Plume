@@ -1,7 +1,6 @@
 //! 异步文件/目录读写、拖拽与粘贴媒体缓存、行内视频覆盖层与文档查找替换。
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -638,7 +637,7 @@ impl MarkdownWorkspace {
                             .or_else(|| tab.untitled_recovery_id.clone());
                         storage::clear_recovery_for(old_key.as_deref());
                         storage::clear_recovery_for(Some(&path.to_string_lossy()));
-                        tab.recovery_hash = None;
+                        tab.forget_recovery();
                         tab.doc.file_path = Some(path.clone());
                         still_dirty = content_hash(&tab.doc.to_markdown()) != saved_hash;
                         tab.doc.dirty = still_dirty;
@@ -745,7 +744,7 @@ impl MarkdownWorkspace {
                             dark,
                             base_dir.as_deref(),
                         );
-                        fs::write(&path, html)
+                        fileio::write_atomic(&path, html.as_bytes())
                     }
                 })
                 .await;
@@ -862,7 +861,7 @@ impl MarkdownWorkspace {
                             &md,
                             base_dir.as_deref(),
                         )?;
-                        fs::write(&path, bytes).map_err(|e| e.to_string())
+                        fileio::write_atomic(&path, &bytes).map_err(|e| e.to_string())
                     }
                 })
                 .await;

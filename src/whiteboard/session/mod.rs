@@ -202,6 +202,8 @@ pub struct WhiteboardSession {
     overlay_layer: Option<(u64, Bounds<Pixels>, Arc<RenderImage>)>,
     extras: SceneExtras,
     initial_save_hash: u64,
+    /// 最近一次交给崩溃恢复的画布内容
+    autosaved: Vec<Element>,
     outcome_taken: bool,
     open_font_settings: bool,
     discarded: bool,
@@ -285,6 +287,7 @@ impl WhiteboardSession {
         // 在 editor.restore() 规范化之后按实际保存字符串算哈希，确保打开不改直接关闭判定为未修改，
         // 且覆盖 frame / start_bind / end_bind / passthrough / appState 全部持久化字段
         let initial_save_hash = save_output_hash(&editor.elements, &extras);
+        let autosaved = editor.elements.clone();
         let locale = cx.global::<Shell>().locale;
         let find_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.text("wb_find_placeholder"))
@@ -338,6 +341,7 @@ impl WhiteboardSession {
             overlay_layer: None,
             extras,
             initial_save_hash,
+            autosaved,
             outcome_taken: false,
             open_font_settings: false,
             discarded: false,
@@ -485,10 +489,21 @@ impl WhiteboardSession {
         self.base_layer.is_some()
     }
 
-    pub fn take_outcome(&mut self) -> Option<SessionOutcome> {
+    /// 供崩溃恢复用：画布从上次取过之后又变了，就给出当前内容。正在输入的文字不打断，落笔后才算
+    pub fn autosave_snapshot(&mut self) -> Option<(Vec<Element>, SceneExtras)> {
+        if self.outcome_taken || self.discarded || self.autosaved == self.editor.elements {
+            return None;
+        }
+        self.autosaved.clone_from(&self.editor.elements);
+        Some((self.autosaved.clone(), self.extras.clone()))
+    }
+
+    pub fn take_outcome(&mut self, cx: &mut Context<Self>) -> Option<SessionOutcome> {
         if self.outcome_taken {
             return None;
         }
+        // 切标签、关窗也走这里：写了一半的评论或回复先发出去
+        self.settle_comments(cx);
         self.outcome_taken = true;
         self.on_request_close = None;
         self.editor.commit_text();

@@ -226,6 +226,15 @@ impl RichDoc {
     }
 
     #[inline]
+    /// 只有当前内容、不带撤销历史的一份拷贝，拿到后台线程改了再序列化用
+    pub fn copy_without_history(&mut self) -> Self {
+        let undo = std::mem::take(&mut self.undo_stack);
+        let redo = std::mem::take(&mut self.redo_stack);
+        let copy = self.clone();
+        (self.undo_stack, self.redo_stack) = (undo, redo);
+        copy
+    }
+
     pub fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
