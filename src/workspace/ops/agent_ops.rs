@@ -162,6 +162,12 @@ pub(in crate::workspace) enum ConfirmAnswer {
 /// 等确认的最长时间：客户端的工具调用超时（Antigravity 默认 3 分钟）要远大于它
 pub(in crate::workspace) const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 
+const UNSAVED_NOTE: &str = "The document has unsaved changes in Plume, so the edit was applied in the editor but not saved. The file on disk still has the old content.";
+
+fn not_saved_note(reason: &dyn std::fmt::Display) -> String {
+    format!("The edit was applied in the editor but was not saved ({reason}); the file on disk does not have it.")
+}
+
 impl ConfirmAnswer {
     pub(in crate::workspace) fn error(&self) -> Option<ToolError> {
         match self {
@@ -712,14 +718,13 @@ impl MarkdownWorkspace {
             self.tabs[ix].remap_cursor(&|leaf| remap_leaf(leaf, &pairs, new_len));
         }
 
-        let saved = !was_dirty && path.as_deref().is_some_and(|p| self.agent_save_tab(ix, p).is_ok());
-        out["saved"] = json!(saved);
-        if !saved {
-            out["note"] = json!(if was_dirty {
-                "The document has unsaved changes in Plume, so the edit was applied in the editor but not saved. The file on disk still has the old content."
-            } else {
-                "The edit was applied in the editor but could not be saved; the file on disk still has the old content."
-            });
+        let failed = match path.as_deref() {
+            Some(p) if !was_dirty => self.agent_save_tab(ix, p).err().map(|e| not_saved_note(&e)),
+            _ => Some(UNSAVED_NOTE.to_string()),
+        };
+        out["saved"] = json!(failed.is_none());
+        if let Some(note) = failed {
+            out["note"] = json!(note);
         }
         // 按文档里的顺序记下改过的块（审阅条按这个顺序逐处跳）
         let ordered: Vec<u64> =
@@ -786,8 +791,17 @@ impl MarkdownWorkspace {
             };
             ed.set_selections(user.into_iter().map(|(r, rev)| (shift(r.start)..shift(r.end), rev)).collect(), cx);
         });
-        let saved = !was_dirty
-            && path.as_deref().is_some_and(|p| fileio::write(p, &new_text, self.doc.file_format).is_ok());
+        let failed = match path.as_deref() {
+            Some(p) if !was_dirty => {
+                if tabs::file_disk_stamp(p) == self.active_disk_stamp {
+                    fileio::write(p, &new_text, self.doc.file_format).err().map(|e| not_saved_note(&e))
+                } else {
+                    Some(not_saved_note(&"the file was changed on disk by another program"))
+                }
+            }
+            _ => Some(UNSAVED_NOTE.to_string()),
+        };
+        let saved = failed.is_none();
         if saved && let Some(p) = path.as_deref() {
             let id = self.tabs[self.active_tab].id;
             self.set_tab_disk_stamp(id, tabs::file_disk_stamp(p));
@@ -805,8 +819,8 @@ impl MarkdownWorkspace {
             });
         }
         out["saved"] = json!(saved);
-        if !saved {
-            out["note"] = json!("The document has unsaved changes in Plume, so the edit was applied in the editor but not saved. The file on disk still has the old content.");
+        if let Some(note) = failed {
+            out["note"] = json!(note);
         }
         self.agent.last_edit = Some(EditTrace {
             tab_id: self.tabs[self.active_tab].id,
@@ -819,17 +833,22 @@ impl MarkdownWorkspace {
         Ok(out)
     }
 
+    /// 磁盘上的文件被别的程序改过时不写，免得把那边的修改盖掉；标签留在未保存状态，由冲突提示交给用户处理。
     /// 写盘并把标签记成已保存（磁盘快照跟着更新，免得 `disk_sync` 把自己的写入当成外部修改）
     pub(in crate::workspace) fn agent_save_tab(&mut self, ix: usize, path: &Path) -> std::io::Result<()> {
+        if tabs::file_disk_stamp(path) != self.tab_disk_stamp(ix) {
+            return Err(std::io::Error::other("the file was changed on disk by another program"));
+        }
         let doc = self.tab_doc(ix);
         fileio::write(path, &doc.to_markdown(), doc.file_format)?;
         let id = self.tabs[ix].id;
         self.set_tab_disk_stamp(id, tabs::file_disk_stamp(path));
         storage::clear_recovery_for(Some(&path.to_string_lossy()));
-        self.tabs[ix].recovery_hash = None;
+        self.tabs[ix].forget_recovery();
         if ix == self.active_tab {
             self.doc.dirty = false;
             self.last_recovery_hash = None;
+            self.last_recovery_rev = None;
         } else {
             self.tabs[ix].doc.dirty = false;
         }
