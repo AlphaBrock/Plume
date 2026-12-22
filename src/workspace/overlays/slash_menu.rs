@@ -459,8 +459,8 @@ impl MarkdownWorkspace {
             let in_grid = slash.selected < SLASH_GRID_INDICES.len();
             let mut grid = v_flex().relative().gap(px(4.)).pb(px(4.));
             if in_grid {
-                let gx = (slash.selected % SLASH_GRID_COLS) as f32 * 42.0;
-                let gy = (slash.selected / SLASH_GRID_COLS) as f32 * 38.0;
+                let gx = (slash.selected % SLASH_GRID_COLS) as f32 * motion::lens_pitch(38.0, 4.0, window);
+                let gy = (slash.selected / SLASH_GRID_COLS) as f32 * motion::lens_pitch(34.0, 4.0, window);
                 let lens_x = motion::spring_px("slash-grid-lens-x", gx, motion::LENS_SPRING, window, cx);
                 let lens_y = motion::spring_px("slash-grid-lens-y", gy, motion::LENS_SPRING, window, cx);
                 grid = grid.child(motion::offset(
@@ -559,7 +559,7 @@ impl MarkdownWorkspace {
                     .min(SLASH_COMMON_INDICES.len() - 1);
                 let lens_y = motion::spring_px(
                     "slash-common-lens-y",
-                    row_ix as f32 * 36.0,
+                    row_ix as f32 * motion::lens_pitch(34.0, 2.0, window),
                     motion::LENS_SPRING,
                     window,
                     cx,
@@ -676,7 +676,7 @@ impl MarkdownWorkspace {
             let sel_ix = slash.selected.min(matches.len() - 1);
             let lens_y = motion::spring_px(
                 "slash-search-lens-y",
-                sel_ix as f32 * 36.0,
+                sel_ix as f32 * motion::lens_pitch(34.0, 2.0, window),
                 motion::LENS_SPRING,
                 window,
                 cx,
@@ -866,7 +866,7 @@ impl MarkdownWorkspace {
         let sel_ix = fence.selected.min(matches.len() - 1);
         let lens_y = motion::spring_px(
             "fence-lens-y",
-            sel_ix as f32 * 34.0,
+            sel_ix as f32 * motion::lens_pitch(32.0, 2.0, window),
             motion::LENS_SPRING,
             window,
             cx,

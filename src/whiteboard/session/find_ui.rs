@@ -3,20 +3,19 @@
 //! 找到的字底下铺一层颜色，当前那个是橙色；跳过去时画面平滑地挪过去，放在窗口正中间。
 //! 查找栏下面列出全部结果，点一条跳过去。
 
-use std::time::{Duration, Instant};
-
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, Context, ElementId, Entity, Focusable, FontWeight,
-    HighlightStyle, MouseButton, ScrollHandle, SharedString, SpringAnimation, SpringConfig,
-    StyledText, Window, div, prelude::*, px, sampled_easing,
+    AnyElement, Context, ElementId, Entity, Focusable, FontWeight, HighlightStyle, ScrollHandle,
+    SharedString, StyledText, Window, div, prelude::*, px,
 };
 
 use crate::ui::i18n::Locale;
+use crate::ui::motion::{self, PopoverDirection, Spring, SpringParams};
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{Kind, Vec2, vec2};
+use crate::whiteboard::interaction::editor::Editor;
 use crate::whiteboard::interaction::find;
 use crate::whiteboard::render::{Camera, measure};
 
@@ -28,45 +27,8 @@ const BAR_HEIGHT: f32 = 40.;
 const PANEL_TOP: f32 = 64.;
 /// 结果列表最高这么高，再多就滚动
 const LIST_MAX_HEIGHT: f32 = 320.;
-/// 画面挪过去用多久
-/// 镜头滑到找到的元素：比面板慢一点，几乎不回弹（镜头晃会晕）
-const GLIDE: SpringConfig = SpringConfig::new(230., 27., 1.);
-const GLIDE_TICK: Duration = Duration::from_millis(8);
-/// 查找栏落下来以后，结果列表再等这么久展开
-const LIST_DELAY: Duration = Duration::from_millis(60);
-/// 依次出现时，相邻两个错开这么久；第这么多个以后不再多等
-const STAGGER: Duration = Duration::from_millis(30);
+/// 依次出现时，第这么多个以后不再多等
 const STAGGER_LIMIT: usize = 12;
-/// 面板关上后还画多久：弹簧退回去的时间
-pub(super) const PANEL_LEAVE: Duration = Duration::from_millis(320);
-/// 落位：查找栏、导出弹窗、评论侧栏（临界阻尼 ζ ≈ 1.0，丝滑落位零反向弹回）
-pub(super) const SETTLE: SpringConfig = SpringConfig::new(420., 41., 1.);
-/// 跟手：让开评论列表（临界阻尼 ζ ≈ 1.0，干脆零回弹）
-pub(super) const SNAPPY: SpringConfig = SpringConfig::new(520., 46., 1.);
-
-/// 先等 delay，再沿弹簧的曲线走到 1，会稍微冲过头一点再回来。
-pub(super) fn rise(config: SpringConfig, delay: Duration) -> Animation {
-    let (settle, easing) = sampled_easing(config, 0.002);
-    let total = delay + settle;
-    let (wait, settle, total_seconds) = (
-        delay.as_secs_f32(),
-        settle.as_secs_f32().max(0.001),
-        total.as_secs_f32(),
-    );
-    Animation::new(total).with_easing(move |t| {
-        let elapsed = t * total_seconds - wait;
-        if elapsed <= 0. {
-            0.
-        } else {
-            easing((elapsed / settle).min(1.))
-        }
-    })
-}
-
-/// 第 index 个依次出现时要等多久。
-pub(super) fn stagger(index: usize) -> Duration {
-    STAGGER * index.min(STAGGER_LIMIT) as u32
-}
 
 #[derive(Default)]
 pub(super) struct Find {
@@ -78,21 +40,15 @@ pub(super) struct Find {
     pub query: String,
     /// 结果列表的滚动位置，换了当前那个时滚到它
     scroll: ScrollHandle,
-    /// 关上的时候。之后一小会儿还画着，往上收起
-    closed: Option<Instant>,
     /// 打开一次加一，结果列表按它重新播一遍依次出现
     opened: usize,
 }
 
-/// 画面正在从 from 挪到 to。
+/// 画面正在从 from 挪到 to，沿全局的弹簧走。
 pub(super) struct Glide {
     from: Camera,
     to: Camera,
-    /// 第一次刷新时才开始计时
-    start: Option<Instant>,
-    time: Duration,
-    /// 时间走到 t（0..1）时画面走到哪
-    ease: Box<dyn Fn(f32) -> f32>,
+    progress: Spring,
 }
 
 /// 结果列表里代表元素类型的图标，和工具栏上的一样。
@@ -113,74 +69,52 @@ fn kind_icon(kind: Kind) -> &'static str {
 }
 
 impl WhiteboardSession {
-    /// 面板关上以后还在退场。
-    pub(super) fn leaving_since(closed: Option<Instant>, cx: &gpui_kit::App) -> bool {
-        !cx.reduce_motion() && closed.is_some_and(|at| at.elapsed() < PANEL_LEAVE)
-    }
-
-    /// 面板（查找栏、评论列表）关上了：过一会儿再刷新一次，让退场画完的面板不再画。
-    pub(super) fn linger(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(PANEL_LEAVE + Duration::from_millis(20))
-                .await;
-            this.update(cx, |_, cx| cx.notify()).ok();
-        })
-        .detach();
-    }
-
     /// 用户自己动了画面（按下、滚动、缩放）：停下正在走的镜头。
     pub(super) fn stop_glide(&mut self) {
         self.glide = None;
     }
 
-    /// 画面平滑地挪到 to。已经在走的接着用同一个定时器，换成新的起点和终点。
-    fn glide_to(&mut self, to: Camera, time: Duration, ease: Box<dyn Fn(f32) -> f32>, cx: &mut Context<Self>) {
+    /// 画面平滑地挪到 to。已经在走的从现在的位置接着走向新的终点。
+    fn glide_to(&mut self, to: Camera, params: SpringParams, cx: &mut Context<Self>) {
         let from = self.editor.camera;
+        self.glide = None;
         if to == from {
             return;
         }
         if cx.reduce_motion() {
             self.editor.camera = to;
+        } else {
+            let mut progress = Spring::new(0., params);
+            progress.animate_to(1.);
+            self.glide = Some(Glide { from, to, progress });
+        }
+        cx.notify();
+    }
+
+    /// 会挪动画面的操作（缩放按钮、适应窗口、插入内容、跳到评论）：操作按镜头要去的地方算，画面滑过去。
+    pub(super) fn glide_change(&mut self, cx: &mut Context<Self>, action: impl FnOnce(&mut Editor, Vec2)) {
+        let shown = self.editor.camera;
+        if let Some(glide) = &self.glide {
+            self.editor.camera = glide.to;
+        }
+        action(&mut self.editor, self.size);
+        let to = std::mem::replace(&mut self.editor.camera, shown);
+        self.glide_to(to, motion::SPRING_VIEW, cx);
+    }
+
+    /// 每一帧开头：镜头还在走就往前走一步。
+    pub(super) fn step_glide(&mut self, window: &mut Window) {
+        let Some(glide) = &mut self.glide else {
+            return;
+        };
+        glide.progress.on_frame_render();
+        if glide.progress.is_moving() {
+            self.editor.camera = find::between(glide.from, glide.to, glide.progress.value(), self.size);
+            window.request_animation_frame();
+        } else {
+            self.editor.camera = glide.to;
             self.glide = None;
-            cx.notify();
-            return;
         }
-        let ticking = self.glide.is_some();
-        self.glide = Some(Glide {
-            from,
-            to,
-            start: None,
-            time,
-            ease,
-        });
-        if ticking {
-            return;
-        }
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(GLIDE_TICK).await;
-                let going = this.update(cx, |this, cx| {
-                    let size = this.size;
-                    let Some(glide) = &mut this.glide else {
-                        return false;
-                    };
-                    let start = *glide.start.get_or_insert_with(Instant::now);
-                    let t = (start.elapsed().as_secs_f32() / glide.time.as_secs_f32()).min(1.);
-                    this.editor.camera = find::between(glide.from, glide.to, (glide.ease)(t), size);
-                    if t >= 1. {
-                        this.editor.camera = glide.to;
-                        this.glide = None;
-                    }
-                    cx.notify();
-                    this.glide.is_some()
-                });
-                if !going.unwrap_or(false) {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     /// Ctrl+F 或者点了查找按钮：打开查找栏，上次找的字全选上，直接打字就是重新找。
@@ -193,7 +127,6 @@ impl WhiteboardSession {
             self.find.opened += 1;
         }
         self.find.open = true;
-        self.find.closed = None;
         self.find_input.update(cx, |input, cx| input.select_all(window, cx));
         let focus = self.find_input.focus_handle(cx);
         window.focus(&focus, cx);
@@ -207,10 +140,6 @@ impl WhiteboardSession {
     }
 
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find.open {
-            self.find.closed = Some(Instant::now());
-            self.linger(cx);
-        }
         self.find.open = false;
         window.focus(&self.focus, cx);
         cx.notify();
@@ -306,9 +235,7 @@ impl WhiteboardSession {
             return;
         };
         let to = find::focus(self.editor.camera, area, self.size);
-        // 沿弹簧滑过去，到位时轻轻收住
-        let (time, ease) = sampled_easing(GLIDE, 0.002);
-        self.glide_to(to, time, Box::new(ease), cx);
+        self.glide_to(to, motion::SPRING_SCROLL, cx);
     }
 
     /// 找到的每个元素上要铺底色的地方（画布坐标的四个角），最后一项说是不是当前那一个。
@@ -357,9 +284,18 @@ impl WhiteboardSession {
             }))
     }
 
-    pub(super) fn render_find_bar(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let open = self.find.open;
-        if !open && !Self::leaving_since(self.find.closed, cx) {
+    pub(super) fn render_find_bar(
+        &self,
+        pal: Palette,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let presence = motion::overlay_presence("wb-find-presence", self.find.open, window, cx);
+        // 评论列表开着时让开它，列表开关时跟着滑开、滑回来
+        let right = if self.comment_list_open() { 12. + comments::LIST_WIDTH + 8. } else { 12. };
+        let right = motion::spring_px("wb-find-right", right, motion::MOVE_SPRING, window, cx);
+        if !presence.visible() {
             return None;
         }
         let t = |key| locale.text(key);
@@ -376,12 +312,6 @@ impl WhiteboardSession {
             (true, 0, _) => t("wb_find_none").to_string(),
             (true, _, Some(index)) => format!("{}/{count}", index + 1),
             (true, _, None) => format!("0/{count}"),
-        };
-        // 评论列表开着时让开它
-        let right = if self.comment_list_open() {
-            12. + comments::LIST_WIDTH + 8.
-        } else {
-            12.
         };
         let focus_input = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             let focus = this.find_input.focus_handle(cx);
@@ -430,68 +360,44 @@ impl WhiteboardSession {
             .child(next)
             .child(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(pal.border))
             .child(close);
-        let opened = self.find.opened;
-        let results = self.find_results(pal, cx).map(|rows| {
-            // 窗口矮的时候列表跟着变矮，不伸出窗口
-            let room = (self.size.y - PANEL_TOP - BAR_HEIGHT - 32.).clamp(80., LIST_MAX_HEIGHT);
-            // 打开时列表从上往下展开
-            let reveal = (SharedString::from(format!("wb-find-list-{opened}")), 0usize);
-            div()
-                .flex_none()
-                .overflow_hidden()
-                .border_t_1()
-                .border_color(pal.border)
-                .p(px(4.))
-                .child(
-                    v_flex()
-                        .id("wb-find-rows")
-                        .max_h(px(room))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.find.scroll)
-                        .gap(px(2.))
-                        .children(rows),
-                )
-                .with_animation(reveal, rise(SETTLE, LIST_DELAY), move |list, t| {
-                    list.max_h(px((room + 12.) * t.max(0.)))
-                })
-        });
+        let rows = self.find_results(pal, cx);
+        // 窗口矮的时候列表跟着变矮，不伸出窗口
+        let room = (self.size.y - PANEL_TOP - BAR_HEIGHT - 32.).clamp(80., LIST_MAX_HEIGHT);
+        let found = !rows.is_empty();
+        let list = div().border_t_1().border_color(pal.border).p(px(4.)).child(
+            v_flex()
+                .id("wb-find-rows")
+                .max_h(px(room))
+                .overflow_y_scroll()
+                .track_scroll(&self.find.scroll)
+                .gap(px(2.))
+                .children(rows),
+        );
         let bar = theme::floating_panel(cx)
             .id("wb-find-bar")
-            .when(open, |bar| bar.occlude())
-            .relative()
             .w(px(BAR_WIDTH))
             .flex()
             .flex_col()
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(header)
-            .children(results)
-            // 从上面落下来，关上时收回去；中途反悔也接着当前的速度走
-            .with_spring(
-                "wb-find-shown",
-                SpringAnimation::new(SETTLE).to(if open { 1. } else { 0. }).from(0.),
-                |bar, shown| bar.top(px(-12. * (1. - shown))).opacity(shown.clamp(0., 1.)),
-            );
-        // 评论列表开关时跟着滑开、滑回来
-        let holder = div()
-            .absolute()
-            .top(px(PANEL_TOP))
-            .w(px(BAR_WIDTH))
-            .with_spring("wb-find-right", SpringAnimation::new(SNAPPY).to(right), |holder, right| {
-                holder.right(px(right))
-            })
-            .child(bar);
-        Some(holder.into_any_element())
+            .child(motion::reveal_vertical("wb-find-list", found, list, window, cx));
+        Some(
+            div()
+                .absolute()
+                .top(px(PANEL_TOP))
+                .right(px(right))
+                .w(px(BAR_WIDTH))
+                .child(presence.apply(Self::shielded(bar, presence.open), PopoverDirection::Down(12.)))
+                .into_any_element(),
+        )
     }
 
     /// 结果列表的每一行：元素类型的小图标，加上找到的那一段字，找的字加粗。点一行跳过去。
-    /// 什么也没找到时没有列表，查找栏里写着“无结果”。
-    fn find_results(&self, pal: Palette, cx: &mut Context<Self>) -> Option<Vec<AnyElement>> {
+    /// 什么也没找到时是空的，列表收起，查找栏里写着“无结果”。
+    fn find_results(&self, pal: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (muted, foreground, hover, accent) = (pal.text_muted, pal.text, pal.hover_bg, pal.accent);
         let dark = theme::is_dark(cx);
-        let rows: Vec<AnyElement> = self
-            .find
+        self.find
             .matches
             .iter()
             .enumerate()
@@ -507,10 +413,8 @@ impl WhiteboardSession {
                 let current = self.find.current.as_ref() == Some(id);
                 let id = id.clone();
                 let appear = (SharedString::from(format!("wb-find-row-in-{}", self.find.opened)), index);
-                Some(
-                    h_flex()
+                let row = h_flex()
                         .id(("wb-find-row", index))
-                        .relative()
                         .h(px(32.))
                         .flex_none()
                         .px(px(8.))
@@ -536,15 +440,10 @@ impl WhiteboardSession {
                             let focus = this.find_input.focus_handle(cx);
                             window.focus(&focus, cx);
                             cx.notify();
-                        }))
-                        // 一行接一行地出现
-                        .with_animation(appear, rise(SETTLE, LIST_DELAY + stagger(index)), |row, t| {
-                            row.left(px(-8. * (1. - t))).opacity(t.clamp(0., 1.))
-                        })
-                        .into_any_element(),
-                )
+                        }));
+                // 一行接一行地出现
+                Some(motion::stagger_enter(row, appear, index, STAGGER_LIMIT, 8.).into_any_element())
             })
-            .collect();
-        (!rows.is_empty()).then_some(rows)
+            .collect()
     }
 }

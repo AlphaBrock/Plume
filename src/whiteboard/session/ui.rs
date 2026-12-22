@@ -7,15 +7,14 @@ use gpui_kit::component::slider::Slider;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AnimationExt, AnyElement, Context, ElementId, Hsla, ImageSource, MouseButton,
-    SharedString, SpringAnimation, SpringConfig, Window, div, img, prelude::*, px, rgb,
+    AnyElement, Context, Div, ElementId, Hsla, ImageSource, MouseButton, SharedString, Stateful, Window, div, img, prelude::*, px, rgb,
 };
 
 use crate::ui::i18n::Locale;
-use crate::ui::motion;
+use crate::ui::motion::{self, PopoverDirection};
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{
-    ArrowKind, Color, FillStyle, Font, Head, Kind, StrokeStyle,
+    ArrowKind, Color, FillStyle, Font, Head, Kind, StrokeStyle, Style,
 };
 use crate::whiteboard::interaction::editor::{Editor, MAX_ZOOM, MIN_ZOOM, Order, Tool};
 use crate::whiteboard::platform;
@@ -57,8 +56,40 @@ const TOOL_INSET: f32 = 4.;
 /// 右上评论按钮（内边距 4 + 按钮 32 + 4）占的宽度，顶栏右侧要让出来
 const COMMENT_BUTTON_RESERVE: f32 = TOOL_SIZE + TOOL_INSET * 2.;
 const OPACITY_INPUT_WIDTH: f32 = 68.;
-/// 选中块滑过去的弹簧：跟手、冲过头一点点
-const SNAPPY: SpringConfig = SpringConfig::new(520., 36., 1.);
+/// 属性面板和它旁边的弹层从左边滑出来的距离
+const PANEL_SLIDE: f32 = 8.;
+
+/// 属性面板显示什么。面板退场时选中的东西已经没了，照最后一次的画。
+#[derive(Clone)]
+pub(super) struct PanelState {
+    /// 油漆桶的颜色和填充方式；其他时候是 None
+    bucket: Option<(Option<Color>, FillStyle)>,
+    kinds: Vec<Kind>,
+    style: Style,
+    /// 连线上写了字
+    labelled_line: bool,
+    heads: (Option<Head>, Option<Head>),
+    /// 选中了元素：有图层和操作两节；能不能编组、拆组
+    grouping: Option<(bool, bool)>,
+}
+
+/// 面板旁边打开着的弹层。
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum StylePopover {
+    Colors(ColorTarget),
+    /// 端点样子，`true` 是终点
+    Heads(bool),
+}
+
+impl StylePopover {
+    /// 换成另一个弹层时重新弹一次
+    fn epoch(self) -> u64 {
+        match self {
+            Self::Colors(target) => target as u64,
+            Self::Heads(end) => 8 + end as u64,
+        }
+    }
+}
 
 fn pick(dark: bool, (light, dark_color): (u32, u32)) -> Hsla {
     rgb(if dark { dark_color } else { light }).into()
@@ -89,6 +120,16 @@ fn head_name(head: Option<Head>, locale: Locale) -> &'static str {
 }
 
 impl WhiteboardSession {
+    /// 浮在画布上的面板挡住鼠标：点它、在它上面滚动不落到画布上。退场的面板不挡。
+    pub(super) fn shielded(panel: Stateful<Div>, open: bool) -> Stateful<Div> {
+        panel.when(open, |panel| {
+            panel
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+        })
+    }
+
     // ---- 按钮 ----
 
     /// 浮动栏上的图标按钮。点完焦点回到画布，键盘快捷键和文字输入才能继续用。
@@ -144,7 +185,7 @@ impl WhiteboardSession {
                     cx,
                     |this, window, cx| this.open_mermaid(window, cx),
                 )
-                .selected(self.mermaid.is_some()),
+                .selected(self.mermaid_open()),
             )
             .child(
                 Self::icon_button(
@@ -154,7 +195,7 @@ impl WhiteboardSession {
                     cx,
                     |this, window, cx| this.open_export(window, cx),
                 )
-                .selected(self.export.is_some()),
+                .selected(self.export_open()),
             )
             .child(
                 Self::icon_button(
@@ -181,7 +222,7 @@ impl WhiteboardSession {
     }
 
     /// 顶部工具栏。选中的底色不跟着按钮走，是单独一块，换工具时用弹簧从原来那格滑过去。
-    pub(super) fn render_toolbar(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_toolbar(&self, pal: Palette, locale: Locale, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = |key| locale.text(key);
         let tools = [
             (Tool::Select, "mouse-pointer-2", t("wb_select"), "V"),
@@ -238,21 +279,26 @@ impl WhiteboardSession {
                 })
             })
             .collect();
-        let indicator = div()
-            .absolute()
-            .top_0()
-            .size(px(TOOL_SIZE))
-            .rounded(px(6.))
-            .bg(pal.active_bg)
-            .with_spring(
-                "wb-tool-indicator",
-                SpringAnimation::new(SNAPPY).to(selected.unwrap_or(0) as f32),
-                move |block, slot| {
-                    block
-                        .left(px(slot.clamp(0., last) * (TOOL_SIZE + TOOL_GAP)))
-                        .when(selected.is_none(), |block| block.invisible())
-                },
-            );
+        let pitch = motion::lens_pitch(TOOL_SIZE, TOOL_GAP, window);
+        let slot = motion::spring_px(
+            "wb-tool-lens",
+            selected.unwrap_or(0) as f32 * pitch,
+            motion::LENS_SPRING,
+            window,
+            cx,
+        );
+        let indicator = motion::offset(
+            slot.clamp(0., last * pitch),
+            0.,
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size(px(TOOL_SIZE))
+                .rounded(px(6.))
+                .bg(pal.popover_active_bg)
+                .when(selected.is_none(), |block| block.invisible()),
+        );
         // 窗口窄到放不下整排工具时，面板跟着变窄、里面横向滚动（滚轮即可），不去盖住两边的栏
         let row = div()
             .relative()
@@ -260,8 +306,9 @@ impl WhiteboardSession {
             .flex_none()
             .items_center()
             .gap(px(TOOL_GAP))
-            .child(indicator)
-            .children(buttons);
+            .children(buttons)
+            // 叠在按钮上面：按钮悬停时的灰底不透明，放下面会把它盖住
+            .child(indicator);
         theme::floating_panel(cx)
             .occlude()
             .flex()
@@ -283,7 +330,7 @@ impl WhiteboardSession {
 
     /// 顶部一行：左边文件栏，中间工具栏（两侧等宽，窗口够宽时正好居中）。
     /// 变窄时左边至少留住文件栏、右边至少让出评论按钮，工具栏先被挤偏、再变窄滚动，三者互不遮挡。
-    pub(super) fn render_top_bars(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_top_bars(&self, pal: Palette, locale: Locale, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
             .absolute()
             .top(px(12.))
@@ -293,7 +340,7 @@ impl WhiteboardSession {
             .gap(px(8.))
             // 不设 min_w_0：最窄就是文件栏本身的宽度
             .child(div().flex_1().flex().child(self.render_file_bar(pal, locale, cx)))
-            .child(self.render_toolbar(pal, locale, cx))
+            .child(self.render_toolbar(pal, locale, window, cx))
             .child(div().flex_1().min_w(px(COMMENT_BUTTON_RESERVE)))
             .into_any_element()
     }
@@ -310,8 +357,8 @@ impl WhiteboardSession {
             .gap(px(TOOL_GAP))
             .p(px(TOOL_INSET))
             .child(
-                Self::icon_button("wb-zoom-out", "icons/minus.svg", format!("{} (Ctrl+-)", t("wb_zoom_out")), cx, |this, _, _| {
-                    this.zoom_by(1. / BUTTON_ZOOM)
+                Self::icon_button("wb-zoom-out", "icons/minus.svg", format!("{} (Ctrl+-)", t("wb_zoom_out")), cx, |this, _, cx| {
+                    this.zoom_by(1. / BUTTON_ZOOM, cx)
                 })
                 .disabled(self.editor.camera.zoom <= MIN_ZOOM),
             )
@@ -322,18 +369,18 @@ impl WhiteboardSession {
                     .label(percent)
                     .tooltip(format!("{} (Ctrl+0)", t("wb_reset_zoom")))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        let center = this.center();
-                        this.act(window, cx, |editor| editor.zoom_to(1., center));
+                        window.focus(&this.focus, cx);
+                        this.glide_change(cx, |editor, viewport| editor.zoom_to(1., viewport * 0.5));
                     })),
             )
             .child(
-                Self::icon_button("wb-zoom-in", "icons/plus.svg", format!("{} (Ctrl++)", t("wb_zoom_in")), cx, |this, _, _| {
-                    this.zoom_by(BUTTON_ZOOM)
+                Self::icon_button("wb-zoom-in", "icons/plus.svg", format!("{} (Ctrl++)", t("wb_zoom_in")), cx, |this, _, cx| {
+                    this.zoom_by(BUTTON_ZOOM, cx)
                 })
                 .disabled(self.editor.camera.zoom >= MAX_ZOOM),
             )
-            .child(Self::icon_button("wb-fit", "icons/scan.svg", format!("{} (Shift+1)", t("wb_fit")), cx, |this, _, _| {
-                this.editor.fit(this.size)
+            .child(Self::icon_button("wb-fit", "icons/scan.svg", format!("{} (Shift+1)", t("wb_fit")), cx, |this, _, cx| {
+                this.glide_change(cx, Editor::fit)
             }));
         let history = theme::floating_panel(cx)
             .occlude()
@@ -588,7 +635,7 @@ impl WhiteboardSession {
         scale: f32,
         dark: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Stateful<Div> {
         let t = |key| locale.text(key);
         let current = target.get(&self.editor);
         let muted = pal.text_muted;
@@ -674,7 +721,6 @@ impl WhiteboardSession {
         );
         theme::floating_panel(cx)
             .id("wb-color-picker")
-            .occlude()
             .absolute()
             .left(px(12. + PANEL_WIDTH + 8.))
             .top(px(PANEL_TOP))
@@ -683,10 +729,7 @@ impl WhiteboardSession {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation())
             .children(sections)
-            .into_any_element()
     }
 
     /// 面板上起点或终点的按钮：画着现在的样子，点一下在旁边弹出可选的样子。
@@ -720,7 +763,7 @@ impl WhiteboardSession {
         scale: f32,
         dark: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Stateful<Div> {
         let (start_head, end_head) = self.editor.shown_heads();
         let current = if end { end_head } else { start_head };
         let options = std::iter::once(None).chain(Head::ALL.into_iter().map(Some));
@@ -743,26 +786,18 @@ impl WhiteboardSession {
             ));
         }
         let title = if end { locale.text("wb_head_end") } else { locale.text("wb_head_start") };
-        motion::animate_menu_dir(
-            theme::floating_panel(cx)
-                .id("wb-heads-popover")
-                .occlude()
-                .absolute()
-                .left(px(12. + PANEL_WIDTH + 8.))
-                .top(px(PANEL_TOP))
-                .w(px(HEADS_POPOVER_WIDTH))
-                .p(px(12.))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll(|_, _, cx| cx.stop_propagation())
-                .child(div().text_xs().text_color(pal.text_muted).child(title))
-                .child(h_flex().flex_wrap().gap(px(8.)).children(tiles)),
-            ("wb-heads-anim", end as usize),
-            motion::PopoverDirection::Right(6.0),
-        )
-        .into_any_element()
+        theme::floating_panel(cx)
+            .id("wb-heads-popover")
+            .absolute()
+            .left(px(12. + PANEL_WIDTH + 8.))
+            .top(px(PANEL_TOP))
+            .w(px(HEADS_POPOVER_WIDTH))
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().text_xs().text_color(pal.text_muted).child(title))
+            .child(h_flex().flex_wrap().gap(px(8.)).children(tiles))
     }
 
     fn section(title: &'static str, items: Vec<AnyElement>, pal: Palette) -> AnyElement {
@@ -796,10 +831,9 @@ impl WhiteboardSession {
     }
 
     /// 浮在画布左边的面板，里面是一节节选项。
-    fn panel(&self, sections: Vec<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
+    fn panel(&self, sections: Vec<AnyElement>, cx: &mut Context<Self>) -> Stateful<Div> {
         theme::floating_panel(cx)
             .id("wb-style-panel")
-            .occlude()
             .absolute()
             .left(px(12.))
             .top(px(PANEL_TOP))
@@ -811,10 +845,7 @@ impl WhiteboardSession {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation())
             .children(sections)
-            .into_any_element()
     }
 
     /// 本机没装手写体时的轻提示：仍用回退字体显示，可去设置里下载。
@@ -847,30 +878,72 @@ impl WhiteboardSession {
             .into_any_element()
     }
 
+    /// 现在该显示什么样的属性面板，不该显示时是 None。
+    fn panel_state(&self) -> Option<PanelState> {
+        let editor = &self.editor;
+        let bucket = (editor.tool == Tool::Bucket).then_some(editor.bucket);
+        let kinds = editor.styled_kinds();
+        if bucket.is_none() && kinds.is_empty() {
+            return None;
+        }
+        Some(PanelState {
+            bucket,
+            kinds,
+            style: editor.shown_style(),
+            // 连线上写了字时也能换字体和字号
+            labelled_line: editor
+                .selected_elements()
+                .any(|element| element.kind.is_linear() && !element.text.is_empty())
+                || editor.editing_kind().is_some_and(Kind::is_linear),
+            heads: editor.shown_heads(),
+            grouping: (!editor.selected.is_empty()).then(|| editor.grouping()),
+        })
+    }
+
+    /// 左边的属性面板：选中元素、选了工具时滑出来，没有可调的东西时收回去。
     pub(super) fn render_style_panel(
+        &mut self,
+        pal: Palette,
+        locale: Locale,
+        scale: f32,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let current = self.panel_state();
+        let presence = motion::overlay_presence("wb-panel-presence", current.is_some(), window, cx);
+        if current.is_some() {
+            self.panel_shown = current;
+        }
+        if !presence.visible() {
+            self.panel_shown = None;
+        }
+        let state = self.panel_shown.clone()?;
+        let sections = self.panel_sections(&state, pal, locale, scale, dark, cx);
+        let panel = Self::shielded(self.panel(sections, cx), presence.open);
+        Some(presence.apply(panel, PopoverDirection::Right(PANEL_SLIDE)))
+    }
+
+    /// 面板里的一节节选项。
+    fn panel_sections(
         &self,
+        state: &PanelState,
         pal: Palette,
         locale: Locale,
         scale: f32,
         dark: bool,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Vec<AnyElement> {
         let t = |key| locale.text(key);
-        if self.editor.tool == Tool::Bucket {
+        if let Some((color, fill)) = state.bucket {
             // 油漆桶：要填的颜色和填充方式
-            let (color, fill) = self.editor.bucket;
             let items = self.color_row(ColorTarget::Bucket, color, &BACKGROUNDS, t("wb_pick_color"), pal, scale, dark, cx);
-            let sections = vec![
+            return vec![
                 Self::section(t("wb_bucket_color"), items, pal),
                 self.fill_tiles(fill, pal, locale, scale, dark, |editor, value| editor.bucket.1 = value, cx),
             ];
-            return Some(self.panel(sections, cx));
         }
-        let kinds = self.editor.styled_kinds();
-        if kinds.is_empty() {
-            return None;
-        }
-        let style = self.editor.shown_style();
+        let (kinds, style, labelled_line) = (&state.kinds, state.style, state.labelled_line);
         let any = |test: fn(&Kind) -> bool| kinds.iter().any(test);
         let colored = any(|kind| !matches!(kind, Kind::Image | Kind::Comment));
         let filled = any(|kind| kind.is_fillable() || *kind == Kind::Comment);
@@ -879,12 +952,6 @@ impl WhiteboardSession {
         let rough = any(|kind| kind.is_shape() || kind.is_linear());
         let linear = any(|kind| kind.is_linear());
         let corners = any(|kind| matches!(kind, Kind::Rectangle | Kind::Diamond));
-        // 连线上写了字时也能换字体和字号
-        let labelled_line = self
-            .editor
-            .selected_elements()
-            .any(|element| element.kind.is_linear() && !element.text.is_empty())
-            || self.editor.editing_kind().is_some_and(Kind::is_linear);
         let lettered = labelled_line
             || any(|kind| matches!(kind, Kind::Text | Kind::Frame | Kind::Comment) || kind.is_container());
         let sized = labelled_line || any(|kind| *kind == Kind::Text || kind.is_container());
@@ -948,7 +1015,7 @@ impl WhiteboardSession {
             let items = self.glyph_tiles("wb-arrow", style.arrow, &options, pal, scale, dark, set, cx);
             sections.push(Self::section(t("wb_arrow_type"), items, pal));
             // 起点和终点各一个按钮，点开选样子
-            let (start, end) = self.editor.shown_heads();
+            let (start, end) = state.heads;
             let items = vec![
                 self.head_button(false, start, pal, locale, scale, dark, cx),
                 self.head_button(true, end, pal, locale, scale, dark, cx),
@@ -1050,7 +1117,7 @@ impl WhiteboardSession {
             );
         }
 
-        if !self.editor.selected.is_empty() {
+        if let Some((can_group, can_ungroup)) = state.grouping {
             let order = |id, icon, tip: &'static str, order, cx: &mut Context<Self>| {
                 Self::icon_tile(id, icon, tip, pal, dark, cx, move |editor| editor.reorder(order))
             };
@@ -1081,7 +1148,6 @@ impl WhiteboardSession {
                     Editor::delete_selected,
                 ),
             ];
-            let (can_group, can_ungroup) = self.editor.grouping();
             if can_group {
                 items.push(Self::icon_tile(
                     "wb-group",
@@ -1106,29 +1172,46 @@ impl WhiteboardSession {
             }
             sections.push(Self::section(t("wb_actions"), items, pal));
         }
-        Some(self.panel(sections, cx))
+        sections
     }
 
-    /// 面板右边的弹层：色板或端点样子。面板不在时（比如换了工具）一起不显示。
-    pub(super) fn render_style_popover(
-        &self,
-        pal: Palette,
-        locale: Locale,
-        scale: f32,
-        dark: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let panel_shown = self.editor.tool == Tool::Bucket || !self.editor.styled_kinds().is_empty();
-        if !panel_shown {
+    /// 面板右边该打开哪个弹层。面板不在时（比如换了工具）一起不显示。
+    fn style_popover(&self) -> Option<StylePopover> {
+        let kinds = self.editor.styled_kinds();
+        let bucket = self.editor.tool == Tool::Bucket;
+        if !bucket && kinds.is_empty() {
             return None;
         }
         if let Some(target) = self.picker {
             // 换到油漆桶以外时色板跟着面板走，目标对不上就不显示
-            let valid = (target == ColorTarget::Bucket) == (self.editor.tool == Tool::Bucket);
-            return valid.then(|| self.color_picker(target, pal, locale, scale, dark, cx));
+            return ((target == ColorTarget::Bucket) == bucket).then_some(StylePopover::Colors(target));
         }
         let end = self.heads_picker?;
-        let linear = self.editor.styled_kinds().iter().any(|kind| kind.is_linear());
-        linear.then(|| self.heads_popover(end, pal, locale, scale, dark, cx))
+        kinds.iter().any(|kind| kind.is_linear()).then_some(StylePopover::Heads(end))
+    }
+
+    /// 面板右边的弹层：色板或端点样子。
+    pub(super) fn render_style_popover(
+        &mut self,
+        pal: Palette,
+        locale: Locale,
+        scale: f32,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let current = self.style_popover();
+        self.popover_shown = current.or(self.popover_shown);
+        let epoch = self.popover_shown.map_or(0, StylePopover::epoch);
+        let presence =
+            motion::overlay_presence_with("wb-popover-presence", current.is_some(), epoch, motion::SPRING_MENU, window, cx);
+        if !presence.visible() {
+            self.popover_shown = None;
+        }
+        let popover = match self.popover_shown? {
+            StylePopover::Colors(target) => self.color_picker(target, pal, locale, scale, dark, cx),
+            StylePopover::Heads(end) => self.heads_popover(end, pal, locale, scale, dark, cx),
+        };
+        Some(presence.apply(Self::shielded(popover, presence.open), PopoverDirection::Right(6.)))
     }
 }

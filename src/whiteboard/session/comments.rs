@@ -6,18 +6,17 @@
 //! - 右上角的按钮打开评论列表，点一条就把画面挪过去并打开它。
 //! - 评论工具（C）下点画布，先出一个输入框，写了内容才真的留下评论。
 
-use std::time::Instant;
-
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AnimationExt, AnyElement, Context, Div, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent, SharedString,
-    SpringAnimation, Window, div, prelude::*, px, rgb, rgba, white,
+    AnyElement, Context, Div, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent, SharedString, Stateful,
+    Window, div, prelude::*, px, rgb, rgba, white,
 };
 
 use crate::Shell;
 use crate::ui::i18n::Locale;
+use crate::ui::motion::{self, PopoverDirection};
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{COMMENT_COLOR, Color, Element, Kind, Vec2, vec2};
 use crate::whiteboard::core::when;
@@ -25,7 +24,6 @@ use crate::whiteboard::interaction::editor::Tool;
 use crate::whiteboard::platform;
 
 use super::WhiteboardSession;
-use super::find_ui::SETTLE;
 
 const PANEL_TOP: f32 = 64.;
 /// 标记的边长（屏幕像素）和尖角那一头的圆角
@@ -56,6 +54,13 @@ struct PinDrag {
     moved: bool,
 }
 
+/// 标记旁边的卡片：对话，或者写新评论的输入框（指着的位置）。
+#[derive(Clone, PartialEq)]
+enum Card {
+    Thread(String),
+    Draft(Vec2),
+}
+
 #[derive(Default)]
 pub(super) struct Comments {
     /// 打开着对话卡片的评论
@@ -66,8 +71,6 @@ pub(super) struct Comments {
     drag: Option<PinDrag>,
     /// 右边的评论列表开着
     list: bool,
-    /// 评论列表关上的时候。之后一小会儿还画着，滑出去
-    list_closed: Option<Instant>,
     show_resolved: bool,
     /// 正在改写打开的评论里的第几条（0 是评论本身）
     editing: Option<usize>,
@@ -78,6 +81,11 @@ pub(super) struct Comments {
     clear_input: bool,
     /// 输入框有焦点，边框加深一点
     input_focused: bool,
+    /// 画着的卡片和预览。关掉以后留到退场画完；换了一张就换个序号，重新弹一次
+    card: Option<Card>,
+    card_epoch: u64,
+    preview: Option<String>,
+    preview_epoch: u64,
 }
 
 impl Comments {
@@ -330,8 +338,9 @@ impl WhiteboardSession {
             && shown.y > PANEL_TOP
             && shown.y < self.size.y - PANEL_TOP;
         if !visible {
-            self.editor
-                .bring_to(tip, vec2((room - CARD_WIDTH) * 0.5, self.size.y * 0.45));
+            self.glide_change(cx, |editor, viewport| {
+                editor.bring_to(tip, vec2((room - CARD_WIDTH) * 0.5, viewport.y * 0.45));
+            });
         }
         self.open_comment(id, window, cx);
     }
@@ -433,7 +442,7 @@ impl WhiteboardSession {
     }
 
     /// 鼠标停在标记上时的预览。
-    fn preview(&self, comment: &Element, pal: Palette, locale: Locale, cx: &Context<Self>) -> AnyElement {
+    fn preview(&self, comment: &Element, pal: Palette, locale: Locale, cx: &Context<Self>) -> Div {
         let mut meta = vec![Self::when(&comment.date, locale).to_string()];
         meta.extend(Self::reply_count(comment, locale));
         if comment.resolved {
@@ -447,7 +456,6 @@ impl WhiteboardSession {
             .gap(px(4.))
             .child(div().text_sm().line_clamp(3).child(snippet(&comment.text)))
             .child(div().text_xs().text_color(pal.text_muted).child(meta.join(" · ")))
-            .into_any_element()
     }
 
     /// 输入框和发送按钮。
@@ -545,7 +553,7 @@ impl WhiteboardSession {
     }
 
     /// 打开的评论旁边的对话卡片。
-    fn thread(&self, comment: &Element, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
+    fn thread(&self, comment: &Element, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = |key| locale.text(key);
         let number = self.comment_number(&comment.id);
         let (resolved, id) = (comment.resolved, comment.id.clone());
@@ -631,13 +639,10 @@ impl WhiteboardSession {
         }
         self.beside(self.editor.camera.to_screen(comment.tip()), CARD_WIDTH, cx)
             .id("wb-comment-thread")
-            .occlude()
             .p(px(12.))
             .flex()
             .flex_col()
             .gap(px(10.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(header)
             .children(confirm)
             .child(
@@ -650,11 +655,10 @@ impl WhiteboardSession {
             )
             .child(div().h(px(1.)).bg(pal.border))
             .child(self.composer(pal, locale, cx))
-            .into_any_element()
     }
 
     /// 新评论：先在点的位置放一个虚的标记，旁边是输入框。
-    fn draft(&self, point: Vec2, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn draft(&self, point: Vec2, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> (Div, Stateful<Div>) {
         let t = |key| locale.text(key);
         let tip = self.editor.camera.to_screen(point);
         let ghost = Self::drop_shape(PIN, to_hsla(COMMENT_COLOR))
@@ -671,12 +675,10 @@ impl WhiteboardSession {
         let card = self
             .beside(tip, CARD_WIDTH, cx)
             .id("wb-comment-draft")
-            .occlude()
             .p(px(12.))
             .flex()
             .flex_col()
             .gap(px(10.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 h_flex()
                     .justify_between()
@@ -685,11 +687,17 @@ impl WhiteboardSession {
                     .child(close),
             )
             .child(self.composer(pal, locale, cx));
-        vec![ghost.into_any_element(), card.into_any_element()]
+        (ghost, card)
     }
 
     /// 画布上面的评论层：标记、预览、对话卡片、新评论的输入框。
-    pub(super) fn render_comment_layer(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn render_comment_layer(
+        &mut self,
+        pal: Palette,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let comments = &self.comments;
         let shown: Vec<(usize, Element)> = self
             .editor
@@ -713,24 +721,17 @@ impl WhiteboardSession {
                 layer.push(self.pin(*number, comment, pal, cx));
             }
         }
-        let find = |id: &Option<String>| {
-            shown
-                .iter()
-                .find(|(_, comment)| Some(&comment.id) == id.as_ref())
-                .map(|(_, comment)| comment)
-        };
-        let dragging = comments.drag.as_ref().is_some_and(|drag| drag.moved);
-        if let (Some(comment), false, false) = (find(&comments.hover), comments.busy(), dragging) {
-            layer.push(self.preview(comment, pal, locale, cx));
-        }
-        if let (Some(comment), false) = (find(&comments.open), dragging) {
-            layer.push(self.thread(comment, pal, locale, cx));
-        }
-        if let Some(point) = comments.draft {
-            layer.extend(self.draft(point, pal, locale, cx));
-        }
+        self.render_comment_cards(&mut layer, pal, locale, window, cx);
         // 评论工具选着、还没点的时候，提示一下怎么用
-        if self.editor.tool == Tool::Create(Kind::Comment) && !comments.busy() {
+        let hint = self.editor.tool == Tool::Create(Kind::Comment) && !self.comments.busy();
+        let presence = motion::overlay_presence("wb-comment-hint-presence", hint, window, cx);
+        if presence.visible() {
+            let hint = theme::floating_panel(cx)
+                .px(px(12.))
+                .py(px(4.))
+                .text_xs()
+                .text_color(pal.text_muted)
+                .child(locale.text("wb_comment_tool_hint"));
             layer.push(
                 div()
                     .absolute()
@@ -739,18 +740,70 @@ impl WhiteboardSession {
                     .w_full()
                     .flex()
                     .justify_center()
-                    .child(
-                        theme::floating_panel(cx)
-                            .px(px(12.))
-                            .py(px(4.))
-                            .text_xs()
-                            .text_color(pal.text_muted)
-                            .child(locale.text("wb_comment_tool_hint")),
-                    )
+                    .child(presence.apply(hint, PopoverDirection::Down(6.)))
                     .into_any_element(),
             );
         }
         layer
+    }
+
+    /// 标记旁边的预览和卡片，从标记那一侧弹出来，关掉时收回去。
+    fn render_comment_cards(
+        &mut self,
+        layer: &mut Vec<AnyElement>,
+        pal: Palette,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let slide = PopoverDirection::Up(6.);
+        let comments = &mut self.comments;
+        let dragging = comments.drag.as_ref().is_some_and(|drag| drag.moved);
+
+        let hovered = comments.hover.clone().filter(|_| !comments.busy() && !dragging);
+        let shown = hovered.is_some();
+        if shown && comments.preview != hovered {
+            comments.preview = hovered;
+            comments.preview_epoch += 1;
+        }
+        let presence = motion::overlay_presence_epoch("wb-comment-preview-presence", shown, comments.preview_epoch, window, cx);
+        if !presence.visible() {
+            self.comments.preview = None;
+        }
+        if let Some(comment) = self.comments.preview.as_deref().and_then(|id| self.editor.element(id)) {
+            layer.push(presence.apply(self.preview(comment, pal, locale, cx), slide));
+        }
+
+        let comments = &mut self.comments;
+        let card = match (&comments.open, comments.draft) {
+            _ if dragging => None,
+            (Some(id), _) => Some(Card::Thread(id.clone())),
+            (None, Some(point)) => Some(Card::Draft(point)),
+            (None, None) => None,
+        };
+        let shown = card.is_some();
+        if shown && comments.card != card {
+            comments.card = card;
+            comments.card_epoch += 1;
+        }
+        let presence = motion::overlay_presence_epoch("wb-comment-card-presence", shown, comments.card_epoch, window, cx);
+        if !presence.visible() {
+            self.comments.card = None;
+        }
+        match &self.comments.card {
+            Some(Card::Thread(id)) => {
+                if let Some(comment) = self.editor.element(id) {
+                    let card = Self::shielded(self.thread(comment, pal, locale, cx), presence.open);
+                    layer.push(presence.apply(card, slide));
+                }
+            }
+            Some(Card::Draft(point)) => {
+                let (ghost, card) = self.draft(*point, pal, locale, cx);
+                layer.push(ghost.opacity(presence.opacity()).into_any_element());
+                layer.push(presence.apply(Self::shielded(card, presence.open), slide));
+            }
+            None => {}
+        }
     }
 
     /// 右上角的按钮：开关评论列表，上面写着还有几条没处理。
@@ -795,23 +848,22 @@ impl WhiteboardSession {
             .into_any_element()
     }
 
-    /// 开关评论列表。关上时它还要滑出去，画一小会儿。
+    /// 开关评论列表。
     fn show_comment_list(&mut self, open: bool, cx: &mut Context<Self>) {
-        if self.comments.list && !open {
-            self.comments.list_closed = Some(Instant::now());
-            self.linger(cx);
-        }
-        if open {
-            self.comments.list_closed = None;
-        }
         self.comments.list = open;
         cx.notify();
     }
 
     /// 右边的评论列表。
-    pub(super) fn render_comment_list(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let open = self.comments.list;
-        if !open && !Self::leaving_since(self.comments.list_closed, cx) {
+    pub(super) fn render_comment_list(
+        &self,
+        pal: Palette,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let presence = motion::overlay_presence("wb-comment-list-presence", self.comments.list, window, cx);
+        if !presence.visible() {
             return None;
         }
         let t = |key| locale.text(key);
@@ -931,20 +983,17 @@ impl WhiteboardSession {
                 .children(rows)
                 .into_any_element(),
         };
-        Some(
-            theme::floating_panel(cx)
+        let panel = theme::floating_panel(cx)
                 .id("wb-comment-list-panel")
-                .when(open, |panel| panel.occlude())
                 .absolute()
                 .top(px(PANEL_TOP))
                 .bottom(px(12.))
+                .right(px(12.))
                 .w(px(LIST_WIDTH))
                 .p(px(8.))
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     h_flex()
                         .pl(px(6.))
@@ -956,14 +1005,8 @@ impl WhiteboardSession {
                         .children(toggle)
                         .child(close),
                 )
-                .child(body)
-                // 从右边滑进来，关上时滑出去
-                .with_spring(
-                    "wb-comment-list-shown",
-                    SpringAnimation::new(SETTLE).to(if open { 1. } else { 0. }).from(0.),
-                    |panel, shown| panel.right(px(12. - 28. * (1. - shown))).opacity(shown.clamp(0., 1.)),
-                )
-                .into_any_element(),
-        )
+                .child(body);
+        // 从右边滑进来，关上时滑出去
+        Some(presence.apply(Self::shielded(panel, presence.open), PopoverDirection::Left(16.)))
     }
 }

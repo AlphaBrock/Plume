@@ -359,6 +359,8 @@ pub struct Palette {
     pub text_dimmed: Hsla,
     pub accent: Hsla,
     pub active_bg: Hsla,
+    /// 不透明浮层（工具栏、补全列表）里的选中底色：`active_bg` 在玻璃上是一层白，叠在白色浮层上看不见
+    pub popover_active_bg: Hsla,
     pub hover_bg: Hsla,
     pub code_bg: Hsla,
     pub code_header_bg: Hsla,
@@ -413,6 +415,7 @@ pub fn palette(cx: &App) -> Palette {
             text_dimmed: rgb(0x717886).into(),
             accent,
             active_bg: nav_selected(cx),
+            popover_active_bg: accent.opacity(0.3),
             hover_bg: white_alpha(0.06),
             // 代码块用暖灰底（与语法色板配套），比 #191A1C 纸面亮一档，深色下边界清楚
             code_bg: rgb(crate::markdown::highlight::DARK_CODE_BG).into(),
@@ -448,6 +451,7 @@ pub fn palette(cx: &App) -> Palette {
             text_dimmed: rgb(0x71717a).into(),
             accent,
             active_bg: nav_selected(cx),
+            popover_active_bg: accent.opacity(0.14),
             hover_bg: rgb(0xf4f4f5).into(),
             // 很浅的暖白 + 一圈细边（与语法色板配套）：比整块灰底干净，白纸上也分得清
             code_bg: rgb(crate::markdown::highlight::LIGHT_CODE_BG).into(),

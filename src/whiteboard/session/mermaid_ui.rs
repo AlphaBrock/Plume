@@ -9,19 +9,19 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AnimationExt, AnyElement, Context, Entity, FontWeight, ImageSource, MouseButton, RenderImage, SharedString, Window,
+    AnyElement, Context, Entity, FontWeight, ImageSource, RenderImage, SharedString, Window,
     div, img, prelude::*, px,
 };
 
 use crate::media::image_cache;
 use crate::ui::i18n::Locale;
+use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{Element, Vec2, vec2};
 use crate::whiteboard::{mermaid, render};
 
 use super::WhiteboardSession;
-use super::export_ui::{DIALOG_RISE, to_image};
-use super::find_ui::{SETTLE, rise};
+use super::export_ui::to_image;
 
 /// 预览区和输入框的大小
 const PREVIEW: (f32, f32) = (460., 380.);
@@ -49,6 +49,8 @@ pub(super) struct MermaidDialog {
     debounce_seq: u64,
     /// 后台渲染代号：只采纳最新一次输入的结果
     render_seq: u64,
+    /// 已经关了，正在退场
+    closing: bool,
 }
 
 impl MermaidDialog {
@@ -66,7 +68,9 @@ impl WhiteboardSession {
         self.editor.commit_text();
         self.close_popovers();
         self.close_export();
-        self.close_mermaid();
+        if let Some(mut old) = self.mermaid.take() {
+            old.release();
+        }
         let sample = match cx.global::<crate::Shell>().locale {
             Locale::Chinese => SAMPLE_ZH,
             Locale::English => SAMPLE_EN,
@@ -91,13 +95,15 @@ impl WhiteboardSession {
     }
 
     pub(super) fn close_mermaid(&mut self) -> bool {
-        match self.mermaid.take() {
-            Some(mut dialog) => {
-                dialog.release();
-                true
-            }
+        match &mut self.mermaid {
+            Some(dialog) => !std::mem::replace(&mut dialog.closing, true),
             None => false,
         }
+    }
+
+    /// 对话框开着（正在退场的不算）。
+    pub(super) fn mermaid_open(&self) -> bool {
+        self.mermaid.as_ref().is_some_and(|dialog| !dialog.closing)
     }
 
     /// 后台解析、排版并光栅化预览，避免中大型流程图阻塞 UI 线程；写到一半画不出来时显示出错说明。
@@ -195,7 +201,7 @@ impl WhiteboardSession {
             return;
         }
         self.close_mermaid();
-        self.editor.insert_in_view(elements, self.size);
+        self.glide_change(cx, |editor, viewport| editor.insert_in_view(elements, viewport));
         window.focus(&self.focus, cx);
         self.after(cx);
     }
@@ -209,7 +215,7 @@ impl WhiteboardSession {
         if elements.is_empty() {
             return false;
         }
-        self.editor.insert_in_view(elements, self.size);
+        self.glide_change(cx, |editor, viewport| editor.insert_in_view(elements, viewport));
         self.after(cx);
         true
     }
@@ -221,7 +227,21 @@ impl WhiteboardSession {
     }
 
     /// 盖住整个画布的半透明底，中间放对话框。点底板关闭。出现时从下面弹上来落位。
-    pub(super) fn render_mermaid_dialog(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_mermaid_dialog(
+        &mut self,
+        pal: Palette,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let presence = motion::overlay_presence("wb-mermaid-presence", self.mermaid_open(), window, cx);
+        if !presence.visible() {
+            // 退场画完了，这才放掉对话框和它的预览图
+            if let Some(mut dialog) = self.mermaid.take() {
+                dialog.release();
+            }
+            return None;
+        }
         let dialog = self.mermaid.as_ref()?;
         let t = |key| locale.text(key);
         let hint = match (dialog.elements.is_empty(), dialog.editable) {
@@ -284,13 +304,10 @@ impl WhiteboardSession {
             .on_click(cx.listener(|this, _, window, cx| this.dismiss_mermaid(window, cx)));
         let panel = theme::floating_panel(cx)
             .id("wb-mermaid-dialog")
-            .occlude()
             .p(px(16.))
             .flex()
             .flex_col()
             .gap(px(12.))
-            // 点在对话框里不算点底板
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 h_flex()
                     .justify_between()
@@ -298,34 +315,9 @@ impl WhiteboardSession {
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("wb_mermaid")))
                     .child(close),
             )
-            .child(v_flex().gap(px(12.)).child(h_flex().gap(px(12.)).items_start().child(editor).child(preview)).child(actions))
-            .relative()
-            .with_animation("wb-mermaid-enter", rise(SETTLE, Duration::ZERO), |panel, t| {
-                panel.top(px(DIALOG_RISE * (1. - t))).opacity(t.clamp(0., 1.))
-            });
-        Some(
-            div()
-                .id("wb-mermaid-backdrop")
-                .absolute()
-                .inset_0()
-                .rounded(px(super::INNER_RADIUS))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui_kit::black().opacity(0.35))
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
+            .child(v_flex().gap(px(12.)).child(h_flex().gap(px(12.)).items_start().child(editor).child(preview)).child(actions));
+        Some(self.modal_layer("wb-mermaid-backdrop", panel, presence, cx, |this, window, cx| {
                         this.dismiss_mermaid(window, cx);
-                    }),
-                )
-                .on_scroll(|_, _, cx| cx.stop_propagation())
-                .child(panel)
-                .with_animation("wb-mermaid-fade", rise(SETTLE, Duration::ZERO), |backdrop, t| backdrop.opacity(t.clamp(0., 1.)))
-                .into_any_element(),
-        )
+        }))
     }
 }
-

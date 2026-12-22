@@ -178,7 +178,7 @@ impl WhiteboardSession {
         let shift = keystroke.modifiers.shift;
         // 导入 Mermaid 对话框是模态的：Esc 关掉，Ctrl+Enter 插入；其它按键不落到后面的画布上，
         // 但也不拦（拦了就不交给输入法），留给对话框里的输入框
-        if self.mermaid.is_some() {
+        if self.mermaid_open() {
             if key == "escape" {
                 self.close_mermaid();
                 window.focus(&self.focus, cx);
@@ -191,7 +191,7 @@ impl WhiteboardSession {
             return;
         }
         // 导出对话框、色板、端点弹层先收起
-        if key == "escape" && (self.export.is_some() || self.picker.is_some() || self.heads_picker.is_some()) {
+        if key == "escape" && (self.export_open() || self.picker.is_some() || self.heads_picker.is_some()) {
             self.close_export();
             self.close_popovers();
             window.focus(&self.focus, cx);
@@ -200,7 +200,7 @@ impl WhiteboardSession {
             return;
         }
         // 导出对话框是模态的：其它按键不落到后面的画布上
-        if self.export.is_some() {
+        if self.export_open() {
             cx.stop_propagation();
             return;
         }
@@ -276,9 +276,9 @@ impl WhiteboardSession {
             (true, "m") => self.open_mermaid(window, cx),
             (true, "g") if shift => editor.ungroup_selected(),
             (true, "g") => editor.group_selected(),
-            (true, "0") => editor.zoom_to(1., self.size * 0.5),
-            (true, "=" | "+") => self.zoom_by(BUTTON_ZOOM),
-            (true, "-") => self.zoom_by(1. / BUTTON_ZOOM),
+            (true, "0") => self.glide_change(cx, |editor, viewport| editor.zoom_to(1., viewport * 0.5)),
+            (true, "=" | "+") => self.zoom_by(BUTTON_ZOOM, cx),
+            (true, "-") => self.zoom_by(1. / BUTTON_ZOOM, cx),
             (true, "]") => editor.reorder(if shift { Order::Front } else { Order::Forward }),
             (true, "[") => editor.reorder(if shift { Order::Back } else { Order::Backward }),
             (true, _) => return,
@@ -298,7 +298,7 @@ impl WhiteboardSession {
             (false, "right") => editor.nudge(vec2(step, 0.)),
             (false, "up") => editor.nudge(vec2(0., -step)),
             (false, "down") => editor.nudge(vec2(0., step)),
-            (false, "1" | "!") if shift => editor.fit(self.size),
+            (false, "1" | "!") if shift => self.glide_change(cx, Editor::fit),
             (false, "v" | "1") => editor.set_tool(Tool::Select),
             (false, "h") => editor.set_tool(Tool::Hand),
             (false, "r" | "2") => editor.set_tool(Tool::Create(Kind::Rectangle)),
@@ -349,11 +349,8 @@ impl WhiteboardSession {
         true
     }
 
-    pub(super) fn zoom_by(&mut self, factor: f32) {
-        self.stop_glide();
-        let center = self.center();
-        let zoom = (self.editor.camera.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-        self.editor.zoom_to(zoom, center);
+    pub(super) fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        self.glide_change(cx, |editor, viewport| editor.zoom_to(editor.camera.zoom * factor, viewport * 0.5));
     }
 
     pub(super) fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -371,7 +368,7 @@ impl WhiteboardSession {
             if let ClipboardEntry::Image(img) = entry
                 && let Some((pic, nat)) = picture::from_bytes(img.bytes.clone())
             {
-                self.editor.insert_picture(pic, nat, self.size);
+                self.glide_change(cx, |editor, viewport| editor.insert_picture(pic, nat, viewport));
                 return;
             }
         }
@@ -411,7 +408,7 @@ impl WhiteboardSession {
                 self.load_scene(loaded, cx);
                 return;
             } else if let Some((pic, nat)) = picture::from_bytes(bytes) {
-                self.editor.insert_picture(pic, nat, self.size);
+                self.glide_change(cx, |editor, viewport| editor.insert_picture(pic, nat, viewport));
                 self.after(cx);
             } else {
                 self.notify_user(locale.text("wb_image_failed"), cx);
@@ -444,7 +441,7 @@ impl WhiteboardSession {
                 if let Some(bytes) = bytes
                     && let Some((pic, nat)) = picture::from_bytes(bytes)
                 {
-                    this.editor.insert_picture(pic, nat, this.size);
+                    this.glide_change(cx, |editor, viewport| editor.insert_picture(pic, nat, viewport));
                     this.after(cx);
                 } else {
                     this.notify_user(locale.text("wb_image_failed"), cx);
@@ -460,9 +457,10 @@ impl WhiteboardSession {
         let skipped = loaded.skipped;
         if self.editor.elements.is_empty() {
             self.editor.replace_all(loaded.elements);
+            self.stop_glide();
             self.editor.fit(self.size);
         } else {
-            self.editor.insert_in_view(loaded.elements, self.size);
+            self.glide_change(cx, |editor, viewport| editor.insert_in_view(loaded.elements, viewport));
         }
         self.after(cx);
         if skipped > 0 {

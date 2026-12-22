@@ -363,7 +363,7 @@ impl MarkdownWorkspace {
                 // 主页「全部文档 / 最近打开」Traveling Lens 滑动选区胶囊
                 let lens_y = motion::spring_px(
                     "home-tab-lens-y",
-                    active_tab_ix as f32 * 36.0,
+                    active_tab_ix as f32 * motion::lens_pitch(34.0, 2.0, window),
                     motion::LENS_SPRING,
                     window,
                     cx,
@@ -601,7 +601,7 @@ impl MarkdownWorkspace {
         // 设置分类左侧导航 Traveling Lens 滑动选区胶囊
         let settings_lens_y = motion::spring_px(
             "settings-nav-lens-y",
-            active_page_ix as f32 * 36.0,
+            active_page_ix as f32 * motion::lens_pitch(34.0, 2.0, window),
             motion::LENS_SPRING,
             window,
             cx,

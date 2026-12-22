@@ -170,7 +170,7 @@ impl MarkdownWorkspace {
         let selected = ac.selected.min(items.len() - 1);
         let lens_y = motion::spring_px(
             "emoji-ac-lens-y",
-            selected as f32 * 32.0,
+            selected as f32 * motion::lens_pitch(30.0, 2.0, window),
             motion::LENS_SPRING,
             window,
             cx,
@@ -190,7 +190,7 @@ impl MarkdownWorkspace {
                     .right_0()
                     .h(px(30.))
                     .rounded(px(6.))
-                    .bg(pal.active_bg),
+                    .bg(pal.popover_active_bg),
             ));
         for (ix, em) in items.into_iter().enumerate() {
             let is_sel = ix == selected;

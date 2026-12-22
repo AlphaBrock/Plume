@@ -650,6 +650,12 @@ pub fn spring_px(
     base_motion::spring(TransitionId::from(id.into()), target, policy, window, cx)
 }
 
+/// 滑动选中块的格距。布局先把每一格和间距各自取整到物理像素再排，这里照同样的规则算；
+/// 直接用「格宽 + 间距」的话，缩放 125%、150% 时越往后的格子偏得越多。
+pub fn lens_pitch(item: f32, gap: f32, window: &Window) -> f32 {
+    f32::from(window.pixel_snap(px(item)) + window.pixel_snap(px(gap)))
+}
+
 /// 浮层存在性状态（存入 GPUI keyed state，支持首次挂载即从 0 弹入、退场干脆收回、中途打断无缝衔接）
 #[derive(Clone, Copy)]
 struct OverlayPresenceState {

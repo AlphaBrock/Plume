@@ -3,13 +3,12 @@
 //! 另加「保存 .excalidraw」：原版的 Ctrl+S 存文件，Plume 里 Ctrl+S 是完成并写回文档，存文件放到这里。
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AnimationExt, AnyElement, Context, ElementId, FontWeight, ImageSource, MouseButton,
-    RenderImage, SharedString, Window, div, img, prelude::*, px,
+    AnyElement, Context, Div, ElementId, FontWeight, ImageSource, MouseButton, RenderImage,
+    SharedString, Stateful, Window, div, img, prelude::*, px,
 };
 use image::{Frame, RgbaImage};
 use tiny_skia::Pixmap;
@@ -17,19 +16,19 @@ use tiny_skia::Pixmap;
 use crate::Shell;
 use crate::media::image_cache;
 use crate::ui::i18n::Locale;
+use crate::ui::motion::{self, OverlayPresence, PopoverDirection};
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{Vec2, vec2};
 use crate::whiteboard::render;
 
 use super::WhiteboardSession;
-use super::find_ui::{SETTLE, rise};
 
 const EXPORT_PREVIEW: (f32, f32) = (560., 320.);
 const EXPORT_SCALES: [f32; 3] = [1., 2., 3.];
 const EXPORT_SCALE: f32 = 2.;
 const CHIP_HEIGHT: f32 = 28.;
 /// 对话框从下面这么远弹上来
-pub(super) const DIALOG_RISE: f32 = 18.;
+const DIALOG_RISE: f32 = 18.;
 
 pub(super) struct ExportDialog {
     pub background: bool,
@@ -39,6 +38,8 @@ pub(super) struct ExportDialog {
     size: Vec2,
     /// 按当前倍率导出的像素尺寸
     pixels: (u32, u32),
+    /// 已经关了，正在退场
+    closing: bool,
 }
 
 impl ExportDialog {
@@ -92,26 +93,73 @@ impl WhiteboardSession {
             self.notify_user(locale.text("wb_empty_card"), cx);
             return;
         }
-        self.close_export();
+        if let Some(mut old) = self.export.take() {
+            old.release();
+        }
         self.export = Some(ExportDialog {
             background: true,
             scale: EXPORT_SCALE,
             preview: None,
             size: Vec2::default(),
             pixels: (0, 0),
+            closing: false,
         });
         self.refresh_export(window.scale_factor());
         cx.notify();
     }
 
     pub(super) fn close_export(&mut self) -> bool {
-        match self.export.take() {
-            Some(mut dialog) => {
-                dialog.release();
-                true
-            }
+        match &mut self.export {
+            Some(dialog) => !std::mem::replace(&mut dialog.closing, true),
             None => false,
         }
+    }
+
+    /// 对话框开着（正在退场的不算）。
+    pub(super) fn export_open(&self) -> bool {
+        self.export.as_ref().is_some_and(|dialog| !dialog.closing)
+    }
+
+    /// 对话框的共用外壳：盖住整个画布的半透明底，中间是对话框，点底板关闭。
+    /// 出现时从下面弹上来，关掉时收回去；退场时不再挡鼠标。
+    pub(super) fn modal_layer(
+        &self,
+        id: &'static str,
+        panel: Stateful<Div>,
+        presence: OverlayPresence,
+        cx: &mut Context<Self>,
+        dismiss: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            // 不给位置的话按块布局排在画布后面，落到视口外
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(presence.open, |layer| {
+                layer
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            dismiss(this, window, cx);
+                        }),
+                    )
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+            })
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(super::INNER_RADIUS))
+                    .bg(gpui_kit::black().opacity(0.35))
+                    .opacity(presence.scrim_opacity()),
+            )
+            .child(presence.apply(Self::shielded(panel, presence.open), PopoverDirection::Up(DIALOG_RISE)))
+            .into_any_element()
     }
 
     /// 按对话框里的选项重新生成预览。
@@ -154,7 +202,21 @@ impl WhiteboardSession {
     }
 
     /// 盖住整个画布的半透明底，中间放一个对话框。点底板关闭。出现时从下面弹上来落位。
-    pub(super) fn render_export_dialog(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_export_dialog(
+        &mut self,
+        pal: Palette,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let presence = motion::overlay_presence("wb-export-presence", self.export_open(), window, cx);
+        if !presence.visible() {
+            // 退场画完了，这才放掉对话框和它的预览图
+            if let Some(mut dialog) = self.export.take() {
+                dialog.release();
+            }
+            return None;
+        }
         let dialog = self.export.as_ref()?;
         let t = |key| locale.text(key);
         let muted = pal.text_muted;
@@ -263,13 +325,10 @@ impl WhiteboardSession {
             }));
         let panel = theme::floating_panel(cx)
             .id("wb-export-dialog")
-            .occlude()
             .p(px(16.))
             .flex()
             .flex_col()
             .gap(px(12.))
-            // 点在对话框里不算点底板
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 h_flex()
                     .justify_between()
@@ -277,40 +336,11 @@ impl WhiteboardSession {
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t("wb_export_image")))
                     .child(close),
             )
-            .child(content)
-            .relative()
-            .with_animation("wb-export-enter", rise(SETTLE, Duration::ZERO), |panel, t| {
-                panel.top(px(DIALOG_RISE * (1. - t))).opacity(t.clamp(0., 1.))
-            });
-        Some(
-            div()
-                .id("wb-export-backdrop")
-                // 不给位置的话按块布局排在画布后面，落到视口外
-                .absolute()
-                .inset_0()
-                .rounded(px(super::INNER_RADIUS))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui_kit::black().opacity(0.35))
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
+            .child(content);
+        Some(self.modal_layer("wb-export-backdrop", panel, presence, cx, |this, window, cx| {
                         this.close_export();
                         window.focus(&this.focus, cx);
                         cx.notify();
-                    }),
-                )
-                .on_scroll(|_, _, cx| cx.stop_propagation())
-                .child(panel)
-                .with_animation(
-                    "wb-export-fade",
-                    rise(SETTLE, Duration::ZERO),
-                    |backdrop, t| backdrop.opacity(t.clamp(0., 1.)),
-                )
-                .into_any_element(),
-        )
+        }))
     }
 }

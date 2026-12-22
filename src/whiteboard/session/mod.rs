@@ -39,7 +39,7 @@ use tiny_skia::Pixmap;
 
 use crate::Shell;
 use crate::media::image_cache;
-use crate::ui::theme;
+use crate::ui::{motion, theme};
 use crate::whiteboard::codec::file::{self, SceneExtras};
 use crate::whiteboard::core::model::{
     Color, Element, Handle, Kind, Rect, SELECTION_PADDING, Vec2, handles_beside, vec2,
@@ -209,6 +209,8 @@ pub struct WhiteboardSession {
     discarded: bool,
     initial_fit_done: bool,
     notice: Option<SharedString>,
+    /// 底部的提示是不是还该显示；不该显示了 `notice` 仍留着，退场时接着画
+    notice_open: bool,
     notice_serial: u64,
     laser: Vec<LaserPoint>,
     laser_down: bool,
@@ -218,8 +220,11 @@ pub struct WhiteboardSession {
     blinking: bool,
     over_text: bool,
     find: find_ui::Find,
-    /// 查找跳转时镜头正在平滑移动
+    /// 镜头正在平滑移动
     glide: Option<find_ui::Glide>,
+    /// 画着的属性面板和旁边的弹层，收起以后留到退场画完
+    panel_shown: Option<ui::PanelState>,
+    popover_shown: Option<ui::StylePopover>,
     find_input: Entity<InputState>,
     comments: comments::Comments,
     comment_input: Entity<TextareaState>,
@@ -347,6 +352,7 @@ impl WhiteboardSession {
             discarded: false,
             initial_fit_done: false,
             notice: None,
+            notice_open: false,
             notice_serial: 0,
             laser: Vec::new(),
             laser_down: false,
@@ -357,6 +363,8 @@ impl WhiteboardSession {
             over_text: false,
             find: find_ui::Find::default(),
             glide: None,
+            panel_shown: None,
+            popover_shown: None,
             find_input,
             comments: comments::Comments::default(),
             comment_input,
@@ -541,10 +549,6 @@ impl WhiteboardSession {
         vec2(f32::from(position.x), f32::from(position.y)) - self.origin
     }
 
-    fn center(&self) -> Vec2 {
-        self.size * 0.5
-    }
-
     fn after(&mut self, cx: &mut Context<Self>) {
         self.refresh_find();
         self.keep_blinking(cx);
@@ -683,6 +687,7 @@ impl WhiteboardSession {
 
     fn notify_user(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.notice = Some(text.into());
+        self.notice_open = true;
         self.notice_serial += 1;
         let serial = self.notice_serial;
         cx.notify();
@@ -690,7 +695,7 @@ impl WhiteboardSession {
             cx.background_executor().timer(NOTICE_TIME).await;
             let _ = this.update(cx, |this, cx| {
                 if this.notice_serial == serial {
-                    this.notice = None;
+                    this.notice_open = false;
                     cx.notify();
                 }
             });
@@ -1154,6 +1159,7 @@ impl Render for WhiteboardSession {
         let focus = self.focus.clone();
 
         platform::set_tool_cursor(window, self.tool_cursor());
+        self.step_glide(window);
 
         let entity_pre = entity.clone();
         let surface = canvas(
@@ -1187,56 +1193,52 @@ impl Render for WhiteboardSession {
         )
         .size_full();
 
-        let empty_hint = self.editor.elements.is_empty().then(|| {
-            div()
-                .absolute()
-                .bottom(px(56.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .px(px(14.))
-                        .py(px(7.))
-                        .rounded(px(999.))
-                        .bg(pal.card_surface.opacity(0.92))
-                        .border_1()
-                        .border_color(pal.border)
-                        .text_size(px(12.))
-                        .text_color(pal.text_muted)
-                        .child(locale.text("wb_empty_hint")),
-                )
-        });
-
-        let notice_banner = self.notice.as_ref().map(|msg| {
-            div()
-                .absolute()
-                .bottom(px(16.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .px(px(14.))
-                        .py(px(7.))
-                        .rounded(px(8.))
-                        .bg(pal.card_surface)
-                        .border_1()
-                        .border_color(pal.border)
-                        .text_size(px(12.5))
-                        .text_color(pal.text)
-                        .child(msg.clone()),
-                )
-        });
+        // 底部居中的提示：从下面浮上来，收起时沉下去
+        let bottom_hint = |bottom: f32, pill: gpui_kit::Div, presence: motion::OverlayPresence| {
+            presence.visible().then(|| {
+                div()
+                    .absolute()
+                    .bottom(px(bottom))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(presence.apply(pill, motion::PopoverDirection::Up(8.)))
+            })
+        };
+        let pill = || div().px(px(14.)).py(px(7.)).border_1().border_color(pal.border);
+        let presence = motion::overlay_presence("wb-empty-presence", self.editor.elements.is_empty(), window, cx);
+        let empty_hint = bottom_hint(
+            56.,
+            pill()
+                .rounded(px(999.))
+                .bg(pal.card_surface.opacity(0.92))
+                .text_size(px(12.))
+                .text_color(pal.text_muted)
+                .child(locale.text("wb_empty_hint")),
+            presence,
+        );
+        let presence =
+            motion::overlay_presence_epoch("wb-notice-presence", self.notice_open, self.notice_serial, window, cx);
+        let notice_banner = bottom_hint(
+            16.,
+            pill()
+                .rounded(px(8.))
+                .bg(pal.card_surface)
+                .text_size(px(12.5))
+                .text_color(pal.text)
+                .children(self.notice.clone()),
+            presence,
+        );
 
         self.sync_inputs(window, cx);
         self.sync_comments(window, cx);
         self.sync_mermaid(window, cx);
-        let comment_layer = self.render_comment_layer(pal, locale, cx);
-        let props = self.render_style_panel(pal, locale, scale, dark, cx);
-        let popover = self.render_style_popover(pal, locale, scale, dark, cx);
+        let comment_layer = self.render_comment_layer(pal, locale, window, cx);
+        let props = self.render_style_panel(pal, locale, scale, dark, window, cx);
+        let popover = self.render_style_popover(pal, locale, scale, dark, window, cx);
+        let export = self.render_export_dialog(pal, locale, window, cx);
+        let mermaid = self.render_mermaid_dialog(pal, locale, window, cx);
 
         div()
             .id("whiteboard-session-overlay")
@@ -1263,15 +1265,15 @@ impl Render for WhiteboardSession {
             .child(surface)
             .children(empty_hint)
             .children(comment_layer)
-            .child(self.render_top_bars(pal, locale, cx))
+            .child(self.render_top_bars(pal, locale, window, cx))
             .child(self.render_comment_button(locale, cx))
             .children(props)
             .children(popover)
-            .children(self.render_find_bar(pal, locale, cx))
-            .children(self.render_comment_list(pal, locale, cx))
+            .children(self.render_find_bar(pal, locale, window, cx))
+            .children(self.render_comment_list(pal, locale, window, cx))
             .child(self.render_view_bar(locale, cx))
-            .children(self.render_export_dialog(pal, locale, cx))
-            .children(self.render_mermaid_dialog(pal, locale, cx))
+            .children(export)
+            .children(mermaid)
             .children(notice_banner)
     }
 }

@@ -160,7 +160,7 @@ impl MarkdownWorkspace {
         };
         let tool_lens_x = motion::spring_px(
             "present-tool-lens-x",
-            tool_idx as f32 * (TOOL_BTN_SIZE + TOOL_GAP),
+            tool_idx as f32 * motion::lens_pitch(TOOL_BTN_SIZE, TOOL_GAP, window),
             motion::LENS_SPRING,
             window,
             cx,
