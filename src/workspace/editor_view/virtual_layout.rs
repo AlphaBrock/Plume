@@ -1,6 +1,7 @@
 //! 虚拟滚动的计算：哪些块要画、每块按多高算、折叠块藏起哪些内容、高度变化后滚动位置怎么补。不依赖窗口。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::markdown::richtext::{RichBlock, RichDoc, RichText};
 use crate::workspace::types::{
@@ -149,7 +150,7 @@ pub(super) fn plan_virtual_blocks(
     pinned_blocks: &[Option<usize>],
     hidden_blocks: &[bool],
     first_measure_budget: usize,
-) -> (Vec<bool>, Vec<f32>, bool) {
+) -> (Vec<bool>, Arc<Vec<f32>>, bool) {
     let total = doc.blocks.len();
     let is_hidden = |i: usize| hidden_blocks.get(i).copied().unwrap_or(false);
 
@@ -205,7 +206,7 @@ pub(super) fn plan_virtual_blocks(
         }
         if !stale {
             if changed {
-                fill_tops(&memo.heights, &mut memo.tops);
+                fill_tops(&memo.heights, Arc::make_mut(&mut memo.tops));
                 let first_measure = &memo.first_measure;
                 memo.unmeasured.retain(|&i| first_measure[i]);
             }
@@ -233,10 +234,11 @@ pub(super) fn plan_virtual_blocks(
         }
         let mut tops = Vec::with_capacity(total + 1);
         fill_tops(&heights, &mut tops);
-        cache.plan = Some(PlanMemo { key, heights, tops, first_measure, unmeasured });
+        cache.plan = Some(PlanMemo { key, heights, tops: Arc::new(tops), first_measure, unmeasured });
     }
     let memo = cache.plan.as_ref().expect("plan filled above");
-    let tops = memo.tops.clone();
+    // 共享而不是复制：大文档的这份表有几百 KB，每帧重新分配时系统可能每次都要重新给内存
+    let tops = Arc::clone(&memo.tops);
     let mut render_flags = vec![!virtual_on; total];
     if !virtual_on {
         for (flag, &hidden) in render_flags.iter_mut().zip(hidden_blocks) {

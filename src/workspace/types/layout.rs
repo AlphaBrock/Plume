@@ -1,6 +1,7 @@
 //! 块排版的测量缓存与估高：每块的高度、边距和虚拟滚动计划用到的数据。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::markdown::blocks::Ctn;
 use crate::markdown::richtext::{LeafAddr, RichBlock, RichDoc, RichText};
@@ -153,7 +154,7 @@ pub(in crate::workspace) struct PlanMemo {
     /// 各块本帧采用的高度（被 `<details>` 折叠隐藏的块为 0）
     pub(in crate::workspace) heights: Vec<f32>,
     /// `heights` 的前缀和：第 i 块的顶部，末尾多一项是文档总高
-    pub(in crate::workspace) tops: Vec<f32>,
+    pub(in crate::workspace) tops: Arc<Vec<f32>>,
     /// 各块是否还从没测过（需要首测）
     pub(in crate::workspace) first_measure: Vec<bool>,
     /// `first_measure` 为真的块下标
