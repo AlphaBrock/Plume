@@ -114,13 +114,7 @@ impl MarkdownWorkspace {
         if self.mode != EditorViewMode::Wysiwyg {
             let cols = cols.clamp(1, 20);
             let body_rows = total_rows.clamp(2, 50) - 1;
-            let header = format!("|{}|", "  |".repeat(cols));
-            let sep = format!("|{}|", " --- |".repeat(cols));
-            let mut md = format!("\n{header}\n{sep}\n");
-            for _ in 0..body_rows {
-                md.push_str(&header);
-                md.push('\n');
-            }
+            let md = empty_table_source(cols, body_rows);
             self.ensure_source_loaded(window, cx);
             self.source_editor.update(cx, |s, cx| {
                 s.insert(md, window, cx);
@@ -703,4 +697,28 @@ impl MarkdownWorkspace {
 
     // ---- WYSIWYG 鼠标命中与拖拽选区 ----
 
+}
+
+/// 源码模式插入的空表格
+fn empty_table_source(cols: usize, body_rows: usize) -> String {
+    let row = format!("|{}\n", "  |".repeat(cols));
+    let sep = format!("|{}\n", " --- |".repeat(cols));
+    format!("\n{row}{sep}{}", row.repeat(body_rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::empty_table_source;
+    use crate::markdown::richtext::{RichBlock, RichDoc};
+
+    #[test]
+    fn table_inserted_in_source_mode_is_a_table() {
+        for (cols, body) in [(1, 1), (3, 2)] {
+            let doc = RichDoc::from_markdown(&empty_table_source(cols, body), None);
+            let [RichBlock::Table { headers, rows, .. }] = doc.blocks.as_slice() else {
+                panic!("expected one table, got {:?}", doc.blocks);
+            };
+            assert_eq!((headers.len(), rows.len()), (cols, body));
+        }
+    }
 }
