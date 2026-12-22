@@ -13,7 +13,7 @@ use crate::media::image_cache::{
     CacheEntry, CachedImage, MAX_DECODE_WIDTH, SYNC_DATA_URI_MAX_BYTES, cache_key_for,
     disk_cache_path, display_decode_width, is_remote_uri, normalize_uri, notify_ui_refresh,
     queue_browser_svg_upgrade, read_svg_browser_cache, resolve_local_image_path,
-    run_bounded_image_job, store, write_disk_cache,
+    ImageLane, run_bounded_image_job, store, write_disk_cache,
 };
 use crate::media::vector_view::VectorView;
 #[cfg(windows)]
@@ -108,13 +108,25 @@ fn spawn_reload(key_owned: String, norm_owned: String, base_owned: Option<std::p
     spawn_reload_with_notify(key_owned, norm_owned, base_owned, None);
 }
 
+/// 派发一次图片加载：要联网下载的排到下载那一队，本地文件和已落盘的远程图不用等它们
+fn run_image_load(norm: String, job: impl FnOnce() + Send + 'static) {
+    run_bounded_image_job(ImageLane::Local, move || {
+        let download = is_remote_uri(&norm) && disk_cache_path(&norm).is_none_or(|path| !path.is_file());
+        if download {
+            run_bounded_image_job(ImageLane::Network, job);
+        } else {
+            job();
+        }
+    });
+}
+
 fn spawn_reload_with_notify(
     key_owned: String,
     norm_owned: String,
     base_owned: Option<std::path::PathBuf>,
     done_tx: Option<futures::channel::oneshot::Sender<Result<(), String>>>,
 ) {
-    run_bounded_image_job(move || {
+    run_image_load(norm_owned.clone(), move || {
         if !is_entry_pending(&key_owned) {
             return;
         }
@@ -425,7 +437,7 @@ pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLook
             };
         }
         let uri_owned = norm;
-        run_bounded_image_job(move || {
+        run_bounded_image_job(ImageLane::Local, move || {
             if !is_entry_pending(&key) {
                 return;
             }
@@ -451,7 +463,7 @@ pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLook
     if !is_remote_uri(&norm) {
         let norm_owned = norm;
         let base_owned = base_dir.map(Path::to_path_buf);
-        run_bounded_image_job(move || {
+        run_bounded_image_job(ImageLane::Local, move || {
             if !is_entry_pending(&key) {
                 return;
             }
@@ -463,7 +475,7 @@ pub fn lookup_image_or_load(raw_uri: &str, base_dir: Option<&Path>) -> ImageLook
 
     // 3. 远程 HTTP/HTTPS 图片：标记 Loading 并在后台线程拉取 + 落盘缓存 + 解码
     let url_owned = norm;
-    run_bounded_image_job(move || {
+    run_image_load(url_owned.clone(), move || {
         if !is_entry_pending(&key) {
             return;
         }

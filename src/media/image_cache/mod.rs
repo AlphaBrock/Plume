@@ -237,15 +237,27 @@ pub fn drain_dropped_images(window: &mut gpui_kit::Window) {
     }
 }
 
-/// 固定大小后台线程池：多图文档仅复用 4 个常驻工作线程，消除每图起线程的栈内存与并发解码峰值。
-fn run_bounded_image_job(job: impl FnOnce() + Send + 'static) {
+/// 图片任务排哪一队。联网下载单独一队：几张不响应的远程图能各占一个线程等上几十秒，
+/// 和本地图混在一起会让整篇文档的图都转圈。
+#[derive(Clone, Copy)]
+enum ImageLane {
+    Local,
+    Network,
+}
+
+/// 固定大小后台线程池：多图文档每队仅复用 4 个常驻工作线程，消除每图起线程的栈内存与并发解码峰值。
+fn run_bounded_image_job(lane: ImageLane, job: impl FnOnce() + Send + 'static) {
     type Job = Box<dyn FnOnce() + Send + 'static>;
     struct Pool {
         queue: Mutex<VecDeque<Job>>,
         cv: Condvar,
     }
-    static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
-    let pool = POOL.get_or_init(|| {
+    static POOLS: [OnceLock<Arc<Pool>>; 2] = [const { OnceLock::new() }; 2];
+    let (slot, name) = match lane {
+        ImageLane::Local => (&POOLS[0], "plume-img"),
+        ImageLane::Network => (&POOLS[1], "plume-net"),
+    };
+    let pool = slot.get_or_init(|| {
         let p = Arc::new(Pool {
             queue: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
@@ -253,7 +265,7 @@ fn run_bounded_image_job(job: impl FnOnce() + Send + 'static) {
         for idx in 0..MAX_BG_IMAGE_WORKERS {
             let worker_pool = p.clone();
             let _ = std::thread::Builder::new()
-                .name(format!("plume-img-{idx}"))
+                .name(format!("{name}-{idx}"))
                 .spawn(move || loop {
                     let task = {
                         let mut q = worker_pool
@@ -1085,6 +1097,24 @@ pub use fetch::{
 #[cfg(test)]
 mod unc_security_tests {
     use super::*;
+
+    #[test]
+    fn stuck_downloads_do_not_block_local_images() {
+        // 占满联网那一队
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let hold = Arc::new(Mutex::new(hold));
+        for _ in 0..MAX_BG_IMAGE_WORKERS {
+            let hold = hold.clone();
+            run_bounded_image_job(ImageLane::Network, move || {
+                let _ = hold.lock().unwrap().recv();
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_bounded_image_job(ImageLane::Local, move || tx.send(()).unwrap());
+        let done = rx.recv_timeout(std::time::Duration::from_secs(10));
+        drop(release);
+        assert!(done.is_ok());
+    }
 
     #[test]
     fn blocks_unc_device_and_remote_file_uris() {

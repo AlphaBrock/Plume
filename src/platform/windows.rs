@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
 };
 use windows::Win32::Networking::WinHttp::{
+    ERROR_WINHTTP_TIMEOUT,
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
     WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
@@ -818,6 +819,11 @@ fn fetch_with_winhttp_once(
     Ok((status_code as u16, content_type, body))
 }
 
+fn is_timeout(err: &anyhow::Error) -> bool {
+    let timeout = windows::core::HRESULT::from_win32(ERROR_WINHTTP_TIMEOUT);
+    err.chain().any(|e| e.downcast_ref::<windows::core::Error>().is_some_and(|e| e.code() == timeout))
+}
+
 /// 发起 HTTP/HTTPS 请求（支持自定义请求头与可选请求体），自动处理系统代理回退与 TLS 1.3 / 1.2 兼容回退。
 pub fn fetch_url_bytes_with_headers_and_body(
     url: &str,
@@ -844,15 +850,20 @@ pub fn fetch_url_bytes_with_headers_and_body(
         return first;
     }
     // 若系统自动代理/PAC 失败，回退直连重试
-    if let Ok(ok) = fetch_with_winhttp_once(
+    let direct = fetch_with_winhttp_once(
         url,
         method,
         WINHTTP_ACCESS_TYPE_NO_PROXY,
         false,
         extra_headers,
         request_body,
-    ) {
-        return Ok(ok);
+    );
+    if direct.is_ok() {
+        return direct;
+    }
+    // 直连也是等到超时：对方根本不响应，换 TLS 版本只会再白等两轮
+    if direct.as_ref().is_err_and(is_timeout) {
+        return first;
     }
     // 若是 HTTPS 且在老旧 Windows Server 2016 上默认未开 TLS 1.2，显式启用 TLS 1.2 重试
     let is_https = url
