@@ -185,11 +185,18 @@ impl MarkdownWorkspace {
         );
         let p_copy = path.to_string_lossy().into_owned();
         let rel_copy = sidebar::relative_display_path(&path, self.folder_root.as_deref());
+        let (pin_label, pin_icon) = if self.prefs.is_pinned(&path) {
+            (locale.text("home_unpin"), "icons/pin-off.svg")
+        } else {
+            (locale.text("home_pin"), "icons/pin.svg")
+        };
         let mut entries = vec![
             MenuEntry::item(locale.text("ctx_open_file"), move |this, window, cx| {
                 this.open_file_from_path(p_open.clone(), window, cx);
             })
             .icon("icons/folder-open.svg", None),
+            MenuEntry::item(pin_label, move |this, _, cx| this.toggle_home_pin(&path, cx))
+                .icon(pin_icon, None),
             MenuEntry::separator(),
             MenuEntry::item(locale.text("tree_rename"), move |this, window, cx| {
                 this.rename_tree_entry(p_rename.clone(), window, cx);

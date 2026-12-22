@@ -2,6 +2,7 @@
 
 mod doc_views;
 pub(in crate::workspace) mod layout;
+pub(in crate::workspace) mod morph;
 mod nav_rail;
 mod settings_view;
 
@@ -54,8 +55,11 @@ impl MarkdownWorkspace {
                 self.home.settings_nav_dir,
             )
         } else {
+            if self.home.tick_view_morph() {
+                window.request_animation_frame();
+            }
             let query = self.home_query(cx);
-            let items = self.home_items(cx);
+            let items = self.home_items(window, cx);
             header = Some(self.render_home_header(pal, locale, &items, cx));
             (
                 self.render_home_doc_area(pal, locale, &query, &items, window, cx),

@@ -72,7 +72,8 @@ impl MarkdownWorkspace {
                 ));
             }
         }
-        for recent in &self.prefs.recent_files {
+        // 每条都要问一次磁盘文件还在不在，只看最近的几条
+        for recent in self.prefs.recent_files.iter().take(12) {
             let p = PathBuf::from(recent);
             if p.is_file() && seen_paths.insert(p.clone()) {
                 let name = p

@@ -31,6 +31,7 @@ pub(in crate::workspace) enum HomePage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowKind {
     ContinueHeading,
+    PinnedHeading,
     RecentHeading,
     /// “只列出最近修改的 200 篇”
     CappedNote,
@@ -52,6 +53,16 @@ pub(in crate::workspace) struct HomeRow {
     pub(super) items: Range<usize>,
 }
 
+/// 一个文件夹或一篇文档画在内容里的哪一块
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::workspace) struct ItemSlot {
+    pub(super) kind: RowKind,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) w: f32,
+    pub(super) h: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(in crate::workspace) struct HomeLayoutInput {
     pub(in crate::workspace) page: HomePage,
@@ -60,6 +71,9 @@ pub(in crate::workspace) struct HomeLayoutInput {
     pub(in crate::workspace) width: f32,
     pub(in crate::workspace) folders: usize,
     pub(in crate::workspace) docs: usize,
+    /// “最近”页的文档里，开头几篇放在“继续写”，接着几篇是置顶的
+    pub(in crate::workspace) lead: usize,
+    pub(in crate::workspace) pinned: usize,
     pub(in crate::workspace) capped: bool,
     /// 搜索时能不能接着搜正文（没有工作区就不能）
     pub(in crate::workspace) can_search_bodies: bool,
@@ -77,6 +91,11 @@ fn columns_for(width: f32, min_w: f32) -> usize {
     (((width + CARD_GAP) / (min_w + CARD_GAP)).floor() as usize).max(1)
 }
 
+/// “继续写”放几篇
+pub(in crate::workspace) fn lead_count(width: f32, recent: usize) -> usize {
+    columns_for(width, CONTINUE_MIN_W).min(CONTINUE_MAX).min(recent)
+}
+
 pub(super) fn is_compact(width: f32) -> bool {
     width < COMPACT_W
 }
@@ -84,28 +103,49 @@ pub(super) fn is_compact(width: f32) -> bool {
 impl HomeLayout {
     pub(in crate::workspace) fn new(input: HomeLayoutInput) -> Self {
         let mut out = Self::default();
-        let HomeLayoutInput { page, grid, width, folders, docs, .. } = input;
+        let HomeLayoutInput { page, grid, width, folders, docs, lead, pinned, .. } = input;
         let total = folders + docs;
-        let mut next = 0;
-        if page == HomePage::Recent && docs > 0 {
-            let columns = columns_for(width, CONTINUE_MIN_W).min(CONTINUE_MAX);
-            next = columns.min(docs);
-            out.push(RowKind::ContinueHeading, HEADING_H, 0..0);
-            out.push(RowKind::Cards { columns, continue_writing: true }, CONTINUE_H, 0..next);
-            if next == total {
-                return out;
+        if page == HomePage::Recent {
+            if lead > 0 {
+                out.push(RowKind::ContinueHeading, HEADING_H, 0..0);
+                out.push(RowKind::Cards { columns: lead, continue_writing: true }, CONTINUE_H, 0..lead);
             }
-            out.height += SECTION_GAP;
-            out.push(RowKind::RecentHeading, HEADING_H, 0..0);
+            let rest = lead + pinned;
+            for (heading, items) in [(RowKind::PinnedHeading, lead..rest), (RowKind::RecentHeading, rest..total)] {
+                if items.is_empty() {
+                    continue;
+                }
+                if out.height > 0.0 {
+                    out.height += SECTION_GAP;
+                }
+                out.push(heading, HEADING_H, 0..0);
+                out.push_items(grid, width, 0, items);
+            }
+            return out;
         }
         if input.capped {
             out.push(RowKind::CappedNote, HEADING_H, 0..0);
         }
+        out.push_items(grid, width, folders, 0..total);
+        if page == HomePage::Search && total > 0 && input.can_search_bodies {
+            out.height += CARD_GAP;
+            out.push(RowKind::SearchBodies, ROW_H, 0..0);
+        }
+        out
+    }
+
+    /// 一段文件夹和文档，画成表格或一排排卡片；前 `folders` 项是文件夹
+    fn push_items(&mut self, grid: bool, width: f32, folders: usize, items: Range<usize>) {
+        let out = self;
+        let (mut next, total) = (items.start, items.end);
         // 文件夹始终是列表最上面的几行；宫格只管文档
-        let listed_to = if grid { folders } else { total };
+        let listed_to = if grid { next + folders } else { total };
         if next < listed_to {
             let top = out.height;
-            out.push(RowKind::TableHead, TABLE_HEAD_H, 0..0);
+            // 宫格里这张表只有文件夹，没有时间和大小可写
+            if !grid {
+                out.push(RowKind::TableHead, TABLE_HEAD_H, 0..0);
+            }
             for ix in next..listed_to {
                 let kind = if ix < folders { RowKind::Folder } else { RowKind::Doc };
                 out.push(kind, ROW_H, ix..ix + 1);
@@ -127,11 +167,6 @@ impl HomeLayout {
                 }
             }
         }
-        if page == HomePage::Search && total > 0 && input.can_search_bodies {
-            out.height += CARD_GAP;
-            out.push(RowKind::SearchBodies, ROW_H, 0..0);
-        }
-        out
     }
 
     fn push(&mut self, kind: RowKind, h: f32, items: Range<usize>) {
@@ -139,11 +174,33 @@ impl HomeLayout {
         self.height += h;
     }
 
+    pub(in crate::workspace) fn height(&self) -> f32 {
+        self.height
+    }
+
     /// 视口里看得见的行。`top` 是视口上边在内容里的位置
     pub(super) fn visible(&self, top: f32, viewport_h: f32) -> &[HomeRow] {
         let start = self.rows.partition_point(|r| r.y + r.h < top - OVERSCAN);
         let end = self.rows.partition_point(|r| r.y <= top + viewport_h + OVERSCAN);
         &self.rows[start..end.max(start)]
+    }
+
+    /// 每一项的位置，顺序和项目一样
+    pub(in crate::workspace) fn slots(&self, width: f32) -> Vec<ItemSlot> {
+        self.rows
+            .iter()
+            .flat_map(|row| {
+                let columns = if let RowKind::Cards { columns, .. } = row.kind { columns } else { 1 };
+                let w = (width - CARD_GAP * (columns - 1) as f32) / columns as f32;
+                (0..row.items.len()).map(move |column| ItemSlot {
+                    kind: row.kind,
+                    x: column as f32 * (w + CARD_GAP),
+                    y: row.y,
+                    w,
+                    h: row.h,
+                })
+            })
+            .collect()
     }
 
     /// 第 `item` 项所在的行的上边和下边
@@ -193,9 +250,46 @@ mod tests {
             width,
             folders,
             docs,
+            lead: if page == HomePage::Recent { lead_count(width, docs) } else { 0 },
+            pinned: 0,
             capped: false,
             can_search_bodies: true,
         })
+    }
+
+    #[test]
+    fn pinned_documents_get_their_own_section() {
+        let kinds = |lead: usize, pinned: usize, docs: usize, grid: bool| {
+            let l = HomeLayout::new(HomeLayoutInput {
+                page: HomePage::Recent,
+                grid,
+                width: 1064.0,
+                folders: 0,
+                docs,
+                lead,
+                pinned,
+                capped: false,
+                can_search_bodies: true,
+            });
+            let placed: Vec<usize> = l.rows.iter().flat_map(|r| r.items.clone()).collect();
+            assert_eq!(placed, (0..docs).collect::<Vec<_>>());
+            assert!(l.rows.windows(2).all(|w| w[0].y + w[0].h <= w[1].y));
+            let headings: Vec<RowKind> = l
+                .rows
+                .iter()
+                .map(|r| r.kind)
+                .filter(|k| matches!(k, RowKind::ContinueHeading | RowKind::PinnedHeading | RowKind::RecentHeading))
+                .collect();
+            (headings, l.tables.len())
+        };
+        use RowKind::{ContinueHeading, PinnedHeading, RecentHeading};
+        assert_eq!(kinds(3, 2, 9, false), (vec![ContinueHeading, PinnedHeading, RecentHeading], 2));
+        assert_eq!(kinds(3, 2, 9, true), (vec![ContinueHeading, PinnedHeading, RecentHeading], 0));
+        assert_eq!(kinds(3, 0, 9, false), (vec![ContinueHeading, RecentHeading], 1));
+        assert_eq!(kinds(1, 2, 3, false), (vec![ContinueHeading, PinnedHeading], 1));
+        assert_eq!(kinds(0, 2, 2, false), (vec![PinnedHeading], 1), "只有置顶、没有最近打开的");
+        assert_eq!(kinds(2, 0, 2, false), (vec![ContinueHeading], 0));
+        assert_eq!(kinds(0, 0, 0, false), (vec![], 0));
     }
 
     #[test]
@@ -215,6 +309,17 @@ mod tests {
     }
 
     #[test]
+    fn every_item_has_a_slot_inside_the_content() {
+        for grid in [false, true] {
+            let l = layout(HomePage::Library, grid, 1064.0, 2, 9);
+            let slots = l.slots(1064.0);
+            assert_eq!(slots.len(), 11);
+            assert!(slots.iter().all(|s| s.x >= 0.0 && s.x + s.w <= 1064.01 && s.y + s.h <= l.height));
+            assert!(slots.windows(2).all(|p| p[1].y > p[0].y || p[1].x >= p[0].x + p[0].w));
+        }
+    }
+
+    #[test]
     fn the_continue_row_follows_the_width() {
         let first = |width: f32| {
             layout(HomePage::Recent, false, width, 0, 9)
@@ -224,6 +329,16 @@ mod tests {
                 .map(|r| r.items.len())
         };
         assert_eq!((first(504.0), first(600.0), first(1064.0)), (Some(1), Some(2), Some(3)));
+    }
+
+    #[test]
+    fn the_grid_lists_folders_without_a_table_head() {
+        let heads = |grid: bool| {
+            let l = layout(HomePage::Library, grid, 1064.0, 2, 3);
+            assert_eq!(l.tables[0].0, 0.0);
+            l.rows.iter().filter(|r| r.kind == RowKind::TableHead).count()
+        };
+        assert_eq!((heads(false), heads(true)), (1, 0));
     }
 
     #[test]

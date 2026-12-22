@@ -1,17 +1,21 @@
 //! 应用偏好设置持久化（`%APPDATA%/Plume/settings.json`），文件损坏时自动回退默认值。
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use super::data_dir;
 use super::fileio;
 use super::home::HomeSort;
+use super::sidebar::{path_within, remap_moved_path, same_path};
 
-const MAX_RECENT_FILES: usize = 12;
+const MAX_RECENT_FILES: usize = 50;
+/// 同一篇文档这么久以内再次打开或保存，不更新打开时间，免得每次保存都写一遍设置文件
+const REOPEN_SECS: u64 = 60;
 const MAX_WORKSPACES: usize = 16;
 const MAX_RECENT_EMOJIS: usize = 20;
 
@@ -165,7 +169,12 @@ pub struct WorkspacePrefs {
     pub workspaces: Vec<String>,
     /// 最近使用的 Emoji 列表（表情选择器顶部「最近」分组）
     pub recent_emojis: Vec<String>,
+    /// 最近打开的文档，最后打开的在最前
     pub recent_files: Vec<String>,
+    /// 最近打开的和置顶的文档最后一次打开的时间（Unix 秒）；旧版本留下的记录没有时间
+    pub opened_at: BTreeMap<String, u64>,
+    /// 主页里置顶的文档，先置顶的在前
+    pub pinned_files: Vec<String>,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
     pub focus_mode: bool,
@@ -216,6 +225,8 @@ pub struct WorkspacePrefs {
     pub home_grid: bool,
     pub home_sort: HomeSort,
     pub home_sort_desc: bool,
+    /// 文件库里连子文件夹中的文档一起列出
+    pub home_subfolders: bool,
     /// 上次打开着的标签（文件路径）和当前标签下标，下次启动恢复
     pub open_tabs: Vec<String>,
     pub active_tab: usize,
@@ -266,6 +277,8 @@ impl Default for WorkspacePrefs {
             workspaces: Vec::new(),
             recent_emojis: Vec::new(),
             recent_files: Vec::new(),
+            opened_at: BTreeMap::new(),
+            pinned_files: Vec::new(),
             sidebar_open: true,
             sidebar_width: 264.0,
             focus_mode: false,
@@ -291,9 +304,10 @@ impl Default for WorkspacePrefs {
             image_escape_url: true,
             image_uploader: ImageUploaderKind::PicGoApp,
             picgo_path: String::new(),
-            home_grid: true,
+            home_grid: false,
             home_sort: HomeSort::Modified,
             home_sort_desc: true,
+            home_subfolders: false,
             open_tabs: Vec::new(),
             active_tab: 0,
             agent_enabled: false,
@@ -307,10 +321,77 @@ impl Default for WorkspacePrefs {
 }
 
 impl WorkspacePrefs {
+    /// 记下刚刚打开（或保存）了这篇文档
     pub fn record_recent(&mut self, path: &str) {
-        self.recent_files.retain(|existing| existing != path);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.record_recent_at(path, now);
+    }
+
+    fn record_recent_at(&mut self, path: &str, now: u64) {
+        let file = Path::new(path);
+        let is_last = self.recent_files.first().is_some_and(|p| p == path);
+        if is_last && self.opened_secs(file).is_some_and(|t| now.saturating_sub(t) < REOPEN_SECS) {
+            return;
+        }
+        self.recent_files.retain(|p| !same_path(Path::new(p), file));
         self.recent_files.insert(0, path.to_string());
         self.recent_files.truncate(MAX_RECENT_FILES);
+        self.opened_at.retain(|p, _| !same_path(Path::new(p), file));
+        self.opened_at.insert(path.to_string(), now);
+        self.prune_opened_at();
+    }
+
+    /// 最后一次打开的时间（Unix 秒），没有记录时为 `None`
+    pub fn opened_secs(&self, path: &Path) -> Option<u64> {
+        self.opened_at.iter().find(|(p, _)| same_path(Path::new(p), path)).map(|(_, t)| *t)
+    }
+
+    fn prune_opened_at(&mut self) {
+        let Self { recent_files, pinned_files, opened_at, .. } = self;
+        opened_at.retain(|p, _| {
+            recent_files.iter().chain(pinned_files.iter()).any(|kept| same_path(Path::new(kept), Path::new(p)))
+        });
+    }
+
+    pub fn is_pinned(&self, path: &Path) -> bool {
+        self.pinned_files.iter().any(|p| same_path(Path::new(p), path))
+    }
+
+    pub fn toggle_pinned(&mut self, path: &Path) {
+        if self.is_pinned(path) {
+            self.pinned_files.retain(|p| !same_path(Path::new(p), path));
+            self.prune_opened_at();
+        } else {
+            self.pinned_files.push(path.to_string_lossy().into_owned());
+        }
+    }
+
+    /// 文件或文件夹移到了 `new`：最近打开、置顶和打开时间跟着换路径
+    pub fn remap_files(&mut self, old: &Path, new: &Path) {
+        let moved = |s: &str| {
+            remap_moved_path(Path::new(s), old, new).map(|p| p.to_string_lossy().into_owned())
+        };
+        for s in self.recent_files.iter_mut().chain(&mut self.pinned_files) {
+            if let Some(p) = moved(s) {
+                *s = p;
+            }
+        }
+        self.opened_at =
+            std::mem::take(&mut self.opened_at).into_iter().map(|(p, t)| (moved(&p).unwrap_or(p), t)).collect();
+    }
+
+    /// 文件或文件夹删掉了：从最近打开和置顶里去掉它和它里面的文档
+    pub fn forget_files(&mut self, path: &Path) {
+        let keep = |s: &String| !path_within(Path::new(s), path);
+        self.recent_files.retain(keep);
+        self.pinned_files.retain(keep);
+        self.prune_opened_at();
+    }
+
+    /// 点列表的表头：换成按这一列排，已经是这一列就反向。名称从 A 开始，时间从最近开始
+    pub fn sort_home_by(&mut self, sort: HomeSort) {
+        self.home_sort_desc = if self.home_sort == sort { !self.home_sort_desc } else { sort == HomeSort::Modified };
+        self.home_sort = sort;
     }
 
     /// 登记工作区：新的排在最前面，已经登记过的留在原来的位置（切换工作区时列表顺序不变）
@@ -547,13 +628,78 @@ mod tests {
     #[test]
     fn recent_files_deduplicates_and_caps() {
         let mut prefs = WorkspacePrefs::default();
-        for i in 0..20 {
+        for i in 0..MAX_RECENT_FILES + 8 {
             prefs.record_recent(&format!("C:/notes/{i}.md"));
         }
         assert_eq!(prefs.recent_files.len(), MAX_RECENT_FILES);
         prefs.record_recent("C:/notes/10.md");
         assert_eq!(prefs.recent_files[0], "C:/notes/10.md");
         assert_eq!(prefs.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(prefs.opened_at.len(), MAX_RECENT_FILES, "挤出去的文档不留打开时间");
+        prefs.record_recent("c:/Notes/10.md");
+        assert_eq!(prefs.recent_files.len(), MAX_RECENT_FILES, "只差大小写的是同一篇");
+    }
+
+    #[test]
+    fn opened_times_follow_renames_and_skip_quick_repeats() {
+        let mut prefs = WorkspacePrefs::default();
+        let at = |prefs: &WorkspacePrefs, p: &str| prefs.opened_secs(Path::new(p));
+        prefs.record_recent_at("C:/n/a.md", 1000);
+        prefs.record_recent_at("C:/n/a.md", 1030);
+        assert_eq!(at(&prefs, "C:/n/a.md"), Some(1000), "一分钟内再保存不重写设置");
+        prefs.record_recent_at("C:/n/a.md", 1100);
+        assert_eq!(at(&prefs, "c:/N/a.md"), Some(1100));
+        prefs.record_recent_at("C:/n/b.md", 1110);
+        prefs.record_recent_at("C:/n/a.md", 1120);
+        assert_eq!(prefs.recent_files, ["C:/n/a.md", "C:/n/b.md"]);
+        assert_eq!(at(&prefs, "C:/n/a.md"), Some(1120), "换了顺序就要更新");
+
+        prefs.toggle_pinned(Path::new("C:/n/b.md"));
+        prefs.remap_files(Path::new("C:/n"), Path::new("C:/m"));
+        assert!(prefs.is_pinned(Path::new("C:/m/b.md")) && !prefs.is_pinned(Path::new("C:/n/b.md")));
+        assert_eq!(at(&prefs, "C:/m/b.md"), Some(1110));
+
+        prefs.forget_files(Path::new("C:/m/b.md"));
+        assert!(prefs.pinned_files.is_empty());
+        assert_eq!(prefs.recent_files.len(), 1);
+        assert_eq!(at(&prefs, "C:/m/b.md"), None);
+    }
+
+    #[test]
+    fn pinned_files_keep_their_opened_time_after_leaving_the_recent_list() {
+        let mut prefs = WorkspacePrefs::default();
+        prefs.record_recent_at("C:/n/pin.md", 5);
+        prefs.toggle_pinned(Path::new("C:/N/PIN.md"));
+        for i in 0..MAX_RECENT_FILES as u64 {
+            prefs.record_recent_at(&format!("C:/n/{i}.md"), 100 + i);
+        }
+        assert!(!prefs.recent_files.iter().any(|p| p == "C:/n/pin.md"));
+        assert_eq!(prefs.opened_secs(Path::new("C:/n/pin.md")), Some(5));
+        prefs.toggle_pinned(Path::new("C:/n/pin.md"));
+        assert_eq!(prefs.opened_secs(Path::new("C:/n/pin.md")), None);
+    }
+
+    #[test]
+    fn settings_from_older_versions_keep_their_view_and_recent_files() {
+        let old: WorkspacePrefs =
+            serde_json::from_str(r#"{"recent_files": ["C:/n/a.md"], "home_grid": true}"#).unwrap();
+        assert!(old.home_grid, "原来用宫格的不变");
+        assert_eq!(old.recent_files.len(), 1);
+        assert_eq!(old.opened_secs(Path::new("C:/n/a.md")), None);
+        assert!(!WorkspacePrefs::default().home_grid);
+    }
+
+    #[test]
+    fn clicking_a_header_again_reverses_the_order() {
+        let mut prefs = WorkspacePrefs::default();
+        let mut click = |sort| {
+            prefs.sort_home_by(sort);
+            (prefs.home_sort, prefs.home_sort_desc)
+        };
+        assert_eq!(click(HomeSort::Modified), (HomeSort::Modified, false));
+        assert_eq!(click(HomeSort::Name), (HomeSort::Name, false));
+        assert_eq!(click(HomeSort::Name), (HomeSort::Name, true));
+        assert_eq!(click(HomeSort::Modified), (HomeSort::Modified, true));
     }
 
     #[test]

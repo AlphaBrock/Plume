@@ -494,12 +494,13 @@ impl MarkdownWorkspace {
             .clone()
             .or_else(|| self.folder_root.clone());
         let root_dir = self.folder_root.clone();
-        let recent = self.prefs.recent_files.clone();
+        let (recent, pinned) = (self.prefs.recent_files.clone(), self.prefs.pinned_files.clone());
+        let subfolders = self.prefs.home_subfolders;
         let scan_gen = self.home.begin_scan();
         cx.spawn(async move |this, cx| {
             let snapshot = cx
                 .background_spawn(async move {
-                    home::scan_home_with_root(dir.as_deref(), root_dir.as_deref(), &recent)
+                    home::scan_home_with_root(dir.as_deref(), root_dir.as_deref(), subfolders, &recent, &pinned)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

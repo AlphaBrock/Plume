@@ -3,6 +3,7 @@
 //!
 //! 主页搜索框、PicGo 路径框等输入框是 GPUI 实体，留在工作区上；这里只放纯数据，不依赖 GPUI 就能测。
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use crate::storage::home::{HomeDocItem, HomeSnapshot};
 use crate::storage::sidebar::path_within;
 use crate::ui::motion::ViewDirection;
 use crate::whiteboard::WbError;
+use crate::workspace::home_view::morph::ViewMorph;
 use crate::workspace::types::{HomeTab, PicGoVerifyState, SettingsPage, UpdateCheckState};
 
 fn settings_page_order(page: SettingsPage) -> usize {
@@ -96,6 +98,8 @@ pub(in crate::workspace) struct HomeSettingsState {
     /// 已经要求打开、还在扫描的目录：扫完才换内容，旧内容不会先滑进来一次
     pending_dir: Option<PendingDir>,
     pub(in crate::workspace) scroll: ScrollHandle,
+    /// 列表和宫格切换的过渡；换了一批内容就作废
+    pub(in crate::workspace) view_morph: Cell<Option<ViewMorph>>,
     /// 方向键选中的文件夹或文档
     pub(in crate::workspace) selected: Option<PathBuf>,
     /// 左栏文件夹树里展开的文件夹
@@ -139,6 +143,7 @@ impl HomeSettingsState {
             scan_gen: 0,
             pending_dir: None,
             scroll: ScrollHandle::new(),
+            view_morph: Cell::new(None),
             selected: None,
             expanded: HashSet::new(),
             tree_collapsed: false,
@@ -207,7 +212,23 @@ impl HomeSettingsState {
     /// 换了一批内容：回到顶部，取消选中
     pub(in crate::workspace) fn content_replaced(&mut self) {
         self.selected = None;
+        self.view_morph.set(None);
         self.scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    /// 画主页的每一帧开头调用一次，返回列表和宫格的过渡还在不在动
+    pub(in crate::workspace) fn tick_view_morph(&self) -> bool {
+        let Some(mut morph) = self.view_morph.get() else {
+            return false;
+        };
+        let moving = morph.tick();
+        self.view_morph.set(Some(morph));
+        moving
+    }
+
+    /// 正在进行的过渡，停稳了就没有
+    pub(in crate::workspace) fn moving_view_morph(&self) -> Option<ViewMorph> {
+        self.view_morph.get().filter(ViewMorph::is_moving)
     }
 
     /// 还没有浏览目录、或当前浏览目录已经不在工作区根目录下时，落回工作区根目录
@@ -241,6 +262,7 @@ impl HomeSettingsState {
             return false;
         }
         let changed = self.snapshot.dir != snapshot.dir;
+        let regrouped = self.snapshot.subfolders != snapshot.subfolders;
         self.snapshot = snapshot;
         self.loaded = true;
         if let Some(pending) = self.pending_dir.take()
@@ -253,6 +275,8 @@ impl HomeSettingsState {
             }
             self.content_replaced();
             self.selected = pending.select;
+        } else if regrouped && self.tab == HomeTab::AllDocs {
+            self.content_replaced();
         }
         true
     }
@@ -464,6 +488,11 @@ mod tests {
         scan(&mut h);
         assert_eq!(h.tab_anim_epoch, epoch + 1);
         assert!(h.selected.is_some());
+        // 打开“包含子文件夹”：换了一批内容，取消选中，不播放
+        let seq = h.begin_scan();
+        let all = HomeSnapshot { dir: h.browse_dir.clone(), subfolders: true, ..Default::default() };
+        assert!(h.accept_scan(seq, all));
+        assert_eq!((h.tab_anim_epoch, h.selected.is_none()), (epoch + 1, true));
         // 键盘回上级：不播放，停在刚才的文件夹上
         h.go_to_dir(PathBuf::from("ws/a"), false);
         scan(&mut h);

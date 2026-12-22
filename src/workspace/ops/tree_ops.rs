@@ -528,7 +528,7 @@ impl MarkdownWorkspace {
                 *s = p.to_string_lossy().into_owned();
             }
         };
-        self.prefs.recent_files.iter_mut().for_each(remap);
+        self.prefs.remap_files(old, new);
         self.prefs.workspaces.iter_mut().for_each(remap);
         if let Some(last) = self.prefs.last_folder.as_mut() {
             remap(last);
@@ -641,7 +641,7 @@ impl MarkdownWorkspace {
         }
         self.save_session();
         let gone = |s: &String| sidebar::path_within(Path::new(s), path);
-        self.prefs.recent_files.retain(|s| !gone(s));
+        self.prefs.forget_files(path);
         self.prefs.workspaces.retain(|s| !gone(s));
         storage::save_prefs(&self.prefs);
         self.refresh_workspace_tree(None, cx);

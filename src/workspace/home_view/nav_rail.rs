@@ -382,7 +382,7 @@ impl MarkdownWorkspace {
                             "home-tab-recent",
                             "icons/clock.svg",
                             locale.text("home_tab_recent"),
-                            self.home.snapshot.recent_docs.len(),
+                            self.home.snapshot.recent_page_total(),
                             nav_tab == HomeTab::Recent,
                             HomeTab::Recent,
                             cx,

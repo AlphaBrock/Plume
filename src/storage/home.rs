@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::storage::sidebar::{is_ignored_entry_name, is_markdown_file, path_within};
+use crate::storage::sidebar::{is_ignored_entry_name, is_markdown_file, path_within, same_path};
 
 const MAX_SNIPPET_BYTES: usize = 3072;
 const MAX_SNIPPET_LINES: usize = 6;
@@ -59,14 +59,26 @@ pub struct HomeSnapshot {
     pub tree: Vec<HomeFolderItem>,
     /// `dir` 的直接子文件夹
     pub folders: Vec<HomeFolderItem>,
-    /// 当前浏览目录直接包含的文档，超过 `MAX_HOME_ITEMS` 篇时只有最近修改的那些
+    /// `docs` 里也有子文件夹中的文档
+    pub subfolders: bool,
+    /// 当前浏览目录包含的文档，超过 `MAX_HOME_ITEMS` 篇时只有最近修改的那些
     pub docs: Vec<HomeDocItem>,
-    /// 当前浏览目录直接包含的文档总数（不受 `docs` 的上限影响）
+    /// 当前浏览目录包含的文档总数（不受 `docs` 的上限影响）
     pub dir_doc_total: usize,
     /// 整个工作区的文档总数（含子文件夹）
     pub workspace_doc_total: usize,
     /// 按打开时间从新到旧
     pub recent_docs: Vec<HomeDocItem>,
+    /// 置顶的文档，先置顶的在前
+    pub pinned_docs: Vec<HomeDocItem>,
+}
+
+impl HomeSnapshot {
+    /// “最近”页一共列出多少篇：最近打开的，加上不在其中的置顶文档
+    pub fn recent_page_total(&self) -> usize {
+        let only_pinned = |d: &&HomeDocItem| !self.recent_docs.iter().any(|r| same_path(&r.path, &d.path));
+        self.recent_docs.len() + self.pinned_docs.iter().filter(only_pinned).count()
+    }
 }
 
 fn modified_unix_secs(meta: &fs::Metadata) -> u64 {
@@ -118,12 +130,13 @@ fn read_entries(dir: &Path, budget: &mut usize) -> DirEntries {
     out
 }
 
-/// 把 `dirs` 和它们下面的文件夹依次放进 `tree`，返回里面一共有多少文档
+/// 把 `dirs` 和它们下面的文件夹依次放进 `tree`，每个文件夹里的文档交给 `found`，返回一共有多少文档
 fn walk_folders(
     dirs: Vec<(String, PathBuf)>,
     depth: usize,
     budget: &mut usize,
     tree: &mut Vec<HomeFolderItem>,
+    found: &mut dyn FnMut(Vec<PathBuf>),
 ) -> usize {
     let mut total = 0;
     for (name, path) in dirs {
@@ -136,7 +149,9 @@ fn walk_folders(
             continue;
         }
         let entries = read_entries(&tree[ix].path, budget);
-        let count = entries.docs.len() + walk_folders(entries.dirs, depth + 1, budget, tree);
+        let own_docs = entries.docs.len();
+        found(entries.docs);
+        let count = own_docs + walk_folders(entries.dirs, depth + 1, budget, tree, found);
         tree[ix].has_children = tree.len() > ix + 1;
         tree[ix].doc_count = count;
         total += count;
@@ -148,7 +163,7 @@ fn walk_folders(
 fn scan_tree(root: &Path) -> (Vec<HomeFolderItem>, usize) {
     let entries = read_entries(root, &mut { usize::MAX });
     let mut tree = Vec::new();
-    let total = entries.docs.len() + walk_folders(entries.dirs, 0, &mut 0, &mut tree);
+    let total = entries.docs.len() + walk_folders(entries.dirs, 0, &mut 0, &mut tree, &mut |_| {});
     (tree, total)
 }
 
@@ -362,7 +377,7 @@ fn extract_summary(text: &str, fallback_title: &str) -> (String, Vec<String>, bo
     )
 }
 
-/// 目录直接包含的文档（有上限）和文档总数
+/// 读出这些文档的摘要（有上限），并返回文档总数
 fn scan_docs(mut paths: Vec<PathBuf>) -> (Vec<HomeDocItem>, usize) {
     let total = paths.len();
     // 文档超过上限时按修改时间保留最新的 MAX_HOME_ITEMS 篇，避免刚新建的中文/靠后文件被截断
@@ -383,16 +398,27 @@ fn scan_docs(mut paths: Vec<PathBuf>) -> (Vec<HomeDocItem>, usize) {
     (paths.iter().filter_map(|path| inspect_doc(path)).collect(), total)
 }
 
-/// 在后台线程扫描主页要显示的内容：当前目录、整个工作区的文件夹树、最近打开的文档。
+fn inspect_all(paths: &[String]) -> Vec<HomeDocItem> {
+    paths.iter().filter_map(|raw| inspect_doc(Path::new(raw))).collect()
+}
+
+/// 在后台线程扫描主页要显示的内容：当前目录、整个工作区的文件夹树、最近打开的和置顶的文档。
+/// `subfolders` 为真时把子文件夹里的文档也列进来
 pub fn scan_home_with_root(
     browse_dir: Option<&Path>,
     root_dir: Option<&Path>,
+    subfolders: bool,
     recent_paths: &[String],
+    pinned_paths: &[String],
 ) -> HomeSnapshot {
     let (tree, workspace_doc_total) = root_dir.map(scan_tree).unwrap_or_default();
-    let entries = browse_dir
+    let mut entries = browse_dir
         .map(|dir| read_entries(dir, &mut { usize::MAX }))
         .unwrap_or_default();
+    if subfolders {
+        let docs = &mut entries.docs;
+        walk_folders(entries.dirs.clone(), 0, &mut 0, &mut Vec::new(), &mut |more| docs.extend(more));
+    }
     let folders = entries
         .dirs
         .into_iter()
@@ -405,16 +431,17 @@ pub fn scan_home_with_root(
         })
         .collect();
     let (docs, dir_doc_total) = scan_docs(entries.docs);
-    let recent_docs = recent_paths.iter().filter_map(|raw| inspect_doc(Path::new(raw))).collect();
 
     HomeSnapshot {
         dir: browse_dir.map(Path::to_path_buf),
         tree,
         folders,
+        subfolders,
         docs,
         dir_doc_total,
         workspace_doc_total,
-        recent_docs,
+        recent_docs: inspect_all(recent_paths),
+        pinned_docs: inspect_all(pinned_paths),
     }
 }
 
@@ -447,7 +474,7 @@ pub fn find_docs(paths: &[PathBuf], query: &str, cancelled: &dyn Fn() -> bool) -
 /// 测试与基准辅助：以同一目录同时作为浏览目录与工作区根目录扫描主页快照。
 #[cfg(test)]
 pub fn scan_home(dir: Option<&Path>, recent_paths: &[String]) -> HomeSnapshot {
-    scan_home_with_root(dir, dir, recent_paths)
+    scan_home_with_root(dir, dir, false, recent_paths, &[])
 }
 
 /// 格式化相对修改时间（如 `刚刚`、`12 分钟前`、`3 小时前`、`5 天前`）。
@@ -571,8 +598,19 @@ mod tests {
         assert_eq!(at_root.tree[0].doc_count, 151);
         assert_eq!((at_root.dir_doc_total, at_root.workspace_doc_total), (1, 152));
         // 进了子文件夹，工作区总数不变
-        let in_sub = scan_home_with_root(Some(&root.join("a")), Some(&root), &[]);
+        let in_sub = scan_home_with_root(Some(&root.join("a")), Some(&root), false, &[], &[]);
         assert_eq!((in_sub.dir_doc_total, in_sub.workspace_doc_total), (150, 152));
+
+        // 包含子文件夹：最深的也列出来，总数和左栏的一致；置顶的不必在当前文件夹里
+        let pinned = [root.join("top.md").to_string_lossy().into_owned()];
+        let all = scan_home_with_root(Some(&root.join("a")), Some(&root), true, &[], &pinned);
+        assert!(all.subfolders);
+        assert_eq!(all.dir_doc_total, all.tree[0].doc_count);
+        assert!(all.docs.iter().any(|d| d.file_name == "deep.md"));
+        assert_eq!(all.pinned_docs.len(), 1);
+        assert_eq!(all.recent_page_total(), 1);
+        let again = scan_home_with_root(None, None, false, &pinned, &pinned);
+        assert_eq!(again.recent_page_total(), 1, "又置顶又最近打开的只算一篇");
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -615,7 +653,7 @@ mod tests {
         fs::create_dir_all(&sub2).unwrap();
         fs::write(sub1.join("note.md"), "# Note").unwrap();
 
-        let snap = scan_home_with_root(Some(&sub1), Some(&root), &[]);
+        let snap = scan_home_with_root(Some(&sub1), Some(&root), false, &[], &[]);
         let tree: Vec<(&str, usize, usize, bool)> = snap
             .tree
             .iter()

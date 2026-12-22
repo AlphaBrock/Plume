@@ -92,6 +92,13 @@ fn push_exported_notification(path: PathBuf, window: &mut Window, cx: &mut App) 
 }
 
 impl MarkdownWorkspace {
+    /// 打开了一篇已经在标签里的文档：也算一次打开，主页的“最近”按它排
+    fn note_doc_reopened(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.prefs.record_recent(&path.to_string_lossy());
+        storage::save_prefs(&self.prefs);
+        self.mark_home_dirty_or_refresh(cx);
+    }
+
     /// 取消所有在途的异步文档打开请求并清除加载过渡骨架。
     pub(in crate::workspace) fn cancel_pending_doc_open(&mut self) {
         let had = self.pending_doc_open.take().is_some();
@@ -247,6 +254,7 @@ impl MarkdownWorkspace {
         let locale = Self::locale(cx);
         // 读文件期间别处已经打开了它（不取消同批次仍在读盘的其它文件）
         if self.focus_open_tab(&path, preview, window, cx) {
+            self.note_doc_reopened(&path, cx);
             if !from_tree {
                 self.ensure_sidebar_tree_for_active_doc(cx);
             }
@@ -300,6 +308,7 @@ impl MarkdownWorkspace {
     ) {
         self.close_whiteboard_editor_if_open(window, cx);
         if self.focus_open_tab(&path, preview, window, cx) {
+            self.note_doc_reopened(&path, cx);
             if !from_tree {
                 self.ensure_sidebar_tree_for_active_doc(cx);
             }

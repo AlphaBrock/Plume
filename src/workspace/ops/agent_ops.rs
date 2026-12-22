@@ -895,8 +895,7 @@ impl MarkdownWorkspace {
         // 打开着的标签保留内存里的正文，标签名划掉（和在目录树里删除一样）
         self.detach_deleted_tabs(path, cx);
         self.save_session();
-        let gone = |s: &String| sidebar::path_within(Path::new(s), path);
-        self.prefs.recent_files.retain(|s| !gone(s));
+        self.prefs.forget_files(path);
         storage::save_prefs(&self.prefs);
         self.refresh_workspace_tree(None, cx);
     }

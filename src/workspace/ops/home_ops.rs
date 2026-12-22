@@ -9,10 +9,11 @@ use gpui_kit::{App, AppContext, Context, KeyDownEvent, Window, point, px};
 
 use crate::search;
 use crate::storage::home::{self, HomeDocItem, HomeFolderItem, HomeSort};
-use crate::storage::sidebar;
+use crate::storage::{self, sidebar};
 use crate::ui::theme;
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::home_view::layout::{HomeLayout, HomeLayoutInput, HomePage, HomeStep};
+use crate::workspace::home_view::layout::{self, HomeLayout, HomeLayoutInput, HomePage, HomeStep};
+use crate::workspace::home_view::morph::{ViewMorph, anchored_scroll};
 use crate::workspace::types::HomeTab;
 
 /// 输入停顿多久后才去读盘搜索；已经在内存里的文档不用等，立即筛出来
@@ -25,12 +26,17 @@ const CONTENT_MAX_W: f32 = 1120.0;
 pub(in crate::workspace) const CONTENT_PAD_X: f32 = 28.0;
 /// 内容区滚动时第一行上面留的空
 pub(in crate::workspace) const CONTENT_PAD_TOP: f32 = 6.0;
+/// 滚到底时最后一行下面留的空
+pub(in crate::workspace) const CONTENT_PAD_BOTTOM: f32 = 28.0;
 
 /// 主页内容区这一刻要列出的东西，已经筛好、排好
 pub(in crate::workspace) struct HomeItems<'a> {
     pub(in crate::workspace) page: HomePage,
     pub(in crate::workspace) folders: Vec<&'a HomeFolderItem>,
     pub(in crate::workspace) docs: Vec<&'a HomeDocItem>,
+    /// “最近”页：`docs` 开头这么多篇放在“继续写”，接着这么多篇是置顶的
+    pub(in crate::workspace) lead: usize,
+    pub(in crate::workspace) pinned: usize,
     /// 文件夹里的文档没有全部列出来
     pub(in crate::workspace) capped: bool,
 }
@@ -56,13 +62,29 @@ impl HomeItems<'_> {
     }
 }
 
+/// “最近”页的文档：“继续写”、置顶、其余最近打开的。每篇只出现一次（选中和动画都按路径认），
+/// 在“继续写”里的置顶文档不再重复列在置顶区。返回文档和前两段各有几篇
+fn arrange_recent<'a>(
+    recent: &'a [HomeDocItem],
+    pinned: &'a [HomeDocItem],
+    lead: usize,
+) -> (Vec<&'a HomeDocItem>, usize, usize) {
+    let is_in = |list: &[HomeDocItem], doc: &HomeDocItem| list.iter().any(|d| sidebar::same_path(&d.path, &doc.path));
+    let (first, rest) = recent.split_at(lead.min(recent.len()));
+    let mut docs: Vec<&HomeDocItem> = first.iter().collect();
+    docs.extend(pinned.iter().filter(|d| !is_in(first, d)));
+    let pinned_shown = docs.len() - first.len();
+    docs.extend(rest.iter().filter(|d| !is_in(pinned, d)));
+    (docs, first.len(), pinned_shown)
+}
+
 impl MarkdownWorkspace {
     /// 搜索框里的词，去掉首尾空白并转成小写
     pub(in crate::workspace) fn home_query(&self, cx: &App) -> String {
         self.home_search_input.read(cx).value().trim().to_lowercase()
     }
 
-    pub(in crate::workspace) fn home_items(&self, cx: &App) -> HomeItems<'_> {
+    pub(in crate::workspace) fn home_items(&self, window: &Window, cx: &App) -> HomeItems<'_> {
         let query = self.home_query(cx);
         let snapshot = &self.home.snapshot;
         if !query.is_empty() {
@@ -74,6 +96,7 @@ impl MarkdownWorkspace {
                 .docs()
                 .iter()
                 .chain(&snapshot.recent_docs)
+                .chain(&snapshot.pinned_docs)
                 .chain(&snapshot.docs)
                 .filter_map(|d| Some((home::match_rank(d, &query)?, d)))
                 .filter(|(_, d)| seen.insert(d.path.as_path()))
@@ -88,14 +111,21 @@ impl MarkdownWorkspace {
                     .take(MAX_FOLDER_HITS)
                     .collect(),
                 docs: hits.into_iter().map(|(_, d)| d).collect(),
+                lead: 0,
+                pinned: 0,
                 capped: false,
             };
         }
         if self.home.tab == HomeTab::Recent {
+            let width = Self::home_content_width(self.home_viewport(window).0);
+            let lead = layout::lead_count(width, snapshot.recent_docs.len());
+            let (docs, lead, pinned) = arrange_recent(&snapshot.recent_docs, &snapshot.pinned_docs, lead);
             return HomeItems {
                 page: HomePage::Recent,
                 folders: Vec::new(),
-                docs: snapshot.recent_docs.iter().collect(),
+                docs,
+                lead,
+                pinned,
                 capped: false,
             };
         }
@@ -109,22 +139,58 @@ impl MarkdownWorkspace {
         }
         HomeItems {
             page: HomePage::Library,
-            folders: snapshot.folders.iter().collect(),
+            // 子文件夹里的文档已经列在下面了
+            folders: if snapshot.subfolders { Vec::new() } else { snapshot.folders.iter().collect() },
+            lead: 0,
+            pinned: 0,
             capped: snapshot.dir_doc_total > docs.len(),
             docs,
         }
     }
 
-    pub(in crate::workspace) fn home_layout(&self, items: &HomeItems, window: &Window) -> HomeLayout {
+    pub(in crate::workspace) fn home_layout(&self, items: &HomeItems, grid: bool, window: &Window) -> HomeLayout {
         HomeLayout::new(HomeLayoutInput {
             page: items.page,
-            grid: self.prefs.home_grid,
+            grid,
             width: Self::home_content_width(self.home_viewport(window).0),
             folders: items.folders.len(),
             docs: items.docs.len(),
+            lead: items.lead,
+            pinned: items.pinned,
             capped: items.capped,
             can_search_bodies: self.folder_root.is_some(),
         })
+    }
+
+    /// 内容区最多能往下滚多少
+    pub(in crate::workspace) fn home_max_scroll(layout: &HomeLayout, view_h: f32) -> f32 {
+        (layout.height() + CONTENT_PAD_TOP + CONTENT_PAD_BOTTOM - view_h).max(0.0)
+    }
+
+    /// 换成宫格或列表：文档从原来的位置变过去，屏幕上看着的那几篇不跑掉
+    pub(in crate::workspace) fn set_home_grid(&mut self, grid: bool, window: &Window, cx: &mut Context<Self>) {
+        let from_grid = self.prefs.home_grid;
+        if from_grid == grid {
+            return;
+        }
+        let (view_w, view_h) = self.home_viewport(window);
+        let width = Self::home_content_width(view_w);
+        let offset = self.home.scroll.offset();
+        let scroll = -f32::from(offset.y);
+        let items = self.home_items(window, cx);
+        let to = self.home_layout(&items, grid, window);
+        let resumed = self.home.view_morph.get().and_then(|m| m.resume(from_grid, scroll));
+        let mut morph = resumed.unwrap_or_else(|| {
+            let from = self.home_layout(&items, from_grid, window);
+            let there = anchored_scroll(&from.slots(width), &to.slots(width), scroll);
+            ViewMorph::new(from_grid, if grid { [scroll, there] } else { [there, scroll] })
+        });
+        let next = morph.go(grid, Self::home_max_scroll(&to, view_h), !cx.reduce_motion());
+        self.home.view_morph.set(Some(morph));
+        self.home.scroll.set_offset(point(offset.x, px(-next)));
+        self.prefs.home_grid = grid;
+        storage::save_prefs(&self.prefs);
+        cx.notify();
     }
 
     /// 内容区滚动视口的宽高：用上一帧量到的，还没画过时按窗口估算
@@ -140,6 +206,21 @@ impl MarkdownWorkspace {
     /// 内容本身的宽度（不含两侧留白）
     pub(in crate::workspace) fn home_content_width(viewport_w: f32) -> f32 {
         (viewport_w.min(CONTENT_MAX_W) - CONTENT_PAD_X * 2.0).max(0.0)
+    }
+
+    pub(in crate::workspace) fn toggle_home_pin(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.prefs.toggle_pinned(path);
+        storage::save_prefs(&self.prefs);
+        self.refresh_home_data(cx);
+        cx.notify();
+    }
+
+    /// 文件库里要不要连子文件夹中的文档一起列出
+    pub(in crate::workspace) fn set_home_subfolders(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.prefs.home_subfolders = on;
+        storage::save_prefs(&self.prefs);
+        self.refresh_home_data(cx);
+        cx.notify();
     }
 
     /// 在主页打开当前工作区里的一个文件夹
@@ -243,8 +324,8 @@ impl MarkdownWorkspace {
     }
 
     fn move_home_selection(&mut self, step: HomeStep, window: &mut Window, cx: &mut Context<Self>) {
-        let items = self.home_items(cx);
-        let layout = self.home_layout(&items, window);
+        let items = self.home_items(window, cx);
+        let layout = self.home_layout(&items, self.prefs.home_grid, window);
         let from = self.home.selected.as_deref().and_then(|p| items.index_of(p));
         let Some(to) = layout.step(from, step) else {
             return;
@@ -279,7 +360,7 @@ impl MarkdownWorkspace {
 
     /// 回车：打开选中的；没有选中时，“最近”和搜索结果里打开第一项
     fn open_home_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let items = self.home_items(cx);
+        let items = self.home_items(window, cx);
         let selected = self.home.selected.as_deref().and_then(|p| items.index_of(p));
         let Some(ix) = selected.or((items.page != HomePage::Library).then_some(0)) else {
             return false;
@@ -309,5 +390,35 @@ impl MarkdownWorkspace {
         };
         self.open_home_dir(parent, false, window, cx);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_recent_or_pinned_document_is_listed_once() {
+        let doc = |name: &str| HomeDocItem {
+            path: PathBuf::from(format!("C:/n/{name}.md")),
+            file_name: format!("{name}.md"),
+            title: name.into(),
+            preview_lines: Vec::new(),
+            has_code: false,
+            has_table: false,
+            has_image: false,
+            parent_label: "n".into(),
+            modified_secs: 0,
+            size_bytes: 0,
+        };
+        let recent = ["a", "b", "c", "d", "e"].map(doc);
+        // b 在“继续写”里，D 只和 d 差大小写，z 很久没打开过
+        let pinned = ["z", "b", "D"].map(doc);
+        let (docs, lead, pins) = arrange_recent(&recent, &pinned, 3);
+        let names: Vec<&str> = docs.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!((names, lead, pins), (vec!["a", "b", "c", "z", "D", "e"], 3, 2));
+
+        let (docs, lead, pins) = arrange_recent(&[], &pinned, 0);
+        assert_eq!((docs.len(), lead, pins), (3, 0, 3));
     }
 }
