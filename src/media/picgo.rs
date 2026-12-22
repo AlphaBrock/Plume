@@ -264,6 +264,10 @@ fn parse_picgo_cli_output(output: &str) -> Vec<String> {
 /// 不设上限会一直占住后台线程，图片永远停在占位状态。
 const CLI_UPLOAD_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// 运行命令行程序时不弹出控制台窗口
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 fn upload_via_cli(exe: &Path, image_paths: &[PathBuf]) -> Result<Vec<String>, String> {
     let mut cmd = Command::new(exe);
     cmd.arg("upload");
@@ -273,7 +277,6 @@ fn upload_via_cli(exe: &Path, image_paths: &[PathBuf]) -> Result<Vec<String>, St
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let (status, combined) = run_with_timeout(cmd, CLI_UPLOAD_TIMEOUT)
@@ -597,8 +600,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn cli_runner_collects_output_and_kills_hung_processes() {
+        use std::os::windows::process::CommandExt as _;
         let mut quick = Command::new("cmd");
         quick.args(["/C", "echo [PicGo SUCCESS]: && echo https://img.example/a.png"]);
+        // 弹出的窗口一关，命令就会被中断
+        quick.creation_flags(CREATE_NO_WINDOW);
         // 上限只为防止测试卡死；满载时光启动 cmd 就可能超过 20 秒
         let (status, out) = run_with_timeout(quick, Duration::from_secs(300)).unwrap();
         assert!(status.success());
