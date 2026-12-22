@@ -975,6 +975,7 @@ impl MarkdownWorkspace {
         if let Some(cursor) = self.doc.undo() {
             let new_len = self.doc.blocks.len();
             self.apply_history_cursor(cursor, window, cx);
+            self.restore_auto_uploads(window, cx);
             if self.mode == EditorViewMode::Wysiwyg && new_len != prev_len {
                 let cur_idx = self.current_block_index();
                 let diff = new_len.abs_diff(prev_len) as f32;
@@ -994,6 +995,7 @@ impl MarkdownWorkspace {
         if let Some(cursor) = self.doc.redo() {
             let new_len = self.doc.blocks.len();
             self.apply_history_cursor(cursor, window, cx);
+            self.restore_auto_uploads(window, cx);
             if self.mode == EditorViewMode::Wysiwyg && new_len != prev_len {
                 let cur_idx = self.current_block_index();
                 let diff = new_len.abs_diff(prev_len) as f32;

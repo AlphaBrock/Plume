@@ -848,7 +848,7 @@ fn parse_picture_element(el: &DomElement) -> Option<HtmlImg> {
     Some(img)
 }
 
-fn first_srcset_url(srcset: &str) -> Option<&str> {
+pub(super) fn first_srcset_url(srcset: &str) -> Option<&str> {
     let first = srcset.split(',').next()?.trim();
     let url = first.split_whitespace().next()?.trim();
     (!url.is_empty()).then_some(url)

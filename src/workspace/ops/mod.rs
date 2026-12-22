@@ -14,5 +14,6 @@ pub(in crate::workspace) mod table_drag;
 pub(in crate::workspace) mod spell_ops;
 pub(in crate::workspace) mod table_ui;
 pub(in crate::workspace) mod tree_ops;
+pub(in crate::workspace) mod upload_ops;
 pub(in crate::workspace) mod whiteboard_ops;
 pub(in crate::workspace) mod zoom;

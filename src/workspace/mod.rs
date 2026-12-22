@@ -556,6 +556,10 @@ pub struct MarkdownWorkspace {
     content_right: Rc<Cell<f32>>,
     /// 光标块还没排版、先按块的位置滚过去了；下一帧排版好再精确对齐一次
     reveal_after_render: Cell<bool>,
+    /// 图片上传的队列和图上状态
+    image_uploads: substates::ImageUploads,
+    /// 右键刚点中的 HTML 卡片里的图片，开菜单时取走
+    html_image_clicked: Option<String>,
     /// 已上传图床、等关标签或退出时再删的本地临时图片
     pending_upload_cleanup: RefCell<Vec<UploadCleanup>>,
     /// 公式块与 Mermaid 块最近一次画成功的图：编辑源码时新图出来之前先显示它，块不会一跳一跳

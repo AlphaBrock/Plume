@@ -3,6 +3,7 @@
 //! - 内存中同步保留 `Arc<RenderImage>` 与原始 PNG / RGBA 像素，既可供 GPUI 零延迟渲染，也可供 `Ctrl+C` 一键复制真图片到系统剪贴板
 //! - 加载中与加载失败均渲染清晰的矢量提示卡片，彻底告别“图片静默消失”
 
+mod blur;
 mod css_vars;
 mod decode;
 mod disk;
@@ -30,11 +31,13 @@ pub use decode::{
 };
 #[cfg(test)]
 pub use decode::decode_png_with_logical_size;
+pub use blur::blurred_thumb;
 pub use fetch::{
     ImageLookup, cached_image_has_embedded_scene, cached_image_is_full, fit_display_width,
     get_cached_image,
-    is_image_loading_or_reloading, load_image_full, load_image_original, lookup_image_or_load,
-    read_source_bytes, reload_image, resolve_image_source, seed_cached_image,
+    is_image_loading_or_reloading, load_image_full, load_image_original, lookup_image_or_load, remote_image_opens,
+    read_source_bytes, reload_image, resolve_image_source, reuse_cached_image,
+    seed_cached_image,
 };
 
 use disk::{disk_cache_path, pending_browser_svgs, write_disk_cache};

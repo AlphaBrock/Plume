@@ -31,6 +31,23 @@ pub struct RichText {
     facts: OnceLock<TextFacts>,
 }
 
+/// 源码里换掉的一段：原来的范围和换后的长度
+pub type SrcEdit = (Range<usize>, usize);
+
+/// 按 `edits`（从前往后、互不重叠）改过源码后，原来的偏移现在在哪：
+/// 改动之后的照样移，正在被换掉的那段里的不超出新内容
+pub fn shift_offset(at: usize, edits: &[SrcEdit]) -> usize {
+    let mut shifted = at;
+    for (range, new_len) in edits.iter().rev() {
+        if at >= range.end {
+            shifted = shifted - range.len() + new_len;
+        } else if at > range.start {
+            shifted = shifted.min(range.start + new_len);
+        }
+    }
+    shifted
+}
+
 /// 只由源码决定、每帧虚拟化规划都要用的派生信息。
 ///
 /// 规划每帧要对全部块算指纹、判断异步内容与引用、粗估高度；以前每次都逐字节扫描源码，
@@ -515,8 +532,9 @@ impl RichText {
         self.set_src(src, caret);
     }
 
-    /// 将所有图片地址精确等于 `old_url` 的图片替换为 `new_url`（异步图床上传完成后无损替换占位链接，保持当前露出状态不跳动）。
-    pub fn replace_image_url(&mut self, old_url: &str, new_url: &str) -> bool {
+    /// 将所有图片地址精确等于 `old_url` 的图片替换为 `new_url`（异步图床上传完成后无损替换占位链接）。
+    /// 返回换掉的每一段（原来的源码范围、换后的长度）；露出的符号跟着光标平移。
+    pub fn replace_image_url(&mut self, old_url: &str, new_url: &str) -> Vec<SrcEdit> {
         let saved_reveal = self.reveal;
         let matches: Vec<usize> = self
             .images()
@@ -524,18 +542,21 @@ impl RichText {
             .enumerate()
             .filter_map(|(i, e)| (e.url.as_deref() == Some(old_url)).then_some(i))
             .collect();
-        if matches.is_empty() {
-            return false;
-        }
+        let mut edits = Vec::new();
         for ordinal in matches.into_iter().rev() {
-            if let Some((alt, _)) = self.image_by_piece(ordinal) {
-                let alt_owned = alt.to_string();
-                self.update_image(ordinal, alt_owned, new_url.to_string());
-            }
+            let Some((range, alt)) = self.images().get(ordinal).map(|e| (e.src.clone(), e.alt.clone())) else {
+                continue;
+            };
+            let rest = self.src.len() - range.len();
+            self.update_image(ordinal, alt.unwrap_or_default(), new_url.to_string());
+            edits.push((range, self.src.len() - rest));
         }
-        let clamped_reveal = saved_reveal.map(|r| clamp_str_boundary(&self.src, r));
-        self.set_reveal(clamped_reveal);
-        true
+        edits.reverse();
+        if !edits.is_empty() {
+            let reveal = saved_reveal.map(|r| clamp_str_boundary(&self.src, shift_offset(r, &edits)));
+            self.set_reveal(reveal);
+        }
+        edits
     }
 
     /// 在显示偏移处插入源码，返回插入后的显示偏移。

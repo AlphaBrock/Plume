@@ -6,7 +6,7 @@ use crate::markdown::TableAlign;
 use crate::markdown::blocks::Ctn;
 use crate::markdown::inline::Atom;
 use crate::markdown::richtext::block::{LeafAddr, RichBlock};
-use crate::markdown::richtext::rich_text::RichText;
+use crate::markdown::richtext::rich_text::{RichText, shift_offset};
 use crate::markdown::richtext::text_util::{
     extract_video_src, next_word_in_str, prev_word_in_str, utf8_to_utf16_in, utf16_to_utf8_in,
 };
@@ -664,12 +664,46 @@ fn replace_image_url_replaces_local_placeholder_including_spaces_and_preserves_o
         rt.insert_image(pos3, "keep".to_string(), "https://keep.example.com/a.png".to_string());
     }
     assert!(doc.to_markdown().contains(local_placeholder));
-    assert!(doc.replace_image_url(local_placeholder, remote_url));
+    assert!(doc.replace_image_url(local_placeholder, remote_url, &mut []));
     let md = doc.to_markdown();
     assert!(md.contains(&format!("![shot]({remote_url})")), "got: {md}");
     assert!(md.contains("![keep](https://keep.example.com/a.png)"), "got: {md}");
     assert!(!md.contains(local_placeholder), "placeholder should be gone: {md}");
-    assert!(!doc.replace_image_url(local_placeholder, remote_url));
+    assert!(!doc.replace_image_url(local_placeholder, remote_url, &mut []));
+}
+
+#[test]
+fn caret_stays_put_when_an_image_address_changes_length() {
+    let (old, new) = ("C:/Users/me/Pictures/Plume/2026/12/23/paste-1.png", "https://i.example/1.png");
+    let md = format!(
+        "甲![a]({old})乙![b]({old})丙\n\n| h |\n| --- |\n| x![c]({old})y |\n\n<p>\n<img src=\"{old}\">尾\n</p>\n"
+    );
+    let mut doc = RichDoc::from_markdown(&md, None);
+    let text_at = |doc: &RichDoc, leaf: LeafAddr| match leaf {
+        LeafAddr::Block(i) if doc.leaf_rich_text(leaf).is_none() => doc.blocks[i].raw_text().unwrap().to_string(),
+        _ => doc.leaf_rich_text(leaf).unwrap().src().to_string(),
+    };
+    let cell = LeafAddr::TableCell { block: 1, row: Some(0), col: 0 };
+    // 每个位置后面的那个字，换完地址后还应该是它
+    let spots = [(LeafAddr::Block(0), '乙'), (LeafAddr::Block(0), '丙'), (cell, 'y'), (LeafAddr::Block(2), '尾')];
+    let mut marks = spots.map(|(leaf, ch)| (leaf, text_at(&doc, leaf).find(ch).unwrap()));
+    if let Some(rt) = doc.leaf_rich_text_mut(LeafAddr::Block(0)) {
+        rt.set_reveal(Some(marks[1].1));
+    }
+    assert!(doc.replace_image_url(old, new, &mut marks));
+    for ((leaf, at), (_, ch)) in marks.into_iter().zip(spots) {
+        assert!(text_at(&doc, leaf)[at..].starts_with(ch), "{leaf:?} {ch}");
+    }
+    assert_eq!(doc.leaf_rich_text(LeafAddr::Block(0)).unwrap().reveal_offset(), Some(marks[1].1));
+    assert_eq!(doc.to_markdown(), md.replace(old, new));
+    assert_eq!(doc.image_urls(), [new; 4]);
+}
+
+#[test]
+fn offsets_inside_a_replaced_piece_stay_inside_it() {
+    let edits = [(2..10, 3), (20..24, 9)];
+    let moved = [0, 2, 4, 9, 10, 15, 20, 22, 24, 30].map(|at| shift_offset(at, &edits));
+    assert_eq!(moved, [0, 2, 4, 5, 5, 10, 15, 17, 24, 30]);
 }
 
 #[test]

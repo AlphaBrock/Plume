@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{App, Bounds, Context, ExternalPaths, PathPromptOptions, Window, point, px};
+use gpui_kit::{Bounds, Context, ExternalPaths, PathPromptOptions, Window, point, px};
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt;
@@ -13,10 +13,19 @@ use crate::markdown::richtext::{IMAGE_ATOM_LEN, LeafAddr, RichBlock, RichText, v
 use crate::media::{image_cache, video_player};
 use crate::storage::{self, sidebar};
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::types::{EditorViewMode, UploadCleanup};
+use crate::workspace::types::EditorViewMode;
 
 /// 不超过这么大的视频当场复制，感觉不到卡
 const VIDEO_COPY_INLINE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 粘贴网页、Word 内容时存到本地的一张图
+pub(in crate::workspace) struct PastedImage {
+    /// 写进 Markdown 的地址
+    pub url: String,
+    pub path: PathBuf,
+    /// 文件是这次粘贴新写的，传完可以清理
+    pub owns_copy: bool,
+}
 
 impl MarkdownWorkspace {
     // ---- 异步无卡死文件操作（GPUI 原生异步对话框 + 后台线程读写） ----
@@ -73,19 +82,18 @@ impl MarkdownWorkspace {
         Ok((stored, display))
     }
 
-    /// 粘贴 HTML 时处理其中一张图片的地址，返回写进 Markdown 的地址：
+    /// 粘贴 HTML 时处理其中一张图片的地址，返回写进 Markdown 的地址和存到本地的文件：
     /// - data URI 和本地图片（Word 复制时放在临时目录的 `clip_image001.png` 等）存进图片目录，
     ///   目录按「图像」偏好的复制位置，没设就是媒体库的按日期目录；文件名带内容哈希，同一张图只存一份；
     /// - 远程图片保留原链接；
     /// - 其他（`cid:`、`blob:`、读不到的本地文件）返回 `None`，丢掉这张图。
     ///
-    /// 选了「上传到图床」时也只存到本地，不逐张调用 PicGo。
-    pub(in crate::workspace) fn store_pasted_html_image(&self, src: &str) -> Option<String> {
-        const MAX_PASTED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+    /// 选了「上传到图床」时，粘贴完由 [`Self::upload_pasted_images`] 排队上传。
+    pub(in crate::workspace) fn store_pasted_html_image(&self, src: &str) -> Option<(String, Option<PastedImage>)> {
         let src = src.trim();
         let lower = src.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
-            return Some(src.to_string());
+            return Some((src.to_string(), None));
         }
         let target_dir = crate::media::picgo::resolve_copy_target_dir(
             self.prefs.image_insert_action,
@@ -93,48 +101,31 @@ impl MarkdownWorkspace {
             self.doc.file_path.as_deref(),
         )
         .or_else(|| storage::media_library_dated_dir(storage::MediaKind::Image))?;
-        let stored = if let Some(rest) = src.strip_prefix("data:") {
-            let (meta, payload) = rest.split_once(',')?;
-            let meta = meta.to_ascii_lowercase();
-            if !meta.starts_with("image/") || !meta.contains(";base64") {
-                return None;
-            }
-            let ext = match meta.split(';').next().unwrap_or("") {
-                "image/jpeg" | "image/jpg" => "jpg",
-                "image/gif" => "gif",
-                "image/webp" => "webp",
-                "image/bmp" => "bmp",
-                "image/svg+xml" => "svg",
-                _ => "png",
-            };
-            if payload.len() / 4 * 3 > MAX_PASTED_IMAGE_BYTES {
-                return None;
-            }
-            let bytes = crate::export::docx::media::base64_decode(payload)?;
-            if bytes.is_empty() {
-                return None;
-            }
-            let stem = format!("paste-{}", crate::platform::timestamp_slug());
-            storage::write_media_bytes_to(&target_dir, storage::MediaKind::Image, &bytes, &stem, ext)
-                .ok()?
-        } else {
-            let path = image_cache::resolve_local_image_path(src, None)?;
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !crate::markdown::richtext::is_image_extension(ext) {
-                return None;
-            }
-            match storage::media_library_root(storage::MediaKind::Image) {
-                Some(root) if path.starts_with(&root) => path,
-                _ => storage::copy_media_file_to(&target_dir, storage::MediaKind::Image, &path).ok()?,
-            }
-        };
-        Some(crate::media::picgo::format_local_image_markdown_path(
-            &stored,
+        let library = storage::media_library_root(storage::MediaKind::Image);
+        let (path, owns_copy) = store_html_image(src, &target_dir, library.as_deref())?;
+        let url = crate::media::picgo::format_local_image_markdown_path(
+            &path,
             self.doc.file_path.as_deref(),
             self.prefs.image_prefer_relative,
             self.prefs.image_prepend_dot_slash,
             self.prefs.image_escape_url,
-        ))
+        );
+        Some((url.clone(), Some(PastedImage { url, path, owns_copy })))
+    }
+
+    /// 粘贴的内容已经进了文档：里面存到本地的图按「插入后上传」的设置排队上传
+    pub(in crate::workspace) fn upload_pasted_images(
+        &mut self,
+        images: Vec<PastedImage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prefs.image_insert_action != storage::ImageInsertAction::Upload {
+            return;
+        }
+        for PastedImage { url, path, owns_copy } in images {
+            self.upload_inserted_image(url, path, owns_copy, window, cx);
+        }
     }
 
     /// 格式化本地图片路径并按需解码预热缓存后插入文档。
@@ -164,206 +155,6 @@ impl MarkdownWorkspace {
             image_cache::seed_cached_image(&display_path, base_dir.as_deref(), cached);
         }
         self.insert_image_raw(alt, display_path, window, cx);
-    }
-
-    /// 异步调用 PicGo 上传已占位的本地图片文件：
-    /// - 剪贴板图片已先临时缓存到 Plume 目录并插入占位语法，上传成功后替换链接；
-    ///   临时文件只在确实替换成功后登记待删，等关掉那个标签或退出时、确认没有打开的文档再引用它才删
-    ///   （撤销到上传之前仍能显示）。占位已找不到（标签关了、图被改了）就保留本地文件并如实提示。
-    /// - 拖入/选中的本地文件已直接用原始绝对路径占位，上传成功后仅替换链接，绝不删除原文件。
-    #[allow(clippy::too_many_arguments)]
-    fn upload_and_replace_image(
-        &mut self,
-        tab_id: u64,
-        source_path: PathBuf,
-        placeholder_url: String,
-        cached_png_bytes: Option<Vec<u8>>,
-        delete_on_success: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let locale = Self::locale(cx);
-        let picgo_path = self.prefs.picgo_path.clone();
-        let escape_url = self.prefs.image_escape_url;
-        let base_dir = self.asset_base_dir();
-        window.push_notification(Notification::info(locale.text("picgo_uploading_notice")), cx);
-
-        let upload_path = source_path.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let outcome = cx
-                .background_spawn(async move {
-                    let res = crate::media::picgo::upload_images(
-                        &picgo_path,
-                        std::slice::from_ref(&source_path),
-                    );
-                    match res {
-                        Ok(urls) if !urls.is_empty() => {
-                            // 删临时文件之前先解码一份供远程 URL 预热渲染缓存，切换链接时零闪烁
-                            let pre_cached = if let Some(bytes) = cached_png_bytes {
-                                image_cache::decode_image_bytes(&bytes, source_path.to_str()).ok()
-                            } else if fs::metadata(&source_path)
-                                .is_ok_and(|m| m.len() <= 4 * 1024 * 1024)
-                            {
-                                fs::read(&source_path).ok().and_then(|b| {
-                                    image_cache::decode_image_bytes(&b, source_path.to_str()).ok()
-                                })
-                            } else {
-                                None
-                            };
-                            Ok((urls[0].clone(), pre_cached))
-                        }
-                        Ok(_) => Err("empty URL".to_string()),
-                        Err(err) => Err(err),
-                    }
-                })
-                .await;
-
-            let _ = this.update_in(cx, |this, window, cx| {
-                let loc = Self::locale(cx);
-                match outcome {
-                    Ok((raw_url, pre_cached)) => {
-                        let final_url = if escape_url {
-                            crate::media::picgo::escape_markdown_image_url(&raw_url)
-                        } else {
-                            raw_url
-                        };
-                        if let Some(cached) = pre_cached {
-                            image_cache::seed_cached_image(&final_url, base_dir.as_deref(), cached);
-                        }
-                        let replaced = this.replace_uploaded_image_placeholder(
-                            tab_id,
-                            &placeholder_url,
-                            &final_url,
-                            window,
-                            cx,
-                        );
-                        if replaced {
-                            if delete_on_success {
-                                this.pending_upload_cleanup.borrow_mut().push(UploadCleanup {
-                                    tab_id,
-                                    path: upload_path.clone(),
-                                    url: placeholder_url.clone(),
-                                });
-                            }
-                            window.push_notification(
-                                Notification::success(loc.text("picgo_upload_success_notice")),
-                                cx,
-                            );
-                        } else {
-                            let path = upload_path.display().to_string();
-                            let msg = loc.format("picgo_upload_placeholder_missing_notice", "path", &path);
-                            window.push_notification(Notification::warning(msg), cx);
-                        }
-                    }
-                    Err(err) => {
-                        let msg = loc.format("picgo_upload_failed_notice", "error", &err);
-                        window.push_notification(Notification::error(msg), cx);
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// 将指定标签文档里的占位图片路径无损替换为图床远程 URL（同时兼容 WYSIWYG、源码模式与后台标签），
-    /// 返回是否真的替换到了（标签已关或占位已被改掉时为 false）。
-    fn replace_uploaded_image_placeholder(
-        &mut self,
-        tab_id: u64,
-        old_url: &str,
-        new_url: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let is_active = self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(|t| t.id == tab_id);
-        if is_active {
-            if self.source_editor_live() {
-                let cur = self.source_editor.read(cx).text().to_string();
-                let angle_needle = format!("(<{old_url}>)");
-                let plain_needle = format!("({old_url})");
-                let replacement = format!("({new_url})");
-                let updated = if cur.contains(&angle_needle) {
-                    Some(cur.replace(&angle_needle, &replacement))
-                } else if cur.contains(&plain_needle) {
-                    Some(cur.replace(&plain_needle, &replacement))
-                } else {
-                    None
-                };
-                let in_source = updated.is_some();
-                if let Some(next_src) = updated {
-                    self.with_sync_suppressed(|this| {
-                        this.source_editor
-                            .update(cx, |s, cx| s.set_value(next_src, window, cx));
-                    });
-                    self.doc.dirty = true;
-                }
-                let in_doc = self.doc.replace_image_url(old_url, new_url);
-                cx.notify();
-                return in_source || in_doc;
-            } else {
-                let replaced = self.doc.replace_image_url(old_url, new_url);
-                if replaced {
-                    if let Some((_, _, _, cur_url)) = self.selected_image_info()
-                        && cur_url == new_url
-                    {
-                        let u = new_url.to_string();
-                        self.with_sync_suppressed(|this| {
-                            this.image_url_input
-                                .update(cx, |s, cx| s.set_value(u, window, cx));
-                        });
-                    }
-                    self.refresh_search(cx);
-                }
-                cx.notify();
-                return replaced;
-            }
-        }
-        let replaced = self
-            .tabs
-            .iter_mut()
-            .find(|t| t.id == tab_id)
-            .is_some_and(|tab| tab.doc.replace_image_url(old_url, new_url));
-        if replaced {
-            cx.notify();
-        }
-        replaced
-    }
-
-    /// 删除已上传图床、登记待删的本地临时图片：
-    /// 平时只处理所属标签已经关掉的（标签还开着就可能被撤销回本地路径）；`quitting` 时处理全部。
-    /// 任何打开的文档（含源码区当前内容、休眠标签的磁盘原文）还引用它就保留不删。
-    pub(in crate::workspace) fn flush_upload_cleanup(&self, quitting: bool, cx: &App) {
-        if self.pending_upload_cleanup.borrow().is_empty() {
-            return;
-        }
-        let open_tab_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
-        let mut texts: Option<Vec<String>> = None;
-        let mut collect_texts = || {
-            let mut out = Vec::new();
-            for ix in 0..self.tabs.len() {
-                if ix == self.active_tab && self.source_editor_live() {
-                    out.push(self.source_editor.read(cx).text().to_string());
-                } else if let Some(path) = self.tabs[ix].lazy_path() {
-                    out.push(fs::read_to_string(path).unwrap_or_default());
-                } else {
-                    out.push(self.tab_doc(ix).to_markdown());
-                }
-            }
-            out
-        };
-        self.pending_upload_cleanup.borrow_mut().retain(|item| {
-            if !quitting && open_tab_ids.contains(&item.tab_id) {
-                return true;
-            }
-            let texts = texts.get_or_insert_with(&mut collect_texts);
-            if !texts.iter().any(|t| t.contains(item.url.as_str())) {
-                let _ = fs::remove_file(&item.path);
-            }
-            false
-        });
     }
 
     /// 剪贴板位图（截图等）按用户「图像」偏好写入本地目录或先临时缓存到 Plume 目录占位再通过 PicGo 上传替换。
@@ -404,16 +195,7 @@ impl MarkdownWorkspace {
             let base_dir = self.asset_base_dir();
             image_cache::seed_cached_image(&placeholder_url, base_dir.as_deref(), cached);
             self.insert_image_raw("image".to_string(), placeholder_url.clone(), window, cx);
-            let tab_id = self.tabs.get(self.active_tab).map(|t| t.id).unwrap_or(0);
-            self.upload_and_replace_image(
-                tab_id,
-                stored_path,
-                placeholder_url,
-                Some(png_bytes),
-                true,
-                window,
-                cx,
-            );
+            self.upload_inserted_image(placeholder_url, stored_path, true, window, cx);
             return;
         }
 
@@ -473,16 +255,7 @@ impl MarkdownWorkspace {
                 image_cache::seed_cached_image(&placeholder_url, base_dir.as_deref(), cached);
             }
             self.insert_image_raw(alt, placeholder_url.clone(), window, cx);
-            let tab_id = self.tabs.get(self.active_tab).map(|t| t.id).unwrap_or(0);
-            self.upload_and_replace_image(
-                tab_id,
-                path,
-                placeholder_url,
-                None,
-                false,
-                window,
-                cx,
-            );
+            self.upload_inserted_image(placeholder_url, path, false, window, cx);
             return;
         }
         let stored_path = match action {
@@ -570,19 +343,9 @@ impl MarkdownWorkspace {
             }
         } else if self.source_editor_live() {
             let (old, new) = (video_html(old), video_html(new));
-            // 从后往前逐处换，光标和滚动位置不动
             let text = self.source_editor.read(cx).text().to_string();
-            let found: Vec<usize> = text.match_indices(&old).map(|(at, _)| at).collect();
-            self.source_editor.update(cx, |editor, cx| {
-                for start in found.into_iter().rev() {
-                    let (end, new_end) = (start + old.len(), start + new.len());
-                    let user = editor.selections();
-                    editor.set_selected_range(start..end, cx);
-                    editor.replace(new.clone(), window, cx);
-                    let shift = |at: usize| if at >= end { at - end + new_end } else { at.min(new_end) };
-                    editor.set_selections(user.into_iter().map(|(range, reversed)| (shift(range.start)..shift(range.end), reversed)).collect(), cx);
-                }
-            });
+            let found = text.match_indices(&old).map(|(at, _)| (at..at + old.len(), new.clone())).collect();
+            self.replace_in_source(found, window, cx);
         } else if self.doc.replace_video_src(old, new) {
             self.refresh_search(cx);
         }
@@ -945,6 +708,48 @@ impl MarkdownWorkspace {
 
 }
 
+/// 把 data URI 或本地图片存进 `target_dir`，返回文件和「是不是这次新写的」；已经在图片目录 `library` 里的原样用
+fn store_html_image(src: &str, target_dir: &Path, library: Option<&Path>) -> Option<(PathBuf, bool)> {
+    const MAX_PASTED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+    if let Some(rest) = src.strip_prefix("data:") {
+        let (meta, payload) = rest.split_once(',')?;
+        let meta = meta.to_ascii_lowercase();
+        if !meta.starts_with("image/") || !meta.contains(";base64") {
+            return None;
+        }
+        let ext = match meta.split(';').next().unwrap_or("") {
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/bmp" => "bmp",
+            "image/svg+xml" => "svg",
+            _ => "png",
+        };
+        if payload.len() / 4 * 3 > MAX_PASTED_IMAGE_BYTES {
+            return None;
+        }
+        let bytes = crate::export::docx::media::base64_decode(payload)?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let stem = format!("paste-{}", crate::platform::timestamp_slug());
+        let path = storage::write_media_bytes_to(target_dir, storage::MediaKind::Image, &bytes, &stem, ext).ok()?;
+        Some((path, true))
+    } else {
+        let path = image_cache::resolve_local_image_path(src, None)?;
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !crate::markdown::richtext::is_image_extension(ext) {
+            return None;
+        }
+        let path = match library {
+            Some(root) if path.starts_with(root) => path,
+            _ => storage::copy_media_file_to(target_dir, storage::MediaKind::Image, &path).ok()?,
+        };
+        // 图片目录里已有同样的文件就直接用它，别的文档可能也在用，传完不能删
+        Some((path, false))
+    }
+}
+
 /// 按视频视口框与非滚动编辑区视口计算嵌入式 WebView2 子窗口的物理像素矩形与被裁切边缘位掩码；
 /// 不再做 1px 内缩或 1-bit GDI 圆角裁剪，而是完整覆盖视口矩形并在 WebView2 内部用 GPU 抗锯齿 CSS
 /// 绘制 8px 圆角边框与匹配卡片底色的外角，彻底消除锯齿黑边与尖角；不可见或可见区域过小时返回 `None`。
@@ -992,7 +797,7 @@ pub(in crate::workspace) fn compute_inline_video_overlay_rect(
 
 #[cfg(test)]
 mod video_overlay_rect_tests {
-    use super::compute_inline_video_overlay_rect;
+    use super::*;
     use crate::media::video_player::{CLIP_BOTTOM, CLIP_TOP};
     use gpui_kit::{Bounds, point, px, size};
 
@@ -1026,5 +831,30 @@ mod video_overlay_rect_tests {
         let sr = Bounds::new(point(px(300.), px(72.)), size(px(1028.), px(750.)));
         let vr = Bounds::new(point(px(372.), px(800.)), size(px(890.), px(68.)));
         assert!(compute_inline_video_overlay_rect(vr, Some(sr), 1.0).is_none());
+    }
+
+    #[test]
+    fn only_files_written_by_this_paste_may_be_cleaned_up() {
+        let dir = std::env::temp_dir().join(format!("plume-html-image-{}", std::process::id()));
+        let (library, word) = (dir.join("library"), dir.join("word"));
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&word).unwrap();
+        let store = |src: &str| store_html_image(src, &library, Some(&library));
+
+        let (path, owns) = store("data:image/png;base64,iVBORw0KGgo=").unwrap();
+        assert!(owns && path.starts_with(&library) && path.is_file());
+
+        let clip = word.join("clip_image001.png");
+        fs::write(&clip, b"word picture").unwrap();
+        let (first, owns) = store(&storage::markdown_abs_path(&clip)).unwrap();
+        assert!(!owns && first.starts_with(&library));
+        // 再粘一次用的是同一个文件，可能已经有别的文档在用
+        assert_eq!(store(&storage::markdown_abs_path(&clip)).unwrap(), (first.clone(), false));
+        assert_eq!(store(&storage::markdown_abs_path(&first)).unwrap(), (first, false));
+        assert!(clip.is_file(), "Word 自己的文件不动");
+
+        assert!(store("cid:image001").is_none());
+        assert!(store("data:text/plain;base64,QUJD").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

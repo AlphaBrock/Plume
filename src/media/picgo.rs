@@ -1,15 +1,20 @@
 //! PicGo (app) 图片上传客户端与路径格式化工具：
 //! - 优先通过 PicGo 内置 HTTP Server（`http://127.0.0.1:36677/upload`，自动读取 `%APPDATA%\picgo\data.json` 端口配置）上传，零进程闪烁
-//! - 若服务未启动则自动回退调用 `<PicGo.exe> upload <path...>` 命令行接口并解析 `[PicGo SUCCESS]:` 返回的图床 URL
+//! - 服务连不上时：PicGo / PicList 桌面程序先启动起来，等服务就绪再传；其他程序当作命令行版，
+//!   调用 `picgo upload <path...>` 并解析 `[PicGo SUCCESS]:` 返回的图床 URL
+//! - 记住本次运行里传过的图，同样的内容再传时直接用已有地址
 //! - 提供「验证图片上传选项」测试图上传与 Markdown 图片路径相对化 / `./` 前缀 / URL 转义纯函数
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
+use crate::media::image_cache;
 use crate::storage::ImageInsertAction;
 
 /// PicGo 官方发布页（供「下载 PicGo (app)」按钮打开）
@@ -46,21 +51,15 @@ pub fn detect_default_picgo_path() -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// PicGo（`app` 为 `picgo`）或 PicList（`piclist`）的配置
+fn app_config(app: &str) -> Option<serde_json::Value> {
+    let path = PathBuf::from(std::env::var_os("APPDATA")?).join(app).join("data.json");
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
 /// 读取 PicGo / PicList 的 `data.json` 获取本地 HTTP Server 主机与端口，失败则回退 `127.0.0.1:36677`。
 fn resolve_picgo_server_addr() -> (String, u16) {
-    let mut configs = Vec::new();
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let base = PathBuf::from(appdata);
-        configs.push(base.join("picgo").join("data.json"));
-        configs.push(base.join("piclist").join("data.json"));
-    }
-    for cfg in configs {
-        let Ok(raw) = fs::read_to_string(cfg) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            continue;
-        };
+    for val in ["picgo", "piclist"].into_iter().filter_map(app_config) {
         if let Some(server) = val.get("settings").and_then(|s| s.get("server")) {
             let host = server
                 .get("host")
@@ -81,10 +80,52 @@ fn resolve_picgo_server_addr() -> (String, u16) {
     ("127.0.0.1".to_string(), DEFAULT_PICGO_PORT)
 }
 
+/// 配置里明确关掉了本地服务：启动程序也没有用
+fn server_turned_off(config: &serde_json::Value) -> bool {
+    config.pointer("/settings/server/enable") == Some(&serde_json::Value::Bool(false))
+}
+
+/// 上传失败的大类，决定给用户看哪句话
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadErrorKind {
+    /// 没连上服务，也没有可以调用的 PicGo 程序
+    NotFound,
+    /// 有程序但没有正常响应
+    NotRunning,
+    /// PicGo 设置里关掉了 Server
+    ServerOff,
+    /// 连上了但迟迟没有结果，图片可能其实已传到图床
+    Timeout,
+    /// 本地图片不在了
+    MissingFile,
+    /// PicGo 或图床给出的原因
+    Rejected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadError {
+    pub kind: UploadErrorKind,
+    pub detail: String,
+}
+
+impl UploadError {
+    pub fn new(kind: UploadErrorKind, detail: impl Into<String>) -> Self {
+        Self { kind, detail: detail.into() }
+    }
+}
+
+impl std::fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
 enum HttpUploadOutcome {
     Uploaded(Vec<String>),
     /// 已连上 PicGo Server 但图床返回了明确失败原因
     ServerRejected(String),
+    /// 已连上但等不到结果
+    TimedOut(String),
     /// 未连上（PicGo 未运行或未开启 Server）
     Unreachable(String),
 }
@@ -100,15 +141,15 @@ fn parse_loopback_host(raw: &str) -> IpAddr {
     }
 }
 
-fn upload_via_http(image_paths: &[PathBuf]) -> HttpUploadOutcome {
+/// 本机服务的地址：强制仅连本机回环地址（阻断非本机 SSRF）
+fn server_addr() -> SocketAddr {
     let (raw_host, port) = resolve_picgo_server_addr();
-    // 强制仅连本机回环地址，并以规范化 IP 拼装 Host 头（阻断非本机 SSRF 与 CRLF 头注入）
-    let ip = parse_loopback_host(&raw_host);
-    let host_header = match ip {
-        IpAddr::V4(v4) => format!("{v4}:{port}"),
-        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
-    };
-    let addr = SocketAddr::new(ip, port);
+    SocketAddr::new(parse_loopback_host(&raw_host), port)
+}
+
+fn upload_via_http(addr: SocketAddr, image_paths: &[PathBuf]) -> HttpUploadOutcome {
+    // 规范化 IP 拼装 Host 头（阻断 CRLF 头注入）
+    let host_header = addr.to_string();
     let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(1200)) {
         Ok(s) => s,
         Err(err) => {
@@ -139,9 +180,12 @@ fn upload_via_http(image_paths: &[PathBuf]) -> HttpUploadOutcome {
         .take(MAX_PICGO_RESPONSE_BYTES + 1)
         .read_to_end(&mut response)
     {
-        return HttpUploadOutcome::ServerRejected(format!(
-            "Failed to read PicGo Server response: {err}"
-        ));
+        let detail = format!("Failed to read PicGo Server response: {err}");
+        return if matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+            HttpUploadOutcome::TimedOut(detail)
+        } else {
+            HttpUploadOutcome::ServerRejected(detail)
+        };
     }
     if response.len() as u64 > MAX_PICGO_RESPONSE_BYTES {
         return HttpUploadOutcome::ServerRejected(
@@ -260,15 +304,73 @@ fn parse_picgo_cli_output(output: &str) -> Vec<String> {
     urls
 }
 
-/// 命令行上传最长等多久。PicGo 没在运行时 `PicGo.exe upload` 可能直接拉起图形界面、永不退出，
-/// 不设上限会一直占住后台线程，图片永远停在占位状态。
+/// 启动 PicGo 后最多等它的服务这么久
+const START_PATIENCE: Duration = Duration::from_secs(20);
+/// 这段时间里不重复启动：PicGo 已经在运行时，再启动一次会把它的设置窗口弹到最前
+const START_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// 桌面版程序对应的配置目录名；命令行版（npm 装的是 `picgo.cmd`）返回 `None`
+fn desktop_app(exe: &Path) -> Option<&'static str> {
+    let name = exe.file_name()?.to_str()?.to_ascii_lowercase();
+    let is_app = name.ends_with(".exe") || name.ends_with(".appimage") || exe.to_string_lossy().contains(".app/Contents/MacOS/");
+    ["piclist", "picgo"].into_iter().find(|app| is_app && name.starts_with(app))
+}
+
+/// 启动后就不管了：Plume 退出时它继续运行。
+/// 不带 `upload` 参数，否则它启动时会自己传一遍，之后走服务又传一遍
+fn start_detached(exe: &Path) -> std::io::Result<()> {
+    use std::process::Stdio;
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().map(drop)
+}
+
+/// 服务没起来就启动 `exe`，等到连得上为止。`last_start` 是上次启动的时刻
+fn ensure_server(
+    exe: &Path,
+    addr: SocketAddr,
+    last_start: &mut Option<Instant>,
+    patience: Duration,
+) -> Result<(), UploadError> {
+    let ready = || TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok();
+    // 等锁的时候可能已经被别的上传启动好了
+    if ready() {
+        return Ok(());
+    }
+    let started = match *last_start {
+        Some(at) if at.elapsed() < START_COOLDOWN => at,
+        _ => {
+            start_detached(exe).map_err(|e| {
+                UploadError::new(UploadErrorKind::NotRunning, format!("Failed to start PicGo ({}): {e}", exe.display()))
+            })?;
+            *last_start.insert(Instant::now())
+        }
+    };
+    while started.elapsed() < patience {
+        std::thread::sleep(Duration::from_millis(250));
+        if ready() {
+            return Ok(());
+        }
+    }
+    Err(UploadError::new(UploadErrorKind::NotRunning, format!("PicGo Server ({addr}) did not come up")))
+}
+
+/// 命令行上传最长等多久。不设上限的话，程序不退出就会一直占住后台线程，图片永远停在上传中。
 const CLI_UPLOAD_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// 运行命令行程序时不弹出控制台窗口
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn upload_via_cli(exe: &Path, image_paths: &[PathBuf]) -> Result<Vec<String>, String> {
+fn upload_via_cli(exe: &Path, image_paths: &[PathBuf]) -> Result<Vec<String>, UploadError> {
     let mut cmd = Command::new(exe);
     cmd.arg("upload");
     for p in image_paths {
@@ -280,19 +382,24 @@ fn upload_via_cli(exe: &Path, image_paths: &[PathBuf]) -> Result<Vec<String>, St
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let (status, combined) = run_with_timeout(cmd, CLI_UPLOAD_TIMEOUT)
-        .map_err(|e| format!("Failed to run PicGo ({}): {e}", exe.display()))?;
+        .map_err(|e| {
+            UploadError::new(UploadErrorKind::NotRunning, format!("Failed to run PicGo ({}): {e}", exe.display()))
+        })?;
     let urls = parse_picgo_cli_output(&combined);
     if !urls.is_empty() {
         return Ok(urls);
     }
     let detail = combined.trim();
     if detail.is_empty() {
-        Err(format!(
-            "PicGo exited with {status} without returning an image URL (please enable PicGo Server on port {DEFAULT_PICGO_PORT})"
+        Err(UploadError::new(
+            UploadErrorKind::NotRunning,
+            format!(
+                "PicGo exited with {status} without returning an image URL (please enable PicGo Server on port {DEFAULT_PICGO_PORT})"
+            ),
         ))
     } else {
         let snippet: String = detail.chars().take(240).collect();
-        Err(snippet)
+        Err(UploadError::new(UploadErrorKind::Rejected, snippet))
     }
 }
 
@@ -361,38 +468,100 @@ fn collect_with_timeout(
 }
 
 /// 使用 PicGo (app) 上传一张或多张本地图片，返回对应的远程 URL 列表。
-pub fn upload_images(picgo_path: &str, image_paths: &[PathBuf]) -> Result<Vec<String>, String> {
+pub fn upload_images(picgo_path: &str, image_paths: &[PathBuf]) -> Result<Vec<String>, UploadError> {
     if image_paths.is_empty() {
-        return Err("No images to upload".into());
+        return Err(UploadError::new(UploadErrorKind::MissingFile, "No images to upload"));
     }
     for p in image_paths {
         if !p.is_file() {
-            return Err(format!("Image file not found: {}", p.display()));
+            return Err(UploadError::new(
+                UploadErrorKind::MissingFile,
+                format!("Image file not found: {}", p.display()),
+            ));
         }
     }
 
     let configured = picgo_path.trim();
     if !configured.is_empty() && !Path::new(configured).is_file() {
-        return Err(format!("PicGo executable not found: {configured}"));
+        return Err(UploadError::new(
+            UploadErrorKind::NotFound,
+            format!("PicGo executable not found: {configured}"),
+        ));
     }
 
-    match upload_via_http(image_paths) {
-        HttpUploadOutcome::Uploaded(urls) => Ok(urls),
-        HttpUploadOutcome::ServerRejected(err) => Err(err),
-        HttpUploadOutcome::Unreachable(http_err) => {
-            let exe = if !configured.is_empty() {
-                Some(PathBuf::from(configured))
-            } else {
-                detect_default_picgo_path().map(PathBuf::from)
-            };
-            let Some(exe) = exe else {
-                return Err(format!(
-                    "{http_err}. Please configure PicGo (app) path or start PicGo Server."
-                ));
-            };
-            upload_via_cli(&exe, image_paths)
-        }
+    let http_err = match http_result(upload_via_http(server_addr(), image_paths)) {
+        Ok(result) => return result,
+        Err(unreachable) => unreachable,
+    };
+    let exe = if !configured.is_empty() {
+        Some(PathBuf::from(configured))
+    } else {
+        detect_default_picgo_path().map(PathBuf::from)
+    };
+    let Some(exe) = exe else {
+        return Err(UploadError::new(
+            UploadErrorKind::NotFound,
+            format!("{http_err}. Please configure PicGo (app) path or start PicGo Server."),
+        ));
+    };
+    let Some(app) = desktop_app(&exe) else {
+        return upload_via_cli(&exe, image_paths);
+    };
+    if app_config(app).is_some_and(|config| server_turned_off(&config)) {
+        return Err(UploadError::new(UploadErrorKind::ServerOff, "PicGo Server is turned off in PicGo settings"));
     }
+    // 锁一直拿到服务就绪：同时有几处要传时只启动一次
+    static LAST_START: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last_start = LAST_START.lock().unwrap_or_else(PoisonError::into_inner);
+        ensure_server(&exe, server_addr(), &mut last_start, START_PATIENCE)?;
+    }
+    // 第一次运行时端口写在它刚生成的配置里，重新读一次
+    http_result(upload_via_http(server_addr(), image_paths))
+        .unwrap_or_else(|err| Err(UploadError::new(UploadErrorKind::NotRunning, err)))
+}
+
+/// 服务给出了结果就是 `Ok`；没连上时 `Err` 里是原因
+fn http_result(outcome: HttpUploadOutcome) -> Result<Result<Vec<String>, UploadError>, String> {
+    match outcome {
+        HttpUploadOutcome::Uploaded(urls) => Ok(Ok(urls)),
+        HttpUploadOutcome::ServerRejected(err) => Ok(Err(UploadError::new(UploadErrorKind::Rejected, err))),
+        HttpUploadOutcome::TimedOut(err) => Ok(Err(UploadError::new(UploadErrorKind::Timeout, err))),
+        HttpUploadOutcome::Unreachable(err) => Err(err),
+    }
+}
+
+/// 一张图：图床配置的哈希、内容长度、内容哈希。换了图床或文件被覆盖就算另一张
+type ImageKey = (u64, u64, u64);
+
+/// 本次运行里传过的图和它们的地址
+static UPLOADED: LazyLock<Mutex<HashMap<ImageKey, String>>> = LazyLock::new(Default::default);
+
+fn image_key(picgo_path: &str, path: &Path) -> Option<ImageKey> {
+    let bytes = fs::read(path).ok()?;
+    let hosts: Vec<String> = ["picgo", "piclist"]
+        .into_iter()
+        .filter_map(app_config)
+        .flat_map(|config| ["picBed", "uploader"].map(|key| config.get(key).map_or_else(String::new, |v| v.to_string())))
+        .collect();
+    let host = image_cache::fnv1a_64(&[picgo_path.as_bytes(), hosts.concat().as_bytes()]);
+    Some((host, bytes.len() as u64, image_cache::fnv1a_64(&[&bytes])))
+}
+
+/// 上传一张图，返回图床地址。本次运行里传过同样的内容、而且那个地址现在还打得开，就直接用它。
+/// 要读盘、联网，不能在界面线程调用
+pub fn upload_image(picgo_path: &str, path: &Path) -> Result<String, UploadError> {
+    let key = image_key(picgo_path, path);
+    let known = key.and_then(|key| UPLOADED.lock().ok()?.get(&key).cloned());
+    if let Some(url) = known.filter(|url| image_cache::remote_image_opens(url)) {
+        return Ok(url);
+    }
+    let urls = upload_images(picgo_path, &[path.to_path_buf()])?;
+    let url = urls.into_iter().next().ok_or_else(|| UploadError::new(UploadErrorKind::Rejected, "empty URL"))?;
+    if let (Some(key), Ok(mut uploaded)) = (key, UPLOADED.lock()) {
+        uploaded.insert(key, url.clone());
+    }
+    Ok(url)
 }
 
 /// 生成一张 8×8 测试 PNG 并调用 PicGo 上传，用于设置页「验证图片上传选项」。
@@ -411,7 +580,7 @@ pub fn verify_upload(picgo_path: &str) -> Result<String, String> {
     fs::write(&tmp, &png).map_err(|e| format!("Failed to write temp image: {e}"))?;
     let res = upload_images(picgo_path, std::slice::from_ref(&tmp));
     let _ = fs::remove_file(&tmp);
-    res.and_then(|urls| {
+    res.map_err(|e| e.to_string()).and_then(|urls| {
         urls.into_iter()
             .next()
             .ok_or_else(|| "PicGo returned empty result".to_string())
@@ -625,6 +794,72 @@ mod tests {
         let mut stuck = hung_command();
         stuck.creation_flags(DEBUG_ONLY_THIS_PROCESS);
         assert_times_out_promptly(stuck);
+    }
+
+    /// 测试里绝不启动真的 PicGo：程序和地址都是传进去的
+    #[cfg(windows)]
+    #[test]
+    fn starts_the_app_once_and_waits_for_its_server() {
+        let harmless = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("hostname.exe");
+        let gone = Path::new("Z:/no/such/PicGo.exe");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut last = None;
+        // 服务已经在了：不启动
+        ensure_server(gone, addr, &mut last, Duration::ZERO).unwrap();
+        assert!(last.is_none());
+        drop(listener);
+
+        let err = ensure_server(gone, addr, &mut last, Duration::ZERO).unwrap_err();
+        assert_eq!((err.kind, last), (UploadErrorKind::NotRunning, None));
+
+        // 启动后过一会儿服务才起来
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            std::net::TcpListener::bind(addr).unwrap()
+        });
+        ensure_server(&harmless, addr, &mut last, Duration::from_secs(15)).unwrap();
+        let started = last.expect("记下启动的时刻");
+        drop(late.join().unwrap());
+
+        // 刚启动过、服务却没起来：不再启动，也不再从头等一遍
+        let err = ensure_server(gone, addr, &mut last, Duration::ZERO).unwrap_err();
+        assert_eq!((err.kind, last), (UploadErrorKind::NotRunning, Some(started)));
+        assert!(err.detail.contains("did not come up"), "{}", err.detail);
+    }
+
+    #[test]
+    fn tells_the_desktop_app_from_the_command_line_tool() {
+        for (exe, app) in [
+            ("C:/Program Files/PicGo/PicGo.exe", Some("picgo")),
+            ("D:/tools/PicGo-2.4.0.exe", Some("picgo")),
+            ("C:/Users/me/AppData/Local/Programs/piclist/PicList.exe", Some("piclist")),
+            ("/Applications/PicGo.app/Contents/MacOS/PicGo", Some("picgo")),
+            ("C:/Users/me/AppData/Roaming/npm/picgo.cmd", None),
+            ("/usr/local/bin/picgo", None),
+        ] {
+            assert_eq!(desktop_app(Path::new(exe)), app, "{exe}");
+        }
+        let config = |raw: &str| serde_json::from_str::<serde_json::Value>(raw).unwrap();
+        assert!(server_turned_off(&config(r#"{"settings":{"server":{"port":36677,"enable":false}}}"#)));
+        assert!(!server_turned_off(&config(r#"{"settings":{"server":{"port":36677,"enable":true}}}"#)));
+        assert!(!server_turned_off(&config("{}")));
+    }
+
+    #[test]
+    fn the_same_picture_is_recognised_by_its_content() {
+        let dir = std::env::temp_dir().join(format!("plume-image-key-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+        fs::write(&a, b"one").unwrap();
+        fs::write(&b, b"one").unwrap();
+        let first = image_key("", &a);
+        assert!(first.is_some() && first == image_key("", &b));
+        assert_ne!(first, image_key("other/picgo.cmd", &a), "换了上传程序要重新传");
+        fs::write(&a, b"two").unwrap();
+        assert_ne!(first, image_key("", &a), "文件被覆盖过就是另一张图");
+        assert_eq!(image_key("", &dir.join("gone.png")), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

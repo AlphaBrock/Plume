@@ -313,6 +313,15 @@ impl MarkdownWorkspace {
                 PaletteAction::History,
             ));
         }
+        if !self.show_home && self.has_local_images() {
+            actions.push((
+                CommandItem::new()
+                    .label(locale.text("cmd_upload_local_images"))
+                    .icon(lucide_icon("icons/cloud-upload.svg"))
+                    .keywords(["picgo", "upload images", "shangchuantupian"]),
+                PaletteAction::UploadLocalImages,
+            ));
+        }
         // 右侧 AI 面板：允许 AI 工具连接时才有（顶栏图标只在用到 AI 时出现，这里随时能开）
         if self.prefs.agent_enabled {
             actions.push((
@@ -589,6 +598,7 @@ impl MarkdownWorkspace {
             PaletteAction::Save => self.save_file(false, false, window, cx),
             PaletteAction::SaveAs => self.save_file(true, false, window, cx),
             PaletteAction::History => self.open_history(window, cx),
+            PaletteAction::UploadLocalImages => self.upload_all_local_images(window, cx),
             PaletteAction::ExportHtml => self.export_html(window, cx),
             PaletteAction::ExportPdf => self.export_pdf(window, cx),
             PaletteAction::ExportDocx => self.export_docx(window, cx),

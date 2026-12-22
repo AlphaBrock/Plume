@@ -116,6 +116,8 @@ impl MarkdownWorkspace {
     ) -> AnyElement {
         // 统一 `…` 菜单浮层（与左侧块菜单统一：floating_panel 12px 圆角 + 34px 行高 + 进场动效）
         let never_saved = self.doc.file_path.is_none();
+        // 只有「文件」子菜单开着才去看文档里的图片
+        let no_local_images = self.more_submenu.or(self.last_more_submenu) == Some(MoreSubmenu::File) && !self.has_local_images();
         let weak_more = cx.entity().downgrade();
         let w_open = weak_more.clone();
         let more_popover = Popover::new("doc-more-popover")
@@ -1037,6 +1039,16 @@ impl MarkdownWorkspace {
                                     .on_click(close_and_run(PaletteAction::History)),
                                 )
                                 .child(Separator::horizontal().my(px(4.)))
+                                .child(
+                                    plain_row(
+                                        "more-upload-images",
+                                        "icons/cloud-upload.svg",
+                                        locale.text("cmd_upload_local_images"),
+                                        None,
+                                        no_local_images,
+                                    )
+                                    .on_click(close_and_run(PaletteAction::UploadLocalImages)),
+                                )
                                 .child(
                                     plain_row(
                                         "more-copy-md",

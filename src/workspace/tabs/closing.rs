@@ -76,6 +76,7 @@ impl MarkdownWorkspace {
         if let Some(path) = self.tab_doc(ix).file_path.clone() {
             self.record_closed_tab(path);
         }
+        self.release_tab_uploads(ix, window, cx);
         if self.tabs.len() == 1 {
             let id = self.alloc_tab_id();
             let old_tab = std::mem::replace(&mut self.tabs[0], DocTab::new(id, placeholder_doc(), false));

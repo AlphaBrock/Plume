@@ -321,7 +321,7 @@ pub(super) fn parse_open_tag(input: &str, start: usize) -> Option<(String, HashM
     Some((tag_name, attrs, self_closing, len))
 }
 
-fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+pub(super) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
     let h = haystack.as_bytes();
     let n = needle.as_bytes();
     if n.is_empty() || n.len() > h.len() {

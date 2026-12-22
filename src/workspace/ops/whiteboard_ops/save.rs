@@ -474,7 +474,7 @@ fn upload_elements_as_excalidraw_svg(
     std::fs::write(&tmp_file, svg_str.as_bytes())?;
     let upload_res = picgo::upload_images(picgo_path, std::slice::from_ref(&tmp_file));
     let _ = std::fs::remove_file(&tmp_file);
-    let urls = upload_res.map_err(WbError::PicGoFailed)?;
+    let urls = upload_res.map_err(|e| WbError::PicGoFailed(e.to_string()))?;
     let url = urls.into_iter().next().ok_or(WbError::PicGoNoUrl)?;
     let pre_cached = image_cache::rasterize_svg_bytes_for_display(svg_str.as_bytes(), 760.0, 2.0)
         .ok()

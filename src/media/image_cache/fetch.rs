@@ -28,6 +28,23 @@ pub fn seed_cached_image(raw_uri: &str, base_dir: Option<&Path>, img: CachedImag
     }
 }
 
+/// 图片换了地址、内容没变（刚传到图床）：新地址直接用已解码的画面。
+/// 连同登记的显示宽度一起带过去，否则缩小显示的图会马上按新地址重新下载。
+pub fn reuse_cached_image(old_uri: &str, base_dir: Option<&Path>, new_uri: &str) {
+    let old_key = cache_key_for(&normalize_uri(old_uri), base_dir);
+    let new_key = cache_key_for(&normalize_uri(new_uri), base_dir);
+    let Ok(mut s) = store().lock() else {
+        return;
+    };
+    let Some(img) = s.entries.get(&old_key).and_then(|stored| stored.entry.image().cloned()) else {
+        return;
+    };
+    if let Some(&width) = s.fit_widths.get(&old_key) {
+        s.fit_widths.insert(new_key.clone(), width);
+    }
+    s.insert(new_key, CacheEntry::Ready(img));
+}
+
 /// 获取已解码的图片（供 `Ctrl+C` 与“复制图片”直接写入系统剪贴板）。
 pub fn get_cached_image(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<CachedImage>> {
     let norm = normalize_uri(raw_uri);
@@ -353,7 +370,11 @@ fn fetch_and_decode_remote(url: &str, max_width: u32) -> Result<(CachedImage, Op
         }
         let _ = std::fs::remove_file(&disk_path);
     }
-    // 2. 通过原生 WinHTTP 下载（自动代理 + TLS 1.2/1.3 回退 + 自动解压）
+    download_and_decode(url, max_width)
+}
+
+/// 不看磁盘缓存，真的去下载一次：原生 WinHTTP（自动代理 + TLS 1.2/1.3 回退 + 自动解压）
+fn download_and_decode(url: &str, max_width: u32) -> Result<(CachedImage, Option<Vec<u8>>), String> {
     #[cfg(windows)]
     let (status, content_type, bytes) =
         platform::fetch_url_bytes(url, "GET").map_err(|e| e.to_string())?;
@@ -369,6 +390,13 @@ fn fetch_and_decode_remote(url: &str, max_width: u32) -> Result<(CachedImage, Op
     // 下载缓冲在写盘后立即释放，不随解码结果驻留
     write_disk_cache(url, &bytes);
     Ok(decoded)
+}
+
+/// 图床地址现在能否真的下载并解码出图（删粘贴图的本地副本之前用）：
+/// 不看磁盘缓存，以前看过同一个地址不代表现在还打得开。不能在界面线程调用
+pub fn remote_image_opens(url: &str) -> bool {
+    let norm = normalize_uri(url);
+    is_remote_uri(&norm) && download_and_decode(&norm, 64).is_ok()
 }
 
 /// 图片缓存查询结果（供 HTML 块等自定义渲染路径精准获取逻辑宽高并区分加载态/失败态）。
@@ -608,6 +636,47 @@ mod tests {
 
         let foreign = br#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject width="100" height="50"></foreignObject></svg>"#;
         assert!(needs_browser_svg_raster(foreign, None));
+    }
+
+    /// 图床先正常、后来 404：第二次不能因为磁盘上有缓存就当作打得开
+    #[cfg(windows)]
+    #[test]
+    fn remote_image_opens_only_when_the_host_really_serves_a_picture() {
+        use std::io::{Read, Write};
+        let png = encode_rgba_to_png(&[200u8; 4 * 4 * 4], 4, 4).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/plume-opens-{}.png", server.local_addr().unwrap(), std::process::id());
+        let replies = [("200 OK", png), ("404 Not Found", Vec::new()), ("200 OK", b"<html>login</html>".to_vec())];
+        let host = std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut stream, _) = server.accept().unwrap();
+                let _ = stream.read(&mut [0u8; 4096]);
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        let opened = [(); 3].map(|_| remote_image_opens(&url));
+        if let Some(path) = disk_cache_path(&url) {
+            let _ = std::fs::remove_file(path);
+        }
+        assert_eq!(opened, [true, false, false]);
+        host.join().unwrap();
+        assert!(!remote_image_opens(&url), "图床连不上");
+    }
+
+    #[test]
+    fn uploaded_image_keeps_its_picture_without_downloading_again() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="blue"/></svg>"#;
+        let (mut cached, _, _) = rasterize_svg_bytes(svg, 760.0, 1.0).unwrap();
+        // 按表格列宽少解了像素的图：没带上登记的宽度，查一次就会去下载大图
+        (cached.logical_width, cached.logical_height) = (480.0, 320.0);
+        let (local, remote) = ("C:/plume-reuse-test/a.png", "https://img.example.invalid/reuse-test.png");
+        seed_cached_image(local, None, cached);
+        fit_display_width(local, None, 120.0);
+        reuse_cached_image(local, None, remote);
+        assert!(matches!(lookup_image_or_load(remote, None), ImageLookup::Ready(_)));
+        assert!(!is_image_loading_or_reloading(remote, None));
     }
 
     #[test]

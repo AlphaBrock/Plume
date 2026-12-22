@@ -9,6 +9,7 @@ mod global_search;
 mod history;
 mod spell;
 mod home_settings;
+mod image_uploads;
 mod links;
 mod memory_lifecycle;
 mod overlay;
@@ -24,6 +25,7 @@ pub(in crate::workspace) use global_search::{GlobalSearchRow, GlobalSearchState,
 pub(in crate::workspace) use home_settings::HomeSettingsState;
 pub(in crate::workspace) use history::{DiffRow, HistoryDiff, HistoryState};
 pub(in crate::workspace) use spell::{PageKey, PageWord, SpellState};
+pub(in crate::workspace) use image_uploads::{AutoUpload, BatchResult, ImageUpload, ImageUploads, SHOW_DELAY, UploadOrigin, UploadPhase};
 pub(in crate::workspace) use links::{LinksState, WikiAutocomplete, WikiSuggestion};
 pub(in crate::workspace) use memory_lifecycle::{
     ANIMATION_DEFER_RETRY, MAX_ANIMATION_RETRIES, MemoryLifecycleState,

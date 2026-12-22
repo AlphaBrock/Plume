@@ -47,6 +47,7 @@ struct HtmlRenderCtx<'a> {
     locale: Locale,
     node_seq: usize,
     details_seq: usize,
+    image_seq: usize,
 }
 
 impl<'a> HtmlRenderCtx<'a> {
@@ -115,6 +116,7 @@ impl MarkdownWorkspace {
             locale,
             node_seq: 0,
             details_seq: 0,
+            image_seq: 0,
         };
         let preview = self.render_html_blocks(&parsed, &mut hctx, cx);
 
@@ -230,6 +232,7 @@ impl MarkdownWorkspace {
             locale,
             node_seq: 0,
             details_seq: 0,
+            image_seq: 0,
         };
         let summary_el = if summary.is_empty() {
             div()
@@ -1276,6 +1279,9 @@ impl MarkdownWorkspace {
         let url = img_spec.effective_src(hctx.dark).to_string();
         let lookup = image_cache::lookup_image_or_load(&url, hctx.base_dir);
         let max_w = hctx.max_w;
+        let nth = hctx.image_seq;
+        hctx.image_seq += 1;
+        let menu_url = url.clone();
 
         let inner: AnyElement = match lookup {
             ImageLookup::Ready(cached) => {
@@ -1293,9 +1299,12 @@ impl MarkdownWorkspace {
                     .w(px(dw))
                     .h(px(dh));
                 // 大幅截图赋予温和圆角，小尺寸徽章/SVG 按钮保留原矢量轮廓
-                if dw >= 220.0 && dh >= 120.0 {
-                    el = el.rounded(px(6.)).overflow_hidden();
+                let radius = if dw >= 220.0 && dh >= 120.0 { 6.0 } else { 0.0 };
+                if radius > 0.0 {
+                    el = el.rounded(px(radius)).overflow_hidden();
                 }
+                let mark =
+                    self.html_image_upload_mark(&url, (hctx.block_id, nth), (dw, dh, radius), pal, hctx.locale, cx);
                 // 非微缩徽章的 HTML 图片（如 HTML 表格嵌入截图）悬停右上角提供放大查看按钮
                 if dw >= 64.0 && dh >= 48.0 {
                     let zoom_id = hctx.next_id();
@@ -1350,7 +1359,10 @@ impl MarkdownWorkspace {
                                         .size(px(13.)),
                                 ),
                         )
+                        .children(mark)
                         .into_any_element()
+                } else if mark.is_some() {
+                    div().relative().flex_none().child(el).children(mark).into_any_element()
                 } else {
                     el.into_any_element()
                 }
@@ -1385,6 +1397,16 @@ impl MarkdownWorkspace {
                 plugins_md::render_image_placeholder(false, &spec, cx)
             }
         };
+
+        // 右键菜单由外层统一打开，这里先记下点的是哪张图
+        let inner = div()
+            .flex_none()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, _| this.html_image_clicked = Some(menu_url.clone())),
+            )
+            .child(inner)
+            .into_any_element();
 
         let Some(href) = link else {
             return inner;

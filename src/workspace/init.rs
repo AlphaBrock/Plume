@@ -895,6 +895,8 @@ impl MarkdownWorkspace {
             content_left: Rc::new(Cell::new(0.)),
             content_right: Rc::new(Cell::new(0.)),
             reveal_after_render: Cell::new(false),
+            image_uploads: Default::default(),
+            html_image_clicked: None,
             pending_upload_cleanup: RefCell::default(),
             last_math_preview: RefCell::default(),
             last_mermaid_preview: RefCell::default(),

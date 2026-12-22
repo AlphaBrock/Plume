@@ -4,6 +4,7 @@
 
 mod color;
 mod dom;
+mod images;
 mod lower;
 mod tag_balance;
 
@@ -12,6 +13,7 @@ use std::collections::HashMap;
 pub use color::rgba_to_hex6;
 use dom::parse_open_tag;
 pub(crate) use dom::{DomElement, DomNode, parse_dom};
+pub use images::image_srcs;
 use lower::{apply_tag_semantic_style, lower_blocks};
 pub use tag_balance::{
     is_multiblock_details_close, is_multiblock_details_open, is_pure_details_close,

@@ -3,8 +3,9 @@
 use std::ops::Range;
 
 use crate::markdown::blocks::Ctn;
+use crate::markdown::html_ast::image_srcs;
 use crate::markdown::richtext::block::{LeafAddr, RichBlock};
-use crate::markdown::richtext::rich_text::RichText;
+use crate::markdown::richtext::rich_text::{RichText, SrcEdit, shift_offset};
 use crate::markdown::richtext::RichDoc;
 use crate::markdown::richtext::text_util::video_html;
 use crate::markdown::style::AlertKind;
@@ -906,10 +907,40 @@ impl RichDoc {
         index.min(self.blocks.len().saturating_sub(1))
     }
 
+    /// 正文里全部图片的地址，按出现顺序，范围和 `replace_image_url` 一致
+    pub fn image_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for block in &self.blocks {
+            match block {
+                RichBlock::Paragraph { content, .. }
+                | RichBlock::Heading { content, .. }
+                | RichBlock::Blockquote { content, .. }
+                | RichBlock::Alert { content, .. }
+                | RichBlock::BulletListItem { content, .. }
+                | RichBlock::OrderedListItem { content, .. }
+                | RichBlock::TaskListItem { content, .. }
+                | RichBlock::FootnoteDef { content, .. } => out.extend(content.image_urls()),
+                RichBlock::Table { headers, rows, .. } => {
+                    out.extend(headers.iter().chain(rows.iter().flatten()).flat_map(RichText::image_urls));
+                }
+                RichBlock::HtmlBlock { html, .. } => out.extend(image_srcs(html).into_iter().map(|src| src.url)),
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// 将文档中所有图片地址精确等于 `old_url` 的图片替换为 `new_url`（用于图床上传完成后替换占位路径）。
-    pub fn replace_image_url(&mut self, old_url: &str, new_url: &str) -> bool {
+    /// `marks` 是要跟着平移的位置：所在的叶子和其中的源码偏移（光标、选区锚点等）。
+    pub fn replace_image_url(&mut self, old_url: &str, new_url: &str, marks: &mut [(LeafAddr, usize)]) -> bool {
         let mut changed = false;
-        for block in &mut self.blocks {
+        let mut note = |leaf: LeafAddr, edits: Vec<SrcEdit>| {
+            changed |= !edits.is_empty();
+            for (_, at) in marks.iter_mut().filter(|(on, _)| *on == leaf) {
+                *at = shift_offset(*at, &edits);
+            }
+        };
+        for (idx, block) in self.blocks.iter_mut().enumerate() {
             match block {
                 RichBlock::Paragraph { content, .. }
                 | RichBlock::Heading { content, .. }
@@ -919,23 +950,25 @@ impl RichDoc {
                 | RichBlock::OrderedListItem { content, .. }
                 | RichBlock::TaskListItem { content, .. }
                 | RichBlock::FootnoteDef { content, .. } => {
-                    if content.replace_image_url(old_url, new_url) {
-                        changed = true;
-                    }
+                    note(LeafAddr::Block(idx), content.replace_image_url(old_url, new_url));
                 }
                 RichBlock::Table { headers, rows, .. } => {
-                    for cell in headers.iter_mut() {
-                        if cell.replace_image_url(old_url, new_url) {
-                            changed = true;
-                        }
+                    let header = headers.iter_mut().enumerate().map(|(col, cell)| (None, col, cell));
+                    let body = rows.iter_mut().enumerate().flat_map(|(row, cells)| {
+                        cells.iter_mut().enumerate().map(move |(col, cell)| (Some(row), col, cell))
+                    });
+                    for (row, col, cell) in header.chain(body) {
+                        note(LeafAddr::TableCell { block: idx, row, col }, cell.replace_image_url(old_url, new_url));
                     }
-                    for row in rows.iter_mut() {
-                        for cell in row.iter_mut() {
-                            if cell.replace_image_url(old_url, new_url) {
-                                changed = true;
-                            }
-                        }
+                }
+                RichBlock::HtmlBlock { html, .. } => {
+                    let mut edits: Vec<SrcEdit> = Vec::new();
+                    for src in image_srcs(html).into_iter().rev().filter(|src| src.url == old_url) {
+                        let written = src.written(new_url);
+                        html.replace_range(src.range.clone(), &written);
+                        edits.insert(0, (src.range, written.len()));
                     }
+                    note(LeafAddr::Block(idx), edits);
                 }
                 _ => {}
             }

@@ -607,6 +607,8 @@ impl MarkdownWorkspace {
             match result {
                 Ok(()) => {
                     let mut still_dirty = false;
+                    // 另存为之前的旧文件可能还写着本地图片路径，先记下
+                    self.note_cleanup_docs();
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         let old_key = tab
                             .doc
@@ -660,6 +662,7 @@ impl MarkdownWorkspace {
         match result {
             Ok(()) => {
                 // 旧路径（另存为、未命名）和新路径的恢复数据都不再需要
+                self.note_cleanup_docs();
                 self.discard_recovery();
                 self.doc.file_path = Some(path.clone());
                 self.tabs[self.active_tab].deleted_name = None;

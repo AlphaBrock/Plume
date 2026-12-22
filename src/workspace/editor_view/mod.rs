@@ -1462,6 +1462,8 @@ impl MarkdownWorkspace {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_wysiwyg_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, event, _, cx| this.table_ui_mouse_up_out(event, cx)))
             .child(surface_node)
+            // 排在正文后面：用的是正文本帧刚量好的位置
+            .children(self.render_upload_layer(pal, cx))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(Self::on_wysiwyg_right_mouse_down),
@@ -1516,7 +1518,7 @@ impl MarkdownWorkspace {
             .bg(transparent_black())
             .border_t_0()
             .text_color(pal.text_dimmed)
-            .left(div().child(self.status_notice.clone().unwrap_or_default()))
+            .left(div().child(self.upload_status_text(locale).or_else(|| self.status_notice.clone()).unwrap_or_default()))
             .right(div().child(counts))
     }
 }

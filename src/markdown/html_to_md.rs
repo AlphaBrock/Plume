@@ -569,7 +569,7 @@ fn longest_run(s: &str, ch: char) -> usize {
 }
 
 /// 链接 / 图片地址：含空格或括号时用 `<…>` 包起来（和 Plume 插入图片的写法一致）
-fn format_link_url(url: &str) -> String {
+pub(crate) fn format_link_url(url: &str) -> String {
     if url.contains([' ', '(', ')']) && !url.contains(['<', '>', '\n']) {
         format!("<{url}>")
     } else {

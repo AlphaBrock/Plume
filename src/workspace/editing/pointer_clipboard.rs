@@ -17,7 +17,7 @@ use crate::markdown::richtext::{
     clamp_str_boundary, grid_from_markdown, grid_from_sheet_text, grid_from_tsv, is_image_extension,
     is_video_extension, single_cell_text, word_range_in,
 };
-use crate::markdown::html_to_md::{escape_inline_text, escape_plain_text};
+use crate::markdown::html_to_md::{escape_inline_text, escape_plain_text, format_link_url};
 use crate::markdown::TableAlign;
 use crate::media::image_cache;
 use crate::platform::clipboard_html::ClipboardHtml;
@@ -25,6 +25,7 @@ use crate::{platform, storage};
 use crate::ui::wysiwyg::hit_test_leaves;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::editing::paste_kind::{ClipboardParts, PasteKind};
+use crate::workspace::ops::media_ops::PastedImage;
 use crate::workspace::types::EditorViewMode;
 
 fn clipboard_html() -> Option<ClipboardHtml> {
@@ -63,6 +64,12 @@ fn clipboard_kind(item: &ClipboardItem, html: Option<&ClipboardHtml>, raw_block:
         }
     }
     parts.kind(raw_block)
+}
+
+/// 地址写进 Markdown 再读回来是什么样：空格、括号可能转义过，上传完要靠它找到图
+fn url_in_document(url: &str) -> String {
+    let parsed = RichText::from_markdown(&format!("![]({})", format_link_url(url)));
+    parsed.image_urls().pop().unwrap_or_else(|| url.to_string())
 }
 
 impl MarkdownWorkspace {
@@ -619,7 +626,8 @@ impl MarkdownWorkspace {
         let text = clipboard_text(&item);
         match clipboard_kind(&item, html.as_ref(), self.cursor_in_raw_text_block()) {
             PasteKind::Sheet { rows, cells } => {
-                self.paste_sheet(text.unwrap_or_default(), html.as_ref(), rows, cells, window, cx);
+                let images = self.paste_sheet(text.unwrap_or_default(), html.as_ref(), rows, cells, window, cx);
+                self.upload_pasted_images(images, window, cx);
                 return;
             }
             // 图片解不开时还可以用文字
@@ -631,11 +639,12 @@ impl MarkdownWorkspace {
         if self.prefs.paste_convert_html
             && !self.cursor_in_raw_text_block()
             && text.is_some_and(|t| !t.trim().is_empty())
-            && let Some(markdown) = html.as_ref().and_then(|html| self.html_as_markdown(html))
+            && let Some((markdown, images)) = html.as_ref().and_then(|html| self.html_as_markdown(html))
         {
             if !self.paste_grid(|| grid_from_markdown(&markdown), window, cx) {
                 self.paste_text(&markdown, window, cx);
             }
+            self.upload_pasted_images(images, window, cx);
             return;
         }
         let Some(text) = item.text() else {
@@ -647,6 +656,7 @@ impl MarkdownWorkspace {
     }
 
     /// 粘贴 Excel、WPS 或网页表格里的格子：光标在表格里按格填入，在表格外插成表格，只有一格时当文字插入。
+    /// 返回其中存到本地的图。
     fn paste_sheet(
         &mut self,
         text: &str,
@@ -655,13 +665,16 @@ impl MarkdownWorkspace {
         cells: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Vec<PastedImage> {
         if self.cursor_in_raw_text_block() {
             let text = if cells == 1 { single_cell_text(text) } else { text.to_string() };
             self.paste_text(&text, window, cx);
-            return;
+            return Vec::new();
         }
-        let markdown = html.filter(|_| self.prefs.paste_convert_html).and_then(|html| self.html_as_markdown(html));
+        let (markdown, images) = html
+            .filter(|_| self.prefs.paste_convert_html)
+            .and_then(|html| self.html_as_markdown(html))
+            .map_or((None, Vec::new()), |(markdown, images)| (Some(markdown), images));
         if cells == 1 {
             let in_cell = matches!(self.cursor_leaf, Some(LeafAddr::TableCell { .. }));
             // 单元格里放不下多个段落
@@ -680,7 +693,7 @@ impl MarkdownWorkspace {
             {
                 self.paste_text(&content, window, cx);
             }
-            return;
+            return images;
         }
         let grid = || {
             markdown
@@ -690,12 +703,13 @@ impl MarkdownWorkspace {
                 .or_else(|| grid_from_tsv(text, true))
         };
         if self.paste_grid(grid, window, cx) {
-            return;
+            return images;
         }
         let content = markdown.as_deref().unwrap_or(text);
         if !content.trim().is_empty() {
             self.paste_text(content, window, cx);
         }
+        images
     }
 
     /// 粘贴剪贴板里的位图，或复制的图片、视频文件；都没有或解不开时返回 `false`。
@@ -801,10 +815,15 @@ impl MarkdownWorkspace {
         )
     }
 
-    /// 剪贴板里的 HTML 转成 Markdown；内容里没有任何结构、格式时返回 `None`。
+    /// 剪贴板里的 HTML 转成 Markdown，连同其中存到本地的图；内容里没有任何结构、格式时返回 `None`。
     /// 结果是块级内容（标题、列表、表格……）时末尾补一个换行，让 [`Self::paste_text`] 按块拆分插入。
-    fn html_as_markdown(&self, html: &ClipboardHtml) -> Option<String> {
-        let mut resolve = |src: &str| self.store_pasted_html_image(src);
+    fn html_as_markdown(&self, html: &ClipboardHtml) -> Option<(String, Vec<PastedImage>)> {
+        let mut images = Vec::new();
+        let mut resolve = |src: &str| {
+            let (url, stored) = self.store_pasted_html_image(src)?;
+            images.extend(stored.map(|image| PastedImage { url: url_in_document(&url), ..image }));
+            Some(url)
+        };
         let mut markdown = crate::markdown::html_to_md::html_to_markdown(
             &html.fragment,
             html.source_url.as_deref(),
@@ -823,7 +842,7 @@ impl MarkdownWorkspace {
         if block_start && !markdown.contains('\n') {
             markdown.push('\n');
         }
-        Some(markdown)
+        Some((markdown, images))
     }
 
     pub(in crate::workspace) fn source_editor_focused(&self, window: &Window, cx: &App) -> bool {
@@ -849,13 +868,14 @@ impl MarkdownWorkspace {
             .as_ref()
             .filter(|_| self.prefs.paste_convert_html && !text.trim().is_empty())
             .and_then(|html| self.html_as_markdown(html));
-        let content = match (markdown, kind) {
-            (Some(markdown), _) => markdown.trim_end_matches('\n').to_string(),
-            (None, PasteKind::Sheet { cells: 1, .. }) => single_cell_text(text),
+        let (content, images) = match (markdown, kind) {
+            (Some((markdown, images)), _) => (markdown.trim_end_matches('\n').to_string(), images),
+            (None, PasteKind::Sheet { cells: 1, .. }) => (single_cell_text(text), Vec::new()),
             _ => return false,
         };
         if !content.is_empty() {
             self.source_editor.update(cx, |ed, cx| ed.replace(content, window, cx));
+            self.upload_pasted_images(images, window, cx);
         }
         true
     }
@@ -957,4 +977,22 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::html_to_md::html_to_markdown;
+    use crate::markdown::richtext::RichDoc;
+
+    /// 上传要在文档里找到这张图，对不上就会悄悄不传
+    #[test]
+    fn pasted_pictures_are_found_again_in_the_document() {
+        let html = "<h2>标题</h2><p>甲 <img src=\"data:x\" alt=\"图\"> 乙</p><table><tr><td><img src=\"data:x\"></td></tr></table>";
+        for url in ["C:/图片/a.png", "C:/My Pictures/a (1).png", "./a%20b.png", "C:/a_b*c*&amp;/d.png", "C:/x[1]<2>.png", "../a'b.png"] {
+            let markdown = html_to_markdown(html, None, &mut |_| Some(url.to_string())).unwrap();
+            let urls = RichDoc::from_markdown(&markdown, None).image_urls();
+            assert_eq!(urls, [url_in_document(url), url_in_document(url)], "{markdown}");
+        }
+    }
 }

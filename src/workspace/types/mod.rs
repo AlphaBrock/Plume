@@ -208,6 +208,7 @@ pub(super) enum PaletteAction {
     Save,
     SaveAs,
     History,
+    UploadLocalImages,
     ExportHtml,
     ExportPdf,
     ExportDocx,
@@ -292,13 +293,15 @@ pub(super) fn mermaid_template_source(kind: &str) -> &'static str {
     }
 }
 
-/// 已上传图床、等待删除的本地临时图片（见 `flush_upload_cleanup`）
+/// 已上传图床并确认打得开、等待删除的本地临时图片（见 `flush_upload_cleanup`）
 pub(super) struct UploadCleanup {
     /// 插入这张图的标签
     pub(super) tab_id: u64,
     pub(super) path: PathBuf,
     /// 文档里占位用的本地路径（还被引用就不删）
     pub(super) url: String,
+    /// 那篇文档存到过哪些文件（另存为之后旧文件也算）；没保存过是空的
+    pub(super) docs: Vec<PathBuf>,
 }
 
 /// 在表格当前行列旁边插入的四个方向。

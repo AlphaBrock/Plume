@@ -39,6 +39,8 @@ enum ContextTarget {
     Raw,
     /// 没有文字光标可落的卡片（Mermaid、白板、视频、公式预览、目录、分割线等）
     Card(u64),
+    /// HTML 卡片里的一张图片
+    HtmlImage(u64, String),
     /// 文档末尾下面的空白
     Blank,
 }
@@ -90,7 +92,14 @@ impl MarkdownWorkspace {
     ) {
         window.focus(&self.focus_handle, cx);
         self.settle_before_menu();
-        let target = self.take_context_target(event.position, window, cx);
+        let html_image = self.html_image_clicked.take();
+        let target = match (self.take_context_target(event.position, window, cx), html_image) {
+            // 源码展开着时，点在预览的图片上也按卡片处理
+            (ContextTarget::Card(_) | ContextTarget::Raw, Some(url)) => self
+                .context_block_at(event.position)
+                .map_or(ContextTarget::Blank, |ix| ContextTarget::HtmlImage(self.doc.blocks[ix].id(), url)),
+            (target, _) => target,
+        };
         self.show_editor_menu(target, event.position.y, event.position, cx);
     }
 
@@ -120,7 +129,7 @@ impl MarkdownWorkspace {
     fn show_editor_menu(&mut self, target: ContextTarget, source_y: Pixels, at: Point<Pixels>, cx: &mut Context<Self>) {
         let source = self.wysiwyg_source_target_at_window_y(source_y);
         let source = match &target {
-            ContextTarget::Card(id) => {
+            ContextTarget::Card(id) | ContextTarget::HtmlImage(id, _) => {
                 source.and_then(|(_, _, rel_y)| Some((LeafAddr::Block(self.block_index_of(*id)?), 0, rel_y)))
             }
             _ => source,
@@ -463,6 +472,7 @@ impl MarkdownWorkspace {
                 }
             }
             ContextTarget::Card(id) => out = self.card_menu(locale, id, source, cx),
+            ContextTarget::HtmlImage(id, url) => out = self.html_image_menu(locale, id, url, source, cx),
             ContextTarget::Blank => out.extend([
                 MenuEntry::item(locale.text("ctx_paste"), |this, window, cx| {
                     this.at_trailing_paragraph(|this| this.paste_from_clipboard(window, cx));
@@ -526,6 +536,7 @@ impl MarkdownWorkspace {
         {
             place.push(edit_whiteboard_image_entry(locale, id, alt, url.clone()));
         }
+        place.extend(self.upload_menu_entries(locale, &url));
         place.extend(self.image_place_entry(locale, &url));
         if !place.is_empty() {
             out.append(&mut place);
@@ -593,7 +604,7 @@ impl MarkdownWorkspace {
     }
 
     /// 图片是不是带着场景数据的白板图片
-    fn is_whiteboard_image(&self, url: &str) -> bool {
+    pub(in crate::workspace) fn is_whiteboard_image(&self, url: &str) -> bool {
         svg_embed::is_excalidraw_svg_uri(url)
             || image_cache::cached_image_has_embedded_scene(url, self.asset_base_dir().as_deref())
     }
@@ -608,6 +619,30 @@ impl MarkdownWorkspace {
     }
 
     // ---- 卡片 ----
+
+    /// HTML 卡片里的图片：先是图片的几项，再是卡片自己的
+    fn html_image_menu(&self, locale: Locale, id: u64, url: String, source: SourceSpot, cx: &App) -> Vec<MenuEntry> {
+        let (zoom_url, copy_url) = (url.clone(), url.clone());
+        let mut out = vec![
+            MenuEntry::item(locale.text("image_zoom"), move |this, window, cx| {
+                this.open_image_lightbox(zoom_url.clone(), String::new(), window, cx);
+            })
+            .icon("icons/maximize-2.svg", None),
+            MenuEntry::item(locale.text("ctx_copy_image"), move |this, window, cx| {
+                this.copy_image_to_clipboard(copy_url.clone(), window, cx);
+            })
+            .icon("icons/copy.svg", None),
+            MenuEntry::separator(),
+        ];
+        let mut place = self.upload_menu_entries(locale, &url);
+        place.extend(self.image_place_entry(locale, &url));
+        if !place.is_empty() {
+            out.append(&mut place);
+            out.push(MenuEntry::separator());
+        }
+        out.extend(self.card_menu(locale, id, source, cx));
+        out
+    }
 
     /// 没有文字光标可落的卡片：先是它自己的几项，再是定位和删除
     fn card_menu(&self, locale: Locale, id: u64, source: SourceSpot, cx: &App) -> Vec<MenuEntry> {
