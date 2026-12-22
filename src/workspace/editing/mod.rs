@@ -965,6 +965,7 @@ impl MarkdownWorkspace {
             self.sync_source_editor_with_markdown(sync.markdown, true, window, cx);
             self.mode = next;
             self.source.mode_entered_at = Some(Instant::now());
+            self.source.start_undo_session();
             self.scroll_source_editor_to_target(
                 sync.line,
                 sync.col,
@@ -982,7 +983,7 @@ impl MarkdownWorkspace {
                 let raw = self.source_editor.read(cx).text().to_string();
                 let was_dirty = self.doc.dirty;
                 let rebuilt = RichDoc::from_markdown(&raw, self.doc.file_path.clone());
-                self.doc.adopt_content(rebuilt);
+                self.adopt_source(rebuilt);
                 self.doc.dirty = was_dirty;
                 self.source.edited_since_sync = false;
                 self.source.synced_key = Some(self.doc_cache_key());

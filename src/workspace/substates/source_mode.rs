@@ -153,6 +153,8 @@ pub(in crate::workspace) struct SourceModeState {
     pub(in crate::workspace) synced_key: Option<(u64, u64)>,
     /// 自上次同步入源码模式后用户是否实际编辑过源码；未编辑时切回 WYSIWYG 跳过整篇重解析
     pub(in crate::workspace) edited_since_sync: bool,
+    /// 这次进源码模式之后，是否已经为“切进来之前的内容”记过一步撤销
+    undo_marked: bool,
     /// 仍是源码模式、但源码编辑器在主页上被清空省内存了。此时编辑器里的空文本不是正文，
     /// 一切读写以 `doc` 为准，回到编辑区前由 `ensure_source_loaded` 重新载入
     pub(in crate::workspace) parked: Option<ParkedSourceView>,
@@ -174,6 +176,17 @@ pub(in crate::workspace) struct SourceModeState {
 }
 
 impl SourceModeState {
+    /// 刚切进源码模式（或换了文档）：之后第一次把源码采用进文档前要记一步撤销
+    pub(in crate::workspace) fn start_undo_session(&mut self) {
+        self.undo_marked = false;
+    }
+
+    /// 把源码采用进文档之前调用，返回这次要不要先记撤销。每次进源码模式只记一步：
+    /// 不记的话，回到所见即所得按一次撤销，会连同切换之前的最后一次输入一起撤掉。
+    pub(in crate::workspace) fn needs_undo_mark(&mut self) -> bool {
+        !std::mem::replace(&mut self.undo_marked, true)
+    }
+
     /// 记下一次源码编辑，返回这次编辑的输入序号（停顿计时器凭它判断期间有没有再输入）
     pub(in crate::workspace) fn note_edit(&mut self, now: Instant) -> u64 {
         if !self.edited_since_sync {
@@ -302,6 +315,30 @@ impl SourceModeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_session_is_one_undo_step() {
+        use crate::markdown::richtext::{LeafAddr, RichDoc};
+        let src = "* a\n* b\n";
+        let mut doc = RichDoc::from_markdown(src, None);
+        doc.replace_in_leaf(LeafAddr::Block(0), 1..1, "1");
+        let typed = doc.to_markdown();
+        let mut s = SourceModeState::default();
+        s.start_undo_session();
+        // 源码模式里停顿了两次，各采用一次
+        for md in ["* a1\n* b\n\nx\n", "* a1\n* b\n\nxy\n"] {
+            if s.needs_undo_mark() {
+                doc.push_undo();
+            }
+            doc.adopt_content(RichDoc::from_markdown(md, None));
+        }
+        doc.undo();
+        assert_eq!(doc.to_markdown(), typed, "source edits go first, earlier typing stays");
+        doc.undo();
+        assert_eq!(doc.to_markdown(), src);
+        s.start_undo_session();
+        assert!(s.needs_undo_mark());
+    }
 
     #[test]
     fn note_edit_starts_unsynced_clock_once() {

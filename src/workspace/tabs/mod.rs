@@ -16,7 +16,7 @@ use gpui_kit::component::{ActiveTheme, WindowExt, h_flex};
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::notification::Notification;
 
-use crate::markdown::richtext::{LeafAddr, RichBlock, RichDoc};
+use crate::markdown::richtext::{LeafAddr, ReplacedContent, RichBlock, RichDoc};
 use crate::media::{image_cache, mermaid_engine, video_player};
 use crate::platform;
 use crate::storage::fileio::{self, FileFormat};
@@ -293,9 +293,17 @@ impl MarkdownWorkspace {
         let raw = self.source_editor.read(cx).text().to_string();
         let was_dirty = self.doc.dirty;
         let rebuilt = RichDoc::from_markdown(&raw, self.doc.file_path.clone());
-        self.doc.adopt_content(rebuilt);
+        self.adopt_source(rebuilt);
         self.doc.dirty = was_dirty;
         self.source.edited_since_sync = false;
+    }
+
+    /// 把源码解析出的内容采用进文档；这次源码编辑的第一次采用前先记一步撤销
+    pub(in crate::workspace) fn adopt_source(&mut self, rebuilt: RichDoc) -> ReplacedContent {
+        if self.source.needs_undo_mark() {
+            self.doc.push_undo();
+        }
+        self.doc.adopt_content(rebuilt)
     }
 
     /// 源码模式在后台线程把源码重新解析成文档（大纲、统计、查找跟着更新）。
@@ -328,7 +336,7 @@ impl MarkdownWorkspace {
             let _ = weak.update(cx, |this, cx| {
                 this.source.finish_parse(started.elapsed());
                 if this.mode != EditorViewMode::Wysiwyg && this.doc_cache_key() == doc_key {
-                    let old = this.doc.adopt_content(rebuilt);
+                    let old = this.adopt_source(rebuilt);
                     // 旧的整篇块树放到后台线程释放，5MB 文档逐块析构也要几十毫秒
                     cx.background_executor().spawn(async move { drop(old) }).detach();
                     let synced_key = this.doc_cache_key();
@@ -392,6 +400,7 @@ impl MarkdownWorkspace {
         self.view_cache.clear_doc();
         self.source.synced_key = None;
         self.source.edited_since_sync = false;
+        self.source.start_undo_session();
         self.source.forget_parked_view();
         self.source.heading_lines.clear();
         self.source.beacon.borrow_mut().take();
