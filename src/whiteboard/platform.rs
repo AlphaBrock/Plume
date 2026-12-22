@@ -356,13 +356,13 @@ mod win {
 
     use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
     use gpui_kit::Window;
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         ANTIALIASED_QUALITY, AddFontResourceExW, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
         CLIP_DEFAULT_PRECIS, CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
         DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_TOP, DeleteDC,
-        DeleteObject, DrawTextW, FF_DONTCARE, FR_PRIVATE, FW_MEDIUM, FW_NORMAL, HDC, HFONT,
-        HGDIOBJ, OUT_DEFAULT_PRECIS, RemoveFontResourceExW, ScreenToClient, SelectObject,
+        DeleteObject, DrawTextW, ETO_CLIPPED, ExtTextOutW, FF_DONTCARE, FR_PRIVATE, FW_MEDIUM, FW_NORMAL,
+        GdiFlush, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, RemoveFontResourceExW, ScreenToClient, SelectObject,
         SetBkMode, SetTextColor, TRANSPARENT,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -375,7 +375,7 @@ mod win {
         WM_MOUSEMOVE, WM_NCDESTROY, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP,
         WM_POINTERUPDATE, WM_SETCURSOR, WNDPROC,
     };
-    use windows::core::{BOOL, HSTRING, Result};
+    use windows::core::{BOOL, HSTRING, PCWSTR, Result};
 
     use super::{
         HAND_FONT, HAND_FONT_FALLBACK, TEXT_FONT, WHITEBOARD_ACTIVE, hand_font_epoch,
@@ -445,6 +445,8 @@ mod win {
         dc: HDC,
         epoch: u64,
         fonts: Vec<((Font, i32), HFONT)>,
+        /// 画普通长短的字用的画布，用完擦干净，下一行接着用
+        canvas: Option<Canvas>,
     }
 
     impl ThreadGdi {
@@ -453,6 +455,7 @@ mod win {
                 dc: unsafe { CreateCompatibleDC(None) },
                 epoch: hand_font_epoch(),
                 fonts: Vec::new(),
+                canvas: None,
             }
         }
 
@@ -565,9 +568,9 @@ mod win {
             }
         }
 
-        fn pixels(&self) -> &[u8] {
+        fn pixels_mut(&mut self) -> &mut [u8] {
             let length = self.width as usize * self.height as usize * 4;
-            unsafe { std::slice::from_raw_parts(self.bits, length) }
+            unsafe { std::slice::from_raw_parts_mut(self.bits, length) }
         }
     }
 
@@ -585,7 +588,20 @@ mod win {
         text.encode_utf16().collect()
     }
 
+    /// 单行的西文和中日文字：不用换行、不用重排字形，可以走更快的接口，结果和 `DrawTextW` 一样。
+    fn is_plain(text: &[u16]) -> bool {
+        text.iter().all(|unit| {
+            matches!(unit, 0x20..=0x7e | 0xa0..=0xac | 0xae..=0x24f | 0x2010..=0x2027 | 0x3000..=0x3029 | 0x3041..=0x3096 | 0x30a1..=0x30fe | 0x4e00..=0x9fff | 0xff01..=0xff5e)
+        })
+    }
+
     fn measure_in(dc: HDC, text: &[u16]) -> (i32, i32) {
+        if is_plain(text) {
+            let mut size = SIZE::default();
+            if unsafe { GetTextExtentPoint32W(dc, text, &mut size) }.as_bool() {
+                return (size.cx, size.cy);
+            }
+        }
         let mut area = RECT::default();
         let mut text = text.to_vec();
         unsafe {
@@ -616,42 +632,58 @@ mod win {
         })
     }
 
+    /// 一直留着的画布有多大（像素），放不下的字另建一块
+    const SHARED_CANVAS: (i32, i32) = (1024, 64);
+
     pub fn render_text(text: &str, size: i32, font: Font) -> TextMask {
-        let (width, height) = measure_text(text, size, font);
-        if width <= 0 || height <= 0 {
+        if text.is_empty() {
             return TextMask::default();
         }
-        let Ok(canvas) = Canvas::new(width, height) else {
-            return TextMask::default();
-        };
         let mut wide = utf16(text);
         GDI.with(|cell| {
             let mut gdi = cell.borrow_mut();
             let hfont = gdi.get_or_create_font(font, size);
+            let (width, height) = unsafe {
+                let previous = SelectObject(gdi.dc, hfont.into());
+                let measured = measure_in(gdi.dc, &wide);
+                SelectObject(gdi.dc, previous);
+                measured
+            };
+            if width <= 0 || height <= 0 {
+                return TextMask::default();
+            }
+            let shared = width <= SHARED_CANVAS.0 && height <= SHARED_CANVAS.1;
+            let kept = if shared { gdi.canvas.take() } else { None };
+            let (canvas_width, canvas_height) = if shared { SHARED_CANVAS } else { (width, height) };
+            let Some(mut canvas) = kept.or_else(|| Canvas::new(canvas_width, canvas_height).ok()) else {
+                return TextMask::default();
+            };
+            let mut area = RECT { left: 0, top: 0, right: width, bottom: height };
             unsafe {
-                let prev = SelectObject(canvas.dc, hfont.into());
+                let previous = SelectObject(canvas.dc, hfont.into());
                 SetBkMode(canvas.dc, TRANSPARENT);
                 SetTextColor(canvas.dc, COLORREF(0x00ff_ffff));
-                let mut area = RECT {
-                    left: 0,
-                    top: 0,
-                    right: width,
-                    bottom: height,
-                };
-                DrawTextW(canvas.dc, &mut wide, &mut area, DT_LEFT | DT_TOP | DT_NOPREFIX);
-                SelectObject(canvas.dc, prev);
+                let drawn = is_plain(&wide)
+                    && ExtTextOutW(canvas.dc, 0, 0, ETO_CLIPPED, Some(&area), PCWSTR(wide.as_ptr()), wide.len() as u32, None).as_bool();
+                if !drawn {
+                    DrawTextW(canvas.dc, &mut wide, &mut area, DT_LEFT | DT_TOP | DT_NOPREFIX);
+                }
+                SelectObject(canvas.dc, previous);
+                // 系统可能攒着还没画，读像素之前要画完
+                let _ = GdiFlush();
             }
-        });
-        let pixels = canvas.pixels();
-        let mut coverage = Vec::with_capacity((width as usize) * (height as usize));
-        for px in pixels.as_chunks::<4>().0 {
-            coverage.push(px[0].max(px[1]).max(px[2]));
-        }
-        TextMask {
-            width: width as u32,
-            height: height as u32,
-            coverage,
-        }
+            let mut coverage = Vec::with_capacity((width as usize) * (height as usize));
+            let stride = canvas.width as usize * 4;
+            for row in canvas.pixels_mut().chunks_exact_mut(stride).take(height as usize) {
+                let row = &mut row[..width as usize * 4];
+                coverage.extend(row.as_chunks::<4>().0.iter().map(|pixel| pixel[0].max(pixel[1]).max(pixel[2])));
+                row.fill(0);
+            }
+            if shared {
+                gdi.canvas = Some(canvas);
+            }
+            TextMask { width: width as u32, height: height as u32, coverage }
+        })
     }
 
     pub fn caret_blink() -> Option<Duration> {
@@ -659,6 +691,30 @@ mod win {
             0 | u32::MAX => None,
             ms => Some(Duration::from_millis(ms as u64)),
         }
+    }
+
+    /// 不走快捷接口、每次新建画布的画法，用来核对结果
+    #[cfg(test)]
+    pub fn render_text_slowly(text: &str, size: i32, font: Font) -> TextMask {
+        let mut wide = utf16(text);
+        GDI.with(|cell| {
+            let mut gdi = cell.borrow_mut();
+            let hfont = gdi.get_or_create_font(font, size);
+            let mut area = RECT::default();
+            unsafe {
+                let previous = SelectObject(gdi.dc, hfont.into());
+                DrawTextW(gdi.dc, &mut wide, &mut area, DT_CALCRECT | DT_LEFT | DT_TOP | DT_NOPREFIX);
+                SelectObject(gdi.dc, previous);
+                let mut canvas = Canvas::new(area.right, area.bottom).unwrap();
+                SelectObject(canvas.dc, hfont.into());
+                SetBkMode(canvas.dc, TRANSPARENT);
+                SetTextColor(canvas.dc, COLORREF(0x00ff_ffff));
+                DrawTextW(canvas.dc, &mut wide, &mut area, DT_LEFT | DT_TOP | DT_NOPREFIX);
+                let _ = GdiFlush();
+                let coverage = canvas.pixels_mut().as_chunks::<4>().0.iter().map(|pixel| pixel[0].max(pixel[1]).max(pixel[2])).collect();
+                TextMask { width: area.right as u32, height: area.bottom as u32, coverage }
+            }
+        })
     }
 
     // ---- 工具光标与触屏双指手势（由 WHITEBOARD_ACTIVE 门控） ----
@@ -923,6 +979,26 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_text_drawing_matches_the_plain_way() {
+        let texts = [
+            "步骤 12 step", "fjäß Ångström “引号”…——", "AV To. Wa, f)", "テスト（カナ）、。", "a&b && c", " 前后空格 ", "第一行\nsecond\t列", "👍🏽 é नमस्ते שלום",
+            "很长的一行字".repeat(40).as_str(), "W",
+        ]
+        .map(String::from);
+        for font in [Font::Hand, Font::Normal] {
+            for size in [1, 4, 9, 13, 20, 33, 90] {
+                for text in &texts {
+                    let (fast, slow) = (render_text(text, size, font), win::render_text_slowly(text, size, font));
+                    assert_eq!((fast.width, fast.height), (slow.width, slow.height), "{text} {size}");
+                    assert_eq!(measure_text(text, size, font), (slow.width as i32, slow.height as i32));
+                    assert!(fast.coverage == slow.coverage, "{text} {size} {font:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn install_hand_font_from_bytes_rejects_sha256_mismatch() {
