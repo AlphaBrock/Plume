@@ -24,10 +24,16 @@ use crate::workspace::types::{EditorViewMode, lucide_icon};
 impl MarkdownWorkspace {
     /// 渲染浮动在当前表格左上角上方的工具条（绝不插入文档流，点击表格时页面零抖动）。
     /// 只在选中了单元格（点行列把手或跨格拖选）时出现，作用在选区上；平时在格子里打字不挡住表格上方的内容。
-    pub(in crate::workspace) fn render_table_floating_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        // 看图查看器、命令面板、全局搜索都是普通图层，延迟浮层会画在它们上面，打开时一律收起
+    pub(in crate::workspace) fn render_table_floating_bar(
+        &self,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        // 看图查看器、命令面板、全局搜索都是普通图层，延迟浮层会画在它们上面，打开时一律收起；
+        // 对话框打开时工具条点不了，也收起
         if self.mode != EditorViewMode::Wysiwyg
             || self.centered_overlay_open()
+            || window.has_active_dialog(cx)
             || self.overlay.slash_menu.is_some()
             || self.image_viewer.is_some()
             || self.whiteboard_editor.is_some()
@@ -367,6 +373,7 @@ impl MarkdownWorkspace {
             if self.mode != EditorViewMode::Wysiwyg
                 || self.dragging
                 || self.centered_overlay_open()
+                || window.has_active_dialog(cx)
                 || self.overlay.slash_menu.is_some()
                 || self.selected_image.is_some()
                 || self.image_viewer.is_some()
@@ -523,12 +530,17 @@ impl MarkdownWorkspace {
 
     /// 表格单元格里选中图片时，属性工具条浮在那张图片正下方（不插入文档流）。
     /// 图片底边超出编辑区时贴着编辑区底部显示，保证一眼就能看到；图片整个滚出编辑区或打开看图查看器时不画。
-    pub(in crate::workspace) fn render_table_image_floating_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(in crate::workspace) fn render_table_image_floating_bar(
+        &self,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         const BAR_W: f32 = 660.;
         const BAR_H: f32 = 40.;
         const GAP: f32 = 6.;
         if self.mode != EditorViewMode::Wysiwyg
             || self.centered_overlay_open()
+            || window.has_active_dialog(cx)
             || self.overlay.slash_menu.is_some()
             || self.image_viewer.is_some()
             || self.whiteboard_editor.is_some()

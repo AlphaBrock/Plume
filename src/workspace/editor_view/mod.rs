@@ -1368,8 +1368,8 @@ impl MarkdownWorkspace {
         }
 
         let selection_bar = self.render_selection_floating_bar(window, cx);
-        let table_bar = self.render_table_floating_bar(cx);
-        let table_image_bar = self.render_table_image_floating_bar(cx);
+        let table_bar = self.render_table_floating_bar(window, cx);
+        let table_image_bar = self.render_table_image_floating_bar(window, cx);
         let footnote_popover = self.render_footnote_popover(pal, window, cx);
         let slash_overlay = self.render_slash_overlay(pal, window, cx);
         let fence_overlay = self.render_fence_overlay(pal, window, cx);
