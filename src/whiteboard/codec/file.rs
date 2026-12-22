@@ -48,6 +48,64 @@ pub struct SceneExtras {
     pub passthrough: Vec<Value>,
     pub passthrough_files: Map<String, Value>,
     pub app_state: Option<Value>,
+    /// 认识的元素身上、Plume 不用但 Excalidraw 要用的属性（链接、锁定、裁剪等），按元素 id 记
+    pub kept: HashMap<String, Map<String, Value>>,
+}
+
+/// Plume 不支持、只负责原样带回去的元素属性
+const KEPT_FIELDS: [&str; 9] =
+    ["link", "locked", "crop", "scale", "textAlign", "verticalAlign", "pressures", "simulatePressure", "polygon"];
+
+/// 读入时挑出要原样带回去的属性。customData 里别的工具写的内容也算
+fn kept_fields(item: &Map<String, Value>) -> Map<String, Value> {
+    let mut kept: Map<String, Value> = KEPT_FIELDS
+        .iter()
+        .filter_map(|name| Some((name.to_string(), item.get(*name)?.clone())))
+        .filter(|(_, value)| !value.is_null() && *value != json!(false))
+        .collect();
+    if let Some(custom) = item.get("customData").and_then(Value::as_object) {
+        let ours = [STICKY_MARK, STICKY_TEXT_COLOR, COMMENT_MARK, COMMENT_TEXT, COMMENT_REPLIES, COMMENT_RESOLVED, DATE, FRAME_FILL_MARK];
+        let marked = [STICKY_MARK, COMMENT_MARK, FRAME_FILL_MARK].iter().any(|mark| custom.contains_key(*mark));
+        // 没有我们的标记时，同名的键也是别人的
+        let foreign: Map<String, Value> = custom
+            .iter()
+            .filter(|(key, _)| !marked || !ours.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if !foreign.is_empty() {
+            kept.insert("customData".into(), foreign.into());
+        }
+    }
+    if kept.contains_key("pressures") {
+        // false 在上面当成默认值滤掉了，但有压力数据时它说明压力是真的
+        kept.insert("simulatePressure".into(), item.get("simulatePressure").cloned().unwrap_or(json!(false)));
+    }
+    kept
+}
+
+/// 保存时把 `kept_fields` 挑出来的属性放回去
+fn restore_kept(item: &mut Map<String, Value>, kept: &Map<String, Value>) {
+    // 笔迹改过点数以后，原来的压力就对不上了
+    let count = |fields: &Map<String, Value>, name: &str| fields.get(name).and_then(Value::as_array).map(Vec::len);
+    let pressures_fit = count(kept, "pressures").is_some_and(|n| n == 0 || Some(n) == count(item, "points"));
+    for (name, value) in kept {
+        match name.as_str() {
+            "pressures" | "simulatePressure" if !pressures_fit => {}
+            "customData" => match item.get_mut("customData").and_then(Value::as_object_mut) {
+                Some(ours) => {
+                    for (key, value) in value.as_object().into_iter().flatten() {
+                        ours.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+                None => {
+                    item.insert(name.clone(), value.clone());
+                }
+            },
+            _ => {
+                item.insert(name.clone(), value.clone());
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -524,6 +582,15 @@ fn document(kind: &str, elements: &[Element], measure: Measure) -> Value {
 fn build_file_value(elements: &[Element], extras: &SceneExtras, measure: Measure) -> Value {
     let mut value = document(FILE_TYPE, elements, measure);
     let fields = value.as_object_mut().expect("document is an object");
+    if !extras.kept.is_empty()
+        && let Some(items) = fields.get_mut("elements").and_then(Value::as_array_mut)
+    {
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            if let Some(kept) = item.get("id").and_then(Value::as_str).and_then(|id| extras.kept.get(id)) {
+                restore_kept(item, kept);
+            }
+        }
+    }
     if !extras.passthrough.is_empty()
         && let Some(arr) = fields.get_mut("elements").and_then(Value::as_array_mut)
     {
@@ -582,11 +649,16 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
     let mut parsed: Vec<Parsed> = Vec::new();
     let mut passthrough: Vec<Value> = Vec::new();
     let mut passthrough_files: Map<String, Value> = Map::new();
+    let mut kept: HashMap<String, Map<String, Value>> = HashMap::new();
     for item in items {
         if item.get("isDeleted").and_then(Value::as_bool) == Some(true) {
             continue;
         }
         if let Some(p) = element_from(item, &files) {
+            let fields = item.as_object().map(kept_fields).unwrap_or_default();
+            if !fields.is_empty() {
+                kept.insert(p.element.id.clone(), fields);
+            }
             parsed.push(p);
         } else if let Some(obj) = item.as_object() {
             // 未知元素类型（如 embeddable / iframe / 未来扩展元素）原样保留，避免往返丢数据
@@ -675,6 +747,7 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
             passthrough,
             passthrough_files,
             app_state,
+            kept,
         },
     })
 }
@@ -748,6 +821,39 @@ mod tests {
         comment.style.background = Some(COMMENT_COLOR);
         comment.style.fill = FillStyle::Solid;
         vec![frame, step, note, arrow, image, comment]
+    }
+
+    #[test]
+    fn excalidraw_only_attributes_survive_editing() {
+        let mut value: Value = serde_json::from_str(&save(&samples(), measure)).unwrap();
+        let items = value["elements"].as_array_mut().unwrap();
+        items[0]["link"] = json!("https://example.com");
+        items[0]["locked"] = json!(true);
+        items[0]["customData"] = json!({ "tool": 1, "date": "theirs" });
+        items[5]["pressures"] = json!([0.1, 0.5, 0.9]);
+        items[5]["simulatePressure"] = json!(false);
+        items[6]["textAlign"] = json!("right");
+        assert_eq!(items[5]["points"].as_array().unwrap().len(), 3);
+        let loaded = load(&value.to_string()).unwrap();
+        let mut elements = loaded.elements;
+        elements[0].x += 50.;
+        let saved: Value = serde_json::from_str(&save_with_extras(&elements, &loaded.extras, measure)).unwrap();
+        let items = &saved["elements"];
+        assert_eq!(items[0]["x"], json!(60.0));
+        assert_eq!(items[0]["link"], json!("https://example.com"));
+        assert_eq!(items[0]["locked"], json!(true));
+        assert_eq!(items[0]["customData"], json!({ "tool": 1, "date": "theirs" }));
+        assert_eq!(items[5]["pressures"], json!([0.1, 0.5, 0.9]));
+        assert_eq!(items[5]["simulatePressure"], json!(false));
+        assert_eq!(items[6]["textAlign"], json!("right"));
+        // 没有这些属性的元素还是原来的样子
+        assert_eq!(items[1]["link"], Value::Null);
+        assert_eq!(items[1]["locked"], json!(false));
+        // 笔迹的点变了，旧的压力对不上就不带回去
+        elements[5].points.pop();
+        let saved: Value = serde_json::from_str(&save_with_extras(&elements, &loaded.extras, measure)).unwrap();
+        assert_eq!(saved["elements"][5]["pressures"], json!([]));
+        assert_eq!(saved["elements"][5]["simulatePressure"], json!(true));
     }
 
     #[test]
