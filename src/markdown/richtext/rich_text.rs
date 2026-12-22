@@ -742,14 +742,15 @@ impl RichText {
             InlineContext::SingleLine => self.src.replace('\n', " "),
             InlineContext::TableCell => {
                 let mut out = String::with_capacity(self.src.len());
-                let mut prev = '\0';
+                // 前面有奇数个反斜杠才算已经转义；`\\\\|` 是一个反斜杠加一个没转义的竖线
+                let mut escaped = false;
                 for c in self.src.chars() {
                     match c {
-                        '|' if prev != '\\' => out.push_str("\\|"),
+                        '|' if !escaped => out.push_str("\\|"),
                         '\n' => out.push_str("<br>"),
                         _ => out.push(c),
                     }
-                    prev = c;
+                    escaped = c == '\\' && !escaped;
                 }
                 out
             }

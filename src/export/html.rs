@@ -35,12 +35,12 @@ pub struct ExportHeading {
 
 const MAX_INLINE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
-fn parse_options() -> markdown::ParseOptions {
+fn parse_options(md: &str) -> markdown::ParseOptions {
     let mut options = markdown::ParseOptions::gfm();
     options.gfm_strikethrough_single_tilde = false;
     options.constructs.math_text = true;
     options.constructs.math_flow = true;
-    options.constructs.frontmatter = true;
+    options.constructs.frontmatter = crate::markdown::blocks::has_frontmatter(md);
     options
 }
 
@@ -528,7 +528,7 @@ fn render_body_and_headings(
     } else {
         markdown
     };
-    let parse = parse_options();
+    let parse = parse_options(md);
     let tree = markdown::to_mdast(md, &parse).ok();
     let source = match &tree {
         Some(tree) => apply_text_extras(md, tree),

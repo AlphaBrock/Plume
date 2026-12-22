@@ -36,6 +36,22 @@ pub fn block_options() -> ParseOptions {
     opts
 }
 
+/// 开头是否真有一段闭合的前言（`---` / `+++` 恰好三个，后面只能跟空格）。
+///
+/// markdown-rs 1.0.0 打开 `constructs.frontmatter` 后，开头像前言却没有闭合的文档会解析错：
+/// 后面的列表、引用、表格全部退化成段落。所以没有闭合前言时要把这个选项关掉，
+/// 判断规则必须和 markdown-rs 自己的一致，否则真前言会被当成分隔线加正文。
+pub(crate) fn has_frontmatter(src: &str) -> bool {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let fence = match src.get(..3) {
+        Some(f @ ("---" | "+++")) => f,
+        _ => return false,
+    };
+    let is_fence = |line: &str| line.trim_end_matches([' ', '\t']) == fence;
+    let mut lines = src.split(['\n', '\r']);
+    lines.next().is_some_and(is_fence) && lines.any(is_fence)
+}
+
 fn span(node: &Node) -> Option<Range<usize>> {
     node.position().map(|p| p.start.offset..p.end.offset)
 }
@@ -93,7 +109,11 @@ impl<'a> Walker<'a> {
 
     fn children_src(&self, kids: &[Node], path: &[Ctn]) -> String {
         match (kids.first().and_then(span), kids.last().and_then(span)) {
-            (Some(a), Some(b)) => self.inline_src(a.start..b.end, path),
+            (Some(a), Some(b)) => {
+                // 开头是转义字符（`\[`、`\*`）时，markdown-rs 给的位置在反斜杠之后，要把反斜杠算回来
+                let escaped = self.src[..a.start].ends_with('\\');
+                self.inline_src(a.start - usize::from(escaped)..b.end, path)
+            }
             _ => String::new(),
         }
     }
@@ -135,7 +155,9 @@ impl<'a> Walker<'a> {
         match node {
             Node::Yaml(y) => self.push(Block::Frontmatter { yaml: y.value.clone() }, lines, path),
             Node::Heading(h) => {
-                let text = self.children_src(&h.children, path);
+                let text = span(node)
+                    .and_then(|r| atx_heading_text(&self.src[r]))
+                    .unwrap_or_else(|| self.children_src(&h.children, path));
                 self.push(Block::Heading { level: h.depth, text }, lines, path);
             }
             Node::Paragraph(p) => {
@@ -214,7 +236,9 @@ impl<'a> Walker<'a> {
                         _ => (String::new(), 0, item_lines.start + 1),
                     };
                     let _ = item_r;
-                    let block = if let Some(checked) = it.checked {
+                    let empty_task = it.checked.is_none().then(|| empty_task_marker(&text)).flatten();
+                    let text = if empty_task.is_some() { String::new() } else { text };
+                    let block = if let Some(checked) = it.checked.or(empty_task) {
                         Block::TaskListItem {
                             indent: level,
                             checked,
@@ -341,6 +365,30 @@ impl<'a> Walker<'a> {
     }
 }
 
+/// `#` 标题的文字，不是这种标题（`===` 下划线标题）返回 None。
+/// 直接从原文取：markdown-rs 会把 `# #1 foo` 里属于正文的 `#` 也当成标题符号丢掉。
+fn atx_heading_text(raw: &str) -> Option<String> {
+    let rest = raw.trim_start_matches('#');
+    let hashes = raw.len() - rest.len();
+    let blank = |c| c == ' ' || c == '\t';
+    if !(1..=6).contains(&hashes) || raw.contains('\n') || !(rest.is_empty() || rest.starts_with(blank)) {
+        return None;
+    }
+    let text = rest.trim_matches(blank);
+    // 收尾的一串 `#`：前面是空白（或整个就是它）才算收尾符号
+    let body = text.trim_end_matches('#');
+    Some(if body.is_empty() || body.ends_with(blank) { body.trim_end_matches(blank) } else { text }.to_string())
+}
+
+/// 空任务项 `- [ ]` 后面没有文字时，markdown-rs 按普通列表项解析，文字就是方括号本身
+fn empty_task_marker(text: &str) -> Option<bool> {
+    match text {
+        "[ ]" => Some(false),
+        "[x]" | "[X]" => Some(true),
+        _ => None,
+    }
+}
+
 /// 去掉外层的 n 层引用符号（保留这一层）
 fn strip_outer(line: &str, n: usize) -> String {
     strip_cont_line(line, n).to_string()
@@ -387,8 +435,10 @@ pub fn parse_blocks(src: &str) -> Vec<Parsed> {
 }
 
 pub(crate) fn parse_blocks_chunked(src: &str, chunk_bytes: usize) -> Vec<Parsed> {
+    let mut opts = block_structure_options();
+    opts.constructs.frontmatter = has_frontmatter(src);
     if src.len() <= chunk_bytes.saturating_mul(2) {
-        return parse_blocks_with(src, &block_structure_options());
+        return parse_blocks_with(src, &opts);
     }
     let line_starts: Vec<usize> = std::iter::once(0)
         .chain(src.match_indices('\n').map(|(i, _)| i + 1))
@@ -403,7 +453,6 @@ pub(crate) fn parse_blocks_chunked(src: &str, chunk_bytes: usize) -> Vec<Parsed>
         .filter(|&k| is_atx_heading_line(line(k)) && line(k - 1).trim().is_empty())
         .collect();
 
-    let mut opts = block_structure_options();
     let mut out = Vec::new();
     let mut start_line = 0usize;
     let mut next = 0usize;

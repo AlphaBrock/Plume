@@ -977,6 +977,7 @@ impl RichDoc {
         };
         let id = block.id();
         self.push_undo();
+        self.detach_children_of_former_item(index);
         self.blocks[index] = if level == 0 {
             RichBlock::Paragraph { id, content }
         } else {
@@ -989,6 +990,70 @@ impl RichDoc {
         self.dirty = true;
     }
 
+    /// 第 `index` 块若是列表项，马上要变成标题、段落或引用：它后面的子项脱离了列表，要重新排层级，
+    /// 否则内存里还是深几层，保存后重新打开却浅了。
+    fn detach_children_of_former_item(&mut self, index: usize) {
+        if !self.blocks.get(index).is_some_and(RichBlock::is_list_item) {
+            return;
+        }
+        let mut meta = self.ordered_run_meta();
+        meta.remove(&self.blocks[index].id());
+        let scope = self.nest_of(index).to_vec();
+        self.restart_list_levels_from(index + 1, &scope, &mut meta);
+        self.restore_ordered_runs(&meta);
+    }
+
+    /// 列表在第 `start` 块前面断开了：后面这串列表项上面没有父项了，从最外层重新排层级，
+    /// 原来谁是谁的子项、谁和谁同级都不变；挂在已断开那几层下面的续行块改挂到还在的上级，没有就移出列表。
+    fn restart_list_levels_from(
+        &mut self,
+        start: usize,
+        scope: &[Ctn],
+        meta: &mut HashMap<u64, OrderedRunInfo>,
+    ) {
+        // 当前位置上方各级列表项原来的层级，下标就是新的层级
+        let mut levels: Vec<u8> = Vec::new();
+        for k in start..self.blocks.len() {
+            let id = self.blocks[k].id();
+            let path = self.nest_of(k).to_vec();
+            if path == scope {
+                let Some(old) = self.blocks[k].list_indent().filter(|&l| l > 0) else {
+                    return;
+                };
+                while levels.last().is_some_and(|&l| l >= old) {
+                    levels.pop();
+                }
+                let new = levels.len() as u8;
+                levels.push(old);
+                if new != old {
+                    meta.remove(&id);
+                    if let RichBlock::BulletListItem { indent, .. }
+                    | RichBlock::OrderedListItem { indent, .. }
+                    | RichBlock::TaskListItem { indent, .. } = &mut self.blocks[k]
+                    {
+                        *indent = new;
+                    }
+                }
+            } else {
+                let Some(&Ctn::Item(old)) = path.get(scope.len()).filter(|_| path.starts_with(scope)) else {
+                    return;
+                };
+                let mut path = path;
+                match levels.iter().rposition(|&l| l <= old) {
+                    Some(new) => path[scope.len()] = Ctn::Item(new as u8),
+                    None => {
+                        path.remove(scope.len());
+                    }
+                }
+                if path.is_empty() {
+                    self.nest.remove(&id);
+                } else {
+                    self.nest.insert(id, path);
+                }
+            }
+        }
+    }
+
     pub fn toggle_blockquote(&mut self, index: usize) {
         let Some(block) = self.blocks.get(index).cloned() else {
             return;
@@ -998,6 +1063,7 @@ impl RichDoc {
         };
         let id = block.id();
         self.push_undo();
+        self.detach_children_of_former_item(index);
         self.blocks[index] = match block {
             RichBlock::Blockquote { .. } | RichBlock::Alert { .. } => {
                 RichBlock::Paragraph { id, content }
@@ -1019,9 +1085,9 @@ impl RichDoc {
         let mut meta = self.ordered_run_meta();
         let scope = self.nest_of(index).to_vec();
         match block {
-            RichBlock::BulletListItem { indent, .. } => {
+            RichBlock::BulletListItem { .. } => {
                 self.blocks[index] = RichBlock::Paragraph { id, content };
-                self.detach_orphaned_list_children_from(index + 1, indent, &scope, &mut meta);
+                self.restart_list_levels_from(index + 1, &scope, &mut meta);
             }
             other => {
                 let indent = if let Some(cur) = other.list_indent() {
@@ -1051,10 +1117,10 @@ impl RichDoc {
         let mut meta = self.ordered_run_meta();
         let scope = self.nest_of(index).to_vec();
         match block {
-            RichBlock::OrderedListItem { indent, .. } => {
+            RichBlock::OrderedListItem { .. } => {
                 meta.remove(&id);
                 self.blocks[index] = RichBlock::Paragraph { id, content };
-                self.detach_orphaned_list_children_from(index + 1, indent, &scope, &mut meta);
+                self.restart_list_levels_from(index + 1, &scope, &mut meta);
             }
             other => {
                 let indent = if let Some(cur) = other.list_indent() {
@@ -1098,9 +1164,9 @@ impl RichDoc {
         let mut meta = self.ordered_run_meta();
         let scope = self.nest_of(index).to_vec();
         match block {
-            RichBlock::TaskListItem { indent, .. } => {
+            RichBlock::TaskListItem { .. } => {
                 self.blocks[index] = RichBlock::Paragraph { id, content };
-                self.detach_orphaned_list_children_from(index + 1, indent, &scope, &mut meta);
+                self.restart_list_levels_from(index + 1, &scope, &mut meta);
             }
             other => {
                 let indent = if let Some(cur) = other.list_indent() {

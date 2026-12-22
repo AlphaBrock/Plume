@@ -346,8 +346,8 @@ impl RichDoc {
                     block.id(),
                     BlockOrigin {
                         parsed_fp: block.content_fingerprint(),
+                        parsed_kind: std::mem::discriminant(&block),
                         parsed_is_list_item: block.is_list_item(),
-                        parsed_list_indent: block.list_indent(),
                         nest: origin_nest,
                         text: normalized[start..end].to_string(),
                         order: source_map.count,
@@ -375,7 +375,7 @@ impl RichDoc {
             revision: 0,
             defs_revision: 0,
             file_format: FileFormat::default(),
-            source: source_map,
+            source: Arc::new(source_map),
             cursor_snapshot: CursorSnapshot::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -398,8 +398,8 @@ impl RichDoc {
     pub(crate) fn emit_with_spans(&self) -> (String, Vec<Range<usize>>) {
         let mut out = String::new();
         let mut spans: Vec<Range<usize>> = Vec::with_capacity(self.blocks.len());
-        // (上一块引用, 上一块在原文中的 (序号, 原先是否列表项, 原先容器路径))
-        type PrevOrigin<'a> = Option<(usize, bool, &'a [Ctn])>;
+        // (上一块引用, 上一块的原文)
+        type PrevOrigin<'a> = Option<&'a BlockOrigin>;
         let mut prev: Option<(&RichBlock, PrevOrigin)> = None;
         // 当前这串列表的 (层级, 内容列, 无序标记, 行首空格)：新写的子项每层缩进 4 个空格
         // （夹在上级内容列和内容列 + 3 之间，有序列表下也不会脱离父项或变成代码块），同级沿用上一项的缩进；
@@ -408,6 +408,9 @@ impl RichDoc {
         let empty: Vec<Ctn> = Vec::new();
         let mut prev_path: &[Ctn] = &empty;
         let mut cur_quotes = 0usize;
+        // 这串列表里（或它前面紧挨着的地方）有没有块被改过、挪过：没有就照抄原文；
+        // 有的话，照抄之前要核对原来的缩进在新的上级下面还合不合法，否则子项会脱离父项、甚至变成代码块
+        let mut list_disturbed = false;
         // 文末的空段落只是给光标落脚的位置（点文档底部空白处会追加一个），没有内容，不写进文件
         let written = self.blocks.len()
             - self
@@ -446,16 +449,18 @@ impl RichDoc {
                     }
                 }
                 Some((prev_block, prev_meta)) => {
-                    let adjacent = matches!((prev_meta, order), (Some((p, _, _)), Some(c)) if c == p + 1);
-                    // 仅当相邻两块容器路径均未变且未在紧密单换行处发生列表项↔非列表块切换时，才沿用原文间隔，
-                    // 避免把已退化为普通段落的块以单换行贴在列表项后触发 CommonMark 懒续行合并。
+                    let adjacent = matches!((prev_meta, order), (Some(p), Some(c)) if c == p.order + 1);
+                    // 相邻两块容器路径都没变才沿用原文间隔；中间只有一个换行时，两块的种类也都不能变
+                    // （列表项之间互换不算），否则引用、标题改成的段落会贴着上一块，重新打开就并成一段。
+                    let same_kind = |b: &RichBlock, o: &BlockOrigin| {
+                        o.parsed_kind == std::mem::discriminant(b) || (o.parsed_is_list_item && b.is_list_item())
+                    };
                     let reuse_gap = match (prev_meta, origin) {
-                        (Some((_, prev_was_list, prev_orig_nest)), Some(o))
-                            if adjacent && o.nest.as_slice() == path && prev_orig_nest == prev_path =>
+                        (Some(p), Some(o))
+                            if adjacent && o.nest.as_slice() == path && p.nest.as_slice() == prev_path =>
                         {
                             o.gap_before.matches('\n').count() >= 2
-                                || (prev_was_list == prev_block.is_list_item()
-                                    && o.parsed_is_list_item == block.is_list_item())
+                                || (same_kind(prev_block, p) && same_kind(block, o))
                         }
                         _ => false,
                     };
@@ -482,6 +487,15 @@ impl RichDoc {
             let block_start = out.len();
             let pristine =
                 origin.filter(|o| o.parsed_fp == block.content_fingerprint() && o.nest.as_slice() == path);
+            let in_original_place = match prev {
+                None => order == Some(0),
+                Some((_, p)) => matches!((p, order), (Some(p), Some(c)) if c == p.order + 1),
+            };
+            if pristine.is_none() || !in_original_place {
+                list_disturbed = true;
+            } else if !block.is_list_item() && !path.iter().any(|c| matches!(c, Ctn::Item(_))) {
+                list_disturbed = false;
+            }
             // 测量原文列宽/前导空格前先剥离 `quotes` 层 `> ` 引用前缀，避免引用内嵌套列表缩进被误算成 0 级
             fn strip_quote_prefixes(mut r: &str, quotes: usize) -> &str {
                 for _ in 0..quotes {
@@ -514,31 +528,30 @@ impl RichDoc {
                         .filter(|c| matches!(c, '-' | '*' | '+'))
                 });
                 let bullet = original_bullet.or(sibling_bullet).unwrap_or('-');
-                let (content_col, leading) = if let Some(o) = pristine {
+                // 行首空格在当前上级下面的合法范围：最外层 0–3 格，子项从上级内容列起最多再多 3 格
+                let parent_col = list_stack.last().map(|&(_, col, ..)| col);
+                let fits = |lead: usize| (parent_col.unwrap_or(0)..=parent_col.unwrap_or(0) + 3).contains(&lead);
+                let verbatim = pristine.filter(|o| {
+                    !list_disturbed || fits(leading_spaces(strip_quote_prefixes(&o.text, quotes)))
+                });
+                let (content_col, leading) = if let Some(o) = verbatim {
                     out.push_str(&o.text);
                     let inner = strip_quote_prefixes(&o.text, quotes);
                     (list_content_column(inner), leading_spaces(inner))
                 } else {
-                    let leading = match (origin, sibling) {
-                        (_, Some((_, lead))) => lead,
-                        (Some(o), _) if o.parsed_list_indent == Some(level) => {
-                            leading_spaces(strip_quote_prefixes(&o.text, quotes))
-                        }
+                    let leading = match sibling {
+                        Some((_, lead)) => lead,
                         // 原文里就有的项，原来的缩进在上级下面仍然合法就照旧（原样写着的子项才还挂在它下面）；
-                        // 新写的或换了层级的才按每层 4 个空格
-                        _ => match list_stack.last() {
-                            Some(&(_, col, ..)) => origin
-                                .map(|o| leading_spaces(strip_quote_prefixes(&o.text, quotes)))
-                                .filter(|l| (col..=col + 3).contains(l))
-                                .unwrap_or_else(|| {
-                                    if align_indent {
-                                        col
-                                    } else {
-                                        (usize::from(level) * indent_step).clamp(col, col + 3)
-                                    }
-                                }),
-                            None => usize::from(level) * indent_step,
-                        },
+                        // 新写的、换了层级的或上级没了的才重新算
+                        None => origin
+                            .map(|o| leading_spaces(strip_quote_prefixes(&o.text, quotes)))
+                            .filter(|&l| fits(l))
+                            .unwrap_or_else(|| match parent_col {
+                                Some(col) if align_indent => col,
+                                Some(col) => (usize::from(level) * indent_step).clamp(col, col + 3),
+                                // 上面没有上级项：缩进到 4 格以上会变成代码块
+                                None => 0,
+                            }),
                     };
                     let (text, col) = block.to_markdown_at(leading, bullet);
                     out.push_str(&with_prefix(&text, path, |l| item_col(&list_stack, l)));
@@ -564,14 +577,11 @@ impl RichDoc {
                 }
             }
             spans.push(block_start..out.len());
-            prev = Some((
-                block,
-                origin.map(|o| (o.order, o.parsed_is_list_item, o.nest.as_slice())),
-            ));
+            prev = Some((block, origin));
             prev_path = path;
         }
         let ends_original =
-            matches!(prev, Some((_, Some((order, ..)))) if order + 1 == self.source.count);
+            matches!(prev, Some((_, Some(o))) if o.order + 1 == self.source.count);
         if ends_original || self.source.count == 0 {
             out.push_str(&self.source.trailing);
         } else if self.source.trailing.contains('\n') {
@@ -593,7 +603,7 @@ impl RichDoc {
     pub fn regenerate_block(&self, idx: usize) -> Option<(String, String)> {
         let mut doc = self.clone();
         let id = doc.blocks.get(idx)?.id();
-        let origin = doc.source.origins.get_mut(&id)?;
+        let origin = Arc::make_mut(&mut doc.source).origins.get_mut(&id)?;
         let original = origin.text.clone();
         origin.parsed_fp = origin.parsed_fp.wrapping_add(1);
         Some((doc.emit().0, original))
@@ -603,7 +613,7 @@ impl RichDoc {
     #[cfg(test)]
     pub fn regenerate_all(&self) -> String {
         let mut doc = self.clone();
-        doc.source = SourceMap::default();
+        doc.source = Arc::default();
         doc.emit().0
     }
 
@@ -1030,6 +1040,7 @@ impl RichDoc {
     /// 块 ID 不变，按 ID 缓存的排版、Mermaid / 公式 / 图片预览都不失效，界面不闪。
     /// 新块的 ID 都是刚从全局计数器分配的，比任何旧 ID 都大，换过来不会撞车。
     pub fn reuse_block_ids(&mut self, old: &[RichBlock], pairs: &[(usize, usize)]) {
+        let source = Arc::make_mut(&mut self.source);
         for &(o, n) in pairs {
             let (Some(old_block), Some(new_block)) = (old.get(o), self.blocks.get_mut(n)) else {
                 continue;
@@ -1044,12 +1055,12 @@ impl RichDoc {
             if let Some(path) = self.nest.remove(&new_id) {
                 self.nest.insert(old_id, path);
             }
-            if let Some(mut origin) = self.source.origins.remove(&new_id) {
+            if let Some(mut origin) = source.origins.remove(&new_id) {
                 // 原文指纹含块 ID：换了 ID 也要跟着换，否则会被当成改过的块重新序列化，丢掉原写法
                 if origin.parsed_fp == unchanged_fp {
                     origin.parsed_fp = renamed_fp;
                 }
-                self.source.origins.insert(old_id, origin);
+                source.origins.insert(old_id, origin);
             }
         }
     }
@@ -1305,6 +1316,7 @@ impl RichDoc {
         UndoSnapshot {
             blocks,
             nest,
+            source: Arc::clone(&self.source),
             cursor: self.cursor_snapshot.clone(),
         }
     }
@@ -1316,6 +1328,7 @@ impl RichDoc {
             top.blocks.len() == self.blocks.len()
                 && top.blocks.iter().zip(&self.blocks).all(|(a, b)| **a == *b)
                 && *top.nest == self.nest
+                && Arc::ptr_eq(&top.source, &self.source)
         }) {
             return;
         }
@@ -1363,6 +1376,7 @@ impl RichDoc {
         let current = self.build_snapshot(Some(&snap));
         self.blocks = snap.blocks.iter().map(|b| (**b).clone()).collect();
         self.nest = (*snap.nest).clone();
+        self.source = snap.source;
         self.cursor_snapshot = snap.cursor.clone();
         if is_undo {
             self.redo_stack.push(current);

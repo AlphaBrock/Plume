@@ -165,6 +165,9 @@ struct TypingGroup {
 struct UndoSnapshot {
     blocks: Vec<Arc<RichBlock>>,
     nest: Arc<HashMap<u64, Vec<Ctn>>>,
+    /// 这些块对应的原文：全局替换、源码模式、AI 编辑会整份换掉它，撤销时要一起换回来，
+    /// 否则没改过的块找不到原文，保存会重排整篇格式
+    source: Arc<SourceMap>,
     cursor: CursorSnapshot,
 }
 
@@ -173,8 +176,8 @@ struct UndoSnapshot {
 struct BlockOrigin {
     /// 刚解析出来时的 128 位内容指纹，和当前块指纹及容器路径都相等就说明没改过（撤销回原样也算）
     parsed_fp: u128,
+    parsed_kind: std::mem::Discriminant<RichBlock>,
     parsed_is_list_item: bool,
-    parsed_list_indent: Option<u8>,
     nest: Vec<Ctn>,
     text: String,
     /// 在原文中是第几块，用来判断两块原来是否相邻
@@ -197,7 +200,7 @@ struct SourceMap {
 pub struct ReplacedContent {
     _blocks: Vec<RichBlock>,
     _nest: HashMap<u64, Vec<Ctn>>,
-    _source: SourceMap,
+    _source: Arc<SourceMap>,
 }
 
 #[derive(Clone, Debug)]
@@ -211,7 +214,7 @@ pub struct RichDoc {
     pub defs_revision: u64,
     /// 文件的 BOM 和换行符，保存时还原；内存里一律是 LF、不带 BOM
     pub file_format: FileFormat,
-    source: SourceMap,
+    source: Arc<SourceMap>,
     cursor_snapshot: CursorSnapshot,
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,

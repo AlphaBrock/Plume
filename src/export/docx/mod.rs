@@ -22,12 +22,12 @@ use self::ooxml_parts::{
 };
 use self::zip_writer::ZipWriter;
 
-fn parse_options() -> markdown::ParseOptions {
+fn parse_options(md: &str) -> markdown::ParseOptions {
     let mut options = markdown::ParseOptions::gfm();
     options.gfm_strikethrough_single_tilde = false;
     options.constructs.math_text = true;
     options.constructs.math_flow = true;
-    options.constructs.frontmatter = true;
+    options.constructs.frontmatter = crate::markdown::blocks::has_frontmatter(md);
     options
 }
 
@@ -37,7 +37,7 @@ pub fn render_docx(
     md: &str,
     base_dir: Option<&Path>,
 ) -> Result<Vec<u8>, String> {
-    let tree = markdown::to_mdast(md, &parse_options())
+    let tree = markdown::to_mdast(md, &parse_options(md))
         .map_err(|e| format!("Markdown parse error: {e}"))?;
     let mut builder = DocxBuilder::new(base_dir);
     builder.build(&tree);

@@ -971,3 +971,192 @@ fn stats_cache_hits_across_reparse_with_new_block_ids() {
     assert_eq!((cold.words, cold.chars, cold.lines), (warm.words, warm.chars, warm.lines));
     assert_eq!(cache.len(), entries);
 }
+
+/// 重新打开后每块的种类、层级、容器和文字，用来核对保存结果和内存里的文档是不是一回事
+fn shape(doc: &RichDoc) -> Vec<String> {
+    doc.blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let kind = format!("{b:?}");
+            let kind = kind.split([' ', '{']).next().unwrap_or_default();
+            let text = b.rich_text().map_or_else(
+                || b.raw_text().cloned().unwrap_or_default(),
+                |rt| rt.src().to_string(),
+            );
+            format!("{kind} {:?} {:?} {text}", b.list_indent(), doc.nest_of(i))
+        })
+        .collect()
+}
+
+fn assert_reopens_same(doc: &RichDoc, what: &str) {
+    let md = doc.to_markdown();
+    let reopened = RichDoc::from_markdown(&md, None);
+    assert_eq!(shape(&reopened), shape(doc), "{what}: {md:?}");
+}
+
+const MESSY: &str = "Setext\n===\n\n* a\n* b\n   + c\n\n\nPara __bold__\n\n| a|b |\n|:-|-|\n|1|2|\n";
+
+#[test]
+fn undo_after_whole_document_replacement_keeps_original_bytes() {
+    let edited = MESSY.replace("Para", "PARA");
+    let mut doc = RichDoc::from_markdown(MESSY, None);
+    doc.replace_from_markdown(&edited);
+    doc.undo();
+    assert_eq!(doc.to_markdown(), MESSY);
+    doc.redo();
+    assert_eq!(doc.to_markdown(), edited);
+    doc.undo();
+    assert_eq!(doc.to_markdown(), MESSY);
+
+    // 源码模式、AI 编辑走的是 adopt_content
+    let mut doc = RichDoc::from_markdown(MESSY, None);
+    doc.push_undo();
+    doc.adopt_content(RichDoc::from_markdown(&edited, None));
+    doc.undo();
+    assert_eq!(doc.to_markdown(), MESSY);
+}
+
+#[test]
+fn unclosed_leading_rule_does_not_flatten_the_document() {
+    let body = "\n- a\n- b\n\n> q\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n- [ ] t\n";
+    let expected = shape(&RichDoc::from_markdown(&format!("***\n{body}"), None));
+    for fence in ["---", "+++"] {
+        let src = format!("{fence}\n{body}");
+        let doc = RichDoc::from_markdown(&src, None);
+        assert_eq!(shape(&doc)[1..], expected[1..], "{fence}");
+        assert_eq!(doc.to_markdown(), src);
+    }
+}
+
+#[test]
+fn frontmatter_check_agrees_with_the_parser() {
+    use crate::markdown::blocks::{block_options, has_frontmatter};
+    use markdown::mdast::Node;
+    let mut cases = Vec::new();
+    for open in ["---", "+++", "--- ", "---\t", "----", "--", " ---", "---x", "\u{feff}---"] {
+        for middle in ["", "a: 1\n", "a: 1\n\n# c\n", "- x\n", "----\n", " ---\n", "+++x\n"] {
+            for close in ["---", "---\n", "--- \t\n\ntext", "+++\n", "----\n", "--- x\n", "---\u{a0}\n", "", "text\n"] {
+                let lf = format!("{open}\n{middle}{close}");
+                cases.push(lf.replace('\n', "\r\n"));
+                cases.push(lf);
+            }
+        }
+        cases.push(open.to_string());
+    }
+    for src in cases {
+        let root = markdown::to_mdast(&src, &block_options()).unwrap();
+        let parsed = matches!(root.children().unwrap().first(), Some(Node::Yaml(_) | Node::Toml(_)));
+        assert_eq!(has_frontmatter(&src), parsed, "{src:?}");
+    }
+}
+
+#[test]
+fn restructuring_a_middle_list_item_keeps_its_children_as_list_items() {
+    let sources = [
+        "- p\n  - q\n    - r\n",
+        "- p\n  - q\n    - r\n      - s\n    - t\n  - u\n- v\n",
+        "1. p\n   1. q\n      1. r\n",
+        "- p\n  1. q\n     - r\n",
+        "> - p\n>   - q\n>     - r\n",
+    ];
+    type Op = fn(&mut RichDoc, usize);
+    let ops: [(&str, Op); 6] = [
+        ("heading", |d, i| d.set_heading_level(i, 2)),
+        ("paragraph", |d, i| d.set_heading_level(i, 0)),
+        ("quote", |d, i| d.toggle_blockquote(i)),
+        ("bullet", |d, i| d.toggle_bullet_list(i)),
+        ("task", |d, i| d.toggle_task_list(i)),
+        ("delete", |d, i| {
+            d.delete_block(i);
+        }),
+    ];
+    for src in sources {
+        for (name, op) in ops {
+            for i in 0..2 {
+                let mut doc = RichDoc::from_markdown(src, None);
+                op(&mut doc, i);
+                assert_reopens_same(&doc, &format!("{name} {i} of {src:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn unquoting_inside_a_list_item_does_not_merge_into_the_item() {
+    for (src, i) in [("1. x\n2. y\n   > q\n3. z\n", 2), ("- y\n  > q\n", 1), ("# h\npara\n", 0), ("para\n# h\n", 1)] {
+        let mut doc = RichDoc::from_markdown(src, None);
+        assert_eq!(doc.to_markdown(), src);
+        if doc.blocks[i].rich_text().unwrap().src() == "q" {
+            doc.toggle_blockquote(i);
+        } else {
+            doc.set_heading_level(i, 0);
+        }
+        assert_reopens_same(&doc, src);
+    }
+}
+
+#[test]
+fn literal_hashes_at_the_start_of_a_heading_survive() {
+    for (src, text) in [
+        ("# #1 foo\n", "#1 foo"),
+        ("## # foo\n", "# foo"),
+        ("# C# lang\n", "C# lang"),
+        ("#  foo ##  \n", "foo"),
+        ("# foo#\n", "foo#"),
+        ("# foo \\#\n", "foo \\#"),
+        ("#\n", ""),
+        ("## ##\n", ""),
+        ("> # #1 q\n>\n> x\n", "#1 q"),
+        ("a #\n===\n", "a #"),
+    ] {
+        let mut doc = RichDoc::from_markdown(src, None);
+        assert_eq!(doc.blocks[0].rich_text().unwrap().src(), text, "{src:?}");
+        assert_eq!(doc.to_markdown(), src);
+        let len = doc.leaf_rendered_text(LeafAddr::Block(0)).len();
+        doc.replace_in_leaf(LeafAddr::Block(0), len..len, "x");
+        assert_reopens_same(&doc, src);
+    }
+}
+
+#[test]
+fn table_cells_keep_backslashes_next_to_pipes() {
+    let cell = |row, col| LeafAddr::TableCell { block: 0, row: Some(row), col };
+    for typed in ["a|b", "a\\|b", "a\\\\|b", "\\", "\\\\"] {
+        let mut doc = RichDoc::from_markdown("| h | k |\n|---|---|\n| c | d |\n", None);
+        doc.replace_in_leaf(cell(0, 0), 0..1, typed);
+        let reopened = RichDoc::from_markdown(&doc.to_markdown(), None);
+        assert_eq!(reopened.leaf_rendered_text(cell(0, 1)), "d", "{typed:?}");
+        assert_eq!(reopened.leaf_rendered_text(cell(0, 0)), doc.leaf_rendered_text(cell(0, 0)), "{typed:?}");
+    }
+}
+
+#[test]
+fn an_empty_task_item_is_still_a_task_after_reopening() {
+    for src in ["- [ ] \n", "- [ ]\n- [x]\n- [x] done\n", "- a\n  - [ ]\n"] {
+        let doc = RichDoc::from_markdown(src, None);
+        assert!(matches!(doc.blocks.last(), Some(RichBlock::TaskListItem { .. })), "{src:?} {:?}", doc.blocks);
+        assert_eq!(doc.to_markdown(), src);
+        assert_eq!(doc.regenerate_all().matches("- [").count(), src.matches("- [").count());
+    }
+    // 转义过的方括号仍是文字
+    let doc = RichDoc::from_markdown("- \\[ ]\n", None);
+    assert!(matches!(doc.blocks[0], RichBlock::BulletListItem { .. }), "{:?}", doc.blocks);
+}
+
+#[test]
+fn an_escape_at_the_start_of_a_block_stays_escaped() {
+    for (src, shown) in [
+        ("\\[link](http://x)\n", "[link](http://x)"),
+        ("\\*a* b\n", "*a* b"),
+        ("> \\[l](u)\n", "[l](u)"),
+        ("- \\*a*\n", "*a*"),
+        ("\\\\x\n", "\\x"),
+        ("a\\\n===\n", "a\\"),
+    ] {
+        let doc = RichDoc::from_markdown(src, None);
+        assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(0)), shown, "{src:?}");
+        assert_eq!(doc.to_markdown(), src);
+        assert_reopens_same(&RichDoc::from_markdown(&doc.regenerate_all(), None), src);
+    }
+}
