@@ -68,6 +68,9 @@ pub(in crate::workspace) fn change_diff(old: &Layout<'_>, old_norm: &str, new: &
     let (old_len, new_len) = (old.doc.blocks.len(), new.blocks.len());
     let (mut po, mut pn) = (0usize, 0usize);
     let mut excerpt_deleted: Option<String> = None;
+    // 整篇改写时每个旧块都可能要和很多新块比，在界面线程上算，得有个上限：
+    // 找配对用一份，配上之后标出改动处另用一份，前者用完了后者还在
+    let (mut search_budget, mut mark_budget) = (12_000_000usize, 30_000_000usize);
     for &(o, n) in pairs.iter().chain(std::iter::once(&(old_len, new_len))) {
         let (olds, news) = (po..o.max(po), pn..n.max(pn));
         let old_texts: Vec<String> = olds.clone().map(|oi| block_text(&old.doc, oi, Some(old.block_markdown(old_norm, oi)))).collect();
@@ -75,10 +78,21 @@ pub(in crate::workspace) fn change_diff(old: &Layout<'_>, old_norm: &str, new: &
         // 两个对齐点之间：按顺序给每个旧块找后面第一个足够像的新块配对，找不到就是整块删掉；没配上的新块是整块新加
         let mut next_new = 0usize;
         let mut inserted_new: Vec<usize> = Vec::new();
+        let bags = word_diff::word_bags(old_texts.iter().chain(&new_texts));
+        let (old_bags, new_bags) = bags.split_at(old_texts.len());
         for (t, old_text) in old_texts.iter().enumerate() {
             let oi = olds.start + t;
             let found = (next_new..new_texts.len()).find_map(|k| {
-                let d = word_diff::diff_words(old_text, &new_texts[k]);
+                // 连共有的词都不够多，就不用逐词对比了
+                let bound = old_bags[t].similarity_bound(&new_bags[k]);
+                if bound < 0.3 {
+                    return None;
+                }
+                if search_budget < word_diff::LCS_CELLS {
+                    // 预算用完：共有的词占大多数就当是同一块
+                    return (bound >= 0.6).then(|| (k, word_diff::diff_words_within(old_text, &new_texts[k], &mut mark_budget)));
+                }
+                let d = word_diff::diff_words_within(old_text, &new_texts[k], &mut search_budget);
                 (word_diff::similarity(old_text, &new_texts[k], &d) >= 0.3).then_some((k, d))
             });
             match found {
@@ -1024,6 +1038,31 @@ mod tests {
         assert!(d.ghosts.is_empty());
         assert_eq!(d.words_added, 4);
         assert_eq!(d.excerpt, Some(("New words here.".to_string(), false)));
+    }
+
+    #[test]
+    fn change_diff_of_a_full_rewrite_stays_fast_and_complete() {
+        // 每段几百个常用字、互相都有点像：最费时的情形
+        let text = |mut seed: u64| -> String {
+            (0..150)
+                .map(|_| {
+                    let words: String = (0..300)
+                        .map(|_| {
+                            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                            char::from_u32(0x4E00 + (seed >> 33) as u32 % 400).unwrap()
+                        })
+                        .collect();
+                    format!("{words}\n\n")
+                })
+                .collect()
+        };
+        let started = std::time::Instant::now();
+        let (d, doc) = diff_of(&text(1), &text(2));
+        let took = started.elapsed();
+        println!("rewrite of 150 paragraphs: {took:?}");
+        assert_eq!(doc.blocks.len(), 150);
+        assert_eq!(d.blocks.len() + d.ghosts.len(), 150, "every old block is either paired or shown as deleted");
+        assert!(took.as_secs() < 20, "{took:?}");
     }
 
     #[test]

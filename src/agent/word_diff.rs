@@ -4,10 +4,11 @@
 //! 算法是对词序列求最长公共子序列；先去掉相同的开头和结尾，剩下的部分太长（两边词数相乘超过上限）
 //! 就不细分，整段算删掉再加上，保证在 UI 线程上耗时可控。
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// 两边词数相乘的上限：超过就整段算改动
-const LCS_CELLS: usize = 250_000;
+pub(crate) const LCS_CELLS: usize = 250_000;
 
 /// 一次对比的结果，区间都是字节下标
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -77,10 +78,15 @@ fn merge(text: &str, ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
 }
 
 /// 对比旧文本和新文本
+#[cfg(test)]
 pub(crate) fn diff_words(old: &str, new: &str) -> WordDiff {
+    diff_words_within(old, new, &mut usize::MAX.clone())
+}
+
+/// 同上，但一连串对比共用一份工作量 `budget`（两边词数相乘的累计）：用完以后不再细分，整段算改动
+pub(crate) fn diff_words_within(old: &str, new: &str, budget: &mut usize) -> WordDiff {
     let a = tokenize(old);
     let b = tokenize(new);
-    let tok = |s: &str, r: &Range<usize>| -> String { s[r.clone()].to_string() };
     // 去掉相同的开头和结尾
     let mut pre = 0;
     while pre < a.len() && pre < b.len() && old[a[pre].clone()] == new[b[pre].clone()] {
@@ -95,13 +101,21 @@ pub(crate) fn diff_words(old: &str, new: &str) -> WordDiff {
 
     let mut deleted_tokens: Vec<Range<usize>> = Vec::new();
     let mut inserted_tokens: Vec<Range<usize>> = Vec::new();
-    if a_mid.len().saturating_mul(b_mid.len()) > LCS_CELLS || a_mid.is_empty() || b_mid.is_empty() {
+    let cells = a_mid.len().saturating_mul(b_mid.len());
+    if cells > LCS_CELLS.min(*budget) || cells == 0 {
         deleted_tokens.extend(a_mid.iter().cloned());
         inserted_tokens.extend(b_mid.iter().cloned());
     } else {
         let (n, m) = (a_mid.len(), b_mid.len());
-        let av: Vec<String> = a_mid.iter().map(|r| tok(old, r)).collect();
-        let bv: Vec<String> = b_mid.iter().map(|r| tok(new, r)).collect();
+        *budget -= cells;
+        // 每个不同的词编一个号，比较时只比号码
+        let mut ids: HashMap<&str, u32> = HashMap::new();
+        let mut intern = |word| {
+            let next = ids.len() as u32;
+            *ids.entry(word).or_insert(next)
+        };
+        let av: Vec<u32> = a_mid.iter().map(|r| intern(&old[r.clone()])).collect();
+        let bv: Vec<u32> = b_mid.iter().map(|r| intern(&new[r.clone()])).collect();
         // lcs[i][j]：a[i..] 和 b[j..] 的最长公共子序列长度
         let mut lcs = vec![0u32; (n + 1) * (m + 1)];
         let at = |i: usize, j: usize| i * (m + 1) + j;
@@ -142,6 +156,51 @@ pub(crate) fn similarity(old: &str, new: &str, d: &WordDiff) -> f32 {
     }
     let same = a.saturating_sub(d.words_removed);
     2.0 * same as f32 / (a + b) as f32
+}
+
+/// 一段文字里有哪些词（不管顺序，排好序），用来先粗筛两段像不像
+pub(crate) struct WordBag(Vec<u32>);
+
+/// 给一批文字各做一个 [`WordBag`]，词的编号在这一批里通用
+pub(crate) fn word_bags<'a>(texts: impl Iterator<Item = &'a String>) -> Vec<WordBag> {
+    let mut ids: HashMap<&str, u32> = HashMap::new();
+    texts
+        .map(|text| {
+            let mut words: Vec<u32> = tokenize(text)
+                .into_iter()
+                .filter(|r| is_word(text, r))
+                .map(|r| {
+                    let next = ids.len() as u32;
+                    *ids.entry(&text[r]).or_insert(next)
+                })
+                .collect();
+            words.sort_unstable();
+            WordBag(words)
+        })
+        .collect()
+}
+
+impl WordBag {
+    /// [`similarity`] 的上限：两边共有的词再多，按顺序对得上的也不会比这更多
+    pub(crate) fn similarity_bound(&self, other: &Self) -> f32 {
+        let (a, b) = (&self.0, &other.0);
+        if a.is_empty() && b.is_empty() {
+            return 1.0;
+        }
+        let (mut i, mut j, mut same) = (0, 0, 0usize);
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    same += 1;
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        2.0 * same as f32 / (a.len() + b.len()) as f32
+    }
 }
 
 /// 一段文字里词的个数（整块新加或整块删掉时用）
@@ -191,6 +250,28 @@ mod tests {
         let d = diff_words("", "brand new");
         assert_eq!(pieces("brand new", &d.inserted), vec!["brand new"]);
         assert_eq!(count_words("两个字 and two"), 5);
+    }
+
+    #[test]
+    fn bag_bound_is_never_below_the_real_similarity() {
+        let texts: Vec<String> = [
+            "ship it today", "today it ship", "今天下午开会讨论搜索", "明天下午开会讨论全局搜索", "", "  ", "a a a b", "a b b",
+        ].map(String::from).to_vec();
+        let bags = word_bags(texts.iter());
+        for (x, bx) in texts.iter().zip(&bags) {
+            for (y, by) in texts.iter().zip(&bags) {
+                assert!(bx.similarity_bound(by) + 1e-6 >= similarity(x, y, &diff_words(x, y)), "{x} / {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_budget_stops_fine_grained_diffs() {
+        let mut budget = 10;
+        let d = diff_words_within("x one two y", "x three four y", &mut budget);
+        assert_eq!((d.words_added, budget), (2, 1));
+        assert_eq!(diff_words_within("x one two y", "x three four y", &mut budget).inserted.len(), 1);
+        assert_eq!(budget, 1);
     }
 
     #[test]
