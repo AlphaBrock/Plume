@@ -413,6 +413,42 @@ impl MarkdownWorkspace {
             )
             .into_any_element();
 
+        let motion_label = match self.prefs.motion {
+            storage::MotionPreference::System => locale.text("settings_motion_system"),
+            storage::MotionPreference::Reduce => locale.text("settings_motion_reduce"),
+            storage::MotionPreference::Full => locale.text("settings_motion_full"),
+        };
+        let motion_key = menu_key("settings-dd-motion", 0);
+        let motion_control = self
+            .menu_trigger(
+                motion_key,
+                settings_dropdown_trigger(
+                    "set-motion-dropdown",
+                    motion_label,
+                    self.app_menu_key() == Some(motion_key),
+                    pal,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let loc = Self::locale(cx);
+                    let cur = this.prefs.motion;
+                    let motion_opt = |label: &'static str, pref: storage::MotionPreference| {
+                        MenuEntry::item(label, move |this, _, cx| {
+                            this.prefs.motion = pref;
+                            storage::save_prefs(&this.prefs);
+                            crate::apply_motion_preference(pref, cx);
+                        })
+                        .checked(cur == pref)
+                    };
+                    let entries = vec![
+                        motion_opt(loc.text("settings_motion_system"), storage::MotionPreference::System),
+                        motion_opt(loc.text("settings_motion_reduce"), storage::MotionPreference::Reduce),
+                        motion_opt(loc.text("settings_motion_full"), storage::MotionPreference::Full),
+                    ];
+                    this.toggle_trigger_menu(motion_key, Anchor::TopRight, entries, cx);
+                })),
+            )
+            .into_any_element();
+
         v_flex()
             .w_full()
             .gap(px(20.))
@@ -435,6 +471,12 @@ impl MarkdownWorkspace {
                         locale.text("settings_ui_scale").to_string(),
                         Some(scale_desc),
                         scale_control,
+                        pal,
+                    ),
+                    settings_row(
+                        locale.text("settings_motion").to_string(),
+                        Some(locale.text("settings_motion_desc").to_string()),
+                        motion_control,
                         pal,
                     ),
                 ],

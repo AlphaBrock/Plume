@@ -75,6 +75,16 @@ impl UiScalePreference {
     }
 }
 
+/// 界面动画：跟随系统的“动画效果”开关，或者只在 Plume 里减少、开启
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionPreference {
+    #[default]
+    System,
+    Reduce,
+    Full,
+}
+
 /// 编辑区正文版心宽度：标准 / 较宽 / 全宽（铺满编辑区）
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -162,6 +172,8 @@ pub struct WorkspacePrefs {
     pub theme_mode: ThemePreference,
     /// 界面缩放适配偏好：智能适配 / 跟随系统 / 90% / 80% / 110%
     pub ui_scale: UiScalePreference,
+    /// 界面动画偏好：跟随系统 / 减少 / 开启
+    pub motion: MotionPreference,
     /// 界面语言偏好：`None` 跟随系统，`"zh_CN"` / `"en_US"` 为用户手动选择
     pub language: Option<String>,
     pub last_folder: Option<String>,
@@ -272,6 +284,7 @@ impl Default for WorkspacePrefs {
         Self {
             theme_mode: ThemePreference::System,
             ui_scale: UiScalePreference::Auto,
+            motion: MotionPreference::System,
             language: None,
             last_folder: None,
             workspaces: Vec::new(),
@@ -687,6 +700,15 @@ mod tests {
         assert_eq!(old.recent_files.len(), 1);
         assert_eq!(old.opened_secs(Path::new("C:/n/a.md")), None);
         assert!(!WorkspacePrefs::default().home_grid);
+        assert_eq!(old.motion, MotionPreference::System, "没存过的跟随系统");
+    }
+
+    #[test]
+    fn the_animation_choice_is_saved() {
+        for motion in [MotionPreference::System, MotionPreference::Reduce, MotionPreference::Full] {
+            let raw = serde_json::to_string(&WorkspacePrefs { motion, ..WorkspacePrefs::default() }).unwrap();
+            assert_eq!(serde_json::from_str::<WorkspacePrefs>(&raw).unwrap().motion, motion);
+        }
     }
 
     #[test]

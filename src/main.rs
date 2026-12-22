@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use gpui_kit::{App, AssetSource, Global, QuitMode, SharedString, WindowAppearance, application};
 
-use storage::{ThemePreference, UiScalePreference};
+use storage::{MotionPreference, ThemePreference, UiScalePreference};
 use ui::i18n::Locale;
 use ui::theme;
 
@@ -163,6 +163,17 @@ pub fn apply_ui_scale_preference(
     let _ = (code, active_window, cx);
 }
 
+pub fn apply_motion_preference(pref: MotionPreference, cx: &mut App) {
+    use gpui_kit::base::ReduceMotionPreference;
+    let pref = match pref {
+        MotionPreference::System => ReduceMotionPreference::System,
+        MotionPreference::Reduce => ReduceMotionPreference::Reduce,
+        MotionPreference::Full => ReduceMotionPreference::Allow,
+    };
+    gpui_kit::base::set_reduce_motion_preference(pref, cx);
+    cx.refresh_windows();
+}
+
 /// 窗口程序看不到 stderr，把 panic 追加写到临时目录，便于排查启动或运行期异常。
 fn install_panic_log() {
     let default_hook = std::panic::take_hook();
@@ -269,6 +280,7 @@ fn main() {
     let prefs = storage::load_prefs();
     #[cfg(windows)]
     platform::set_initial_ui_scale_spec(prefs.ui_scale.code());
+    let motion_pref = prefs.motion;
     let locale = resolve_initial_locale(&args, &prefs);
 
     #[cfg(windows)]
@@ -319,6 +331,7 @@ fn main() {
         .with_http_client(Arc::new(platform::WinHttpClient::new()))
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            apply_motion_preference(motion_pref, cx);
             theme::register_fonts(cx);
             workspace::bind_keys(cx);
             cx.set_quit_mode(QuitMode::Explicit);
