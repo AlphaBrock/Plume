@@ -1004,6 +1004,8 @@ impl MarkdownWorkspace {
         }
         self.pending_close = Some(pending);
         self.dismiss_centered_overlays();
+        // 问的是哪个标签：对话框开着时，资源管理器打开文件、大文档载入完成、AI 打开文档都会换掉当前标签
+        let asked = self.tabs[self.active_tab].id;
         let locale = Self::locale(cx);
         let doc_title = self.document_title(locale);
         let save_weak = cx.entity().downgrade();
@@ -1029,6 +1031,9 @@ impl MarkdownWorkspace {
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 let _ = discard_w.update(cx, |this, cx| {
+                                    if !this.return_to_asked_tab(asked, window, cx) {
+                                        return;
+                                    }
                                     this.discard_recovery();
                                     this.doc.dirty = false;
                                     this.continue_pending_close(window, cx);
@@ -1055,7 +1060,9 @@ impl MarkdownWorkspace {
                                     .on_click(move |_, window, cx| {
                                         window.close_dialog(cx);
                                         let _ = save_w.update(cx, |this, cx| {
-                                            this.save_file(false, true, window, cx);
+                                            if this.return_to_asked_tab(asked, window, cx) {
+                                                this.save_file(false, true, window, cx);
+                                            }
                                         });
                                     }),
                             ),
@@ -1064,6 +1071,19 @@ impl MarkdownWorkspace {
             window,
             cx,
         );
+    }
+
+    /// “是否保存”有了答复：保存和放弃都作用在当前标签上，所以先切回当时问的那个标签。
+    /// 它已经不在了就不再关任何东西，返回 `false`
+    fn return_to_asked_tab(&mut self, asked: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = self.tabs.iter().position(|t| t.id == asked) else {
+            self.pending_close = None;
+            return false;
+        };
+        if ix != self.active_tab {
+            self.switch_tab(ix, window, cx);
+        }
+        true
     }
 
     /// 当前文档保存或放弃之后，接着关窗口 / 关标签
