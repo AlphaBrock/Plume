@@ -1309,8 +1309,9 @@ impl Editor {
         }
         self.snap = None;
         self.followers.clear();
-        // 选字不改元素，也不能在编辑中途记撤销
-        if self.drag == Drag::Text {
+        // 正在写字：这次点击只是开始编辑（双击、文字工具、便签）或选字，写完由 commit_text 一起记撤销，
+        // 在这里收尾会把开始编辑时存的快照提前用掉，打的字就撤销不了
+        if self.editing.is_some() {
             self.drag = Drag::None;
             return;
         }
@@ -2459,6 +2460,56 @@ mod tests {
         assert_eq!(editor.elements[0].text, "hi!");
         editor.undo();
         assert_eq!(editor.elements[0].text, "hi");
+    }
+
+    /// 真实的双击：按下、松开、再按下（第 2 次）、松开，然后才打字
+    fn double_click(editor: &mut Editor, at: (f32, f32)) {
+        click(editor, at, PLAIN);
+        editor.pointer_down(vec2(at.0, at.1), Button::Left, PLAIN, 2);
+        editor.pointer_up();
+    }
+
+    #[test]
+    fn text_typed_after_a_real_double_click_is_one_undo_step() {
+        let mut editor = editor();
+        let id = draw(&mut editor, Kind::Rectangle, (0., 0.), (100., 60.));
+        let steps = editor.undo.len();
+        double_click(&mut editor, (50., 30.));
+        assert_eq!(editor.undo.len(), steps);
+        editor.insert_text("ab");
+        click(&mut editor, (400., 400.), PLAIN);
+        assert_eq!(editor.element(&id).unwrap().text, "ab");
+        assert_eq!(editor.undo.len(), steps + 1);
+        editor.undo();
+        assert_eq!(editor.element(&id).unwrap().text, "");
+        editor.redo();
+        assert_eq!(editor.element(&id).unwrap().text, "ab");
+
+        // 双击空白处新写一段：整段一步撤销；什么都没写就不留撤销步骤
+        double_click(&mut editor, (300., 300.));
+        editor.insert_text("new");
+        editor.commit_text();
+        assert_eq!((editor.elements.len(), editor.undo.len()), (2, steps + 2));
+        editor.undo();
+        assert_eq!((editor.elements.len(), editor.undo.len()), (1, steps + 1));
+        double_click(&mut editor, (300., 300.));
+        editor.escape();
+        assert_eq!((editor.elements.len(), editor.undo.len()), (1, steps + 1));
+    }
+
+    #[test]
+    fn a_shape_that_grows_with_its_text_takes_its_arrow_along() {
+        let mut editor = editor();
+        let shape = draw(&mut editor, Kind::Rectangle, (0., 0.), (100., 40.));
+        let arrow = draw(&mut editor, Kind::Arrow, (50., 200.), (50., 42.));
+        assert!(editor.element(&arrow).unwrap().end_bind.is_some());
+        double_click(&mut editor, (20., 20.));
+        editor.insert_text("a\nb\nc\nd\ne");
+        editor.commit_text();
+        let bottom = editor.element(&shape).unwrap().bounds();
+        let end = *editor.element(&arrow).unwrap().absolute_points().last().unwrap();
+        assert!(bottom.h > 60., "{bottom:?}");
+        assert!(end.y >= bottom.y + bottom.h, "{end:?} {bottom:?}");
     }
 
     /// 写一段文字并结束编辑，返回它的 id。文字从 (100, 87.5) 开始，每个字宽 10、行高 25。

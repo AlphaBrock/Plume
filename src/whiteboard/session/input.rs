@@ -13,7 +13,7 @@ use crate::whiteboard::WbError;
 use crate::whiteboard::codec::{export, file, svg_embed};
 use crate::whiteboard::core::model::{Element, Kind, Vec2, vec2};
 use crate::whiteboard::core::text_edit;
-use crate::whiteboard::interaction::editor::{Button as PointerButton, MAX_ZOOM, MIN_ZOOM, Order, Tool};
+use crate::whiteboard::interaction::editor::{Button as PointerButton, Editor, MAX_ZOOM, MIN_ZOOM, Order, Tool};
 use crate::whiteboard::interaction::touch::TouchGesture;
 use crate::whiteboard::platform;
 use crate::whiteboard::render::{Renderer, measure, picture};
@@ -231,8 +231,12 @@ impl WhiteboardSession {
             return;
         }
         if self.editor.editing.is_some() {
-            self.text_key(key, ctrl, shift, cx);
-            cx.stop_propagation();
+            // AltGr 在 Windows 上报成 Ctrl+Alt，那是在打字（波兰语的 ą、德语的 @），不是快捷键
+            let command = ctrl && !keystroke.modifiers.alt;
+            // 没处理的普通按键不能拦：拦了就不交给输入法，字打不进去
+            if self.text_key(key, command, shift, cx) || command {
+                cx.stop_propagation();
+            }
             return;
         }
         if key == "space" && !ctrl {
@@ -320,33 +324,13 @@ impl WhiteboardSession {
         self.after(cx);
     }
 
-    /// 正在编辑文字时的按键。
-    fn text_key(&mut self, key: &str, ctrl: bool, shift: bool, cx: &mut Context<Self>) {
-        // 画框名称只有一行
-        let single_line = self.editor.editing_kind() == Some(Kind::Frame);
+    /// 正在编辑文字时的按键。返回处理了没有：没处理的是在打字，要留给输入法。
+    fn text_key(&mut self, key: &str, ctrl: bool, shift: bool, cx: &mut Context<Self>) -> bool {
         let editor = &mut self.editor;
         match (ctrl, key) {
-            (false, "escape") | (true, "enter") => editor.commit_text(),
-            (false, "enter") if single_line => editor.commit_text(),
-            (false, "enter") => editor.insert_text("\n"),
-            (false, "backspace") => editor.delete_backward(),
-            (true, "backspace") => editor.delete_word_backward(),
-            (false, "delete") => editor.delete_forward(),
-            (true, "delete") => editor.delete_word_forward(),
-            (false, "left") => editor.move_horizontal(false, shift),
-            (false, "right") => editor.move_horizontal(true, shift),
-            (true, "left") => editor.move_cursor(text_edit::previous_word, shift),
-            (true, "right") => editor.move_cursor(text_edit::next_word, shift),
-            (_, "up") => editor.move_vertical(false, shift),
-            (_, "down") => editor.move_vertical(true, shift),
-            (false, "home") => editor.move_cursor(text_edit::line_start, shift),
-            (false, "end") => editor.move_cursor(text_edit::line_end, shift),
-            (true, "home") => editor.move_cursor(text_edit::text_start, shift),
-            (true, "end") => editor.move_cursor(text_edit::text_end, shift),
-            (true, "a") => editor.select_all_text(),
             (true, key @ ("c" | "x")) => {
                 let Some(selected) = editor.selected_text() else {
-                    return;
+                    return true;
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(selected));
                 if key == "x" {
@@ -358,9 +342,11 @@ impl WhiteboardSession {
                     editor.insert_text(&pasted);
                 }
             }
-            _ => return,
+            _ if edit_text_key(editor, key, ctrl, shift) => {}
+            _ => return false,
         }
         self.after(cx);
+        true
     }
 
     pub(super) fn zoom_by(&mut self, factor: f32) {
@@ -617,4 +603,59 @@ impl WhiteboardSession {
         .detach();
     }
 
+}
+
+/// 编辑文字时不碰剪贴板的按键：移动光标、删除、换行、结束编辑。不是这些键时什么都不做，返回 `false`。
+fn edit_text_key(editor: &mut Editor, key: &str, ctrl: bool, shift: bool) -> bool {
+    // 画框名称只有一行
+    let single_line = editor.editing_kind() == Some(Kind::Frame);
+    match (ctrl, key) {
+        (false, "escape") | (true, "enter") => editor.commit_text(),
+        (false, "enter") if single_line => editor.commit_text(),
+        (false, "enter") => editor.insert_text("\n"),
+        (false, "backspace") => editor.delete_backward(),
+        (true, "backspace") => editor.delete_word_backward(),
+        (false, "delete") => editor.delete_forward(),
+        (true, "delete") => editor.delete_word_forward(),
+        (false, "left") => editor.move_horizontal(false, shift),
+        (false, "right") => editor.move_horizontal(true, shift),
+        (true, "left") => editor.move_cursor(text_edit::previous_word, shift),
+        (true, "right") => editor.move_cursor(text_edit::next_word, shift),
+        (_, "up") => editor.move_vertical(false, shift),
+        (_, "down") => editor.move_vertical(true, shift),
+        (false, "home") => editor.move_cursor(text_edit::line_start, shift),
+        (false, "end") => editor.move_cursor(text_edit::line_end, shift),
+        (true, "home") => editor.move_cursor(text_edit::text_start, shift),
+        (true, "end") => editor.move_cursor(text_edit::text_end, shift),
+        (true, "a") => editor.select_all_text(),
+        _ => return false,
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::whiteboard::interaction::editor::Modifiers;
+
+    #[test]
+    fn typing_keys_are_left_to_the_input_method() {
+        let mut editor = Editor::new(measure, 42);
+        editor.set_tool(Tool::Create(Kind::Text));
+        editor.pointer_down(vec2(10., 10.), PointerButton::Left, Modifiers { shift: false }, 1);
+        editor.pointer_up();
+        editor.insert_text("ab");
+        // 字母、数字、符号、空格，以及画布上当快捷键用的那些：都不处理，也不动文字
+        for key in ["h", "v", "t", "a", "c", "x", "1", "-", "space", "/"] {
+            assert!(!edit_text_key(&mut editor, key, false, false), "{key}");
+            assert!(!edit_text_key(&mut editor, key, false, true), "shift {key}");
+        }
+        assert_eq!(editor.editing_text().unwrap().0, "ab");
+        assert!(edit_text_key(&mut editor, "backspace", false, false));
+        assert!(edit_text_key(&mut editor, "enter", false, false));
+        assert_eq!(editor.editing_text().unwrap().0, "a\n");
+        assert!(edit_text_key(&mut editor, "a", true, false));
+        assert!(edit_text_key(&mut editor, "escape", false, false));
+        assert!(editor.editing.is_none());
+    }
 }
