@@ -1,15 +1,21 @@
-//! 全仓统一动效系统：以 Apple Liquid Glass 风格的「灵动果冻感」为核心，
-//! 进场与导航切项带清晰而克制的弹簧轻回弹（ζ≈0.62~0.72），退场快而干脆（ζ=1.0 不回弹），
-//! 并自动兼容系统 `reduce_motion` 与中途打断反向衔接：
+//! 全仓统一动效系统。菜单、浮层、页面切换、滚动和所有退场都不回弹（ζ=1.0）；
+//! 有轻微回弹的（ζ≈0.53~0.72）：滑块和开关、勾选、拖动的块、图片放大、白板打开、放映翻页、更多菜单子面板的上下移动。
+//! 面板开合、新行展开、列表和宫格切换介于两者之间（ζ=0.86~0.92），几乎看不出回弹。
+//! 都遵守 `reduce_motion`；除一次性的入场外，中途打断会从当前位置和速度接着走。
+//!
+//! 手感和几处算法参考了 `liquid-glass`（按克隆时间推断是提交 `7780238`）；数值以这里为准，和它不全一样。
 //!
 //! - `Spring`：有状态的解析弹簧（侧栏宽度、格式栏高度、平滑滚动、白板与看图层、放映翻页）
+//! - `FrameSpring`：按帧推进、可以有多个分量的弹簧（块拖拽的位移、浮起和褪色）
 //! - `BaseSpring` / `spring_px`：桥接 `gpui_kit::base::motion::spring`，按 `ElementId` 跨帧保留位置与速度，
 //!   用于全站 Traveling Lens 滑动指示器与二级子菜单形态平滑过渡
-//! - `OverlayPresence` / `overlay_presence`：双曲线进退场生命周期（进场临界阻尼丝滑落位、退场干脆淡出、随时可打断反转）
+//! - `OverlayPresence` / `overlay_presence`：浮层的进场和退场（两段各用一条不回弹的弹簧，随时可以反过来）
 //! - `PopoverDirection` / `ViewDirection`：方向同源入场（上/下/左/右），告别全站统一往下掉
 //! - `reveal_vertical`：基于 `MotionReveal` + 弹簧的平滑折叠/展开容器
 //! - `stagger_enter`：列表项错峰入场
-//! - `shake_offset_px`：表单校验失败 220ms 水平轻颤（移植自 `liquid-glass` `INPUT_SHAKE`）
+//! - `fade_in`：只淡入、不移动的小元素
+//! - `shake_offset_px`：表单校验失败时水平轻颤 220ms、最大 ±5px
+//!   （想法来自 `liquid-glass` 的 `INPUT_SHAKE`，它是 200ms、±2px）
 //! - `rubber_band`：越界拖拽橡皮筋阻尼（移植自 `liquid-glass` `rubberBand`）
 
 use std::cell::RefCell;
@@ -23,12 +29,12 @@ use gpui_kit::base::motion::{
     TransitionId,
 };
 use gpui_kit::{
-    Animation, AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
+    Animation, AnimationExt, AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
     IntoElement, LayoutId, ParentElement, Pixels, Point, Styled, Window, div, point, px,
 };
 
 /// 弹簧手感：`response` 为无阻尼时走一个来回的时长（秒，越小越快），
-/// `damping` 为阻尼比（1 = 不回弹，0.62~0.72 为灵动果冻感轻微回弹）
+/// `damping` 为阻尼比（1 = 不回弹，0.53~0.72 有轻微回弹）
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpringParams {
     pub response: f32,
@@ -95,12 +101,23 @@ pub const SPRING_FOCUS_DIM: SpringParams = SpringParams::new(0.18, 1.0);
 pub const SPRING_PAGE_WIDTH: SpringParams = SpringParams::new(0.30, 1.0);
 /// 复选框勾选等超微元素灵动弹出（~200ms 轻弹）
 pub const SPRING_MICRO_POP: SpringParams = SpringParams::new(0.22, 0.62);
+/// 拖动、交换和缩进时块的滑移：停下前带轻微回弹
+pub const SPRING_DRAG: SpringParams = SpringParams::new(0.3066, 0.671);
+/// 块被拖起来时浮成卡片：快，带一点弹，像被轻轻提起来
+pub const SPRING_LIFT: SpringParams = SpringParams::new(0.2755, 0.526);
+/// 拖动时落点空位的渐显和渐隐
+pub const SPRING_SLOT_FADE: SpringParams = SpringParams::new(0.2755, 1.0);
+/// 块落下后的灰色慢慢褪掉（约一秒）
+pub const SPRING_GLOW: SpringParams = SpringParams::new(1.34, 1.0);
 /// 侧栏、抽屉、格式栏这类会推动正文的面板：高阻尼顺滑推开，不晃正文
 pub const SPRING_PANEL: SpringParams = SpringParams::new(0.28, 0.92);
 /// 平滑滚动：临界阻尼绝不回弹，避免阅读晕眩
 pub const SPRING_SCROLL: SpringParams = SpringParams::new(0.34, 1.0);
 /// 像素单位的弹簧差不到这么多就算停稳
 pub const PIXEL_REST: f32 = 0.3;
+
+/// 只淡入、不移动的小元素用的时长；也同步给 `Theme::motion.duration_fast`
+pub const FADE_FAST: Duration = Duration::from_millis(120);
 
 /// 位置与速度都在这么小以内就算停稳（单位跟着数值走：进度 0..1 时约等于千分之一）
 const SPRING_REST: f32 = 0.0015;
@@ -237,7 +254,7 @@ pub enum ViewDirection {
 
 /// 有状态浮层的进退场采样结果：
 /// - `visible()` 为 `true` 时保留渲染（退场期间仍绘制、但业务层应放行鼠标事件不遮挡编辑区）
-/// - `progress` 在进场时由 `0 → ~1.08 → 1.0` 果冻回弹，退场时由当前值干脆收回 `0.0`
+/// - `progress` 进场时从 0 平滑到 1，退场时从当前值收回 0；现在传入的弹簧都是 ζ=1.0，不会超过 1
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayPresence {
     pub open: bool,
@@ -428,6 +445,44 @@ impl Spring {
     }
 }
 
+/// 按帧推进的弹簧，`N` 个分量各走各的。和 `Spring` 一样按公式求解，区别是每帧由调用方给出过了多久：
+/// 可以限制单帧最多走多少，一批弹簧也能用同一个时钟。
+#[derive(Clone, Copy, Debug)]
+pub struct FrameSpring<const N: usize> {
+    pub pos: [f32; N],
+    pub vel: [f32; N],
+    pub target: [f32; N],
+    params: SpringParams,
+    rest: f32,
+}
+
+impl<const N: usize> FrameSpring<N> {
+    /// 从 `pos` 静止出发弹向 `target`
+    pub fn new(pos: [f32; N], target: [f32; N], params: SpringParams) -> Self {
+        Self { pos, vel: [0.0; N], target, params, rest: SPRING_REST }
+    }
+
+    /// 换一个停稳阈值（数值是像素时用）
+    pub fn with_rest(mut self, rest: f32) -> Self {
+        self.rest = rest;
+        self
+    }
+
+    pub fn resting(&self) -> bool {
+        self.pos == self.target && self.vel == [0.0; N]
+    }
+
+    /// 走 `dt` 秒；还在动时返回 true
+    pub fn step(&mut self, dt: f32) -> bool {
+        for i in 0..N {
+            let (x, v) = self.params.advance(self.pos[i] - self.target[i], self.vel[i], dt);
+            let settled = x.abs() < self.rest && v.abs() < self.rest * 10.0;
+            (self.pos[i], self.vel[i]) = if settled { (self.target[i], 0.0) } else { (self.target[i] + x, v) };
+        }
+        !self.resting()
+    }
+}
+
 fn compute_settle_secs(params: SpringParams) -> f32 {
     // 归一化的 0→1，差千分之四就算到位：浮层只挪几像素，再往后是看不出的尾巴
     const STEP_REST: f32 = 0.004;
@@ -510,6 +565,14 @@ pub fn spring_curve(params: SpringParams) -> (Duration, impl Fn(f32) -> f32 + Cl
 pub fn spring_animation(params: SpringParams) -> Animation {
     let (settle, curve) = spring_curve(params);
     Animation::new(settle).with_easing(curve)
+}
+
+/// 小元素原地淡入，不移动。换一个 `id` 就重新播放一次
+pub fn fade_in<E>(el: E, id: impl Into<ElementId>) -> AnyElement
+where
+    E: IntoElement + Styled + 'static,
+{
+    el.with_animation(id, Animation::new(FADE_FAST), |el, t| el.opacity(t.clamp(0.0, 1.0))).into_any_element()
 }
 
 #[derive(Clone, Copy)]
@@ -915,7 +978,7 @@ where
     }
 }
 
-/// 表单校验失败水平轻颤关键帧（移植自 `liquid-glass` `INPUT_SHAKE`）。
+/// 表单校验失败水平轻颤关键帧，最大 ±5px（`liquid-glass` 的 `INPUT_SHAKE` 是 ±2px）。
 fn build_shake_keyframes() -> Keyframes<f32> {
     Keyframes::try_new([
         Keyframe::new(0.0, 0.0).ease(Easing::EaseIn),
@@ -1211,6 +1274,20 @@ pub fn flip_item<E: IntoElement + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_spring_lands_the_same_at_any_refresh_rate() {
+        let run = |hz: usize| {
+            let mut s = FrameSpring::new([0.0, 40.0], [0.0; 2], SPRING_DRAG).with_rest(0.05);
+            for _ in 0..hz / 10 {
+                assert!(s.step(1.0 / hz as f32));
+            }
+            s.pos
+        };
+        let (slow, fast) = (run(60), run(240));
+        assert_eq!(slow[0], 0.0, "没有位移的分量不动");
+        assert!((slow[1] - fast[1]).abs() < 0.01, "{slow:?} {fast:?}");
+    }
 
     #[test]
     fn switching_again_midway_continues_and_only_a_finished_slide_starts_over() {

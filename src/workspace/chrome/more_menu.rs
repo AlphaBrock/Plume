@@ -1,9 +1,7 @@
 //! 顶栏右侧统一 `…` 更多菜单浮层（按视图/文档/系统分门别类，并通过左侧二级子菜单收纳细节选项）。
 
-use std::time::Duration;
-
 use gpui_kit::{
-    Anchor, Animation, AnimationExt as _, AnyElement, App, Context, FontWeight,
+    Anchor, AnyElement, App, Context, FontWeight,
     InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px, transparent_black,
 };
@@ -1095,14 +1093,7 @@ impl MarkdownWorkspace {
                     let animated_body: AnyElement = if cx.reduce_motion() {
                         div().child(panel_content).into_any_element()
                     } else {
-                        div()
-                            .child(panel_content)
-                            .with_animation(
-                                ("doc-more-sub-body", sub.anim_id()),
-                                Animation::new(Duration::from_millis(120)),
-                                |el, delta| el.opacity(delta.clamp(0.0, 1.0)),
-                            )
-                            .into_any_element()
+                        motion::fade_in(div().child(panel_content), ("doc-more-sub-body", sub.anim_id()))
                     };
                     let pop_dismiss = pop_ent.clone();
                     let sub_panel_card = motion::offset(

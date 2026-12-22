@@ -21,6 +21,7 @@ use gpui_kit::base::text::editor_host::Caret;
 
 use crate::markdown::blocks::Ctn;
 use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::ui::motion::{self, FrameSpring, SpringParams};
 use crate::ui::theme::Palette;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{BlockMenuState, EditorViewMode, OverlayKind, flow_margins};
@@ -38,116 +39,35 @@ const PAD_Y: f32 = 4.0;
 /// 一二级标题下方分隔线连同上面的留白：卡片和空位不包它，标题字才在中间
 const HEADING_RULE: f32 = 7.0;
 
-/// 阻尼弹簧（每个轴一个）：略欠阻尼，停下前带轻微回弹
-#[derive(Clone, Copy, Debug)]
-struct Spring<const N: usize> {
-    p: [f32; N],
-    v: [f32; N],
-    target: [f32; N],
+/// 块的位移（x, y），单位是像素
+type Shift = FrameSpring<2>;
+/// 0 到 1 之间的程度：浮起、透明度
+type Fade = FrameSpring<1>;
+
+fn slide<const N: usize>(from: [f32; N], to: [f32; N]) -> FrameSpring<N> {
+    FrameSpring::new(from, to, motion::SPRING_DRAG).with_rest(0.05)
 }
 
-impl<const N: usize> Spring<N> {
-    fn at(p: [f32; N]) -> Self {
-        Self { p, v: [0.0; N], target: p }
-    }
-
-    fn from_to(p: [f32; N], target: [f32; N]) -> Self {
-        Self { p, v: [0.0; N], target }
-    }
-
-    /// 从 `p` 弹回原位，沿用 `prev` 现在的速度：连着触发时不会一顿一顿
-    fn home_from(p: [f32; N], prev: Option<&Self>) -> Self {
-        Self { p, v: prev.map_or([0.0; N], |s| s.v), target: [0.0; N] }
-    }
-
-    fn resting(&self) -> bool {
-        self.p == self.target && self.v == [0.0; N]
-    }
-
-    fn step(&mut self, dt: f32) -> bool {
-        let mut moving = false;
-        for i in 0..N {
-            if self.p[i] == self.target[i] && self.v[i] == 0.0 {
-                continue;
-            }
-            let mut d = self.p[i] - self.target[i];
-            for _ in 0..4 {
-                // 灵动果冻感阻尼（ζ ≈ 0.67），与全仓动效手感一致
-                self.v[i] += (-420.0 * d - 27.5 * self.v[i]) * dt / 4.0;
-                d += self.v[i] * dt / 4.0;
-            }
-            if d.abs() < 0.05 && self.v[i].abs() < 0.1 {
-                self.p[i] = self.target[i];
-                self.v[i] = 0.0;
-            } else {
-                self.p[i] = self.target[i] + d;
-                moving = true;
-            }
-        }
-        moving
-    }
+/// 从 `from` 弹回原位，沿用 `prev` 现在的速度：连着触发时不会一顿一顿
+fn slide_home(from: [f32; 2], prev: Option<&Shift>) -> Shift {
+    let mut s = slide(from, [0.0; 2]);
+    s.vel = prev.map_or([0.0; 2], |p| p.vel);
+    s
 }
 
-/// 标量弹簧（透明度、浮起程度）：`k` 刚度，`c` 阻尼（2√k 为临界，小于它会回弹）
-#[derive(Clone, Copy, Debug)]
-struct Fade {
-    p: f32,
-    v: f32,
-    to: f32,
-    k: f32,
-    c: f32,
+fn fade(from: f32, to: f32, params: SpringParams) -> Fade {
+    FrameSpring::new([from], [to], params)
 }
 
-impl Fade {
-    const fn new(k: f32, c: f32) -> Self {
-        Self { p: 0.0, v: 0.0, to: 0.0, k, c }
-    }
-
-    fn from(mut self, p: f32, to: f32) -> Self {
-        self.p = p;
-        self.to = to;
-        self.v = 0.0;
-        self
-    }
-
-    fn resting(&self) -> bool {
-        self.p == self.to && self.v == 0.0
-    }
-
-    fn step(&mut self, dt: f32) -> bool {
-        if self.resting() {
-            return false;
-        }
-        for _ in 0..4 {
-            self.v += (self.k * (self.to - self.p) - self.c * self.v) * dt / 4.0;
-            self.p += self.v * dt / 4.0;
-        }
-        if (self.p - self.to).abs() < 0.002 && self.v.abs() < 0.02 {
-            self.p = self.to;
-            self.v = 0.0;
-            false
-        } else {
-            true
-        }
-    }
-
-    fn unit(&self) -> f32 {
-        self.p.clamp(0.0, 1.0)
-    }
+fn unit(f: &Fade) -> f32 {
+    f.pos[0].clamp(0.0, 1.0)
 }
-
-/// 浮起：快，带一点弹，像被轻轻提起来
-const LIFT: Fade = Fade::new(520.0, 24.0);
-/// 空位渐显/渐隐
-const QUICK: Fade = Fade::new(520.0, 46.0);
-/// 落下后的灰色慢慢褪掉（约一秒）
-const GLOW: Fade = Fade::new(22.0, 9.4);
 
 /// 落点处的空位（内容坐标）
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     /// 空位顶边（块正文顶部）
-    y: Spring<1>,
+    y: FrameSpring<1>,
     h: f32,
     indent: f32,
     alpha: Fade,
@@ -158,7 +78,7 @@ struct Slot {
 pub(crate) struct BlockMotion {
     last: Option<Instant>,
     /// 每块画的时候挪多少（x, y），向右向下为正
-    shifts: HashMap<u64, Spring<2>>,
+    shifts: HashMap<u64, Shift>,
     /// 浮成卡片的块（第一个是卡片底板画在它身上的块）和浮起程度
     lift: Option<(Vec<u64>, Fade)>,
     slot: Option<Slot>,
@@ -179,13 +99,13 @@ impl BlockMotion {
         });
         if let Some((_, f)) = &mut self.lift {
             moving |= f.step(dt);
-            if f.to == 0.0 && f.resting() {
+            if f.target == [0.0] && f.resting() {
                 self.lift = None;
             }
         }
         if let Some(slot) = &mut self.slot {
             moving |= slot.y.step(dt) | slot.alpha.step(dt);
-            if slot.alpha.to == 0.0 && slot.alpha.resting() {
+            if slot.alpha.target == [0.0] && slot.alpha.resting() {
                 self.slot = None;
             }
         }
@@ -348,7 +268,7 @@ impl MarkdownWorkspace {
             s.target = [0.0, targets.get(id).copied().unwrap_or(0.0)];
         }
         for (id, ty) in targets {
-            m.shifts.entry(id).or_insert(Spring::at([0.0; 2])).target = [0.0, ty];
+            m.shifts.entry(id).or_insert(slide([0.0; 2], [0.0; 2])).target = [0.0, ty];
         }
         if let Some(slot) = &mut m.slot {
             slot.y.target = [body_top + moved];
@@ -370,7 +290,7 @@ impl MarkdownWorkspace {
         {
             return self.card_offset(&drag, span.start);
         }
-        self.block_motion.borrow().shifts.get(&block_id).map_or((0.0, 0.0), |s| (s.p[0], s.p[1]))
+        self.block_motion.borrow().shifts.get(&block_id).map_or((0.0, 0.0), |s| (s.pos[0], s.pos[1]))
     }
 
     /// 块浮成卡片的程度（0 表示照常）：浮着的块画在最上层
@@ -380,7 +300,7 @@ impl MarkdownWorkspace {
             .lift
             .as_ref()
             .filter(|(ids, _)| ids.contains(&block_id))
-            .map_or(0.0, |(_, f)| f.p.max(0.0))
+            .map_or(0.0, |(_, f)| f.pos[0].max(0.0))
     }
 
     /// 计算块当前视觉左缩进（列表层级 + 嵌套引用竖线留白），供缩进/反缩进横向弹簧计算精确位移差。
@@ -412,11 +332,11 @@ impl MarkdownWorkspace {
             return;
         }
         let mut m = self.block_motion.borrow_mut();
-        let accum = |shifts: &mut HashMap<u64, Spring<2>>, id: u64, dy: f32| {
+        let accum = |shifts: &mut HashMap<u64, Shift>, id: u64, dy: f32| {
             let prev = shifts.get(&id).copied();
-            let [x, y] = prev.map_or([0.0, 0.0], |s| s.p);
+            let [x, y] = prev.map_or([0.0, 0.0], |s| s.pos);
             let next_y = (y + dy).clamp(-260.0, 260.0);
-            shifts.insert(id, Spring::home_from([x, next_y], prev.as_ref()));
+            shifts.insert(id, slide_home([x, next_y], prev.as_ref()));
         };
         if moved_dy.abs() > 0.5 {
             accum(&mut m.shifts, moved_id, moved_dy);
@@ -424,7 +344,7 @@ impl MarkdownWorkspace {
         if displaced_dy.abs() > 0.5 {
             accum(&mut m.shifts, displaced_id, displaced_dy);
         }
-        m.glow = Some((vec![moved_id], GLOW.from(0.85, 0.0)));
+        m.glow = Some((vec![moved_id], fade(0.85, 0.0, motion::SPRING_GLOW)));
     }
 
     /// 列表缩进/反缩进或退出引用/列表时的横向亚像素弹簧滑移。
@@ -439,9 +359,9 @@ impl MarkdownWorkspace {
         }
         let mut m = self.block_motion.borrow_mut();
         let prev = m.shifts.get(&block_id).copied();
-        let [x, y] = prev.map_or([0.0, 0.0], |s| s.p);
+        let [x, y] = prev.map_or([0.0, 0.0], |s| s.pos);
         let next_x = (x + start_dx).clamp(-72.0, 72.0);
-        m.shifts.insert(block_id, Spring::home_from([next_x, y], prev.as_ref()));
+        m.shifts.insert(block_id, slide_home([next_x, y], prev.as_ref()));
     }
 
     /// 还有块被拖拽浮起成卡片（拖拽期间先不画光标，键盘交换/缩进时仍保持光滑光标可见）
@@ -462,8 +382,8 @@ impl MarkdownWorkspace {
         if ids.first() != Some(&block_id) {
             return None;
         }
-        let l = lift.p.max(0.0);
-        let a = lift.unit();
+        let l = lift.pos[0].max(0.0);
+        let a = unit(lift);
         drop(m);
         let span = idx..(idx + self.block_motion.borrow().lift.as_ref().map_or(1, |(ids, _)| ids.len()));
         let h = self.span_body_height(&span);
@@ -486,7 +406,7 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn block_glow_overlay(&self, block: &RichBlock, dark: bool) -> Option<AnyElement> {
         let m = self.block_motion.borrow();
         let (ids, f) = m.glow.as_ref()?;
-        if !ids.contains(&block.id()) || f.unit() <= 0.003 {
+        if !ids.contains(&block.id()) || unit(f) <= 0.003 {
             return None;
         }
         let rule = if heading_with_rule(block) { HEADING_RULE } else { 0.0 };
@@ -498,7 +418,7 @@ impl MarkdownWorkspace {
                 .left(px(46.0 - PAD_X))
                 .right(px(-PAD_X))
                 .rounded(px(8.0))
-                .bg(neutral(dark, 0.05 * f.unit()))
+                .bg(neutral(dark, 0.05 * unit(f)))
                 .into_any_element(),
         )
     }
@@ -506,13 +426,13 @@ impl MarkdownWorkspace {
     /// 空位在窗口里的位置和颜色（画在编辑区内容上面、卡片下面）
     pub(in crate::workspace) fn block_slot_paint(&self, dark: bool) -> Option<(Bounds<Pixels>, Hsla)> {
         let slot = self.block_motion.borrow().slot?;
-        let a = slot.alpha.unit();
+        let a = unit(&slot.alpha);
         if a <= 0.003 {
             return None;
         }
         let left = self.content_left.get() + slot.indent - PAD_X;
         let right = self.content_right.get() + PAD_X;
-        let top = self.content_origin_y() + slot.y.p[0] - PAD_Y;
+        let top = self.content_origin_y() + slot.y.pos[0] - PAD_Y;
         Some((
             Bounds::new(point(px(left), px(top)), size(px((right - left).max(0.0)), px(slot.h + PAD_Y * 2.0))),
             neutral(dark, 0.055 * a),
@@ -553,16 +473,16 @@ impl MarkdownWorkspace {
             let ids: Vec<u64> = self.doc.blocks[span.clone()].iter().map(|b| b.id()).collect();
             let body_top = top + flow_margins(&self.doc, idx).0;
             let slot = Slot {
-                y: Spring::at([body_top]),
+                y: slide([body_top], [body_top]),
                 h: self.span_body_height(&span),
                 indent: self.block_indent(idx),
-                alpha: QUICK.from(0.0, 1.0),
+                alpha: fade(0.0, 1.0, motion::SPRING_SLOT_FADE),
             };
             let mut m = self.block_motion.borrow_mut();
             for id in &ids {
                 m.shifts.remove(id);
             }
-            m.lift = Some((ids, LIFT.from(0.0, 1.0)));
+            m.lift = Some((ids, fade(0.0, 1.0, motion::SPRING_LIFT)));
             m.slot = Some(slot);
             m.glow = None;
             drop(m);
@@ -607,18 +527,18 @@ impl MarkdownWorkspace {
             // 搬过去的块从卡片的位置滑进来，阴影跟着收回，落点处的淡灰色慢慢褪掉
             let mut m = self.block_motion.borrow_mut();
             for s in m.shifts.values_mut() {
-                s.p[1] -= s.target[1];
+                s.pos[1] -= s.target[1];
                 s.target = [0.0; 2];
             }
             for id in &ids {
-                m.shifts.insert(*id, Spring::from_to([dx, dy - moved], [0.0; 2]));
+                m.shifts.insert(*id, slide([dx, dy - moved], [0.0; 2]));
             }
             if let Some((lift_ids, f)) = &mut m.lift {
                 *lift_ids = ids.clone();
-                f.to = 0.0;
+                f.target = [0.0];
             }
             m.slot = None;
-            m.glow = Some((ids, GLOW.from(1.0, 0.0)));
+            m.glow = Some((ids, fade(1.0, 0.0, motion::SPRING_GLOW)));
         }
         self.after_block_move(start, window, cx);
         cx.notify();
@@ -641,14 +561,14 @@ impl MarkdownWorkspace {
                 s.target = [0.0; 2];
             }
             for b in &self.doc.blocks[span] {
-                m.shifts.insert(b.id(), Spring::from_to([dx, dy], [0.0; 2]));
+                m.shifts.insert(b.id(), slide([dx, dy], [0.0; 2]));
             }
             if let Some((_, f)) = &mut m.lift {
-                f.to = 0.0;
+                f.target = [0.0];
             }
             if let Some(slot) = &mut m.slot {
                 slot.y.target = [body_top];
-                slot.alpha.to = 0.0;
+                slot.alpha.target = [0.0];
             }
         }
         cx.notify();
@@ -777,14 +697,14 @@ mod tests {
 
     #[test]
     fn repeated_moves_keep_the_speed_and_still_come_to_rest() {
-        let mut s = Spring::home_from([0.0, -40.0], None);
+        let mut s = slide_home([0.0, -40.0], None);
         for _ in 0..5 {
             s.step(1.0 / 60.0);
         }
-        assert!(s.v[1] > 0.0);
+        assert!(s.vel[1] > 0.0);
         // 还没停又换了一次：位置叠上新的一段，速度不清零
-        let again = Spring::home_from([s.p[0], s.p[1] - 40.0], Some(&s));
-        assert_eq!(again.v, s.v);
+        let again = slide_home([s.pos[0], s.pos[1] - 40.0], Some(&s));
+        assert_eq!(again.vel, s.vel);
         let mut s = again;
         for _ in 0..120 {
             s.step(1.0 / 60.0);

@@ -15,6 +15,7 @@
 本次重构参考 Apple HIG 动效语言与开源项目 `bilalgursen/liquid-glass` 的交互编排思想：
 
 - `liquid-glass` 本身基于 **React 19 + Tailwind CSS v4 + WebGL2**（通过离屏采样整页 DOM + CSS `transform: scale` / `filter: blur` 实现折射与形变），无法直接复用 TSX/Shader 源码；
+- 当时没有记下参考的是哪个版本，按本机克隆时间推断是提交 `7780238`；
 - 但它沉淀的 **弹簧物理分层、Traveling Lens 滑动指示器、Presence 双速进退场、方向同源展开、橡皮筋越界阻尼、表单校验轻颤** 完全可以基于 GPUI 原生能力移植到 Plume。
 
 ### 1.2 重构前诊断（6 个核心短板）
@@ -81,7 +82,10 @@ flowchart TD
 | `SPRING_SCROLL` | `0.34s, ζ = 1.0` | 严格临界阻尼 | 大纲跳转平滑滚动（绝不回弹防阅读晕眩） |
 | `SPRING_FULLSCREEN` | `0.46s, ζ = 0.92` | 舒缓高阻尼（~460–540ms） | 图片灯箱编辑区 ↔ 系统全屏窗口级形变（配合 OS 全屏状态锁存） |
 | `SPRING_ENTER` | `0.28s, ζ = 0.72` | 柔和微弹性（~3.8% 轻弹） | 图片灯箱展开与缩放还原、拖拽越界回弹、白板编辑层弹起、PPT 切页与进度条 |
-| `SPRING_MORPH` | `0.34s, ζ = 0.86` | 舒展极微弹性 | 大幅几何过渡预留 |
+| `SPRING_DRAG` / `SPRING_LIFT` | `0.3066s, ζ = 0.671` / `0.2755s, ζ = 0.526` | 轻微回弹 | 块拖拽、`Alt+↑/↓` 交换和缩进时的滑移 / 被拖起的块浮成卡片 |
+| `SPRING_SLOT_FADE` / `SPRING_GLOW` | `0.2755s` / `1.34s`，`ζ = 1.0` | 严格临界阻尼 | 拖拽落点空位的渐显渐隐 / 落下后灰色慢慢褪掉 |
+| `SPRING_MICRO_POP` | `0.22s, ζ = 0.62` | 轻微回弹 | 勾选任务时的对勾 |
+| `SPRING_MORPH` | `0.34s, ζ = 0.86` | 舒展极微弹性 | 主页列表和宫格切换、卡片换位 |
 | `CONTROL_SPRING` | `200ms, ζ = 0.64` | 灵动果冻感 | 同步注入 `Theme::motion.spring_control`（Switch / Checkbox 等控件） |
 | `MOVE_SPRING` | `250ms, ζ = 0.64, ε = 0.1` | 灵动果冻感 | 同步注入 `Theme::motion.spring_move`（分段 TabBar 滑块） |
 | `LENS_SPRING` | `250ms, ζ = 0.64, ε = 0.15` | 灵动果冻感 | 主页与设置左侧导航胶囊、页宽三卡选择框、大纲 Scroll-Spy 竖条、PPT 底部工具栏胶囊 |
@@ -90,7 +94,7 @@ flowchart TD
 | 白板 `SETTLE` / `SNAPPY` | `SpringConfig(420, 41, 1)` / `(520, 46, 1)` | 临界阻尼 `ζ ≈ 1.0` | 白板查找栏、查找结果列表、导出图片弹窗、评论侧滑面板（`src/whiteboard/session/find_ui.rs`） |
 
 `Theme::motion` 同步配置（`src/ui/theme.rs`）：
-- `duration_fast = 120ms`、`duration_normal = 180ms`、`duration_slow = 260ms`
+- `duration_fast = 120ms`（即 `motion::FADE_FAST`，`motion::fade_in` 也用它）、`duration_normal = 180ms`、`duration_slow = 260ms`
 - `distance_short = rems(0.625)`（10px，驱动 `DialogEntrance::FadeSlide` 居中短距落位）
 
 ---
@@ -168,3 +172,17 @@ flowchart TD
 - `cargo test`：**576 passed, 0 failed**（含 `motion::tests` 全套物理曲线与零过冲断言、中英双语键一致性测试）
 - `cargo clippy --all-targets`：本次改动全部 44 个文件 0 warnings
 - `git diff --check` 与全改动文件 CRLF 换行检查全部通过
+
+---
+
+## 6. 后续更正（2026-12-22）
+
+正文写的是重构当时的情况，下面几处已经不同，以这里和 `src/ui/motion.rs` 为准：
+
+- **表单校验轻颤**不是原样移植：Plume 是 220ms、最大 ±5px，`liquid-glass` 的 `INPUT_SHAKE` 是 200ms、±2px。
+- **主页**：卡片不再依次入场，浮动搜索条也已删除，切换页面只有一次整页滑入。`stagger_enter` 仍用于白板查找结果和 Agent 面板。
+- **标签栏指示条**改用公共的 `LENS` 参数，按公式求解，仍保留单帧 `dt ≤ 1/30s` 的限制。
+- **块拖拽**不再有自己的弹簧实现，改用 `motion::FrameSpring`。
+- **勾选任务的对勾**原来每帧改边距和尺寸，违反守则第 1 条，已改成只变换画出来的图标。
+- **页面切换**中途再次切换时，动画接着走完，不从头播。
+- **减少动画**：除了跟随系统，设置里也可以单独选；切回窗口时会重新读取系统开关。

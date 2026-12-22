@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use gpui_kit::{
-    AnimationExt as _, AnyElement, Context, FontWeight, Hsla, InteractiveElement,
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, StatefulInteractiveElement,
     Styled, Window, deferred, div, point, px, rgba, transparent_black,
 };
@@ -600,13 +600,7 @@ impl MarkdownWorkspace {
                     && !self.last_reduce_motion
                     && self.focus_block_changed_at.elapsed() < std::time::Duration::from_millis(180)
                 {
-                    hint_el
-                        .with_animation(
-                            ("empty-hint-fade", self.focus_block_anim_epoch as usize),
-                            gpui_kit::Animation::new(std::time::Duration::from_millis(110)),
-                            |el, d| el.opacity(d.clamp(0.0, 1.0)),
-                        )
-                        .into_any_element()
+                    motion::fade_in(hint_el, ("empty-hint-fade", self.focus_block_anim_epoch))
                 } else {
                     hint_el.into_any_element()
                 };

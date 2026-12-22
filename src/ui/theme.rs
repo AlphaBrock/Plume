@@ -186,7 +186,7 @@ pub fn apply(cx: &mut App) {
         theme.radius_lg = px(12.);
         theme.ring = rgba(if dark { 0xffffff52 } else { 0xa7b1beff }).into();
         // 统一注入 Plume 灵动果冻感语义动效令牌：gpui-kit 内置 Switch / TabBar / Checkbox / Dialog 自动同步手感
-        theme.motion.duration_fast = Duration::from_millis(120);
+        theme.motion.duration_fast = motion::FADE_FAST;
         theme.motion.duration_normal = Duration::from_millis(180);
         theme.motion.duration_slow = Duration::from_millis(260);
         theme.motion.distance_short = gpui_kit::rems(0.625);

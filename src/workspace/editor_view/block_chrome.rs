@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, Context, FontWeight, Hsla, InteractiveElement,
+    AnimationExt as _, AnyElement, Context, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled,
-    div, px, rgb,
+    Transformation, div, point, px, rgb, size,
 };
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{Icon, h_flex};
@@ -82,24 +82,20 @@ impl MarkdownWorkspace {
                                 .size(px(box_size * 0.75))
                                 .text_color(gpui_kit::white());
                             let mark_el: AnyElement = if let Some(ep) = pop_ep {
-                                let base = box_size * 0.75;
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon)
-                                    .with_animation(
-                                        ("task-check-pop", ep as usize),
-                                        motion::spring_animation(motion::SPRING_MICRO_POP),
-                                        move |el, d| {
-                                            // 从轻微下沉 + 低不透明度灵动弹出到终位（带微弹手感）
-                                            let dy = (1.0 - d) * 2.5;
-                                            el.mt(px(dy))
-                                                .size(px((base * (0.65 + 0.35 * d)).clamp(4.0, base * 1.15)))
-                                                .opacity(d.clamp(0.0, 1.0))
-                                        },
-                                    )
-                                    .into_any_element()
+                                icon.with_animation(
+                                    ("task-check-pop", ep as usize),
+                                    motion::spring_animation(motion::SPRING_MICRO_POP),
+                                    |icon, d| {
+                                        // 从略小、略低、透明弹到终位。只变换画出来的图标，不改排版
+                                        let scale = (0.65 + 0.35 * d).min(1.15);
+                                        icon.transform(
+                                            Transformation::scale(size(scale, scale))
+                                                .with_translation(point(px(0.0), px((1.0 - d) * 2.5)))
+                                                .with_alpha(d.clamp(0.0, 1.0)),
+                                        )
+                                    },
+                                )
+                                .into_any_element()
                             } else {
                                 icon.into_any_element()
                             };
@@ -354,13 +350,7 @@ impl MarkdownWorkspace {
                                 ),
                         );
                     Some(if fade_focused_handle {
-                        plus_wrap
-                            .with_animation(
-                                ("blk-plus-fade", self.focus_block_anim_epoch as usize),
-                                Animation::new(Duration::from_millis(110)),
-                                |el, d| el.opacity(d.clamp(0.0, 1.0)),
-                            )
-                            .into_any_element()
+                        motion::fade_in(plus_wrap, ("blk-plus-fade", self.focus_block_anim_epoch))
                     } else {
                         plus_wrap.into_any_element()
                     })
