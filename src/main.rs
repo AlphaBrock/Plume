@@ -328,6 +328,11 @@ fn main() {
                 cx.quit();
             })
             .detach();
+            cx.on_app_quit(|_| {
+                storage::flush_prefs();
+                async {}
+            })
+            .detach();
             // 退出时删掉 AI 工具接入的发现文件，桥接进程不再连过来（被强杀留下的由下次启动和桥接进程清理）
             #[cfg(windows)]
             cx.on_app_quit(|_| {

@@ -15,7 +15,7 @@ pub use media_library::{
 };
 pub use prefs::{
     AgentConfirmLevel, DefaultLineEnding, ImageInsertAction, ImageUploaderKind, PageWidth, ThemePreference,
-    UiScalePreference, WorkspacePrefs, load_prefs, save_prefs,
+    UiScalePreference, WorkspacePrefs, flush_prefs, load_prefs, save_prefs,
 };
 pub use recovery::{
     RecoveryData, clear_recovery_for, latest_recovery_matching, load_recovery_for, move_recovery,

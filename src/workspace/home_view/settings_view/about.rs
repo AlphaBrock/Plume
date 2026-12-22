@@ -466,6 +466,8 @@ impl MarkdownWorkspace {
                         let _ = std::fs::remove_file(&staged);
                         return Err(format!("failed to write staged binary: {e}"));
                     }
+                    // 新进程一起来就读设置，这边还没写完的先写完
+                    storage::flush_prefs();
                     let snap_path = platform::updater::save_handoff_snapshot(&snapshot)?;
                     let token = platform::updater::generate_handoff_token();
 

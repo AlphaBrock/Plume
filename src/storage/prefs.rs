@@ -1,6 +1,9 @@
 //! 应用偏好设置持久化（`%APPDATA%/Plume/settings.json`），文件损坏时自动回退默认值。
 
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -343,7 +346,7 @@ pub fn load_prefs() -> WorkspacePrefs {
     let Some(path) = data_dir().map(|d| d.join("settings.json")) else {
         return WorkspacePrefs::default();
     };
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Some(raw) = WRITER.latest(&path) else {
         return WorkspacePrefs::default();
     };
     let mut prefs: WorkspacePrefs = serde_json::from_str(&raw).unwrap_or_default();
@@ -375,7 +378,7 @@ pub fn save_prefs(prefs: &WorkspacePrefs) {
     let Some(path) = data_dir().map(|d| d.join("settings.json")) else {
         return;
     };
-    let on_disk = fs::read_to_string(&path).ok();
+    let on_disk = WRITER.latest(&path);
     let merged = merge_changed_prefs(prefs, on_disk.as_deref());
     if let Ok(json) = serde_json::to_string_pretty(&serde_json::Value::Object(merged.clone())) {
         // 内容没变就不写：写盘要等数据落到磁盘上，切标签时会卡一下
@@ -383,8 +386,70 @@ pub fn save_prefs(prefs: &WorkspacePrefs) {
             prefs.synced.set(merged);
             return;
         }
-        let _ = fileio::write_atomic(&path, json.as_bytes());
+        WRITER.write(path, json);
         prefs.synced.set(merged);
+    }
+}
+
+/// 等排着队的设置写完。退出前、把程序交给新版本前调用。
+pub fn flush_prefs() {
+    WRITER.flush();
+}
+
+static WRITER: BackgroundWriter = BackgroundWriter::new();
+
+/// 在后台写一个文件。写盘要等数据真正落到磁盘上，慢的硬盘上要几十毫秒，不能让切标签、点开关跟着等。
+/// 连着写几次时只写最后一次的内容；没写完之前读到的也是最后一次的内容。
+struct BackgroundWriter {
+    /// 还没写完的内容；有值时后台线程正在跑
+    pending: Mutex<Option<String>>,
+    idle: Condvar,
+}
+
+impl BackgroundWriter {
+    const fn new() -> Self {
+        Self { pending: Mutex::new(None), idle: Condvar::new() }
+    }
+
+    fn pending(&self) -> MutexGuard<'_, Option<String>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 文件现在的内容，包括还没写完的。
+    fn latest(&self, path: &Path) -> Option<String> {
+        self.pending().clone().or_else(|| fs::read_to_string(path).ok())
+    }
+
+    fn write(&'static self, path: PathBuf, content: String) {
+        if self.pending().replace(content).is_some() {
+            // 线程还在写，写完手上的会接着写这份
+            return;
+        }
+        let work = move || {
+            loop {
+                // 单独取出来：写盘时不能还锁着，界面要读
+                let content = self.pending().clone();
+                let Some(content) = content else {
+                    return;
+                };
+                let _ = fileio::write_atomic(&path, content.as_bytes());
+                let mut pending = self.pending();
+                if pending.as_ref() == Some(&content) {
+                    *pending = None;
+                    self.idle.notify_all();
+                    // 在锁里判断完就退出，后来的写入会另开线程
+                    return;
+                }
+            }
+        };
+        if std::thread::Builder::new().name("plume-prefs".into()).spawn(work.clone()).is_err() {
+            work();
+        }
+    }
+
+    fn flush(&self) {
+        // 磁盘卡死时也不能让程序退不出去
+        let _ = self.idle.wait_timeout_while(self.pending(), Duration::from_secs(5), |pending| pending.is_some());
     }
 }
 
@@ -421,6 +486,21 @@ fn merge_changed_prefs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_writes_keep_the_last_content_and_flush_waits() {
+        static WRITER: BackgroundWriter = BackgroundWriter::new();
+        let path = std::env::temp_dir().join(format!("plume-prefs-{}.json", std::process::id()));
+        for n in 0..50 {
+            WRITER.write(path.clone(), n.to_string());
+            // 还没写完时读到的也是刚存的
+            assert_eq!(WRITER.latest(&path), Some(n.to_string()));
+        }
+        WRITER.flush();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "49");
+        assert_eq!(WRITER.latest(&path).as_deref(), Some("49"));
+        fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn legacy_wide_paper_migrates_to_wide_page_width() {
