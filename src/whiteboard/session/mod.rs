@@ -23,16 +23,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::dialog::{DialogFooter, DialogTitle};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme, Sizable, WindowExt, v_flex};
+use gpui_kit::component::{WindowExt, v_flex};
 use gpui_kit::{
     Bounds, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, Hsla, MouseButton, Pixels, Point as GpuiPoint, Render, RenderImage,
     Rgba, ScrollHandle, SharedString, Subscription, Task, UTF16Selection, Window, canvas, div, point,
-    prelude::*, px, rgba, size,
+    prelude::*, px, size,
 };
 use image::{Frame, RgbaImage};
 use tiny_skia::Pixmap;
@@ -445,8 +445,6 @@ impl WhiteboardSession {
         let discard_label = locale.text("wb_discard");
         let weak = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _window, cx| {
-            let dark = theme::is_dark(cx);
-            let border_c = rgba(if dark { 0xffffff1a } else { 0x0f172a14 });
             let weak_ok = weak.clone();
             let footer = DialogFooter::new()
                 .font(theme::ui_font())
@@ -458,16 +456,14 @@ impl WhiteboardSession {
                 .pt(px(20.))
                 .pb(px(24.))
                 .child(
-                    Button::new("wb-discard-cancel")
+                    theme::action_button("wb-discard-cancel")
                         .outline()
-                        .small()
                         .label(cancel_label)
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 )
                 .child(
-                    Button::new("wb-discard-ok")
+                    theme::action_button("wb-discard-ok")
                         .danger()
-                        .small()
                         .label(discard_label)
                         .on_click(move |_, window, cx| {
                             window.close_dialog(cx);
@@ -477,7 +473,7 @@ impl WhiteboardSession {
                             });
                         }),
                 );
-            alert
+            theme::dialog_surface(alert, cx)
                 .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .close_button(false)
                 .keyboard(true)
@@ -486,8 +482,6 @@ impl WhiteboardSession {
                 .p_0()
                 .gap_0()
                 .rounded(px(12.))
-                .bg(cx.theme().popover)
-                .border_color(border_c)
                 .overflow_hidden()
                 .content(move |content, _, cx| {
                     let pal = theme::palette(cx);

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme, Colorize, Theme, ThemeMode};
 use gpui_kit::{
     App, BoxShadow, Div, Font, FontFallbacks, Hsla, div, font, point, prelude::*, px, rgb, rgba,
@@ -34,6 +35,8 @@ const LIGHT_SIDEBAR: u32 = 0xf2f3f5;
 const DARK_SIDEBAR: u32 = 0x1e1f22;
 const LIGHT_BORDER: u32 = 0xe4e4e7;
 const DARK_POPOVER: u32 = 0x25272b;
+/// 输入框和描边按钮的边线。组件默认的 `#2f2f2f` 和弹窗底色几乎一样，按钮会看不出边框
+const DARK_INPUT: u32 = 0x494b51;
 
 /// 毛玻璃上的侧栏叠白色（只提亮底子、不盖壁纸色相），数值为 (浅色, 深色) 不透明度
 const GLASS_BAR_ALPHA: (f32, f32) = (0.40, 0.03);
@@ -202,6 +205,7 @@ pub fn apply(cx: &mut App) {
             theme.table = background;
             theme.popover = rgb(DARK_POPOVER).into();
             theme.tokens.popover = theme.popover.into();
+            theme.input = rgb(DARK_INPUT).into();
             theme.sidebar = rgb(DARK_SIDEBAR).into();
             // 分段控件与静音面：深色下给凹槽稍深的半透明底，让浮起卡片与原色板保持清晰层次
             let seg_track: Hsla = rgba(0x00000038).into();
@@ -304,6 +308,21 @@ pub fn overlay_card(cx: &App) -> Div {
         .border_1()
         .border_color(rgba(if dark { 0xffffff1f } else { 0x0f172a18 }))
         .rounded(px(11.))
+}
+
+/// 对话框统一的底色和边线。组件默认用页面底色，深色下和背后的页面分不开
+pub fn dialog_surface<T: Styled>(dialog: T, cx: &App) -> T {
+    let border = rgba(if is_dark(cx) { 0xffffff1a } else { 0x0f172a14 });
+    dialog.bg(cx.theme().popover).border_color(border)
+}
+
+/// 标准操作按钮（弹窗保存/确认、主页主要操作按钮共用：34px 高、16px 横向内边距、7px 圆角、14px 字号）。
+pub fn action_button(id: impl Into<gpui_kit::ElementId>) -> Button {
+    Button::new(id)
+        .h(px(34.))
+        .px(px(16.))
+        .rounded(px(7.))
+        .text_size(px(14.))
 }
 
 pub fn floating_panel(cx: &App) -> Div {

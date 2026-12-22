@@ -16,7 +16,7 @@ use gpui_kit::prelude::*;
 use crate::{platform, storage};
 use crate::storage::sidebar::{self, scan_tree_nodes};
 use crate::ui::i18n::Locale;
-use crate::ui::motion;
+use crate::ui::{motion, theme};
 use crate::workspace::chrome::menu::MenuEntry;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{SidebarTab, action_button};
@@ -163,7 +163,7 @@ impl MarkdownWorkspace {
             let shake_x = motion::shake_offset_px("tree-name-shake", cur_shake, window, cx);
             let cur_err = err_msg.borrow().clone();
             let danger_c = cx.theme().danger;
-            dialog
+            theme::dialog_surface(dialog, cx)
                 .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .centered()
                 .w(px(400.))

@@ -64,8 +64,6 @@ impl MarkdownWorkspace {
     {
         let build_footer = Rc::new(build_footer);
         window.open_alert_dialog(cx, move |alert, window, cx| {
-            let dark = theme::is_dark(cx);
-            let border_c = rgba(if dark { 0xffffff1a } else { 0x0f172a14 });
             let footer = build_footer(
                 DialogFooter::new()
                     .font(theme::ui_font())
@@ -78,7 +76,7 @@ impl MarkdownWorkspace {
                 cx,
             );
             let title = title.clone();
-            alert
+            theme::dialog_surface(alert, cx)
                 .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .close_button(false)
                 .keyboard(true)
@@ -87,8 +85,6 @@ impl MarkdownWorkspace {
                 .p_0()
                 .gap_0()
                 .rounded(px(12.))
-                .bg(cx.theme().popover)
-                .border_color(border_c)
                 .overflow_hidden()
                 .content(move |content, _, cx| {
                     let pal = theme::palette(cx);
@@ -231,7 +227,7 @@ impl MarkdownWorkspace {
                 true
             });
             let submit_enter = submit.clone();
-            dialog
+            theme::dialog_surface(dialog, cx)
                 .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .centered()
                 .w(px(340.))
@@ -401,7 +397,7 @@ impl MarkdownWorkspace {
             });
             let submit_enter = submit.clone();
             let shake_x = motion::shake_offset_px("link-url-shake", shake_epoch.get(), window, cx);
-            dialog
+            theme::dialog_surface(dialog, cx)
                 .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .centered()
                 .w(px(440.))
@@ -495,7 +491,7 @@ impl MarkdownWorkspace {
             });
             let submit_enter = submit.clone();
             let shake_x = motion::shake_offset_px("footnote-lbl-shake", shake_epoch.get(), window, cx);
-            dialog
+            theme::dialog_surface(dialog, cx)
                 .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .centered()
                 .w(px(460.))
@@ -571,7 +567,7 @@ impl MarkdownWorkspace {
             });
             let submit_enter = submit.clone();
             let shake_x = motion::shake_offset_px("img-url-shake", shake_epoch.get(), window, cx);
-            dialog
+            theme::dialog_surface(dialog, cx)
                 .entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide)
                 .centered()
                 .w(px(460.))

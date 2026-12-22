@@ -286,13 +286,13 @@ impl WhiteboardSession {
             .gap(px(8.))
             .justify_end()
             .child(
-                Button::new("wb-mermaid-cancel")
+                theme::action_button("wb-mermaid-cancel")
                     .outline()
                     .label(t("cancel"))
                     .on_click(cx.listener(|this, _, window, cx| this.dismiss_mermaid(window, cx))),
             )
             .child(
-                Button::new("wb-mermaid-insert")
+                theme::action_button("wb-mermaid-insert")
                     .primary()
                     .label(t("wb_insert"))
                     .disabled(dialog.elements.is_empty())

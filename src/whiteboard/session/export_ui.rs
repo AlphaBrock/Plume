@@ -262,7 +262,7 @@ impl WhiteboardSession {
             .gap(px(8.))
             .justify_end()
             .child(
-                Button::new("wb-export-file")
+                theme::action_button("wb-export-file")
                     .ghost()
                     .icon(Icon::default().path("icons/save.svg"))
                     .label(t("wb_export_file"))
@@ -270,21 +270,21 @@ impl WhiteboardSession {
             )
             .child(div().flex_1())
             .child(
-                Button::new("wb-export-copy")
+                theme::action_button("wb-export-copy")
                     .outline()
                     .icon(Icon::default().path("icons/clipboard-copy.svg"))
                     .label(t("wb_copy_image"))
                     .on_click(cx.listener(|this, _, window, cx| this.export_with("clipboard", window, cx))),
             )
             .child(
-                Button::new("wb-export-svg")
+                theme::action_button("wb-export-svg")
                     .outline()
                     .icon(Icon::default().path("icons/download.svg"))
                     .label("SVG")
                     .on_click(cx.listener(|this, _, window, cx| this.export_with("excalidraw.svg", window, cx))),
             )
             .child(
-                Button::new("wb-export-png")
+                theme::action_button("wb-export-png")
                     .primary()
                     .icon(Icon::default().path("icons/download.svg"))
                     .label("PNG")

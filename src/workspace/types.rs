@@ -5,16 +5,16 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui_kit::component::button::Button;
 use gpui_kit::component::command::CommandItem;
 use gpui_kit::component::Icon;
-use gpui_kit::{Pixels, Point, Styled, px};
+use gpui_kit::{Pixels, Point};
 
 use crate::markdown::blocks::Ctn;
 use crate::markdown::richtext::{
     LeafAddr, RichBlock, RichDoc, RichText, utf16_to_utf8_in, utf8_to_utf16_in,
 };
 use crate::markdown::style::AlertKind;
+pub(super) use crate::ui::theme::action_button;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarTab {
@@ -533,15 +533,6 @@ impl TextUnits {
 
 pub(super) fn lucide_icon(path: &'static str) -> Icon {
     Icon::default().path(path)
-}
-
-/// 标准操作按钮（弹窗保存/确认、主页主要操作按钮共用：34px 高、16px 横向内边距、7px 圆角、14px 字号）。
-pub(super) fn action_button(id: impl Into<gpui_kit::ElementId>) -> Button {
-    Button::new(id)
-        .h(px(34.))
-        .px(px(16.))
-        .rounded(px(7.))
-        .text_size(px(14.))
 }
 
 /// 另存时补扩展名。`笔记 v1.2` 里的 `.2` 是版本号，不算扩展名。
