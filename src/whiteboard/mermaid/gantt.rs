@@ -29,6 +29,8 @@ const GAP: f32 = 16.;
 const MAX_TICKS: f64 = 12.;
 /// 画排除的日子最多画这么多段，太多（几年的周末）就不画了
 const MAX_EXCLUDED: usize = 400;
+/// 排除的日子最多往后查多少天：年份写错时跨度可能有几十亿天
+const MAX_EXCLUDED_SPAN: i64 = 100_000;
 
 const SECTION_FILL: Color = Color(0xf1, 0xf3, 0xf5);
 const EXCLUDED_FILL: Color = Color(0xde, 0xe2, 0xe6);
@@ -430,6 +432,7 @@ pub fn parse(source: &str) -> Gantt {
     if excludes.any() && !gantt.tasks.is_empty() {
         let low = gantt.tasks.iter().map(|task| task.start).fold(f64::MAX, f64::min).floor() as i64;
         let high = gantt.tasks.iter().map(|task| task.end).fold(f64::MIN, f64::max).ceil() as i64;
+        let high = high.min(low.saturating_add(MAX_EXCLUDED_SPAN));
         let mut day = low;
         while day < high && gantt.excluded.len() < MAX_EXCLUDED {
             if excludes.contains(day) {

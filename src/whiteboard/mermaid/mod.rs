@@ -891,10 +891,19 @@ fn svg_size(svg: &str, name: &str) -> Option<f32> {
     tag[at..at + tag[at..].find('"')?].trim_end_matches("px").parse().ok()
 }
 
+/// 一张图最长多少个画布单位
+const MAX_DIAGRAM_LENGTH: f32 = 1e6;
+
 /// 把读好的图排成画布元素。排版遇到没料到的图可能 panic，接住当作画不出来，不能带着整个程序退出。
 pub fn lay_out(diagram: &Diagram, style: Style) -> Result<Vec<Element>, String> {
-    catch_unwind(AssertUnwindSafe(|| diagram.to_elements(style, crate::whiteboard::render::measure)))
-        .map_err(|_| "failed to lay out Mermaid diagram".to_string())
+    let failed = || "failed to lay out Mermaid diagram".to_string();
+    let elements = catch_unwind(AssertUnwindSafe(|| diagram.to_elements(style, crate::whiteboard::render::measure)))
+        .map_err(|_| failed())?;
+    // 日期写错时甘特图会宽得离谱，这样的图画出来也没法看
+    let sane = |element: &Element| {
+        [element.x, element.y, element.width, element.height].iter().all(|length| length.abs() <= MAX_DIAGRAM_LENGTH)
+    };
+    if elements.iter().all(sane) { Ok(elements) } else { Err(failed()) }
 }
 
 /// 文件里读出来的 Mermaid（.mmd 之类）排成画布元素。读不出来是 None。

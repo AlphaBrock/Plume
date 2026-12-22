@@ -37,6 +37,15 @@ fn flowchart_becomes_shapes_arrows_and_frames() {
 }
 
 #[test]
+fn a_mistyped_time_neither_hangs_nor_makes_an_endless_chart() {
+    let chart = |end: &str| format!("gantt\ndateFormat x\nexcludes 1704844800000\nsection A\nX :a1, 1704067200000, {end}\n");
+    let laid = |source: String| render(&source).and_then(|diagram| lay_out(&diagram, Style::default()));
+    assert!(laid(chart("1706745600000")).is_ok());
+    assert!(laid(chart("1704067200000000000000")).is_err());
+    assert!(laid("gantt\ndateFormat YYYY-MM-DD\nsection A\nX :a1, 2024-01-01, 99999999999999d\n".into()).is_err());
+}
+
+#[test]
 fn links_to_subgraphs_with_the_same_title_reach_the_right_one() {
     let source = "flowchart TB
   subgraph A[中心A]
