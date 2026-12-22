@@ -35,9 +35,9 @@
 | R1 | 跨工作区全文搜索与替换 | 第一批 | 🚧 | Typora、Obsidian、VS Code |
 | R2 | 粘贴网页 / Word 内容时转成 Markdown | 第一批 | 🚧 | Typora、Obsidian |
 | R3 | AI 工具接入（MCP） | 第一批 | 🚧 | Bear 2.8、Obsidian Local REST API |
-| R4 | `[[双链]]`、反向链接、重命名时更新链接 | 第二批 | 💡 | Obsidian、Bear 2、Zettlr、Logseq |
-| R5 | 拼写检查 | 第二批 | 💡 | Typora、Obsidian、iA Writer |
-| R6 | 版本历史（浏览、比较差异、回滚） | 第二批 | 💡 | Obsidian File Recovery、iA Writer |
+| R4 | `[[双链]]`、反向链接、重命名时更新链接 | 第二批 | 🚧 | Obsidian、Bear 2、Zettlr、Logseq |
+| R5 | 拼写检查 | 第二批 | 🚧 | Typora、Obsidian、iA Writer |
+| R6 | 版本历史（浏览、比较差异、回滚） | 第二批 | 🚧 | Obsidian File Recovery、iA Writer |
 | R7 | 自定义主题 | 第二批 | 💡 | Typora、Zed |
 | R8 | 写作目标与统计 | 第三批 | 💡 | Ulysses、Zettlr |
 | R9 | 风格检查 | 第三批 | 💡 | iA Writer |
@@ -103,24 +103,24 @@
 
 #### R4 `[[双链]]`、反向链接、重命名时更新链接
 
-- **现状**：没有实现 wikilink 和反向链接。侧栏只有 `Outline`、`Files` 两个标签页（`SidebarTab`）。
+- **现状**：已实现，未发布。做法和没做的部分见 [LINKS_SPELLING_HISTORY_DESIGN.md](LINKS_SPELLING_HISTORY_DESIGN.md)。
 - **落地要点**：
   - 语法：`[[文件名]]`、`[[文件名#标题]]`、`[[文件名|显示文本]]`。输入 `[[` 时弹出文件名补全，复用斜杠菜单和 Emoji 补全的浮层。
-  - 侧栏新增"反向链接"页。链接关系可以和 R1 的扫描共用一套。
+  - 反向链接放在大纲页底部，是可折叠的一节，默认收起，没有就不显示；侧栏仍是“大纲 / 文件”两栏。链接关系和 R1 共用扫描。
   - 重命名或移动文件时，提示是否更新其他文档里的链接，包括普通的 Markdown 相对链接。
   - 兼容性：wikilink 不是 CommonMark 标准，导出 HTML / PDF / Word 时要转成普通链接。
 
 #### R5 拼写检查
 
-- **现状**：没有。
+- **现状**：已实现，未发布，默认关闭。做法和没做的部分见 [LINKS_SPELLING_HISTORY_DESIGN.md](LINKS_SPELLING_HISTORY_DESIGN.md)。
 - **落地要点**：
-  - 使用 Windows 8 起系统自带的 `ISpellChecker`（`Win32::Globalization`，`Cargo.toml` 已经启用了这个 feature），不打包词典。
+  - 使用 Windows 8 起系统自带的 `ISpellChecker`（`Win32::Globalization` 加 `Win32::System::Com`），不打包词典。
   - 只检查正文，跳过代码、公式、链接地址、HTML；中日韩文字不检查。
   - 在后台线程按块检查，只处理视口附近的块；右键菜单提供建议词和"加入词典"。
 
 #### R6 版本历史
 
-- **现状**：`storage/recovery.rs` 为每篇文档保存一份**未保存内容**的恢复快照，用于崩溃恢复，不保留多个历史版本。
+- **现状**：已实现，未发布。做法和没做的部分见 [LINKS_SPELLING_HISTORY_DESIGN.md](LINKS_SPELLING_HISTORY_DESIGN.md)。`storage/recovery.rs` 的恢复快照只存**未保存内容**，用于崩溃恢复，和版本历史分开。
 - **落地要点**：
   - 每次保存时，在 `%APPDATA%/Plume/history/` 下记录一个版本：按内容哈希去重、做压缩；按时间和数量两种上限清理。
   - 界面：版本列表加差异视图，差异按块级比较，复用 R3 的块匹配算法；可以回滚，回滚本身也记为一步撤销。

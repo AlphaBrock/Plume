@@ -983,6 +983,7 @@ impl MarkdownWorkspace {
             global_search_focus: cx.focus_handle(),
             history_focus: cx.focus_handle(),
             history: HistoryState::default(),
+            spell: Default::default(),
             last_video_sync: Rc::new(Cell::new(None)),
             find: FindState::default(),
             find_input,

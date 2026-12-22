@@ -381,6 +381,8 @@ impl MarkdownWorkspace {
         let marker_col = (base_font * 1.6).round() * zoom;
         let is_blank_doc = self.doc.blocks.len() == 1
             && matches!(&self.doc.blocks[0], RichBlock::Paragraph { content, .. } if content.is_empty());
+        // 本帧画出来的块
+        let mut shown_blocks: Option<Range<usize>> = None;
         let mut rendered_items: Vec<AnyElement> = Vec::with_capacity(host_blocks.len() * 2 + 2);
         // 和 rendered_items 一一对应：画出来的块记下（块下标、块 ID、量高度用的状态、上外边距、下外边距、拖动让位的偏移），占位记 None
         let mut measure_metas: Vec<MeasureMeta> =
@@ -922,6 +924,7 @@ impl MarkdownWorkspace {
 
             // 通过 GPU 亚像素偏移施加拖拽让位、流式行增删与缩进滑移（零 Taffy 重排、120Hz 无像素阶梯）
             rendered_items.push(on_top(motion::offset(shift_dx, shift_dy, item_box)));
+            shown_blocks = Some(shown_blocks.map_or(idx, |r| r.start)..idx + 1);
         }
 
         // 构造选区、IME 组合态与查找高亮 decorations
@@ -1351,10 +1354,14 @@ impl MarkdownWorkspace {
             let slot = if presenting { None } else { self.block_slot_paint(dark) };
             // 代码块行号也画在这层：按本帧排好的版对齐每行开头
             let gutter = self.code_line_numbers_overlay(pal);
-            (table.is_some() || slot.is_some() || gutter.is_some()).then(|| -> crate::ui::wysiwyg::SurfaceOverlay {
+            let spelling = if presenting { None } else { self.spelling_overlay(shown_blocks.unwrap_or_default(), pal.diff_removed, cx) };
+            (table.is_some() || slot.is_some() || gutter.is_some() || spelling.is_some()).then(|| -> crate::ui::wysiwyg::SurfaceOverlay {
                 Box::new(move |geo, window, cx| {
                     if let Some(gutter) = gutter {
                         gutter(geo, window, cx);
+                    }
+                    if let Some(spelling) = spelling {
+                        spelling(geo, window, cx);
                     }
                     if let Some((bounds, color)) = slot {
                         window.paint_quad(gpui_kit::fill(bounds, color).corner_radii(px(8.)));

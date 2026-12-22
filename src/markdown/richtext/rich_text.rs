@@ -799,6 +799,21 @@ impl RichText {
     }
 
     /// 返回需要以柔和弱化前景色渲染的显示范围（例如可自动换行的长 `<sub>...</sub>` 说明块）。
+    /// 不算正文的显示范围：代码、公式、露出的语法符号，以及显示的就是地址或文件名的链接
+    pub fn non_prose_ranges(&self) -> Vec<Range<usize>> {
+        let v = self.view();
+        let runs = v.runs.iter().filter(|(r, s)| {
+            s.code || s.marker || s.link.as_deref().is_some_and(|url| url.contains(&v.display[r.clone()]))
+        });
+        let elems = v.elems.iter().filter(|e| {
+            matches!(e.kind, Kind::Code | Kind::Math | Kind::Image | Kind::Comment | Kind::FootnoteRef | Kind::Emoji)
+        });
+        runs.map(|(r, _)| r.clone())
+            .chain(elems.map(|e| v.to_disp(e.src.start)..v.to_disp(e.src.end)))
+            .filter(|r| r.start < r.end)
+            .collect()
+    }
+
     pub fn dimmed_ranges(&self) -> Vec<Range<usize>> {
         if !self.src.contains('<') {
             return Vec::new();

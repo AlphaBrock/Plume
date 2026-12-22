@@ -211,6 +211,8 @@ pub struct WorkspacePrefs {
     pub auto_pair_markdown: bool,
     /// 输入 `:keyword` 时开启 Emoji 自动补全
     pub emoji_autocomplete: bool,
+    /// 用系统词典标出正文里拼错的单词
+    pub spell_check: bool,
     /// 即时渲染：在当前聚焦块显示 Markdown 块级前缀（如 `#`、`##`、`>` 等）
     pub show_block_markdown_source: bool,
     /// 默认复制行为：复制选中纯文本时输出 Markdown 源码
@@ -308,6 +310,7 @@ impl Default for WorkspacePrefs {
             auto_pair_brackets: true,
             auto_pair_markdown: false,
             emoji_autocomplete: true,
+            spell_check: false,
             show_block_markdown_source: false,
             copy_markdown_by_default: false,
             copy_cut_line_without_selection: false,

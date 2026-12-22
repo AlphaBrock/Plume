@@ -218,6 +218,22 @@ impl MarkdownWorkspace {
                     pal,
                 ),
                 settings_row(
+                    locale.text("settings_spell_check").to_string(),
+                    Some(if self.spell.borrow().no_dictionary {
+                        locale.text("settings_spell_no_dictionary").to_string()
+                    } else {
+                        locale.text("settings_spell_check_desc").to_string()
+                    }),
+                    Switch::new("set-spell-check")
+                        .small()
+                        .checked(self.prefs.spell_check)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.set_spell_check(*checked, cx);
+                        }))
+                        .into_any_element(),
+                    pal,
+                ),
+                settings_row(
                     locale.text("settings_copy_markdown").to_string(),
                     Some(locale.text("settings_copy_markdown_desc").to_string()),
                     Switch::new("set-copy-md")

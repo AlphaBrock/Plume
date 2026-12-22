@@ -5,6 +5,7 @@ mod clipboard;
 mod http;
 mod memory;
 mod shell;
+pub mod spell;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;

@@ -125,8 +125,13 @@ impl MarkdownWorkspace {
             }
             _ => source,
         };
+        let typo = matches!(target, ContextTarget::Text | ContextTarget::Cell | ContextTarget::Inline(_));
+        let typo = typo.then(|| self.typo_at_caret()).flatten();
         let entries = self.context_menu_entries(target, source, cx);
-        self.open_context_menu(editor_menu_key(), at, entries, cx);
+        match typo {
+            Some(typo) => self.open_spelling_menu(typo, at, entries, cx),
+            None => self.open_context_menu(editor_menu_key(), at, entries, cx),
+        }
     }
 
     /// 光标在窗口里的位置和行高 `(x, y, 行高)`；不在视口里就先滚过去

@@ -27,7 +27,7 @@ use chrome::menu;
 use ops::{block_drag, table_drag, table_ui};
 use substates::{
     DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HistoryState, HomeSettingsState, LinksState,
-    MemoryLifecycleState, OverlayState, SourceModeState, ZoomState, jump_beacon_intensity,
+    MemoryLifecycleState, OverlayState, SourceModeState, SpellState, ZoomState, jump_beacon_intensity,
 };
 use tabs::{DocTab, PendingClose};
 use types::{
@@ -703,6 +703,8 @@ pub struct MarkdownWorkspace {
     history_focus: FocusHandle,
     /// 版本历史浮层
     history: HistoryState,
+    /// 拼写检查
+    spell: RefCell<SpellState>,
     /// 行内视频播放器上次同步的 (block_id, rect, visible)，帧间未变时跳过冗余 HWND 同步。
     last_video_sync: Rc<Cell<Option<VideoSyncState>>>,
 
