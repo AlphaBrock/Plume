@@ -175,6 +175,21 @@ pub(in crate::workspace) fn apply_write_to_doc(
     }
 }
 
+/// 上传期间文档可能被重新解析过（源码模式打字），块 ID 全换了：按内容找回那块白板。
+/// 内容相同的白板不止一块时分不清是哪块，仍返回原 ID，由调用方按“内容已变”处理。
+fn relocate_uploaded_block(doc: &RichDoc, block_id: u64, code: &str) -> u64 {
+    if doc.blocks.iter().any(|b| b.id() == block_id) {
+        return block_id;
+    }
+    let mut same = doc.blocks.iter().filter(|b| {
+        matches!(b, RichBlock::CodeBlock { code: c, .. } if b.is_whiteboard() && c.trim() == code.trim())
+    });
+    match (same.next(), same.next()) {
+        (Some(only), None) => only.id(),
+        _ => block_id,
+    }
+}
+
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn is_picgo_upload_enabled(&self) -> bool {
         self.prefs.image_insert_action == ImageInsertAction::Upload
@@ -198,6 +213,8 @@ impl MarkdownWorkspace {
         let place_caret_after_card = matches!(write, WhiteboardWrite::InlineJson(_))
             && !matches!(target, WhiteboardTarget::Block { .. });
         let target_tab_id = target.tab_id();
+        // 源码模式下刚打的字可能还没解析进文档：先同步，免得写回后用旧文档盖掉源码编辑器
+        self.sync_source_into_doc(cx);
         let (is_active, written_tab, written_block, inserted_idx, fallback_end) =
             if let Some((is_active, doc)) = self.tab_doc_mut_by_id(target_tab_id) {
                 let (idx, fb) = apply_write_to_doc(doc, &target, write);
@@ -612,6 +629,12 @@ impl MarkdownWorkspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 let locale = Self::locale(cx);
                 if let Some(compact) = parsed {
+                    // 源码模式和新建白板一样，直接插在源码光标处
+                    if this.active_tab_id() == target.tab_id()
+                        && this.insert_source_snippet(&format!("\n```excalidraw\n{compact}\n```\n"), window, cx)
+                    {
+                        return;
+                    }
                     this.apply_whiteboard_result(
                         target,
                         WhiteboardWrite::InlineJson(compact),
@@ -1192,11 +1215,16 @@ impl MarkdownWorkspace {
     /// 上传成功：仅当内联块仍在且内容未变时换成图片链接；否则保留内联版本并提示。
     fn finish_whiteboard_upload(
         &mut self,
-        pending: PendingWhiteboardUpload,
+        mut pending: PendingWhiteboardUpload,
         url: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 源码模式下刚打的字可能还没解析进文档：先同步，免得写回后用旧文档盖掉源码编辑器
+        self.sync_source_into_doc(cx);
+        if let Some((_, doc)) = self.tab_doc_mut_by_id(pending.tab_id) {
+            pending.block_id = relocate_uploaded_block(doc, pending.block_id, &pending.code);
+        }
         let original = pending
             .original_image
             .as_ref()
@@ -1394,6 +1422,19 @@ mod tests {
         // 单步撤销回到内联块状态
         assert!(doc.undo().is_some());
         assert!(doc.blocks.iter().any(RichBlock::is_whiteboard));
+    }
+
+    #[test]
+    fn uploaded_board_is_found_again_after_the_source_was_reparsed() {
+        let json = crate::whiteboard::empty_board_json();
+        let src = format!("x\n\n```excalidraw\n{json}\n```\n");
+        let before = RichDoc::from_markdown(&src, None);
+        let id = before.blocks[1].id();
+        assert_eq!(relocate_uploaded_block(&before, id, &json), id);
+        let after = RichDoc::from_markdown(&format!("typed {src}"), None);
+        assert_eq!(relocate_uploaded_block(&after, id, &json), after.blocks[1].id());
+        let twice = RichDoc::from_markdown(&format!("{src}\n{src}"), None);
+        assert_eq!(relocate_uploaded_block(&twice, id, &json), id);
     }
 
     #[test]
