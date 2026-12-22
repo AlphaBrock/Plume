@@ -1055,13 +1055,14 @@ pub fn export_region_bgra(elements: &[Element], from: Rect, scale: f32, size: (u
 
 /// 导出时真正用的倍率：画布太大时压低，免得图片大到存不下。
 fn export_scale(area: Rect, scale: f32) -> f32 {
-    scale.min(EXPORT_MAX_EDGE / area.w.max(area.h)).max(0.01)
+    scale.min(EXPORT_MAX_EDGE / area.w.max(area.h))
 }
 
 /// 按 scale 导出这块范围，图片有多少像素宽、多少像素高。
 pub fn export_size(area: Rect, scale: f32) -> (u32, u32) {
     let scale = export_scale(area, scale);
-    ((area.w * scale).ceil() as u32, (area.h * scale).ceil() as u32)
+    let pixels = |length: f32| (length * scale).ceil().clamp(1., EXPORT_MAX_EDGE) as u32;
+    (pixels(area.w), pixels(area.h))
 }
 
 fn export_with_format(
@@ -1467,6 +1468,18 @@ mod tests {
         assert_eq!(pixel(&pixmap, 60, 22), [0x2f, 0x6f, 0xed, 255]);
         assert_eq!(pixel(&pixmap, 32, 22), [255, 255, 255, 255]);
         assert_eq!(pixel(&pixmap, 28, 22), [0x2f, 0x6f, 0xed, 255]);
+    }
+
+    #[test]
+    fn damaged_sizes_do_not_make_enormous_images() {
+        let mut tall = element(Kind::Ellipse, 0., 0., 100., 1e30);
+        let shown = [&tall];
+        let (width, height) = export_size(export_area(&shown).unwrap(), 3.);
+        assert!(width >= 1 && height as f32 <= EXPORT_MAX_EDGE);
+        tall.height = 3e6;
+        tall.style.background = Some(Color(1, 2, 3));
+        let image = export(&mut Renderer::default(), &[&tall], 1., true).unwrap();
+        assert!(image.height() as f32 <= EXPORT_MAX_EDGE);
     }
 
     #[test]

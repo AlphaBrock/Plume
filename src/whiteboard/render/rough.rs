@@ -21,6 +21,8 @@ const ELLIPSE_POINTS: usize = 20;
 const ELLIPSE_OVERLAP: usize = 2;
 const HACHURE_ANGLE: f32 = -PI / 4.;
 const HACHURE_GAP: f32 = 4.;
+/// 一个形状最多画多少条填充线，形状特别大时改为拉开间隔
+const HACHURE_MAX_LINES: f32 = 4000.;
 const ARROW_HEAD_LENGTH: f32 = 22.;
 const ARROW_HEAD_ANGLE: f32 = PI / 9.;
 /// 其他端点标记：三角和鸟足的长度、竖线和鸟足的半宽、圆的半径、数量标记里竖线离端点多远、各部分的间隔
@@ -201,6 +203,7 @@ fn hachure_segments(polygon: &[Vec2], angle: f32, gap: f32) -> Vec<(Vec2, Vec2)>
     ) else {
         return Vec::new();
     };
+    let gap = gap.max((bottom - top) / HACHURE_MAX_LINES);
     let mut segments = Vec::new();
     let mut y = top + gap / 2.;
     while y < bottom {

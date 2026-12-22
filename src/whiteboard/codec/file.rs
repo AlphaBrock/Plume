@@ -403,9 +403,17 @@ fn element_values(element: &Element, bound: &[&str], measure: Measure, values: &
     }
 }
 
+/// 坐标和尺寸最大取到多少：再大就不是正常的画布了，照着去画会占满内存
+const MAX_LENGTH: f64 = 1e7;
+const MAX_STROKE_WIDTH: f32 = 1000.;
+const MAX_FONT_SIZE: f32 = 2000.;
+
+fn length(value: &Value) -> Option<f32> {
+    Some(value.as_f64()?.clamp(-MAX_LENGTH, MAX_LENGTH) as f32)
+}
+
 fn number(fields: &Map<String, Value>, name: &str) -> Option<f32> {
-    let value = fields.get(name)?.as_f64()? as f32;
-    value.is_finite().then_some(value)
+    length(fields.get(name)?)
 }
 
 fn text<'a>(fields: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
@@ -414,8 +422,7 @@ fn text<'a>(fields: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
 
 fn point(value: &Value) -> Option<Vec2> {
     let pair = value.as_array()?;
-    let (x, y) = (pair.first()?.as_f64()? as f32, pair.get(1)?.as_f64()? as f32);
-    (x.is_finite() && y.is_finite()).then_some(vec2(x, y))
+    Some(vec2(length(pair.first()?)?, length(pair.get(1)?)?))
 }
 
 /// 读入时一个条目的内容。
@@ -468,7 +475,7 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
             Some("cross-hatch") => FillStyle::CrossHatch,
             _ => FillStyle::Hachure,
         },
-        stroke_width: number(fields, "strokeWidth").unwrap_or(defaults.stroke_width).max(0.5),
+        stroke_width: number(fields, "strokeWidth").unwrap_or(defaults.stroke_width).clamp(0.5, MAX_STROKE_WIDTH),
         stroke_style: match text(fields, "strokeStyle") {
             Some("dashed") => StrokeStyle::Dashed,
             Some("dotted") => StrokeStyle::Dotted,
@@ -478,7 +485,7 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
         // 圆角只对矩形和菱形有意义，其他类型保持默认值，再保存时不会多出字段
         round: !matches!(kind, Kind::Rectangle | Kind::Diamond) || fields.get("roundness").is_some_and(|value| !value.is_null()),
         opacity: number(fields, "opacity").map_or(100, |value| value.clamp(0., 100.) as u8),
-        font_size: number(fields, "fontSize").unwrap_or(defaults.font_size).max(1.),
+        font_size: number(fields, "fontSize").unwrap_or(defaults.font_size).clamp(1., MAX_FONT_SIZE),
         font: match fields.get("fontFamily").and_then(Value::as_u64) {
             Some(FONT_HAND | FONT_HAND_LEGACY) => Font::Hand,
             Some(_) => Font::Normal,
