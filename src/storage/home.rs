@@ -94,6 +94,15 @@ fn count_markdown_in_dir(dir: &Path, depth: usize) -> usize {
     total
 }
 
+/// 解码文件开头的一段。不是 UTF-8 就按 GBK 解（和打开文档时认的编码一样）；末尾的字可能只读到一半
+fn decode_snippet(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        // `error_len` 为空说明只是最后一个字被截断了
+        Err(e) if e.error_len().is_some() => encoding_rs::GB18030.decode_without_bom_handling(bytes).0,
+        _ => String::from_utf8_lossy(bytes),
+    }
+}
+
 /// 读取文件前 3 KB 提取文档标题、多行纯文本摘要及内容特征标签。
 pub fn inspect_doc(path: &Path) -> Option<HomeDocItem> {
     let meta = fs::metadata(path).ok()?;
@@ -120,7 +129,7 @@ pub fn inspect_doc(path: &Path) -> Option<HomeDocItem> {
     if let Ok(file) = fs::File::open(path) {
         let _ = file.take(MAX_SNIPPET_BYTES as u64).read_to_end(&mut raw_buf);
     }
-    let text = String::from_utf8_lossy(&raw_buf);
+    let text = decode_snippet(&raw_buf);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
 
     let (title, preview_lines, has_code, has_table, has_image) = extract_summary(text, &stem);
@@ -447,6 +456,15 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn snippets_of_gbk_documents_are_readable() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("# 会议纪要\n\n今天讨论");
+        assert_eq!(decode_snippet(&gbk), "# 会议纪要\n\n今天讨论");
+        // UTF-8 文档末尾的字被截断，不能因此当成 GBK
+        let cut = &"# 会议纪要".as_bytes()[..13];
+        assert!(decode_snippet(cut).starts_with("# 会议纪"));
     }
 
     #[test]

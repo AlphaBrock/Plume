@@ -170,8 +170,8 @@ pub fn drain_svg_raster_queue(cx: &mut gpui_kit::App) {
     if pending.is_empty() || webview2_disabled() {
         return;
     }
-    let unavailable = ENGINE.with(|s| s.borrow().webview2_unavailable);
-    if unavailable {
+    let waiting = ENGINE.with(|s| s.borrow().webview2_retry_at.is_some_and(|at| std::time::Instant::now() < at));
+    if waiting {
         return;
     }
     let mut should_spawn = false;
@@ -188,12 +188,15 @@ pub fn drain_svg_raster_queue(cx: &mut gpui_kit::App) {
     }
 }
 
+/// WebView2 启动失败（刚开机、正在更新时常见）后隔这么久再试。期间照常显示初版的图
+const WEBVIEW2_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub(super) async fn run_webview2_worker(cx: &mut AsyncApp) {
     #[cfg(not(target_os = "windows"))]
     {
         ENGINE.with(|s| {
             let mut s = s.borrow_mut();
-            s.webview2_unavailable = true;
+            s.webview2_retry_at = Some(std::time::Instant::now() + WEBVIEW2_RETRY_DELAY);
             s.queue.clear();
             s.worker_running = false;
         });
@@ -288,7 +291,7 @@ pub(super) async fn run_webview2_worker(cx: &mut AsyncApp) {
                     Err(_) => {
                         ENGINE.with(|s| {
                             let mut s = s.borrow_mut();
-                            s.webview2_unavailable = true;
+                            s.webview2_retry_at = Some(std::time::Instant::now() + WEBVIEW2_RETRY_DELAY);
                             s.queue.clear();
                             s.worker_running = false;
                         });

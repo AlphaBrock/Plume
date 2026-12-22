@@ -215,6 +215,7 @@ impl MarkdownWorkspace {
         &mut self,
         path: PathBuf,
         doc: RichDoc,
+        disk_stamp: Option<tabs::DiskStamp>,
         recovered_at: Option<String>,
         folder_scan: Option<(PathBuf, Vec<FileEntry>, Vec<TreeNode>)>,
         preview: bool,
@@ -237,6 +238,8 @@ impl MarkdownWorkspace {
             self.sync_folder_views(parent, entries, nodes, false, cx);
         }
         self.open_doc_in_tab(doc, preview, window, cx);
+        // 用读文件之前的快照：解析期间文件又被别的程序改了，下次同步要能发现
+        self.active_disk_stamp = disk_stamp;
         if crate::platform::bench_log::enabled() {
             let name = path.to_string_lossy().into_owned();
             window.on_next_frame(move |_, _| crate::platform::bench_log::mark("doc_ready", &name));
@@ -333,6 +336,7 @@ impl MarkdownWorkspace {
         cx.spawn_in(window, async move |this, cx| {
             let read_res = cx
                 .background_spawn(async move {
+                    let stamp = tabs::file_disk_stamp(&path);
                     let (content, format) = fileio::read(&path)?;
                     let recovery = storage::load_recovery_for(Some(&path.to_string_lossy()));
                     let recovered_at = recovery.as_ref().map(|r| r.saved_at.clone());
@@ -364,7 +368,7 @@ impl MarkdownWorkspace {
                         let entries = sidebar::tree_nodes_to_file_entries(&nodes);
                         (root, entries, nodes)
                     });
-                    Ok::<_, std::io::Error>((path, doc, recovered_at, scanned))
+                    Ok::<_, std::io::Error>((path, doc, stamp, recovered_at, scanned))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -383,7 +387,7 @@ impl MarkdownWorkspace {
                     p.from_home = false;
                 }
                 match read_res {
-                    Ok((path, doc, recovered_at, scanned)) => {
+                    Ok((path, doc, stamp, recovered_at, scanned)) => {
                         this.editor_view_anim_epoch = this.editor_view_anim_epoch.wrapping_add(1);
                         this.editor_view_anim_dir = if loaded_from_home {
                             motion::ViewDirection::Up
@@ -393,6 +397,7 @@ impl MarkdownWorkspace {
                         this.apply_opened_document(
                             path,
                             doc,
+                            stamp,
                             recovered_at,
                             scanned,
                             preview,
@@ -639,7 +644,8 @@ impl MarkdownWorkspace {
                         storage::clear_recovery_for(Some(&path.to_string_lossy()));
                         tab.forget_recovery();
                         tab.doc.file_path = Some(path.clone());
-                        still_dirty = content_hash(&tab.doc.to_markdown()) != saved_hash;
+                        // 保存期间已经休眠的标签里没有正文，它休眠时就是没有修改的
+                        still_dirty = !tab.is_lazy() && content_hash(&tab.doc.to_markdown()) != saved_hash;
                         tab.doc.dirty = still_dirty;
                         tab.deleted_name = None;
                         tab.disk_stamp = disk_stamp;

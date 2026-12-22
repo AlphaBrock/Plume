@@ -254,14 +254,16 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// 按路径读一个文件成文档（上次异常退出留下的未保存内容优先）
-pub(in crate::workspace) fn read_doc(path: &Path) -> Option<RichDoc> {
+/// 同时返回读之前的磁盘快照：读和解析期间文件又被别人改了，之后的同步才看得出来
+pub(in crate::workspace) fn read_doc(path: &Path) -> Option<(RichDoc, Option<DiskStamp>)> {
+    let stamp = file_disk_stamp(path);
     if let Some(recovery) = storage::load_recovery_for(Some(&path.to_string_lossy())) {
-        return Some(recovered_doc(recovery));
+        return Some((recovered_doc(recovery), stamp));
     }
     let (text, format) = fileio::read(path).ok()?;
     let mut doc = RichDoc::from_markdown(&text, Some(path.to_path_buf()));
     doc.file_format = format;
-    Some(doc)
+    Some((doc, stamp))
 }
 
 impl MarkdownWorkspace {
@@ -478,8 +480,7 @@ impl MarkdownWorkspace {
         let pending = tab.pending_path.take();
         let (doc, disk_stamp, load_err_name) = if let Some(path) = pending {
             match read_doc(&path) {
-                Some(loaded) => {
-                    let stamp = loaded.file_path.as_deref().and_then(file_disk_stamp);
+                Some((loaded, stamp)) => {
                     tab.doc = placeholder_doc();
                     tab.disk_stamp = stamp;
                     (loaded, stamp, None)
@@ -959,7 +960,12 @@ impl MarkdownWorkspace {
         let current = self.doc.file_path.clone();
         let mut restored: Vec<DocTab> = Vec::new();
         let mut current_ix = None;
-        for s in &saved {
+        // 有的文件已经不在了，上次的当前标签在恢复出来的列表里排第几要重新数
+        let mut restored_active = 0;
+        for (saved_ix, s) in saved.iter().enumerate() {
+            if saved_ix == saved_active {
+                restored_active = restored.len();
+            }
             let path = PathBuf::from(s);
             if current.as_deref().is_some_and(|c| same_path(c, &path)) {
                 current_ix = Some(restored.len());
@@ -996,10 +1002,9 @@ impl MarkdownWorkspace {
             }
             None => {
                 // 没直接打开文档：只按需加载上次的活动标签，其余标签保持延迟状态
-                let ix = saved_active.min(restored.len() - 1);
+                let ix = restored_active.min(restored.len() - 1);
                 if let Some(path) = restored[ix].pending_path.take() {
-                    if let Some(doc) = read_doc(&path) {
-                        let stamp = doc.file_path.as_deref().and_then(file_disk_stamp);
+                    if let Some((doc, stamp)) = read_doc(&path) {
                         restored[ix].doc = placeholder_doc();
                         restored[ix].disk_stamp = stamp;
                         self.doc = doc;

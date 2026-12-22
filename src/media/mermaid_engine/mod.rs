@@ -176,7 +176,8 @@ struct EngineState {
     queue_tx: Option<futures::channel::mpsc::UnboundedSender<()>>,
     worker_running: bool,
     close_requested: bool,
-    webview2_unavailable: bool,
+    /// WebView2 启动失败后，过了这个时间才再试
+    webview2_retry_at: Option<std::time::Instant>,
     math_done: HashMap<u64, Result<Arc<MathSvg>, String>>,
     math_order: VecDeque<u64>,
     math_rasters: HashMap<RasterKey, Arc<MathImage>>,

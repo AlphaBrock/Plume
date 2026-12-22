@@ -37,11 +37,32 @@ impl Drop for HandleGuard {
 
 fn pipe_name() -> String {
     let raw_user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
-    let safe_user: String = raw_user
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    format!(r"\\.\pipe\Plume.SingleInstance.{safe_user}")
+    pipe_name_for(&raw_user)
+}
+
+/// 用户名里的特殊字符和非 ASCII 字符写成编码，同一台电脑上不同用户的管道才不会重名
+fn pipe_name_for(user: &str) -> String {
+    let mut name = String::from(r"\\.\pipe\Plume.SingleInstance.");
+    for c in user.chars() {
+        if c.is_ascii_alphanumeric() {
+            name.push(c);
+        } else {
+            name.push_str(&format!("_{:x}", c as u32));
+        }
+    }
+    name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn users_do_not_share_a_pipe() {
+        assert_eq!(pipe_name_for("Jack"), r"\\.\pipe\Plume.SingleInstance.Jack");
+        assert_ne!(pipe_name_for("张三"), pipe_name_for("李四"));
+        assert!(pipe_name_for("张 三").is_ascii());
+    }
 }
 
 /// 尝试将待打开路径（可为空，仅唤醒窗口）发送给正在运行的 Plume 实例。
