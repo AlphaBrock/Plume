@@ -6,6 +6,7 @@ mod changelog;
 mod editor;
 mod general;
 mod image;
+mod release_notes;
 mod shortcuts;
 mod system;
 
@@ -26,23 +27,6 @@ use crate::ui::i18n::Locale;
 use crate::ui::theme::Palette;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::SettingsPage;
-
-fn section_icon_path(title: &str) -> &'static str {
-    let lower = title.to_ascii_lowercase();
-    if title.contains("新增") || lower.contains("added") || lower.contains("feature") {
-        "icons/sparkles.svg"
-    } else if title.contains("修复") || lower.contains("fix") || lower.contains("bug") {
-        "icons/check.svg"
-    } else if title.contains("优化")
-        || title.contains("性能")
-        || lower.contains("perf")
-        || lower.contains("improv")
-    {
-        "icons/sliders-horizontal.svg"
-    } else {
-        "icons/file-text.svg"
-    }
-}
 
 fn app_logo_image() -> Option<Arc<RenderImage>> {
     static LOGO: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
@@ -205,11 +189,11 @@ impl MarkdownWorkspace {
         pal: Palette,
         locale: Locale,
         card_shadow: &[BoxShadow],
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         if self.home.settings_page == SettingsPage::About && self.home.release_notes_open {
-            return self.render_settings_release_notes(pal, locale, card_shadow, cx);
+            return self.render_settings_release_notes(pal, locale, card_shadow, window, cx);
         }
 
         let heading = match self.home.settings_page {

@@ -16,6 +16,7 @@ use crate::storage::sidebar::path_within;
 use crate::ui::motion::ViewDirection;
 use crate::whiteboard::WbError;
 use crate::workspace::home_view::morph::ViewMorph;
+use crate::workspace::substates::ReleaseNotesState;
 use crate::workspace::types::{HomeTab, PicGoVerifyState, SettingsPage, UpdateCheckState};
 
 fn settings_page_order(page: SettingsPage) -> usize {
@@ -116,8 +117,8 @@ pub(in crate::workspace) struct HomeSettingsState {
     pub(in crate::workspace) settings_nav_dir: ViewDirection,
     /// 「关于」页里打开着版本说明详情页
     pub(in crate::workspace) release_notes_open: bool,
-    /// 版本说明详情页当前选中的版本下标（`None` 表示查看全部版本时间线）
-    pub(in crate::workspace) release_notes_selected: Option<usize>,
+    /// 版本说明详情页里展开了什么、选中了哪一行
+    pub(in crate::workspace) release_notes: ReleaseNotesState,
     pub(in crate::workspace) update_check: UpdateCheckState,
     /// 图像设置页的 PicGo 验证状态与请求版本号（迟到的验证结果凭它丢弃）
     pub(in crate::workspace) picgo_verify_state: PicGoVerifyState,
@@ -155,7 +156,7 @@ impl HomeSettingsState {
             settings_anim_epoch: 1,
             settings_nav_dir: ViewDirection::Up,
             release_notes_open: false,
-            release_notes_selected: Some(0),
+            release_notes: ReleaseNotesState::default(),
             update_check: UpdateCheckState::Idle,
             picgo_verify_state: PicGoVerifyState::Idle,
             picgo_verify_epoch: 0,
@@ -380,10 +381,10 @@ impl HomeSettingsState {
         true
     }
 
-    /// 打开版本说明详情页（默认选中最新版本），滚回顶部
+    /// 打开版本说明详情页（默认展开最新版本），滚回顶部
     pub(in crate::workspace) fn open_release_notes(&mut self) {
         self.release_notes_open = true;
-        self.release_notes_selected = Some(0);
+        self.release_notes.reset();
         self.settings_nav_dir = ViewDirection::Left;
         self.settings_anim_epoch = self.settings_anim_epoch.wrapping_add(1);
         self.reset_settings_scroll();
@@ -405,6 +406,7 @@ impl HomeSettingsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::substates::NotesRow;
 
     fn state() -> HomeSettingsState {
         HomeSettingsState::new(HomeTab::AllDocs, None)
@@ -559,10 +561,11 @@ mod tests {
         assert_eq!(h.tab_anim_epoch, 2);
 
         h.open_release_notes();
-        h.release_notes_selected = None;
+        h.release_notes.click(NotesRow::Release(0));
+        assert!(!h.release_notes.is_expanded(0));
         h.close_release_notes();
         assert!(!h.release_notes_open);
         h.open_release_notes();
-        assert_eq!(h.release_notes_selected, Some(0));
+        assert!(h.release_notes.is_expanded(0));
     }
 }

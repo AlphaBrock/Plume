@@ -1,35 +1,27 @@
-//! 设置页「关于」：版本信息、检查更新与热更新、内置更新日志的解析与展示。
+//! 设置页「关于」：版本信息、检查更新与热更新。版本说明页见 `release_notes.rs`。
 
 use gpui_kit::{
-    AnyElement, BoxShadow, Context, Div, FontWeight, ImageSource, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, img, px, transparent_black,
+    AnyElement, BoxShadow, Context, FontWeight, ImageSource, IntoElement, ParentElement, Styled,
+    Window, div, img, px,
 };
 use gpui_kit::component::button::ButtonVariants;
-use gpui_kit::component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Disableable, WindowExt, h_flex, v_flex};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::separator::Separator;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::prelude::*;
 
 use crate::{platform, storage};
 use crate::ui::i18n::Locale;
 use crate::ui::theme::Palette;
-use crate::ui::theme;
-use crate::workspace::home_view::settings_view::{
-    app_logo_image, section_icon_path, settings_row, standalone_card,
-};
+use crate::workspace::home_view::settings_view::{app_logo_image, settings_row, standalone_card};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{UpdateCheckState, action_button, lucide_icon};
 use crate::platform::updater::{ReleaseCheckOutcome, ReleaseUpdateInfo, check_github_release_update};
 #[cfg(test)]
 use crate::platform::updater::parse_github_release;
 
-use super::changelog::{
-    ChangelogRelease, parsed_changelog, render_changelog_styled_text, split_changelog_bullet,
-};
+use super::changelog::parsed_changelog;
 
 const PROJECT_HOMEPAGE_URL: &str = "https://github.com/AlphaBrock/Plume";
-const PROJECT_RELEASES_URL: &str = "https://github.com/AlphaBrock/Plume/releases";
 const PROJECT_HOMEPAGE_LABEL: &str = "github.com/AlphaBrock/Plume";
 
 fn update_state_from_outcome(outcome: ReleaseCheckOutcome) -> UpdateCheckState {
@@ -334,389 +326,8 @@ impl MarkdownWorkspace {
         .detach();
     }
 
-    /// 与 Plume 设置中心视觉体系完全统一的版本更新说明详情页（直接解析内嵌 CHANGELOG.md / CHANGELOG.zh-CN.md）。
-    pub(super) fn render_settings_release_notes(
-        &self,
-        pal: Palette,
-        locale: Locale,
-        card_shadow: &[BoxShadow],
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let dark = theme::is_dark(cx);
-        let current_ver = env!("CARGO_PKG_VERSION");
-        let releases = parsed_changelog(locale);
-        let sel = self
-            .home.release_notes_selected
-            .filter(|&ix| ix < releases.len());
-        let current_badge = locale.text("settings_release_notes_current");
-
-        // 顶部返回按钮与页面标题行（与设置各页 22px 标题节奏一致）
-        let back_btn = h_flex()
-            .id("rn-back-about")
-            .h(px(28.))
-            .px(px(8.))
-            .ml(px(-8.))
-            .gap(px(5.))
-            .items_center()
-            .rounded(px(7.))
-            .cursor_pointer()
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(pal.text_muted)
-            .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.home.close_release_notes();
-                cx.notify();
-            }))
-            .child(
-                Icon::default()
-                    .path("icons/arrow-left.svg")
-                    .size(px(13.5))
-                    .flex_shrink_0(),
-            )
-            .child(locale.text("settings_release_notes_back_about"));
-
-        let subtitle = locale.format("settings_release_notes_subtitle", "version", &current_ver);
-
-        let header = v_flex()
-            .w_full()
-            .gap(px(8.))
-            .child(h_flex().child(back_btn))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_end()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(22.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.text)
-                                    .child(locale.text("settings_release_notes_dialog_title")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(pal.text_muted)
-                                    .child(subtitle),
-                            ),
-                    )
-                    .child(
-                        action_button("rn-open-github-releases")
-                            .outline()
-                            .icon(lucide_icon("icons/external-link.svg"))
-                            .label(locale.text("settings_release_notes_github"))
-                            .on_click(|_, _, cx| {
-                                cx.open_url(PROJECT_RELEASES_URL);
-                            }),
-                    ),
-            );
-
-        // 版本筛选胶囊条（沿用 Plume 克制的中性卡片浮起态，无刺眼彩色边框）
-        let mut version_strip = h_flex().w_full().flex_wrap().items_center().gap(px(6.));
-        for (ix, rel) in releases.iter().enumerate() {
-            let active = sel == Some(ix);
-            let is_current = rel.version == current_ver;
-            let shadow = card_shadow.to_vec();
-            version_strip = version_strip.child(
-                h_flex()
-                    .id(("rn-ver-pill", ix))
-                    .h(px(32.))
-                    .px(px(12.))
-                    .gap(px(6.))
-                    .items_center()
-                    .rounded(px(8.))
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(px(13.))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if active { pal.text } else { pal.text_muted })
-                    .when(active, |d| {
-                        d.bg(pal.card_surface)
-                            .border_color(pal.border)
-                            .shadow(shadow)
-                    })
-                    .when(!active, |d| {
-                        d.border_color(transparent_black())
-                            .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.home.release_notes_selected != Some(ix) {
-                            this.home.release_notes_selected = Some(ix);
-                            cx.notify();
-                        }
-                    }))
-                    .when(is_current, |d| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(pal.accent),
-                        )
-                    })
-                    .child(format!("v{}", rel.version)),
-            );
-        }
-
-        if releases.len() > 1 {
-            let is_all = sel.is_none();
-            let shadow = card_shadow.to_vec();
-            version_strip = version_strip.child(
-                h_flex()
-                    .id("rn-ver-pill-all")
-                    .h(px(32.))
-                    .px(px(12.))
-                    .gap(px(6.))
-                    .items_center()
-                    .rounded(px(8.))
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(px(13.))
-                    .font_weight(if is_all {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if is_all { pal.text } else { pal.text_muted })
-                    .when(is_all, |d| {
-                        d.bg(pal.card_surface)
-                            .border_color(pal.border)
-                            .shadow(shadow)
-                    })
-                    .when(!is_all, |d| {
-                        d.border_color(transparent_black())
-                            .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.home.release_notes_selected.is_some() {
-                            this.home.release_notes_selected = None;
-                            cx.notify();
-                        }
-                    }))
-                    .child(locale.text("settings_release_notes_all"))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(pal.text_dimmed)
-                            .child(releases.len().to_string()),
-                    ),
-            );
-        }
-
-        // 版本详情列表（严格对齐设置页 settings_group / settings_row 卡片体系）
-        let visible_releases: Vec<&ChangelogRelease> = match sel {
-            Some(ix) => releases.get(ix).into_iter().collect(),
-            None => releases.iter().collect(),
-        };
-
-        let mut content_col = v_flex().w_full().gap(px(26.));
-        for (r_ix, rel) in visible_releases.into_iter().enumerate() {
-            let is_current = rel.version == current_ver;
-            let total_items: usize = rel.sections.iter().map(|s| s.items.len()).sum();
-            let count_text =
-                locale.format("settings_release_notes_items_count", "count", &total_items);
-            let meta_right = match &rel.date {
-                Some(date) => format!("{date}  ·  {count_text}"),
-                None => count_text,
-            };
-
-            let mut rel_col = v_flex().w_full().gap(px(16.)).when(r_ix > 0, |d| {
-                d.pt(px(22.)).border_t_1().border_color(pal.subtle_border)
-            });
-
-            // 版本标题头（简洁单行，左版本号 + 轻徽标，右发布日期与更新条目数）
-            rel_col = rel_col.child(
-                h_flex()
-                    .w_full()
-                    .px(px(4.))
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(16.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.text)
-                                    .child(format!("Plume v{}", rel.version)),
-                            )
-                            .when(is_current, |d| {
-                                d.child(
-                                    Tag::custom(
-                                        pal.accent.opacity(0.11),
-                                        pal.accent,
-                                        transparent_black(),
-                                    )
-                                    .xsmall()
-                                    .rounded_full()
-                                    .px(px(7.))
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(current_badge),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(pal.text_dimmed)
-                            .child(meta_right),
-                    ),
-            );
-
-            for sec in &rel.sections {
-                let mut card = v_flex()
-                    .w_full()
-                    .rounded(px(12.))
-                    .bg(pal.card_surface)
-                    .border_1()
-                    .border_color(pal.border)
-                    .shadow(card_shadow.to_vec())
-                    .overflow_hidden();
-
-                for (item_ix, item) in sec.items.iter().enumerate() {
-                    if item_ix > 0 {
-                        card = card.child(Separator::horizontal());
-                    }
-                    let (lead, body_text) = split_changelog_bullet(item);
-                    let row_el: AnyElement = match lead {
-                        Some(prefix) if !body_text.is_empty() => v_flex()
-                            .w_full()
-                            .px(px(20.))
-                            .py(px(14.))
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .line_height(px(20.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.text)
-                                    .child(render_changelog_styled_text(
-                                        &prefix, pal, dark, true,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .line_height(px(19.5))
-                                    .text_color(pal.text_muted)
-                                    .child(render_changelog_styled_text(
-                                        &body_text, pal, dark, false,
-                                    )),
-                            )
-                            .into_any_element(),
-                        Some(prefix) => div()
-                            .w_full()
-                            .px(px(20.))
-                            .py(px(13.))
-                            .text_size(px(13.5))
-                            .line_height(px(20.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.text)
-                            .child(render_changelog_styled_text(&prefix, pal, dark, true))
-                            .into_any_element(),
-                        None => h_flex()
-                            .w_full()
-                            .items_start()
-                            .gap(px(10.))
-                            .px(px(20.))
-                            .py(px(13.))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .mt(px(8.))
-                                    .size(px(4.5))
-                                    .rounded_full()
-                                    .bg(pal.text_dimmed.opacity(0.65)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(13.))
-                                    .line_height(px(20.5))
-                                    .text_color(pal.text_muted)
-                                    .child(render_changelog_styled_text(
-                                        &body_text, pal, dark, false,
-                                    )),
-                            )
-                            .into_any_element(),
-                    };
-                    card = card.child(row_el);
-                }
-
-                let mut group = v_flex().w_full().gap(px(8.));
-                if !sec.title.is_empty() {
-                    group = group.child(
-                        h_flex()
-                            .w_full()
-                            .px(px(4.))
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        Icon::default()
-                                            .path(section_icon_path(&sec.title))
-                                            .size(px(13.))
-                                            .flex_shrink_0()
-                                            .text_color(pal.text_dimmed),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.text_muted)
-                                            .child(sec.title.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(pal.text_dimmed)
-                                    .child(sec.items.len().to_string()),
-                            ),
-                    );
-                }
-                group = group.child(card);
-                rel_col = rel_col.child(group);
-            }
-
-            content_col = content_col.child(rel_col);
-        }
-
-        v_flex()
-            .w_full()
-            .items_center()
-            .px(px(36.))
-            .py(px(32.))
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(680.))
-                    .gap(px(20.))
-                    .child(header)
-                    .child(version_strip)
-                    .child(content_col),
-            )
-    }
-
-    pub(super) fn render_settings_about(
+    /// 版本更新检查与方案 A 一键热更新的卡片（已对接 GitHub Releases API）。「关于」页一直显示，版本说明页只在有新版本时显示。
+    pub(super) fn render_update_card(
         &self,
         pal: Palette,
         locale: Locale,
@@ -724,63 +335,6 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let version = env!("CARGO_PKG_VERSION");
-        let logo_el = if let Some(render_img) = app_logo_image() {
-            div()
-                .size(px(72.))
-                .rounded(px(16.))
-                .overflow_hidden()
-                .shadow(card_shadow.to_vec())
-                .child(img(ImageSource::Render(render_img)).size(px(72.)))
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(72.))
-                .rounded(px(16.))
-                .bg(pal.accent)
-                .shadow(card_shadow.to_vec())
-                .child(
-                    lucide_icon("icons/feather.svg")
-                        .size(px(36.))
-                        .text_color(gpui_kit::white()),
-                )
-                .into_any_element()
-        };
-
-        // 无背景卡片的极简居中 Hero（直接呈现在画布上）
-        let hero = v_flex()
-            .w_full()
-            .items_center()
-            .pt(px(8.))
-            .pb(px(14.))
-            .gap(px(8.))
-            .child(logo_el)
-            .child(
-                div()
-                    .pt(px(4.))
-                    .text_size(px(21.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(pal.text)
-                    .child("Plume"),
-            )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(pal.text_muted)
-                    .child(locale.format("settings_about_version", "version", &version)),
-            )
-            .child(
-                div()
-                    .text_center()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .text_color(pal.text_muted)
-                    .child(locale.text("settings_about_tagline")),
-            );
-
-        // 卡片 1：版本更新检查与方案 A 一键热更新（已对接 GitHub Releases API）
         let mut progress_ratio: Option<f32> = None;
         let (update_title, update_control) = match &self.home.update_check {
             UpdateCheckState::Idle => (
@@ -910,7 +464,28 @@ impl MarkdownWorkspace {
 
         let update_inner = v_flex()
             .w_full()
-            .child(settings_row(update_title, None, update_control, pal))
+            // 和 `settings_row` 一样的排版，但有新版本时按钮有三个，窄窗口里放不下就换到下一行
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_x(px(18.))
+                    .gap_y(px(10.))
+                    .px(px(20.))
+                    .py(px(15.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(150.))
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text)
+                            .child(update_title),
+                    )
+                    .child(div().flex_shrink_0().child(update_control)),
+            )
             .when_some(progress_ratio, |d, ratio| {
                 d.child(
                     div()
@@ -936,13 +511,80 @@ impl MarkdownWorkspace {
             })
             .into_any_element();
 
-        let update_card = standalone_card(update_inner, pal, card_shadow);
+        standalone_card(update_inner, pal, card_shadow)
+    }
+
+    pub(super) fn render_settings_about(
+        &self,
+        pal: Palette,
+        locale: Locale,
+        card_shadow: &[BoxShadow],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let version = env!("CARGO_PKG_VERSION");
+        let logo_el = if let Some(render_img) = app_logo_image() {
+            div()
+                .size(px(72.))
+                .rounded(px(16.))
+                .overflow_hidden()
+                .shadow(card_shadow.to_vec())
+                .child(img(ImageSource::Render(render_img)).size(px(72.)))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(72.))
+                .rounded(px(16.))
+                .bg(pal.accent)
+                .shadow(card_shadow.to_vec())
+                .child(
+                    lucide_icon("icons/feather.svg")
+                        .size(px(36.))
+                        .text_color(gpui_kit::white()),
+                )
+                .into_any_element()
+        };
+
+        // 无背景卡片的极简居中 Hero（直接呈现在画布上）
+        let hero = v_flex()
+            .w_full()
+            .items_center()
+            .pt(px(8.))
+            .pb(px(14.))
+            .gap(px(8.))
+            .child(logo_el)
+            .child(
+                div()
+                    .pt(px(4.))
+                    .text_size(px(21.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(pal.text)
+                    .child("Plume"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(pal.text_muted)
+                    .child(locale.format("settings_about_version", "version", &version)),
+            )
+            .child(
+                div()
+                    .text_center()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(pal.text_muted)
+                    .child(locale.text("settings_about_tagline")),
+            );
+
+        // 卡片 1：版本更新检查与热更新
+        let update_card = self.render_update_card(pal, locale, card_shadow, cx);
 
         // 卡片 2：当前版本说明（点击平滑进入设置内嵌版本详情页，内容直接同步自 CHANGELOG）
         let release_summary_desc = parsed_changelog(locale).first().map(|rel| {
-            let count: usize = rel.sections.iter().map(|s| s.items.len()).sum();
             let count_label =
-                locale.format("settings_release_notes_items_count", "count", &count);
+                locale.format("settings_release_notes_items_count", "count", &rel.item_count());
             match &rel.date {
                 Some(date) => format!("v{} · {date} · {count_label}", rel.version),
                 None => format!("v{} · {count_label}", rel.version),
@@ -955,8 +597,10 @@ impl MarkdownWorkspace {
                 action_button("set-release-notes")
                     .outline()
                     .label(locale.text("settings_view_release_notes"))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.home.open_release_notes();
+                        // 「查看」按钮马上就没了，把焦点收回来，方向键才能直接用
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }))
                     .into_any_element(),

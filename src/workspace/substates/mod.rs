@@ -9,6 +9,7 @@ mod global_search;
 mod home_settings;
 mod memory_lifecycle;
 mod overlay;
+mod release_notes;
 mod source_mode;
 mod zoom;
 
@@ -23,6 +24,7 @@ pub(in crate::workspace) use memory_lifecycle::{
     OVERGROWN_GLYPH_ATLAS_BYTES, ReclaimTier,
 };
 pub(in crate::workspace) use overlay::OverlayState;
+pub(in crate::workspace) use release_notes::{NotesRow, NotesStep, ReleaseNotesState};
 pub(in crate::workspace) use source_mode::{
     ParkedSourceView, SourceModeState, jump_beacon_intensity, resolve_source_outline_heading,
     source_beacon_line_decoration_provider,

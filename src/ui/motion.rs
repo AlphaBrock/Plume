@@ -858,21 +858,37 @@ pub fn reveal_vertical(
     cx: &mut App,
 ) -> AnyElement {
     let id = id.into();
+    match reveal_progress(id.clone(), open, window, cx) {
+        Some(progress) => reveal_at(id, progress, child),
+        None => div().into_any_element(),
+    }
+}
+
+/// [`reveal_vertical`] 拆开的前半：现在展开到几成，已经完全收起时返回 `None`。
+/// 内容多的地方先问这一句，收起时就不用每帧白白构造内容；要显示时交给 [`reveal_at`]
+pub fn reveal_progress(
+    id: impl Into<ElementId>,
+    open: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<f32> {
     let policy = if open {
         REVEAL_OPEN_SPRING
     } else {
         REVEAL_CLOSE_SPRING
     };
     let progress = base_motion::spring(
-        (id.clone(), "reveal"),
+        (id.into(), "reveal"),
         if open { 1.0f32 } else { 0.0f32 },
         policy,
         window,
         cx,
     );
-    if !open && progress <= 0.005 {
-        return div().into_any_element();
-    }
+    (open || progress > 0.005).then_some(progress)
+}
+
+/// 按 [`reveal_progress`] 给出的进度画展开中的内容
+pub fn reveal_at(id: impl Into<ElementId>, progress: f32, child: impl IntoElement) -> AnyElement {
     let clamped = progress.clamp(0.0, 1.0);
     // 外层裁剪高度严格 0..=1，内部内容经亚像素 GPU 偏移呈现 4px 轻回弹果冻张力（不干扰高度测算）
     let inner_offset = (1.0 - progress) * 4.0;

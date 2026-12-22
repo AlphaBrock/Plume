@@ -321,7 +321,7 @@ impl MarkdownWorkspace {
             }
         }
 
-        if self.handle_home_key(event, window, cx) {
+        if self.handle_home_key(event, window, cx) || self.handle_release_notes_key(event, window, cx) {
             cx.stop_propagation();
             return;
         }
