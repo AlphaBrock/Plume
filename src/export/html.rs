@@ -1244,9 +1244,7 @@ fn unique_svg_ids(svg: &str, n: usize) -> String {
     out
 }
 
-const COMMON_CSS: &str = include_str!("common.css");
 const PAGE_CSS: &str = include_str!("page.css");
-const PDF_CSS: &str = include_str!("pdf.css");
 
 fn build_html_sidebar(headings: &[ExportHeading], locale: Locale) -> (String, String) {
     if headings.is_empty() {
@@ -1375,11 +1373,6 @@ fn render_html_document(
     let class = if dark { " class=\"dark\"" } else { "" };
     // 代码里没上色的字与编辑器同一个颜色，语法高亮色才有正确对比
     let code = highlight::palette(dark).text;
-    let (vars, css) = if for_pdf {
-        (format!("--code: #{code:06x}; --code-bg: #{:06x};", highlight::LIGHT_CODE_BG), PDF_CSS)
-    } else {
-        (format!("--code: #{code:06x};"), PAGE_CSS)
-    };
     let (sidebar_html, sidebar_js) = if for_pdf {
         (String::new(), String::new())
     } else {
@@ -1416,13 +1409,13 @@ fn render_html_document(
 <meta http-equiv="Content-Security-Policy" content="{csp}" />
 <title>{escaped_title}</title>
 <style>
-:root {{ {vars} }}
-{COMMON_CSS}{css}</style>
+:root {{ --code: #{code:06x}; }}
+{PAGE_CSS}</style>
 </head>
 <body{body_class}>
-{sidebar_html}<div class="plume-page">
+{sidebar_html}{pdf_anchors}<div class="plume-page">
 <main>
-{pdf_anchors}{body}
+{body}
 </main>
 </div>
 {sidebar_js}

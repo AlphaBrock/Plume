@@ -1,4 +1,4 @@
-/* 导出的网页：大标题、宽留白、灰面代替边框，只有能点的东西是蓝色 */
+/* 导出的网页和 PDF：大标题、宽留白、灰面代替边框，只有能点的东西是蓝色。PDF 走最后的打印那一段 */
 :root {
   --ink: #1d1d1f;
   --muted: #6e6e73;
@@ -40,6 +40,33 @@
   --caution: #ff6961;
 }
 
+/* 结构 */
+* { box-sizing: border-box; }
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+main { margin: 0 auto; overflow-wrap: break-word; }
+a { text-decoration: none; }
+a:not([href]) { color: inherit; }
+img, video, figure.mermaid svg { max-width: 100%; }
+img:not([height]), figure.mermaid svg { height: auto; }
+video { display: block; background: #000; }
+pre, figure.mermaid, .math-display { overflow-x: auto; }
+figure.mermaid, .math-display { text-align: center; }
+pre .code-lang { user-select: none; }
+table { border-collapse: collapse; }
+th:not([align]), td:not([align]) { text-align: left; }
+:is(ol, ul) ol { list-style-type: lower-alpha; }
+:is(ol, ul) :is(ol, ul) ol { list-style-type: lower-roman; }
+:is(ol, ul) :is(ol, ul) :is(ol, ul) ol { list-style-type: decimal; }
+:is(ol, ul) :is(ol, ul) :is(ol, ul) :is(ol, ul) ol { list-style-type: lower-alpha; }
+:is(ol, ul) :is(ol, ul) :is(ol, ul) :is(ol, ul) :is(ol, ul) ol { list-style-type: lower-roman; }
+li:has(> input[type="checkbox"]) { list-style: none; }
+nav.toc ul { list-style: none; padding-left: 0; }
+nav.toc .toc-h2 { padding-left: 1.2em; }
+nav.toc .toc-h3 { padding-left: 2.4em; }
+nav.toc .toc-h4, nav.toc .toc-h5, nav.toc .toc-h6 { padding-left: 3.6em; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+
+/* 正文 */
 html { scroll-behavior: smooth; }
 body {
   margin: 0;
@@ -72,7 +99,7 @@ li::marker { color: var(--muted); }
 a[href] { color: var(--accent); }
 a[href]:hover { text-decoration: underline; text-underline-offset: 0.2em; }
 mark { padding: 0 0.2em; border-radius: 4px; background: var(--mark); color: inherit; }
-sup, sub { line-height: 0; }
+sup, sub { line-height: 1; }
 hr { margin: 64px 0; border: none; border-top: 1px solid var(--hairline); }
 
 li:has(> input[type="checkbox"]) { margin-left: -1.6em; }
@@ -195,7 +222,7 @@ section.footnotes { margin-top: 88px; padding-top: 24px; border-top: 1px solid v
   .sidebar-mobile-open .plume-sidebar { transform: none; visibility: visible; }
   .sidebar-mobile-open .plume-sidebar-backdrop { display: block; }
 }
-@media (max-width: 640px) {
+@media screen and (max-width: 640px) {
   .plume-page { padding: 72px 20px 88px; }
   h1 { margin-top: 72px; font-size: 32px; }
   h2 { margin-top: 56px; font-size: 26px; }
@@ -228,13 +255,38 @@ section.footnotes { margin-top: 88px; padding-top: 24px; border-top: 1px solid v
     --caution: #c9252d;
   }
   .dark :is(pre, figure.mermaid) { --muted: #a1a1a6; background: #2a2a2c; }
-  body { font-size: 14px; }
   .plume-sidebar, .plume-sidebar-open, .plume-sidebar-backdrop { display: none; }
   .has-sidebar .plume-page, .plume-page { margin: 0; padding: 0; }
-  main > h1:first-child { font-size: 36px; }
-  h1 { margin-top: 48px; font-size: 30px; }
-  h2 { margin-top: 40px; font-size: 23px; }
-  h3 { margin-top: 28px; font-size: 18px; }
-  h4 { font-size: 15px; }
-  hr { margin: 36px 0; }
+  main { max-width: none; }
+
+  /* 纸上字小一些、排得紧一些 */
+  body { font-size: 14px; }
+  main > h1:first-child { margin-bottom: 24px; font-size: 34px; }
+  h1 { margin: 48px 0 16px; font-size: 28px; }
+  h2 { margin: 36px 0 12px; font-size: 21px; }
+  h3 { margin: 26px 0 8px; font-size: 17px; }
+  h4 { margin: 20px 0 6px; font-size: 15px; }
+  h5, h6 { margin: 18px 0 6px; font-size: 14px; }
+  h1 + h2, h2 + h3, h3 + h4 { margin-top: 18px; }
+  p, ul, ol { margin-bottom: 14px; }
+  li, li > :is(ul, ol) { margin: 4px 0; }
+  li > input[type="checkbox"] { width: 15px; height: 15px; }
+  hr { margin: 32px 0; }
+  blockquote, pre, table, figure.mermaid, .math-display, video, nav.toc { margin: 20px 0; }
+  blockquote.alert { margin: 16px 0; }
+  blockquote.alert, pre, nav.toc { padding: 14px 18px; border-radius: 12px; }
+  figure.mermaid { padding: 18px; border-radius: 12px; }
+  blockquote.alert .alert-title { font-size: 12px; }
+  pre code { font-size: 12px; }
+  table { font-size: 13px; }
+  th, td { padding-top: 9px; padding-bottom: 9px; }
+  th { padding-top: 0; font-size: 12px; }
+  section.footnotes { margin-top: 48px; padding-top: 16px; font-size: 12px; }
+
+  /* 分页 */
+  pre { white-space: pre-wrap; word-break: break-word; overflow-x: visible; }
+  pre, blockquote, table, tr, figure.mermaid, .math-display, img { break-inside: avoid; }
+  h1, h2, h3, h4, h5, h6, .alert-title { break-after: avoid; }
+  /* 比一页还高的图缩到一页以内，不然会被切成两截 */
+  img, figure.mermaid svg { max-height: 94vh; object-fit: contain; }
 }
