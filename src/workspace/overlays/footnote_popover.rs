@@ -18,7 +18,7 @@ use gpui_kit::{
     px, rgb, rgba, size,
 };
 use gpui_kit::base::text::editor_host::Caret;
-use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, WindowExt, h_flex, v_flex};
 
 use crate::markdown::richtext::{LeafAddr, RichBlock};
 use crate::ui::motion;
@@ -113,7 +113,8 @@ impl MarkdownWorkspace {
             || self.overlay.block_menu.is_some()
             || self.overlay.emoji_picker.is_some()
             || self.app_menu.is_some()
-            || self.centered_overlay_open();
+            || self.centered_overlay_open()
+            || window.has_active_dialog(cx);
 
         if blocked {
             if self.footnote.pill_hovered {
@@ -261,7 +262,12 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let viewport = self.scroll_handle.bounds();
+        // 对话框打开时收起，不留在它后面
+        let dialog_open = window.has_active_dialog(cx);
         let active_target = self.resolve_footnote_target().filter(|t| {
+            if dialog_open {
+                return false;
+            }
             // 锚点滚出编辑区视口时不显示
             viewport.size.height <= px(1.0)
                 || (t.trigger_bounds.bottom() >= viewport.top()

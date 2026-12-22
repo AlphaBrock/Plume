@@ -9,7 +9,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 use gpui_kit::base::text::editor_host::Caret;
-use gpui_kit::component::{ActiveTheme, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::dialog::{DialogFooter, DialogTitle};
 use gpui_kit::component::input::{Input, InputState};
@@ -250,7 +250,7 @@ impl MarkdownWorkspace {
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(locale.text("table_cols_label")),
                                         )
-                                        .child(Input::new(&cols_input).small()),
+                                        .child(Input::new(&cols_input)),
                                 )
                                 .child(
                                     div()
@@ -270,7 +270,7 @@ impl MarkdownWorkspace {
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(locale.text("table_rows_label")),
                                         )
-                                        .child(Input::new(&rows_input).small()),
+                                        .child(Input::new(&rows_input)),
                                 ),
                         )
                         .child(
