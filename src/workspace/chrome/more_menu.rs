@@ -20,7 +20,7 @@ use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::{MarkdownWorkspace, PageWidthAnim};
 use crate::workspace::chrome::immersive::ImmersiveKind;
-use crate::workspace::ops::scroll::{
+use crate::workspace::ops::zoom::{
     EDITOR_ZOOM_STEP, proportional_col_max_width, zoom_percent,
 };
 use crate::workspace::types::{EditorViewMode, PaletteAction, lucide_icon};

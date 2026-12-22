@@ -3,16 +3,45 @@
 //! - 内存中同步保留 `Arc<RenderImage>` 与原始 PNG / RGBA 像素，既可供 GPUI 零延迟渲染，也可供 `Ctrl+C` 一键复制真图片到系统剪贴板
 //! - 加载中与加载失败均渲染清晰的矢量提示卡片，彻底告别“图片静默消失”
 
+mod css_vars;
+mod decode;
+mod disk;
+mod fetch;
+mod resample;
+mod uri;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::RenderImage;
 use resvg::usvg;
 
-use crate::{platform, storage};
+use crate::platform;
+
+pub(crate) use css_vars::resolve_css_vars;
+
+pub use decode::{
+    bgra_pixmap_to_render_image, decode_base64_str, decode_image_bytes, encode_base64,
+    encode_rgba_to_png, parse_svg, rasterize_path_svg_bytes, rasterize_svg_bytes,
+    rasterize_svg_bytes_for_display, svg_pixmap_to_render_image,
+};
+#[cfg(test)]
+pub use decode::decode_png_with_logical_size;
+pub use fetch::{
+    ImageLookup, cached_image_has_embedded_scene, cached_image_is_full, fit_display_width,
+    get_cached_image,
+    is_image_loading_or_reloading, load_image_full, load_image_original, lookup_image_or_load,
+    read_source_bytes, reload_image, resolve_image_source, seed_cached_image,
+};
+
+use disk::{disk_cache_path, pending_browser_svgs, write_disk_cache};
+pub use disk::{take_browser_svg_upgrades, upgrade_browser_svg};
+pub(super) use disk::{queue_browser_svg_upgrade, read_svg_browser_cache};
+use uri::cache_key_for;
+pub use uri::{is_remote_uri, normalize_uri, percent_decode_utf8, resolve_local_image_path};
 
 const MAX_MEMORY_IMAGES: usize = 64;
 /// 低内存 / 核显设备（≤ 16 GB 或 UMA 核显）更激进的缓存条目与字节上限，压低系统共享显存双份占用。
@@ -29,7 +58,7 @@ fn active_memory_budget() -> (usize, usize) {
     }
     (MAX_MEMORY_IMAGES, MAX_MEMORY_BYTES)
 }
-const MAX_DISK_CACHE_FILES: usize = 200;
+
 /// 仅对极小内联 data: URI（≤ 16KB）在渲染线程同步解码，本地与远程图片全部走后台线程，彻底避免滚动期磁盘/解码阻塞。
 pub(super) const SYNC_DATA_URI_MAX_BYTES: usize = 16 * 1024;
 /// 光栅图解码尺寸上限：阅读列最宽 984px（普通 704px），1600px 宽即可在 HiDPI 下保持清晰，
@@ -780,323 +809,10 @@ pub fn fnv1a_64(parts: &[&[u8]]) -> u64 {
     hash
 }
 
-/// 完整 UTF-8 百分号解码（兼容中文文件名 `%E6%88%AA%E5%9B%BE.png` 与 `%20` 空格）。
-pub fn percent_decode_utf8(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-pub fn normalize_uri(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches('<')
-        .trim_end_matches('>')
-        .trim();
-    if let Some(rest) = trimmed.strip_prefix("//") {
-        format!("https://{rest}")
-    } else {
-        trimmed.to_string()
-    }
-}
-
-pub fn is_remote_uri(uri: &str) -> bool {
-    uri.starts_with("http://") || uri.starts_with("https://")
-}
-
-/// 不分大小写去掉 ASCII 前缀。按字节下标直接切（`s[..7]`）会在中文路径上切到字符中间而 panic
-fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = s.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
-}
-
-/// 拦截 UNC 网络路径（`\\server\share`、`//server/share`，两种斜杠混写也算）、Windows 设备/扩展路径
-/// （`\\?\`、`\\.\`）以及指向远端主机的 `file://<host>/...`，避免渲染 Markdown 图片/音视频时触发零点击 SMB/NTLM 外连。
-/// 只检查文档里写的地址：文档自己就在网络共享上时，拼好的完整路径当然以 `\\` 开头，不能拿来检查。
-fn is_blocked_local_image_ref(clean: &str) -> bool {
-    let trimmed = clean.trim();
-    if trimmed.starts_with(['/', '\\']) && trimmed[1..].starts_with(['/', '\\']) {
-        return true;
-    }
-    if let Some(after) = strip_ascii_prefix(trimmed, "file://") {
-        if let Some(rest) = after.strip_prefix('/') {
-            // `file:///...`：剥离一个 `/` 后若仍是 UNC/设备路径（如 `file://///host/share` 或 `file:///\\host\share`）同样拦截
-            return rest.starts_with('/') || rest.starts_with('\\');
-        }
-        if let Some(rest) = strip_ascii_prefix(after, "localhost/") {
-            return rest.starts_with('/') || rest.starts_with('\\');
-        }
-        // 兼容历史写法 `file://C:/...` 或 `file://C:\...`（盘符紧跟冒号与分隔符）
-        let bytes = after.as_bytes();
-        let is_drive = bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && matches!(bytes[2], b'/' | b'\\');
-        return !is_drive;
-    }
-    false
-}
-
-/// 解析本地图片路径：支持 `file:///C:/...`、`file://C:/...`、UTF-8 `%XX` 编码、绝对路径以及相对当前文档目录的路径。
-pub fn resolve_local_image_path(raw_uri: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
-    let norm = normalize_uri(raw_uri);
-    if norm.is_empty() || is_remote_uri(&norm) || norm.starts_with("data:") {
-        return None;
-    }
-
-    // 先在百分号解码之前剥离 URL 的 `#fragment` 与 `?query`，避免 `C%23/a.png` 解码出 `#` 后被误截断；
-    // 同时对带字面量 `#` 的未编码本地路径保留回退检测。
-    let stripped_raw = norm.split_once('#').map_or(norm.as_str(), |(p, _)| p);
-    let stripped_raw = stripped_raw.split_once('?').map_or(stripped_raw, |(p, _)| p);
-    let primary = percent_decode_utf8(stripped_raw);
-    let fallback = percent_decode_utf8(&norm);
-
-    let try_resolve = |clean: &str| -> Option<PathBuf> {
-        if is_blocked_local_image_ref(clean) {
-            return None;
-        }
-        let stripped_file = strip_ascii_prefix(clean, "file:///")
-            .or_else(|| strip_ascii_prefix(clean, "file://localhost/"))
-            .or_else(|| strip_ascii_prefix(clean, "file://"));
-
-        if let Some(file_part) = stripped_file {
-            if is_blocked_local_image_ref(file_part) {
-                return None;
-            }
-            let candidate = PathBuf::from(file_part);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-            if let Some(win_path) = file_part.strip_prefix('/') {
-                if is_blocked_local_image_ref(win_path) {
-                    return None;
-                }
-                let c2 = PathBuf::from(win_path);
-                if c2.is_file() {
-                    return Some(c2);
-                }
-            }
-            return None;
-        }
-
-        let candidate = PathBuf::from(clean);
-        if candidate.is_absolute() && candidate.is_file() {
-            return Some(candidate);
-        }
-
-        if let Some(dir) = base_dir {
-            let joined = dir.join(clean);
-            if joined.is_file() {
-                return Some(joined);
-            }
-            let native = clean.replace('/', std::path::MAIN_SEPARATOR_STR);
-            let joined_native = dir.join(native);
-            if joined_native.is_file() {
-                return Some(joined_native);
-            }
-        }
-        None
-    };
-
-    try_resolve(&primary).or_else(|| (fallback != primary).then(|| try_resolve(&fallback)).flatten())
-}
-
-/// 纯字符串缓存键：渲染热路径命中时不触发 `Path::is_file()` 系统调用。
-fn cache_key_for(norm_uri: &str, base_dir: Option<&Path>) -> String {
-    if is_remote_uri(norm_uri) || norm_uri.starts_with("data:") {
-        norm_uri.to_string()
-    } else if let Some(dir) = base_dir {
-        format!("rel:{}|{}", dir.to_string_lossy().to_lowercase(), norm_uri)
-    } else {
-        format!("raw:{}", norm_uri.to_lowercase())
-    }
-}
-
-fn disk_cache_dir() -> Option<PathBuf> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = storage::data_dir()?.join("image-cache");
-        let _ = std::fs::create_dir_all(&dir);
-        Some(dir)
-    })
-    .clone()
-}
-
-fn disk_cache_path(url: &str) -> Option<PathBuf> {
-    let hash = fnv1a_64(&[b"img-v1", url.as_bytes()]);
-    Some(disk_cache_dir()?.join(format!("{hash:016x}.bin")))
-}
-
-fn next_cache_tmp_seq() -> u64 {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    SEQ.fetch_add(1, Ordering::Relaxed)
-}
-
-fn write_disk_cache(url: &str, bytes: &[u8]) {
-    let Some(path) = disk_cache_path(url) else {
-        return;
-    };
-    let tmp = path.with_extension(format!("{}.{}.part", std::process::id(), next_cache_tmp_seq()));
-    if std::fs::write(&tmp, bytes).is_ok() {
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    let should_prune = store()
-        .lock()
-        .map(|mut s| !std::mem::replace(&mut s.disk_pruned, true))
-        .unwrap_or(false);
-    if should_prune
-        && let Some(dir) = disk_cache_dir()
-        && let Ok(entries) = std::fs::read_dir(&dir)
-    {
-        let mut files: Vec<_> = entries
-            .flatten()
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-            .collect();
-        if files.len() > MAX_DISK_CACHE_FILES {
-            files.sort();
-            let drop_n = files.len() - MAX_DISK_CACHE_FILES * 3 / 4;
-            for (_, p) in &files[..drop_n] {
-                let _ = std::fs::remove_file(p);
-            }
-        }
-    }
-}
-
-
-fn svg_browser_cache_path(svg_bytes: &[u8]) -> Option<PathBuf> {
-    let hash = fnv1a_64(&[b"svgr-v1", svg_bytes]);
-    Some(disk_cache_dir()?.join(format!("svgr-v1-{hash:016x}.bin")))
-}
-
-pub(super) fn read_svg_browser_cache(svg_bytes: &[u8]) -> Option<CachedImage> {
-    let path = svg_browser_cache_path(svg_bytes)?;
-    let raw = std::fs::read(&path).ok()?;
-    if raw.len() <= 8 {
-        return None;
-    }
-    let lw = f32::from_le_bytes(raw[0..4].try_into().ok()?);
-    let lh = f32::from_le_bytes(raw[4..8].try_into().ok()?);
-    if !(lw.is_finite() && lh.is_finite() && lw > 0.0 && lh > 0.0) {
-        return None;
-    }
-    match decode_png_with_logical_size(&raw[8..], lw, lh) {
-        Ok(mut img) => {
-            img.has_embedded_scene = crate::whiteboard::codec::svg_embed::has_embedded_scene(svg_bytes);
-            Some(img)
-        }
-        Err(_) => {
-            let _ = std::fs::remove_file(&path);
-            None
-        }
-    }
-}
-
-pub(super) fn write_svg_browser_cache(svg_bytes: &[u8], png_bytes: &[u8], logical_w: f32, logical_h: f32) {
-    let Some(path) = svg_browser_cache_path(svg_bytes) else {
-        return;
-    };
-    let mut buf = Vec::with_capacity(8 + png_bytes.len());
-    buf.extend_from_slice(&logical_w.to_le_bytes());
-    buf.extend_from_slice(&logical_h.to_le_bytes());
-    buf.extend_from_slice(png_bytes);
-    let tmp = path.with_extension(format!("{}.{}.part", std::process::id(), next_cache_tmp_seq()));
-    if std::fs::write(&tmp, &buf).is_ok() {
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
-}
-
-/// 待由离屏 WebView2 升级光栅化的复杂 SVG 队列（含缓存键与原始 SVG 字节）。
-fn pending_browser_svgs() -> &'static Mutex<Vec<(String, Vec<u8>)>> {
-    type SvgQueue = Mutex<Vec<(String, Vec<u8>)>>;
-    static Q: OnceLock<SvgQueue> = OnceLock::new();
-    Q.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-pub(super) fn queue_browser_svg_upgrade(cache_key: String, svg_bytes: Vec<u8>) {
-    if let Ok(mut q) = pending_browser_svgs().lock()
-        && !q.iter().any(|(k, _)| k == &cache_key)
-    {
-        q.push((cache_key, svg_bytes));
-    }
-}
-
-pub fn take_browser_svg_upgrades() -> Vec<(String, Vec<u8>)> {
-    match pending_browser_svgs().lock() {
-        Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
-        _ => Vec::new(),
-    }
-}
-
-/// 离屏 WebView2 完成复杂 SVG 高保真渲染后调用：写盘缓存并无缝替换内存中的 `resvg` 初版预览。
-pub fn upgrade_browser_svg(
-    cache_key: &str,
-    svg_bytes: &[u8],
-    png_bytes: &[u8],
-    logical_w: f32,
-    logical_h: f32,
-) -> Result<(), String> {
-    let mut img = decode_png_with_logical_size(png_bytes, logical_w, logical_h)?;
-    img.has_embedded_scene = crate::whiteboard::codec::svg_embed::has_embedded_scene(svg_bytes);
-    write_svg_browser_cache(svg_bytes, png_bytes, logical_w, logical_h);
-    if let Ok(mut s) = store().lock()
-        && s.insert_completed(cache_key.to_string(), CacheEntry::Ready(Arc::new(img)))
-    {
-        notify_ui_refresh();
-    }
-    Ok(())
-}
-
-mod css_vars;
-mod decode;
-mod fetch;
-mod resample;
-
-pub(crate) use css_vars::resolve_css_vars;
-
-pub use decode::{
-    bgra_pixmap_to_render_image, decode_base64_str, decode_image_bytes, decode_png_with_logical_size, encode_base64,
-    encode_rgba_to_png, parse_svg, rasterize_path_svg_bytes, rasterize_svg_bytes,
-    rasterize_svg_bytes_for_display, svg_pixmap_to_render_image,
-};
-pub use fetch::{
-    ImageLookup, cached_image_has_embedded_scene, cached_image_is_full, fit_display_width,
-    get_cached_image,
-    is_image_loading_or_reloading, load_image_full, load_image_original, lookup_image_or_load,
-    read_source_bytes, reload_image, resolve_image_source, seed_cached_image,
-};
-
 #[cfg(test)]
 mod unc_security_tests {
     use super::*;
+    use super::uri::is_blocked_local_image_ref;
 
     #[test]
     fn stuck_downloads_do_not_block_local_images() {

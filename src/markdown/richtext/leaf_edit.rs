@@ -292,7 +292,7 @@ impl RichDoc {
                     // 保留用户显式输入的起始号（如 `5. `），若紧接在已有有序列表下方则并入重排
                     meta.insert(
                         block_id,
-                        super::block_ops::OrderedRunInfo {
+                        super::list_ops::OrderedRunInfo {
                             start: *number,
                             all_ones: false,
                         },

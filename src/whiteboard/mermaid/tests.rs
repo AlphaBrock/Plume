@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::whiteboard::codec::file;
-use crate::whiteboard::core::layout::tests::measure;
+use crate::whiteboard::core::layout::{self, tests::measure};
+use crate::whiteboard::core::model::{Bind, Color, FillStyle, Rect, StrokeStyle, Vec2};
+use crate::whiteboard::core::route;
 use crate::whiteboard::interaction::editor::{Button, Editor, Modifiers};
 use crate::whiteboard::render;
 

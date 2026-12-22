@@ -1,6 +1,6 @@
 //! 编辑器等比缩放倍率、触控板捏合累积量与右上角缩放浮条状态。
 
-use crate::workspace::ops::scroll::{
+use crate::workspace::ops::zoom::{
     EDITOR_ZOOM_DEFAULT, EDITOR_ZOOM_MAX, EDITOR_ZOOM_MIN, clamp_zoom, extract_zoom_steps,
 };
 

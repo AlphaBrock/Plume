@@ -1,4 +1,4 @@
-//! 工作区状态协调、恢复持久化、瞬态浮层关闭、剪贴板轻提示与文档派生缓存。
+//! 工作区状态协调、瞬态浮层关闭、剪贴板轻提示与文档派生缓存。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,15 +12,13 @@ use gpui_kit::prelude::*;
 
 use crate::markdown::richtext::{RichBlock, RichDoc};
 use crate::{Shell, platform};
-use crate::storage::{self, RecoveryData, home};
+use crate::storage::{self, home};
 use crate::storage::sidebar::{self, scan_tree_nodes, tree_nodes_to_items};
 use crate::ui::i18n::Locale;
 use crate::ui::{motion, theme};
-use crate::workspace::{FootnoteRefIndex, MarkdownWorkspace, content_hash, editor_view, tabs};
-use crate::workspace::substates::{ParkedSourceView, memo};
-use crate::workspace::types::{
-    DocBlockIndex, EditorViewMode, SettingsPage, SidebarTab,
-};
+use crate::workspace::{FootnoteRefIndex, MarkdownWorkspace, editor_view, tabs};
+use crate::workspace::substates::memo;
+use crate::workspace::types::{DocBlockIndex, SettingsPage, SidebarTab};
 
 impl MarkdownWorkspace {
     /// 系统切换深浅色时：跟随系统外观更新深浅主题，并推迟重设 MicaAlt 的 DWM 深浅框架。
@@ -68,179 +66,6 @@ impl MarkdownWorkspace {
             let text = locale.text(key).to_string();
             input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
         }
-    }
-
-    /// 当前文档的路径（恢复数据按它区分），未命名为 `None`。
-    pub(super) fn doc_path_key(&self) -> Option<String> {
-        self.doc
-            .file_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-    }
-
-    /// 当前文档的恢复存储键：已保存文档用文件路径，未命名文档用当前标签独立槽位 ID。
-    pub(super) fn doc_recovery_key(&self) -> Option<String> {
-        self.doc_path_key().or_else(|| {
-            self.tabs
-                .get(self.active_tab)
-                .and_then(|t| t.untitled_recovery_id.clone())
-        })
-    }
-
-    pub(super) fn recovery_data(&self, cx: &App) -> RecoveryData {
-        self.recovery_data_with(self.current_markdown(cx))
-    }
-
-    /// 当前标签的恢复数据，正文用给出的这份
-    pub(super) fn recovery_data_with(&self, content: String) -> RecoveryData {
-        let file_path = self.doc_path_key();
-        let untitled_id = if file_path.is_none() {
-            self.tabs
-                .get(self.active_tab)
-                .and_then(|t| t.untitled_recovery_id.clone())
-        } else {
-            None
-        };
-        RecoveryData {
-            file_path,
-            untitled_id,
-            content,
-            saved_at: platform::now_string(),
-            bom: self.doc.file_format.bom,
-            crlf: self.doc.file_format.crlf,
-            encoding: self.doc.file_format.encoding,
-        }
-    }
-
-    /// 每 2 秒一次：当前标签、正在画的白板、后台标签里没保存的修改都写进恢复数据
-    pub(super) fn autosave_recovery(&mut self, cx: &mut Context<Self>) {
-        if !self.autosave_whiteboard(cx) {
-            self.autosave_active_doc(cx);
-        }
-        self.autosave_background_tabs(cx);
-    }
-
-    /// 后台标签也会有没落盘的修改：全局替换、AI 编辑，或刚改完不到 2 秒就切走了。
-    /// 序列化在界面线程上做，一次最多占用几毫秒，剩下的留到下个周期
-    fn autosave_background_tabs(&mut self, cx: &mut Context<Self>) {
-        const BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
-        let started = std::time::Instant::now();
-        for ix in 0..self.tabs.len() {
-            if ix == self.active_tab || !self.tabs[ix].needs_recovery_write() {
-                continue;
-            }
-            let data = self.stashed_recovery_data(ix);
-            let hash = content_hash(&data.content);
-            let tab = &mut self.tabs[ix];
-            tab.recovery_rev = Some(tab.doc.revision);
-            if tab.recovery_hash != Some(hash) {
-                tab.recovery_hash = Some(hash);
-                let tab_id = tab.id;
-                let epoch = storage::reserve_recovery_write(data.storage_key());
-                cx.spawn(async move |this, cx| {
-                    let saved = cx
-                        .background_spawn(async move { storage::save_recovery_reserved(&data, epoch) })
-                        .await;
-                    if saved.is_err() {
-                        let _ = this.update(cx, |this, _| {
-                            if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
-                                && tab.recovery_hash == Some(hash)
-                            {
-                                tab.forget_recovery();
-                            }
-                        });
-                    }
-                })
-                .detach();
-            }
-            if started.elapsed() > BUDGET {
-                break;
-            }
-        }
-    }
-
-    fn autosave_active_doc(&mut self, cx: &mut Context<Self>) {
-        if !self.doc.dirty {
-            return;
-        }
-        // 正文在文档里（WYSIWYG，或源码编辑器已清空）且未变化时直接 O(1) 跳过，避免每 2 秒全量序列化文档
-        let in_doc = !self.source_editor_live();
-        if !in_doc {
-            self.autosave_source_text(cx);
-            return;
-        }
-        if self.last_recovery_rev == Some(self.doc.revision) {
-            return;
-        }
-        let rev = Some(self.doc.revision);
-        let data = self.recovery_data(cx);
-        let hash = content_hash(&data.content);
-        if self.last_recovery_hash == Some(hash) {
-            self.last_recovery_rev = rev;
-            return;
-        }
-        self.last_recovery_hash = Some(hash);
-        self.last_recovery_rev = rev;
-        // 写盘放到后台线程，避免大文档 JSON 序列化与原子替换阻塞 UI 线程。
-        // 先领取代数：写盘前这份恢复数据若已被保存/放弃删掉，或有更新的写入，这次就不落盘
-        let epoch = storage::reserve_recovery_write(data.storage_key());
-        cx.spawn(async move |this, cx| {
-            let saved = cx
-                .background_spawn(async move { storage::save_recovery_reserved(&data, epoch) })
-                .await;
-            if saved.is_err() {
-                // 写盘失败：清掉记下的哈希，下个周期即使内容没变也会重试
-                let _ = this.update(cx, |this, _| {
-                    if this.last_recovery_hash == Some(hash) {
-                        this.last_recovery_hash = None;
-                        this.last_recovery_rev = None;
-                    }
-                });
-            }
-        })
-        .detach();
-    }
-
-    /// 源码编辑器里的正文。整篇拼成字符串、算哈希都在后台做，界面线程只复制一份共享的文本结构；
-    /// 编辑器上次之后没有任何动静就什么都不做。
-    fn autosave_source_text(&mut self, cx: &mut Context<Self>) {
-        let known = self.last_recovery_hash;
-        // 上一次还没写完就等下个周期，免得先后顺序乱了
-        if self.source_autosaving || (known.is_some() && !self.source_touched) {
-            return;
-        }
-        self.source_touched = false;
-        self.source_autosaving = true;
-        let text = self.source_editor.read(cx).text().clone();
-        let mut data = self.recovery_data_with(String::new());
-        let epoch = storage::reserve_recovery_write(data.storage_key());
-        let tab_id = self.active_tab_id();
-        cx.spawn(async move |this, cx| {
-            let saved = cx
-                .background_spawn(async move {
-                    data.content = text.to_string();
-                    let hash = content_hash(&data.content);
-                    let current = known == Some(hash) || storage::save_recovery_reserved(&data, epoch).unwrap_or(false);
-                    current.then_some(hash)
-                })
-                .await;
-            let _ = this.update(cx, |this, _| {
-                this.source_autosaving = false;
-                // 期间保存过、放弃过或者换了标签，记下的哈希已经不是这篇的了
-                if this.last_recovery_hash == known && this.active_tab_id() == tab_id && this.source_editor_live() && this.doc.dirty {
-                    this.last_recovery_hash = saved;
-                    this.last_recovery_rev = None;
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// 丢弃当前文档的恢复数据（保存成功、选择不保存、换文档时）。
-    pub(super) fn discard_recovery(&mut self) {
-        storage::clear_recovery_for(self.doc_recovery_key().as_deref());
-        self.last_recovery_hash = None;
-        self.last_recovery_rev = None;
     }
 
     pub(super) fn base_font_size(&self) -> f32 {
@@ -333,64 +158,6 @@ impl MarkdownWorkspace {
         cx.defer_in(window, |_, window, _| window.refresh());
     }
 
-    /// 编程式更新输入框值时临时屏蔽 `InputEvent::Change` 反向写回（支持嵌套调用，杜绝早退漏复位）。
-    pub(super) fn with_sync_suppressed<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        let prev = self.suppress_sync;
-        self.suppress_sync = true;
-        let out = f(self);
-        self.suppress_sync = prev;
-        out
-    }
-
-    /// 将指定 Markdown 文本同步到源码编辑器：若 `(tab_id, doc.revision)` 已同步且未经编辑，
-    /// 直接跳过 `set_value`（避免重建 Rope、重置高亮器与软换行排版），实现毫秒级切换。
-    pub(super) fn sync_source_editor_with_markdown(
-        &mut self,
-        md: String,
-        focus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = self.doc_cache_key();
-        if self.source.synced_key == Some(key) && !self.source.edited_since_sync {
-            if focus {
-                self.source_editor.update(cx, |s, cx| s.focus(window, cx));
-            }
-            return;
-        }
-        self.source.prev_len.set(md.len());
-        let parked = self.source.note_loaded(key);
-        self.with_sync_suppressed(|this| {
-            this.source_editor.update(cx, |s, cx| {
-                s.set_value(md, window, cx);
-                // 主页上清空过：光标、选区和滚动放回原处（文档变短了由编辑器自己夹到末尾）
-                if let Some(view) = parked {
-                    s.set_selections(view.selections, cx);
-                    s.set_scroll_y_f64(view.scroll_y, cx);
-                }
-                if focus {
-                    s.focus(window, cx);
-                }
-            });
-        });
-    }
-
-    /// 源码编辑器里现在是不是当前文档的正文。所见即所得下，或主页久置后被清空时都不是，正文以 `doc` 为准。
-    /// 要读源码正文的地方看它（或直接用 `current_markdown`），不能只看 `mode`
-    pub(super) fn source_editor_live(&self) -> bool {
-        self.mode != EditorViewMode::Wysiwyg && self.source.parked.is_none()
-    }
-
-    /// 源码编辑器在主页上被清空过就从文档重新载入，光标和滚动放回原处；没清空过是 O(1) 空操作。
-    /// 要显示源码编辑器、或往里面写东西之前调用
-    pub(super) fn ensure_source_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == EditorViewMode::Wysiwyg || self.source.parked.is_none() {
-            return;
-        }
-        self.load_source_editor_from_doc(false, window, cx);
-        self.refresh_search(cx);
-    }
-
     /// 从主页回到编辑区。凡是把 `show_home` 改回 `false`、接着显示或操作当前文档的地方都走这里，
     /// 免得漏掉重新载入源码编辑器（换文档的路径由 `after_doc_swapped` 同步）
     pub(super) fn show_editor_area(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -400,69 +167,6 @@ impl MarkdownWorkspace {
             cx.notify();
         }
         self.ensure_source_loaded(window, cx);
-    }
-
-    /// 将当前文档内容同步到源码编辑器（不触发反向脏标记）。
-    pub(super) fn sync_source_editor_from_doc(
-        &mut self,
-        focus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // 停在主页且编辑器已清空（磁盘重载、白板写回等）：正文已在文档里，等离开主页再载入
-        if self.show_home && self.source.parked.is_some() {
-            return;
-        }
-        self.load_source_editor_from_doc(focus, window, cx);
-    }
-
-    fn load_source_editor_from_doc(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let key = self.doc_cache_key();
-        if self.source.synced_key == Some(key) && !self.source.edited_since_sync {
-            if focus {
-                self.source_editor.update(cx, |s, cx| s.focus(window, cx));
-            }
-            return;
-        }
-        let sync = self
-            .doc
-            .emit_with_source_sync(crate::markdown::richtext::LeafAddr::Block(0), 0, None);
-        self.source.heading_lines = sync.heading_lines;
-        self.sync_source_editor_with_markdown(sync.markdown, focus, window, cx);
-    }
-
-    /// 处于 WYSIWYG 模式或主页时，清空 `source_editor` 里滞留的旧文档 Rope/高亮缓冲，
-    /// 消除“切过源码模式后关闭大文档永久常驻数 MB”的内存残留。
-    ///
-    /// 源码模式停在主页时，先把还没解析进文档的编辑同步回 `doc`，再记为已清空（`source.parked`）；
-    /// 离开主页时由 `show_editor_area` 重新载入。
-    pub(in crate::workspace) fn clear_unused_source_editor(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.show_home && self.mode != EditorViewMode::Wysiwyg {
-            return;
-        }
-        if self.source_editor.read(cx).text().len() == 0 && self.source.synced_key.is_none() {
-            return;
-        }
-        if self.source_editor_live() {
-            self.sync_source_into_doc(cx);
-            let view = {
-                let ed = self.source_editor.read(cx);
-                ParkedSourceView { selections: ed.selections(), scroll_y: ed.scroll_y_f64() }
-            };
-            self.source.park(view);
-        } else {
-            self.source.note_cleared();
-        }
-        self.with_sync_suppressed(|this| {
-            this.source_editor.update(cx, |s, cx| {
-                s.set_value(String::new(), window, cx);
-            });
-        });
-        self.source.clear_beacon(cx);
     }
 
     /// 写入剪贴板并弹出统一的「已复制」轻提示。

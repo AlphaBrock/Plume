@@ -9,7 +9,7 @@ use crate::markdown::richtext::{InlineFormat, LeafAddr, RichBlock, RichDoc};
 use crate::storage;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::chrome::immersive::ImmersiveKind;
-use crate::workspace::ops::scroll::EDITOR_ZOOM_STEP;
+use crate::workspace::ops::zoom::EDITOR_ZOOM_STEP;
 use crate::workspace::types::{
     EditorViewMode, SLASH_GRID_COLS, SLASH_GRID_INDICES, SLASH_SPECS, SettingsPage,
 };

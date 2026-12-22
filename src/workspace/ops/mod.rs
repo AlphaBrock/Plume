@@ -2,6 +2,7 @@
 
 pub(in crate::workspace) mod agent_ops;
 pub(in crate::workspace) mod block_drag;
+mod export_ops;
 pub(in crate::workspace) mod file_ops;
 pub(in crate::workspace) mod global_search_ops;
 pub(in crate::workspace) mod home_ops;
@@ -11,3 +12,4 @@ pub(in crate::workspace) mod table_drag;
 pub(in crate::workspace) mod table_ui;
 pub(in crate::workspace) mod tree_ops;
 pub(in crate::workspace) mod whiteboard_ops;
+pub(in crate::workspace) mod zoom;
