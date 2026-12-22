@@ -542,7 +542,7 @@ impl MarkdownWorkspace {
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         let key = ev.keystroke.key.as_str();
                         let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
-                        if key == "escape" || (ctrl && key == "p") {
+                        if key == "escape" || (ctrl && !ev.keystroke.modifiers.alt && key == "p") {
                             this.close_command_palette(true, window, cx);
                         }
                         cx.stop_propagation();

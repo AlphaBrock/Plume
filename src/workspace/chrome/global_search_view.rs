@@ -140,7 +140,7 @@ impl MarkdownWorkspace {
                     let in_replace = this.global_replace_input.read(cx).focus_handle(cx).is_focused(window);
                     match ks.key.as_str() {
                         "escape" => this.close_global_search(true, window, cx),
-                        "f" if ctrl && ks.modifiers.shift => this.close_global_search(true, window, cx),
+                        "f" if ctrl && ks.modifiers.shift && !ks.modifiers.alt => this.close_global_search(true, window, cx),
                         "down" => this.move_global_selection(1, cx),
                         "up" => this.move_global_selection(-1, cx),
                         "pagedown" => this.move_global_selection(8, cx),

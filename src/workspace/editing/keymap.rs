@@ -90,7 +90,7 @@ impl MarkdownWorkspace {
         let alt = event.keystroke.modifiers.alt;
 
         if self.overlay.command_palette.is_some() {
-            if key == "escape" || (ctrl && key == "p") {
+            if key == "escape" || (ctrl && !alt && key == "p") {
                 self.close_command_palette(true, window, cx);
                 cx.stop_propagation();
             }
@@ -695,6 +695,11 @@ impl MarkdownWorkspace {
         }
 
         if self.mode != EditorViewMode::Wysiwyg || !self.focus_handle.is_focused(window) {
+            return;
+        }
+
+        // AltGr 打字（波兰语 ą、ż、ć 等）在 Windows 上报成 Ctrl+Alt：是在输入字符，不能当成全选、撤销、复制
+        if ctrl && alt && event.prefer_character_input {
             return;
         }
 
