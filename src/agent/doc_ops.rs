@@ -263,6 +263,14 @@ pub(crate) fn block_edits_to_splices(layout: &Layout<'_>, norm: &str, edits: &[B
         return Err(ToolError::invalid("`edits` must contain at least one edit"));
     }
     let n = layout.spans.len();
+    // 从哪一块起到文末全部删掉：这一段前面的空行也要一起去掉，由其中第一块负责
+    let mut deleted = vec![false; n];
+    for edit in edits {
+        if let BlockEdit::Delete { r } = edit {
+            deleted[layout.resolve_ref(norm, r)?] = true;
+        }
+    }
+    let tail = deleted.iter().rposition(|d| !d).map_or(0, |last_kept| last_kept + 1);
     // (拼接, 原顺序)：同一位置的多处插入按给出的顺序排
     let mut out: Vec<(Splice, usize)> = Vec::with_capacity(edits.len());
     for (seq, edit) in edits.iter().enumerate() {
@@ -291,14 +299,9 @@ pub(crate) fn block_edits_to_splices(layout: &Layout<'_>, norm: &str, edits: &[B
             }
             BlockEdit::Delete { r } => {
                 let i = layout.resolve_ref(norm, r)?;
-                let range = if i + 1 < n {
-                    layout.spans[i].start..layout.spans[i + 1].start
-                } else if i > 0 {
-                    layout.spans[i - 1].end..layout.spans[i].end
-                } else {
-                    layout.spans[i].clone()
-                };
-                Splice { range, text: String::new() }
+                let start = if i == tail && i > 0 { layout.spans[i - 1].end } else { layout.spans[i].start };
+                let end = if i + 1 < n { layout.spans[i + 1].start } else { layout.spans[i].end };
+                Splice { range: start..end, text: String::new() }
             }
         };
         out.push((splice, seq));

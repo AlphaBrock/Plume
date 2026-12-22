@@ -250,3 +250,20 @@ fn rebuild_keeps_ids_of_untouched_blocks() {
     let summary = change_summary_with(&doc, &rebuilt, &pairs);
     assert_eq!(summary["changed_count"], 2);
 }
+
+    #[test]
+    fn deleting_a_run_of_blocks_at_the_end_works() {
+        let doc = RichDoc::from_markdown("# A\n\none\n\ntwo\n\nthree\n", None);
+        let (layout, norm) = Layout::from_doc_ref(&doc);
+        let del = |i: usize| BlockEdit::Delete { r: block_ref(i, &doc.blocks[i]) };
+        let run = |edits: &[BlockEdit]| {
+            let splices = block_edits_to_splices(&layout, &norm, edits).unwrap();
+            Source::from_text(norm.clone()).apply(&splices).1
+        };
+        assert_eq!(run(&[del(2), del(3)]), "# A\n\none\n");
+        assert_eq!(run(&[del(3), del(1), del(2)]), "# A\n");
+        assert_eq!(run(&[del(1), del(3)]), "# A\n\ntwo\n");
+        assert_eq!(run(&[del(0), del(1), del(2), del(3)]).trim(), "");
+        let keep = BlockEdit::Replace { r: block_ref(1, &doc.blocks[1]), markdown: "ONE".into() };
+        assert_eq!(run(&[keep, del(2), del(3)]), "# A\n\nONE\n");
+    }
