@@ -203,6 +203,15 @@ impl HomeLayout {
             .collect()
     }
 
+    /// 键盘打开第 `item` 项的右键菜单时，菜单左上角在内容里的位置：标题左边、标题下面，不挡住标题
+    pub(in crate::workspace) fn menu_anchor(&self, item: usize, width: f32) -> Option<(f32, f32)> {
+        let slot = self.slots(width).get(item).copied()?;
+        Some(match slot.kind {
+            RowKind::Cards { .. } => (slot.x + 16.0, slot.y + 40.0),
+            _ => (slot.x + 42.0, slot.y + slot.h - 4.0),
+        })
+    }
+
     /// 第 `item` 项所在的行的上边和下边
     pub(in crate::workspace) fn span_of(&self, item: usize) -> Option<(f32, f32)> {
         self.rows.iter().find(|r| r.items.contains(&item)).map(|r| (r.y, r.y + r.h))
@@ -316,6 +325,19 @@ mod tests {
             assert_eq!(slots.len(), 11);
             assert!(slots.iter().all(|s| s.x >= 0.0 && s.x + s.w <= 1064.01 && s.y + s.h <= l.height));
             assert!(slots.windows(2).all(|p| p[1].y > p[0].y || p[1].x >= p[0].x + p[0].w));
+        }
+    }
+
+    #[test]
+    fn a_keyboard_menu_opens_inside_the_item_it_is_for() {
+        for grid in [false, true] {
+            let layout = layout(HomePage::Library, grid, 900.0, 2, 9);
+            for (ix, slot) in layout.slots(900.0).into_iter().enumerate() {
+                let (x, y) = layout.menu_anchor(ix, 900.0).unwrap();
+                assert!(x > slot.x && x < slot.x + slot.w, "item {ix}");
+                assert!(y > slot.y && y < slot.y + slot.h, "item {ix}");
+            }
+            assert_eq!(layout.menu_anchor(11, 900.0), None);
         }
     }
 

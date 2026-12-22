@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
@@ -19,7 +19,7 @@ use gpui_kit::prelude::*;
 
 use super::layout::{self, CARD_GAP, CARD_H, CONTINUE_H, HomeLayout, HomePage, HomeRow, RowKind};
 use crate::storage;
-use crate::storage::home::{self, HomeDocItem, HomeFolderItem, HomeSort};
+use crate::storage::home::{self, HomeDocItem, HomeFolderItem, HomeSort, PreviewLine};
 use crate::storage::sidebar;
 use crate::ui::i18n::Locale;
 use crate::ui::motion;
@@ -80,6 +80,21 @@ pub(super) fn table_edges(layout: &HomeLayout, y: f32, h: f32) -> TableEdges {
     }
 }
 
+/// 摘要里的一行，任务项前面画出勾没勾
+fn preview_line(text: String, task: Option<bool>, color: Hsla) -> Div {
+    h_flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(5.))
+        .text_size(px(12.))
+        .text_color(color)
+        .when_some(task, |d, done| {
+            let icon = if done { "icons/square-check.svg" } else { "icons/square.svg" };
+            d.child(Icon::default().path(icon).size(px(12.)).flex_shrink_0().text_color(color))
+        })
+        .child(div().flex_1().min_w_0().truncate().child(text))
+}
+
 /// 卡片多高、摘要几行；变形途中标题还要挪到列表行里标题的位置
 #[derive(Clone, Copy)]
 pub(super) struct CardShape {
@@ -119,7 +134,13 @@ impl MarkdownWorkspace {
             .items_center()
             .justify_between()
             .gap(px(16.))
-            .child(div().flex_1().min_w_0().child(self.render_home_title(locale, items.page, cx)))
+            .child(
+                // 键盘打开当前文件夹的菜单时挂在标题下面
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.menu_trigger(menu_key("home-dir", 0), self.render_home_title(locale, items.page, cx))),
+            )
             .child(div().w(px(260.)).flex_shrink_0().child(search));
         // 篇数和只管下面这份列表的选项
         let options_row = h_flex()
@@ -615,15 +636,9 @@ impl MarkdownWorkspace {
                                 .when(style.hide_title, |d| d.invisible())
                                 .child(item.title.clone()),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(pal.text_dimmed)
-                                .child(style.snippet(item)),
-                        ),
+                        .children(style.snippet(item).map(|line| {
+                            preview_line(line.text.clone(), line.task, pal.text_dimmed).flex_1()
+                        })),
                 )
                 .child(self.home_pin_button(style, &item.path, cx)),
         )
@@ -676,16 +691,14 @@ impl MarkdownWorkspace {
         };
         let time = self.home_doc_time(style, item);
         let selected = self.home.selected.as_deref() == Some(item.path.as_path());
-        let line = |text: String, color| {
-            // 卡片变形途中很矮：放不下的行整行裁掉，不压扁
-            div().flex_shrink_0().truncate().text_size(px(12.)).line_height(px(19.)).text_color(color).child(text)
-        };
+        // 卡片变形途中很矮：放不下的行整行裁掉，不压扁
+        let line = |text, task, color| preview_line(text, task, color).flex_shrink_0().line_height(px(19.));
         let mut preview = v_flex().min_h_0().gap(px(3.)).overflow_hidden();
         if item.preview_lines.is_empty() {
-            preview = preview.child(line(locale.text("home_empty_preview").to_string(), pal.text_dimmed));
+            preview = preview.child(line(locale.text("home_empty_preview").to_string(), None, pal.text_dimmed));
         } else {
-            for text in item.preview_lines.iter().take(shape.lines) {
-                preview = preview.child(line(text.clone(), pal.text_muted));
+            for PreviewLine { text, task } in item.preview_lines.iter().take(shape.lines) {
+                preview = preview.child(line(text.clone(), *task, pal.text_muted));
             }
         }
         let badge = |icon: &'static str, color| {
@@ -936,10 +949,10 @@ impl RowStyle<'_> {
     }
 
     /// 标题后面的一句摘要；搜索时优先给出命中的那一行
-    fn snippet(self, item: &HomeDocItem) -> String {
+    fn snippet(self, item: &HomeDocItem) -> Option<&PreviewLine> {
         let hit = (!self.query.is_empty())
-            .then(|| item.preview_lines.iter().find(|l| l.to_lowercase().contains(self.query)))
+            .then(|| item.preview_lines.iter().find(|l| l.text.to_lowercase().contains(self.query)))
             .flatten();
-        hit.or(item.preview_lines.first()).cloned().unwrap_or_default()
+        hit.or(item.preview_lines.first())
     }
 }

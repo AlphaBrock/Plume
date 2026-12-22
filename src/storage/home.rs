@@ -42,7 +42,7 @@ pub struct HomeDocItem {
     pub path: PathBuf,
     pub file_name: String,
     pub title: String,
-    pub preview_lines: Vec<String>,
+    pub preview_lines: Vec<PreviewLine>,
     pub has_code: bool,
     pub has_table: bool,
     pub has_image: bool,
@@ -275,6 +275,28 @@ fn strip_inline_syntax(line: &str) -> String {
     out.trim().to_string()
 }
 
+/// 摘要里的一行
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewLine {
+    pub text: String,
+    /// 任务项：是否完成；不是任务项时为 `None`
+    pub task: Option<bool>,
+}
+
+/// 任务项：是否完成，和后面的文字。`- [ ] 甲`、`* [x] 乙`、`1. [X] 丙` 都算
+fn task_item(line: &str) -> Option<(bool, &str)> {
+    let rest = match line.strip_prefix(['-', '*', '+']) {
+        Some(rest) => rest,
+        None => line.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix(['.', ')'])?,
+    };
+    let rest = rest.strip_prefix(' ')?.trim_start();
+    let (done, text) = match rest.strip_prefix("[ ]") {
+        Some(text) => (false, text),
+        None => (true, rest.strip_prefix("[x]").or_else(|| rest.strip_prefix("[X]"))?),
+    };
+    (text.is_empty() || text.starts_with(' ')).then(|| (done, text.trim()))
+}
+
 /// 表格的一行写成「甲 · 乙」，不把竖线原样放进摘要
 fn table_row_text(row: &str) -> String {
     let row = row.replace("\\|", "\u{0}");
@@ -285,7 +307,7 @@ fn table_row_text(row: &str) -> String {
         .join(" · ")
 }
 
-fn extract_summary(text: &str, fallback_title: &str) -> (String, Vec<String>, bool, bool, bool) {
+fn extract_summary(text: &str, fallback_title: &str) -> (String, Vec<PreviewLine>, bool, bool, bool) {
     let mut title: Option<String> = None;
     let mut preview = Vec::new();
     let mut has_code = false;
@@ -343,15 +365,11 @@ fn extract_summary(text: &str, fallback_title: &str) -> (String, Vec<String>, bo
             }
         }
         if preview.len() < MAX_SNIPPET_LINES {
-            let cleaned_prefix = t
-                .trim_start_matches('#')
-                .trim_start_matches('>')
-                .trim_start_matches("- [ ] ")
-                .trim_start_matches("- [x] ")
-                .trim_start_matches("- [X] ")
-                .trim_start_matches("- ")
-                .trim_start_matches("* ")
-                .trim();
+            let body = t.trim_start_matches('#').trim_start_matches('>').trim_start();
+            let (task, cleaned_prefix) = match task_item(body) {
+                Some((done, text)) => (Some(done), text),
+                None => (None, body.trim_start_matches("- ").trim_start_matches("* ").trim()),
+            };
             if cleaned_prefix.starts_with("[!") && cleaned_prefix.ends_with(']') {
                 continue;
             }
@@ -362,8 +380,7 @@ fn extract_summary(text: &str, fallback_title: &str) -> (String, Vec<String>, bo
                 strip_inline_syntax(cleaned_prefix)
             };
             if !plain.is_empty() && !plain.starts_with("![") && !plain.starts_with("<img") {
-                let truncated: String = plain.chars().take(120).collect();
-                preview.push(truncated);
+                preview.push(PreviewLine { text: plain.chars().take(120).collect(), task });
             }
         }
     }
@@ -449,7 +466,7 @@ pub fn scan_home_with_root(
 pub fn match_rank(doc: &HomeDocItem, query: &str) -> Option<u8> {
     if doc.title.to_lowercase().contains(query) || doc.file_name.to_lowercase().contains(query) {
         Some(0)
-    } else if doc.preview_lines.iter().any(|line| line.to_lowercase().contains(query)) {
+    } else if doc.preview_lines.iter().any(|line| line.text.to_lowercase().contains(query)) {
         Some(1)
     } else {
         None
@@ -545,9 +562,32 @@ mod tests {
         assert!(has_code);
         assert!(has_table);
         assert!(!has_image);
-        assert!(preview.iter().any(|l| l.contains("这是 正文 和 链接")));
-        assert!(preview.iter().any(|l| l == "A · B"), "{preview:?}");
-        assert!(preview.iter().all(|l| !l.contains('|')), "{preview:?}");
+        assert!(preview.iter().any(|l| l.text.contains("这是 正文 和 链接")));
+        assert!(preview.iter().any(|l| l.text == "A · B"), "{preview:?}");
+        assert!(preview.iter().all(|l| !l.text.contains('|')), "{preview:?}");
+    }
+
+    #[test]
+    fn tasks_in_summaries_show_whether_they_are_done() {
+        let md = "# 清单\n\n- [ ] 写**初稿**\n- [x] 定题目\n* [X] 找资料\n1. [ ] 校对\n> - [x] 引用里的\n- 普通一项\n";
+        let (_, preview, ..) = extract_summary(md, "fallback");
+        let shown: Vec<_> = preview.iter().map(|l| (l.text.as_str(), l.task)).collect();
+        assert_eq!(
+            shown,
+            [
+                ("写初稿", Some(false)),
+                ("定题目", Some(true)),
+                ("找资料", Some(true)),
+                ("校对", Some(false)),
+                ("引用里的", Some(true)),
+                ("普通一项", None),
+            ]
+        );
+
+        // 空任务不占一行；不是任务的方括号照原样
+        let (_, preview, ..) = extract_summary("- [ ]\n- [x](https://e.com)\n2024. 年\n", "fallback");
+        let shown: Vec<_> = preview.iter().map(|l| (l.text.as_str(), l.task)).collect();
+        assert_eq!(shown, [("x", None), ("2024. 年", None)]);
     }
 
     #[test]

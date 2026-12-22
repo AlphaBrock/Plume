@@ -60,6 +60,7 @@
   "sc_markdown_intro": "在行首或文中直接输入 Markdown 标记即可自动排版，例如输入 # 加空格生成一级标题。",
   "sc_toggle_home": "切换主页 / 返回编辑",
   "sc_home_select": "主页：选择 / 打开文档或文件夹",
+  "sc_home_menu": "主页：打开选中项或当前文件夹的右键菜单",
   "sc_home_up": "主页：返回上级文件夹",
   "sc_scratch_board": "打开白板草稿",
   "sc_toggle_sidebar": "显示或隐藏侧边栏",

@@ -5,13 +5,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gpui_kit::{App, AppContext, Context, KeyDownEvent, Window, point, px};
+use gpui_kit::{Anchor, App, AppContext, Context, KeyDownEvent, Window, point, px};
 
 use crate::search;
 use crate::storage::home::{self, HomeDocItem, HomeFolderItem, HomeSort};
 use crate::storage::{self, sidebar};
 use crate::ui::theme;
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::chrome::menu::menu_key;
 use crate::workspace::home_view::layout::{self, HomeLayout, HomeLayoutInput, HomePage, HomeStep};
 use crate::workspace::home_view::morph::{ViewMorph, anchored_scroll};
 use crate::workspace::types::HomeTab;
@@ -297,7 +298,14 @@ impl MarkdownWorkspace {
     /// 主页的方向键、回车、退格和 Esc。返回是否处理了；正在搜索框里改字时，左右和退格留给搜索框
     pub(in crate::workspace) fn handle_home_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let m = &ev.keystroke.modifiers;
-        if !self.show_home || self.home.settings_open || m.control || m.platform || m.alt || m.shift {
+        if !self.show_home || self.home.settings_open || m.control || m.platform || m.alt {
+            return false;
+        }
+        // 右键菜单键；很多笔记本没有这个键，Windows 里 Shift+F10 和它一样
+        if matches!((ev.keystroke.key.as_str(), m.shift), ("menu", false) | ("f10", true)) {
+            return self.open_home_menu(window, cx);
+        }
+        if m.shift {
             return false;
         }
         let editing_text = !self.home_search_input.read(cx).value().is_empty()
@@ -374,6 +382,52 @@ impl MarkdownWorkspace {
         } else {
             self.open_file_from_path(path, window, cx);
         }
+        true
+    }
+
+    /// 键盘打开右键菜单：选中了就是那一项的；文件库里没有选中时是当前文件夹的，在根目录就是工作区的
+    fn open_home_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let items = self.home_items(window, cx);
+        let page = items.page;
+        let selected = self.home.selected.as_deref().and_then(|p| items.index_of(p));
+        if let Some(ix) = selected
+            && let Some(path) = items.path(ix).map(Path::to_path_buf)
+        {
+            let layout = self.home_layout(&items, self.prefs.home_grid, window);
+            let is_folder = ix < items.folders.len();
+            let bounds = self.home.scroll.bounds();
+            let view_w = f32::from(bounds.size.width);
+            let Some((x, y)) = layout.menu_anchor(ix, Self::home_content_width(view_w)) else {
+                return false;
+            };
+            // 选中以后可能又滚走了
+            if let Some((top, bottom)) = layout.span_of(ix) {
+                self.scroll_home_to(top, bottom, ix == 0, window);
+            }
+            let left = ((view_w - CONTENT_MAX_W) / 2.0).max(0.0) + CONTENT_PAD_X;
+            let anchor = bounds.origin
+                + point(px(left + x), px(CONTENT_PAD_TOP + y) + self.home.scroll.offset().y);
+            let entries = if is_folder {
+                self.tree_entry_menu(path, true, cx)
+            } else {
+                self.home_doc_menu(path, cx)
+            };
+            self.open_context_menu(menu_key("home-selected", 0), anchor, entries, cx);
+            return true;
+        }
+        let Some(root) = self.folder_root.clone().filter(|_| page == HomePage::Library) else {
+            return false;
+        };
+        let dir = self.home.shown_dir().filter(|d| sidebar::path_within(d, &root)).unwrap_or(&root).to_path_buf();
+        let entries = if sidebar::same_path(&dir, &root) {
+            // 移除时按登记的写法比对
+            let listed = self.prefs.workspaces.iter().find(|w| sidebar::same_path(Path::new(w), &root));
+            let key = listed.cloned().unwrap_or_else(|| root.to_string_lossy().into_owned());
+            self.home_workspace_menu(root, key, cx)
+        } else {
+            self.tree_entry_menu(dir, true, cx)
+        };
+        self.toggle_trigger_menu(menu_key("home-dir", 0), Anchor::TopLeft, entries, cx);
         true
     }
 

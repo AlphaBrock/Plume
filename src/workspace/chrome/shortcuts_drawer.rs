@@ -161,6 +161,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "home select open arrows zhuye xuanze dakai",
                 ),
                 ShortcutRow::key(
+                    locale.text("sc_home_menu"),
+                    &[&["Menu"], &["Shift", "F10"]],
+                    "home context menu pin remove zhuye youjian caidan zhiding",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_home_up"),
                     &[&["Backspace"]],
                     "home parent folder up zhuye shangji",

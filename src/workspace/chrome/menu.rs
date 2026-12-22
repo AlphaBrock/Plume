@@ -347,6 +347,8 @@ impl MarkdownWorkspace {
                     _ => {}
                 }
             }
+            // 打开菜单的键按住不放会连发，菜单已经开着就不理会
+            "menu" | "f10" => {}
             // 其它按键：关掉菜单，按键照常交给编辑区
             _ => {
                 self.close_app_menu(cx);

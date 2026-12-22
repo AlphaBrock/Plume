@@ -60,6 +60,7 @@
   "sc_markdown_intro": "Type Markdown markers as you write for instant formatting — e.g. # followed by Space for Heading 1.",
   "sc_toggle_home": "Toggle Home / Editor",
   "sc_home_select": "Home: Select / Open Document or Folder",
+  "sc_home_menu": "Home: Context Menu for Selection or Current Folder",
   "sc_home_up": "Home: Go to Parent Folder",
   "sc_scratch_board": "Open Scratch Whiteboard",
   "sc_toggle_sidebar": "Toggle Sidebar",
