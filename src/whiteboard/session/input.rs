@@ -1,9 +1,10 @@
 //! 白板会话输入处理：鼠标、滚轮、捏合、触控手势、激光笔、键盘快捷键、剪贴板、拖放与导入导出。
 
+use std::path::Path;
 use std::time::Instant;
 
 use gpui_kit::{
-    AppContext as _, ClipboardEntry, ClipboardItem, Context, ExternalPaths, KeyDownEvent,
+    AppContext as _, ClipboardEntry, ClipboardItem, Context, DispatchPhase, Entity, ExternalPaths, KeyDownEvent,
     KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
     PinchEvent, ScrollEvent, Window, px,
 };
@@ -11,10 +12,11 @@ use gpui_kit::{
 use crate::Shell;
 use crate::whiteboard::WbError;
 use crate::whiteboard::codec::{export, file, svg_embed};
-use crate::whiteboard::core::model::{Element, Kind, Vec2, vec2};
+use crate::whiteboard::core::model::{Element, Kind, Picture, Style, Vec2, vec2};
 use crate::whiteboard::core::text_edit;
 use crate::whiteboard::interaction::editor::{Button as PointerButton, Editor, MAX_ZOOM, MIN_ZOOM, Order, Tool};
 use crate::whiteboard::interaction::touch::TouchGesture;
+use crate::whiteboard::mermaid;
 use crate::whiteboard::platform;
 use crate::whiteboard::render::{Renderer, measure, picture};
 
@@ -29,6 +31,13 @@ impl WhiteboardSession {
     pub(super) fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         window.focus(&self.focus, cx);
+        if self.pressed.is_some_and(|held| held != event.button) {
+            // 拖着的时候又按下另一个键：手上的事接着做
+            return;
+        }
+        // 上次松手没收到（在窗口外松开、被别的窗口打断），先当作松了
+        self.release(cx);
+        self.pressed = Some(event.button);
         self.stop_glide();
         self.close_popovers();
         let button = match event.button {
@@ -52,7 +61,45 @@ impl WhiteboardSession {
         self.after(cx);
     }
 
+    /// 没按着键时鼠标在画布上移动。按着键的时候由 [`Self::track_drag`] 接管。
     pub(super) fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.pressed.is_none() {
+            self.pointer_moved(event, cx);
+        }
+    }
+
+    /// 从画布上按下以后，鼠标移到工具栏、面板上面甚至窗口外面，拖动都照常跟着走、照常松手。
+    /// 画布元素只收得到直接落在它上面的事件，所以按着键时改在窗口这一层接。
+    pub(super) fn track_drag(entity: Entity<Self>, window: &mut Window) {
+        let session = entity.downgrade();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let _ = session.update(cx, |this, cx| {
+                if this.pressed.is_none() {
+                    return;
+                }
+                if event.pressed_button.is_none() {
+                    this.release(cx);
+                }
+                this.pointer_moved(event, cx);
+            });
+        });
+        let session = entity.downgrade();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let _ = session.update(cx, |this, cx| {
+                if this.pressed == Some(event.button) {
+                    this.release(cx);
+                }
+            });
+        });
+    }
+
+    fn pointer_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let position = self.local(event.position);
         self.mouse = position;
         if self.pin_moved(position, cx) {
@@ -61,26 +108,32 @@ impl WhiteboardSession {
         if self.laser_down {
             self.laser_point(position, false, cx);
         }
-        self.over_text = self.editor.over_text(position);
-        let was_dragging = self.editor.is_dragging() || self.editor.placing_line();
+        let over_text = self.editor.over_text(position);
+        let was_dragging = self.editor.is_dragging();
+        let snap = self.editor.snap.clone();
         self.editor.pointer_move(position, to_modifiers(&event.modifiers));
         if was_dragging || self.laser_down {
+            self.over_text = over_text;
             self.after(cx);
             return;
         }
         let hover = self.editor.hover(position);
-        if hover != self.hover {
+        // 选着连线工具时，靠近形状会提示连到哪里
+        if hover != self.hover || over_text != self.over_text || snap != self.editor.snap {
             self.hover = hover;
+            self.over_text = over_text;
             cx.notify();
         }
     }
 
-    pub(super) fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.button == MouseButton::Left {
-            self.laser_down = false;
-            if self.pin_up(cx) {
-                return;
-            }
+    /// 松开从画布上按下的那个键。
+    fn release(&mut self, cx: &mut Context<Self>) {
+        if self.pressed.take().is_none() {
+            return;
+        }
+        self.laser_down = false;
+        if self.pin_up(cx) {
+            return;
         }
         self.editor.pointer_up();
         self.after(cx);
@@ -120,6 +173,7 @@ impl WhiteboardSession {
             TouchGesture::Begin | TouchGesture::End => {
                 self.stop_glide();
                 self.laser_down = false;
+                self.pressed = None;
                 self.editor.cancel_drag();
                 cx.notify();
             }
@@ -221,6 +275,13 @@ impl WhiteboardSession {
             cx.stop_propagation();
             return;
         }
+        // 完成并保存：正在写字、焦点在查找栏或色号框里也一样
+        if ctrl && !keystroke.modifiers.alt && key == "s" {
+            cx.stop_propagation();
+            window.prevent_default();
+            self.finish_session(false, window, cx);
+            return;
+        }
         // 焦点在输入框里时按键是在打字，不是快捷键；Esc 让焦点回到画布
         if !self.focus.is_focused(window) {
             if key == "escape" {
@@ -237,6 +298,10 @@ impl WhiteboardSession {
             if self.text_key(key, command, shift, cx) || command {
                 cx.stop_propagation();
             }
+            return;
+        }
+        // 带 Alt 的组合（包括 AltGr 打出来的符号）不是画布的快捷键
+        if keystroke.modifiers.alt {
             return;
         }
         if key == "space" && !ctrl {
@@ -265,12 +330,6 @@ impl WhiteboardSession {
                 }
             }
             (true, "v") => self.paste_from_clipboard(cx),
-            (true, "s") => {
-                cx.stop_propagation();
-                window.prevent_default();
-                self.finish_session(false, window, cx);
-                return;
-            }
             (true, "o") => self.import_excalidraw_file(window, cx),
             (true, "e") if shift => self.open_export(window, cx),
             (true, "m") => self.open_mermaid(window, cx),
@@ -360,60 +419,70 @@ impl WhiteboardSession {
         }
     }
 
+    /// 切到别的窗口或输入框以后收不到松开空格的事件，不管的话画布一直停在平移状态。
+    pub(super) fn keys_lost(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.editor.space) {
+            cx.notify();
+        }
+    }
+
     fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
-        for entry in item.entries() {
-            if let ClipboardEntry::Image(img) = entry
-                && let Some((pic, nat)) = picture::from_bytes(img.bytes.clone())
-            {
-                self.glide_change(cx, |editor, viewport| editor.insert_picture(pic, nat, viewport));
-                return;
-            }
-        }
-        if let Some(text) = item.text() {
+        let image = item.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) if !image.bytes.is_empty() => Some(image.bytes.clone()),
+            _ => None,
+        });
+        let text = item.text();
+        if let Some(bytes) = image {
+            self.import_in_background(cx, move |_| {
+                let picture = match picture::from_bytes(bytes) {
+                    Some((picture, size)) => Imported::Picture(picture, size),
+                    None => text.map_or(Imported::Failed("wb_image_failed"), Imported::Pasted),
+                };
+                vec![picture]
+            });
+        } else if let Some(text) = text {
             self.editor.paste(&text);
         }
     }
 
-    pub(super) fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
+    /// 读文件、解码图片、排 Mermaid 都可能要好一会儿，放到后台做，读好了按原来的顺序加到画布上。
+    fn import_in_background(&mut self, cx: &mut Context<Self>, read: impl FnOnce(Style) -> Vec<Imported> + Send + 'static) {
+        let style = self.editor.style;
+        self.importing += 1;
+        cx.spawn(async move |this, cx| {
+            let imported = cx.background_spawn(async move { read(style) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.importing -= 1;
+                for item in imported {
+                    this.add_imported(item, cx);
+                }
+                this.after(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn add_imported(&mut self, imported: Imported, cx: &mut Context<Self>) {
         let locale = cx.global::<Shell>().locale;
-        for path in paths.paths() {
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if ext == "excalidraw" {
-                if let Ok(text) = String::from_utf8(bytes)
-                    && let Some(loaded) = file::load(&text)
-                {
-                    self.load_scene(loaded, cx);
-                    return;
-                }
-            } else if matches!(ext.as_str(), "mmd" | "mermaid") {
-                // 拖进来的 Mermaid 文件：转成图形加到现有内容里
-                let read = String::from_utf8(bytes).is_ok_and(|text| self.insert_mermaid_text(&text, cx));
-                if !read {
-                    self.notify_user(locale.text("wb_open_failed"), cx);
-                }
-            } else if ext == "svg"
-                && let Some(scene) = svg_embed::extract_scene_json(&bytes)
-                && let Some(loaded) = file::load(&scene)
-            {
-                self.load_scene(loaded, cx);
-                return;
-            } else if let Some((pic, nat)) = picture::from_bytes(bytes) {
-                self.glide_change(cx, |editor, viewport| editor.insert_picture(pic, nat, viewport));
-                self.after(cx);
-            } else {
-                self.notify_user(locale.text("wb_image_failed"), cx);
+        match imported {
+            Imported::Scene(loaded) => self.load_scene(loaded, cx),
+            Imported::Elements(elements) => {
+                self.glide_change(cx, |editor, viewport| editor.insert_in_view(elements, viewport));
             }
+            Imported::Picture(picture, size) => {
+                self.glide_change(cx, |editor, viewport| editor.insert_picture(picture, size, viewport));
+            }
+            Imported::Pasted(text) => self.editor.paste(&text),
+            Imported::Failed(message) => self.notify_user(locale.text(message), cx),
         }
+    }
+
+    pub(super) fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
+        let paths = paths.paths().to_vec();
+        self.import_in_background(cx, move |style| paths.iter().map(|path| Imported::read(path, style)).collect());
     }
 
     // ---- 导入 / 导出动作 ----
@@ -433,19 +502,11 @@ impl WhiteboardSession {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let bytes = cx
-                .background_spawn(async move { std::fs::read(&path).ok() })
-                .await;
             let _ = this.update(cx, |this, cx| {
-                let locale = cx.global::<Shell>().locale;
-                if let Some(bytes) = bytes
-                    && let Some((pic, nat)) = picture::from_bytes(bytes)
-                {
-                    this.glide_change(cx, |editor, viewport| editor.insert_picture(pic, nat, viewport));
-                    this.after(cx);
-                } else {
-                    this.notify_user(locale.text("wb_image_failed"), cx);
-                }
+                this.import_in_background(cx, move |_| {
+                    let picture = read_limited(&path).and_then(picture::from_bytes);
+                    vec![picture.map_or(Imported::Failed("wb_image_failed"), |(picture, size)| Imported::Picture(picture, size))]
+                });
             });
         })
         .detach();
@@ -484,24 +545,8 @@ impl WhiteboardSession {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            // 白板文件加到画布上；读不出白板时当成 Mermaid（.mmd 之类），转成图形加到现有内容里
-            let loaded = cx
-                .background_spawn(async move {
-                    let bytes = std::fs::read(&path).ok()?;
-                    if let Some(scene) = svg_embed::extract_scene_json(&bytes) {
-                        return file::load(&scene).map(Ok);
-                    }
-                    let text = String::from_utf8(bytes).ok()?;
-                    Some(file::load(&text).ok_or(text))
-                })
-                .await;
             let _ = this.update(cx, |this, cx| {
-                let locale = cx.global::<Shell>().locale;
-                match loaded {
-                    Some(Ok(loaded)) => this.load_scene(loaded, cx),
-                    Some(Err(text)) if this.insert_mermaid_text(&text, cx) => {}
-                    _ => this.notify_user(locale.text("wb_open_failed"), cx),
-                }
+                this.import_in_background(cx, move |style| vec![Imported::read(&path, style)]);
             });
         })
         .detach();
@@ -601,6 +646,59 @@ impl WhiteboardSession {
         .detach();
     }
 
+}
+
+/// 从文件或剪贴板读进来、准备加到画布上的东西。
+enum Imported {
+    /// 白板文件（.excalidraw、.excalidraw.svg）
+    Scene(file::Loaded),
+    /// Mermaid 转成的图形
+    Elements(Vec<Element>),
+    Picture(Picture, (f32, f32)),
+    Pasted(String),
+    /// 读不出来，提示哪句话
+    Failed(&'static str),
+}
+
+/// 比这还大的文件不读：图片和白板都不会这么大，全读进内存只会卡住
+const MAX_IMPORT: u64 = 64 * 1024 * 1024;
+
+fn read_limited(path: &Path) -> Option<Vec<u8>> {
+    let size = std::fs::metadata(path).ok()?.len();
+    (size <= MAX_IMPORT).then(|| std::fs::read(path).ok()).flatten()
+}
+
+impl Imported {
+    /// 按内容认，认不出再看扩展名：带场景的 SVG 和 JSON 是白板，其余依次当图片、Mermaid。
+    fn read(path: &Path, style: Style) -> Self {
+        let Some(bytes) = read_limited(path) else {
+            return Self::Failed("wb_open_failed");
+        };
+        let extension = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        if let Some(loaded) = svg_embed::extract_scene_json(&bytes).and_then(|scene| file::load(&scene)) {
+            return Self::Scene(loaded);
+        }
+        if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "svg") {
+            return match picture::from_bytes(bytes) {
+                Some((picture, size)) => Self::Picture(picture, size),
+                None => Self::Failed("wb_image_failed"),
+            };
+        }
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            // 扩展名不认识的图片
+            Err(error) => {
+                return match picture::from_bytes(error.into_bytes()) {
+                    Some((picture, size)) => Self::Picture(picture, size),
+                    None => Self::Failed("wb_open_failed"),
+                };
+            }
+        };
+        if let Some(loaded) = file::load(&text) {
+            return Self::Scene(loaded);
+        }
+        mermaid::import(&text, style).map_or(Self::Failed("wb_open_failed"), Self::Elements)
+    }
 }
 
 /// 编辑文字时不碰剪贴板的按键：移动光标、删除、换行、结束编辑。不是这些键时什么都不做，返回 `false`。

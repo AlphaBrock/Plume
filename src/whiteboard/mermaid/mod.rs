@@ -891,6 +891,18 @@ fn svg_size(svg: &str, name: &str) -> Option<f32> {
     tag[at..at + tag[at..].find('"')?].trim_end_matches("px").parse().ok()
 }
 
+/// 把读好的图排成画布元素。排版遇到没料到的图可能 panic，接住当作画不出来，不能带着整个程序退出。
+pub fn lay_out(diagram: &Diagram, style: Style) -> Result<Vec<Element>, String> {
+    catch_unwind(AssertUnwindSafe(|| diagram.to_elements(style, crate::whiteboard::render::measure)))
+        .map_err(|_| "failed to lay out Mermaid diagram".to_string())
+}
+
+/// 文件里读出来的 Mermaid（.mmd 之类）排成画布元素。读不出来是 None。
+pub fn import(source: &str, style: Style) -> Option<Vec<Element>> {
+    let elements = lay_out(&render(source).ok()?, style).ok()?;
+    (!elements.is_empty()).then_some(elements)
+}
+
 /// 读一张图。写错的地方返回错误说明；解析器遇到没见过的写法可能直接 panic，这里一并接住。
 pub fn render(source: &str) -> Result<Diagram, String> {
     let source = source.to_string();

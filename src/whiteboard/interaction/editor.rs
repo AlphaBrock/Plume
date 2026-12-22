@@ -703,8 +703,20 @@ impl Editor {
         }
     }
 
-    fn change(&mut self, action: impl FnOnce(&mut Self)) {
+    /// 执行别的命令之前，先把手上没做完的事了结：拖到一半的当作在这里松手，点着画的线画完，
+    /// 写着的字、正在调的透明度各自落定。每件事在撤销里仍是单独一步。平移画布不改内容，不打断。
+    fn settle(&mut self) {
+        if !matches!(self.drag, Drag::None | Drag::Pan { .. }) {
+            self.pointer_up();
+            self.finish_line();
+        }
         self.commit_text();
+        self.adjusting = false;
+        self.finish();
+    }
+
+    fn change(&mut self, action: impl FnOnce(&mut Self)) {
+        self.settle();
         self.begin();
         action(self);
         self.finish();
@@ -724,8 +736,7 @@ impl Editor {
     }
 
     pub fn undo(&mut self) {
-        self.finish_line();
-        self.commit_text();
+        self.settle();
         if let Some(previous) = self.undo.pop() {
             self.redo.push(std::mem::replace(&mut self.elements, previous));
             self.drop_missing_selection();
@@ -733,8 +744,7 @@ impl Editor {
     }
 
     pub fn redo(&mut self) {
-        self.finish_line();
-        self.commit_text();
+        self.settle();
         if let Some(next) = self.redo.pop() {
             self.undo.push(std::mem::replace(&mut self.elements, next));
             self.drop_missing_selection();
@@ -753,6 +763,12 @@ impl Editor {
             }
             return;
         }
+        // 拖着的时候又按下另一个键：手上的事接着做，不管这个键
+        if self.is_dragging() {
+            return;
+        }
+        // 刚输过透明度、色号：先记成一步，别和接下来的拖动混在一起
+        self.end_adjusting();
         let plain_left = button == Button::Left && !self.space && self.tool != Tool::Hand;
         if plain_left && self.text_down(point, modifiers, clicks) {
             return;
@@ -1027,9 +1043,11 @@ impl Editor {
 
     /// floating 时最后一个点是跟着鼠标的，不要它；否则最后一个点是刚点下的终点。
     fn close_line(&mut self, floating: bool) {
-        let Drag::Polyline { id } = std::mem::replace(&mut self.drag, Drag::None) else {
+        let Drag::Polyline { id } = &self.drag else {
             return;
         };
+        let id = id.clone();
+        self.drag = Drag::None;
         self.snap = None;
         let mut keep = false;
         if let Some(element) = self.element_mut(&id) {
@@ -1377,8 +1395,7 @@ impl Editor {
     }
 
     pub fn set_tool(&mut self, tool: Tool) {
-        self.finish_line();
-        self.commit_text();
+        self.settle();
         self.tool = tool;
         self.snap = None;
         if !self.selects() {
@@ -1765,7 +1782,10 @@ impl Editor {
     }
 
     pub fn end_adjusting(&mut self) {
-        self.adjusting = false;
+        // 输入框失去焦点的通知来得晚，这时可能已经在做别的事了
+        if !std::mem::take(&mut self.adjusting) {
+            return;
+        }
         if self.editing.is_none() {
             self.finish();
         }
@@ -1983,7 +2003,7 @@ impl Editor {
     }
 
     pub fn select_all(&mut self) {
-        self.commit_text();
+        self.settle();
         self.tool = Tool::Select;
         self.selected =
             self.elements.iter().filter(|element| element.kind != Kind::Comment).map(|element| element.id.clone()).collect();
@@ -3693,5 +3713,98 @@ mod tests {
         // 把评论的位置挪到屏幕上指定的地方
         editor.bring_to(vec2(100., 100.), vec2(400., 300.));
         assert_eq!(editor.camera.to_screen(vec2(100., 100.)), vec2(400., 300.));
+    }
+
+    /// 拖到一半、还没松手。
+    fn half_drag(editor: &mut Editor, from: (f32, f32), to: (f32, f32)) {
+        editor.pointer_down(vec2(from.0, from.1), Button::Left, PLAIN, 1);
+        editor.pointer_move(vec2(to.0, to.1), PLAIN);
+    }
+
+    fn position(editor: &Editor, id: &str) -> (f32, f32) {
+        let element = editor.element(id).unwrap();
+        (element.x, element.y)
+    }
+
+    fn solid(editor: &mut Editor) -> String {
+        let id = draw(editor, Kind::Rectangle, (0., 0.), (100., 80.));
+        editor.set_style(|style| style.background = Some(Color(1, 2, 3)));
+        id
+    }
+
+    #[test]
+    fn undo_in_the_middle_of_a_drag_takes_back_that_drag() {
+        let mut editor = editor();
+        let id = solid(&mut editor);
+        half_drag(&mut editor, (50., 40.), (150., 40.));
+        assert_eq!(position(&editor, &id), (100., 0.));
+        editor.undo();
+        assert_eq!(position(&editor, &id), (0., 0.));
+        // 鼠标还按着，接着动、再松手都不该再改画布，也不能把重做冲掉
+        editor.pointer_move(vec2(300., 40.), PLAIN);
+        editor.pointer_up();
+        assert_eq!(position(&editor, &id), (0., 0.));
+        assert!(editor.can_redo());
+        editor.redo();
+        assert_eq!(position(&editor, &id), (100., 0.));
+    }
+
+    #[test]
+    fn a_command_in_the_middle_of_a_drag_leaves_both_undoable() {
+        let mut editor = editor();
+        let id = solid(&mut editor);
+        half_drag(&mut editor, (50., 40.), (150., 40.));
+        editor.nudge(vec2(0., 5.));
+        editor.pointer_move(vec2(400., 40.), PLAIN);
+        editor.pointer_up();
+        assert_eq!(position(&editor, &id), (100., 5.));
+        editor.undo();
+        assert_eq!(position(&editor, &id), (100., 0.));
+        editor.undo();
+        assert_eq!(position(&editor, &id), (0., 0.));
+    }
+
+    #[test]
+    fn switching_tools_in_the_middle_of_drawing_keeps_one_undo_step() {
+        let mut editor = editor();
+        editor.set_tool(Tool::Create(Kind::Rectangle));
+        half_drag(&mut editor, (0., 0.), (100., 80.));
+        editor.set_tool(Tool::Create(Kind::Ellipse));
+        editor.pointer_up();
+        assert_eq!(editor.tool, Tool::Create(Kind::Ellipse));
+        assert_eq!(editor.elements.len(), 1);
+        editor.undo();
+        assert!(editor.elements.is_empty());
+        assert!(!editor.can_undo());
+    }
+
+    #[test]
+    fn a_second_button_does_not_disturb_the_drag() {
+        let mut editor = editor();
+        editor.set_tool(Tool::Create(Kind::Rectangle));
+        half_drag(&mut editor, (0., 0.), (1., 1.));
+        editor.pointer_down(vec2(1., 1.), Button::Middle, PLAIN, 1);
+        editor.pointer_move(vec2(100., 80.), PLAIN);
+        editor.pointer_up();
+        assert_eq!(editor.elements.len(), 1);
+        assert_eq!(editor.elements[0].bounds(), Rect { x: 0., y: 0., w: 100., h: 80. });
+    }
+
+    #[test]
+    fn typing_an_opacity_then_dragging_are_two_steps() {
+        let mut editor = editor();
+        let id = solid(&mut editor);
+        editor.begin_adjusting();
+        editor.set_style(|style| style.opacity = 50);
+        // 输入框失去焦点的通知要到下一帧才来，这时已经按下鼠标开始拖了
+        half_drag(&mut editor, (50., 40.), (150., 40.));
+        editor.end_adjusting();
+        editor.pointer_move(vec2(250., 40.), PLAIN);
+        editor.pointer_up();
+        assert_eq!(position(&editor, &id), (200., 0.));
+        editor.undo();
+        assert_eq!((position(&editor, &id), editor.element(&id).unwrap().style.opacity), ((0., 0.), 50));
+        editor.undo();
+        assert_eq!(editor.element(&id).unwrap().style.opacity, 100);
     }
 }

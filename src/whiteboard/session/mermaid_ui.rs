@@ -49,6 +49,12 @@ pub(super) struct MermaidDialog {
     debounce_seq: u64,
     /// 后台渲染代号：只采纳最新一次输入的结果
     render_seq: u64,
+    /// 输入框里的字还没开始画
+    stale: bool,
+    /// 正在后台画
+    rendering: bool,
+    /// 画好就插入：按了插入，但画着的还是改之前的样子
+    insert_when_ready: bool,
     /// 已经关了，正在退场
     closing: bool,
 }
@@ -92,6 +98,11 @@ impl WhiteboardSession {
         {
             self.mermaid_input.update(cx, |input, cx| input.focus(window, cx));
         }
+        if self.mermaid_open()
+            && self.mermaid.as_ref().is_some_and(|dialog| dialog.insert_when_ready && !dialog.stale && !dialog.rendering)
+        {
+            self.insert_mermaid(window, cx);
+        }
     }
 
     pub(super) fn close_mermaid(&mut self) -> bool {
@@ -113,6 +124,8 @@ impl WhiteboardSession {
         };
         let scale = dialog.scale;
         dialog.render_seq = dialog.render_seq.wrapping_add(1);
+        dialog.stale = false;
+        dialog.rendering = true;
         let seq = dialog.render_seq;
         let source = self.mermaid_input.read(cx).value().to_string();
         let style = self.editor.style;
@@ -124,10 +137,7 @@ impl WhiteboardSession {
                 .spawn(async move {
                     let diagram = mermaid::render(&source)?;
                     let editable = diagram.editable();
-                    let elements = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        diagram.to_elements(style, render::measure)
-                    }))
-                    .map_err(|_| "failed to lay out Mermaid diagram".to_string())?;
+                    let elements = mermaid::lay_out(&diagram, style)?;
                     let shown: Vec<&Element> = elements.iter().collect();
                     let area = render::export_area(&shown).unwrap_or_default();
                     let fit = (PREVIEW.0 / area.w.max(1.)).min(PREVIEW.1 / area.h.max(1.)).min(1.);
@@ -148,6 +158,7 @@ impl WhiteboardSession {
                 }
                 if let Some(res) = pending.take() {
                     dialog.release();
+                    dialog.rendering = false;
                     match res {
                         Ok((elements, editable, preview, size)) => {
                             dialog.elements = elements;
@@ -159,6 +170,7 @@ impl WhiteboardSession {
                         Err(error) => {
                             dialog.elements.clear();
                             dialog.editable = false;
+                            dialog.insert_when_ready = false;
                             dialog.size = Vec2::default();
                             dialog.error = Some(error.into());
                         }
@@ -181,12 +193,14 @@ impl WhiteboardSession {
         let Some(dialog) = self.mermaid.as_mut() else {
             return;
         };
+        dialog.stale = true;
+        dialog.insert_when_ready = false;
         dialog.debounce_seq = dialog.debounce_seq.wrapping_add(1);
         let seq = dialog.debounce_seq;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(MERMAID_DEBOUNCE).await;
             let _ = this.update(cx, |this, cx| {
-                if this.mermaid.as_ref().is_some_and(|d| d.debounce_seq == seq) {
+                if this.mermaid.as_ref().is_some_and(|d| d.debounce_seq == seq && d.stale) {
                     this.refresh_mermaid(cx);
                 }
             });
@@ -196,7 +210,18 @@ impl WhiteboardSession {
 
     /// 插入：放在视口正中，换成新的 id；插入的图形整组选中，可以直接拖。
     pub(super) fn insert_mermaid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let elements = self.mermaid.as_ref().map(|dialog| dialog.elements.clone()).unwrap_or_default();
+        let Some(dialog) = self.mermaid.as_mut() else {
+            return;
+        };
+        if dialog.stale || dialog.rendering {
+            // 刚改完就按插入：等新的画好再插，不插改之前的
+            dialog.insert_when_ready = true;
+            if dialog.stale {
+                self.refresh_mermaid(cx);
+            }
+            return;
+        }
+        let elements = dialog.elements.clone();
         if elements.is_empty() {
             return;
         }
@@ -204,20 +229,6 @@ impl WhiteboardSession {
         self.glide_change(cx, |editor, viewport| editor.insert_in_view(elements, viewport));
         window.focus(&self.focus, cx);
         self.after(cx);
-    }
-
-    /// 文件里读出来的 Mermaid（.mmd 之类）：加到现有内容里，不替换。读不出来返回 false。
-    pub(super) fn insert_mermaid_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        let Ok(diagram) = mermaid::render(text) else {
-            return false;
-        };
-        let elements = diagram.to_elements(self.editor.style, render::measure);
-        if elements.is_empty() {
-            return false;
-        }
-        self.glide_change(cx, |editor, viewport| editor.insert_in_view(elements, viewport));
-        self.after(cx);
-        true
     }
 
     fn dismiss_mermaid(&mut self, window: &mut Window, cx: &mut Context<Self>) {

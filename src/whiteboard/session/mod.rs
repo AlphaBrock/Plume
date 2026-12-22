@@ -243,6 +243,12 @@ pub struct WhiteboardSession {
     mermaid: Option<mermaid_ui::MermaidDialog>,
     mermaid_input: Entity<TextareaState>,
     default_dir: PathBuf,
+    /// 从画布上按下、还没松开的鼠标键
+    pressed: Option<MouseButton>,
+    /// 还在后台读、没加到画布上的东西有几批
+    importing: usize,
+    /// 要求完成并保存时还有东西没读完：等它们加上来再收尾
+    finish_when_imported: Option<bool>,
     on_request_close: Option<RequestCloseCallback>,
     _subscriptions: Vec<Subscription>,
 }
@@ -312,7 +318,7 @@ impl WhiteboardSession {
         let mermaid_input = cx.new(|cx| TextareaState::new(window, cx));
         let opacity_input = cx.new(|cx| InputState::new(window, cx));
         let hex_input = cx.new(|cx| InputState::new(window, cx));
-        let subs = vec![
+        let mut subs = vec![
             cx.subscribe(&find_input, Self::find_typed),
             cx.subscribe(&comment_input, Self::comment_typed),
             cx.subscribe(&mermaid_input, Self::mermaid_typed),
@@ -322,6 +328,12 @@ impl WhiteboardSession {
         ];
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        subs.push(cx.on_blur(&focus, window, |this, _, cx| this.keys_lost(cx)));
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.keys_lost(cx);
+            }
+        }));
 
         if let Some(mut gestures) = platform::touch_gestures(window) {
             cx.spawn(async move |this, cx| {
@@ -379,6 +391,9 @@ impl WhiteboardSession {
             mermaid: None,
             mermaid_input,
             default_dir,
+            pressed: None,
+            importing: 0,
+            finish_when_imported: None,
             on_request_close: Some(on_request_close),
             _subscriptions: subs,
         }
@@ -535,6 +550,11 @@ impl WhiteboardSession {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.importing > 0 && !self.discarded {
+            // 刚贴的图、刚拖进来的文件还在后台读：读完加上画布再收尾，不能丢下
+            self.finish_when_imported = Some(open_font_settings);
+            return;
+        }
         self.open_font_settings = open_font_settings;
         // 写了一半的评论或回复也算内容：收尾前发出去，和点别处落笔一致
         self.settle_comments(cx);
@@ -1160,6 +1180,11 @@ impl Render for WhiteboardSession {
 
         platform::set_tool_cursor(window, self.tool_cursor());
         self.step_glide(window);
+        if self.importing == 0
+            && let Some(open_font_settings) = self.finish_when_imported.take()
+        {
+            self.finish_session(open_font_settings, window, cx);
+        }
 
         let entity_pre = entity.clone();
         let surface = canvas(
@@ -1189,6 +1214,7 @@ impl Render for WhiteboardSession {
                     }
                 }
                 window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                Self::track_drag(entity, window);
             },
         )
         .size_full();
@@ -1255,8 +1281,6 @@ impl Render for WhiteboardSession {
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::scroll))
             .on_pinch(cx.listener(Self::pinch))
             .on_key_down(cx.listener(Self::key_down))

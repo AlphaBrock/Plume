@@ -280,6 +280,7 @@ impl WhiteboardSession {
             return;
         };
         let tip = self.editor.camera.to_screen(comment.tip());
+        self.pressed = Some(MouseButton::Left);
         self.comments.drag = Some(PinDrag {
             id: id.to_string(),
             from: mouse,
