@@ -509,7 +509,7 @@ pub(crate) fn rebuild(old: &RichDoc, norm: &str, splices: &[Splice]) -> (RichDoc
     let (_, new_norm) = Source::from_text(norm.to_string()).apply(splices);
     let mut rebuilt = RichDoc::from_markdown(&new_norm, old.file_path.clone());
     let pairs = match_blocks(&old.blocks, &rebuilt.blocks);
-    rebuilt.reuse_block_ids(&old.blocks, &pairs);
+    rebuilt.reuse_block_ids(old, &pairs);
     (rebuilt, new_norm, pairs)
 }
 

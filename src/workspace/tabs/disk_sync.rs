@@ -232,15 +232,15 @@ impl MarkdownWorkspace {
                     // 活动页记一条“外部修改”（AI 没用 Plume 的工具、直接改文件时也能看到改了哪里，设计文档 6.6）
                     let mut reloaded = reloaded;
                     let (pairs, changed_ids, old_len) = {
-                        let old = &self.tab_doc(ix).blocks;
-                        let pairs = crate::agent::doc_ops::match_blocks(old, &reloaded.blocks);
+                        let old = self.tab_doc(ix);
+                        let pairs = crate::agent::doc_ops::match_blocks(&old.blocks, &reloaded.blocks);
                         reloaded.reuse_block_ids(old, &pairs);
                         let kept: HashSet<usize> = pairs.iter().map(|&(_, n)| n).collect();
                         let changed: HashSet<u64> = (0..reloaded.blocks.len())
                             .filter(|n| !kept.contains(n))
                             .map(|n| reloaded.blocks[n].id())
                             .collect();
-                        (pairs, changed, old.len())
+                        (pairs, changed, old.blocks.len())
                     };
                     let new_len = reloaded.blocks.len();
                     let mut item = AgentLogItem::new("external", "external", String::new(), None);

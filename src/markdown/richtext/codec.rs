@@ -150,19 +150,15 @@ impl RichDoc {
             if let Some(span) = span {
                 let start = line_starts[span.start];
                 let end = line_end(span.end - 1);
-                source_map.origins.insert(
-                    block.id(),
-                    BlockOrigin {
-                        parsed_fp: block.content_fingerprint(),
-                        parsed_kind: std::mem::discriminant(&block),
-                        parsed_is_list_item: block.is_list_item(),
-                        nest: origin_nest,
-                        text: normalized[start..end].to_string(),
-                        order: source_map.count,
-                        gap_before: normalized[prev_end..start].to_string(),
-                    },
-                );
-                source_map.count += 1;
+                source_map.origins.push(Arc::new(BlockOrigin {
+                    id: block.id(),
+                    parsed_fp: block.content_fingerprint(),
+                    parsed_kind: std::mem::discriminant(&block),
+                    parsed_is_list_item: block.is_list_item(),
+                    nest: origin_nest,
+                    text: normalized[start..end].to_string(),
+                    gap_before: normalized[prev_end..start].to_string(),
+                }));
                 prev_end = end;
             }
             blocks.push(block);
@@ -206,8 +202,10 @@ impl RichDoc {
     pub(crate) fn emit_with_spans(&self) -> (String, Vec<Range<usize>>) {
         let mut out = String::new();
         let mut spans: Vec<Range<usize>> = Vec::with_capacity(self.blocks.len());
-        // (上一块引用, 上一块的原文)
-        type PrevOrigin<'a> = Option<&'a BlockOrigin>;
+        let origins: HashMap<u64, (usize, &BlockOrigin)> =
+            self.source.origins.iter().enumerate().map(|(order, o)| (o.id, (order, &**o))).collect();
+        // (上一块引用, 上一块在原文里是第几块和它的原文)
+        type PrevOrigin<'a> = Option<(usize, &'a BlockOrigin)>;
         let mut prev: Option<(&RichBlock, PrevOrigin)> = None;
         // 当前这串列表的 (层级, 内容列, 无序标记, 行首空格)：新写的子项每层缩进 4 个空格
         // （夹在上级内容列和内容列 + 3 之间，有序列表下也不会脱离父项或变成代码块），同级沿用上一项的缩进；
@@ -231,8 +229,8 @@ impl RichDoc {
                 })
                 .count();
         for block in &self.blocks[..written] {
-            let origin = self.source.origins.get(&block.id());
-            let order = origin.map(|o| o.order);
+            let found = origins.get(&block.id()).copied();
+            let (order, origin) = found.unzip();
             let path: &[Ctn] = self.nest.get(&block.id()).map_or(&empty, Vec::as_slice);
             let quotes = path.iter().filter(|c| **c == Ctn::Quote).count();
             if quotes != cur_quotes {
@@ -252,19 +250,19 @@ impl RichDoc {
             };
             match prev {
                 None => {
-                    if let Some(o) = origin.filter(|o| o.order == 0) {
+                    if let Some(o) = origin.filter(|_| order == Some(0)) {
                         out.push_str(&o.gap_before);
                     }
                 }
                 Some((prev_block, prev_meta)) => {
-                    let adjacent = matches!((prev_meta, order), (Some(p), Some(c)) if c == p.order + 1);
+                    let adjacent = matches!((prev_meta, order), (Some((p, _)), Some(c)) if c == p + 1);
                     // 相邻两块容器路径都没变才沿用原文间隔；中间只有一个换行时，两块的种类也都不能变
                     // （列表项之间互换不算），否则引用、标题改成的段落会贴着上一块，重新打开就并成一段。
                     let same_kind = |b: &RichBlock, o: &BlockOrigin| {
                         o.parsed_kind == std::mem::discriminant(b) || (o.parsed_is_list_item && b.is_list_item())
                     };
                     let reuse_gap = match (prev_meta, origin) {
-                        (Some(p), Some(o))
+                        (Some((_, p)), Some(o))
                             if adjacent && o.nest.as_slice() == path && p.nest.as_slice() == prev_path =>
                         {
                             o.gap_before.matches('\n').count() >= 2
@@ -297,7 +295,7 @@ impl RichDoc {
                 origin.filter(|o| o.parsed_fp == block.content_fingerprint() && o.nest.as_slice() == path);
             let in_original_place = match prev {
                 None => order == Some(0),
-                Some((_, p)) => matches!((p, order), (Some(p), Some(c)) if c == p.order + 1),
+                Some((_, p)) => matches!((p, order), (Some((p, _)), Some(c)) if c == p + 1),
             };
             if pristine.is_none() || !in_original_place {
                 list_disturbed = true;
@@ -385,12 +383,12 @@ impl RichDoc {
                 }
             }
             spans.push(block_start..out.len());
-            prev = Some((block, origin));
+            prev = Some((block, found));
             prev_path = path;
         }
         let ends_original =
-            matches!(prev, Some((_, Some(o))) if o.order + 1 == self.source.count);
-        if ends_original || self.source.count == 0 {
+            matches!(prev, Some((_, Some((order, _)))) if order + 1 == origins.len());
+        if ends_original || origins.is_empty() {
             out.push_str(&self.source.trailing);
         } else if self.source.trailing.contains('\n') {
             out.push('\n');
@@ -411,7 +409,8 @@ impl RichDoc {
     pub fn regenerate_block(&self, idx: usize) -> Option<(String, String)> {
         let mut doc = self.clone();
         let id = doc.blocks.get(idx)?.id();
-        let origin = Arc::make_mut(&mut doc.source).origins.get_mut(&id)?;
+        let origin = Arc::make_mut(&mut doc.source).origins.iter_mut().find(|o| o.id == id)?;
+        let origin = Arc::make_mut(origin);
         let original = origin.text.clone();
         origin.parsed_fp = origin.parsed_fp.wrapping_add(1);
         Some((doc.emit().0, original))
@@ -447,13 +446,14 @@ impl RichDoc {
         self.bump_revision();
     }
 
-    /// 重新解析出的文档沿用旧文档里内容没变的块的 ID。`pairs` 是 `(旧序号, 新序号)`。
+    /// 刚重新解析出的文档沿用旧文档里内容没变的块的 ID，原文也没变的连原文一起共用。`pairs` 是 `(旧序号, 新序号)`。
     /// 块 ID 不变，按 ID 缓存的排版、Mermaid / 公式 / 图片预览都不失效，界面不闪。
     /// 新块的 ID 都是刚从全局计数器分配的，比任何旧 ID 都大，换过来不会撞车。
-    pub fn reuse_block_ids(&mut self, old: &[RichBlock], pairs: &[(usize, usize)]) {
+    pub fn reuse_block_ids(&mut self, old: &RichDoc, pairs: &[(usize, usize)]) {
+        let old_origins: HashMap<u64, &Arc<BlockOrigin>> = old.source.origins.iter().map(|o| (o.id, o)).collect();
         let source = Arc::make_mut(&mut self.source);
         for &(o, n) in pairs {
-            let (Some(old_block), Some(new_block)) = (old.get(o), self.blocks.get_mut(n)) else {
+            let (Some(old_block), Some(new_block)) = (old.blocks.get(o), self.blocks.get_mut(n)) else {
                 continue;
             };
             let (old_id, new_id) = (old_block.id(), new_block.id());
@@ -466,12 +466,17 @@ impl RichDoc {
             if let Some(path) = self.nest.remove(&new_id) {
                 self.nest.insert(old_id, path);
             }
-            if let Some(mut origin) = source.origins.remove(&new_id) {
+            // 刚解析出来，第几块的原文就在第几条
+            if let Some(slot) = source.origins.get_mut(n).filter(|o| o.id == new_id) {
+                let origin = Arc::make_mut(slot);
+                origin.id = old_id;
                 // 原文指纹含块 ID：换了 ID 也要跟着换，否则会被当成改过的块重新序列化，丢掉原写法
                 if origin.parsed_fp == unchanged_fp {
                     origin.parsed_fp = renamed_fp;
                 }
-                source.origins.insert(old_id, origin);
+                if let Some(same) = old_origins.get(&old_id).filter(|same| ***same == *slot) {
+                    *slot = Arc::clone(same);
+                }
             }
         }
     }

@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use gpui_kit::base::text::editor_host::BlockNode;
 
@@ -1049,6 +1050,41 @@ fn undo_after_whole_document_replacement_keeps_original_bytes() {
     doc.adopt_content(RichDoc::from_markdown(&edited, None));
     doc.undo();
     assert_eq!(doc.to_markdown(), MESSY);
+}
+
+#[test]
+fn ai_edits_share_the_original_text_of_untouched_blocks_between_undo_steps() {
+    use crate::agent::doc_ops::match_blocks;
+    let original = format!("{MESSY}\n{}", (0..40).map(|i| format!("Line {i}  \nwrapped *{i}*\n\n")).collect::<String>());
+    let mut doc = RichDoc::from_markdown(&original, None);
+    let mut versions = vec![original];
+    for step in 0..12 {
+        // 轮流在中间插入、改中间一段、在末尾追加
+        let last = versions.last().unwrap();
+        let next = match step % 3 {
+            0 => last.replacen("Line 20", &format!("New {step}\n\nLine 20"), 1),
+            1 => last.replacen("Line 10", &format!("Line 10 edit {step}"), 1),
+            _ => format!("{last}Tail {step}\n\n"),
+        };
+        let mut rebuilt = RichDoc::from_markdown(&next, None);
+        let pairs = match_blocks(&doc.blocks, &rebuilt.blocks);
+        rebuilt.reuse_block_ids(&doc, &pairs);
+        let known: HashSet<_> = doc.source.origins.iter().map(Arc::as_ptr).collect();
+        let fresh = rebuilt.source.origins.iter().filter(|o| !known.contains(&Arc::as_ptr(o))).count();
+        assert!(fresh <= 2, "step {step}: {fresh} blocks stored again");
+        doc.push_undo();
+        doc.adopt_content(rebuilt);
+        assert_eq!(doc.to_markdown(), next);
+        versions.push(next);
+    }
+    for version in versions.iter().rev().skip(1) {
+        doc.undo();
+        assert_eq!(&doc.to_markdown(), version);
+    }
+    for version in &versions[1..] {
+        doc.redo();
+        assert_eq!(&doc.to_markdown(), version);
+    }
 }
 
 #[test]

@@ -183,26 +183,26 @@ struct UndoSnapshot {
 }
 
 /// 打开时某一块的原文。块没被改过就原样写回，保存不会动用户没碰过的内容。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct BlockOrigin {
+    /// 对应的块 ID：块被拆分、移动、删除后照样能找到
+    id: u64,
     /// 刚解析出来时的 128 位内容指纹，和当前块指纹及容器路径都相等就说明没改过（撤销回原样也算）
     parsed_fp: u128,
     parsed_kind: std::mem::Discriminant<RichBlock>,
     parsed_is_list_item: bool,
     nest: Vec<Ctn>,
     text: String,
-    /// 在原文中是第几块，用来判断两块原来是否相邻
-    order: usize,
     /// 原文中上一块结尾到这一块开头之间的内容（空行）
     gap_before: String,
 }
 
-/// 原文的块划分。按块 id 查，块被拆分、移动、删除后照样能用。
+/// 原文的块划分。
 #[derive(Clone, Debug, Default)]
 struct SourceMap {
-    origins: HashMap<u64, BlockOrigin>,
-    /// 原文共有几块
-    count: usize,
+    /// 按原文次序排，下标就是第几块，用来判断两块原来是否相邻。
+    /// AI 每次修改都换一份新的，每步撤销各留一份：没变的块共用同一条，大文档改几百次也不会各存一份全文
+    origins: Vec<Arc<BlockOrigin>>,
     /// 最后一块之后的内容，通常是结尾的换行
     trailing: String,
 }
