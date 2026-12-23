@@ -308,8 +308,10 @@ impl MarkdownWorkspace {
         if m.shift {
             return false;
         }
-        let editing_text = !self.home_search_input.read(cx).value().is_empty()
-            && gpui_kit::Focusable::focus_handle(self.home_search_input.read(cx), cx).is_focused(window);
+        let searching = gpui_kit::Focusable::focus_handle(self.home_search_input.read(cx), cx).is_focused(window);
+        let editing_text = searching && !self.home_search_input.read(cx).value().is_empty();
+        // 用 Tab 把焦点移到了排序、宫格这类按钮上
+        let on_button = !searching && !self.focus_handle.is_focused(window) && self.focus_handle.contains_focused(window, cx);
         let step = match ev.keystroke.key.as_str() {
             "up" => HomeStep::Up,
             "down" => HomeStep::Down,
@@ -317,7 +319,8 @@ impl MarkdownWorkspace {
             "right" if !editing_text => HomeStep::Right,
             "home" if !editing_text => HomeStep::First,
             "end" if !editing_text => HomeStep::Last,
-            "enter" => return self.open_home_selection(window, cx),
+            // 焦点在按钮上时，回车归按钮
+            "enter" => return !on_button && self.open_home_selection(window, cx),
             // 按住退格删字时，删完了不接着往上级跳
             "backspace" if !editing_text => return !ev.is_held && self.home_go_up(window, cx),
             "escape" if self.home.selected.is_some() && !editing_text => {
@@ -327,6 +330,10 @@ impl MarkdownWorkspace {
             }
             _ => return false,
         };
+        // 改为在列表里选了，接下来的回车要打开选中的
+        if on_button {
+            window.focus(&self.focus_handle, cx);
+        }
         self.move_home_selection(step, window, cx);
         true
     }
