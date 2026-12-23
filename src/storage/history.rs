@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, PoisonError};
+use std::sync::{LazyLock, Once, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::fileio;
@@ -20,7 +20,7 @@ use super::fileio;
 const MAX_VERSIONS: usize = 100;
 /// 版本超过上限时，最近这么多个不参与抽稀
 const KEEP_RECENT: usize = 30;
-/// 版本最多留多久
+/// 版本被后一个取代之后还留多久
 const MAX_AGE_MS: u64 = 90 * 24 * 3600 * 1000;
 /// 太大的文件不记，读写和对比都太慢
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -85,8 +85,37 @@ struct Store {
     root: PathBuf,
 }
 
-/// 同一进程里的读写、清理互相等着，免得刚写下的内容被当成没人用的清掉
-static LOCK: Mutex<()> = Mutex::new(());
+/// 写历史的唯一线程：保存、改名都按发生的先后排队处理。
+/// 各开一个线程的话谁先记没有保证，旧内容可能排成最新的版本
+struct Queue(mpsc::Sender<Job>);
+
+type Job = Box<dyn FnOnce() + Send>;
+
+static QUEUE: LazyLock<Queue> = LazyLock::new(Queue::new);
+
+impl Queue {
+    fn new() -> Self {
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            for job in inbox {
+                // 一次没记成不影响后面的
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
+        });
+        Self(jobs)
+    }
+
+    fn push(&self, job: impl FnOnce() + Send + 'static) {
+        let _ = self.0.send(Box::new(job));
+    }
+
+    /// 等排在前面的都做完
+    fn wait(&self) {
+        let (done, finished) = mpsc::channel::<()>();
+        self.push(move || drop(done));
+        let _ = finished.recv();
+    }
+}
 
 impl Store {
     /// 测试里没有全局的历史，免得写进用户自己的数据目录
@@ -150,11 +179,12 @@ impl Store {
         Ok(bytes)
     }
 
-    /// 清掉过期的和超出数量的版本，以及不再有版本用到的内容。最新的一个总是留着
+    /// 清掉过期的和超出数量的版本，以及不再有版本用到的内容。最新的一个总是留着。
+    /// 过期从被后一个版本取代时算起：很久没改的文档刚改了一次，改之前的内容要留着
     fn prune(dir: &Path, now: u64) {
         let mut keep = Self::versions_in(dir);
         let mut drop = Vec::new();
-        while keep.len() > 1 && now.saturating_sub(keep[0].time_ms) > MAX_AGE_MS {
+        while keep.len() > 1 && now.saturating_sub(keep[1].time_ms) > MAX_AGE_MS {
             drop.push(keep.remove(0));
         }
         while keep.len() > MAX_VERSIONS {
@@ -189,10 +219,10 @@ impl Store {
         }
     }
 
-    /// 文档或文件夹改名、移动后，历史跟到新路径下
-    fn relocate(&self, old: &Path, new: &Path) {
+    /// 文档或文件夹（`is_dir`）改名、移动后，历史跟到新路径下
+    fn relocate(&self, old: &Path, new: &Path, is_dir: bool) {
         self.relocate_one(old, new);
-        if !new.is_dir() {
+        if !is_dir {
             return;
         }
         for entry in fs::read_dir(&self.root).into_iter().flatten().flatten() {
@@ -260,7 +290,6 @@ fn read_before(path: &Path) -> Before {
 
 fn record_save(store: &Store, path: &Path, before: Before, after: &[u8], now: u64) {
     static SWEEP: Once = Once::new();
-    let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     // 第一次保存、或文件被别的程序改过：先留下保存前的样子
     if let Some((bytes, modified)) = before {
         let _ = store.record(path, &bytes, modified.min(now.saturating_sub(1)));
@@ -270,15 +299,11 @@ fn record_save(store: &Store, path: &Path, before: Before, after: &[u8], now: u6
     SWEEP.call_once(|| store.sweep(now));
 }
 
-/// 写文件，并在历史里记一个版本。历史记不下来不影响保存。会压缩内容，在后台线程调用；
+/// 写文件，并在历史里记一个版本，记完才返回。历史记不下来不影响保存。会压缩内容，在后台线程调用；
 /// 打开着的文档用 [`write_detached`]
 pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let Some(store) = Store::global() else {
-        return fileio::write_atomic(path, bytes);
-    };
-    let before = read_before(path);
-    fileio::write_atomic(path, bytes)?;
-    record_save(&store, path, before, bytes, now_ms());
+    write_detached(path, bytes.to_vec())?;
+    flush();
     Ok(())
 }
 
@@ -296,15 +321,22 @@ pub fn write_detached(path: &Path, bytes: Vec<u8>) -> io::Result<()> {
     let before = read_before(path);
     fileio::write_atomic(path, &bytes)?;
     let (path, now) = (path.to_path_buf(), now_ms());
-    std::thread::spawn(move || record_save(&store, &path, before, &bytes, now));
+    QUEUE.push(move || record_save(&store, &path, before, &bytes, now));
     Ok(())
+}
+
+/// 等已经发生的保存、改名都记进历史。退出前调用，免得最后一次丢了
+pub fn flush() {
+    if Store::global().is_some() {
+        QUEUE.wait();
+    }
 }
 
 /// 一篇文档的所有版本，从新到旧
 pub fn versions(path: &Path) -> Vec<Version> {
     let Some(store) = Store::global() else { return Vec::new() };
     // 刚保存的那个版本可能还在记
-    let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    flush();
     let mut found = Store::versions_in(&store.dir(path));
     found.reverse();
     found
@@ -315,11 +347,11 @@ pub fn load(path: &Path, version: &Version) -> io::Result<Vec<u8>> {
     Store::global().ok_or(io::ErrorKind::NotFound)?.load(path, version)
 }
 
-/// 文档或文件夹改名、移动之后调用。要读历史目录，在后台线程调用
+/// 文档或文件夹改名、移动之后马上调用：排在改名前的保存后面、改名后的保存前面。不等它做完
 pub fn relocate(old: &Path, new: &Path) {
     if let Some(store) = Store::global() {
-        let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        store.relocate(old, new);
+        let (old, new, is_dir) = (old.to_path_buf(), new.to_path_buf(), new.is_dir());
+        QUEUE.push(move || store.relocate(&old, &new, is_dir));
     }
 }
 
@@ -381,8 +413,9 @@ mod tests {
         for (i, day) in [1, 2, 50, 100].into_iter().enumerate() {
             s.record(doc, format!("v{i}").as_bytes(), day * DAY).unwrap();
         }
+        // 从被取代时算：v1 在第 50 天才被取代，还没过期
         Store::prune(&s.dir(doc), 130 * DAY);
-        assert_eq!(texts(&s, doc), ["v2", "v3"]);
+        assert_eq!(texts(&s, doc), ["v1", "v2", "v3"]);
         Store::prune(&s.dir(doc), 1000 * DAY);
         assert_eq!(texts(&s, doc), ["v3"]);
         // 很久没动的文档在整体清理时一起删掉，别的文件夹不碰
@@ -391,6 +424,48 @@ mod tests {
         assert!(s.dir(doc).exists());
         s.sweep(1000 * DAY);
         assert!(!s.dir(doc).exists() && s.root.join("other").exists());
+        let _ = fs::remove_dir_all(&s.root);
+    }
+
+    #[test]
+    fn first_save_of_an_old_document_keeps_the_original() {
+        let s = store("old-doc");
+        let doc = Path::new("x.md");
+        record_save(&s, doc, Some((b"original".to_vec(), 10 * DAY)), b"edited", 210 * DAY);
+        assert_eq!(texts(&s, doc), ["original", "edited"]);
+        record_save(&s, doc, Some((b"edited".to_vec(), 210 * DAY)), b"again", 211 * DAY);
+        assert_eq!(texts(&s, doc), ["original", "edited", "again"]);
+        // 被取代满 90 天后才清掉
+        record_save(&s, doc, Some((b"again".to_vec(), 211 * DAY)), b"later", 301 * DAY);
+        assert_eq!(texts(&s, doc), ["edited", "again", "later"]);
+        let _ = fs::remove_dir_all(&s.root);
+    }
+
+    #[test]
+    fn queued_saves_and_renames_are_recorded_in_order() {
+        let s = store("queue");
+        let (a, b) = (s.root.join("docs").join("a.md"), s.root.join("docs").join("b.md"));
+        let queue = Queue::new();
+        let push = |doc: &Path, before: String, after: String| {
+            let (store, doc) = (Store { root: s.root.clone() }, doc.to_path_buf());
+            queue.push(move || {
+                // 先来的更慢，也不能被后来的抢先
+                if after == "v1" {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                record_save(&store, &doc, Some((before.into_bytes(), 1)), after.as_bytes(), 5_000);
+            });
+        };
+        for i in 1..=5 {
+            push(&a, format!("v{}", i - 1), format!("v{i}"));
+        }
+        let (store, old, new) = (Store { root: s.root.clone() }, a.clone(), b.clone());
+        queue.push(move || store.relocate(&old, &new, false));
+        queue.push(|| panic!("one failed job must not stop the others"));
+        push(&b, "v5".into(), "v6".into());
+        queue.wait();
+        assert_eq!(texts(&s, &b), ["v0", "v1", "v2", "v3", "v4", "v5", "v6"]);
+        assert!(texts(&s, &a).is_empty());
         let _ = fs::remove_dir_all(&s.root);
     }
 
@@ -425,7 +500,7 @@ mod tests {
         let (a, b) = (base.join("a.md"), base.join("b.md"));
         s.record(&a, b"1", 10).unwrap();
         s.record(&b, b"0", 5).unwrap();
-        s.relocate(&a, &b);
+        s.relocate(&a, &b, false);
         assert!(texts(&s, &a).is_empty());
         assert_eq!(texts(&s, &b), ["0", "1"], "新路径下原有的版本并到一起");
         // 文件夹改名：里面的文档都跟着走，同名开头的别的文件夹不动
@@ -433,7 +508,7 @@ mod tests {
         s.record(&other, b"x", 1).unwrap();
         let moved = s.root.join("moved");
         fs::create_dir_all(&moved).unwrap();
-        s.relocate(&base, &moved);
+        s.relocate(&base, &moved, true);
         assert_eq!(texts(&s, &moved.join("b.md")), ["0", "1"]);
         assert!(texts(&s, &b).is_empty());
         assert_eq!(texts(&s, &other), ["x"]);

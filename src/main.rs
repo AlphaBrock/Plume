@@ -345,6 +345,7 @@ fn main() {
             .detach();
             cx.on_app_quit(|_| {
                 storage::flush_prefs();
+                storage::history::flush();
                 async {}
             })
             .detach();

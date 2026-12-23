@@ -691,6 +691,7 @@ fn rename_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
         return Err(err);
     }
     history::relocate(&from, &to);
+    history::flush();
     Ok(json!({
         "path": paths::display(&from),
         "new_path": paths::display(&to),

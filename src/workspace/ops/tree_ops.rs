@@ -504,8 +504,7 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn after_entry_moved(&mut self, old: &Path, new: &Path, cx: &App) {
         // 所有标签（含当前标签）的路径和按路径存的恢复数据一起挪到新位置
         self.remap_tab_paths(old, new, cx);
-        let (from, to) = (old.to_path_buf(), new.to_path_buf());
-        cx.background_spawn(async move { storage::history::relocate(&from, &to) }).detach();
+        storage::history::relocate(old, new);
         self.save_session();
         let remap = |s: &mut String| {
             if let Some(p) = sidebar::remap_moved_path(Path::new(s.as_str()), old, new) {
