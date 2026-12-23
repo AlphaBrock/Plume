@@ -447,7 +447,10 @@ pub fn backlinks(
                 }
                 Link::Url { dest, url, .. } => {
                     let (p, _) = split_local(&url)?;
-                    resolve_path(p, path, root, &points_here).map(|_| dest)
+                    let (_, base) = resolve_path(p, path, root, &points_here)?;
+                    // 文档旁边就有同名的文件时，点开的是那一个，不是根目录下的
+                    let shadowed = base == Base::Root && resolve_path(p, path, None, &|f| f.exists()).is_some();
+                    (!shadowed).then_some(dest)
                 }
             })
             .collect();

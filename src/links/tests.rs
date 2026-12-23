@@ -136,6 +136,21 @@ fn finds_backlinks_of_both_kinds() {
 }
 
 #[test]
+fn a_file_next_to_the_document_wins_over_the_one_at_the_root() {
+    let d = Dir::new("back-near");
+    let top = d.write("README.md", "");
+    let near = d.write("sub/README.md", "");
+    d.write("sub/x.md", "[说明](README.md)\n");
+    d.write("other/y.md", "[说明](README.md)\n");
+    let names = |target: &Path| -> Vec<String> {
+        let (found, _) = backlinks(target, Some(&d.0), &[], &Unrelated::new(), &|| false);
+        found.iter().map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned()).collect()
+    };
+    assert_eq!(names(&top), ["y.md"], "旁边没有同名文件时才算到根目录");
+    assert_eq!(names(&near), ["x.md"]);
+}
+
+#[test]
 fn renaming_updates_wikilinks_and_relative_links() {
     let d = Dir::new("rename");
     d.write("旧名.md", "自己 [[旧名#节]]\n");
