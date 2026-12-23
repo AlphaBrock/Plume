@@ -29,10 +29,16 @@ pub fn move_to_recycle_bin(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 换成资源管理器认得的写法：绝对路径、只用反斜杠、不带 `.` 和 `..`。
+/// 文档里的相对地址拼出来是 `D:\笔记\./assets/图.png`，读文件没问题，但外壳接口和 `explorer.exe` 都不认，会打开别的文件夹。
+fn shell_path(path: &std::path::Path) -> std::path::PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// 在资源管理器里打开所在文件夹并选中它。
 /// 优先使用 `SHOpenFolderAndSelectItems`（支持含逗号/引号/Unicode 的文件名且复用已有窗口），失败再回退 `explorer.exe`。
 pub fn reveal_in_explorer(path: &std::path::Path) {
-    let path = path.to_path_buf();
+    let path = shell_path(path);
     let _ = std::thread::Builder::new()
         .name("plume-reveal-explorer".into())
         .spawn(move || {
@@ -63,7 +69,8 @@ pub fn reveal_in_explorer(path: &std::path::Path) {
 
 /// 在资源管理器中直接打开指定目录（目录尚不存在时自动创建）。
 pub fn open_folder_in_explorer(path: &std::path::Path) {
-    let _ = std::fs::create_dir_all(path);
+    let path = shell_path(path);
+    let _ = std::fs::create_dir_all(&path);
     let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
 }
 
@@ -128,4 +135,52 @@ pub fn open_local_path(path: &std::path::Path) -> bool {
         )
     };
     (res.0 as usize) > 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell_accepts(path: &std::path::Path) -> bool {
+        unsafe {
+            let pidl = ILCreateFromPathW(&HSTRING::from(path.as_os_str()));
+            if pidl.is_null() {
+                return false;
+            }
+            ILFree(Some(pidl));
+            true
+        }
+    }
+
+    #[test]
+    fn relative_image_paths_become_paths_the_shell_accepts() {
+        let root = std::env::temp_dir().join(format!("plume-shell-path-{}", std::process::id()));
+        let docs = root.join("文档");
+        let image = root.join("assets").join("图 1.png");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        std::fs::write(&image, b"x").unwrap();
+
+        let cases = [
+            (&root, "assets/图 1.png"),
+            (&root, "./assets/图 1.png"),
+            (&root, r".\assets\图 1.png"),
+            (&docs, "../assets/图%201.png"),
+        ];
+        let results: Vec<_> = cases
+            .iter()
+            .map(|(base, url)| {
+                let resolved = crate::media::image_cache::resolve_local_image_path(url, Some(base)).unwrap();
+                let path = shell_path(&resolved);
+                let accepted = shell_accepts(&path);
+                (*url, path, accepted)
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+
+        for (url, path, accepted) in results {
+            assert_eq!(path.as_os_str(), image.as_os_str(), "{url}");
+            assert!(accepted, "{url}");
+        }
+    }
 }
