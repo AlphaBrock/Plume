@@ -4,6 +4,50 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.7.0] - 2026-12-23
+
+### Added
+
+- **Wiki Links and Backlinks**: Link documents with `[[file]]`, `[[file#heading]]` or `[[file|text]]`, with file names completed after `[[`. A section under the outline lists the documents that link to the current one. After you rename or move a file in the file tree, Plume offers to update the links to it.
+- **Version History**: Every save keeps a version. Browse the versions of a document from the More menu, compare one with the current content, and restore it as one undoable step. Plume keeps up to 100 versions per document for 90 days.
+- **Spell Checking**: Misspelled words are underlined using the dictionaries built into Windows, with suggestions in the context menu. Code, formulas, links and Chinese, Japanese and Korean text are skipped. It is off by default under Settings → Editor.
+- **New Home Page**: Home is split into Recent and Library, with a folder tree, pinned documents, sortable columns and a search across the whole workspace. It can be used entirely from the keyboard.
+- **Context Menus for Every Object**: Images, links, code, formulas, diagrams, whiteboards, videos, footnotes, callouts, tasks and tables each have their own right-click menu with shortcuts shown. The Menu key or `Shift+F10` opens it at the caret.
+- **More Table Editing**: Drag rows and columns by their handles to move them, duplicate them, or sort the table by a column. Cells copied from Excel are pasted as cells instead of a picture.
+- **Upload Status on Images**: An image shows its PicGo upload progress in place. A failed upload keeps the local image, gives the reason and retries on click. You can also upload all local images at once, and Plume starts PicGo when it is not running.
+- **GBK Documents**: Files in GBK encoding can be opened, searched, replaced and saved, and keep their encoding.
+- **Animation Setting**: Settings → General → Animations can follow Windows, reduce motion or keep it on.
+
+### Improved & Performance
+
+- **New Look for Exports**: Web pages, PDF and Word documents now share one calmer design, with larger titles, more white space and lighter tables.
+- **Sharp When Zoomed In**: SVG images, Mermaid diagrams and whiteboards are redrawn at screen resolution when you zoom in the image viewer, instead of turning blurry.
+- **Smoother Whiteboards**: Large boards open faster and stay smooth when panning, zooming and dragging. Panels and dialogs use the same motion as the rest of the app.
+- **Better Mermaid Layout**: Flowcharts imported into a whiteboard get short, straight links, and subgraphs can run against the diagram's direction.
+- **More Responsive Editing**: Switching tabs, copying large selections, counting words, adding large videos and reviewing long AI rewrites no longer hold up the editor.
+- **Tighter Security**: Updates are installed only from the official repository and with a valid SHA-256 checksum. Exported web pages can no longer run scripts embedded in a document, and AI tools are kept more strictly inside your workspaces.
+- **Tidier Interface**: Dialogs share one style, popups drop repeated text, and the release notes page lists every version in one place.
+
+### Fixed
+
+- Fixed source-mode text being lost after staying on the home page, minimizing the window or leaving it in the background.
+- Fixed the unsaved-changes dialog saving the wrong document when another file was opened while it was showing.
+- Fixed crash recovery missing changes in background tabs and open whiteboards.
+- Fixed AI edits overwriting a file that had changed on disk.
+- Fixed exports losing content, including pasted images, merged table cells, list numbers and collapsed sections.
+- Fixed a failed PDF export deleting the previous file, and exports replacing an existing file without asking.
+- Fixed lists, quotes and tables turning into paragraphs in documents that start with an unclosed `---`, and undoing a whole-document change reformatting the file.
+- Fixed images not loading from folders with Chinese names or from network shares, and a crash with local videos in such folders.
+- Fixed editing a link nesting a new link inside the old one.
+- Fixed `AltGr` running shortcuts instead of typing letters on keyboards such as Polish.
+- Fixed tables inserted in source mode being invalid, and undo after leaving source mode also taking back an earlier edit.
+- Fixed whiteboard text not accepting typed letters, stuck drags, lost undo steps, and Excalidraw attributes such as links, locks and crops being dropped on save.
+- Fixed shortcuts no longer working after closing the workspace search, and Replace All using a query edited after the results were shown.
+- Fixed crashes and hangs caused by very deeply nested quotes or HTML, damaged whiteboard files and Gantt charts with a mistyped time.
+- Fixed unresponsive remote images holding up local ones.
+- Fixed saving a file resetting its permissions, hidden flag and creation time.
+- Fixed Plume taking over `.md` files that already open in another program.
+
 ## [0.6.1] - 2026-12-18
 
 ### Added
