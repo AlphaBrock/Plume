@@ -17,14 +17,14 @@ use crate::whiteboard::core::model::{
 use crate::whiteboard::core::layout;
 use crate::whiteboard::interaction::editor::{Hover, Tool};
 use crate::whiteboard::render::cursor::ToolCursor;
-use crate::whiteboard::render::{Camera, Renderer, View, footprint, measure};
+use crate::whiteboard::render::{Camera, Renderer, View, decode_photo, footprint, measure};
 use crate::whiteboard::platform;
 
 use super::{FrameLayers, LaserPoint, WhiteboardSession, laser_strokes};
 
 const ERASE_FADE: f32 = 0.25;
 
-/// 缩放停下来多久后把矢量图和字重画清楚
+/// 缩放停下来多久后把图片和字重画清楚
 const SHARPEN_DELAY: Duration = Duration::from_millis(120);
 /// 重画之前分几次备好清楚的字：每次最多花多久，两次之间让出多久
 const SHARPEN_SLICE: Duration = Duration::from_millis(6);
@@ -86,10 +86,25 @@ fn scene_pt_to_screen_rect(p: Vec2, cam: Camera, pad_px: f32) -> Rect {
 impl WhiteboardSession {
     // ---- 双层合成绘制（底图层 + 脏矩形活动层） ----
 
-    /// 等缩放停稳，一小段一小段地备好清楚的字，再重画。
+    /// 等缩放停稳，在后台解码不够大的照片，再一小段一小段地备好清楚的字，然后重画。
     pub(super) fn sharpen_later(scale: f32, dark: bool, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SHARPEN_DELAY).await;
+            let Ok((view, photos)) = this.update(cx, |this, _| {
+                let view = View { camera: this.editor.camera, scale, dark, bgra: true };
+                let area = ((this.size.x * scale).round() as u32, (this.size.y * scale).round() as u32);
+                (view, this.renderer.photos_to_decode(&this.editor.elements, &view, area))
+            }) else {
+                return;
+            };
+            // 一张一张来，不同时占着好几张原图的内存
+            for (picture, shown) in photos {
+                let source = picture.clone();
+                let pixmap = cx.background_executor().spawn(async move { decode_photo(&source, &view) }).await;
+                if this.update(cx, |this, _| this.renderer.put_photo(&picture, pixmap, shown, &view)).is_err() {
+                    return;
+                }
+            }
             let mut next = Some(0);
             while let Some(from) = next {
                 let Ok(rest) = this.update(cx, |this, _| {
@@ -155,6 +170,7 @@ impl WhiteboardSession {
         // 停下来到备好清楚的字之前也先用拉伸的，不然鼠标一动就会提前重画全部的字
         let hurry = zooming || (self.base_stretched && !self.sharp_ready);
         self.renderer.begin_frame(hurry);
+        self.renderer.defer_photos = true;
 
         // 1. 底图层：仅包含非活动元素，拖动/选框/光标闪烁/激光笔均不触发底图重绘与上传
         let mut base_hasher = DefaultHasher::new();
@@ -180,6 +196,11 @@ impl WhiteboardSession {
             }
             self.renderer.trim(&editor.elements);
             self.base_stretched = self.renderer.stretched;
+            if self.base_stretched && !hurry {
+                // 平移进来的照片不够大：再备一次
+                self.sharp_ready = false;
+                self.sharpen = None;
+            }
             let img = RgbaImage::from_raw(width, height, pixmap.take())?;
             let img = Arc::new(RenderImage::new(vec![Frame::new(img)]));
             if let Some((_, old)) = self.base_layer.replace((base_key, img.clone())) {
@@ -193,6 +214,7 @@ impl WhiteboardSession {
         }
         // 活动层只有正在改的几个元素，直接画清楚；导出预览也用同一个 renderer
         self.renderer.hurry = false;
+        self.renderer.defer_photos = false;
 
         // 2. 活动层：收集本帧需叠加绘制的动态内容并计算紧贴脏矩形
         let has_active = !active.is_empty();

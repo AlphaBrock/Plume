@@ -332,6 +332,15 @@ impl<K: Clone + Eq + Hash> PixmapCache<K> {
         Some(entry.pixmap.clone())
     }
 
+    /// 不管够不够大都拿来用，并记下要画多宽，后面按这个大小补。
+    fn get_any_size(&mut self, key: &K, shown: u32) -> Option<Option<Rc<Pixmap>>> {
+        let entry = self.entries.get_mut(key)?;
+        let shown = if entry.frame == self.frame { shown.max(entry.shown) } else { shown };
+        self.clock += 1;
+        (entry.used, entry.frame, entry.shown) = (self.clock, self.frame, shown);
+        Some(entry.pixmap.clone())
+    }
+
     fn insert(&mut self, key: K, pixmap: Option<Rc<Pixmap>>, shown: u32) {
         self.clock += 1;
         let entry = CachedPixmap { pixmap, used: self.clock, frame: self.frame, shown, reduced: false };
@@ -360,6 +369,36 @@ impl<K: Clone + Eq + Hash> PixmapCache<K> {
             }
         }
     }
+}
+
+/// 照片只解码一次，画的时候再缩放，也不随深色模式换颜色，所以键里没有大小。
+fn photo_key(picture: &Picture, view: &View) -> PictureCacheKey {
+    (picture.id.clone(), 0, 0, false, view.bgra)
+}
+
+/// 按原来的大小解码照片。
+pub fn decode_photo(picture: &Picture, view: &View) -> Option<Pixmap> {
+    render_picture(picture, 0, 0, view)
+}
+
+/// 把图片变成位图，颜色按 `view` 排好。
+fn render_picture(picture: &Picture, width: u32, height: u32, view: &View) -> Option<Pixmap> {
+    // 矢量图大多是图表，深色模式下和其他元素一样换颜色；照片不换
+    let tone = View { dark: view.dark && picture::is_vector(picture), ..*view };
+    let mut pixmap = picture::rasterize(picture, width, height)?;
+    if tone.dark || tone.bgra {
+        for pixel in pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut() {
+            let alpha = pixel[3] as u32;
+            if alpha == 0 {
+                continue;
+            }
+            let plain = |value: u8| (value as u32 * 255 / alpha).min(255) as u8;
+            let color = tone.color(Color(plain(pixel[0]), plain(pixel[1]), plain(pixel[2])));
+            let scaled = |value: u8| (value as u32 * alpha / 255) as u8;
+            pixel[..3].copy_from_slice(&[scaled(color.0), scaled(color.1), scaled(color.2)]);
+        }
+    }
+    Some(pixmap)
 }
 
 /// 缩到一半大小，直到再缩就比画出来的还小。
@@ -398,7 +437,9 @@ pub struct Renderer {
     pictures: PixmapCache<PictureCacheKey>,
     /// 正在缩放：矢量图和字先拉伸手头已有的位图，停下来再按新大小画清楚
     pub hurry: bool,
-    /// 这一帧有矢量图或者字是拉伸的
+    /// 照片缩小过、现在不够大时先拉伸，由调用方在后台解码好再换上；导出这类只画一次的不开
+    pub defer_photos: bool,
+    /// 这一帧有图片或者字是拉伸的
     pub stretched: bool,
 }
 
@@ -412,6 +453,7 @@ impl Default for Renderer {
             text_time: Duration::ZERO,
             pictures: PixmapCache::new(PICTURE_CACHE_BYTES),
             hurry: false,
+            defer_photos: false,
             stretched: false,
         }
     }
@@ -486,6 +528,13 @@ impl Renderer {
         if let Some(cached) = self.pictures.get(&key, shown) {
             return cached;
         }
+        if !vector
+            && self.defer_photos
+            && let Some(cached) = self.pictures.get_any_size(&key, shown)
+        {
+            self.stretched = true;
+            return cached;
+        }
         if vector && self.hurry {
             let same = |other: &&PictureCacheKey| other.0 == key.0 && (other.3, other.4) == (key.3, key.4);
             let nearest = self.pictures.entries.keys().filter(same).max_by_key(|other| other.1).cloned();
@@ -497,24 +546,32 @@ impl Renderer {
         if !vector {
             self.shrink_pictures();
         }
-        let mut pixmap = picture::rasterize(picture, width, height);
-        if let Some(pixmap) = pixmap.as_mut().filter(|_| dark || view.bgra) {
-            // 矢量图大多是图表，深色模式下和其他元素一样换颜色；照片不换
-            let tone = View { dark, ..*view };
-            for pixel in pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut() {
-                let alpha = pixel[3] as u32;
-                if alpha == 0 {
-                    continue;
-                }
-                let plain = |value: u8| (value as u32 * 255 / alpha).min(255) as u8;
-                let color = tone.color(Color(plain(pixel[0]), plain(pixel[1]), plain(pixel[2])));
-                let scaled = |value: u8| (value as u32 * alpha / 255) as u8;
-                pixel[..3].copy_from_slice(&[scaled(color.0), scaled(color.1), scaled(color.2)]);
-            }
-        }
-        let pixmap = pixmap.map(Rc::new);
+        let pixmap = render_picture(picture, width, height, view).map(Rc::new);
         self.pictures.insert(key, pixmap.clone(), shown);
         pixmap
+    }
+
+    /// 上一帧看得见、因为缩小过而被拉伸的照片，连同要画多宽。解码用 [`decode_photo`]，可以放到别的线程。
+    pub fn photos_to_decode(&self, elements: &[Element], view: &View, (width, height): (u32, u32)) -> Vec<(Picture, u32)> {
+        let visible = view.visible(width, height);
+        let mut seen = HashSet::new();
+        elements
+            .iter()
+            .filter(|element| element.kind == Kind::Image && on_screen(element, visible))
+            .filter_map(|element| element.picture.as_ref())
+            .filter(|picture| !picture::is_vector(picture) && seen.insert(picture.id.as_str()))
+            .filter_map(|picture| {
+                let entry = self.pictures.entries.get(&photo_key(picture, view))?;
+                let small = entry.reduced && entry.pixmap.as_ref().is_some_and(|pixmap| pixmap.width() < entry.shown);
+                small.then(|| (picture.clone(), entry.shown))
+            })
+            .collect()
+    }
+
+    /// 换上解码好的照片。
+    pub fn put_photo(&mut self, picture: &Picture, pixmap: Option<Pixmap>, shown: u32, view: &View) {
+        self.shrink_pictures();
+        self.pictures.insert(photo_key(picture, view), pixmap.map(Rc::new), shown);
     }
 
     /// 照片一多就把它们缩到画出来够用的大小，免得一屏缩略图占几百兆，也免得放不下的每帧重新解码。
@@ -1516,6 +1573,46 @@ mod tests {
         let sharp = draw(&mut renderer, &near, false);
         assert!(!renderer.stretched);
         assert_eq!(renderer.texts.entries.len(), prepared);
+        assert_eq!(sharp.data(), draw(&mut Renderer::default(), &near, false).data());
+    }
+
+    #[test]
+    fn a_reduced_photo_is_stretched_until_the_sharp_one_is_decoded() {
+        let mut png = Vec::new();
+        let pixels = image::RgbaImage::from_fn(64, 64, |x, y| image::Rgba([x as u8 * 4, y as u8 * 4, 90, 255]));
+        image::DynamicImage::from(pixels).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut photo = clean(Kind::Image, 0., 0., 16., 16.);
+        photo.picture = picture::from_bytes(png).map(|(picture, _)| picture);
+        let elements = [photo];
+        let draw = |renderer: &mut Renderer, view: &View, defer: bool| {
+            let mut target = canvas(view);
+            renderer.begin_frame(false);
+            renderer.defer_photos = defer;
+            renderer.draw(&mut target, &elements[0], view, 1.);
+            target
+        };
+        let near = View { camera: Camera { zoom: 3., ..LIGHT.camera }, ..LIGHT };
+        let size = (canvas(&near).width(), canvas(&near).height());
+        let mut renderer = Renderer::default();
+        draw(&mut renderer, &LIGHT, true);
+        assert!(!renderer.stretched);
+        // 照片多的时候缩到够用的大小
+        let entry = renderer.pictures.entries.values_mut().next().unwrap();
+        entry.pixmap = halved(entry.pixmap.as_ref().unwrap(), 16).map(Rc::new);
+        entry.reduced = true;
+        assert!(renderer.photos_to_decode(&elements, &LIGHT, size).is_empty());
+
+        // 放大后先拉伸小的，不在这一帧里解码
+        draw(&mut renderer, &near, true);
+        assert!(renderer.stretched);
+        let waiting = renderer.photos_to_decode(&elements, &near, size);
+        assert_eq!(waiting.iter().map(|(_, shown)| *shown).collect::<Vec<_>>(), [48]);
+        for (picture, shown) in waiting {
+            let pixmap = decode_photo(&picture, &near);
+            renderer.put_photo(&picture, pixmap, shown, &near);
+        }
+        let sharp = draw(&mut renderer, &near, true);
+        assert!(!renderer.stretched && renderer.photos_to_decode(&elements, &near, size).is_empty());
         assert_eq!(sharp.data(), draw(&mut Renderer::default(), &near, false).data());
     }
 

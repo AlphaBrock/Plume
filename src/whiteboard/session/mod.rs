@@ -143,7 +143,7 @@ pub struct WhiteboardSession {
     hover: Hover,
     /// 底图层（静态非活动元素），仅当底图元素或镜头变化时重画并上传 GPU
     base_layer: Option<(u64, Arc<RenderImage>)>,
-    /// 底图里有矢量图或者字是缩放途中拉伸的，停下来要重画清楚
+    /// 底图里有图片或者字是拉伸的，停下来要重画清楚
     base_stretched: bool,
     /// 清楚的字备好了，下一帧可以重画
     sharp_ready: bool,
