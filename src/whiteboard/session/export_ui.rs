@@ -22,6 +22,7 @@ use crate::whiteboard::core::model::{Vec2, vec2};
 use crate::whiteboard::render;
 
 use super::WhiteboardSession;
+use super::base::lock;
 
 const EXPORT_PREVIEW: (f32, f32) = (560., 320.);
 const EXPORT_SCALES: [f32; 3] = [1., 2., 3.];
@@ -173,7 +174,8 @@ impl WhiteboardSession {
         let fit = (EXPORT_PREVIEW.0 / area.w.max(1.))
             .min(EXPORT_PREVIEW.1 / area.h.max(1.))
             .min(1.);
-        let pixmap = render::export(&mut self.renderer, &chosen, fit * window_scale, background);
+        self.base_job = None;
+        let pixmap = render::export(&mut lock(&self.renderer), &chosen, fit * window_scale, background);
         let image = pixmap.and_then(to_image);
         if let Some(dialog) = &mut self.export {
             if let Some(old) = std::mem::replace(&mut dialog.preview, image) {

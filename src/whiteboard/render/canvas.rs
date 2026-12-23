@@ -1,10 +1,9 @@
 //! 把元素画到位图上。窗口里的画面和导出的图片用同一套代码，所见即所得。
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tiny_skia::{
@@ -119,15 +118,14 @@ impl MeasureCache {
     }
 }
 
-thread_local! {
-    static MEASURED: RefCell<MeasureCache> = RefCell::default();
-}
+/// 界面和后台画底图的线程共用一份
+static MEASURED: LazyLock<Mutex<MeasureCache>> = LazyLock::new(Mutex::default);
 
 /// 用系统字体量文字，结果换算成画布单位。
 pub fn measure(text: &str, size: f32, font: Font) -> (f32, f32) {
     let pixels = size.round().max(1.);
     let sample = if text.is_empty() { "Ag" } else { text };
-    let (width, height) = MEASURED.with_borrow_mut(|cache| cache.size(sample, pixels as i32, font));
+    let (width, height) = MEASURED.lock().unwrap_or_else(PoisonError::into_inner).size(sample, pixels as i32, font);
     let ratio = size / pixels;
     (if text.is_empty() { 0. } else { width as f32 * ratio }, height as f32 * ratio)
 }
@@ -289,7 +287,7 @@ type PictureCacheKey = (String, u32, u32, bool, bool);
 
 struct CachedPixmap {
     /// 解码失败的是 None，也记下来，不用每帧重试
-    pixmap: Option<Rc<Pixmap>>,
+    pixmap: Option<Arc<Pixmap>>,
     /// 最近一次用到是第几次取用、第几帧
     used: u64,
     frame: u64,
@@ -321,7 +319,7 @@ impl<K: Clone + Eq + Hash> PixmapCache<K> {
     }
 
     /// 缩小过的那份不够大时当作没有，要重新生成。
-    fn get(&mut self, key: &K, shown: u32) -> Option<Option<Rc<Pixmap>>> {
+    fn get(&mut self, key: &K, shown: u32) -> Option<Option<Arc<Pixmap>>> {
         let entry = self.entries.get_mut(key)?;
         let shown = if entry.frame == self.frame { shown.max(entry.shown) } else { shown };
         if entry.reduced && entry.pixmap.as_ref().is_some_and(|pixmap| pixmap.width() < shown) {
@@ -333,7 +331,7 @@ impl<K: Clone + Eq + Hash> PixmapCache<K> {
     }
 
     /// 不管够不够大都拿来用，并记下要画多宽，后面按这个大小补。
-    fn get_any_size(&mut self, key: &K, shown: u32) -> Option<Option<Rc<Pixmap>>> {
+    fn get_any_size(&mut self, key: &K, shown: u32) -> Option<Option<Arc<Pixmap>>> {
         let entry = self.entries.get_mut(key)?;
         let shown = if entry.frame == self.frame { shown.max(entry.shown) } else { shown };
         self.clock += 1;
@@ -341,7 +339,7 @@ impl<K: Clone + Eq + Hash> PixmapCache<K> {
         Some(entry.pixmap.clone())
     }
 
-    fn insert(&mut self, key: K, pixmap: Option<Rc<Pixmap>>, shown: u32) {
+    fn insert(&mut self, key: K, pixmap: Option<Arc<Pixmap>>, shown: u32) {
         self.clock += 1;
         let entry = CachedPixmap { pixmap, used: self.clock, frame: self.frame, shown, reduced: false };
         self.bytes += entry.bytes();
@@ -427,8 +425,8 @@ fn halved(pixmap: &Pixmap, shown: u32) -> Option<Pixmap> {
 }
 
 pub struct Renderer {
-    shapes: HashMap<String, (u64, Rc<Vec<Op>>)>,
-    layouts: HashMap<String, (u64, Rc<TextLayout>)>,
+    shapes: HashMap<String, (u64, Arc<Vec<Op>>)>,
+    layouts: HashMap<String, (u64, Arc<TextLayout>)>,
     texts: PixmapCache<TextKey>,
     /// 每段字最近一次画的字号，缩放途中靠它找手头已有的那份
     text_sizes: HashMap<(String, Font, Color), i32>,
@@ -441,6 +439,8 @@ pub struct Renderer {
     pub defer_photos: bool,
     /// 这一帧有图片或者字是拉伸的
     pub stretched: bool,
+    /// 正在画草图，见 [`Renderer::sketch`]
+    sketching: bool,
 }
 
 impl Default for Renderer {
@@ -455,6 +455,7 @@ impl Default for Renderer {
             hurry: false,
             defer_photos: false,
             stretched: false,
+            sketching: false,
         }
     }
 }
@@ -469,7 +470,7 @@ impl Renderer {
         self.text_time = Duration::ZERO;
     }
 
-    fn shape(&mut self, element: &Element) -> Rc<Vec<Op>> {
+    fn shape(&mut self, element: &Element) -> Arc<Vec<Op>> {
         let mut hasher = DefaultHasher::new();
         element.hash_shape(&mut hasher);
         let key = hasher.finish();
@@ -478,13 +479,13 @@ impl Renderer {
         {
             return ops.clone();
         }
-        let ops = Rc::new(rough::ops(element));
+        let ops = Arc::new(rough::ops(element));
         self.shapes.insert(element.id.clone(), (key, ops.clone()));
         ops
     }
 
     /// 排版要反复量文字，按内容缓存。
-    fn layout(&mut self, element: &Element) -> Rc<TextLayout> {
+    fn layout(&mut self, element: &Element) -> Arc<TextLayout> {
         let mut hasher = DefaultHasher::new();
         (element.kind, &element.text).hash(&mut hasher);
         for value in [element.width, element.height, element.style.font_size] {
@@ -504,7 +505,7 @@ impl Renderer {
         {
             return layout.clone();
         }
-        let layout = Rc::new(layout::layout(element, measure));
+        let layout = Arc::new(layout::layout(element, measure));
         self.layouts.insert(element.id.clone(), (key, layout.clone()));
         layout
     }
@@ -518,8 +519,22 @@ impl Renderer {
         }
     }
 
-    fn picture(&mut self, picture: &Picture, width: u32, height: u32, view: &View) -> Option<Rc<Pixmap>> {
+    /// 画一张很小的草图里的元素：字一律画成淡色的条（缩得太小会糊成黑块），图片只用手头已有的位图，
+    /// 没有就留个框。不解码，也不占缓存。
+    pub fn sketch(&mut self, target: &mut Pixmap, element: &Element, view: &View) {
+        self.sketching = true;
+        self.draw(target, element, view, 1.);
+        self.sketching = false;
+    }
+
+    fn picture(&mut self, picture: &Picture, width: u32, height: u32, view: &View) -> Option<Arc<Pixmap>> {
         let vector = picture::is_vector(picture);
+        if self.sketching {
+            // 不经过 get：它会记下画出来多宽，草图这么小，照片会被当成够清楚而不再补
+            let same = |key: &&PictureCacheKey| key.0 == picture.id && (key.3, key.4) == (view.dark && vector, view.bgra);
+            let largest = self.pictures.entries.keys().filter(same).max_by_key(|key| key.1)?;
+            return self.pictures.entries[largest].pixmap.clone();
+        }
         let shown = width;
         // 位图只解码一次，画的时候再缩放
         let (width, height) = if vector { (width, height) } else { (0, 0) };
@@ -546,7 +561,7 @@ impl Renderer {
         if !vector {
             self.shrink_pictures();
         }
-        let pixmap = render_picture(picture, width, height, view).map(Rc::new);
+        let pixmap = render_picture(picture, width, height, view).map(Arc::new);
         self.pictures.insert(key, pixmap.clone(), shown);
         pixmap
     }
@@ -571,7 +586,7 @@ impl Renderer {
     /// 换上解码好的照片。
     pub fn put_photo(&mut self, picture: &Picture, pixmap: Option<Pixmap>, shown: u32, view: &View) {
         self.shrink_pictures();
-        self.pictures.insert(photo_key(picture, view), pixmap.map(Rc::new), shown);
+        self.pictures.insert(photo_key(picture, view), pixmap.map(Arc::new), shown);
     }
 
     /// 照片一多就把它们缩到画出来够用的大小，免得一屏缩略图占几百兆，也免得放不下的每帧重新解码。
@@ -584,19 +599,19 @@ impl Renderer {
                 continue;
             };
             self.pictures.bytes -= entry.bytes();
-            entry.pixmap = Some(Rc::new(small));
+            entry.pixmap = Some(Arc::new(small));
             self.pictures.bytes += entry.bytes();
             entry.reduced = true;
         }
     }
 
-    fn text(&mut self, text: &str, size: i32, font: Font, color: Color) -> Rc<Pixmap> {
+    fn text(&mut self, text: &str, size: i32, font: Font, color: Color) -> Arc<Pixmap> {
         let key = (text.to_string(), size, font, color);
         if let Some(Some(pixmap)) = self.texts.get(&key, 0) {
             return pixmap;
         }
         let started = Instant::now();
-        let pixmap = Rc::new(tint(&platform::render_text(text, size, font), color));
+        let pixmap = Arc::new(tint(&platform::render_text(text, size, font), color));
         self.texts.insert(key, Some(pixmap.clone()), 0);
         self.text_sizes.insert((text.to_string(), font, color), size);
         // 位图早被清掉的字不用再记着字号
@@ -610,7 +625,7 @@ impl Renderer {
 
     /// 缩放途中用的字：大小合适的现成就用，差得不多的拿来拉伸，其余的在时间用完之前画新的。
     /// 返回位图和它的字号，时间用完了手头又没有时返回 None。
-    fn hurried_text(&mut self, text: &str, size: i32, font: Font, color: Color) -> Option<(Rc<Pixmap>, i32)> {
+    fn hurried_text(&mut self, text: &str, size: i32, font: Font, color: Color) -> Option<(Arc<Pixmap>, i32)> {
         if let Some(Some(pixmap)) = self.texts.get(&(text.to_string(), size, font, color), 0) {
             return Some((pixmap, size));
         }
@@ -630,43 +645,6 @@ impl Renderer {
             return None;
         }
         Some((self.text(text, size, font, color), size))
-    }
-
-    /// 缩放停下来以后，趁画清楚之前把看得见的字按现在的大小分几次备好，免得一下子卡住。
-    /// 从第 `from` 个元素开始，最多花 `limit`；没备完时返回下次从哪个开始。
-    pub fn prepare_texts(
-        &mut self,
-        elements: &[Element],
-        from: usize,
-        view: &View,
-        (width, height): (u32, u32),
-        limit: Duration,
-    ) -> Option<usize> {
-        let started = Instant::now();
-        let visible = view.visible(width, height);
-        for (index, element) in elements.iter().enumerate().skip(from) {
-            // 每次至少备好一个，不会原地打转
-            if index > from && started.elapsed() >= limit {
-                return Some(index);
-            }
-            if !on_screen(element, visible) || matches!(element.kind, Kind::Image | Kind::Comment) {
-                continue;
-            }
-            if !element.text.is_empty() {
-                let layout = self.layout(element);
-                for line in &layout.lines {
-                    let content = element.text[line.range.clone()].trim_end();
-                    if !content.is_empty() {
-                        self.text(content, raster_size(layout.font_size, view), layout.font, view.color(layout.color));
-                    }
-                }
-            }
-            if element.kind == Kind::Sticky && layout::date_origin(element, measure).is_some() {
-                let color = view.color(element.style.stroke);
-                self.text(element.date.trim_end(), raster_size(layout::DATE_SIZE, view), element.style.font, color);
-            }
-        }
-        None
     }
 
     /// fade 小于 1 时元素变淡，橡皮擦划过还没松手的元素这样显示。
@@ -732,7 +710,9 @@ impl Renderer {
         let factor = view.factor();
         let wanted = font_size * factor;
         let size = raster_size(font_size, view);
-        let shown = if self.hurry {
+        let shown = if self.sketching {
+            None
+        } else if self.hurry {
             self.hurried_text(content, size, font, view.color(color))
         } else {
             Some((self.text(content, size, font, view.color(color)), size))
@@ -1355,7 +1335,7 @@ mod tests {
 
     #[test]
     fn pixmap_cache_stays_within_its_budget_but_keeps_what_the_frame_uses() {
-        let pixmap = || Some(Rc::new(Pixmap::new(16, 16).unwrap()));
+        let pixmap = || Some(Arc::new(Pixmap::new(16, 16).unwrap()));
         let one = 128 + 16 * 16 * 4;
         let mut cache = PixmapCache::new((one * 4, one * 8));
         for n in 0..4 {
@@ -1391,7 +1371,7 @@ mod tests {
         assert!(halved(&big, 201).is_none());
         // 缩小过的那份不够大了，要重新解码
         let mut cache = PixmapCache::new(PICTURE_CACHE_BYTES);
-        cache.insert(1, Some(Rc::new(small)), 90);
+        cache.insert(1, Some(Arc::new(small)), 90);
         cache.entries.get_mut(&1).unwrap().reduced = true;
         assert!(cache.get(&1, 100).is_some());
         assert!(cache.get(&1, 101).is_none());
@@ -1537,7 +1517,7 @@ mod tests {
     }
 
     #[test]
-    fn zooming_stretches_text_until_the_sharp_one_is_prepared() {
+    fn zooming_stretches_text_until_the_sharp_one_is_drawn() {
         let labelled = |id: usize| {
             let mut element = clean(Kind::Rectangle, 10. + id as f32 * 30., 10., 28., 40.);
             (element.id, element.text) = (format!("e{id}"), format!("字{id}"));
@@ -1561,19 +1541,23 @@ mod tests {
         assert!(renderer.stretched);
         assert_eq!(renderer.texts.entries.len(), drawn);
 
-        // 一次备一个也能备完，备好以后画出来和直接画一样，也不再画新的字
-        let size = (canvas(&near).width(), canvas(&near).height());
-        let (mut next, mut rounds) = (Some(0), 0);
-        while let Some(from) = next {
-            next = renderer.prepare_texts(&elements, from, &near, size, Duration::ZERO);
-            rounds += 1;
-        }
-        assert_eq!(rounds, elements.len());
-        let prepared = renderer.texts.entries.len();
+        // 停下来画清楚的，和直接画一样
         let sharp = draw(&mut renderer, &near, false);
         assert!(!renderer.stretched);
-        assert_eq!(renderer.texts.entries.len(), prepared);
         assert_eq!(sharp.data(), draw(&mut Renderer::default(), &near, false).data());
+    }
+
+    #[test]
+    fn a_sketch_leaves_the_caches_alone() {
+        let mut element = clean(Kind::Text, 0., 0., 90., 30.);
+        element.text = "字 text".into();
+        let view = View { camera: Camera::default(), scale: 1., dark: false, bgra: false };
+        let mut renderer = Renderer::default();
+        let mut target = canvas(&view);
+        let blank = target.clone();
+        renderer.sketch(&mut target, &element, &view);
+        assert_ne!(target.data(), blank.data(), "字要占个位置");
+        assert!(renderer.texts.entries.is_empty() && !renderer.stretched);
     }
 
     #[test]
@@ -1598,7 +1582,7 @@ mod tests {
         assert!(!renderer.stretched);
         // 照片多的时候缩到够用的大小
         let entry = renderer.pictures.entries.values_mut().next().unwrap();
-        entry.pixmap = halved(entry.pixmap.as_ref().unwrap(), 16).map(Rc::new);
+        entry.pixmap = halved(entry.pixmap.as_ref().unwrap(), 16).map(Arc::new);
         entry.reduced = true;
         assert!(renderer.photos_to_decode(&elements, &LIGHT, size).is_empty());
 
@@ -1700,9 +1684,9 @@ mod tests {
         let mut shape = clean(Kind::Rectangle, 0., 0., 50., 50.);
         let first = renderer.shape(&shape);
         shape.translate(vec2(5., 5.));
-        assert!(Rc::ptr_eq(&first, &renderer.shape(&shape)));
+        assert!(Arc::ptr_eq(&first, &renderer.shape(&shape)));
         shape.width = 60.;
-        assert!(!Rc::ptr_eq(&first, &renderer.shape(&shape)));
+        assert!(!Arc::ptr_eq(&first, &renderer.shape(&shape)));
         renderer.trim(&[]);
         assert_eq!(renderer.shapes.len(), 1);
     }

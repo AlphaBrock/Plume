@@ -26,6 +26,8 @@ notify = "8"
 raw-window-handle = "0.6"
 # 全局搜索的匹配器；gpui 已经依赖它，直接用不增加体积
 regex = "1"
+# 白板每帧核对几千个元素有没有变，标准库的哈希太慢；依赖树里本来就有
+rustc-hash = "2"
 # 读写 GBK 编码的旧文件；依赖树里本来就有，直接用不增加体积
 encoding_rs = "0.8"
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }

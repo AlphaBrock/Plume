@@ -5,6 +5,7 @@
 //! - 每次替换图层与 `Drop` 时均通过 `image_cache::queue_drop_image` 释放 GPU 纹理；
 //! - `Drop` 时关闭 `WHITEBOARD_ACTIVE` 门控，退出后普通 Markdown 编辑零拦截开销。
 
+mod base;
 mod comments;
 mod export_ui;
 mod find_ui;
@@ -22,7 +23,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
@@ -34,7 +35,7 @@ use gpui_kit::component::{WindowExt, v_flex};
 use gpui_kit::{
     Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     FontWeight, Hsla, MouseButton, Pixels, Point as GpuiPoint, Render, RenderImage, Rgba,
-    ScrollHandle, SharedString, Subscription, Task, UTF16Selection, Window, canvas, div, prelude::*,
+    ScrollHandle, SharedString, Subscription, UTF16Selection, Window, canvas, div, prelude::*,
     px,
 };
 
@@ -42,7 +43,7 @@ use crate::Shell;
 use crate::media::image_cache;
 use crate::ui::{motion, theme};
 use crate::whiteboard::codec::file::{self, SceneExtras};
-use crate::whiteboard::core::model::{Color, Element, Vec2, vec2};
+use crate::whiteboard::core::model::{Color, Element, Rect, Vec2, vec2};
 use crate::whiteboard::core::text_edit;
 use crate::whiteboard::interaction::editor::{Editor, Hover, Modifiers};
 use crate::whiteboard::render::glyphs::{self, Glyph};
@@ -129,25 +130,32 @@ fn to_modifiers(m: &gpui_kit::Modifiers) -> Modifiers {
 
 struct FrameLayers {
     base: Arc<RenderImage>,
+    /// 底图贴在哪里：镜头正在动时和画布不重合
+    base_area: Bounds<Pixels>,
     overlay: Option<(Bounds<Pixels>, Arc<RenderImage>)>,
 }
 
 pub struct WhiteboardSession {
     editor: Editor,
-    renderer: Renderer,
+    /// 底图可能正在后台线程上画，用之前先锁
+    renderer: Arc<Mutex<Renderer>>,
+    /// 后台画底图时，活动层用这个，不用等
+    spare_renderer: Renderer,
     focus: FocusHandle,
     origin: Vec2,
     size: Vec2,
     mouse: Vec2,
     hover: Hover,
-    /// 底图层（静态非活动元素），仅当底图元素或镜头变化时重画并上传 GPU
-    base_layer: Option<(u64, Arc<RenderImage>)>,
-    /// 底图里有图片或者字是拉伸的，停下来要重画清楚
-    base_stretched: bool,
-    /// 清楚的字备好了，下一帧可以重画
-    sharp_ready: bool,
-    last_zoom: Option<f32>,
-    sharpen: Option<Task<()>>,
+    /// 底图层（静态非活动元素），元素变了才在界面线程重画；镜头动了先挪动，后台重画好再换
+    base: Option<base::Base>,
+    base_job: Option<base::BaseJob>,
+    /// 垫在底图下面的草图，只在有内容超出画面时才有
+    sketch: Option<base::Sketch>,
+    /// 底图里全部内容的范围，和对应的内容
+    extent: Option<(u64, Option<Rect>)>,
+    /// 交给后台画的元素，停下来就放掉
+    base_elements: Option<Arc<Vec<Element>>>,
+    base_drawn: Instant,
     /// 活动/浮层（拖拽元素、选框、手柄、套索、吸附、查找高亮、文字选区/光标、激光笔），仅覆盖紧贴脏矩形
     overlay_layer: Option<(u64, Bounds<Pixels>, Arc<RenderImage>)>,
     extras: SceneExtras,
@@ -205,8 +213,12 @@ pub struct WhiteboardSession {
 impl Drop for WhiteboardSession {
     fn drop(&mut self) {
         platform::set_whiteboard_active(false);
-        if let Some((_, img)) = self.base_layer.take() {
-            image_cache::queue_drop_image(img);
+        self.base_job = None;
+        if let Some(base) = self.base.take() {
+            image_cache::queue_drop_image(base.image);
+        }
+        if let Some(sketch) = self.sketch.take() {
+            image_cache::queue_drop_image(sketch.image);
         }
         if let Some((_, _, img)) = self.overlay_layer.take() {
             image_cache::queue_drop_image(img);
@@ -297,17 +309,19 @@ impl WhiteboardSession {
 
         Self {
             editor,
-            renderer: Renderer::default(),
+            renderer: Arc::default(),
+            spare_renderer: Renderer::default(),
             focus,
             origin: Vec2::default(),
             size: vec2(1000., 680.),
             mouse: Vec2::default(),
             hover: Hover::Nothing,
-            base_layer: None,
-            base_stretched: false,
-            sharp_ready: false,
-            last_zoom: None,
-            sharpen: None,
+            base: None,
+            base_job: None,
+            sketch: None,
+            extent: None,
+            base_elements: None,
+            base_drawn: Instant::now(),
             overlay_layer: None,
             extras,
             initial_save_hash,
@@ -445,7 +459,7 @@ impl WhiteboardSession {
     /// 同步收尾入口：取出最终结果（幂等，只产出一次），供工作区立即写回文档后再释放会话。
     /// 第一帧画布已经画好（首帧要整张光栅化，较慢）：宿主据此再开始进场动画，免得动画被首帧吞掉
     pub fn first_frame_ready(&self) -> bool {
-        self.base_layer.is_some()
+        self.base.is_some()
     }
 
     /// 供崩溃恢复用：画布从上次取过之后又变了，就给出当前内容。正在输入的文字不打断，落笔后才算
@@ -688,24 +702,21 @@ impl Render for WhiteboardSession {
             move |bounds, _, cx| {
                 entity_pre.update(cx, |this, cx| {
                     let layers = this.frame(bounds, scale, dark, accent, canvas_bg);
-                    // 缩放停下来一会儿后再画一遍清楚的；还在缩放时这个计时每帧重新开始
-                    if this.base_stretched && this.sharpen.is_none() {
-                        this.sharpen = Some(Self::sharpen_later(scale, dark, cx));
-                    }
-                    layers
+                    this.follow_camera(this.base_look(scale, dark, canvas_bg), cx);
+                    layers.map(|layers| {
+                        let backdrop = this.backdrop(bounds, layers.base_area);
+                        (layers, backdrop)
+                    })
                 })
             },
             move |bounds, layers, window, cx| {
-                if let Some(layers) = layers {
+                if let Some((layers, backdrop)) = layers {
                     // 外层只按矩形裁剪：底图自己带上编辑区卡片的圆角，四角才不会露出尖角
-                    let _ = window.paint_image(
-                        bounds,
-                        bounds,
-                        gpui_kit::Corners::all(px(INNER_RADIUS)),
-                        layers.base,
-                        0,
-                        false,
-                    );
+                    let radius = px(INNER_RADIUS);
+                    if let Some((image, area)) = backdrop {
+                        base::paint_sketch(bounds, area, radius, image, window);
+                    }
+                    base::paint_base(bounds, layers.base_area, radius, layers.base, window);
                     if let Some((ov_bounds, ov_img)) = layers.overlay {
                         let _ = window.paint_image(
                             ov_bounds,

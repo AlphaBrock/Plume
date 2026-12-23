@@ -854,6 +854,11 @@ function Invoke-Run([string]$ExePath, [hashtable]$Sc, [string]$Work, [string]$Ta
                 $result["Board${Name}PrivMB"] = MB $m.End.Private
                 Save-Shot $hwnd "$Tag-board-$Name"
                 Wait-Quiet $p 20 | Out-Null
+                # 最后一次输入到最后一帧：移动时先挪动、拉伸手头的画面，这是多久以后画面完全补齐、变清楚
+                $last = if ($script:BoardLastInput) { $script:BoardLastInput } else { $posts[$posts.Count - 1] }
+                $script:BoardLastInput = 0
+                $end = Read-Marks $log 'frame' | Select-Object -Last 1
+                $result["Board${Name}SettleMs"] = [math]::Round($end.Ms - $last)
             }
             $pan = { foreach ($d in -120, 120) { for ($i = 0; $i -lt 40; $i++) { Get-ProcMs $p; [BenchWin]::Wheel($hwnd, $d, $low); Start-Sleep -Milliseconds 20 } } }
             & $phase 'Pan' $pan
@@ -861,7 +866,7 @@ function Invoke-Run([string]$ExePath, [hashtable]$Sc, [string]$Work, [string]$Ta
             & $phase 'Zoom' {
                 [BenchWin]::Modifiers($hwnd, $true, $false) | Out-Null; Start-Sleep -Milliseconds 30
                 for ($r = 0; $r -lt 4; $r++) { foreach ($d in 120, -120) { for ($i = 0; $i -lt 6; $i++) { Get-ProcMs $p; [BenchWin]::Wheel($hwnd, $d, $low); Start-Sleep -Milliseconds 40 } } }
-                for ($i = 0; $i -lt 5; $i++) { [BenchWin]::Wheel($hwnd, 120, $low); Start-Sleep -Milliseconds 40 }
+                for ($i = 0; $i -lt 5; $i++) { $script:BoardLastInput = Get-ProcMs $p; [BenchWin]::Wheel($hwnd, 120, $low); Start-Sleep -Milliseconds 40 }
                 Start-Sleep -Milliseconds 300
                 [BenchWin]::Modifiers($hwnd, $false, $false) | Out-Null
             }

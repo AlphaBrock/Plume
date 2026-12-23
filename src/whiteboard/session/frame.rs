@@ -1,13 +1,12 @@
 //! 双层合成绘制：静态底图层加紧贴脏矩形的活动层，停下来之后再把底图补清晰；还有画布上的鼠标指针。
 
-use std::collections::hash_map::DefaultHasher;
-
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use gpui_kit::{Bounds, Context, CursorStyle, Pixels, RenderImage, Task, point, px, size};
+use gpui_kit::{Bounds, CursorStyle, Pixels, RenderImage, point, px, size};
 use image::{Frame, RgbaImage};
+use rustc_hash::FxHasher;
 use tiny_skia::Pixmap;
 
 use crate::media::image_cache;
@@ -17,18 +16,13 @@ use crate::whiteboard::core::model::{
 use crate::whiteboard::core::layout;
 use crate::whiteboard::interaction::editor::{Hover, Tool};
 use crate::whiteboard::render::cursor::ToolCursor;
-use crate::whiteboard::render::{Camera, Renderer, View, decode_photo, footprint, measure};
+use crate::whiteboard::render::{Camera, Renderer, View, footprint, measure};
 use crate::whiteboard::platform;
 
+use super::base::BaseLook;
 use super::{FrameLayers, LaserPoint, WhiteboardSession, laser_strokes};
 
 const ERASE_FADE: f32 = 0.25;
-
-/// 缩放停下来多久后把图片和字重画清楚
-const SHARPEN_DELAY: Duration = Duration::from_millis(120);
-/// 重画之前分几次备好清楚的字：每次最多花多久，两次之间让出多久
-const SHARPEN_SLICE: Duration = Duration::from_millis(6);
-const SHARPEN_PAUSE: Duration = Duration::from_millis(4);
 
 /// 把激光笔轨迹画到位图上：每一笔单独连线，越旧越细，过了 `LASER_LIFE` 的点调用方先删掉
 fn draw_laser_trail(renderer: &Renderer, target: &mut Pixmap, points: &[LaserPoint], view: &View, now: Instant) {
@@ -86,44 +80,14 @@ fn scene_pt_to_screen_rect(p: Vec2, cam: Camera, pad_px: f32) -> Rect {
 impl WhiteboardSession {
     // ---- 双层合成绘制（底图层 + 脏矩形活动层） ----
 
-    /// 等缩放停稳，在后台解码不够大的照片，再一小段一小段地备好清楚的字，然后重画。
-    pub(super) fn sharpen_later(scale: f32, dark: bool, cx: &mut Context<Self>) -> Task<()> {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SHARPEN_DELAY).await;
-            let Ok((view, photos)) = this.update(cx, |this, _| {
-                let view = View { camera: this.editor.camera, scale, dark, bgra: true };
-                let area = ((this.size.x * scale).round() as u32, (this.size.y * scale).round() as u32);
-                (view, this.renderer.photos_to_decode(&this.editor.elements, &view, area))
-            }) else {
-                return;
-            };
-            // 一张一张来，不同时占着好几张原图的内存
-            for (picture, shown) in photos {
-                let source = picture.clone();
-                let pixmap = cx.background_executor().spawn(async move { decode_photo(&source, &view) }).await;
-                if this.update(cx, |this, _| this.renderer.put_photo(&picture, pixmap, shown, &view)).is_err() {
-                    return;
-                }
-            }
-            let mut next = Some(0);
-            while let Some(from) = next {
-                let Ok(rest) = this.update(cx, |this, _| {
-                    let view = View { camera: this.editor.camera, scale, dark, bgra: true };
-                    let area = ((this.size.x * scale).round() as u32, (this.size.y * scale).round() as u32);
-                    this.renderer.prepare_texts(&this.editor.elements, from, &view, area, SHARPEN_SLICE)
-                }) else {
-                    return;
-                };
-                next = rest;
-                if next.is_some() {
-                    cx.background_executor().timer(SHARPEN_PAUSE).await;
-                }
-            }
-            let _ = this.update(cx, |this, cx| {
-                this.sharp_ready = true;
-                cx.notify();
-            });
-        })
+    pub(super) fn base_look(&self, scale: f32, dark: bool, background: Color) -> BaseLook {
+        BaseLook {
+            width: (self.size.x * scale).round().max(1.) as u32,
+            height: (self.size.y * scale).round().max(1.) as u32,
+            scale,
+            dark,
+            background,
+        }
     }
 
     pub(super) fn frame(
@@ -152,8 +116,10 @@ impl WhiteboardSession {
             self.caret_since = Instant::now();
         }
         let caret_shown = self.caret_shown();
-        let width = (self.size.x * scale).round().max(1.) as u32;
-        let height = (self.size.y * scale).round().max(1.) as u32;
+        // 1. 底图层：仅包含非活动元素，拖动/选框/光标闪烁/激光笔均不触发底图重绘与上传
+        let look = self.base_look(scale, dark, canvas_bg);
+        let (base_image, base_area) = self.base_image(bounds, look)?;
+        let BaseLook { width, height, .. } = look;
         let editor = &self.editor;
         let view = View {
             camera: editor.camera,
@@ -163,58 +129,6 @@ impl WhiteboardSession {
         };
         let font_epoch = platform::hand_font_epoch();
         let active = editor.active();
-        let zooming = self.last_zoom.replace(view.camera.zoom).is_some_and(|zoom| zoom != view.camera.zoom);
-        if zooming {
-            self.sharp_ready = false;
-        }
-        // 停下来到备好清楚的字之前也先用拉伸的，不然鼠标一动就会提前重画全部的字
-        let hurry = zooming || (self.base_stretched && !self.sharp_ready);
-        self.renderer.begin_frame(hurry);
-        self.renderer.defer_photos = true;
-
-        // 1. 底图层：仅包含非活动元素，拖动/选框/光标闪烁/激光笔均不触发底图重绘与上传
-        let mut base_hasher = DefaultHasher::new();
-        (width, height, dark, canvas_bg, scale.to_bits(), font_epoch).hash(&mut base_hasher);
-        for value in [view.camera.scroll.x, view.camera.scroll.y, view.camera.zoom] {
-            value.to_bits().hash(&mut base_hasher);
-        }
-        for element in editor.elements.iter().filter(|el| !active.contains(el.id.as_str())) {
-            element.hash_all(&mut base_hasher);
-        }
-        let base_key = base_hasher.finish();
-
-        let base_image = if let Some((cached, img)) = &self.base_layer
-            && *cached == base_key
-            && (hurry || !self.base_stretched)
-        {
-            img.clone()
-        } else {
-            let mut pixmap = Pixmap::new(width, height)?;
-            view.clear_color(&mut pixmap, canvas_bg);
-            for element in editor.elements.iter().filter(|el| !active.contains(el.id.as_str())) {
-                self.renderer.draw(&mut pixmap, element, &view, 1.);
-            }
-            self.renderer.trim(&editor.elements);
-            self.base_stretched = self.renderer.stretched;
-            if self.base_stretched && !hurry {
-                // 平移进来的照片不够大：再备一次
-                self.sharp_ready = false;
-                self.sharpen = None;
-            }
-            let img = RgbaImage::from_raw(width, height, pixmap.take())?;
-            let img = Arc::new(RenderImage::new(vec![Frame::new(img)]));
-            if let Some((_, old)) = self.base_layer.replace((base_key, img.clone())) {
-                image_cache::queue_drop_image(old);
-            }
-            img
-        };
-        if !self.base_stretched || zooming {
-            // 不缺清楚的字了，或者又开始缩放，之前备的不算
-            self.sharpen = None;
-        }
-        // 活动层只有正在改的几个元素，直接画清楚；导出预览也用同一个 renderer
-        self.renderer.hurry = false;
-        self.renderer.defer_photos = false;
 
         // 2. 活动层：收集本帧需叠加绘制的动态内容并计算紧贴脏矩形
         let has_active = !active.is_empty();
@@ -237,11 +151,12 @@ impl WhiteboardSession {
             }
             return Some(FrameLayers {
                 base: base_image,
+                base_area,
                 overlay: None,
             });
         }
 
-        let mut ov_hasher = DefaultHasher::new();
+        let mut ov_hasher = FxHasher::default();
         (
             width,
             height,
@@ -336,6 +251,7 @@ impl WhiteboardSession {
         {
             return Some(FrameLayers {
                 base: base_image,
+                base_area,
                 overlay: Some((*ov_bounds, img.clone())),
             });
         }
@@ -434,6 +350,7 @@ impl WhiteboardSession {
             }
             return Some(FrameLayers {
                 base: base_image,
+                base_area,
                 overlay: None,
             });
         };
@@ -448,6 +365,7 @@ impl WhiteboardSession {
             }
             return Some(FrameLayers {
                 base: base_image,
+                base_area,
                 overlay: None,
             });
         }
@@ -470,17 +388,27 @@ impl WhiteboardSession {
             bgra: true,
         };
 
+        // 活动层只有正在改的几个元素，直接画清楚。后台正在画底图时用另一个渲染器，不等它也不打断它：
+        // 打断的话，改文字时光标每闪一次就重来，底图一直补不清楚
+        let mut shared = self.renderer.try_lock().ok();
+        let renderer = match shared.as_deref_mut() {
+            Some(renderer) => {
+                self.spare_renderer = Renderer::default();
+                renderer
+            }
+            None => &mut self.spare_renderer,
+        };
+        (renderer.hurry, renderer.defer_photos) = (false, false);
         let mut ov = Pixmap::new(ov_w, ov_h)?;
         for (id, quads, current) in &marks {
             if let Some(element) = editor.element(id) {
-                self.renderer
-                    .draw_highlights(&mut ov, element, quads, &ov_view, *current);
+                renderer.draw_highlights(&mut ov, element, quads, &ov_view, *current);
             }
         }
         let erasing = editor.erasing();
         for element in editor.elements.iter().filter(|el| active.contains(el.id.as_str())) {
             let fade = if erasing.contains(&element.id) { ERASE_FADE } else { 1. };
-            self.renderer.draw(&mut ov, element, &ov_view, fade);
+            renderer.draw(&mut ov, element, &ov_view, fade);
         }
         if show_selection {
             let hovered = match self.hover {
@@ -488,12 +416,11 @@ impl WhiteboardSession {
                 _ => None,
             };
             for element in &loose_sel {
-                self.renderer
-                    .draw_selection(&mut ov, element, &ov_view, accent, single_sel, hovered);
+                renderer.draw_selection(&mut ov, element, &ov_view, accent, single_sel, hovered);
             }
             if loose_sel.len() + group_sel.len() > 1 {
                 for area in &group_sel {
-                    self.renderer.draw_frame(
+                    renderer.draw_frame(
                         &mut ov,
                         area.expanded(SELECTION_PADDING / ov_view.camera.zoom),
                         &ov_view,
@@ -504,34 +431,34 @@ impl WhiteboardSession {
             }
             if let (false, Some(area)) = (single_sel, editor.selection_frame()) {
                 let area = area.expanded(SELECTION_PADDING / ov_view.camera.zoom);
-                self.renderer.draw_frame(&mut ov, area, &ov_view, accent, false);
+                renderer.draw_frame(&mut ov, area, &ov_view, accent, false);
             }
         }
         if let Some(area) = editor.marquee() {
-            self.renderer.draw_frame(&mut ov, area, &ov_view, accent, true);
+            renderer.draw_frame(&mut ov, area, &ov_view, accent, true);
         }
         if let Some(outline) = editor.lasso() {
-            self.renderer.draw_lasso(&mut ov, outline, &ov_view, accent);
+            renderer.draw_lasso(&mut ov, outline, &ov_view, accent);
         }
         if let Some(snap) = &editor.snap {
             if let Some(target) = snap.target.as_deref().and_then(|id| editor.element(id)) {
-                self.renderer
-                    .draw_anchors(&mut ov, target, snap.point, &ov_view, accent);
+                renderer.draw_anchors(&mut ov, target, snap.point, &ov_view, accent);
             }
             if let Some((from, to)) = snap.guide {
-                self.renderer.draw_guide(&mut ov, from, to, &ov_view, accent);
+                renderer.draw_guide(&mut ov, from, to, &ov_view, accent);
             }
         }
         if let Some((element, quads)) = &text_sel {
-            self.renderer.draw_text_selection(&mut ov, element, quads, &ov_view);
+            renderer.draw_text_selection(&mut ov, element, quads, &ov_view);
         }
         if let Some((top, bottom, color)) = caret {
-            self.renderer.draw_caret(&mut ov, top, bottom, &ov_view, color);
+            renderer.draw_caret(&mut ov, top, bottom, &ov_view, color);
         }
         if !self.laser.is_empty() {
-            draw_laser_trail(&self.renderer, &mut ov, &self.laser, &ov_view, Instant::now());
+            draw_laser_trail(renderer, &mut ov, &self.laser, &ov_view, Instant::now());
         }
 
+        drop(shared);
         let ov_img = overlay_render_image(ov)?;
         if let Some((_, _, old)) = self.overlay_layer.replace((ov_key, ov_bounds, ov_img.clone())) {
             image_cache::queue_drop_image(old);
@@ -539,6 +466,7 @@ impl WhiteboardSession {
 
         Some(FrameLayers {
             base: base_image,
+            base_area,
             overlay: Some((ov_bounds, ov_img)),
         })
     }
