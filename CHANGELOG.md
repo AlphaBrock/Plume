@@ -24,7 +24,8 @@ All notable changes to Plume are documented in this file.
 - **Sharp When Zoomed In**: SVG images, Mermaid diagrams and whiteboards are redrawn at screen resolution when you zoom in the image viewer, instead of turning blurry.
 - **Smoother Whiteboards**: Large boards open faster and stay smooth when panning, zooming and dragging. Panels and dialogs use the same motion as the rest of the app.
 - **Better Mermaid Layout**: Flowcharts imported into a whiteboard get short, straight links, and subgraphs can run against the diagram's direction.
-- **More Responsive Editing**: Switching tabs, copying large selections, counting words, adding large videos and reviewing long AI rewrites no longer hold up the editor.
+- **Smoother Animations on Fast Displays**: On displays from 144 to 200 Hz, animations now run at the full refresh rate instead of half of it.
+- **More Responsive Editing**: Switching between large documents is faster. Copying large selections, counting words, adding large videos and reviewing long AI rewrites no longer hold up the editor.
 - **Tighter Security**: Updates are installed only from the official repository and with a valid SHA-256 checksum. Exported web pages can no longer run scripts embedded in a document, and AI tools are kept more strictly inside your workspaces.
 - **Tidier Interface**: Dialogs share one style, popups drop repeated text, and the release notes page lists every version in one place.
 
