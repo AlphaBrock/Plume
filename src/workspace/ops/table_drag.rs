@@ -8,7 +8,7 @@
 //! 只画视口里看得见的行，不再逐帧量整张表。动画停稳后换回正常的表格。
 
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui_kit::base::text::editor_host::{BlockNode, FlowPosition, RenderContext};
 use gpui_kit::base::{StyledExt as _, Theme as BaseTheme};
@@ -391,7 +391,7 @@ impl MarkdownWorkspace {
         if next {
             self.refresh_table_drop();
             if !started {
-                self.spawn_table_autoscroll(cx);
+                self.edge_scroll_at.set(None);
             }
             cx.notify();
         }
@@ -476,21 +476,9 @@ impl MarkdownWorkspace {
         true
     }
 
-    /// 拖动期间定时检查：指针停在编辑区上下边缘就滚动；滚过之后落点也要重算
-    fn spawn_table_autoscroll(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
-                if !this.update(cx, |ws, cx| ws.table_autoscroll_tick(cx)).unwrap_or(false) {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn table_autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(TableDrag::Move { cols, pointer, started: true, drop, .. }) = self.table_ui.drag else {
+    /// 拖着行时指针停在编辑区上下边缘就滚一步；页面滚过之后（包括用滚轮滚的）落点也要重算。还在滚返回 true
+    pub(super) fn table_autoscroll_step(&mut self) -> bool {
+        let Some(TableDrag::Move { cols, pointer, started: true, .. }) = self.table_ui.drag else {
             return false;
         };
         let Some((origin_y, h)) = self.table_motion.borrow().as_ref().map(|m| (m.origin[1], m.frame.1)) else {
@@ -507,11 +495,7 @@ impl MarkdownWorkspace {
             scrolled = more && self.edge_scroll_step(y);
         }
         self.refresh_table_drop();
-        let changed = matches!(self.table_ui.drag, Some(TableDrag::Move { drop: now, .. }) if now != drop);
-        if scrolled || changed {
-            cx.notify();
-        }
-        true
+        scrolled
     }
 
     /// 渲染开始时走一帧；停稳了或者对不上文档了就收掉预览，这一帧起画正常的表格
@@ -807,6 +791,7 @@ fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// 表头 30，数据行 30、60、30、30（行高不等）
     const ROWS: [f32; 6] = [0.0, 30.0, 60.0, 120.0, 150.0, 180.0];

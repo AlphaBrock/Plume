@@ -60,9 +60,8 @@ pub(super) fn hsla_to_color(c: Hsla) -> Color {
 
 /// 编辑层铺在编辑区卡片里（外框 1px 描边）：里面的底色和画布按这个圆角画
 pub(super) const INNER_RADIUS: f32 = theme::PANEL_RADIUS - 1.;
-/// 激光笔轨迹留多久、多久刷新一次、相邻采样点至少隔多远（屏幕像素）；演示模式的激光笔也用这一套
+/// 激光笔轨迹留多久、相邻采样点至少隔多远（屏幕像素）；演示模式的激光笔也用这一套
 pub(crate) const LASER_LIFE: Duration = Duration::from_millis(1200);
-pub(crate) const LASER_TICK: Duration = Duration::from_millis(16);
 pub(crate) const LASER_SPACING: f32 = 1.5;
 
 const WHEEL_LINE: f32 = 40.;
@@ -165,7 +164,6 @@ pub struct WhiteboardSession {
     notice_serial: u64,
     laser: Vec<LaserPoint>,
     laser_down: bool,
-    laser_ticking: bool,
     caret_since: Instant,
     caret_key: Option<(String, usize, usize, usize)>,
     blinking: bool,
@@ -323,7 +321,6 @@ impl WhiteboardSession {
             notice_serial: 0,
             laser: Vec::new(),
             laser_down: false,
-            laser_ticking: false,
             caret_since: Instant::now(),
             caret_key: None,
             blinking: false,
@@ -679,6 +676,7 @@ impl Render for WhiteboardSession {
 
         platform::set_tool_cursor(window, self.tool_cursor());
         self.step_glide(window);
+        self.step_laser(window);
         if self.importing.is_empty()
             && let Some(open_font_settings) = self.finish_when_imported.take()
         {

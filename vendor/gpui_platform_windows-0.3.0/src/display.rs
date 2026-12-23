@@ -153,10 +153,14 @@ impl PlatformDisplay for WindowsDisplay {
     }
 
     fn refresh_interval(&self) -> Option<std::time::Duration> {
-        get_monitor_info(self.handle)
-            .log_err()
-            .and_then(|info| refresh_interval_for_device(&info.szDevice))
+        refresh_interval_for_monitor(self.handle)
     }
+}
+
+pub(crate) fn refresh_interval_for_monitor(monitor: HMONITOR) -> Option<std::time::Duration> {
+    get_monitor_info(monitor)
+        .log_err()
+        .and_then(|info| refresh_interval_for_device(&info.szDevice))
 }
 
 /// The refresh rate of the monitor's current mode. With variable refresh

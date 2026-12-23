@@ -939,6 +939,7 @@ impl MarkdownWorkspace {
             table_motion: RefCell::default(),
             block_drag: None,
             block_motion: RefCell::new(Default::default()),
+            edge_scroll_at: Cell::new(None),
             pending_scroll_leaf: None,
             scroll_tween: motion::Spring::new(0.0, motion::SPRING_SCROLL).with_rest(motion::PIXEL_REST),
             scroll_anim_target: None,

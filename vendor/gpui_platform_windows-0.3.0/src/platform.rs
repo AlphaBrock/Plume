@@ -34,6 +34,7 @@ use windows::{
     core::*,
 };
 
+use crate::frame_pacing::{WindowPacing, clock_fits, displays_changed};
 use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11};
 use crate::*;
 use gpui::*;
@@ -475,9 +476,11 @@ impl WindowsPlatform {
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
-                let vsync_provider = VSyncProvider::new();
-                // When each window was last invalidated, for the animation frame-rate cap.
-                let mut last_delivered: Vec<(isize, std::time::Instant)> = Vec::new();
+                let mut vsync_provider = VSyncProvider::new();
+                // The display rate and last frame of each window, for the animation frame rate.
+                let mut pacing: Vec<WindowPacing> = Vec::new();
+                // Whether the last round held a requested frame back.
+                let mut deferred = false;
                 // When any window was last invalidated: frames closer together than
                 // `CONTINUOUS_FRAME_WINDOW` are an animation and follow vsync.
                 let mut last_any_delivery: Option<std::time::Instant> = None;
@@ -486,11 +489,38 @@ impl WindowsPlatform {
                     // then to notice presentability changes, a lost device and a stop request,
                     // instead of waking the UI thread with an empty `WM_PAINT` every vsync.
                     let demand = wait_for_frame_demand(IDLE_VSYNC_POLL_INTERVAL);
-                    let continuous = last_any_delivery
-                        .is_some_and(|at| at.elapsed() < CONTINUOUS_FRAME_WINDOW);
+                    let clock = vsync_provider.interval();
+                    // One and a half refreshes at least, or a slow display would never count.
+                    let continuous = deferred
+                        || last_any_delivery.is_some_and(|at| {
+                            at.elapsed() < CONTINUOUS_FRAME_WINDOW.max(clock * 3 / 2)
+                        });
+                    // The time between the ticks frames are paced by.
+                    let mut tick = clock;
                     let (signal_source, signal_at) = if demand && continuous {
-                        // Continuous frames (animations, a burst of input) follow vsync.
-                        let signal_source = vsync_provider.wait_for_vsync();
+                        // Continuous frames (animations, a burst of input) follow the display:
+                        // the fastest one, if windows on several displays want frames.
+                        let interval = all_windows.upgrade().and_then(|windows| {
+                            let windows = windows.read();
+                            windows
+                                .iter()
+                                .filter(|window| {
+                                    window.frame_requested.load(Ordering::Acquire)
+                                        && window.presentable.load(Ordering::Relaxed)
+                                })
+                                .map(|window| {
+                                    window_pacing(&mut pacing, window.as_raw())
+                                        .interval(window.as_raw(), clock)
+                                })
+                                .min()
+                        });
+                        let signal_source = match interval {
+                            Some(interval) if !clock_fits(interval, clock) => {
+                                tick = interval;
+                                vsync_provider.wait_for_interval(interval)
+                            }
+                            _ => vsync_provider.wait_for_vsync(),
+                        };
                         (
                             signal_source,
                             PlatformFrameSignal::capture(gpui_scheduler::Instant::now),
@@ -516,10 +546,10 @@ impl WindowsPlatform {
                         break;
                     };
                     let now = std::time::Instant::now();
-                    let mut deferred = false;
+                    deferred = false;
                     let windows = all_windows.read();
-                    last_delivered.retain(|(raw, _)| {
-                        windows.iter().any(|window| window.as_raw().0 as isize == *raw)
+                    pacing.retain(|known| {
+                        windows.iter().any(|window| known.is(window.as_raw()))
                     });
                     for hwnd in windows.iter() {
                         let presentable = is_window_presentable(hwnd.as_raw());
@@ -542,26 +572,18 @@ impl WindowsPlatform {
                         if !hwnd.frame_requested.load(Ordering::Acquire) {
                             continue;
                         }
-                        // Skip vsyncs that would only take an animation far beyond 120 fps:
-                        // displays up to 200 Hz get every one, 240 Hz gets every second. A
-                        // frame after a pause is never held back, so input still reaches the
-                        // screen at once.
-                        let raw = hwnd.as_raw().0 as isize;
-                        let slot = last_delivered.iter().position(|(r, _)| *r == raw);
-                        if let Some(index) = slot
-                            && now.saturating_duration_since(last_delivered[index].1)
-                                < MIN_FRAME_INTERVAL
-                        {
+                        // Skip ticks that come faster than the window's display refreshes, or
+                        // faster than the frame rate limit. A frame after a pause is never held
+                        // back, so input still reaches the screen at once.
+                        let pace = window_pacing(&mut pacing, hwnd.as_raw());
+                        if !pace.is_due(hwnd.as_raw(), now, clock, tick) {
                             deferred = true;
                             continue;
                         }
                         if !hwnd.frame_requested.swap(false, Ordering::AcqRel) {
                             continue;
                         }
-                        match slot {
-                            Some(index) => last_delivered[index].1 = now,
-                            None => last_delivered.push((raw, now)),
-                        }
+                        pace.delivered(now);
                         last_any_delivery = Some(now);
                         if let Some(signal_at) = signal_at {
                             if presentable {
@@ -580,7 +602,7 @@ impl WindowsPlatform {
                     }
                     drop(windows);
                     if deferred {
-                        // Held back by the cap: come round again at the next vsync.
+                        // Held back: come round again at the next tick.
                         rearm_frame_demand();
                     }
                 }
@@ -593,10 +615,13 @@ impl WindowsPlatform {
 /// no window wants a frame.
 const IDLE_VSYNC_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// The shortest gap between two frames of one window. Frames land on whole vsyncs, so the gap has
-/// to be under one refresh of a 144, 165 or 180 Hz display (5.6 ms) or animations there drop to
-/// 72–90 fps; it is over one refresh of a 240 Hz display (4.2 ms), which then runs at 120 fps.
-const MIN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(4_500);
+fn window_pacing(pacing: &mut Vec<WindowPacing>, hwnd: HWND) -> &mut WindowPacing {
+    let index = pacing.iter().position(|known| known.is(hwnd)).unwrap_or_else(|| {
+        pacing.push(WindowPacing::new(hwnd));
+        pacing.len() - 1
+    });
+    &mut pacing[index]
+}
 
 /// Frame requests within this long of the previous frame count as continuous (an animation) and
 /// wait for vsync; later ones, such as a keystroke after a pause, are delivered at once.
@@ -1365,6 +1390,7 @@ impl WindowsPlatformInner {
     }
 
     fn handle_display_change(&self, handle: HWND) -> Option<isize> {
+        displays_changed();
         // Broadcasts can be delivered while the app is mid-update, e.g. inside a
         // COM call, so report the change from the message loop instead.
         unsafe {

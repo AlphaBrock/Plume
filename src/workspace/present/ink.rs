@@ -59,7 +59,6 @@ pub(in crate::workspace) struct Ink {
     erasing: bool,
     laser: Vec<LaserPoint>,
     pub(in crate::workspace) laser_down: bool,
-    pub(in crate::workspace) laser_ticking: bool,
     next_id: u64,
 }
 
@@ -152,7 +151,7 @@ impl Ink {
     /// 删掉过期的激光点；返回激光还要不要接着刷新
     pub(in crate::workspace) fn prune_laser(&mut self, now: Instant) -> bool {
         self.laser.retain(|p| now.duration_since(p.born) < LASER_LIFE);
-        self.laser_down || !self.laser.is_empty()
+        !self.laser.is_empty()
     }
 
     /// 要画的激光轨迹：按笔分开，每点带浓淡（画布坐标）

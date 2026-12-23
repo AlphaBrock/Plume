@@ -31,8 +31,10 @@ use gpui_kit::{BoxShadow, CursorStyle};
 const DRAG_THRESHOLD: f32 = 4.0;
 /// 离编辑区上下边缘这么近时自动滚动
 const EDGE: f32 = 56.0;
-/// 自动滚动最快每帧滚多少像素
-const EDGE_SPEED: f32 = 18.0;
+/// 自动滚动最快每秒滚多少像素
+const EDGE_SPEED: f32 = 650.0;
+/// 两帧隔得再久，自动滚动也只按这么久算，卡顿之后不会突然跳一大段
+const EDGE_MAX_STEP: Duration = Duration::from_millis(50);
 /// 卡片和空位比块左右各宽出、上下各高出这么多
 const PAD_X: f32 = 6.0;
 const PAD_Y: f32 = 4.0;
@@ -486,7 +488,7 @@ impl MarkdownWorkspace {
             m.slot = Some(slot);
             m.glow = None;
             drop(m);
-            self.spawn_block_autoscroll(cx);
+            self.edge_scroll_at.set(None);
         } else {
             self.block_drag = Some(drag);
         }
@@ -622,55 +624,55 @@ impl MarkdownWorkspace {
         window.focus(&self.focus_handle, cx);
     }
 
-    /// 拖动期间每帧检查一次：指针停在编辑区上下边缘就自动滚动
-    fn spawn_block_autoscroll(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
-                let keep = this.update(cx, |ws, cx| ws.block_autoscroll_tick(cx)).unwrap_or(false);
-                if !keep {
-                    break;
-                }
+    /// 渲染开始时走一步：拖着块或行列、指针停在编辑区上下边缘就自动滚动，滚到头或离开边缘就不再要新的帧
+    pub(in crate::workspace) fn tick_drag_autoscroll(&mut self, window: &mut Window) {
+        let scrolling = if let Some(drag) = self.block_drag.filter(|d| d.started) {
+            let scrolling = self.edge_scroll_step(f32::from(drag.pointer.y));
+            if scrolling {
+                self.refresh_block_drop();
             }
-        })
-        .detach();
-    }
-
-    fn block_autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(drag) = self.block_drag.filter(|d| d.started) else {
-            return false;
+            scrolling
+        } else {
+            self.table_autoscroll_step()
         };
-        if self.edge_scroll_step(f32::from(drag.pointer.y)) {
-            self.refresh_block_drop();
-            cx.notify();
+        if scrolling {
+            window.request_animation_frame();
+        } else {
+            self.edge_scroll_at.set(None);
         }
-        true
     }
 
-    /// 指针在编辑区上下边缘附近时滚一小步（越靠边越快）；真的滚动了返回 true
+    /// 指针在编辑区上下边缘附近时，按离上一步过了多久滚一小段（越靠边越快）；还能接着滚返回 true
     pub(super) fn edge_scroll_step(&self, y: f32) -> bool {
         let viewport = self.scroll_handle.bounds();
-        let (top, bottom) = (f32::from(viewport.top()) + EDGE, f32::from(viewport.bottom()) - EDGE);
-        let speed = if y < top {
-            -((top - y).min(EDGE) / EDGE) * EDGE_SPEED
-        } else if y > bottom {
-            ((y - bottom).min(EDGE) / EDGE) * EDGE_SPEED
-        } else {
-            0.0
-        };
-        if speed.abs() < 0.5 {
-            return false;
-        }
+        let speed = edge_speed(y, f32::from(viewport.top()), f32::from(viewport.bottom()));
         let offset = self.scroll_handle.offset();
         let max = f32::from(self.scroll_handle.max_offset().y).abs();
-        let next = (f32::from(offset.y) - speed).clamp(-max, 0.0);
-        if (next - f32::from(offset.y)).abs() < 0.5 {
+        let at_end = if speed > 0.0 { f32::from(offset.y) <= -max } else { f32::from(offset.y) >= 0.0 };
+        if speed == 0.0 || at_end {
             return false;
         }
-        self.scroll_handle.set_offset(point(offset.x, px(next)));
+        let now = Instant::now();
+        // 第一步只记下时间，下一帧才有时长可算
+        if let Some(last) = self.edge_scroll_at.replace(Some(now)) {
+            let dt = now.duration_since(last).min(EDGE_MAX_STEP).as_secs_f32();
+            let next = (f32::from(offset.y) - speed * dt).clamp(-max, 0.0);
+            self.scroll_handle.set_offset(point(offset.x, px(next)));
+        }
         true
     }
+}
 
+/// 指针在 `y` 时自动滚动的速度（像素/秒，向下为正）：离上下边缘 `EDGE` 以内越靠边越快，中间是 0
+fn edge_speed(y: f32, top: f32, bottom: f32) -> f32 {
+    let (top, bottom) = (top + EDGE, bottom - EDGE);
+    if y < top {
+        -((top - y).min(EDGE) / EDGE) * EDGE_SPEED
+    } else if y > bottom {
+        ((y - bottom).min(EDGE) / EDGE) * EDGE_SPEED
+    } else {
+        0.0
+    }
 }
 
 /// 一二级标题下面有分隔线
@@ -711,6 +713,16 @@ pub(super) fn card_shadow(dark: bool, a: f32) -> Vec<BoxShadow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_scrolling_speeds_up_toward_the_edges_and_stops_in_the_middle() {
+        assert_eq!(edge_speed(400.0, 0.0, 800.0), 0.0);
+        assert_eq!(edge_speed(0.0, 0.0, 800.0), -EDGE_SPEED);
+        assert_eq!(edge_speed(900.0, 0.0, 800.0), EDGE_SPEED);
+        let slow = edge_speed(800.0 - EDGE * 0.75, 0.0, 800.0);
+        let fast = edge_speed(800.0 - EDGE * 0.25, 0.0, 800.0);
+        assert!(0.0 < slow && slow < fast && fast < EDGE_SPEED);
+    }
 
     #[test]
     fn repeated_moves_keep_the_speed_and_still_come_to_rest() {

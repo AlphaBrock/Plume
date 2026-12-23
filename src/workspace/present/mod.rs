@@ -32,7 +32,6 @@ use crate::ui::motion::{self, Spring};
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{Color, Vec2, vec2};
 use crate::whiteboard::render::{LASER_COLOR, LASER_WIDTH, laser_shape};
-use crate::whiteboard::session::LASER_TICK;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::chrome::immersive::ImmersiveKind;
 use crate::workspace::types::{EditorViewMode, MeasureCache};
@@ -338,7 +337,8 @@ impl MarkdownWorkspace {
             }
             p.toolbar.sync_target(Instant::now(), p.ink.busy(), reduce);
             p.toolbar.reveal.on_frame_render();
-            if p.toolbar.reveal.is_moving() {
+            // 激光轨迹还在淡出也要接着画
+            if p.ink.prune_laser(Instant::now()) || p.toolbar.reveal.is_moving() {
                 window.request_animation_frame();
             }
         }
@@ -445,7 +445,6 @@ impl MarkdownWorkspace {
                 p.ink.finish();
                 p.ink.laser_down = true;
                 p.ink.laser_point(canvas, true, scale);
-                self.ensure_laser_tick(cx);
             }
             PresentTool::Eraser => {
                 p.ink.erase_at(slide, content);
@@ -482,31 +481,6 @@ impl MarkdownWorkspace {
             p.ink.finish();
             cx.notify();
         }
-    }
-
-    /// 激光轨迹在淡出：每 16ms 刷新一次，没有轨迹也没按着就停（和白板激光笔同一节奏）
-    fn ensure_laser_tick(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = self.presentation.as_mut() else { return };
-        if p.ink.laser_ticking {
-            return;
-        }
-        p.ink.laser_ticking = true;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(LASER_TICK).await;
-                let alive = this.update(cx, |this, cx| {
-                    let Some(p) = this.presentation.as_mut() else { return false };
-                    let alive = p.ink.prune_laser(Instant::now());
-                    p.ink.laser_ticking = alive;
-                    cx.notify();
-                    alive
-                });
-                if !alive.unwrap_or(false) {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     pub(super) fn on_present_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {

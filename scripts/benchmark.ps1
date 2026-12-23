@@ -869,6 +869,15 @@ function Invoke-Run([string]$ExePath, [hashtable]$Sc, [string]$Work, [string]$Ta
             & $phase 'Drag' { Send-Drag $p $hwnd $cx $cy 90 ([int](220 * $dpi)) }
             [BenchWin]::Key($hwnd, 0x50); Start-Sleep -Milliseconds 100   # P：画笔
             & $phase 'Draw' { for ($k = 0; $k -lt 3; $k++) { Send-Drag $p $hwnd ($cx - [int](300 * $dpi)) ($cy - [int]((150 - 80 * $k) * $dpi)) 40 ([int](180 * $dpi)) } }
+            # 激光笔画一笔后松手：只剩轨迹自己淡出，没有任何输入，这时的帧率就是动画能不能跟满屏幕刷新
+            [BenchWin]::Key($hwnd, 0x4B); Start-Sleep -Milliseconds 100   # K：激光笔
+            Send-Drag $p $hwnd ($cx - [int](300 * $dpi)) $cy 40 ([int](180 * $dpi)) | Out-Null
+            $lm = Measure-Window $p $log 0 { Start-Sleep -Milliseconds 900 }
+            $result.BoardLaserFps = $lm.Fps
+            $result.BoardLaserCpuPct = $lm.CyclePct
+            $result.BoardLaserFrameP50 = Get-Pct $lm.FrameCosts 50
+            $result.BoardLaserFrameP95 = Get-Pct $lm.FrameCosts 95
+            Wait-Quiet $p 20 | Out-Null
 
             $p.Refresh()
             $result.BoardPeakPrivMB = MB $p.PeakPagedMemorySize64

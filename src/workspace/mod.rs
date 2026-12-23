@@ -134,6 +134,8 @@ pub fn open(
         window_bounds: Some(window_bounds),
         titlebar: Some(TitleBar::title_bar_options()),
         window_min_size: Some(size(px(820.), px(560.))),
+        // 失去焦点但还看得见的窗口动画照样跑满；被别的窗口完全盖住时由 Windows 平台层降到 30 帧
+        inactive_frame_interval: None,
         ..Default::default()
     };
     if theme::is_glass(cx)
@@ -636,6 +638,8 @@ pub struct MarkdownWorkspace {
     block_drag: Option<block_drag::BlockDrag>,
     /// 拖动的动画（让位、卡片浮起、空位、落下后的底色），渲染时每帧走一步
     block_motion: RefCell<block_drag::BlockMotion>,
+    /// 拖动时自动滚动的上一步在什么时候；没在滚是 None
+    edge_scroll_at: Cell<Option<Instant>>,
     /// 大纲/编辑滚动补偿与先快后慢平滑滚动缓动器。
     /// 延后滚动定位的目标叶子与期望屏幕纵向比例（`None` 表示顶部 32px 留白，用于切回 WYSIWYG 排版后精修）
     pending_scroll_leaf: Option<(LeafAddr, Option<f32>)>,
@@ -900,6 +904,7 @@ impl Render for MarkdownWorkspace {
         }
 
         self.tick_smooth_scroll(window);
+        self.tick_drag_autoscroll(window);
 
         if let Some(anim) = &mut self.flow_shift_anim {
             anim.spring.on_frame_render();

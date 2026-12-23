@@ -9,6 +9,8 @@ use std::{
 use anyhow::{Context, Result};
 use gpui::FrameRequestSource;
 use gpui_util::ResultExt;
+
+use crate::frame_pacing::display_generation;
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, HWND},
     Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
@@ -92,7 +94,12 @@ const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
 const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
 
 pub(crate) struct VSyncProvider {
+    /// One refresh of the compositor clock.
     interval: Duration,
+    /// The display configuration `interval` was read under.
+    generation: u64,
+    /// The last tick of [`Self::wait_for_interval`].
+    last_tick: Option<Instant>,
     f: Box<dyn Fn() -> bool>,
     /// High-resolution timer for the fallback wait: `Sleep` rounds up to the 15.6 ms system
     /// tick unless someone raised the timer resolution, which turned a 5.5 ms wait into up to
@@ -110,10 +117,8 @@ impl Drop for VSyncProvider {
 
 impl VSyncProvider {
     pub(crate) fn new() -> Self {
-        let interval = get_dwm_interval()
-            .context("Failed to get DWM interval")
-            .log_err()
-            .unwrap_or(DEFAULT_VSYNC_INTERVAL);
+        let generation = display_generation();
+        let interval = read_dwm_interval();
         let f = Box::new(|| unsafe { DwmFlush().is_ok() });
         let timer = unsafe {
             CreateWaitableTimerExW(
@@ -125,7 +130,30 @@ impl VSyncProvider {
         }
         .context("Failed to create a high-resolution timer")
         .log_err();
-        Self { interval, f, timer }
+        Self { interval, generation, last_tick: None, f, timer }
+    }
+
+    /// One refresh of the compositor clock. Read again after a display change: the refresh rate
+    /// can change while the app runs.
+    pub(crate) fn interval(&mut self) -> Duration {
+        let generation = display_generation();
+        if generation != self.generation {
+            self.generation = generation;
+            self.interval = read_dwm_interval();
+        }
+        self.interval
+    }
+
+    /// Waits for the next tick of a clock that ticks every `interval`, for a window on a display
+    /// that does not refresh together with the compositor clock.
+    pub(crate) fn wait_for_interval(&mut self, interval: Duration) -> FrameRequestSource {
+        let now = Instant::now();
+        let due = self.last_tick.map_or(now + interval, |tick| tick + interval);
+        if due > now {
+            self.sleep((due - now).min(interval));
+        }
+        self.last_tick = Some(due.max(now));
+        FrameRequestSource::LocalSchedule
     }
 
     fn sleep(&self, duration: Duration) {
@@ -161,6 +189,13 @@ impl VSyncProvider {
     }
 }
 
+fn read_dwm_interval() -> Duration {
+    get_dwm_interval()
+        .context("Failed to get DWM interval")
+        .log_err()
+        .unwrap_or(DEFAULT_VSYNC_INTERVAL)
+}
+
 fn get_dwm_interval() -> Result<Duration> {
     let mut timing_info = DWM_TIMING_INFO {
         cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
@@ -194,6 +229,8 @@ mod tests {
     fn successful_compositor_wait_reports_native_callback() {
         let provider = VSyncProvider {
             interval: Duration::ZERO,
+            generation: 0,
+            last_tick: None,
             f: Box::new(|| {
                 std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
                 true
@@ -211,6 +248,8 @@ mod tests {
     fn failed_compositor_wait_reports_local_schedule_even_after_threshold() {
         let provider = VSyncProvider {
             interval: Duration::ZERO,
+            generation: 0,
+            last_tick: None,
             f: Box::new(|| {
                 std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
                 false

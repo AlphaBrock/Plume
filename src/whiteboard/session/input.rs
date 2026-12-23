@@ -23,7 +23,7 @@ use crate::whiteboard::platform;
 use crate::whiteboard::render::{Renderer, measure, picture};
 
 use super::{
-    BUTTON_ZOOM, LASER_LIFE, LASER_SPACING, LASER_TICK, LaserPoint, NUDGE, NUDGE_FAST,
+    BUTTON_ZOOM, LASER_LIFE, LASER_SPACING, LaserPoint, NUDGE, NUDGE_FAST,
     WHEEL_LINE, WHEEL_ZOOM, WhiteboardSession, to_modifiers,
 };
 
@@ -203,26 +203,18 @@ impl WhiteboardSession {
             start,
         });
         cx.notify();
-        if self.laser_ticking {
+    }
+
+    /// 渲染开始时走一帧：删掉淡完的激光点，还有没淡完的就接着要下一帧
+    pub(super) fn step_laser(&mut self, window: &mut Window) {
+        if self.laser.is_empty() {
             return;
         }
-        self.laser_ticking = true;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(LASER_TICK).await;
-                let alive = this.update(cx, |this, cx| {
-                    let now = Instant::now();
-                    this.laser.retain(|p| now.duration_since(p.born) < LASER_LIFE);
-                    cx.notify();
-                    this.laser_ticking = this.laser_down || !this.laser.is_empty();
-                    this.laser_ticking
-                });
-                if !alive.unwrap_or(false) {
-                    break;
-                }
-            }
-        })
-        .detach();
+        let now = Instant::now();
+        self.laser.retain(|p| now.duration_since(p.born) < LASER_LIFE);
+        if !self.laser.is_empty() {
+            window.request_animation_frame();
+        }
     }
 
     // ---- 键盘与剪贴板 ----

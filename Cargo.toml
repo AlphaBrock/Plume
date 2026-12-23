@@ -89,7 +89,7 @@ opt-level = 2
 strip = true
 lto = "thin"
 
-# 让 GPUI 能在 Windows Server 2016 / 1607 上运行、修复 PopUp 窗口样式，并加入按需出帧、显存回收与 UI 缩放
+# 让 GPUI 能在 Windows Server 2016 / 1607 上运行、修复 PopUp 窗口样式，并加入按显示器刷新率的按需出帧、显存回收与 UI 缩放
 [patch.crates-io]
 gpui_platform_windows = { path = "vendor/gpui_platform_windows-0.3.0" }
 gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11-0.3.0" }
