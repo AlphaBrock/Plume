@@ -47,6 +47,9 @@ impl AssetSource for Assets {
         if path == LOGO {
             return Ok(Some(Cow::Borrowed(include_bytes!("../icon.svg"))));
         }
+        if let Some(preview) = whiteboard::session::previews::load(path) {
+            return Ok(Some(preview));
+        }
         gpui_kit::assets::AllAssets.load(path)
     }
 

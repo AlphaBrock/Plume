@@ -1,7 +1,7 @@
 //! 属性面板的色板：快速色、Open Color 色系表、色板格子与「正在改哪个颜色」（与原版白板逐项一致）。
 
-use crate::whiteboard::core::model::Color;
-use crate::whiteboard::interaction::editor::Editor;
+use crate::whiteboard::core::model::{Color, Kind};
+use crate::whiteboard::interaction::editor::{Editor, shared_style};
 
 /// 快速选色，和 Excalidraw 默认的几种相同，两边的文件颜色能对上
 pub(super) const STROKES: [Color; 5] = [
@@ -97,11 +97,16 @@ impl ColorTarget {
         }
     }
 
-    pub(super) fn get(self, editor: &Editor) -> Option<Color> {
+    /// 现在的颜色，里层 None 是透明；选中的几个元素颜色不一样时外层是 None。
+    pub(super) fn get(self, editor: &Editor) -> Option<Option<Color>> {
+        // 没有选中能改颜色的东西时，是新元素会用的颜色
+        let (subjects, shown) = (editor.subjects(), editor.shown_style());
         match self {
-            Self::Stroke => Some(editor.shown_style().stroke),
-            Self::Background => editor.shown_style().background,
-            Self::Bucket => editor.bucket.0,
+            Self::Stroke => shared_style(&subjects, |subject| subject.kind != Kind::Image, |style| Some(style.stroke))
+                .unwrap_or(Some(Some(shown.stroke))),
+            Self::Background => shared_style(&subjects, |subject| subject.fillable, |style| style.background)
+                .unwrap_or(Some(shown.background)),
+            Self::Bucket => Some(editor.bucket.0),
         }
     }
 

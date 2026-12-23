@@ -113,6 +113,22 @@ fn element_markup(element: &Element, measure: Measure, output: &mut String) {
                 let opacity = if alpha < 1. { format!(r#" fill-opacity="{}""#, number(alpha)) } else { String::new() };
                 write!(output, r#"<path d="{}" fill="{}"{opacity}/>"#, path_data(&path), color.hex())
             }
+            Op::Shadow { path, alpha } => {
+                write!(output, r#"<path d="{}" fill-opacity="{}"/>"#, path_data(&path), number(alpha))
+            }
+            Op::Paper { path, color, height, light } => {
+                let id = escape(&element.id);
+                let _ = write!(
+                    output,
+                    r#"<linearGradient id="paper-{id}" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="{}">"#,
+                    number(height)
+                );
+                for (at, amount) in light {
+                    let color = rough::shaded(color, amount).hex();
+                    let _ = write!(output, r#"<stop offset="{}" stop-color="{color}"/>"#, number(at));
+                }
+                write!(output, r#"</linearGradient><path d="{}" fill="url(#paper-{id})"/>"#, path_data(&path))
+            }
             Op::Stroke { path, color, width, dash } => {
                 let dash = dash.map_or(String::new(), |(on, off)| {
                     format!(r#" stroke-dasharray="{} {}""#, number(on), number(off))
@@ -131,13 +147,34 @@ fn element_markup(element: &Element, measure: Measure, output: &mut String) {
         output.push_str("</g>");
     }
     if let (Kind::Image, Some(picture)) = (element.kind, &element.picture) {
-        let _ = write!(
-            output,
-            r#"<image width="{}" height="{}" preserveAspectRatio="none" href="{}"/>"#,
-            number(element.width),
-            number(element.height),
-            picture::data_url(picture)
-        );
+        let (width, height) = (number(element.width), number(element.height));
+        let turned = element.flip != (false, false);
+        if turned {
+            let side = |flipped: bool, extent: &str| if flipped { (extent.to_string(), -1) } else { ("0".into(), 1) };
+            let ((left, across), (top, down)) = (side(element.flip.0, &width), side(element.flip.1, &height));
+            let _ = write!(output, r#"<g transform="translate({left} {top}) scale({across} {down})">"#);
+        }
+        let href = picture::data_url(picture);
+        match element.crop {
+            // 外面套一层小窗口，只露出裁剪后的那一块
+            Some(crop) => {
+                let (w, h) = (element.width / crop.w, element.height / crop.h);
+                let _ = write!(
+                    output,
+                    r#"<svg width="{width}" height="{height}"><image x="{}" y="{}" width="{}" height="{}" preserveAspectRatio="none" href="{href}"/></svg>"#,
+                    number(-crop.x * w),
+                    number(-crop.y * h),
+                    number(w),
+                    number(h)
+                );
+            }
+            None => {
+                let _ = write!(output, r#"<image width="{width}" height="{height}" preserveAspectRatio="none" href="{href}"/>"#);
+            }
+        }
+        if turned {
+            output.push_str("</g>");
+        }
     }
     // 评论的内容在卡片里，卡片不进导出的图
     if !element.text.is_empty() && !matches!(element.kind, Kind::Image | Kind::Comment) {
@@ -228,7 +265,7 @@ mod tests {
     use super::*;
     use crate::whiteboard::core::layout::tests::measure;
     use crate::whiteboard::core::model::tests::element;
-    use crate::whiteboard::core::model::{FillStyle, StrokeStyle};
+    use crate::whiteboard::core::model::{FillStyle, Rect, StrokeStyle};
 
     #[test]
     fn numbers_are_short() {
@@ -297,6 +334,8 @@ mod tests {
         note.date = "2026-11-11".into();
         let svg = export(&[&note], measure, false).unwrap();
         assert!(svg.contains(">2026-11-11</text>"), "{svg}");
+        // 纸的颜色从渐变来，每张便签用自己的那一个
+        assert!(svg.contains(&format!(r#"id="paper-{}""#, note.id)) && svg.contains(&format!("url(#paper-{})", note.id)), "{svg}");
         let mut comment = element(Kind::Comment, 0., 0., 28., 28.);
         comment.text = "只给看画布的人".into();
         assert!(!export(&[&comment], measure, false).unwrap().contains("<text"));
@@ -321,6 +360,16 @@ mod tests {
         image.picture = picture::from_data_url("p", "data:image/svg+xml;base64,PHN2Zy8+");
         let svg = export(&[&image], measure, false).unwrap();
         assert!(svg.contains(r#"href="data:image/svg+xml;base64,PHN2Zy8+""#));
+    }
+
+    #[test]
+    fn cropped_and_flipped_pictures_stay_that_way() {
+        let mut image = element(Kind::Image, 0., 0., 40., 20.);
+        image.picture = picture::from_data_url("p", "data:image/svg+xml;base64,PHN2Zy8+");
+        image.crop = Some(Rect { x: 0.5, y: 0., w: 0.5, h: 1. });
+        image.flip = (true, false);
+        let svg = export(&[&image], measure, false).unwrap();
+        assert!(svg.contains(r#"<g transform="translate(40 0) scale(-1 1)"><svg width="40" height="20"><image x="-40" y="0" width="80" height="20""#), "{svg}");
     }
 
     #[test]

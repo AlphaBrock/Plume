@@ -6,7 +6,7 @@ use std::f32::consts::{PI, TAU};
 use tiny_skia::{Path, PathBuilder};
 
 use crate::whiteboard::core::model::{
-    Color, Element, FillStyle, Head, Kind, STICKY_COLOR, StrokeStyle, Vec2, curve_segment, rounded_corners, vec2,
+    Color, Corner, Element, FillStyle, Head, Kind, STICKY_COLOR, StrokeStyle, Vec2, curve_segment, rounded_corners, vec2,
 };
 use crate::whiteboard::render::CANVAS_BACKGROUND;
 
@@ -16,10 +16,14 @@ const JITTER: f32 = 1.4;
 const FULL_JITTER_LENGTH: f32 = 60.;
 const MIN_JITTER_RATIO: f32 = 0.2;
 const BOW: f32 = 1.2;
-const ELLIPSE_POINTS: usize = 20;
-/// 椭圆描完一圈后多走一小段，接头处像手画的那样重叠
-const ELLIPSE_OVERLAP: usize = 2;
-const HACHURE_ANGLE: f32 = -PI / 4.;
+/// 点少一些，轮廓是长长的弧线；点多了会一鼓一鼓的
+const ELLIPSE_POINTS: usize = 9;
+/// 连成一笔的轮廓，每个角按这么长的线来抖；手绘这一档再收一点
+const VERTEX_JITTER_LENGTH: f32 = 40.;
+const NEAT_VERTEX_RATIO: f32 = 0.8;
+/// 潦草程度到了这一档，直角的每条边单独画，在角上稍微出头
+const LOOSE: f32 = 2.;
+const HACHURE_ANGLE: f32 = -PI * 49. / 180.;
 const HACHURE_GAP: f32 = 4.;
 /// 一个形状最多画多少条填充线，形状特别大时改为拉开间隔
 const HACHURE_MAX_LINES: f32 = 4000.;
@@ -36,11 +40,20 @@ const TRIANGLE_ANGLE: f32 = PI * 25. / 180.;
 pub const DRAW_WIDTH_RATIO: f32 = 2.;
 const DASH: (f32, f32) = (8., 8.);
 const DOT: (f32, f32) = (1.5, 6.);
-const FRAME_STROKE: f32 = 1.5;
-/// 便签的影子：向下的偏移、向外扩的距离、不透明度
-const STICKY_SHADOWS: [(f32, f32, f32); 2] = [(5., 1., 0.05), (2., 0., 0.10)];
-const STICKY_FOLD: f32 = 18.;
-const STICKY_FOLD_SHADE: f32 = 0.88;
+const FRAME_STROKE: f32 = 2.;
+/// 便签底边两角翘起的高度，和纸边向外撇的距离；短边不到 STICKY_FULL_CURL 时按比例缩小
+const STICKY_CURL: f32 = 5.;
+const STICKY_FLARE: f32 = 1.5;
+const STICKY_FULL_CURL: f32 = 120.;
+/// 便签的影子分几层，和最里面、最外面两层向外扩的距离、向下的偏移、不透明度
+const STICKY_SHADOW_LAYERS: usize = 7;
+/// 影子从便签的这个高度开始，再往上被纸挡住了，不用画
+const STICKY_SHADOW_TOP: f32 = 0.7;
+const STICKY_SHADOW_GROW: (f32, f32) = (-4., 3.);
+const STICKY_SHADOW_DROP: (f32, f32) = (2., 13.);
+const STICKY_SHADOW_ALPHA: (f32, f32) = (0.06, 0.025);
+/// 便签上边胶条的高度：最多这么高，矮的便签占这个比例
+const STICKY_STRIP: (f32, f32) = (34., 0.17);
 
 /// 固定种子的随机数，同一个元素每次生成的抖动相同。
 pub struct Rng(u64);
@@ -81,6 +94,23 @@ pub enum Op {
         width: f32,
         dash: Option<(f32, f32)>,
     },
+    /// 影子，深色模式下也是黑的
+    Shadow { path: Path, alpha: f32 },
+    /// 一张纸：从上到下明暗有变化。light 是从上到下的位置（0 到 1）和明暗（负的变暗，正的变亮）
+    Paper {
+        path: Path,
+        color: Color,
+        height: f32,
+        light: [(f32, f32); 6],
+    },
+}
+
+/// 颜色往黑（amount 是负的）或者往白（正的）靠一点。越深的颜色提亮得越少，不然像在反光。
+pub fn shaded(color: Color, amount: f32) -> Color {
+    let brightness = color.0.max(color.1).max(color.2) as f32 / 255.;
+    let (end, amount) = if amount < 0. { (0., -amount) } else { (255., amount * brightness) };
+    let mix = |value: u8| (value as f32 + (end - value as f32) * amount).round() as u8;
+    Color(mix(color.0), mix(color.1), mix(color.2))
 }
 
 struct Pen {
@@ -129,25 +159,58 @@ impl Pen {
         builder.cubic_to(first.x, first.y, second.x, second.y, end.x, end.y);
     }
 
-    fn corner(&mut self, builder: &mut PathBuilder, from: Vec2, control: Vec2, to: Vec2) {
+    /// 接着上一笔画到 to，中间稍微鼓出去，两端不动。
+    fn join(&mut self, builder: &mut PathBuilder, from: Vec2, to: Vec2) {
+        let length = (to - from).length();
+        let amount = self.jitter(length);
+        if amount <= 0. || length <= 0. {
+            builder.line_to(to.x, to.y);
+            return;
+        }
+        let normal = vec2(-(to.y - from.y), to.x - from.x) * (1. / length);
+        let bow = normal * (self.rng.signed() * amount * BOW);
+        let first = from.lerp(to, 1. / 3.) + bow + self.rng.offset(amount / 2.);
+        let second = from.lerp(to, 2. / 3.) + bow + self.rng.offset(amount / 2.);
+        builder.cubic_to(first.x, first.y, second.x, second.y, to.x, to.y);
+    }
+
+    /// 一遍是一条连续的线：每个角整个挪一点，边和圆角首尾相接，接头处没有断口。
+    /// closed 时回到起点；pointed 见 [`Corner`]。
+    fn track(&mut self, builder: &mut PathBuilder, corners: &[Corner], closed: bool, pointed: bool) {
+        let ratio = if self.roughness < LOOSE { NEAT_VERTEX_RATIO } else { 1. };
+        let amount = self.jitter(VERTEX_JITTER_LENGTH) * ratio;
         for _ in 0..self.passes {
-            let amount = self.jitter((to - from).length());
-            let (start, end) = (from + self.rng.offset(amount), to + self.rng.offset(amount));
-            let control = control + self.rng.offset(amount);
+            let corners: Vec<Corner> = corners.iter().map(|corner| corner.moved(self.rng.offset(amount))).collect();
+            let start = corners[0].leave;
             builder.move_to(start.x, start.y);
-            builder.quad_to(control.x, control.y, end.x, end.y);
+            let count = corners.len();
+            for index in 1..count + closed as usize {
+                let (from, corner) = (corners[index - 1].leave, corners[index % count]);
+                self.join(builder, from, corner.enter);
+                if corner.enter == corner.leave {
+                    continue;
+                }
+                let (control, end) = (corner.vertex, corner.leave);
+                if pointed {
+                    builder.cubic_to(control.x, control.y, control.x, control.y, end.x, end.y);
+                } else {
+                    builder.quad_to(control.x, control.y, end.x, end.y);
+                }
+            }
+            if closed {
+                builder.close();
+            }
         }
     }
 
-    /// 矩形和菱形：每条边一笔，圆角单独一笔。
-    fn polygon(&mut self, builder: &mut PathBuilder, vertices: &[Vec2], radius: f32) {
-        let corners = rounded_corners(vertices, radius);
-        for (index, corner) in corners.iter().enumerate() {
-            let next = &corners[(index + 1) % corners.len()];
-            self.line(builder, corner.leave, next.enter);
-            if radius > 0. {
-                self.corner(builder, next.enter, next.vertex, next.leave);
-            }
+    /// 矩形和菱形。
+    fn polygon(&mut self, builder: &mut PathBuilder, vertices: &[Vec2], radius: f32, pointed: bool) {
+        if radius > 0. || self.roughness < LOOSE {
+            self.track(builder, &rounded_corners(vertices, radius), true, pointed);
+            return;
+        }
+        for (index, vertex) in vertices.iter().enumerate() {
+            self.line(builder, *vertex, vertices[(index + 1) % vertices.len()]);
         }
     }
 
@@ -156,7 +219,7 @@ impl Pen {
         let amount = self.jitter(width.min(height));
         for _ in 0..self.passes {
             let start = self.rng.signed() * PI;
-            let points: Vec<Vec2> = (0..ELLIPSE_POINTS + ELLIPSE_OVERLAP)
+            let points: Vec<Vec2> = (0..=ELLIPSE_POINTS)
                 .map(|step| {
                     let angle = start + step as f32 / ELLIPSE_POINTS as f32 * TAU;
                     radius + vec2(radius.x * angle.cos(), radius.y * angle.sin()) + self.rng.offset(amount)
@@ -242,6 +305,10 @@ fn fill_ops(element: &Element, pen: &mut Pen, ops: &mut Vec<Op>) {
     for angle in angles {
         for (from, to) in hachure_segments(&outline, angle, gap) {
             pen.stroke(&mut builder, from, to);
+            // 每条来回描一遍，两笔部分错开，线有浓有淡
+            if pen.roughness > 0. {
+                pen.stroke(&mut builder, from, to);
+            }
         }
     }
     if let Some(path) = builder.finish() {
@@ -383,21 +450,18 @@ fn linear_path(element: &Element, pen: &mut Pen) -> (Option<Path>, Vec<Op>) {
                 builder.cubic_to(first.x, first.y, second.x, second.y, to.x, to.y);
             }
         }
-    } else if (element.style.round || element.is_elbow()) && points.len() > 2 {
-        // 折线的拐角画成圆角
-        let mut from = points[0];
-        for corner in points.windows(3) {
-            let toward = |other: Vec2| {
-                let edge = other - corner[1];
-                let length = edge.length();
-                if length <= 0. { corner[1] } else { corner[1] + edge * (ELBOW_RADIUS.min(length / 2.) / length) }
-            };
-            let (enter, leave) = (toward(corner[0]), toward(corner[2]));
-            pen.line(&mut builder, from, enter);
-            pen.corner(&mut builder, enter, corner[1], leave);
-            from = leave;
+    } else if points.len() > 2 && (element.is_elbow() || pen.roughness < LOOSE) {
+        // 折线的拐角画成圆角，直线的拐点是尖的
+        let radius = if element.is_elbow() { ELBOW_RADIUS } else { 0. };
+        let mut corners = rounded_corners(points, radius);
+        let last = points.len() - 1;
+        let closed = points[0] == points[last];
+        if closed {
+            corners = rounded_corners(&points[..last], radius);
+        } else {
+            (corners[0], corners[last]) = (Corner::sharp(points[0]), Corner::sharp(points[last]));
         }
-        pen.line(&mut builder, from, points[points.len() - 1]);
+        pen.track(&mut builder, &corners, closed, false);
     } else {
         for pair in points.windows(2) {
             pen.line(&mut builder, pair[0], pair[1]);
@@ -439,31 +503,43 @@ fn draw_path(points: &[Vec2]) -> Option<Path> {
     builder.finish()
 }
 
-/// 便签是一张纯色的纸：下面两层影子，右下角折起一点。不加手绘抖动。
+/// 便签是贴在墙上的一张纸：上边的胶条贴得紧，下边微微翘起，底边因此是一条弧线，
+/// 影子从翘起来的两个角下面露出来。不加手绘抖动。
 fn sticky_ops(element: &Element, ops: &mut Vec<Op>) {
-    let outline = element.outline();
     let (w, h) = (element.width, element.height);
-    for (drop, grow, alpha) in STICKY_SHADOWS {
-        let scale = vec2((w + grow * 2.) / w.max(1.), (h + grow * 2.) / h.max(1.));
-        let shadow: Vec<Vec2> = outline
-            .iter()
-            .map(|point| vec2(point.x * scale.x - grow, point.y * scale.y - grow + drop))
-            .collect();
-        if let Some(path) = closed_path(&shadow) {
-            ops.push(Op::Fill { path, color: Color(0, 0, 0), alpha });
+    // 小便签翘得少，影子也小
+    let size = (w.min(h) / STICKY_FULL_CURL).clamp(0., 1.);
+    let (curl, flare) = (STICKY_CURL * size, STICKY_FLARE * size);
+    for layer in 0..STICKY_SHADOW_LAYERS {
+        // 一层比一层大、一层比一层淡，叠起来就是柔和的影子，不用真的模糊
+        let far = layer as f32 / (STICKY_SHADOW_LAYERS - 1) as f32;
+        let lerp = |(near, end): (f32, f32)| near + (end - near) * far;
+        let (grow, drop) = (lerp(STICKY_SHADOW_GROW) * size, lerp(STICKY_SHADOW_DROP) * size);
+        let bottom = h - curl + drop;
+        let mut builder = PathBuilder::new();
+        builder.move_to(flare, h * STICKY_SHADOW_TOP);
+        builder.line_to(w - flare, h * STICKY_SHADOW_TOP);
+        builder.line_to(w + grow, bottom);
+        builder.quad_to(w / 2., h + (drop - curl) * 0.4, -grow, bottom);
+        builder.close();
+        if let Some(path) = builder.finish() {
+            ops.push(Op::Shadow { path, alpha: lerp(STICKY_SHADOW_ALPHA) });
         }
     }
-    let color = element.style.background.unwrap_or(STICKY_COLOR);
-    if let Some(path) = closed_path(&outline) {
-        ops.push(Op::Fill { path, color, alpha: 1. });
-    }
-    let fold = STICKY_FOLD.min(w / 3.).min(h / 3.);
-    let shade = |value: u8| (value as f32 * STICKY_FOLD_SHADE) as u8;
-    if let Some(path) = closed_path(&[vec2(w - fold, h), vec2(w, h - fold), vec2(w - fold, h - fold)]) {
-        ops.push(Op::Fill {
+    let mut builder = PathBuilder::new();
+    builder.move_to(0., 0.);
+    builder.line_to(w, 0.);
+    builder.quad_to(w - flare, h * 0.6, w + flare, h - curl);
+    builder.quad_to(w / 2., h + curl, -flare, h - curl);
+    builder.quad_to(flare, h * 0.6, 0., 0.);
+    builder.close();
+    if let Some(path) = builder.finish() {
+        let strip = STICKY_STRIP.0.min(h * STICKY_STRIP.1) / h.max(1.);
+        ops.push(Op::Paper {
             path,
-            color: Color(shade(color.0), shade(color.1), shade(color.2)),
-            alpha: 1.,
+            color: element.style.background.unwrap_or(STICKY_COLOR),
+            height: h,
+            light: [(0., -0.06), (strip * 0.8, -0.035), (strip, 0.), (0.62, 0.), (0.9, 0.3), (1., 0.1)],
         });
     }
 }
@@ -499,7 +575,7 @@ pub fn ops(element: &Element) -> Vec<Op> {
         }
         Kind::Rectangle | Kind::Diamond => {
             fill_ops(element, &mut pen, &mut ops);
-            pen.polygon(&mut builder, &element.vertices(), element.corner_radius());
+            pen.polygon(&mut builder, &element.vertices(), element.corner_radius(), element.kind == Kind::Diamond);
             builder.finish()
         }
         Kind::Ellipse => {
@@ -514,6 +590,9 @@ pub fn ops(element: &Element) -> Vec<Op> {
             builder.finish()
         }
         Kind::Line | Kind::Arrow => {
+            if element.is_loop() {
+                fill_ops(element, &mut pen, &mut ops);
+            }
             let (line, heads) = linear_path(element, &mut pen);
             after = heads;
             line
@@ -548,7 +627,7 @@ mod tests {
     fn stroke_bounds(ops: &[Op]) -> tiny_skia::Rect {
         match ops.last().unwrap() {
             Op::Stroke { path, .. } => path.bounds(),
-            Op::Fill { .. } => panic!("the outline comes last"),
+            _ => panic!("the outline comes last"),
         }
     }
 
@@ -629,7 +708,7 @@ mod tests {
             rect.style.fill = fill;
             match &ops(&rect)[0] {
                 Op::Stroke { path, .. } => path.len(),
-                Op::Fill { .. } => 0,
+                _ => 0,
             }
         };
         assert!(length(FillStyle::CrossHatch) > length(FillStyle::Hachure));
@@ -663,7 +742,9 @@ mod tests {
             // 线在最前面，标记都在后面
             assert!(matches!(drawn[0], Op::Stroke { .. }), "{head:?}");
             let (left, right) = drawn[1..].iter().fold((f32::MAX, f32::MIN), |(left, right), op| {
-                let (Op::Stroke { path, .. } | Op::Fill { path, .. }) = op;
+                let (Op::Stroke { path, .. } | Op::Fill { path, .. }) = op else {
+                    panic!("arrow heads are lines and fills");
+                };
                 (left.min(path.bounds().left()), right.max(path.bounds().right()))
             });
             assert!(right > 85. && left > 50., "{head:?} {left} {right}");

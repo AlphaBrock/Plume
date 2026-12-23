@@ -24,7 +24,11 @@ impl Editor {
             if element.kind == Kind::Text {
                 let lines = element.text.split('\n').count() as f32;
                 let style = element.style;
-                element.width = measure(&element.text, style.font_size, style.font).0;
+                let width = measure(&element.text, style.font_size, style.font).0;
+                // 居中的往两边长，靠右的往左边长
+                let grown = width - element.width;
+                element.x -= grown / 2. + style.align_in(Kind::Text).shift(grown);
+                element.width = width;
                 element.height = lines * measure("Ag", style.font_size, style.font).1;
             } else if element.kind.is_container() && !element.text.is_empty() {
                 element.height = element.height.max(layout::needed_height(element, measure));
@@ -42,10 +46,11 @@ impl Editor {
         // 便签总是从黄色开始，不跟着上一个形状的背景色走；放下以后可以在面板里换
         element.style.background = Some(STICKY_COLOR);
         element.style.fill = FillStyle::Solid;
+        element.style.align = None;
         element.date = self.today.clone();
         self.elements.push(element);
         self.selected.clear();
-        self.tool = Tool::Select;
+        self.leave_tool();
         self.editing = Some(TextEdit::at(id, 0));
     }
 
@@ -57,7 +62,7 @@ impl Editor {
         self.elements.push(Element::new(Kind::Text, id.clone(), seed, self.style, origin));
         self.remeasure(&id);
         self.selected.clear();
-        self.tool = Tool::Select;
+        self.leave_tool();
         self.editing = Some(TextEdit::at(id, 0));
     }
 
@@ -85,10 +90,17 @@ impl Editor {
         let empty_text = |element: &Element| element.kind == Kind::Text && element.text.trim().is_empty();
         if self.element(&edit.id).is_some_and(empty_text) {
             self.elements.retain(|element| element.id != edit.id);
-        } else {
+        } else if self.selects() {
             self.selected = vec![edit.id];
         }
         self.finish();
+    }
+
+    /// 画完一个以后回到选择工具；连续使用时留在原来的工具上。
+    pub(super) fn leave_tool(&mut self) {
+        if !self.keep_tool {
+            self.tool = Tool::Select;
+        }
     }
 
     /// 正在编辑的文字内容和光标。

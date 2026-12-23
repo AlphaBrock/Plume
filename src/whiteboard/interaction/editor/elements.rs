@@ -31,9 +31,9 @@ impl Editor {
 
     pub fn delete_selected(&mut self) {
         self.change(|editor| {
-            let doomed = editor.grouped_ids();
-            editor.selected.clear();
+            let doomed = editor.movable_ids();
             editor.elements.retain(|element| !doomed.contains(&element.id));
+            editor.drop_missing_selection();
         });
     }
 
@@ -65,6 +65,7 @@ impl Editor {
             for bind in [&mut copy.start_bind, &mut copy.end_bind] {
                 *bind = bind.take().and_then(|bind| Some(Bind { id: rename(&bind.id)?, ratio: bind.ratio }));
             }
+            copy.on = copy.on.take().and_then(|on| Some(Bind { id: rename(&on.id)?, ratio: on.ratio }));
             // 画框里的元素跟着画框走，不单独选中，否则移动时会被算两次
             if copy.frame.is_none() {
                 self.selected.push(copy.id.clone());
@@ -80,7 +81,9 @@ impl Editor {
 
     pub fn duplicate_selected(&mut self) {
         self.change(|editor| {
-            let copies = editor.grouped_elements();
+            let mut copies = editor.grouped_elements();
+            // 复制出来是要挪开、要改的，不锁
+            copies.iter_mut().for_each(|copy| copy.locked = false);
             editor.insert_copies(copies, vec2(DUPLICATE_OFFSET, DUPLICATE_OFFSET));
         });
     }
@@ -162,7 +165,7 @@ impl Editor {
 
     pub fn nudge(&mut self, delta: Vec2) {
         self.change(|editor| {
-            let moving = editor.grouped_ids();
+            let moving = editor.movable_ids();
             editor.detach(&moving);
             for element in editor.elements.iter_mut().filter(|element| moving.contains(&element.id)) {
                 element.translate(delta);
@@ -206,7 +209,8 @@ impl Editor {
     /// 粘贴到鼠标所在位置。内容是画布元素就还原成元素，否则当作一段文字。
     pub fn paste(&mut self, content: &str) {
         let target = self.pointer;
-        if let Some(copies) = file::from_clipboard(content) {
+        if let Some(mut copies) = file::from_clipboard(content) {
+            copies.iter_mut().for_each(|copy| copy.locked = false);
             let Some(area) = extent(copies.iter()) else {
                 return;
             };
@@ -237,6 +241,7 @@ impl Editor {
         self.elements = elements;
         self.sync_bindings();
         self.refresh_frames();
+        self.settle_pins();
     }
 
     /// 打开文件：替换全部内容，可以撤销。

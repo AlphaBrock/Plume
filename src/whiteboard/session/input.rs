@@ -16,7 +16,7 @@ use crate::whiteboard::WbError;
 use crate::whiteboard::codec::{export, file, svg_embed};
 use crate::whiteboard::core::model::{Element, Kind, Picture, Style, Vec2, vec2};
 use crate::whiteboard::core::text_edit;
-use crate::whiteboard::interaction::editor::{Button as PointerButton, Editor, MAX_ZOOM, MIN_ZOOM, Order, Tool};
+use crate::whiteboard::interaction::editor::{Arrange, Button as PointerButton, Editor, MAX_ZOOM, MIN_ZOOM, Order, Tool};
 use crate::whiteboard::interaction::touch::TouchGesture;
 use crate::whiteboard::mermaid;
 use crate::whiteboard::platform;
@@ -107,6 +107,7 @@ impl WhiteboardSession {
         if self.pin_moved(position, cx) {
             return;
         }
+        self.aim_comment(position, cx);
         if self.laser_down {
             self.laser_point(position, false, cx);
         }
@@ -312,6 +313,13 @@ impl WhiteboardSession {
             (true, "y") => editor.redo(),
             (true, "a") => editor.select_all(),
             (true, "d") => editor.duplicate_selected(),
+            (true, "c") if shift => editor.copy_style(),
+            (true, "v") if shift && editor.can_paste_style() => editor.paste_style(),
+            (true, "l") if shift => editor.toggle_lock(),
+            (true, "left") if shift => editor.arrange(Arrange::Left),
+            (true, "right") if shift => editor.arrange(Arrange::Right),
+            (true, "up") if shift => editor.arrange(Arrange::Top),
+            (true, "down") if shift => editor.arrange(Arrange::Bottom),
             (true, "c") => {
                 if let Some(payload) = editor.copy() {
                     cx.write_to_clipboard(ClipboardItem::new_string(payload));
@@ -364,8 +372,10 @@ impl WhiteboardSession {
             (false, "n" | "9") => editor.set_tool(Tool::Create(Kind::Sticky)),
             (false, "f") => editor.set_tool(Tool::Create(Kind::Frame)),
             (false, "s") => editor.set_tool(Tool::Lasso),
+            (false, "c") if shift => self.toggle_comment_pins(cx),
             (false, "c") => editor.set_tool(Tool::Create(Kind::Comment)),
             (false, "b") => editor.set_tool(Tool::Bucket),
+            (false, "q") => editor.keep_tool = !editor.keep_tool,
             (false, "k") => editor.set_tool(Tool::Laser),
             (false, "i") => self.pick_insert_image(window, cx),
             (false, "e" | "0") => editor.set_tool(Tool::Eraser),
@@ -798,7 +808,7 @@ mod tests {
     fn typing_keys_are_left_to_the_input_method() {
         let mut editor = Editor::new(measure, 42);
         editor.set_tool(Tool::Create(Kind::Text));
-        editor.pointer_down(vec2(10., 10.), PointerButton::Left, Modifiers { shift: false }, 1);
+        editor.pointer_down(vec2(10., 10.), PointerButton::Left, Modifiers::default(), 1);
         editor.pointer_up();
         editor.insert_text("ab");
         // 字母、数字、符号、空格，以及画布上当快捷键用的那些：都不处理，也不动文字

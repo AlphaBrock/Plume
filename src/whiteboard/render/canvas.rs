@@ -7,8 +7,8 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tiny_skia::{
-    FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, StrokeDash,
-    Transform,
+    FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder, Pattern, Pixmap,
+    PixmapPaint, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 use crate::whiteboard::core::layout::{self, TextLayout};
@@ -52,8 +52,10 @@ const PLACEHOLDER_COLOR: Color = Color(0xad, 0xb5, 0xbd);
 const ANCHOR_RADIUS: f32 = 4.;
 const ANCHOR_ACTIVE_RADIUS: f32 = 5.5;
 const ANCHOR_OUTLINE_ALPHA: u8 = 150;
+/// 深色模式的底色本来就暗，影子要重这么多倍才看得出来
+const DARK_SHADOW: f32 = 3.;
 /// 便签影子伸出去的距离
-const STICKY_SHADOW_REACH: f32 = 8.;
+const STICKY_SHADOW_REACH: f32 = 10.;
 const SHAPE_CACHE_SLACK: usize = 64;
 const HANDLE_SIZE: f32 = 8.;
 /// 缩放手柄的圆角
@@ -226,6 +228,25 @@ impl View {
         let mut paint = Paint::default();
         paint.set_color_rgba8(color.0, color.1, color.2, (alpha.clamp(0., 1.) * 255.).round() as u8);
         paint.anti_alias = true;
+        paint
+    }
+
+    /// 从上到下明暗有变化的颜色。明暗在换成深色模式的颜色以后再算，光总是从上面来。
+    fn paper(&self, color: Color, height: f32, light: &[(f32, f32)], alpha: f32) -> Paint<'static> {
+        let mut paint = self.paint(color, alpha);
+        let color = self.color(color);
+        let alpha = (alpha.clamp(0., 1.) * 255.).round() as u8;
+        let stops = light
+            .iter()
+            .map(|(at, amount)| {
+                let color = rough::shaded(color, *amount);
+                GradientStop::new(*at, tiny_skia::Color::from_rgba8(color.0, color.1, color.2, alpha))
+            })
+            .collect();
+        let (top, bottom) = (tiny_skia::Point::from_xy(0., 0.), tiny_skia::Point::from_xy(0., height));
+        if let Some(shader) = LinearGradient::new(top, bottom, stops, SpreadMode::Pad, Transform::identity()) {
+            paint.shader = shader;
+        }
         paint
     }
 
@@ -492,6 +513,7 @@ impl Renderer {
             value.to_bits().hash(&mut hasher);
         }
         (element.style.stroke, element.style.font, element.text_color).hash(&mut hasher);
+        (element.style.align, element.style.vertical_align).hash(&mut hasher);
         // 连线上的字跟着线走：两头没动、线换了一条路时大小一样，字也得跟着挪
         if element.kind.is_linear() {
             element.label_at.to_bits().hash(&mut hasher);
@@ -674,6 +696,15 @@ impl Renderer {
                     stroke.dash = dash.and_then(|(on, off)| StrokeDash::new(vec![on, off], 0.));
                     target.stroke_path(path, &view.paint(*color, alpha), &stroke, transform, None);
                 }
+                Op::Shadow { path, alpha: own } => {
+                    let own = if view.dark { own * DARK_SHADOW } else { *own };
+                    let shadow = view.ui_paint(Color(0, 0, 0), (alpha * own * 255.).round() as u8);
+                    target.fill_path(path, &shadow, FillRule::Winding, transform, None);
+                }
+                Op::Paper { path, color, height, light } => {
+                    let paper = view.paper(*color, *height, light, alpha);
+                    target.fill_path(path, &paper, FillRule::Winding, transform, None);
+                }
             }
         }
         if let Some(gap) = gap {
@@ -803,13 +834,16 @@ impl Renderer {
 
     fn draw_picture(&mut self, target: &mut Pixmap, element: &Element, view: &View, transform: Transform, alpha: f32) {
         let factor = view.factor();
-        let longest = (element.width.max(element.height) * factor).max(1.);
+        // 裁剪过的图片：整张图按没裁剪时的大小准备，只画露出来的那一块
+        let crop = element.crop.unwrap_or(Rect { x: 0., y: 0., w: 1., h: 1. });
+        let whole = vec2(element.width / crop.w, element.height / crop.h);
+        let longest = (whole.x.max(whole.y) * factor).max(1.);
         let shrink = (PICTURE_MAX_EDGE / longest).min(1.);
         let pixels = |extent: f32| (extent * factor * shrink).round().max(1.) as u32;
         let pixmap = element
             .picture
             .as_ref()
-            .and_then(|picture| self.picture(picture, pixels(element.width), pixels(element.height), view));
+            .and_then(|picture| self.picture(picture, pixels(whole.x), pixels(whole.y), view));
         let Some(pixmap) = pixmap else {
             // 解码不了的图片画一个带对角线的框，位置和大小还在
             let (w, h) = (element.width, element.height);
@@ -824,7 +858,26 @@ impl Renderer {
             }
             return;
         };
-        let scale = (element.width / pixmap.width() as f32, element.height / pixmap.height() as f32);
+        let transform = match element.flip {
+            (false, false) => transform,
+            (x, y) => {
+                let side = |flipped: bool, extent: f32| if flipped { (extent, -1.) } else { (0., 1.) };
+                let ((left, across), (top, down)) = (side(x, element.width), side(y, element.height));
+                transform.pre_translate(left, top).pre_scale(across, down)
+            }
+        };
+        let scale = (whole.x / pixmap.width() as f32, whole.y / pixmap.height() as f32);
+        if element.crop.is_some() {
+            let placed = Transform::from_row(scale.0, 0., 0., scale.1, -crop.x * whole.x, -crop.y * whole.y);
+            let paint = Paint {
+                shader: Pattern::new(pixmap.as_ref().as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, alpha, placed),
+                ..Default::default()
+            };
+            if let Some(shown) = tiny_skia::Rect::from_xywh(0., 0., element.width, element.height) {
+                target.fill_rect(shown, &paint, transform, None);
+            }
+            return;
+        }
         let paint = PixmapPaint {
             opacity: alpha,
             quality: FilterQuality::Bilinear,
@@ -869,26 +922,14 @@ impl Renderer {
         }
     }
 
-    /// 对齐时的参考线。
-    pub fn draw_guide(&self, target: &mut Pixmap, from: Vec2, to: Vec2, view: &View, accent: Color) {
-        let (from, to) = (crisp(view.device(from)), crisp(view.device(to)));
-        let mut builder = PathBuilder::new();
-        builder.move_to(from.x, from.y);
-        builder.line_to(to.x, to.y);
-        if let Some(path) = builder.finish() {
-            let mut stroke = round_stroke(view.scale);
-            stroke.dash = StrokeDash::new(vec![4. * view.scale, 4. * view.scale], 0.);
-            target.stroke_path(&path, &view.ui_paint(accent, 255), &stroke, Transform::identity(), None);
-        }
-    }
-
     /// 选中框。只选一个时带手柄，hovered 是鼠标停着的那个手柄。
     pub fn draw_selection(&self, target: &mut Pixmap, element: &Element, view: &View, accent: Color, with_handles: bool, hovered: Option<Handle>) {
         let zoom = view.camera.zoom;
         let two_points = element.kind.is_linear() && element.points.len() == 2;
         let outline = view.ui_paint(accent, 255);
         let stroke = round_stroke(view.scale);
-        if !two_points {
+        // 两点的线平时只画端点上的手柄；锁定时没有手柄，画个框才看得出选中了
+        if !two_points || element.locked {
             let frame = element.bounds().expanded(SELECTION_PADDING / zoom);
             let center = frame.center();
             let place = |corner: Vec2| view.device(corner.rotated_around(center, element.angle));
@@ -1311,6 +1352,27 @@ mod tests {
     }
 
     #[test]
+    fn pictures_show_the_cropped_part_and_can_be_flipped() {
+        // 左半红、右半蓝
+        let halves = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="20" height="20" fill="#f00"/><rect x="20" width="20" height="20" fill="#00f"/></svg>"##;
+        let mut image = element(Kind::Image, 20., 20., 80., 40.);
+        image.picture = picture::from_bytes(halves.as_bytes().to_vec()).map(|(picture, _)| picture);
+        let sides = |image: &Element| {
+            let mut pixmap = canvas(&LIGHT);
+            let mut renderer = Renderer::default();
+            renderer.begin_frame(false);
+            renderer.draw(&mut pixmap, image, &LIGHT, 1.);
+            [pixel(&pixmap, 30, 40), pixel(&pixmap, 90, 40)]
+        };
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        assert_eq!(sides(&image), [red, blue]);
+        image.flip = (true, false);
+        assert_eq!(sides(&image), [blue, red]);
+        image.crop = Some(Rect { x: 0.5, y: 0., w: 0.5, h: 1. });
+        assert_eq!(sides(&image), [blue, blue]);
+    }
+
+    #[test]
     fn the_gap_for_a_label_leaves_what_was_behind_the_line() {
         // 透明底和有底色时，字那一块都和没画线时一模一样；离字远的地方线还在
         let mut line = Element::new(Kind::Arrow, "l".into(), 1, crate::whiteboard::core::model::Style { opacity: 60, ..Default::default() }, vec2(20., 60.));
@@ -1635,6 +1697,32 @@ mod tests {
         };
         assert_eq!(count(""), 0);
         assert!(count("2026-11-11") > 20);
+    }
+
+    #[test]
+    fn a_sticky_looks_like_paper_and_stays_inside_its_footprint() {
+        for dark in [false, true] {
+            let view = View { dark, ..LIGHT };
+            let mut note = element(Kind::Sticky, 30., 20., 120., 70.);
+            note.style.background = Some(Color(0xa5, 0xd8, 0xff));
+            let mut pixmap = canvas(&view);
+            let empty = pixmap.clone();
+            Renderer::default().draw(&mut pixmap, &note, &view, 1.);
+            let light = |x: u32, y: u32| pixel(&pixmap, x, y)[..3].iter().map(|value| *value as u32).sum::<u32>();
+            // 上边的胶条最暗，中间是选的颜色，下面翘起来的地方亮一些
+            assert!(light(90, 22) < light(90, 50) && light(90, 50) < light(90, 82), "dark: {dark}");
+            let paper = view.color(Color(0xa5, 0xd8, 0xff));
+            assert_eq!(pixel(&pixmap, 90, 50)[..3], [paper.0, paper.1, paper.2]);
+            // 影子露在两个角下面，比底色暗，不管是不是深色模式
+            assert!(light(34, 90) < empty.pixels()[0].red() as u32 * 3, "dark: {dark}");
+            // 重画的时候只清 footprint 这一块，影子不能伸到外面
+            let area = footprint(&note);
+            for (index, (drawn, before)) in pixmap.pixels().iter().zip(empty.pixels()).enumerate() {
+                let (x, y) = (index as u32 % pixmap.width(), index as u32 / pixmap.width());
+                let inside = area.contains(vec2(x as f32 + 0.5, y as f32 + 0.5));
+                assert!(inside || drawn == before, "{x} {y}");
+            }
+        }
     }
 
     #[test]

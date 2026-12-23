@@ -35,7 +35,7 @@ impl Editor {
             let snap = Snap {
                 target: Some(target.id.clone()),
                 point: Some(end),
-                guide: None,
+                guides: Vec::new(),
             };
             return (end, Some(bind), Some(snap));
         }
@@ -55,7 +55,7 @@ impl Editor {
         let snap = Snap {
             target: None,
             point: None,
-            guide: Some((other, end)),
+            guides: vec![(other, end)],
         };
         (end, None, Some(snap))
     }

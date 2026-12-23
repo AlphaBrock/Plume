@@ -1,6 +1,6 @@
 use super::*;
 use crate::whiteboard::codec::file;
-use crate::whiteboard::core::model::{ArrowKind, Bind, STICKY_COLOR, STICKY_SIZE, Picture};
+use crate::whiteboard::core::model::{Align, ArrowKind, Bind, STICKY_COLOR, STICKY_SIZE, Picture};
 use crate::whiteboard::core::route;
 use crate::whiteboard::core::text_edit;
 use crate::whiteboard::core::model::{Color, FillStyle, handles};
@@ -11,8 +11,8 @@ fn measure(text: &str, size: f32, _: crate::whiteboard::core::model::Font) -> (f
     (widest as f32 * size / 2., text.split('\n').count() as f32 * size * 1.25)
 }
 
-const PLAIN: Modifiers = Modifiers { shift: false };
-const SHIFT: Modifiers = Modifiers { shift: true };
+const PLAIN: Modifiers = Modifiers { shift: false, ctrl: false };
+const SHIFT: Modifiers = Modifiers { shift: true, ctrl: false };
 
 fn editor() -> Editor {
     Editor::new(measure, 42)
@@ -443,9 +443,58 @@ fn style_changes_apply_to_the_selection_and_to_new_elements() {
     editor.undo();
     editor.undo();
     assert_eq!(editor.element(&first).unwrap().style.fill, FillStyle::Hachure);
-    assert_eq!(editor.styled_kinds(), vec![]);
+    assert!(editor.subjects().is_empty());
     editor.set_tool(Tool::Create(Kind::Arrow));
-    assert_eq!(editor.styled_kinds(), vec![Kind::Arrow]);
+    assert_eq!(editor.subjects().iter().map(|subject| subject.kind).collect::<Vec<_>>(), vec![Kind::Arrow]);
+}
+
+#[test]
+fn a_shared_style_is_known_only_when_the_selection_agrees() {
+    let mut editor = editor();
+    let shape = |subject: &Subject| subject.kind.is_shape();
+    let any = |_: &Subject| true;
+    // 没有东西有这一项
+    assert_eq!(shared_style(&editor.subjects(), shape, |style| style.roughness), None);
+    // 只选了工具时是新元素会用的样式
+    editor.set_tool(Tool::Create(Kind::Rectangle));
+    assert_eq!(shared_style(&editor.subjects(), shape, |style| style.roughness), Some(Some(1)));
+    draw(&mut editor, Kind::Rectangle, (0., 0.), (50., 50.));
+    draw(&mut editor, Kind::Ellipse, (100., 0.), (150., 50.));
+    let line = draw(&mut editor, Kind::Line, (200., 0.), (250., 50.));
+    editor.set_style(|style| style.roughness = 0);
+    editor.set_head(true, Some(Head::Bar));
+    editor.select_all();
+    // 线条不一样，但只问图形时不算它
+    assert_eq!(shared_style(&editor.subjects(), any, |style| style.roughness), Some(None));
+    assert_eq!(shared_style(&editor.subjects(), shape, |style| style.roughness), Some(Some(1)));
+    assert_eq!(editor.shown_head(true), Some(Some(Head::Bar)));
+    draw(&mut editor, Kind::Arrow, (300., 0.), (350., 50.));
+    editor.set_head(true, None);
+    editor.select_all();
+    assert_eq!((editor.shown_head(true), editor.shown_head(false)), (None, Some(None)));
+    // 改一次就都一样了
+    editor.set_style(|style| style.roughness = 2);
+    assert_eq!(shared_style(&editor.subjects(), any, |style| style.roughness), Some(Some(2)));
+    assert_eq!(editor.element(&line).unwrap().style.roughness, 2);
+}
+
+#[test]
+fn only_things_with_text_have_a_font() {
+    let mut editor = editor();
+    let lettered = |editor: &Editor| editor.subjects().iter().any(|subject| subject.lettered);
+    for (kind, expected) in [(Kind::Rectangle, false), (Kind::Frame, false), (Kind::Text, true), (Kind::Sticky, true)] {
+        editor.set_tool(Tool::Create(kind));
+        assert_eq!(lettered(&editor), expected, "{kind:?}");
+    }
+    let id = draw(&mut editor, Kind::Rectangle, (0., 0.), (100., 100.));
+    assert!(!lettered(&editor));
+    // 开始往里写字就能选字体了，写完留着
+    editor.edit_text(&id);
+    assert!(lettered(&editor));
+    editor.insert_text("字");
+    editor.commit_text();
+    editor.selected = vec![id];
+    assert!(lettered(&editor));
 }
 
 #[test]
@@ -602,7 +651,7 @@ fn hand_drawn_arrows_snap_too_unless_shift_is_held() {
     assert_eq!(found.absolute_points()[0], vec2(100., 30.));
     // 按住 Shift 拖端点：不往形状上连
     editor.selected = vec![arrow.clone()];
-    drag(&mut editor, (250., 80.), (104., 30.), Modifiers { shift: true });
+    drag(&mut editor, (250., 80.), (104., 30.), SHIFT);
     assert!(editor.element(&arrow).unwrap().end_bind.is_none());
 }
 
@@ -1101,7 +1150,7 @@ fn pictures_land_in_the_middle_and_keep_their_shape() {
 fn each_end_takes_its_own_head() {
     let mut editor = editor();
     let arrow = draw(&mut editor, Kind::Arrow, (0., 0.), (100., 0.));
-    assert_eq!(editor.shown_heads(), (None, Some(Head::Arrow)));
+    assert_eq!((editor.shown_head(false), editor.shown_head(true)), (Some(None), Some(Some(Head::Arrow))));
     editor.set_head(false, Some(Head::Diamond));
     editor.set_head(true, Some(Head::ZeroOrMany));
     let found = editor.element(&arrow).unwrap();
@@ -1457,9 +1506,10 @@ fn comment_threads_take_replies_edits_and_get_resolved() {
     assert_eq!(texts(&editor), ["第一条", "补充一下", "再补充"]);
     editor.edit_comment(&id, 0, "第一条（改）");
     editor.edit_comment(&id, 2, "再补充（改）");
-    editor.edit_comment(&id, 1, "  ");
+    // 评论本身清空不算数，补充清空了就是删掉
+    editor.edit_comment(&id, 0, "  ");
     assert_eq!(texts(&editor), ["第一条（改）", "补充一下", "再补充（改）"]);
-    editor.delete_reply(&id, 1);
+    editor.edit_comment(&id, 1, "  ");
     editor.delete_reply(&id, 9);
     assert_eq!(texts(&editor), ["第一条（改）", "再补充（改）"]);
 
@@ -1492,6 +1542,64 @@ fn dragging_a_comment_is_one_undo_step_and_frames_leave_it_alone() {
     // 把评论的位置挪到屏幕上指定的地方
     editor.bring_to(vec2(100., 100.), vec2(400., 300.));
     assert_eq!(editor.camera.to_screen(vec2(100., 100.)), vec2(400., 300.));
+}
+
+#[test]
+fn comments_stick_to_what_they_were_put_on() {
+    let mut editor = editor();
+    let id = draw(&mut editor, Kind::Rectangle, (0., 0.), (100., 60.));
+    let pin = editor.add_comment(vec2(75., 30.), "改一下", NOW).unwrap();
+    let tip = |editor: &Editor| editor.comment_tip(editor.element(&pin).unwrap());
+    assert_eq!(editor.element(&pin).unwrap().on, Some(Bind { id: id.clone(), ratio: vec2(0.75, 0.5) }));
+
+    // 拖到一半就跟着，松手后写回自己的坐标，撤销一步一起回去
+    editor.set_tool(Tool::Select);
+    let steps = editor.undo.len();
+    half_drag(&mut editor, (0., 15.), (50., 65.));
+    assert_eq!(tip(&editor), vec2(125., 80.));
+    editor.pointer_up();
+    assert_eq!((editor.element(&pin).unwrap().tip(), editor.undo.len()), (vec2(125., 80.), steps + 1));
+    editor.undo();
+    assert_eq!(editor.element(&pin).unwrap().tip(), vec2(75., 30.));
+    // 缩放按比例，旋转绕着中心
+    editor.change(|editor| editor.element_mut(&id).unwrap().width = 200.);
+    assert_eq!(editor.element(&pin).unwrap().tip(), vec2(150., 30.));
+    editor.change(|editor| editor.element_mut(&id).unwrap().angle = std::f32::consts::FRAC_PI_2);
+    assert!((editor.element(&pin).unwrap().tip() - vec2(100., 80.)).length() < 0.01);
+
+    // 复制图形不复制评论；图形删了评论留在原处，撤销又贴回去
+    editor.selected = vec![id.clone()];
+    editor.duplicate_selected();
+    assert_eq!(editor.comments().count(), 1);
+    editor.selected = vec![id.clone()];
+    editor.delete_selected();
+    assert_eq!(editor.element(&pin).unwrap().on, None);
+    assert!((tip(&editor) - vec2(100., 80.)).length() < 0.01);
+    editor.undo();
+    assert!(editor.element(&pin).unwrap().on.is_some());
+
+    // 拖到空处就固定在那里
+    editor.drag_comment(&pin, vec2(900., 900.));
+    editor.drop_comment();
+    assert_eq!((editor.element(&pin).unwrap().on.clone(), tip(&editor)), (None, vec2(900., 900.)));
+}
+
+#[test]
+fn comments_pick_the_thing_under_the_pointer() {
+    let mut editor = editor();
+    let frame = draw(&mut editor, Kind::Frame, (0., 0.), (600., 600.));
+    let outer = draw(&mut editor, Kind::Rectangle, (50., 50.), (400., 400.));
+    let inner = draw(&mut editor, Kind::Ellipse, (100., 100.), (200., 200.));
+    let line = draw(&mut editor, Kind::Draw, (300., 100.), (300., 300.));
+    let host = |editor: &Editor, x: f32, y: f32| editor.comment_host(vec2(x, y)).map(|host| host.id.clone());
+    assert_eq!(host(&editor, 550., 550.), Some(frame));
+    assert_eq!(host(&editor, 350., 350.), Some(outer.clone()));
+    assert_eq!(host(&editor, 150., 150.), Some(inner));
+    assert_eq!(host(&editor, 301., 200.), Some(line));
+    assert_eq!(host(&editor, 700., 100.), None);
+    // 锁住的底图也能贴
+    editor.element_mut(&outer).unwrap().locked = true;
+    assert_eq!(host(&editor, 350., 350.), Some(outer));
 }
 
 /// 拖到一半、还没松手。
@@ -1585,4 +1693,239 @@ fn typing_an_opacity_then_dragging_are_two_steps() {
     assert_eq!((position(&editor, &id), editor.element(&id).unwrap().style.opacity), ((0., 0.), 50));
     editor.undo();
     assert_eq!(editor.element(&id).unwrap().style.opacity, 100);
+}
+
+const CTRL: Modifiers = Modifiers { shift: false, ctrl: true };
+
+/// 三个实心矩形，分别在 0、200、500，高低不一。
+fn three(editor: &mut Editor) -> Vec<String> {
+    let spots = [((0., 0.), (100., 80.)), ((200., 33.), (300., 93.)), ((500., 57.), (560., 217.))];
+    editor.style.background = Some(Color::WHITE);
+    spots.into_iter().map(|(from, to)| {
+        editor.set_tool(Tool::Create(Kind::Rectangle));
+        drag(editor, from, to, PLAIN);
+        editor.elements.last().unwrap().id.clone()
+    }).collect()
+}
+
+#[test]
+fn dragging_with_ctrl_snaps_to_neighbours_without_drifting() {
+    let mut editor = editor();
+    let ids = three(&mut editor);
+    // 平时拖动不吸附，也没有参考线
+    half_drag(&mut editor, (250., 60.), (250., 30.));
+    assert_eq!((position(&editor, &ids[1]), editor.snap.is_none()), ((200., 3.), true));
+    // 按住 Ctrl：上边离第一个的上边 3，吸过去，出一条参考线
+    editor.pointer_move(vec2(250., 30.), CTRL);
+    assert_eq!(position(&editor, &ids[1]), (200., 0.));
+    assert_eq!(editor.snap.as_ref().unwrap().guides, vec![(vec2(0., 0.), vec2(300., 0.))]);
+    // 一像素一像素地挪开：离开吸附范围后回到鼠标带到的位置，不会差出来
+    for step in 0..=40 {
+        editor.pointer_move(vec2(250., 30. - step as f32), CTRL);
+    }
+    assert_eq!(position(&editor, &ids[1]), (200., -37.));
+    assert!(editor.snap.is_none());
+    // 松开 Ctrl 就回到鼠标带到的位置
+    editor.pointer_move(vec2(250., 30.), PLAIN);
+    assert_eq!(position(&editor, &ids[1]), (200., 3.));
+    editor.pointer_up();
+    // 只是点一下，手抖了一点，不会被吸走
+    half_drag(&mut editor, (250., 40.), (251., 40.));
+    editor.pointer_up();
+    assert_eq!(position(&editor, &ids[1]), (201., 3.));
+}
+
+#[test]
+fn drawing_and_resizing_snap_the_moving_corner() {
+    let mut editor = editor();
+    let ids = three(&mut editor);
+    editor.set_tool(Tool::Create(Kind::Rectangle));
+    drag(&mut editor, (203., 150.), (297., 214.), CTRL);
+    let drawn = editor.elements.last().unwrap();
+    assert_eq!(drawn.bounds(), Rect { x: 200., y: 150., w: 100., h: 67. });
+    let id = drawn.id.clone();
+    let corner = drawn.bounds().corners()[2] + vec2(8., 8.);
+    drag(&mut editor, (corner.x, corner.y), (corner.x + 203., corner.y + 40.), CTRL);
+    let resized = editor.element(&id).unwrap().bounds();
+    assert_eq!((resized.right(), resized.bottom()), (editor.element(&ids[2]).unwrap().x, 257.));
+}
+
+#[test]
+fn arranging_moves_blocks_and_leaves_locked_ones() {
+    let mut editor = editor();
+    let ids = three(&mut editor);
+    editor.select_all();
+    assert_eq!(editor.block_count(), 3);
+    editor.arrange(Arrange::Top);
+    assert!(editor.elements.iter().all(|element| element.y == 0.));
+    editor.arrange(Arrange::SpreadX);
+    // 总宽 560，三个占 260，中间两条缝各 150
+    assert_eq!(position(&editor, &ids[1]).0, 250.);
+    editor.undo();
+    editor.selected = ids[..2].to_vec();
+    editor.group_selected();
+    editor.select_all();
+    assert_eq!(editor.block_count(), 2);
+    editor.arrange(Arrange::Right);
+    assert_eq!((position(&editor, &ids[0]).0, position(&editor, &ids[1]).0), (260., 460.));
+}
+
+#[test]
+fn lines_follow_the_shapes_being_arranged() {
+    for with_line in [false, true] {
+        let mut editor = editor();
+        let ids = three(&mut editor);
+        let line = draw(&mut editor, Kind::Arrow, (400., 300.), (420., 320.));
+        let bind = |id: &String, x: f32| Some(Bind { id: id.clone(), ratio: vec2(x, 0.5) });
+        let arrow = editor.element_mut(&line).unwrap();
+        (arrow.start_bind, arrow.end_bind) = (bind(&ids[0], 1.), bind(&ids[1], 0.));
+        editor.selected = ids[..2].to_vec();
+        if with_line {
+            editor.selected.push(line.clone());
+        }
+        // 连着的线不单独算一块，对齐以后两头还在形状边上，也没有断开
+        assert_eq!(editor.block_count(), 2);
+        editor.arrange(Arrange::Bottom);
+        let arrow = editor.element(&line).unwrap();
+        assert!(arrow.start_bind.is_some() && arrow.end_bind.is_some());
+        let points = arrow.absolute_points();
+        for (id, point) in [(&ids[0], points[0]), (&ids[1], points[points.len() - 1])] {
+            let shape = editor.element(id).unwrap();
+            assert_eq!(shape.bounds().bottom(), 93.);
+            assert!((shape.nearest_on_outline(point) - point).length() < 12., "{id}: {point:?}");
+        }
+    }
+}
+
+#[test]
+fn arranging_does_not_move_what_is_locked() {
+    let mut editor = editor();
+    let ids = three(&mut editor);
+    editor.selected = vec![ids[2].clone()];
+    editor.toggle_lock();
+    editor.selected = ids.clone();
+    assert_eq!(editor.block_count(), 2);
+    editor.arrange(Arrange::Top);
+    assert_eq!((position(&editor, &ids[1]).1, position(&editor, &ids[2]).1), (0., 57.));
+}
+
+#[test]
+fn locked_elements_ignore_everything_but_unlocking() {
+    let mut editor = editor();
+    let id = solid(&mut editor);
+    editor.selected = vec![id.clone()];
+    editor.toggle_lock();
+    let before = editor.elements.clone();
+    let area = editor.elements[0].bounds();
+    let middle = (area.center().x, area.center().y);
+    drag(&mut editor, middle, (middle.0 + 60., middle.1), PLAIN);
+    assert!(editor.selected.is_empty());
+    editor.select_all();
+    assert!(editor.selected.is_empty());
+    editor.set_tool(Tool::Eraser);
+    drag(&mut editor, middle, (middle.0 + 5., middle.1), PLAIN);
+    editor.set_tool(Tool::Bucket);
+    click(&mut editor, middle, PLAIN);
+    editor.set_tool(Tool::Select);
+    // 点一下能选中，选中以后也改不了、删不掉
+    click(&mut editor, middle, PLAIN);
+    assert_eq!(editor.selected, vec![id.clone()]);
+    assert!(editor.selection_locked() && editor.subjects().is_empty());
+    assert_eq!(editor.hover(vec2(middle.0, middle.1)), Hover::Nothing);
+    editor.nudge(vec2(5., 0.));
+    editor.set_style(|style| style.opacity = 10);
+    editor.delete_selected();
+    drag(&mut editor, middle, (middle.0 + 60., middle.1), PLAIN);
+    assert_eq!(editor.elements, before);
+    editor.selected = vec![id.clone()];
+    editor.duplicate_selected();
+    assert!(!editor.elements[1].locked);
+    editor.undo();
+    editor.selected = vec![id];
+    editor.toggle_lock();
+    editor.delete_selected();
+    assert!(editor.elements.is_empty());
+}
+
+#[test]
+fn keeping_the_tool_draws_one_after_another() {
+    let mut editor = editor();
+    editor.keep_tool = true;
+    editor.set_tool(Tool::Create(Kind::Ellipse));
+    drag(&mut editor, (0., 0.), (60., 60.), PLAIN);
+    drag(&mut editor, (100., 0.), (160., 60.), PLAIN);
+    assert_eq!((editor.elements.len(), editor.tool), (2, Tool::Create(Kind::Ellipse)));
+    assert!(editor.selected.is_empty());
+    // 写完点别处只是写完，再点才写下一个
+    editor.set_tool(Tool::Create(Kind::Text));
+    click(&mut editor, (300., 300.), PLAIN);
+    editor.insert_text("one");
+    click(&mut editor, (300., 400.), PLAIN);
+    assert!(editor.editing.is_none());
+    assert_eq!(editor.elements.len(), 3);
+    click(&mut editor, (300., 400.), PLAIN);
+    assert!(editor.editing.is_some());
+    editor.escape();
+    editor.escape();
+    assert_eq!(editor.tool, Tool::Select);
+}
+
+#[test]
+fn changing_the_shape_keeps_its_lines_on_the_outline() {
+    let mut editor = editor();
+    let id = solid(&mut editor);
+    let line = draw(&mut editor, Kind::Line, (400., 300.), (420., 320.));
+    editor.element_mut(&line).unwrap().end_bind = Some(Bind { id: id.clone(), ratio: vec2(0.95, 1.) });
+    editor.selected = vec![id.clone()];
+    editor.set_shape(Kind::Diamond);
+    let (shape, line) = (editor.element(&id).unwrap(), editor.element(&line).unwrap());
+    assert_eq!(shape.kind, Kind::Diamond);
+    let end = *line.absolute_points().last().unwrap();
+    assert!((shape.nearest_on_outline(end) - end).length() < 0.1, "{end:?}");
+}
+
+#[test]
+fn pasting_a_style_only_touches_what_both_have() {
+    let mut editor = editor();
+    let id = solid(&mut editor);
+    editor.selected = vec![id];
+    editor.set_style(|style| (style.stroke, style.stroke_width, style.font_size) = (Color::WHITE, 4., 36.));
+    editor.copy_style();
+    let line = draw(&mut editor, Kind::Arrow, (400., 300.), (500., 320.));
+    editor.set_style(|style| (style.stroke, style.stroke_width, style.font_size, style.background) = (Color::BLACK, 1., 20., None));
+    editor.paste_style();
+    let element = editor.element(&line).unwrap();
+    assert_eq!((element.style.stroke, element.style.stroke_width), (Color::WHITE, 4.));
+    assert_eq!((element.style.font_size, element.style.background, element.end_head), (20., None, Some(Head::Arrow)));
+}
+
+#[test]
+fn clicking_back_on_the_first_point_closes_the_line() {
+    let mut editor = editor();
+    editor.set_tool(Tool::Create(Kind::Line));
+    for at in [(0., 0.), (100., 10.), (60., 90.), (3., 2.)] {
+        editor.pointer_move(vec2(at.0, at.1), PLAIN);
+        click(&mut editor, at, PLAIN);
+    }
+    assert!(!editor.placing_line());
+    let line = &editor.elements[0];
+    assert!(line.is_loop() && line.points.len() == 4 && line.points[3] == Vec2::default());
+    editor.set_tool(Tool::Bucket);
+    click(&mut editor, (50., 35.), PLAIN);
+    assert!(editor.elements[0].style.background.is_some());
+}
+
+#[test]
+fn right_aligned_text_grows_to_the_left() {
+    let mut editor = editor();
+    editor.set_tool(Tool::Create(Kind::Text));
+    click(&mut editor, (100., 100.), PLAIN);
+    editor.insert_text("ab");
+    editor.commit_text();
+    let right = editor.elements[0].bounds().right();
+    editor.set_align(Align::End);
+    let id = editor.elements[0].id.clone();
+    editor.edit_text(&id);
+    editor.insert_text("abcdef");
+    assert_eq!(editor.elements[0].bounds().right(), right);
 }

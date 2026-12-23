@@ -24,7 +24,8 @@ const LABEL_HANDLE_GAP: f32 = 10.;
 const HANDLE_SEARCH_STEPS: usize = 32;
 const MIN_SIZE: f32 = 1.;
 const ROTATE_SNAP: f32 = PI / 12.;
-const STICKY_RADIUS: f32 = 4.;
+/// 线条的首尾离得这么近就算围成了一圈，和 Excalidraw 一样
+const LOOP_REACH: f32 = 8.;
 const FRAME_RADIUS: f32 = 8.;
 /// 连线上的字平时放在线的正中间
 pub const LABEL_MIDDLE: f32 = 0.5;
@@ -33,7 +34,9 @@ pub const FRAME_LABEL_SIZE: f32 = 14.;
 pub const FRAME_LABEL_HEIGHT: f32 = 24.;
 pub const STICKY_SIZE: f32 = 200.;
 pub const STICKY_COLOR: Color = Color(0xff, 0xec, 0x99);
-pub const FRAME_COLOR: Color = Color(0x86, 0x8e, 0x96);
+/// 画框的边线和名称：边线淡一些，名称要看得清
+pub const FRAME_COLOR: Color = Color(0xbb, 0xbb, 0xbb);
+pub const FRAME_LABEL_COLOR: Color = Color(0x86, 0x8e, 0x96);
 /// 评论标记的边长和默认颜色
 pub const COMMENT_SIZE: f32 = 28.;
 pub const COMMENT_COLOR: Color = Color(0xf0, 0x8c, 0x00);
@@ -246,6 +249,16 @@ impl Kind {
         matches!(self, Self::Line | Self::Arrow | Self::Draw)
     }
 
+    /// 总是带着字的类型。
+    pub fn is_lettered(self) -> bool {
+        matches!(self, Self::Text | Self::Sticky)
+    }
+
+    /// 文字平时靠哪边。
+    pub fn usual_align(self) -> Align {
+        if self == Self::Text { Align::Start } else { Align::Center }
+    }
+
     /// 有一块可以填颜色的内部：油漆桶对这些类型起作用。
     pub fn is_fillable(self) -> bool {
         self.is_shape() || matches!(self, Self::Sticky | Self::Frame)
@@ -355,6 +368,25 @@ pub enum Font {
     Normal,
 }
 
+/// 文字靠哪边：横着是左、中、右，竖着是上、中、下。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Align {
+    Start,
+    Center,
+    End,
+}
+
+impl Align {
+    /// 有 room 这么多空余时，从正中往这一边挪多少。
+    pub fn shift(self, room: f32) -> f32 {
+        match self {
+            Self::Start => -room / 2.,
+            Self::Center => 0.,
+            Self::End => room / 2.,
+        }
+    }
+}
+
 /// 新元素使用的样式，也是属性面板显示的内容。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Style {
@@ -372,6 +404,16 @@ pub struct Style {
     pub font: Font,
     /// 只对线条和箭头有意义
     pub arrow: ArrowKind,
+    /// 文字横着、竖着靠哪边。None 是这种元素平时的样子：文字靠左上，形状里的居中
+    pub align: Option<Align>,
+    pub vertical_align: Option<Align>,
+}
+
+impl Style {
+    /// 文字横着靠哪边。
+    pub fn align_in(&self, kind: Kind) -> Align {
+        self.align.unwrap_or(kind.usual_align())
+    }
 }
 
 impl Default for Style {
@@ -388,11 +430,13 @@ impl Default for Style {
             font_size: 20.,
             font: Font::Hand,
             arrow: ArrowKind::Straight,
+            align: None,
+            vertical_align: None,
         }
     }
 }
 
-/// 连线的一端连在哪个元素上。ratio 是连接点在那个元素外接框里的位置，0 到 1。
+/// 连线的一端连在哪个元素上，或者评论贴在哪个元素上。ratio 是连接点在那个元素外接框里的位置，0 到 1。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bind {
     pub id: String,
@@ -427,7 +471,7 @@ pub struct Reply {
     pub date: String,
 }
 
-/// Plume 不用、但 Excalidraw 要用的属性（链接、锁定、裁剪等），原样带着，保存和复制时一起写出去
+/// Plume 不改、但 Excalidraw 要用的属性（链接、裁剪等），原样带着，保存和复制时一起写出去
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Kept {
     pub own: Map<String, Value>,
@@ -466,6 +510,12 @@ pub struct Element {
     /// 连线上的字在线走到多远的地方：0 是起点，1 是终点
     pub label_at: f32,
     pub picture: Option<Picture>,
+    /// 图片只显示这一块，各项是占整张图的比例
+    pub crop: Option<Rect>,
+    /// 图片左右、上下翻转
+    pub flip: (bool, bool),
+    /// 锁定的元素不能动、不能改，解锁才行
+    pub locked: bool,
     /// 形状里的文字和边框不同色时的文字颜色（导入的图表会用到）
     pub text_color: Option<Color>,
     /// 便签的创建日期，写成 2026-11-11 这样；评论的还带时间（2026-11-11 14:02）。没有时是空的
@@ -474,13 +524,19 @@ pub struct Element {
     pub replies: Vec<Reply>,
     /// 评论已经处理完了。处理完的评论平时不显示
     pub resolved: bool,
+    /// 评论贴在哪个元素上、贴在它的什么位置。那个元素动了评论跟着走；None 是固定在画布上
+    pub on: Option<Bind>,
     pub kept: Option<Arc<Kept>>,
 }
 
 impl Element {
-    /// 画框的边框和名称的颜色。描边还是默认的黑色时用不抢眼的灰色。
+    /// 画框边线的颜色。描边还是默认的黑色时用不抢眼的灰色。
     pub fn frame_color(&self) -> Color {
         if self.style.stroke == Color::BLACK { FRAME_COLOR } else { self.style.stroke }
+    }
+
+    pub fn frame_label_color(&self) -> Color {
+        if self.style.stroke == Color::BLACK { FRAME_LABEL_COLOR } else { self.style.stroke }
     }
 
     pub fn new(kind: Kind, id: String, seed: u32, style: Style, origin: Vec2) -> Self {
@@ -505,10 +561,14 @@ impl Element {
             fixed: Vec::new(),
             label_at: LABEL_MIDDLE,
             picture: None,
+            crop: None,
+            flip: (false, false),
+            locked: false,
             text_color: None,
             date: String::new(),
             replies: Vec::new(),
             resolved: false,
+            on: None,
             kept: None,
         }
     }
@@ -570,10 +630,11 @@ impl Element {
 
     pub fn corner_radius(&self) -> f32 {
         match self.kind {
-            Kind::Rectangle | Kind::Diamond if self.style.round => {
-                (self.width.min(self.height) * ROUND_RATIO).min(ROUND_LIMIT)
+            Kind::Rectangle if self.style.round => (self.width.min(self.height) * ROUND_RATIO).min(ROUND_LIMIT),
+            // 菱形按边长算：从顶点沿着边往回退这么远
+            Kind::Diamond if self.style.round => {
+                (self.width.hypot(self.height) / 2. * ROUND_RATIO).min(ROUND_LIMIT)
             }
-            Kind::Sticky => STICKY_RADIUS,
             Kind::Frame => FRAME_RADIUS,
             _ => 0.,
         }
@@ -625,8 +686,24 @@ impl Element {
         }
     }
 
-    /// 形状的轮廓，相对元素左上角。用于填充和命中判断，圆角和椭圆用折线近似。
+    /// 是不是首尾相接、围成一圈的线条：和形状一样可以填颜色。
+    pub fn is_loop(&self) -> bool {
+        self.kind == Kind::Line
+            && !self.is_elbow()
+            && self.points.len() > 2
+            && (self.points[self.points.len() - 1] - self.points[0]).length() <= LOOP_REACH
+    }
+
+    /// 有没有可以填颜色的内部。
+    pub fn is_fillable(&self) -> bool {
+        self.kind.is_fillable() || self.is_loop()
+    }
+
+    /// 形状的轮廓，相对元素左上角；围成一圈的线条是线走过的点。用于填充和命中判断，圆角和椭圆用折线近似。
     pub fn outline(&self) -> Vec<Vec2> {
+        if self.is_loop() {
+            return self.trace();
+        }
         if self.kind == Kind::Ellipse {
             let radius = vec2(self.width / 2., self.height / 2.);
             return (0..ELLIPSE_STEPS)
@@ -644,9 +721,7 @@ impl Element {
         let mut outline = Vec::new();
         for corner in rounded_corners(&vertices, radius) {
             for step in 0..=ROUND_STEPS {
-                let t = step as f32 / ROUND_STEPS as f32;
-                let (a, b) = (corner.enter.lerp(corner.vertex, t), corner.vertex.lerp(corner.leave, t));
-                outline.push(a.lerp(b, t));
+                outline.push(corner.at(step as f32 / ROUND_STEPS as f32, self.kind == Kind::Diamond));
             }
         }
         outline
@@ -675,6 +750,9 @@ impl Element {
                 if self.points.len() == 1 {
                     return (relative - self.points[0]).length() <= reach;
                 }
+                if self.style.background.is_some() && self.is_loop() && inside_polygon(relative, &self.outline()) {
+                    return true;
+                }
                 self.trace().windows(2).any(|pair| distance_to_segment(relative, pair[0], pair[1]) <= reach)
             }
             _ => {
@@ -695,7 +773,7 @@ impl Element {
         if !self.bounds().contains(local) {
             return false;
         }
-        !self.kind.is_shape() || inside_polygon(local - vec2(self.x, self.y), &self.outline())
+        !(self.kind.is_shape() || self.is_loop()) || inside_polygon(local - vec2(self.x, self.y), &self.outline())
     }
 
     /// 套索用来判断元素在不在圈里的几个点（画布坐标）：线条和笔迹取线上的点，其他取四个角和中心。
@@ -891,6 +969,10 @@ impl Element {
         (style.stroke, style.background, style.fill, style.stroke_style).hash(state);
         (style.roughness, style.round, self.start_head, self.end_head).hash(state);
         (style.font, style.arrow, self.text_color, &self.date).hash(state);
+        (style.align, style.vertical_align, self.flip).hash(state);
+        for value in self.crop.iter().flat_map(|crop| [crop.x, crop.y, crop.w, crop.h]) {
+            value.to_bits().hash(state);
+        }
         for point in &self.points {
             (point.x.to_bits(), point.y.to_bits()).hash(state);
         }
@@ -906,8 +988,11 @@ impl Element {
             value.to_bits().hash(state);
         }
         self.style.opacity.hash(state);
-        // 画出来一样，但固定的段、编组不同也要存
-        self.fixed.hash(state);
+        // 画出来一样，但固定的段、编组、锁定不同也要存
+        (&self.fixed, self.locked).hash(state);
+        if let Some(on) = &self.on {
+            (&on.id, on.ratio.x.to_bits(), on.ratio.y.to_bits()).hash(state);
+        }
         self.groups.hash(state);
     }
 }
@@ -920,10 +1005,31 @@ pub fn curve_segment(points: &[Vec2], index: usize) -> [Vec2; 4] {
     [from, from + (to - before) * (1. / 6.), to - (after - from) * (1. / 6.), to]
 }
 
+#[derive(Clone, Copy)]
 pub struct Corner {
     pub enter: Vec2,
     pub vertex: Vec2,
     pub leave: Vec2,
+}
+
+impl Corner {
+    /// 不拐弯的一点，或者直角。
+    pub fn sharp(point: Vec2) -> Self {
+        Self { enter: point, vertex: point, leave: point }
+    }
+
+    pub fn moved(self, offset: Vec2) -> Self {
+        Self { enter: self.enter + offset, vertex: self.vertex + offset, leave: self.leave + offset }
+    }
+
+    /// 圆角上的点，t 从 0 到 1。菱形的圆角是两个控制点都压在顶点上的三次曲线（pointed），角比二次曲线尖。
+    fn at(self, t: f32, pointed: bool) -> Vec2 {
+        if pointed {
+            let rest = 1. - t;
+            return self.enter * rest.powi(3) + self.vertex * (3. * rest * t) + self.leave * t.powi(3);
+        }
+        self.enter.lerp(self.vertex, t).lerp(self.vertex.lerp(self.leave, t), t)
+    }
 }
 
 /// 每个顶点处圆角的起点和终点，圆角最多占相邻边的一半。
@@ -996,8 +1102,8 @@ pub fn handles(element: &Element, zoom: f32) -> Vec<(Handle, Vec2)> {
 
 /// 同 handles。label 是连线上的字占的地方：段中间的圆点落在字上时，沿着这段挪到字的旁边。
 pub fn handles_beside(element: &Element, zoom: f32, label: Option<Rect>) -> Vec<(Handle, Vec2)> {
-    // 评论标记大小固定，只能移动
-    if element.kind == Kind::Comment {
+    // 评论标记大小固定，只能移动；锁定的什么都不能动
+    if element.kind == Kind::Comment || element.locked {
         return Vec::new();
     }
     let last = element.points.len().saturating_sub(1);
@@ -1213,6 +1319,9 @@ pub mod tests {
         let comment = element(Kind::Comment, 0., 0., COMMENT_SIZE, COMMENT_SIZE);
         assert!(comment.hit(vec2(14., 14.), 2.) && !comment.hit(vec2(60., 14.), 2.));
         assert!(handles(&comment, 1.).is_empty());
+        let mut locked = element(Kind::Rectangle, 0., 0., 10., 10.);
+        locked.locked = true;
+        assert!(handles(&locked, 1.).is_empty());
     }
 
     #[test]

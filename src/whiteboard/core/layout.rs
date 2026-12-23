@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::whiteboard::core::model::{Color, Element, FRAME_LABEL_HEIGHT, FRAME_LABEL_SIZE, Font, Kind, Rect, Vec2, vec2};
+use crate::whiteboard::core::model::{Align, Color, Element, FRAME_LABEL_HEIGHT, FRAME_LABEL_SIZE, Font, Kind, Rect, Vec2, vec2};
 
 /// 返回文字在给定字号和字体下的宽和高（画布单位）。
 pub type Measure = fn(&str, f32, Font) -> (f32, f32);
@@ -18,9 +18,8 @@ const WIDE_CHARACTERS: char = '\u{2e80}';
 pub const LABEL_GAP: f32 = 4.;
 /// 便签和评论上日期的字号
 pub const DATE_SIZE: f32 = 12.;
-/// 便签的日期离右下角折角和底边的距离
-const DATE_MARGIN: f32 = 8.;
-const STICKY_FOLD: f32 = 18.;
+/// 便签的日期离右边和底边的距离
+const DATE_MARGIN: f32 = 10.;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
@@ -104,10 +103,17 @@ fn inner_width(element: &Element) -> f32 {
     width.max(1.)
 }
 
+/// 形状里文字最高能有多高，上下已经留了边。
+fn inner_height(element: &Element) -> f32 {
+    let ratio = if matches!(element.kind, Kind::Diamond | Kind::Ellipse) { INSCRIBED_RATIO } else { 1. };
+    element.height * ratio - PADDING * 2.
+}
+
 pub fn layout(element: &Element, measure: Measure) -> TextLayout {
     let text = element.text.as_str();
     let (font_size, font, color) = match element.kind {
-        Kind::Frame => (FRAME_LABEL_SIZE, element.style.font, element.frame_color()),
+        // 画框的名称是标签，不是画布上的内容，用界面字体
+        Kind::Frame => (FRAME_LABEL_SIZE, Font::Normal, element.frame_label_color()),
         _ => (element.style.font_size, element.style.font, element.text_color.unwrap_or(element.style.stroke)),
     };
     let line_height = measure("Ag", font_size, font).1;
@@ -143,24 +149,35 @@ pub fn layout(element: &Element, measure: Measure) -> TextLayout {
                 .collect()
         }
         kind if kind.is_container() => {
-            let ranges = wrap(text, inner_width(element), width);
-            let top = (element.height - ranges.len() as f32 * line_height) / 2.;
+            let room = inner_width(element);
+            let ranges = wrap(text, room, width);
+            let height = ranges.len() as f32 * line_height;
+            let align = element.style.align_in(kind);
+            let vertical = element.style.vertical_align.unwrap_or(Align::Center);
+            // 放不下时不管靠哪边都居中，不往外冒
+            let top = (element.height - height) / 2. + vertical.shift((inner_height(element) - height).max(0.));
             ranges
                 .into_iter()
                 .enumerate()
                 .map(|(index, range)| {
                     let line_width = width(text[range.clone()].trim_end());
-                    let origin = vec2((element.width - line_width) / 2., top + index as f32 * line_height);
-                    Line { range, origin }
+                    let left = (element.width - line_width) / 2. + align.shift((room - line_width).max(0.));
+                    Line { range, origin: vec2(left, top + index as f32 * line_height) }
                 })
                 .collect()
         }
         _ => hard_lines()
             .into_iter()
             .enumerate()
-            .map(|(index, range)| Line {
-                range,
-                origin: vec2(0., index as f32 * line_height),
+            .map(|(index, range)| {
+                let left = match element.style.align_in(element.kind) {
+                    Align::Start => 0.,
+                    align => {
+                        let room = element.width - width(&text[range.clone()]);
+                        room / 2. + align.shift(room)
+                    }
+                };
+                Line { range, origin: vec2(left, index as f32 * line_height) }
             })
             .collect(),
     };
@@ -259,7 +276,7 @@ pub fn offset_at(element: &Element, layout: &TextLayout, local: Vec2, measure: M
     offset_on_line(element, layout, index, relative.x, measure)
 }
 
-/// 日期写在哪里（相对元素的 x、y）：便签在右下角折角的左边，评论在卡片里文字的下面。
+/// 日期写在哪里（相对元素的 x、y）：便签在右下角，评论在卡片里文字的下面。
 /// 没有日期或者放不下时返回 None。
 pub fn date_origin(element: &Element, measure: Measure) -> Option<Vec2> {
     if element.date.is_empty() {
@@ -268,7 +285,7 @@ pub fn date_origin(element: &Element, measure: Measure) -> Option<Vec2> {
     let (width, height) = measure(&element.date, DATE_SIZE, element.style.font);
     match element.kind {
         Kind::Sticky => {
-            let left = element.width - STICKY_FOLD - DATE_MARGIN - width;
+            let left = element.width - DATE_MARGIN - width;
             (left >= DATE_MARGIN).then(|| vec2(left, element.height - DATE_MARGIN - height))
         }
         _ => None,
@@ -423,20 +440,38 @@ pub mod tests {
         let layout = layout(&frame, measure);
         assert_eq!(layout.font_size, FRAME_LABEL_SIZE);
         assert!(layout.lines[0].origin.y < 0. && layout.lines[0].origin.y >= -FRAME_LABEL_HEIGHT);
-        // 名称跟着画框的字体走
-        assert_eq!(layout.font, Font::Hand);
-        frame.style.font = Font::Normal;
-        assert_eq!(super::layout(&frame, measure).font, Font::Normal);
+        // 名称是标签，不管画框的样式里是什么字体
+        assert_eq!(layout.font, Font::Normal);
     }
 
     #[test]
-    fn sticky_date_sits_left_of_the_folded_corner() {
+    fn text_leans_to_the_side_it_is_aligned_to() {
+        let mut text = element(Kind::Text, 0., 0., 60., 50.);
+        text.text = "ab\nabcdef".into();
+        text.style.align = Some(Align::End);
+        let left = |element: &Element| super::layout(element, measure).lines[0].origin;
+        assert_eq!(left(&text), vec2(40., 0.));
+        text.style.align = Some(Align::Center);
+        assert_eq!(left(&text), vec2(20., 0.));
+
+        let mut shape = element(Kind::Rectangle, 0., 0., 200., 100.);
+        shape.text = "ab".into();
+        assert_eq!(left(&shape), vec2(90., 37.5));
+        (shape.style.align, shape.style.vertical_align) = (Some(Align::Start), Some(Align::End));
+        assert_eq!(left(&shape), vec2(PADDING, 100. - PADDING - 25.));
+        // 放不下时居中，不往外冒
+        shape.height = 20.;
+        assert_eq!(left(&shape).y, -2.5);
+    }
+
+    #[test]
+    fn sticky_date_sits_in_the_bottom_right() {
         let mut note = element(Kind::Sticky, 0., 0., 200., 200.);
         assert_eq!(date_origin(&note, measure), None);
         note.date = "2026-11-11".into();
         // 10 个字符宽 60，行高 15
-        assert_eq!(date_origin(&note, measure), Some(vec2(200. - 18. - 8. - 60., 200. - 8. - 15.)));
-        note.width = 80.;
+        assert_eq!(date_origin(&note, measure), Some(vec2(200. - 10. - 60., 200. - 10. - 15.)));
+        note.width = 75.;
         assert_eq!(date_origin(&note, measure), None);
     }
 }

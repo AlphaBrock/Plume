@@ -13,11 +13,10 @@ mod frame;
 mod input;
 mod mermaid_ui;
 mod palette;
+pub mod previews;
 mod style_panel;
 mod ui;
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 
 use std::hash::{Hash, Hasher};
@@ -35,7 +34,7 @@ use gpui_kit::component::{WindowExt, v_flex};
 use gpui_kit::{
     Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     FontWeight, Hsla, MouseButton, Pixels, Point as GpuiPoint, Render, RenderImage, Rgba,
-    ScrollHandle, SharedString, Subscription, UTF16Selection, Window, canvas, div, prelude::*,
+    ScrollHandle, SharedString, Subscription, UTF16Selection, Window, canvas, div, fill, prelude::*,
     px,
 };
 
@@ -45,8 +44,7 @@ use crate::ui::{motion, theme};
 use crate::whiteboard::codec::file::{self, SceneExtras};
 use crate::whiteboard::core::model::{Color, Element, Rect, Vec2, vec2};
 use crate::whiteboard::core::text_edit;
-use crate::whiteboard::interaction::editor::{Editor, Hover, Modifiers};
-use crate::whiteboard::render::glyphs::{self, Glyph};
+use crate::whiteboard::interaction::editor::{Editor, Hover, Modifiers, shared_style};
 use crate::whiteboard::render::{Renderer, measure};
 use crate::whiteboard::platform;
 
@@ -73,8 +71,6 @@ const NUDGE_FAST: f32 = 10.;
 
 const NOTICE_TIME: Duration = Duration::from_secs(3);
 
-/// 选了填充方式但还没有背景色时用的颜色，否则点了看不出变化
-const DEFAULT_FILL: Color = Color(0xa5, 0xd8, 0xff);
 
 /// 白板会话关闭时的回传结果。
 pub struct SessionOutcome {
@@ -125,7 +121,7 @@ fn random_seed() -> u64 {
 }
 
 fn to_modifiers(m: &gpui_kit::Modifiers) -> Modifiers {
-    Modifiers { shift: m.shift }
+    Modifiers { shift: m.shift, ctrl: m.control || m.platform }
 }
 
 struct FrameLayers {
@@ -133,6 +129,8 @@ struct FrameLayers {
     /// 底图贴在哪里：镜头正在动时和画布不重合
     base_area: Bounds<Pixels>,
     overlay: Option<(Bounds<Pixels>, Arc<RenderImage>)>,
+    /// 对齐的参考线。都是横平竖直的细线，窗口直接画；放进活动层的话，一条线就能把那张位图撑到整个画布大
+    guides: Vec<Bounds<Pixels>>,
 }
 
 pub struct WhiteboardSession {
@@ -193,7 +191,6 @@ pub struct WhiteboardSession {
     opacity_slider: Entity<SliderState>,
     opacity_input: Entity<InputState>,
     hex_input: Entity<InputState>,
-    glyph_cache: RefCell<HashMap<(Glyph, u32, Color), Arc<RenderImage>>>,
     /// 打开着的导出对话框
     export: Option<export_ui::ExportDialog>,
     /// 打开着的导入 Mermaid 对话框和它的输入框
@@ -228,9 +225,6 @@ impl Drop for WhiteboardSession {
         }
         if let Some(mut dialog) = self.mermaid.take() {
             dialog.release();
-        }
-        for (_, img) in self.glyph_cache.borrow_mut().drain() {
-            image_cache::queue_drop_image(img);
         }
     }
 }
@@ -277,7 +271,7 @@ impl WhiteboardSession {
                 .default_value(editor.shown_style().opacity as f32)
         });
         let mermaid_input = cx.new(|cx| TextareaState::new(window, cx));
-        let opacity_input = cx.new(|cx| InputState::new(window, cx));
+        let opacity_input = cx.new(|cx| InputState::new(window, cx).placeholder("–"));
         let hex_input = cx.new(|cx| InputState::new(window, cx));
         let mut subs = vec![
             cx.subscribe(&find_input, Self::find_typed),
@@ -352,7 +346,6 @@ impl WhiteboardSession {
             opacity_slider,
             opacity_input,
             hex_input,
-            glyph_cache: RefCell::new(HashMap::new()),
             export: None,
             mermaid: None,
             mermaid_input,
@@ -369,18 +362,6 @@ impl WhiteboardSession {
     pub fn has_changes(&mut self) -> bool {
         self.editor.commit_text();
         save_output_hash(&self.editor.elements, &self.extras) != self.initial_save_hash
-    }
-
-    /// 获取或渲染缓存的属性面板矢量小图标（按 `(Glyph, scale_pct, ink)` 缓存，关闭会话时统一回收 GPU 纹理）。
-    pub(super) fn glyph_image(&self, glyph: Glyph, scale: f32, ink: Color) -> Option<Arc<RenderImage>> {
-        let scale_q = (scale.clamp(1.0, 4.0) * 100.0).round() as u32;
-        let key = (glyph, scale_q, ink);
-        if let Some(hit) = self.glyph_cache.borrow().get(&key) {
-            return Some(hit.clone());
-        }
-        let img = glyphs::render_image(glyph, scale_q as f32 / 100.0, ink)?;
-        self.glyph_cache.borrow_mut().insert(key, img.clone());
-        Some(img)
     }
 
     /// 右上角 X 按钮「放弃修改」：无修改直接关闭；有修改时弹确认弹窗，确认后置 `discarded = true` 丢弃改动关闭。
@@ -635,10 +616,16 @@ impl WhiteboardSession {
                 input.update(cx, |input, cx| input.set_value(SharedString::from(text), window, cx));
             }
         };
-        show(&self.opacity_input, style.opacity.to_string(), window, cx);
+        // 选中的几个元素不一样时不写数字，滑块停在第一个的位置
+        let opacity = match shared_style(&self.editor.subjects(), |_| true, |style| style.opacity) {
+            Some(None) => String::new(),
+            _ => style.opacity.to_string(),
+        };
+        show(&self.opacity_input, opacity, window, cx);
         if let Some(target) = self.picker {
             let hex = target
                 .get(&self.editor)
+                .flatten()
                 .map_or(String::new(), |color| color.hex()[1..].to_string());
             show(&self.hex_input, hex, window, cx);
         }
@@ -727,6 +714,9 @@ impl Render for WhiteboardSession {
                             false,
                         );
                     }
+                    for line in layers.guides {
+                        window.paint_quad(fill(line, pal.accent));
+                    }
                 }
                 window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
                 Self::track_drag(entity, window);
@@ -776,8 +766,8 @@ impl Render for WhiteboardSession {
         self.sync_comments(window, cx);
         self.sync_mermaid(window, cx);
         let comment_layer = self.render_comment_layer(pal, locale, window, cx);
-        let props = self.render_style_panel(pal, locale, scale, dark, window, cx);
-        let popover = self.render_style_popover(pal, locale, scale, dark, window, cx);
+        let props = self.render_style_panel(pal, locale, dark, window, cx);
+        let popover = self.render_style_popover(pal, locale, dark, window, cx);
         let export = self.render_export_dialog(pal, locale, window, cx);
         let mermaid = self.render_mermaid_dialog(pal, locale, window, cx);
 

@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::whiteboard::core::elbow;
 use crate::whiteboard::core::layout::{self, Measure};
 use crate::whiteboard::core::model::{
-    ArrowKind, Bind, COMMENT_COLOR, Color, Element, FillStyle, Font, Head, Kept, Kind, Picture, Reply, STICKY_COLOR, StrokeStyle, Style, Vec2, vec2,
+    Align, ArrowKind, Bind, COMMENT_COLOR, Color, Element, FillStyle, Font, Head, Kept, Kind, Picture, Rect, Reply, STICKY_COLOR, StrokeStyle, Style, Vec2, vec2,
 };
 use crate::whiteboard::render::picture;
 use crate::whiteboard::core::route;
@@ -37,6 +37,8 @@ const COMMENT_MARK: &str = "logeaseComment";
 const COMMENT_TEXT: &str = "text";
 const COMMENT_REPLIES: &str = "replies";
 const COMMENT_RESOLVED: &str = "resolved";
+/// 评论贴在哪个元素上：{ id, x, y }，x、y 是元素里的比例。评论自己的坐标照写，不认识这一项的程序打开时位置也对
+const COMMENT_ON: &str = "on";
 const DATE: &str = "date";
 /// 画框的填充方式是 0.3.0 才有的，之前的版本不管文件里写的什么都画成实心。
 /// 有这个标记才按文件里的填充方式来，旧文件打开还是原来的样子
@@ -51,9 +53,20 @@ pub struct SceneExtras {
     pub app_state: Option<Value>,
 }
 
-/// Plume 不支持、只负责原样带回去的元素属性
-const KEPT_FIELDS: [&str; 9] =
-    ["link", "locked", "crop", "scale", "textAlign", "verticalAlign", "pressures", "simulatePressure", "polygon"];
+/// Plume 不改、只负责原样带回去的元素属性（裁剪和翻转会照着画，但不能改）
+const KEPT_FIELDS: [&str; 6] = ["link", "crop", "scale", "pressures", "simulatePressure", "polygon"];
+/// 文字靠哪边在文件里的写法
+const ALIGNS: [(Align, &str); 3] = [(Align::Start, "left"), (Align::Center, "center"), (Align::End, "right")];
+const VERTICAL_ALIGNS: [(Align, &str); 3] = [(Align::Start, "top"), (Align::Center, "middle"), (Align::End, "bottom")];
+
+fn align_name(names: [(Align, &'static str); 3], align: Align) -> &'static str {
+    names.into_iter().find(|(known, _)| *known == align).map_or("", |(_, name)| name)
+}
+
+/// 和平时一样时是 None。
+fn align_from(names: [(Align, &str); 3], name: Option<&str>, usual: Align) -> Option<Align> {
+    names.into_iter().find(|(_, known)| Some(*known) == name).map(|(align, _)| align).filter(|align| *align != usual)
+}
 
 /// 读入时挑出要原样带回去的属性。customData 里别的工具写的内容也算
 fn kept_fields(item: &Map<String, Value>) -> Map<String, Value> {
@@ -63,19 +76,15 @@ fn kept_fields(item: &Map<String, Value>) -> Map<String, Value> {
         .filter(|(_, value)| !value.is_null() && *value != json!(false))
         .collect();
     // 和我们自己会写的一样的不用记
-    let bound = item.get("containerId").is_some_and(|id| !id.is_null());
-    let (align, vertical) = if bound { ("center", "middle") } else { ("left", "top") };
-    for (name, usual) in [("scale", json!([1, 1])), ("textAlign", json!(align)), ("verticalAlign", json!(vertical))] {
-        if kept.get(name) == Some(&usual) {
-            kept.remove(name);
-        }
+    if kept.get("scale") == Some(&json!([1, 1])) {
+        kept.remove("scale");
     }
     if kept.get("simulatePressure") == Some(&json!(true)) && kept.get("pressures").is_none_or(|pressures| *pressures == json!([])) {
         kept.remove("simulatePressure");
         kept.remove("pressures");
     }
     if let Some(custom) = item.get("customData").and_then(Value::as_object) {
-        let ours = [STICKY_MARK, STICKY_TEXT_COLOR, COMMENT_MARK, COMMENT_TEXT, COMMENT_REPLIES, COMMENT_RESOLVED, DATE, FRAME_FILL_MARK];
+        let ours = [STICKY_MARK, STICKY_TEXT_COLOR, COMMENT_MARK, COMMENT_TEXT, COMMENT_REPLIES, COMMENT_RESOLVED, COMMENT_ON, DATE, FRAME_FILL_MARK];
         let marked = [STICKY_MARK, COMMENT_MARK, FRAME_FILL_MARK].iter().any(|mark| custom.contains_key(*mark));
         // 没有我们的标记时，同名的键也是别人的
         let foreign: Map<String, Value> = custom
@@ -143,7 +152,7 @@ fn label_room(shape: &Map<String, Value>) -> Option<[f64; 4]> {
     Some([x + w * inset + PADDING, y + h * inset + PADDING, w * (1. - 2. * inset) - PADDING * 2., h * (1. - 2. * inset) - PADDING * 2.])
 }
 
-/// 形状里的字我们都按居中排。原来靠边对齐的，存回去时起点也要放到那一边，不然对齐方式和位置对不上。
+/// 形状里靠边的字，Excalidraw 离边比我们近一些，存的时候按它的位置写。
 fn align_label(label: &mut Map<String, Value>, [x, y, w, h]: [f64; 4]) {
     let size = |label: &Map<String, Value>, name: &str| label.get(name).and_then(Value::as_f64).unwrap_or(0.);
     let left = match label.get("textAlign").and_then(Value::as_str) {
@@ -242,17 +251,17 @@ fn common(element: &Element, id: &str, kind: &str) -> Value {
         "boundElements": null,
         "updated": 1,
         "link": null,
-        "locked": false,
+        "locked": element.locked,
     })
 }
 
-fn text_fields(fields: &mut Map<String, Value>, text: &str, original: &str, font_size: f32, centered: bool) {
+fn text_fields(fields: &mut Map<String, Value>, text: &str, original: &str, font_size: f32, (align, vertical): (Align, Align)) {
     // 字体编号由 element_values 和 label_value 写
     fields.insert("text".into(), json!(text));
     fields.insert("originalText".into(), json!(original));
     fields.insert("fontSize".into(), json!(font_size));
-    fields.insert("textAlign".into(), json!(if centered { "center" } else { "left" }));
-    fields.insert("verticalAlign".into(), json!(if centered { "middle" } else { "top" }));
+    fields.insert("textAlign".into(), json!(align_name(ALIGNS, align)));
+    fields.insert("verticalAlign".into(), json!(align_name(VERTICAL_ALIGNS, vertical)));
     fields.insert("autoResize".into(), json!(true));
     fields.insert("lineHeight".into(), json!(LINE_HEIGHT));
 }
@@ -287,7 +296,14 @@ fn label_value(element: &Element, measure: Measure) -> Value {
         fields.insert("labelPosition".into(), json!(element.label_at));
     }
     fields.insert("fontFamily".into(), json!(font_number(layout.font)));
-    text_fields(fields, &lines.join("\n"), &element.text, layout.font_size, true);
+    // 连线上的字总是居中
+    let style = &element.style;
+    let aligns = if element.kind.is_linear() {
+        (Align::Center, Align::Center)
+    } else {
+        (style.align_in(element.kind), style.vertical_align.unwrap_or(Align::Center))
+    };
+    text_fields(fields, &lines.join("\n"), &element.text, layout.font_size, aligns);
     value
 }
 
@@ -365,7 +381,7 @@ fn element_values(element: &Element, bound: &[&str], measure: Measure, values: &
             fields.insert("lastCommittedPoint".into(), Value::Null);
         }
         Kind::Text => {
-            text_fields(fields, &element.text, &element.text, style.font_size, false);
+            text_fields(fields, &element.text, &element.text, style.font_size, (style.align_in(Kind::Text), Align::Start));
             fields.insert("containerId".into(), Value::Null);
         }
         Kind::Frame => {
@@ -389,16 +405,17 @@ fn element_values(element: &Element, bound: &[&str], measure: Measure, values: &
             fields.insert("backgroundColor".into(), json!(style.background.unwrap_or(COMMENT_COLOR).hex()));
             fields.insert("fillStyle".into(), json!("solid"));
             fields.insert("strokeColor".into(), json!("transparent"));
-            fields.insert(
-                "customData".into(),
-                json!({
-                    COMMENT_MARK: true,
-                    COMMENT_TEXT: element.text,
-                    DATE: element.date,
-                    COMMENT_REPLIES: element.replies.iter().map(|reply| json!({ COMMENT_TEXT: reply.text, DATE: reply.date })).collect::<Vec<_>>(),
-                    COMMENT_RESOLVED: element.resolved,
-                }),
-            );
+            let mut custom = json!({
+                COMMENT_MARK: true,
+                COMMENT_TEXT: element.text,
+                DATE: element.date,
+                COMMENT_REPLIES: element.replies.iter().map(|reply| json!({ COMMENT_TEXT: reply.text, DATE: reply.date })).collect::<Vec<_>>(),
+                COMMENT_RESOLVED: element.resolved,
+            });
+            if let Some(on) = &element.on {
+                custom[COMMENT_ON] = json!({ "id": on.id, "x": on.ratio.x, "y": on.ratio.y });
+            }
+            fields.insert("customData".into(), custom);
         }
         Kind::Image => {
             fields.insert("fileId".into(), json!(element.picture.as_ref().map(|picture| &picture.id)));
@@ -416,12 +433,12 @@ fn element_values(element: &Element, bound: &[&str], measure: Measure, values: &
     values.push(value);
     if labelled {
         let mut label = label_value(element, measure);
-        if let Some(kept) = kept.filter(|kept| !kept.label.is_empty()) {
-            let fields = label.as_object_mut().expect("json! built an object");
+        let fields = label.as_object_mut().expect("json! built an object");
+        if let Some(kept) = kept {
             restore_kept(fields, &kept.label);
-            if let Some(room) = room {
-                align_label(fields, room);
-            }
+        }
+        if let Some(room) = room {
+            align_label(fields, room);
         }
         values.push(label);
     }
@@ -456,6 +473,8 @@ struct Parsed {
     container: Option<String>,
     /// 连线上的文字在线上走到多远的地方
     label_at: Option<f32>,
+    /// 写在形状里时文字横着、竖着靠哪边
+    aligns: (Option<Align>, Option<Align>),
     /// 连线两端的连接点，文件里没写位置时读入后再算
     exact: [bool; 2],
 }
@@ -473,6 +492,15 @@ fn bind_from(fields: &Map<String, Value>, name: &str) -> (Option<Bind>, bool) {
         ratio: ratio.unwrap_or_default(),
     };
     (Some(bind), ratio.is_some())
+}
+
+/// 裁剪范围：文件里是原图的像素，换成比例。数值不对时当没有裁剪。
+fn crop_from(fields: &Map<String, Value>) -> Option<Rect> {
+    let get = |name: &str| number(fields, name);
+    let (width, height) = (get("naturalWidth")?, get("naturalHeight")?);
+    let crop = Rect { x: get("x")? / width, y: get("y")? / height, w: get("width")? / width, h: get("height")? / height };
+    let whole = Rect { x: 0., y: 0., w: 1., h: 1. };
+    (crop.w > 0. && crop.h > 0. && whole.expanded(0.01).contains_rect(crop)).then_some(crop)
 }
 
 /// 缺少的字段用默认值，这样旧版本和其他工具写的文件也能读。类型不认识时返回 None。
@@ -516,6 +544,8 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
             None => defaults.font,
         },
         arrow: ArrowKind::Straight,
+        align: if kind == Kind::Text { align_from(ALIGNS, text(fields, "textAlign"), Align::Start) } else { None },
+        vertical_align: None,
     };
     if kind == Kind::Frame && !custom.is_some_and(|data| data.contains_key(FRAME_FILL_MARK)) {
         style.fill = FillStyle::Solid;
@@ -528,6 +558,7 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
     let origin = vec2(number(fields, "x")?, number(fields, "y")?);
     let mut element = Element::new(kind, text(fields, "id")?.to_string(), seed, style, origin);
     element.angle = number(fields, "angle").unwrap_or(0.);
+    element.locked = fields.get("locked").and_then(Value::as_bool).unwrap_or(false);
     element.frame = text(fields, "frameId").map(str::to_string);
     element.groups = fields
         .get("groupIds")
@@ -550,8 +581,10 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
             (element.end_bind, exact[1]) = bind_from(fields, "endBinding");
             let rounded = fields.get("roundness").is_some_and(|value| !value.is_null());
             let bent = element.points.len() > 2;
-            // 以前的版本没有记走法：多个点而且横平竖直的就是折线
-            element.style.arrow = if fields.get("elbowed").and_then(Value::as_bool) == Some(true) || (bent && route::orthogonal(&element.points)) {
+            // 以前的版本没有记走法：多个点而且横平竖直的就是折线。首尾相接的是画出来的图形，不是
+            element.style.arrow = if fields.get("elbowed").and_then(Value::as_bool) == Some(true)
+                || (bent && !element.is_loop() && route::orthogonal(&element.points))
+            {
                 ArrowKind::Elbow
             } else if rounded && bent {
                 ArrowKind::Curve
@@ -587,6 +620,10 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
         Kind::Comment => {
             element.text = custom.and_then(|data| text(data, COMMENT_TEXT)).unwrap_or_default().to_string();
             element.resolved = custom.and_then(|data| data.get(COMMENT_RESOLVED)).and_then(Value::as_bool).unwrap_or(false);
+            element.on = custom.and_then(|data| data.get(COMMENT_ON)).and_then(Value::as_object).and_then(|on| {
+                let part = |name| Some(number(on, name)?.clamp(0., 1.));
+                Some(Bind { id: text(on, "id")?.to_string(), ratio: vec2(part("x")?, part("y")?) })
+            });
             let replies = custom.and_then(|data| data.get(COMMENT_REPLIES)).and_then(Value::as_array);
             element.replies = replies
                 .into_iter()
@@ -610,6 +647,9 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
                 (element.width, element.height) = (width, height);
             }
             element.picture = Some(picture);
+            element.crop = fields.get("crop").and_then(Value::as_object).and_then(crop_from);
+            let scale = fields.get("scale").and_then(point).unwrap_or(vec2(1., 1.));
+            element.flip = (scale.x < 0., scale.y < 0.);
         }
         _ => {}
     }
@@ -619,6 +659,10 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
     Some(Parsed {
         element,
         container: text(fields, "containerId").map(str::to_string),
+        aligns: (
+            align_from(ALIGNS, text(fields, "textAlign"), Align::Center),
+            align_from(VERTICAL_ALIGNS, text(fields, "verticalAlign"), Align::Center),
+        ),
         label_at: number(fields, "labelPosition").map(|at| at.clamp(0., 1.)),
         exact,
     })
@@ -764,6 +808,7 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
         let font = parsed[index].element.style.font;
         let color = parsed[index].element.style.stroke;
         let label_at = parsed[index].label_at;
+        let aligns = parsed[index].aligns;
         let kept = parsed[index].element.kept.clone();
         let target = parsed
             .iter_mut()
@@ -775,6 +820,9 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
             target.element.text = content;
             target.element.style.font_size = font_size;
             target.element.style.font = font;
+            if target.element.kind.is_container() {
+                (target.element.style.align, target.element.style.vertical_align) = aligns;
+            }
             // 便签的文字颜色本来就单独存；其他形状只在文字和边框不同色时记下来
             if target.element.kind != Kind::Sticky && color != target.element.style.stroke {
                 target.element.text_color = Some(color);
@@ -893,6 +941,7 @@ mod tests {
         comment.date = "2026-11-11 09:30".into();
         comment.replies = vec![Reply { text: "已经改了".into(), date: "2026-11-11 10:00".into() }];
         comment.resolved = true;
+        comment.on = Some(Bind { id: step.id.clone(), ratio: vec2(0.25, 0.75) });
         comment.style.background = Some(COMMENT_COLOR);
         comment.style.fill = FillStyle::Solid;
         vec![frame, step, note, arrow, image, comment]
@@ -900,7 +949,10 @@ mod tests {
 
     #[test]
     fn excalidraw_only_attributes_survive_editing() {
-        let mut value: Value = serde_json::from_str(&save(&samples(), measure)).unwrap();
+        let mut image = element(Kind::Image, 40., 200., 50., 40.);
+        image.picture = picture::from_data_url("file-1", "data:image/svg+xml;base64,PHN2Zy8+");
+        let drawn = [samples(), vec![image]].concat();
+        let mut value: Value = serde_json::from_str(&save(&drawn, measure)).unwrap();
         let items = value["elements"].as_array_mut().unwrap();
         items[0]["link"] = json!("https://example.com");
         items[0]["locked"] = json!(true);
@@ -908,9 +960,12 @@ mod tests {
         items[5]["pressures"] = json!([0.1, 0.5, 0.9]);
         items[5]["simulatePressure"] = json!(false);
         items[6]["textAlign"] = json!("right");
+        items[7]["scale"] = json!([-1, 1]);
+        items[7]["crop"] = json!({ "x": 10, "y": 0, "width": 50, "height": 40, "naturalWidth": 100, "naturalHeight": 80 });
         assert_eq!(items[5]["points"].as_array().unwrap().len(), 3);
         let loaded = load(&value.to_string()).unwrap();
         let mut elements = loaded.elements;
+        assert_eq!((elements[7].flip, elements[7].crop), ((true, false), Some(Rect { x: 0.1, y: 0., w: 0.5, h: 0.5 })));
         elements[0].x += 50.;
         let saved: Value = serde_json::from_str(&save_with_extras(&elements, &loaded.extras, measure)).unwrap();
         let items = &saved["elements"];
@@ -921,14 +976,30 @@ mod tests {
         assert_eq!(items[5]["pressures"], json!([0.1, 0.5, 0.9]));
         assert_eq!(items[5]["simulatePressure"], json!(false));
         assert_eq!(items[6]["textAlign"], json!("right"));
+        assert_eq!((&items[7]["scale"], &items[7]["crop"]["x"]), (&json!([-1, 1]), &json!(10)));
         // 没有这些属性的元素还是原来的样子
         assert_eq!(items[1]["link"], Value::Null);
         assert_eq!(items[1]["locked"], json!(false));
-        // 笔迹的点变了，旧的压力对不上就不带回去
+        // 笔迹的点变了，旧的压力对不上就不带回去；在 Plume 里解锁、换过对齐的以换过的为准
         elements[5].points.pop();
+        elements[0].locked = false;
+        elements[6].style.align = None;
         let saved: Value = serde_json::from_str(&save_with_extras(&elements, &loaded.extras, measure)).unwrap();
         assert_eq!(saved["elements"][5]["pressures"], json!([]));
         assert_eq!(saved["elements"][5]["simulatePressure"], json!(true));
+        assert_eq!((&saved["elements"][0]["locked"], &saved["elements"][6]["textAlign"]), (&json!(false), &json!("left")));
+    }
+
+    #[test]
+    fn a_closed_line_stays_a_shape_and_an_open_one_can_be_an_elbow() {
+        let line = |id: &str, points: Value| json!({ "id": id, "type": "line", "x": 0, "y": 0, "width": 100, "height": 50, "backgroundColor": "#a5d8ff", "points": points });
+        let content = json!({ "type": "excalidraw", "elements": [
+            line("loop", json!([[0, 0], [100, 0], [100, 50], [0, 50], [0, 0]])),
+            line("open", json!([[0, 0], [100, 0], [100, 50]])),
+        ] });
+        let elements = load(&content.to_string()).unwrap().elements;
+        assert!(elements[0].is_loop() && elements[0].hit(vec2(50., 25.), 1.));
+        assert!(elements[1].is_elbow() && !elements[1].is_loop());
     }
 
     #[test]
@@ -1010,6 +1081,8 @@ mod tests {
         assert_eq!(comment["customData"][COMMENT_TEXT], "这里再确认一下\n第二行");
         assert_eq!(comment["customData"][COMMENT_REPLIES][0][COMMENT_TEXT], "已经改了");
         assert_eq!(comment["customData"][COMMENT_RESOLVED], true);
+        assert_eq!(comment["customData"][COMMENT_ON], json!({ "id": "Rectangle-40-40", "x": 0.25, "y": 0.75 }));
+        assert_eq!((&comment["x"], &comment["y"]), (&json!(500.0), &json!(300.0)));
         assert!(items.iter().all(|item| item["id"] != "Comment-500-300-label"));
         assert_eq!(find("Sticky-300-40-label")["text"], "记得\n检查");
 

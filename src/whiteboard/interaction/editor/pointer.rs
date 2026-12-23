@@ -35,12 +35,17 @@ impl Editor {
         if plain_left && self.text_down(point, modifiers, clicks) {
             return;
         }
+        let was_editing = self.editing.is_some();
         self.commit_text();
         if button == Button::Middle || (button == Button::Left && (self.tool == Tool::Hand || self.space)) {
             self.drag = Drag::Pan { last: screen };
             return;
         }
         if button != Button::Left {
+            return;
+        }
+        // 连续写字、贴便签时，点别处是写完了，再点一下才放下一个
+        if was_editing && matches!(self.tool, Tool::Create(Kind::Text | Kind::Sticky)) {
             return;
         }
         match self.tool {
@@ -56,6 +61,15 @@ impl Editor {
                 let (id, seed) = (self.new_id(), self.new_seed());
                 let mut origin = point;
                 let mut element = Element::new(kind, id.clone(), seed, self.style, point);
+                // 上次给文字选的对齐只用在文字上，形状里的字从居中开始
+                element.style.align = None;
+                if !kind.has_points() {
+                    self.collect_aligners(&[]);
+                    if modifiers.ctrl {
+                        origin = self.align_corner(point, (true, true));
+                        (element.x, element.y) = (origin.x, origin.y);
+                    }
+                }
                 if kind.is_linear() {
                     // 连线从形状上起笔时连在形状上
                     let (start, bind, _) = self.snap_end(point, &id, None);
@@ -88,7 +102,7 @@ impl Editor {
     /// 套索：按在已经选中的元素或它的手柄上是拖动和缩放，按在别处开始圈新的范围。
     fn lasso_down(&mut self, point: Vec2, modifiers: Modifiers, clicks: usize) {
         let on_selection = self.handle_at(point).is_some()
-            || self.selection_frame().is_some_and(|frame| frame.contains(point))
+            || self.on_selection(point)
             || self.hit(point).is_some_and(|element| self.is_selected(&element.id));
         if on_selection && !modifiers.shift {
             self.select_down(point, modifiers, clicks);
@@ -110,7 +124,7 @@ impl Editor {
         }
         self.elements
             .iter()
-            .filter(|element| element.kind != Kind::Comment)
+            .filter(|element| element.kind != Kind::Comment && !element.locked)
             .filter(|element| {
                 let probes = element.probes();
                 let inside = probes.iter().filter(|point| inside_polygon(**point, outline)).count();
@@ -123,7 +137,7 @@ impl Editor {
     /// 油漆桶：给点中的那块地方填上颜色。形状和便签在前，画框最后，
     /// 这样点画框里的形状填的是形状，点空的地方才是画框。
     fn fill_at(&mut self, point: Vec2) {
-        let inside = |element: &&Element| element.kind.is_fillable() && element.encloses(point);
+        let inside = |element: &&Element| element.is_fillable() && !element.locked && element.encloses(point);
         let target = self
             .elements
             .iter()
@@ -194,6 +208,7 @@ impl Editor {
                     Drag::Point { id: original.id.clone(), index, tail }
                 }
             };
+            self.collect_aligners(std::slice::from_ref(&id));
             self.followers = self.bound_to(std::slice::from_ref(&id));
             return;
         }
@@ -211,7 +226,7 @@ impl Editor {
                         .elements
                         .iter()
                         .rev()
-                        .find(|element| element.kind.is_container() && element.angle == 0. && element.bounds().contains(point))
+                        .find(|element| element.kind.is_container() && !element.locked && element.angle == 0. && element.bounds().contains(point))
                         .map(|element| element.id.clone());
                     match inside {
                         Some(id) => self.edit_text(&id),
@@ -221,7 +236,7 @@ impl Editor {
             }
             return;
         }
-        let in_frame = self.selection_frame().is_some_and(|frame| frame.contains(point));
+        let in_frame = self.on_selection(point);
         match hit {
             Some((id, _)) if modifiers.shift => {
                 let members = self.with_groups(vec![id.clone()]);
@@ -251,9 +266,12 @@ impl Editor {
             }
         }
         self.begin();
-        let ids = self.grouped_ids();
+        let ids = self.movable_ids();
         self.followers = self.bound_to(&ids);
-        self.drag = Drag::Move { last: point, ids };
+        self.collect_aligners(&ids);
+        let moving = id_set(&ids);
+        let area = self.elements.iter().filter(|element| moving.contains(element.id.as_str())).map(Element::aabb).reduce(Rect::union);
+        self.drag = Drag::Move { origin: point, moved: Vec2::default(), area, ids };
     }
 
     /// 是不是正在点着画多段线。
@@ -269,13 +287,15 @@ impl Editor {
             return;
         };
         let (points, elbow) = (element.absolute_points(), element.is_elbow());
+        // 点回第一个点：围成一圈，画完
+        let closes = element.kind == Kind::Line && !elbow && points.len() > 3 && (point - points[0]).length() <= self.reach(HANDLE_REACH);
         let anchor = if elbow { points[0] } else { points[points.len() - 2] };
         if clicks >= 2 || (point - anchor).length() <= self.reach(HANDLE_REACH) {
             self.finish_line();
             return;
         }
-        let (end, bind) = self.place_end(id, point, anchor, modifiers.shift);
-        let done = bind.is_some() || elbow;
+        let (end, bind) = if closes { (points[0], None) } else { self.place_end(id, point, anchor, modifiers.shift) };
+        let done = bind.is_some() || elbow || closes;
         if let Some(element) = self.element_mut(id) {
             let mut points = points;
             if elbow {
@@ -323,12 +343,19 @@ impl Editor {
             element.set_absolute_points(&points);
         }
         if keep {
-            self.selected = vec![id];
-            self.tool = Tool::Select;
+            self.select_drawn(id);
         } else {
             self.elements.retain(|element| element.id != id);
         }
         self.finish();
+    }
+
+    /// 画好了一个元素：选中它、回到选择工具。连续使用工具时都不做，接着画下一个。
+    fn select_drawn(&mut self, id: String) {
+        self.leave_tool();
+        if self.selects() {
+            self.selected = vec![id];
+        }
     }
 
     /// 按在折线某段中间的圆点上：按住拖是平移这一段，双击是取消这一段的固定。
@@ -409,6 +436,11 @@ impl Editor {
                 let origin = *origin;
                 let linear = self.element(id).is_some_and(|element| element.kind.is_linear());
                 let placed = linear.then(|| self.place_end(id, point, origin, modifiers.shift));
+                let aligned = !linear && !modifiers.shift && modifiers.ctrl;
+                let point = if aligned { self.align_corner(point, (true, true)) } else { point };
+                if !linear {
+                    self.snap = None;
+                }
                 if let Some(element) = self.elements.iter_mut().find(|element| element.id == *id) {
                     if let Some((end, bind)) = placed {
                         element.points = vec![Vec2::default(), end - origin];
@@ -425,6 +457,9 @@ impl Editor {
                         }
                         let rect = Rect::from_corners(origin, corner);
                         (element.x, element.y, element.width, element.height) = (rect.x, rect.y, rect.w, rect.h);
+                        if aligned {
+                            self.show_guides(rect, &[corner.x], &[corner.y]);
+                        }
                     }
                 }
             }
@@ -438,9 +473,14 @@ impl Editor {
                     }
                 }
             }
-            Drag::Move { last, ids } => {
-                let delta = point - *last;
-                *last = point;
+            Drag::Move { origin, moved, area, ids } => {
+                let mut total = point - *origin;
+                self.snap = None;
+                if let Some(area) = area.filter(|_| modifiers.ctrl && total.length() >= self.reach(DRAG_THRESHOLD)) {
+                    total = total + self.align_area(Rect { x: area.x + total.x, y: area.y + total.y, ..area });
+                }
+                let delta = total - *moved;
+                *moved = total;
                 // 真的拖动了才从形状上断开，只是点一下选中时连接还在
                 if delta != Vec2::default() {
                     self.detach(ids);
@@ -454,7 +494,18 @@ impl Editor {
             Drag::Resize { original, horizontal, vertical, offset } => {
                 // 图片默认保持比例，按住 Shift 才能拉变形；其他元素反过来
                 let keep_ratio = modifiers.shift != (original.kind == Kind::Image);
-                let changed = resized(original, *horizontal, *vertical, point + *offset, keep_ratio);
+                let mut corner = point + *offset;
+                self.snap = None;
+                let aligned = modifiers.ctrl && Self::can_align(original, keep_ratio);
+                if aligned {
+                    corner = self.align_corner(corner, (*horizontal != 0, *vertical != 0));
+                }
+                let changed = resized(original, *horizontal, *vertical, corner, keep_ratio);
+                if aligned {
+                    let xs: &[f32] = if *horizontal != 0 { &[corner.x] } else { &[] };
+                    let ys: &[f32] = if *vertical != 0 { &[corner.y] } else { &[] };
+                    self.show_guides(changed.bounds(), xs, ys);
+                }
                 remeasure = (changed.kind == Kind::Text || changed.kind.is_container()).then(|| changed.id.clone());
                 if let Some(element) = self.elements.iter_mut().find(|element| element.id == changed.id) {
                     *element = changed;
@@ -544,7 +595,7 @@ impl Editor {
                 *current = point;
                 let area = Rect::from_corners(*origin, point);
                 let mut selected = base.clone();
-                for element in self.elements.iter().filter(|element| element.kind != Kind::Comment) {
+                for element in self.elements.iter().filter(|element| element.kind != Kind::Comment && !element.locked) {
                     if area.contains_rect(element.aabb()) && !selected.contains(&element.id) {
                         selected.push(element.id.clone());
                     }
@@ -605,8 +656,7 @@ impl Editor {
                 });
                 let linear = self.element(&id).is_some_and(|element| element.kind.is_linear());
                 if big_enough {
-                    self.selected = vec![id];
-                    self.tool = Tool::Select;
+                    self.select_drawn(id);
                 } else if linear {
                     // 线和箭头点一下没拖：开始一个点一个点地画，后面那个点先跟着鼠标
                     if let Some(element) = self.element_mut(&id) {
@@ -619,6 +669,13 @@ impl Editor {
                 } else {
                     // 只点了一下没有拖动，不留下看不见的元素
                     self.elements.retain(|element| element.id != id);
+                }
+            }
+            Drag::Marquee { origin, current, base } => {
+                // 点了一下空处：底下有锁定的元素就选中它，好解锁
+                let clicked = base.is_empty() && self.selected.is_empty() && (current - origin).length() < self.reach(DRAG_THRESHOLD);
+                if let Some(id) = clicked.then(|| self.locked_at(origin)).flatten().map(|element| element.id.clone()) {
+                    self.selected = self.with_groups(vec![id]);
                 }
             }
             Drag::Erase { ids } => self.elements.retain(|element| !ids.contains(&element.id)),

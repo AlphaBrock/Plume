@@ -213,11 +213,19 @@ impl WhiteboardSession {
             .children(buttons)
             // 叠在按钮上面：按钮悬停时的灰底不透明，放下面会把它盖住
             .child(indicator);
+        let keep = Self::icon_button("wb-keep-tool", "icons/pin.svg", format!("{} (Q)", t("wb_keep_tool")), cx, |this, _, _| {
+            this.editor.keep_tool = !this.editor.keep_tool
+        })
+        .w(px(TOOL_SIZE))
+        .h(px(TOOL_SIZE))
+        // 和当前工具一样的底色，开着时一眼看得出
+        .when(self.editor.keep_tool, |button| button.bg(pal.popover_active_bg));
         theme::floating_panel(cx)
             .occlude()
             .flex()
+            .items_center()
             .flex_shrink_1()
-            .min_w(px(TOOL_SIZE * 3. + TOOL_GAP * 2. + TOOL_INSET * 2.))
+            .min_w(px(TOOL_SIZE * 4. + TOOL_GAP * 2. + TOOL_INSET * 2. + 9.))
             .p(px(TOOL_INSET))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
@@ -229,6 +237,8 @@ impl WhiteboardSession {
                     .overflow_x_scroll()
                     .child(row),
             )
+            .child(div().w(px(1.)).h(px(18.)).mx(px(4.)).flex_none().bg(pal.border))
+            .child(keep.flex_none())
             .into_any_element()
     }
 

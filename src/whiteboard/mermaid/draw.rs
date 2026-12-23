@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::whiteboard::core::layout::{self, Measure};
 use crate::whiteboard::core::model::{
-    ArrowKind, Bind, Color, Element, FRAME_LABEL_HEIGHT, FRAME_LABEL_SIZE, FillStyle, Kind, Rect,
+    ArrowKind, Bind, Color, Element, FRAME_LABEL_HEIGHT, FRAME_LABEL_SIZE, FillStyle, Font, Kind, Rect,
     StrokeStyle, Style, Vec2, vec2,
 };
 use crate::whiteboard::core::route;
@@ -337,7 +337,7 @@ pub(super) fn elements(graph: &Graph, style: Style, measure: Measure) -> Vec<Ele
     let titles = groups
         .iter()
         .map(|group| match group.frame && !group.label.trim().is_empty() {
-            true => vec2(measure(&group.label, FRAME_LABEL_SIZE, style.font).0, FRAME_LABEL_HEIGHT),
+            true => vec2(measure(&group.label, FRAME_LABEL_SIZE, Font::Normal).0, FRAME_LABEL_HEIGHT),
             false => vec2(0., 0.),
         })
         .collect();

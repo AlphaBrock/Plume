@@ -139,6 +139,8 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
     } else {
         &[&["↑", "↓", "←", "→"], &["Shift", "Arrows"]]
     };
+    let wb_align_combos: &'static [KeyCombo] =
+        if locale == Locale::Chinese { &[&["Ctrl", "Shift", "方向键"]] } else { &[&["Ctrl", "Shift", "Arrows"]] };
 
     vec![
         ShortcutSection {
@@ -489,6 +491,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "whiteboard lasso bucket laser comment eraser 0 taosuo youqitong jiguangbi pinglun xiangpi",
                 ),
                 ShortcutRow::key(
+                    locale.text("sc_wb_hide_comments"),
+                    &[&["Shift", "C"]],
+                    "whiteboard comment pin hide show pinglun yincang xianshi",
+                ),
+                ShortcutRow::key(
                     locale.text("wb_image"),
                     &[&["I"]],
                     "whiteboard insert image tupian",
@@ -502,6 +509,21 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     locale.text("sc_wb_group"),
                     &[&["Ctrl", "G"], &["Ctrl", "Shift", "G"]],
                     "whiteboard group ungroup bianzu quxiaobianzu",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_align"),
+                    wb_align_combos,
+                    "whiteboard align left right top bottom snap duiqi xifu",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_style"),
+                    &[&["Ctrl", "Shift", "C"], &["Ctrl", "Shift", "V"]],
+                    "whiteboard copy paste style format fuzhi zhantie yangshi",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_lock"),
+                    &[&["Ctrl", "Shift", "L"], &["Q"]],
+                    "whiteboard lock unlock keep tool suoding jiesuo lianxu gongju",
                 ),
                 ShortcutRow::key(
                     locale.text("sc_wb_layers"),

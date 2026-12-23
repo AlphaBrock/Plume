@@ -1,11 +1,13 @@
 //! 画布的全部操作：工具、选择、拖动、文字编辑、撤销。不依赖窗口，board.rs 只负责把事件转过来再把结果画出来。
 //! 这里是编辑器的状态、命中检测、撤销和视图，其余按操作分在子模块里。
 
+mod arrange;
 mod binding;
 mod comments;
 mod elements;
 mod pointer;
 mod selection;
+mod snapping;
 mod style;
 mod text;
 
@@ -14,6 +16,8 @@ use std::collections::HashSet;
 use crate::whiteboard::core::elbow;
 use crate::whiteboard::core::layout;
 pub use crate::whiteboard::core::layout::Measure;
+pub use arrange::Arrange;
+pub use style::{Subject, shared_of, shared_style};
 use crate::whiteboard::core::model::{
     Head, Color, Element, FillStyle, Handle, Kind, Rect, Style, Vec2, handles_beside, vec2,
 };
@@ -37,9 +41,9 @@ const DUPLICATE_OFFSET: f32 = 12.;
 /// 连线离形状多近开始吸附，离边的中点多近吸到中点上
 const SNAP_DISTANCE: f32 = 14.;
 const ANCHOR_REACH: f32 = 18.;
-/// 连线接近水平或垂直时拉直
+/// 连线接近水平或垂直时拉直；拖动时离旁边元素的边、中线这么近就对齐
 const ALIGN_TOLERANCE: f32 = 6.;
-/// 拖折线的段时，按下后挪开这么远才开始动
+/// 拖折线的段时，按下后挪开这么远才开始动；没挪开这么远的拖动不去对齐，算是点了一下
 const DRAG_THRESHOLD: f32 = 3.;
 const SYNC_TOLERANCE: f32 = 0.01;
 /// 插入的图片最多占窗口的多大一部分
@@ -78,6 +82,8 @@ pub enum Button {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modifiers {
     pub shift: bool,
+    /// 按住 Ctrl 时和旁边的元素对齐，平时不吸附、不出参考线
+    pub ctrl: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,8 +109,8 @@ pub struct Snap {
     pub target: Option<String>,
     /// 松手后连线端点落在的位置
     pub point: Option<Vec2>,
-    /// 和另一端对齐时的参考线
-    pub guide: Option<(Vec2, Vec2)>,
+    /// 和连线另一端、旁边的元素对齐时的参考线
+    pub guides: Vec<(Vec2, Vec2)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -113,7 +119,8 @@ enum Drag {
     Pan { last: Vec2 },
     Create { id: String, origin: Vec2 },
     Draw { id: String },
-    Move { last: Vec2, ids: Vec<String> },
+    /// area 是按下时这些元素占的范围，moved 是到现在一共挪了多少：总从按下的位置算，对齐时才不会越差越多
+    Move { origin: Vec2, moved: Vec2, area: Option<Rect>, ids: Vec<String> },
     /// offset 是按下时鼠标到元素角的距离：手柄画在元素外面一点，不减掉的话一按下元素就会跳
     Resize { original: Box<Element>, horizontal: i8, vertical: i8, offset: Vec2 },
     Rotate { id: String },
@@ -163,6 +170,14 @@ pub struct Editor {
     pub today: String,
     /// 油漆桶要填的颜色（None 是清掉背景）和填充方式
     pub bucket: (Option<Color>, FillStyle),
+    /// 画完一个不跳回选择工具，接着画下一个
+    pub keep_tool: bool,
+    /// 画布区域的大小（屏幕像素），由窗口填。拖动时只和看得见的元素对齐
+    pub viewport: Vec2,
+    /// 这次拖动可以对齐的东西
+    aligners: Vec<Rect>,
+    /// 复制样式时记住的元素
+    copied_style: Option<Element>,
     /// 这次操作里形状动过的地方，经过附近的折线要重新找路
     disturbed: Vec<Rect>,
 }
@@ -196,6 +211,10 @@ impl Editor {
             followers: Vec::new(),
             today: String::new(),
             bucket: (Some(BUCKET_COLOR), FillStyle::Solid),
+            keep_tool: false,
+            viewport: Vec2::default(),
+            aligners: Vec::new(),
+            copied_style: None,
             disturbed: Vec::new(),
         }
     }
@@ -232,14 +251,23 @@ impl Editor {
         pixels / self.camera.zoom
     }
 
-    /// 最上面那个被点中的元素。
+    /// 最上面那个被点中的元素。锁定的点不中，好像它不在那里。
     fn hit(&self, point: Vec2) -> Option<&Element> {
+        self.topmost(point, false)
+    }
+
+    /// 点中的锁定元素。只有单击时用：选中它才能解锁。
+    fn locked_at(&self, point: Vec2) -> Option<&Element> {
+        self.topmost(point, true)
+    }
+
+    fn topmost(&self, point: Vec2, locked: bool) -> Option<&Element> {
         let tolerance = self.reach(HIT_TOLERANCE);
         // 评论浮在画布上面，由窗口自己管，画布上的工具碰不到
         self.elements
             .iter()
             .rev()
-            .filter(|element| element.kind != Kind::Comment)
+            .filter(|element| element.kind != Kind::Comment && element.locked == locked)
             .find(|element| element.hit(point, tolerance) || self.on_label(element, point))
     }
 
@@ -281,7 +309,7 @@ impl Editor {
         if let Some((element, handle)) = self.handle_at(point) {
             return Hover::Handle(handle, element.angle);
         }
-        let inside = self.selection_frame().is_some_and(|frame| frame.contains(point));
+        let inside = self.on_selection(point);
         // 套索下只有已经选中的元素能直接拖，按在别的元素上是开始圈
         let grabbable = |element: &Element| self.tool == Tool::Select || self.is_selected(&element.id);
         if inside || self.hit(point).is_some_and(grabbable) { Hover::Element } else { Hover::Nothing }
@@ -339,6 +367,7 @@ impl Editor {
         self.sync_bindings();
         self.disturbed.clear();
         self.refresh_frames();
+        self.settle_pins();
         let Some(before) = self.before.take() else {
             return;
         };

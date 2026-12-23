@@ -254,7 +254,7 @@ impl WhiteboardSession {
             match element.kind {
                 // 评论的字不在画布上：在标记底下铺一块。标记浮在尖角的右上方，大小不随缩放变
                 Kind::Comment => {
-                    let (tip, pin, pad) = (element.tip(), PIN / zoom, 4. / zoom);
+                    let (tip, pin, pad) = (self.editor.comment_tip(element), PIN / zoom, 4. / zoom);
                     let (left, top) = (tip.x - pad, tip.y - pin - pad);
                     let (right, bottom) = (tip.x + pin + pad, tip.y + pad);
                     let quad = [vec2(left, top), vec2(right, top), vec2(right, bottom), vec2(left, bottom)];

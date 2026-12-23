@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::whiteboard::core::model::{Element, Kind, Rect};
+use crate::whiteboard::core::model::{Element, Kind, Rect, Vec2};
 use crate::whiteboard::render::extent;
 
 use super::{Drag, Editor, Tool, id_set};
@@ -65,10 +65,26 @@ impl Editor {
 
     /// 选中的元素，加上选中的画框里面的元素。移动、复制、删除都按这个范围。
     pub(super) fn grouped_ids(&self) -> Vec<String> {
-        let selected = id_set(&self.selected);
-        let inside = |element: &&Element| element.frame.as_ref().is_some_and(|frame| selected.contains(frame.as_str()));
-        let added = self.elements.iter().filter(inside).filter(|element| !selected.contains(element.id.as_str()));
-        self.selected.iter().cloned().chain(added.map(|element| element.id.clone())).collect()
+        self.with_framed(&self.selected)
+    }
+
+    /// 同 grouped_ids，不含锁定的：能移动、能删除的范围。没锁的画框带着里面的一起走。
+    pub(super) fn movable_ids(&self) -> Vec<String> {
+        let free: Vec<String> = self.selected_elements().filter(|element| !element.locked).map(|element| element.id.clone()).collect();
+        self.with_framed(&free)
+    }
+
+    /// ids 连同其中的画框里面的元素。
+    pub(super) fn with_framed(&self, ids: &[String]) -> Vec<String> {
+        let chosen = id_set(ids);
+        let inside = |element: &&Element| element.frame.as_ref().is_some_and(|frame| chosen.contains(frame.as_str()));
+        let added = self.elements.iter().filter(inside).filter(|element| !chosen.contains(element.id.as_str()));
+        ids.iter().cloned().chain(added.map(|element| element.id.clone())).collect()
+    }
+
+    /// point 在选中框里，按下去能拖动选中的东西。
+    pub(super) fn on_selection(&self, point: Vec2) -> bool {
+        self.selection_frame().is_some_and(|frame| frame.contains(point)) && !self.selection_locked()
     }
 
     /// 导出的范围：选中了元素时只导出选中的（连同画框里的），否则导出整个画布。
@@ -130,6 +146,6 @@ impl Editor {
         self.settle();
         self.tool = Tool::Select;
         self.selected =
-            self.elements.iter().filter(|element| element.kind != Kind::Comment).map(|element| element.id.clone()).collect();
+            self.elements.iter().filter(|element| element.kind != Kind::Comment && !element.locked).map(|element| element.id.clone()).collect();
     }
 }

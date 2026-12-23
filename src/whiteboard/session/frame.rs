@@ -77,6 +77,18 @@ fn scene_pt_to_screen_rect(p: Vec2, cam: Camera, pad_px: f32) -> Rect {
     }
 }
 
+/// 参考线在画布上占的细条：对齐到屏幕像素，伸到画布外面的部分切掉。整条都在外面时没有。
+fn guide_line(from: Vec2, to: Vec2, canvas: Vec2, scale: f32) -> Option<Rect> {
+    let snapped = |value: f32| (value * scale).floor() / scale;
+    let thin = (scale.round().max(1.)) / scale;
+    let span = |a: f32, b: f32, limit: f32| {
+        let (start, end) = (snapped(a.min(b)).max(0.), (snapped(a.max(b)) + thin).min(limit));
+        (end > start).then_some((start, end - start))
+    };
+    let ((x, w), (y, h)) = (span(from.x, to.x, canvas.x)?, span(from.y, to.y, canvas.y)?);
+    Some(Rect { x, y, w, h })
+}
+
 impl WhiteboardSession {
     // ---- 双层合成绘制（底图层 + 脏矩形活动层） ----
 
@@ -100,6 +112,7 @@ impl WhiteboardSession {
     ) -> Option<FrameLayers> {
         self.origin = vec2(f32::from(bounds.origin.x), f32::from(bounds.origin.y));
         self.size = vec2(f32::from(bounds.size.width), f32::from(bounds.size.height));
+        self.editor.viewport = self.size;
         if !self.initial_fit_done && self.size.x > 64. && self.size.y > 64. {
             self.initial_fit_done = true;
             if !self.editor.elements.is_empty() {
@@ -130,6 +143,14 @@ impl WhiteboardSession {
         let font_epoch = platform::hand_font_epoch();
         let active = editor.active();
 
+        let guides: Vec<Bounds<Pixels>> = editor
+            .snap
+            .iter()
+            .flat_map(|snap| &snap.guides)
+            .filter_map(|(from, to)| guide_line(editor.camera.to_screen(*from), editor.camera.to_screen(*to), self.size, scale))
+            .map(|line| Bounds::new(bounds.origin + point(px(line.x), px(line.y)), size(px(line.w), px(line.h))))
+            .collect();
+
         // 2. 活动层：收集本帧需叠加绘制的动态内容并计算紧贴脏矩形
         let has_active = !active.is_empty();
         let show_selection = editor.selects() && editor.editing.is_none() && !editor.selected.is_empty();
@@ -153,6 +174,7 @@ impl WhiteboardSession {
                 base: base_image,
                 base_area,
                 overlay: None,
+                guides,
             });
         }
 
@@ -220,9 +242,6 @@ impl WhiteboardSession {
             if let Some(p) = snap.point {
                 (p.x.to_bits(), p.y.to_bits()).hash(&mut ov_hasher);
             }
-            if let Some((a, b)) = snap.guide {
-                (a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()).hash(&mut ov_hasher);
-            }
         } else {
             false.hash(&mut ov_hasher);
         }
@@ -253,6 +272,7 @@ impl WhiteboardSession {
                 base: base_image,
                 base_area,
                 overlay: Some((*ov_bounds, img.clone())),
+                guides,
             });
         }
 
@@ -324,10 +344,6 @@ impl WhiteboardSession {
             if let Some(pt) = snap.point {
                 expand_rect(&mut dirty, scene_pt_to_screen_rect(pt, cam, 14.));
             }
-            if let Some((from, to)) = snap.guide {
-                expand_rect(&mut dirty, scene_pt_to_screen_rect(from, cam, 6.));
-                expand_rect(&mut dirty, scene_pt_to_screen_rect(to, cam, 6.));
-            }
         }
         if let Some((_, quads)) = &text_sel {
             for quad in quads {
@@ -352,6 +368,7 @@ impl WhiteboardSession {
                 base: base_image,
                 base_area,
                 overlay: None,
+                guides,
             });
         };
 
@@ -367,6 +384,7 @@ impl WhiteboardSession {
                 base: base_image,
                 base_area,
                 overlay: None,
+                guides,
             });
         }
 
@@ -440,13 +458,10 @@ impl WhiteboardSession {
         if let Some(outline) = editor.lasso() {
             renderer.draw_lasso(&mut ov, outline, &ov_view, accent);
         }
-        if let Some(snap) = &editor.snap {
-            if let Some(target) = snap.target.as_deref().and_then(|id| editor.element(id)) {
-                renderer.draw_anchors(&mut ov, target, snap.point, &ov_view, accent);
-            }
-            if let Some((from, to)) = snap.guide {
-                renderer.draw_guide(&mut ov, from, to, &ov_view, accent);
-            }
+        if let Some(snap) = &editor.snap
+            && let Some(target) = snap.target.as_deref().and_then(|id| editor.element(id))
+        {
+            renderer.draw_anchors(&mut ov, target, snap.point, &ov_view, accent);
         }
         if let Some((element, quads)) = &text_sel {
             renderer.draw_text_selection(&mut ov, element, quads, &ov_view);
@@ -468,6 +483,7 @@ impl WhiteboardSession {
             base: base_image,
             base_area,
             overlay: Some((ov_bounds, ov_img)),
+            guides,
         })
     }
 
@@ -515,5 +531,23 @@ impl WhiteboardSession {
             (_, Hover::Element) => CursorStyle::OpenHand,
             _ => CursorStyle::Arrow,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_lines_are_thin_and_stay_on_the_canvas() {
+        let canvas = vec2(800., 600.);
+        // 横线伸到画布外面，只留里面的一截
+        let line = guide_line(vec2(-50., 100.3), vec2(2000., 100.3), canvas, 1.25).unwrap();
+        assert_eq!((line.x, line.w), (0., 800.));
+        assert!((line.y * 1.25).fract().abs() < 1e-3 && (line.h * 1.25 - 1.).abs() < 1e-3, "{line:?}");
+        let line = guide_line(vec2(40., 500.), vec2(40., 20.), canvas, 1.).unwrap();
+        assert_eq!(line, Rect { x: 40., y: 20., w: 1., h: 481. });
+        // 整条都在外面
+        assert_eq!(guide_line(vec2(0., -30.), vec2(800., -30.), canvas, 1.), None);
     }
 }
