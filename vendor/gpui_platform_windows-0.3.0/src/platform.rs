@@ -542,10 +542,10 @@ impl WindowsPlatform {
                         if !hwnd.frame_requested.load(Ordering::Acquire) {
                             continue;
                         }
-                        // Cap back-to-back frames at about 120 per second: on a display faster
-                        // than that every second vsync is skipped (90 fps at 180 Hz), which
-                        // halves the cost of animations there. A frame after a pause is never
-                        // held back, so input still reaches the screen at once.
+                        // Skip vsyncs that would only take an animation far beyond 120 fps:
+                        // displays up to 200 Hz get every one, 240 Hz gets every second. A
+                        // frame after a pause is never held back, so input still reaches the
+                        // screen at once.
                         let raw = hwnd.as_raw().0 as isize;
                         let slot = last_delivered.iter().position(|(r, _)| *r == raw);
                         if let Some(index) = slot
@@ -593,9 +593,10 @@ impl WindowsPlatform {
 /// no window wants a frame.
 const IDLE_VSYNC_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// The shortest gap between two frames of one window, which caps continuous frames at about
-/// 120 per second. A little under 1/120 s so a 120 Hz display isn't cut to 60 by vsync jitter.
-const MIN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(7_500);
+/// The shortest gap between two frames of one window. Frames land on whole vsyncs, so the gap has
+/// to be under one refresh of a 144, 165 or 180 Hz display (5.6 ms) or animations there drop to
+/// 72–90 fps; it is over one refresh of a 240 Hz display (4.2 ms), which then runs at 120 fps.
+const MIN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(4_500);
 
 /// Frame requests within this long of the previous frame count as continuous (an animation) and
 /// wait for vsync; later ones, such as a keystroke after a pause, are delivered at once.

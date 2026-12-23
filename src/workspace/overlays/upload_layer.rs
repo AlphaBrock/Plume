@@ -24,10 +24,6 @@ use crate::workspace::types::EditorViewMode;
 
 /// 圆点起伏一轮
 const DOTS_CYCLE: Duration = Duration::from_millis(1200);
-/// 每动一下都要重画整个窗口：头几秒 15 帧看着顺，等得久了降下来省 CPU
-const DOTS_FPS: f32 = 15.0;
-const DOTS_SLOW_FPS: f32 = 8.0;
-const DOTS_SLOW_AFTER: Duration = Duration::from_secs(5);
 /// 宽或高小于这个数的图放不下任何东西，只变淡
 const MIN_MARK: f32 = 32.0;
 /// 放得下完整的圆点和「上传失败 · 重试」的最小宽高
@@ -99,10 +95,9 @@ fn dots_pill(item: &ImageUpload, small: bool, reduce_motion: bool) -> AnyElement
     if reduce_motion {
         return (0..3).fold(pill, |d, i| place(d, i, 0., 0.85)).into_any_element();
     }
-    let fps = if item.show_at.elapsed() < DOTS_SLOW_AFTER { DOTS_FPS } else { DOTS_SLOW_FPS };
     pill.with_animation(
         ("upload-dots", item.id),
-        Animation::new(DOTS_CYCLE).repeat().with_max_fps(fps),
+        Animation::new(DOTS_CYCLE).repeat(),
         move |d, t| {
             let lifts = dot_lifts(t);
             (0..3).fold(d, |d, i| place(d, i, lifts[i] * rise, 0.4 + 0.6 * lifts[i]))

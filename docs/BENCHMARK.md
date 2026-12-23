@@ -420,7 +420,7 @@ This part fixes issues 1–3 from Part 4: frames drawn at close to the refresh r
    - **Before:** after every vertical blank, the VSync thread called `RedrawWindow` on every window, whether or not there was anything to draw.
    - **Now:** a frame goes out only when a window is dirty, an animation requests one, or a touchpad gesture is in progress. With no demand, the VSync thread sleeps and wakes every 100 ms to check whether windows are presentable (minimized, occluded). This implements the `frame_waker` / `schedule_frame` hooks that GPUI core already had but the Windows backend did not.
    - **Immediate first frame:** a request more than 20 ms after the previous frame (usually a key press or click) is drawn at once instead of waiting for the vertical blank. Continuous animation frames follow the vertical blank.
-   - **Animation frame cap:** at least 7.5 ms between two frames of the same window (about 133 fps at most; 90 fps in practice on a 180 Hz display).
+   - **Animation frame cap:** at least 7.5 ms between two frames of the same window (about 133 fps at most; 90 fps in practice on a 180 Hz display). *Changed on 2026-12-23 to 4.5 ms, so animations never drop below 120 fps on faster displays: 144–200 Hz displays run at their full rate, 240 Hz at 120 fps.*
    - **Precise waits:** when `DwmFlush` returns early, the fallback wait now uses a high-resolution waitable timer instead of `Sleep`, which the 15.6 ms Windows timer granularity could stretch.
 2. **Caret snaps on typing (`src/ui/wysiwyg.rs` and others):** after typing, IME input, delete or paste, the caret jumps straight to its new position instead of gliding. Each key now draws 1 frame instead of about 20. Arrow keys and clicks still glide.
 
