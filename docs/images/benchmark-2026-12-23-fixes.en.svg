@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="root" viewBox="0 0 820 424" width="820" height="424" role="img" aria-label="The three problems before and after the fixes">
+<style>
+  .root { --surface:#ffffff; --text:#191919; --text2:#666666; --rule:#d9d9d9; --before:#f47230; --after:#257de0; --worse:#ec4647; --same:#a3a3a3; }
+  @media (prefers-color-scheme: dark) {
+    .root { --surface:#191919; --text:#efefef; --text2:#9c9c9c; --rule:#383838; --before:#e76624; --after:#338ced; --worse:#eb6263; --same:#707070; }
+  }
+  text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: var(--text); }
+  .t2 { fill: var(--text2); } .title { font-size: 17px; font-weight: 600; } .sub { font-size: 12px; } .lbl { font-size: 13px; } .small { font-size: 11px; }
+  .num { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; } .ptitle { font-size: 13px; font-weight: 600; }
+  .before { fill: var(--before); } .after { fill: var(--after); } .worse { fill: var(--worse); } .same { fill: var(--same); }
+  .rule { stroke: var(--rule); stroke-width: 1; } .bg { fill: var(--surface); } .line { fill: none; stroke: var(--after); stroke-width: 2; stroke-linejoin: round; }
+  .dot { fill: var(--after); stroke: var(--surface); stroke-width: 2; }
+</style>
+<rect class="bg" width="820" height="424" rx="8"/>
+<text class="title" x="16" y="30">The three problems before and after the fixes</text>
+<text class="sub t2" x="16" y="52">Lower is better. Each row has its own scale.</text>
+<rect class="before" x="16" y="66" width="12" height="12" rx="3"/><text class="sub" x="34" y="76.5">v0.7.0</text>
+<rect class="after" x="106" y="66" width="12" height="12" rx="3"/><text class="sub" x="124" y="76.5">Fixed</text>
+<text class="ptitle" x="16" y="110">260 AI edits on a 1 MB document</text>
+<text class="lbl" x="16" y="140">Memory after a rest</text><path class="before" d="M190.0,124.0 H686.0 Q690.0,124.0 690.0,128.0 V131.0 Q690.0,135.0 686.0,135.0 H190.0 Z"><title>Memory after a rest: 810 MB</title></path><path class="after" d="M190.0,137.0 H286.6 Q290.6,137.0 290.6,141.0 V144.0 Q290.6,148.0 286.6,148.0 H190.0 Z"><title>Memory after a rest: 163 MB</title></path>
+<text class="small t2" x="696.0" y="133.5">810 MB</text><text class="num" x="296.6" y="147">163 MB (−80%)</text>
+<text class="ptitle" x="16" y="178">Whiteboard with 20 photos</text>
+<text class="lbl" x="16" y="208">Zoom frame P95</text><path class="before" d="M190.0,192.0 H686.0 Q690.0,192.0 690.0,196.0 V199.0 Q690.0,203.0 686.0,203.0 H190.0 Z"><title>Zoom frame P95: 125 ms</title></path><path class="after" d="M190.0,205.0 H250.6 Q254.6,205.0 254.6,209.0 V212.0 Q254.6,216.0 250.6,216.0 H190.0 Z"><title>Zoom frame P95: 16.2 ms</title></path>
+<text class="small t2" x="696.0" y="201.5">125 ms</text><text class="num" x="260.6" y="215">16.2 ms (−87%)</text>
+<text class="lbl" x="16" y="242">Zoom latency P95</text><path class="before" d="M190.0,226.0 H686.0 Q690.0,226.0 690.0,230.0 V233.0 Q690.0,237.0 686.0,237.0 H190.0 Z"><title>Zoom latency P95: 339 ms</title></path><path class="after" d="M190.0,239.0 H210.2 Q214.2,239.0 214.2,243.0 V246.0 Q214.2,250.0 210.2,250.0 H190.0 Z"><title>Zoom latency P95: 16.4 ms</title></path>
+<text class="small t2" x="696.0" y="235.5">339 ms</text><text class="num" x="220.2" y="249">16.4 ms (−95%)</text>
+<text class="lbl" x="16" y="276">Zoom CPU (one core)</text><path class="before" d="M190.0,260.0 H686.0 Q690.0,260.0 690.0,264.0 V267.0 Q690.0,271.0 686.0,271.0 H190.0 Z"><title>Zoom CPU (one core): 40.6 %</title></path><path class="after" d="M190.0,273.0 H516.6 Q520.6,273.0 520.6,277.0 V280.0 Q520.6,284.0 516.6,284.0 H190.0 Z"><title>Zoom CPU (one core): 26.9 %</title></path>
+<text class="small t2" x="696.0" y="269.5">40.6 %</text><text class="num" x="526.6" y="283">26.9 % (−34%)</text>
+<text class="ptitle" x="16" y="314">Switching between ten 1 MB files</text>
+<text class="lbl" x="16" y="344">Switch latency P95</text><path class="before" d="M190.0,328.0 H686.0 Q690.0,328.0 690.0,332.0 V335.0 Q690.0,339.0 686.0,339.0 H190.0 Z"><title>Switch latency P95: 18.3 ms</title></path><path class="after" d="M190.0,341.0 H506.8 Q510.8,341.0 510.8,345.0 V348.0 Q510.8,352.0 506.8,352.0 H190.0 Z"><title>Switch latency P95: 11.8 ms</title></path>
+<text class="small t2" x="696.0" y="337.5">18.3 ms</text><text class="num" x="516.8" y="351">11.8 ms (−36%)</text>
+<text class="lbl" x="16" y="378">CPU per switch</text><path class="before" d="M190.0,362.0 H686.0 Q690.0,362.0 690.0,366.0 V369.0 Q690.0,373.0 686.0,373.0 H190.0 Z"><title>CPU per switch: 230 ms</title></path><path class="after" d="M190.0,375.0 H583.7 Q587.7,375.0 587.7,379.0 V382.0 Q587.7,386.0 583.7,386.0 H190.0 Z"><title>CPU per switch: 183 ms</title></path>
+<text class="small t2" x="696.0" y="371.5">230 ms</text><text class="num" x="593.7" y="385">183 ms (−20%)</text>
+<text class="small t2" x="16" y="410">i5-12600KF, 180 Hz. AI edits: 1 run; the rest: median of 3 runs.</text></svg>

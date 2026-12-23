@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="root" viewBox="0 0 820 330" width="820" height="330" role="img" aria-label="AI edits on a 1 MB document: window memory by number of edits">
+<style>
+  .root { --surface:#ffffff; --text:#191919; --text2:#666666; --rule:#d9d9d9; --before:#f47230; --after:#257de0; --worse:#ec4647; --same:#a3a3a3; }
+  @media (prefers-color-scheme: dark) {
+    .root { --surface:#191919; --text:#efefef; --text2:#9c9c9c; --rule:#383838; --before:#e76624; --after:#338ced; --worse:#eb6263; --same:#707070; }
+  }
+  text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: var(--text); }
+  .t2 { fill: var(--text2); } .title { font-size: 17px; font-weight: 600; } .sub { font-size: 12px; } .lbl { font-size: 13px; } .small { font-size: 11px; }
+  .num { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; } .ptitle { font-size: 13px; font-weight: 600; }
+  .before { fill: var(--before); } .after { fill: var(--after); } .worse { fill: var(--worse); } .same { fill: var(--same); }
+  .rule { stroke: var(--rule); stroke-width: 1; } .bg { fill: var(--surface); } .line { fill: none; stroke: var(--after); stroke-width: 2; stroke-linejoin: round; }
+  .dot { fill: var(--after); stroke: var(--surface); stroke-width: 2; }
+</style>
+<rect class="bg" width="820" height="330" rx="8"/>
+<text class="title" x="16" y="30">AI edits on a 1 MB document: window memory by number of edits</text>
+<text class="sub t2" x="16" y="52">Private memory (MB), current build, 1 run; each edit appends one paragraph</text>
+<line class="rule" x1="64" x2="770" y1="280.0" y2="280.0"/><text class="small t2" x="56" y="284.0" text-anchor="end">0</text>
+<line class="rule" x1="64" x2="770" y1="239.2" y2="239.2"/><text class="small t2" x="56" y="243.2" text-anchor="end">200</text>
+<line class="rule" x1="64" x2="770" y1="198.4" y2="198.4"/><text class="small t2" x="56" y="202.4" text-anchor="end">400</text>
+<line class="rule" x1="64" x2="770" y1="157.6" y2="157.6"/><text class="small t2" x="56" y="161.6" text-anchor="end">600</text>
+<line class="rule" x1="64" x2="770" y1="116.8" y2="116.8"/><text class="small t2" x="56" y="120.8" text-anchor="end">800</text>
+<line class="rule" x1="64" x2="770" y1="76.0" y2="76.0"/><text class="small t2" x="56" y="80.0" text-anchor="end">1,000</text>
+<text class="small t2" x="64.0" y="298" text-anchor="middle">0</text>
+<text class="small t2" x="199.8" y="298" text-anchor="middle">50</text>
+<text class="small t2" x="335.5" y="298" text-anchor="middle">100</text>
+<text class="small t2" x="471.3" y="298" text-anchor="middle">150</text>
+<text class="small t2" x="607.1" y="298" text-anchor="middle">200</text>
+<text class="small t2" x="742.8" y="298" text-anchor="middle">250</text>
+<line class="rule" stroke-dasharray="3 3" x1="607.1" x2="607.1" y1="76" y2="280"/><text class="small t2" x="601.1" y="270" text-anchor="end">Undo limit: 200 steps</text>
+<path class="line" d="M64.0,257.1 L91.2,236.4 L118.3,229.2 L145.5,221.9 L172.6,214.1 L199.8,207.4 L226.9,200.1 L254.1,192.6 L281.2,185.9 L308.4,179.0 L335.5,171.0 L362.7,164.7 L389.8,157.9 L417.0,149.6 L444.2,143.2 L471.3,136.6 L498.5,128.4 L525.6,122.1 L552.8,115.4 L579.9,107.2 L607.1,101.1 L634.2,99.3 L661.4,99.8 L688.5,99.4 L715.7,104.9 L742.8,101.7 L770.0,100.9"/>
+<circle class="dot" cx="64.0" cy="257.1" r="4"><title>0: 112 MB</title></circle>
+<text class="num" x="72.0" y="263.1" text-anchor="start">112 MB</text>
+<circle class="dot" cx="91.2" cy="236.4" r="4"><title>10: 214 MB</title></circle>
+<circle class="dot" cx="118.3" cy="229.2" r="4"><title>20: 249 MB</title></circle>
+<circle class="dot" cx="145.5" cy="221.9" r="4"><title>30: 285 MB</title></circle>
+<circle class="dot" cx="172.6" cy="214.1" r="4"><title>40: 323 MB</title></circle>
+<circle class="dot" cx="199.8" cy="207.4" r="4"><title>50: 356 MB</title></circle>
+<circle class="dot" cx="226.9" cy="200.1" r="4"><title>60: 392 MB</title></circle>
+<circle class="dot" cx="254.1" cy="192.6" r="4"><title>70: 428 MB</title></circle>
+<circle class="dot" cx="281.2" cy="185.9" r="4"><title>80: 461 MB</title></circle>
+<circle class="dot" cx="308.4" cy="179.0" r="4"><title>90: 495 MB</title></circle>
+<circle class="dot" cx="335.5" cy="171.0" r="4"><title>100: 534 MB</title></circle>
+<circle class="dot" cx="362.7" cy="164.7" r="4"><title>110: 565 MB</title></circle>
+<circle class="dot" cx="389.8" cy="157.9" r="4"><title>120: 599 MB</title></circle>
+<circle class="dot" cx="417.0" cy="149.6" r="4"><title>130: 639 MB</title></circle>
+<circle class="dot" cx="444.2" cy="143.2" r="4"><title>140: 670 MB</title></circle>
+<circle class="dot" cx="471.3" cy="136.6" r="4"><title>150: 703 MB</title></circle>
+<circle class="dot" cx="498.5" cy="128.4" r="4"><title>160: 743 MB</title></circle>
+<circle class="dot" cx="525.6" cy="122.1" r="4"><title>170: 774 MB</title></circle>
+<circle class="dot" cx="552.8" cy="115.4" r="4"><title>180: 807 MB</title></circle>
+<circle class="dot" cx="579.9" cy="107.2" r="4"><title>190: 847 MB</title></circle>
+<circle class="dot" cx="607.1" cy="101.1" r="4"><title>200: 877 MB</title></circle>
+<circle class="dot" cx="634.2" cy="99.3" r="4"><title>210: 886 MB</title></circle>
+<circle class="dot" cx="661.4" cy="99.8" r="4"><title>220: 883 MB</title></circle>
+<circle class="dot" cx="688.5" cy="99.4" r="4"><title>230: 885 MB</title></circle>
+<circle class="dot" cx="715.7" cy="104.9" r="4"><title>240: 858 MB</title></circle>
+<circle class="dot" cx="742.8" cy="101.7" r="4"><title>250: 874 MB</title></circle>
+<circle class="dot" cx="770.0" cy="100.9" r="4"><title>260: 878 MB</title></circle>
+<text class="num" x="770.0" y="90.9" text-anchor="end">878 MB</text>
+<text class="small t2" x="770" y="316" text-anchor="end">Edits</text></svg>

@@ -11,6 +11,8 @@
 > Rerun after fixing the idle wakeups and interaction CPU found in Part 4: see [Part 5: 2026-12-15 rerun](#part-5-2026-12-15-rerun-demand-driven-frames-and-caret-snap-on-typing).
 >
 > Same-machine A/B of the gpui-kit 1.0 upgrade (official GPUI 0.3.0 backend) before merging: see [Part 6: 2026-12-17 rerun](#part-6-2026-12-17-rerun-gpui-kit-10-upgrade-ab-uma-laptop). No performance regression.
+>
+> **Latest rerun** (whiteboard, version history, AI tools and other new features, with summary charts): see [Part 7: 2026-12-23 rerun](#part-7-2026-12-23-rerun-whiteboard-version-history-ai-tools-and-other-new-scenarios-desktop-ab).
 
 This report has two parts:
 
@@ -631,6 +633,140 @@ This is the same laptop as Part 3 (2026-12-14, v0.5.0). The numbers are only a s
 - **Dedicated GPU memory release:** this machine has integrated graphics, so only GPU shared memory is visible; whether dedicated VRAM drops the same way when minimized needs measuring on a discrete GPU.
 - **Touchpad inertial scrolling (P7):** the script only posts wheel messages and cannot exercise DirectManipulation gestures.
 
+## Part 7: 2026-12-23 rerun: whiteboard, version history, AI tools and other new scenarios (desktop A/B)
+
+> Date: 2026-12-23 | `dc080f6` (the 12-15 build, "after" in Part 5) against `main@d76e5df` (current build, after v0.6.1) | Release build (`Thin LTO`) | 1 warm-up + **3 runs** per scenario (2 runs for the two repeat-cycle scenarios), builds alternating, medians shown | Full per-run data: [`benchmark-results-2026-12-23-desktop.json`](benchmark-results-2026-12-23-desktop.json)
+>
+> Same hardware as Parts 4 and 5 (i5-12600KF / RTX 4070 SUPER / **180 Hz** display). 10 s idle in the foreground, 8 s minimized. While the test ran, `main` gained 7 commits and released v0.7.0 (including an animation frame rate change). **This part does not cover v0.7.0.**
+
+![Change per metric, current build against the 12-15 build](images/benchmark-2026-12-23-summary.en.svg)
+
+- **Documents: no heavier than before.** Steady memory changed by less than 2% in all 7 scenarios, memory when minimized is 3–6% lower with a document open, and scrolling CPU is within noise.
+- **Small documents use more CPU while idle:** the 10 KB and rich documents rise from about 0.25% to **1.1–1.3%** of one core, because the caret now blinks. Large documents and multiple files were already at this level.
+- **Whiteboard: much faster, with more memory on large boards.** A 5,000-element board opens in 668 → **369 ms** and its zoom frame time P95 drops from 282 to **59 ms**. Peak memory while editing rises from 195 to 258 MB.
+- **Photo boards: less memory, but zooming stutters.** Steady memory drops from 219 to **123 MB**, while zoom frame time P95 rises from 30 to **122 ms**.
+- **New features have no measurable cost while unused.** Turning on AI tools does not change window memory and the bridge process takes 4.3 MB. Version history adds no CPU to saving.
+- **Three problems need fixing**, by impact: memory keeps growing while an AI edits a large document (up to about 880 MB), zooming stutters on photo boards, and switching between large files got slower. See [Issues found](#issues-found-1). All three are now fixed, see [Results after the fixes](#results-after-the-fixes-on-v070).
+
+In the tables below, ▲ means the current build is higher and ▼ lower, with no overlap between the two builds' min–max ranges. Unmarked differences are within run-to-run noise. With only 3 runs per build, treat small differences as indicative.
+
+### What changed in the method
+
+- **New scenarios:** whiteboards (100 / 1,000 / 5,000 elements, 20 photos, a board inside a document, repeated open and close), a workspace with 2,001 documents, an English document with and without spell checking, 30 saves in a row, 120 AI tool calls, and 8 rounds of work across 20 tabs.
+- **CPU by cycle count:** `QueryProcessCycleTime` replaces CPU time, so results are no longer limited to 15.6 ms steps and idle use can be resolved to about 0.1%.
+- **Runs on a separate Win32 desktop:** test windows do not appear on the current desktop, take focus or receive the user's keys. Checked with the 12-15 build against Part 5, memory and GPU memory match, but scrolling CPU and scroll frame times read lower. **Compare the two builds within this part only, not absolute values with earlier parts.**
+- **Wakeups are counted differently:** the old script used WMI, which is slow and also counted wakeups outside the measuring window, so it read too high. The script now uses `NtQuerySystemInformation`. The numbers cannot be compared with earlier parts.
+- **Input delivery is checked:** a run is discarded and repeated if zooming, dragging or drawing did not reach the board, or if a compiler started during the run.
+- **Environment:** other programs stayed open and used about 9–22% of the whole machine, the same for both builds.
+
+### Documents
+
+![Documents: memory and CPU](images/benchmark-2026-12-23-documents.en.svg)
+
+| Scenario | Documents ready | Steady Private | Peak Private | Minimized Private | Typing CPU per key | Typing latency P50 / P95 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty start | 379 → 378 ms | 69.3 → 68.9 MB | 87 → 87 MB | 68.4 → 68.0 MB | — | — |
+| 1 file · small (10 KB) | 417 → 448 ms | 93.9 → 94.2 MB | 119 → 120 MB | 86.6 → 81.1 MB ▼ | 4.8 → 5.7 ms ▲ | 3.2 / 7.3 → 3.7 ▲ / 8.3 ms |
+| 1 file · large (1 MB) | 577 → 578 ms | 111.1 → 110.5 MB | 184 → 189 MB ▲ | 105.0 → 99.2 MB ▼ | 7.5 → 8.4 ms | 5.7 / 10.0 → 5.7 / 13.7 ms |
+| 1 file · huge (5 MB) | 1,290 → 1,252 ms | 153.8 → 151.7 MB ▼ | 225 → 228 MB ▲ | 162.6 → 155.5 MB ▼ | 16.0 → 16.6 ms | 12.7 / 21.6 → 14.0 ▲ / 20.7 ms |
+| 1 file · rich content | 450 → 441 ms | 105.4 → 104.8 MB | 143 → 152 MB ▲ | 94.2 → 91.5 MB ▼ | 5.5 → 5.0 ms | 3.1 / 9.2 → 3.5 / 8.2 ms |
+| Many files · small (20 × 10 KB) | 662 → **468 ms** ▼ | 101.3 → 101.0 MB ▼ | 147 → 143 MB ▼ | 92.1 → 86.8 MB ▼ | — | — |
+| Many files · large (10 × 1 MB) | 2,228 → 2,243 ms | 133.2 → 132.1 MB | 283 → 294 MB | 104.5 → 98.9 MB ▼ | — | — |
+
+- **Idle CPU:** the 10 KB and rich documents rise from about 0.25% to 1.1–1.3%. Frames rise from 0 to 1.9 per second at the same time, which matches the caret toggling every 530 ms. Presumably the editor now has focus as soon as a small document opens, which it did not in the 12-15 build. In the other document scenarios the caret blinks in both builds, at 1.2–1.7%.
+- **Startup:** over 50 launches in a row per build, the median first frame is 345 → 340 ms and the slowest 363 ms. During the main test the current build once took 16.5 s to the first frame (`save-large`, run 1). It was waiting before the window appeared and used almost no CPU. The 50 launches above opened no file and did not reproduce it. The cause is unknown.
+- **Executable size:** 56.6 → 65.3 MB.
+
+### Whiteboard
+
+![Whiteboard: speed and memory](images/benchmark-2026-12-23-whiteboard.en.svg)
+
+| Metric | 100 elements | 1,000 elements | 5,000 elements | 20 photos |
+| :--- | ---: | ---: | ---: | ---: |
+| Open time | 50 → 33 ms ▼ | 157 → 91 ms ▼ | 668 → **369 ms** ▼ | 348 → 379 ms ▲ |
+| Idle CPU | 0.28 → 0.29% | 0.25 → 0.29% | 0.20 → 0.23% | 0.27 → 0.31% |
+| Pan CPU | 18.7 → 18.0% | 18.6 → 22.0% | 38.1 → **27.6%** ▼ | 18.4 → 19.8% |
+| Pan latency P95 | 14.7 → 16.1 ms | 20.4 → 21.1 ms | 228 → **55 ms** ▼ | 14.8 → 16.1 ms ▲ |
+| Zoom CPU | 22.1 → 21.7% | 53.5 → **32.6%** ▼ | 72.0 → **51.5%** ▼ | 29.2 → **44.0%** ▲ |
+| Zoom frame time P95 | 27 → 23 ms | 78 → **29 ms** ▼ | 282 → **59 ms** ▼ | 30 → **122 ms** ▲ |
+| Drag frame time P50 | 4.2 → 3.4 ms ▼ | 4.2 → 2.8 ms ▼ | 3.0 → 3.5 ms ▲ | 3.6 → 3.0 ms |
+| Steady Private | 94.7 → 96.0 MB ▲ | 98.1 → 98.9 MB ▲ | 105 → 111 MB ▲ | 219 → **123 MB** ▼ |
+| Peak Private while editing | 155 → 156 MB | 147 → 167 MB ▲ | 195 → **258 MB** ▲ | 267 → 232 MB ▼ |
+| Private after closing | 98.0 → 99.5 MB | 97.1 → 98.1 MB ▲ | 97.1 → 102.4 MB ▲ | 95.8 → 95.5 MB |
+
+- **An open board costs nothing while idle:** both builds draw 0 frames/s and use less than 0.35% CPU.
+- **No leak:** opening and closing a 1,000-element board 8 times keeps Private at 108–112 MB in both builds, with a constant GDI object count.
+- **After closing:** the table shows memory about 8 s after closing. The repeated open/close test waits only 3–4 s each time, which is why it stays at about 110 MB. Neither build returns to the 70 MB from before the board was opened.
+- **Board inside a document:** steady memory 94 → 98 MB ▲. The first pass showed scrolling CPU going from 20 to 30%. A retest with 4 runs that added v0.6.1 gave 19–21%, 18–21% and 20–24% for the three builds, so it did not reproduce and is treated as noise.
+
+### Cost of new features
+
+| Feature | How it was measured | Result |
+| :--- | :--- | :--- |
+| Large workspace | 2,001 documents, resting on the home page | First frame 353 ms; steady 74.8 → 72.6 MB ▼; idle CPU 0.34% |
+| Backlinks | One document from that workspace, backlinks expanded | Ready in 449 ms; steady 96.3 MB; typing latency P50 2.9 ms |
+| Spell checking | 1 MB English document, off → on | Steady 90.9 → 91.8 MB; peak 127 → **161 MB**; load CPU 1.16 → **1.84 s**; typing CPU per key 5.8 → 6.3 ms |
+| Version history | 30 saves of a 1 MB document | 171 ms CPU per save, the same as the 12-15 build; 31 versions take 0.5 MB on disk |
+| AI tools connected | Setting on, one client connected | Window memory unchanged (110.8 MB); bridge process 4.3 MB with no idle CPU |
+| AI tool calls | 1 MB document: 50 reads, 20 searches, 50 edits | P50: read 8 ms, search 182 ms, edit 207 ms; window CPU per call: read 41 ms, search 299 ms, edit 261 ms; no errors; memory: see below |
+
+### Issues found
+
+1. **Memory grows with every AI edit to a large document.**
+   - **Symptom:** paragraphs were appended to a 1 MB document with `append_doc` (other edit tools were not tested). The first 10 edits add about 100 MB in total, then each adds about 3.5 MB until edit 200, where memory stops at about **880 MB**. After 260 edits and a rest it is still 811 MB. After 50 edits it is 356 MB, or 290 MB after a rest (the same in all 3 runs).
+
+     ![Memory during consecutive AI edits](images/benchmark-2026-12-23-ai-edits.en.svg)
+   - **Cause:** growth stops exactly at the undo limit (`MAX_UNDO_STEPS`, 200), so undo history is holding the memory. Which part of it comes from reading the code and was not measured separately: undo snapshots share unchanged blocks, but every AI edit rebuilds the map of the whole document's original text (`SourceMap`) and each snapshot keeps its own copy (`src/markdown/richtext/history.rs`).
+   - **Suggestion:** share `SourceMap` per block too, or cap undo history by memory.
+2. **Zooming stutters on photo boards.**
+   - **Symptom:** on a board with 20 photos, zoom latency P95 rises from 28 to 338 ms. v0.6.1 does not have this problem.
+   - **Cause (from reading the code):** the current build stores photos at a reduced size to save memory. When zooming in needs more detail, it decodes the original within the current frame (`Renderer::picture` in `src/whiteboard/render/canvas.rs`). Vector pictures are stretched during zooming and redrawn sharply afterwards, but photos are not.
+   - **Suggestion:** stretch photos during zooming too and decode afterwards, ideally on a background thread.
+3. **Switching between large files got slower.**
+   - **Symptom:** switching among ten 1 MB files costs 156 → 236 ms of CPU each time (all threads together), and latency P50 goes from 15.5 to 21.2 ms. Two more test sets reproduced it (125 → 209 ms and 148 → 226 ms). Twenty small files are unaffected. Screenshots confirm that both builds switch between the same two tabs.
+   - **Cause:** not located during this test. It turned out to be the word count, see [Results after the fixes](#results-after-the-fixes-on-v070). v0.6.1 measures 138 ms, so it is in the 84 commits after it. Closing the sidebar does not change the gap, which rules out the outline and backlinks. Among those commits, `12c932c` (word count on several threads) and `038c84a` changed whole-document work.
+4. **Higher peak memory on large boards:** 195 → 258 MB with 5,000 elements. This is probably the price of new caches that make zooming faster (not verified separately), and most of it is released when the board closes.
+
+### Results after the fixes (on v0.7.0)
+
+The first three problems are fixed. Below, unmodified v0.7.0 and the fixed build were measured side by side (3 alternating runs). Per-run data: [`benchmark-results-2026-12-23-fixes-desktop.json`](benchmark-results-2026-12-23-fixes-desktop.json). v0.7.0 changed the animation frame rate, so do not compare these values with `d76e5df` above.
+
+![The three problems before and after the fixes](images/benchmark-2026-12-23-fixes.en.svg)
+
+1. **AI edits on a large document:** 882 → **230 MB** after 260 edits, and 810 → **163 MB** after a rest. After 50 edits and a rest: 290 → **128 MB** (the same in all 3 runs).
+   - **Fix:** every undo step still has its own map of the original text, but untouched blocks share one copy and only changed blocks add new content. The number of undo steps is unchanged.
+   - **What still grows:** the first 10 edits still add about 65 MB, most of which is released after a rest. After that each edit adds about 0.3 MB (about 3.5 MB before).
+
+   ![Memory during AI edits, before and after the fix](images/benchmark-2026-12-23-fixes-ai-edits.en.svg)
+2. **Zooming a board with photos:** frame time P95 125 → **16 ms**, latency P95 339 → **16 ms**, zoom CPU 41 → **27%**. Peak memory while editing 235 → 223 MB, steady memory 122 → 123 MB.
+   - **Fix:** zooming and panning stretch the small copy at hand. About 0.1 s after movement stops, the photos are decoded one by one on a background thread and swapped in. Screenshots taken after that are identical to the old build, pixel for pixel.
+   - The 5,000-element board is unchanged.
+3. **Switching between large files:** latency P95 18.3 → **11.8 ms**, CPU per switch 230 → **183 ms**, memory after switching 152 → 138 MB.
+   - **Cause:** every switch counted the words of the whole document again, and `12c932c` spread that over several threads, which raised the total CPU. A build with only this change closes most of the gap.
+   - **Fix:** the count of each block is kept with its tab. At most 2 background tabs without unsaved changes stay loaded, and their counts are released when they hibernate.
+   - **About the remaining CPU:** the tab animation went from 90 to 180 frames/s in v0.7.0, a cost that small and large files share. Without it (10 × 1 MB minus 20 × 10 KB), the extra CPU per switch caused by file size is 1 ms in the 12-15 build, 69 ms in `d76e5df`, 54 ms in v0.7.0 and **15 ms** after the fix.
+
+**No new cost elsewhere:** a 1 MB document after 15 s at rest uses 110.0 → 109.9 MB, a 5 MB document 151.2 → 151.0 MB. Temporary memory from opening a 1 MB document is released about 1 s later than before.
+
+### In-process micro-benchmarks (2026-12-23, `i5-12600KF`, current build)
+
+Median P50 of 3 passes. The 12-14 figures are 9 days older and were not measured side by side, so treat them as a reference only.
+
+| Scenario | 12-14 | 12-23 |
+| :--- | ---: | ---: |
+| Folder tree scan (500 md / 50 folders + 300 noise files) | 3.84 ms | 4.63 ms |
+| Folder tree scan (3,000 md / 150 folders + 1,000 noise files) | 13.57 ms | 16.24 ms |
+| Home summary scan (200 documents / 30 subfolders / 12 recent) | 14.81 ms | 20.37 ms |
+| Cold restore of 200 tabs | 5.86 ms | 7.99 ms |
+| Opening 200 tabs one by one and keeping them | 3.10 ms | 2.90 ms |
+| External change check for 200 tabs | 4.84 ms | 6.17 ms |
+| Parsing a 100 KB document | 15.22 ms | 14.09 ms |
+| Parsing a 500 KB document | 86.91 ms | 79.10 ms |
+| Parsing a 1 MB document | 154.55 ms | 149.72 ms |
+| One keystroke in a 1 MB document + virtual viewport build | 0.55 ms | 0.60 ms |
+
+Parsing is slightly faster and a keystroke about the same. The 5 items that read the disk are 20–40% slower. The old build was not measured at the same time, so this could come from the code or the environment and still needs checking. End to end there is no visible effect: in a side-by-side test on the 2,001-document workspace the first frame is 348 → 353 ms, within noise.
+
 ## Reproduce
 
 ```powershell
@@ -639,7 +775,9 @@ pwsh -File scripts/benchmark.ps1 -Runs 5
 ```
 
 - **Optional parameters:**
-  - `-Only single-large,multi-large` runs only some scenarios (names: `baseline`, `single-small`, `single-large`, `single-huge`, `single-media`, `multi-small`, `multi-large`).
+  - `-Only single-large,multi-large` runs only some scenarios (names: `baseline`, `single-small`, `single-large`, `single-huge`, `single-media`, `multi-small`, `multi-large`; whiteboard: `board-100`, `board-1000`, `board-5000`, `board-images`, `board-doc`, `board-cycles`; new features: `workspace-home`, `workspace-doc`, `english`, `english-spell`, `save-large`, `agent`; repeated work: `cycles`).
+  - `-Visible` runs on the current desktop. By default the script uses a separate Win32 desktop, so the test window is not visible.
+  - `-Screenshots` captures the window after each phase to check that the script clicked the right places. It affects memory numbers, so leave it off for real measurements.
   - `-Exe a.exe,b.exe -Label old,new` compares several builds, alternating run by run.
   - `-FixtureDir` reuses an existing set of test documents.
   - `-IdleSeconds` (default 30) and `-MinimizedSeconds` (default 20) set the foreground and minimized idle periods; `-TypeChars` and `-TypeIntervalMs` the number of typed characters and their spacing; `-ScrollTicks` the number of wheel ticks; `-TabSwitches` the number of tab switches.
@@ -652,8 +790,9 @@ The A/B in Part 4 used this command (the 2026-12-08 baseline is a Release build 
 pwsh -File scripts/benchmark.ps1 -Exe plume-1208.exe,Plume.exe -Label base1208,new -Runs 5 -IdleSeconds 20 -MinimizedSeconds 15
 ```
 
-- **Duration:** with default parameters each run of a scenario takes about 1.5 minutes, so 7 scenarios × 6 runs take about an hour; an A/B of two builds takes twice as long.
-- **While measuring:** the script posts clicks, keystrokes and wheel messages to the test window (it doesn't move the real mouse or take keyboard focus), but the window must stay visible: don't minimize or fully cover it, and avoid other heavy work such as compiling.
+- **Part 7 parameters:** `-Runs 3 -IdleSeconds 10 -MinimizedSeconds 8` (`-Runs 2` for `board-cycles` and `cycles`).
+- **Duration:** with default parameters each run of a scenario takes about 1.5 minutes, so the 7 document scenarios × 6 runs take about an hour; an A/B of two builds takes twice as long.
+- **While measuring:** the script posts clicks, keystrokes and wheel messages to the test window (it doesn't move the real mouse or take keyboard focus). It runs on a separate desktop by default, so you can keep using the computer, but avoid heavy work such as compiling. With `-Visible` the window must stay visible: don't minimize or fully cover it.
 - **Coordinates:** typing and tab switching click fixed positions in the default window size (scaled by DPI). If the default window size or tab bar layout changes, adjust the coordinates in the script.
 
 ```powershell

@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="root" viewBox="0 0 856 444" width="856" height="444" role="img" aria-label="白板：速度与内存">
+<style>
+  .root { --surface:#ffffff; --text:#191919; --text2:#666666; --rule:#d9d9d9; --before:#f47230; --after:#257de0; --worse:#ec4647; --same:#a3a3a3; }
+  @media (prefers-color-scheme: dark) {
+    .root { --surface:#191919; --text:#efefef; --text2:#9c9c9c; --rule:#383838; --before:#e76624; --after:#338ced; --worse:#eb6263; --same:#707070; }
+  }
+  text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: var(--text); }
+  .t2 { fill: var(--text2); } .title { font-size: 17px; font-weight: 600; } .sub { font-size: 12px; } .lbl { font-size: 13px; } .small { font-size: 11px; }
+  .num { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; } .ptitle { font-size: 13px; font-weight: 600; }
+  .before { fill: var(--before); } .after { fill: var(--after); } .worse { fill: var(--worse); } .same { fill: var(--same); }
+  .rule { stroke: var(--rule); stroke-width: 1; } .bg { fill: var(--surface); } .line { fill: none; stroke: var(--after); stroke-width: 2; stroke-linejoin: round; }
+  .dot { fill: var(--after); stroke: var(--surface); stroke-width: 2; }
+</style>
+<rect class="bg" width="856" height="444" rx="8"/>
+<text class="title" x="16" y="30">白板：速度与内存</text>
+<text class="sub t2" x="16" y="52">每组两根条：上为 12-15 版，下为当前版。3 轮中位数。</text>
+<rect class="before" x="16" y="64" width="12" height="12" rx="3"/><text class="sub" x="34" y="74.5">12-15 版</text>
+<rect class="after" x="126" y="64" width="12" height="12" rx="3"/><text class="sub" x="144" y="74.5">当前版</text>
+<text class="ptitle" x="16" y="106">打开耗时（ms）</text><line class="rule" x1="128" x2="128" y1="116" y2="242"/>
+<text class="small" x="16" y="137">100 个元素</text>
+<path class="before" d="M128.0,123.0 H142.1 Q146.1,123.0 146.1,127.0 V128.0 Q146.1,132.0 142.1,132.0 H128.0 Z"><title>100 个元素 · 12-15 版: 50.3</title></path><path class="after" d="M128.0,134.0 H136.0 Q140.0,134.0 140.0,138.0 V139.0 Q140.0,143.0 136.0,143.0 H128.0 Z"><title>100 个元素 · 当前版: 33.4</title></path>
+<text class="small t2" x="151.1" y="131.5">50.3</text><text class="num" x="145.0" y="143">33.4</text>
+<text class="small" x="16" y="167">1,000 个元素</text>
+<path class="before" d="M128.0,153.0 H180.5 Q184.5,153.0 184.5,157.0 V158.0 Q184.5,162.0 180.5,162.0 H128.0 Z"><title>1,000 个元素 · 12-15 版: 157</title></path><path class="after" d="M128.0,164.0 H156.6 Q160.6,164.0 160.6,168.0 V169.0 Q160.6,173.0 156.6,173.0 H128.0 Z"><title>1,000 个元素 · 当前版: 90.7</title></path>
+<text class="small t2" x="189.5" y="161.5">157</text><text class="num" x="165.6" y="173">90.7</text>
+<text class="small" x="16" y="197">5,000 个元素</text>
+<path class="before" d="M128.0,183.0 H364.0 Q368.0,183.0 368.0,187.0 V188.0 Q368.0,192.0 364.0,192.0 H128.0 Z"><title>5,000 个元素 · 12-15 版: 668</title></path><path class="after" d="M128.0,194.0 H256.6 Q260.6,194.0 260.6,198.0 V199.0 Q260.6,203.0 256.6,203.0 H128.0 Z"><title>5,000 个元素 · 当前版: 369</title></path>
+<text class="small t2" x="373.0" y="191.5">668</text><text class="num" x="265.6" y="203">369</text>
+<text class="small" x="16" y="227">20 张照片</text>
+<path class="before" d="M128.0,213.0 H249.1 Q253.1,213.0 253.1,217.0 V218.0 Q253.1,222.0 249.1,222.0 H128.0 Z"><title>20 张照片 · 12-15 版: 348</title></path><path class="after" d="M128.0,224.0 H260.2 Q264.2,224.0 264.2,228.0 V229.0 Q264.2,233.0 260.2,233.0 H128.0 Z"><title>20 张照片 · 当前版: 379</title></path>
+<text class="small t2" x="258.1" y="221.5">348</text><text class="num" x="269.2" y="233">379</text>
+<text class="ptitle" x="440" y="106">缩放帧耗时 P95（ms）</text><line class="rule" x1="552" x2="552" y1="116" y2="242"/>
+<text class="small" x="440" y="137">100 个元素</text>
+<path class="before" d="M552.0,123.0 H571.2 Q575.2,123.0 575.2,127.0 V128.0 Q575.2,132.0 571.2,132.0 H552.0 Z"><title>100 个元素 · 12-15 版: 27.2</title></path><path class="after" d="M552.0,134.0 H567.7 Q571.7,134.0 571.7,138.0 V139.0 Q571.7,143.0 567.7,143.0 H552.0 Z"><title>100 个元素 · 当前版: 23.1</title></path>
+<text class="small t2" x="580.2" y="131.5">27.2</text><text class="num" x="576.7" y="143">23.1</text>
+<text class="small" x="440" y="167">1,000 个元素</text>
+<path class="before" d="M552.0,153.0 H614.7 Q618.7,153.0 618.7,157.0 V158.0 Q618.7,162.0 614.7,162.0 H552.0 Z"><title>1,000 个元素 · 12-15 版: 78.3</title></path><path class="after" d="M552.0,164.0 H572.4 Q576.4,164.0 576.4,168.0 V169.0 Q576.4,173.0 572.4,173.0 H552.0 Z"><title>1,000 个元素 · 当前版: 28.6</title></path>
+<text class="small t2" x="623.7" y="161.5">78.3</text><text class="num" x="581.4" y="173">28.6</text>
+<text class="small" x="440" y="197">5,000 个元素</text>
+<path class="before" d="M552.0,183.0 H788.0 Q792.0,183.0 792.0,187.0 V188.0 Q792.0,192.0 788.0,192.0 H552.0 Z"><title>5,000 个元素 · 12-15 版: 282</title></path><path class="after" d="M552.0,194.0 H598.4 Q602.4,194.0 602.4,198.0 V199.0 Q602.4,203.0 598.4,203.0 H552.0 Z"><title>5,000 个元素 · 当前版: 59.1</title></path>
+<text class="small t2" x="797.0" y="191.5">282</text><text class="num" x="607.4" y="203">59.1</text>
+<text class="small" x="440" y="227">20 张照片</text>
+<path class="before" d="M552.0,213.0 H573.1 Q577.1,213.0 577.1,217.0 V218.0 Q577.1,222.0 573.1,222.0 H552.0 Z"><title>20 张照片 · 12-15 版: 29.5</title></path><path class="after" d="M552.0,224.0 H652.0 Q656.0,224.0 656.0,228.0 V229.0 Q656.0,233.0 652.0,233.0 H552.0 Z"><title>20 张照片 · 当前版: 122</title></path>
+<text class="small t2" x="582.1" y="221.5">29.5</text><text class="num" x="661.0" y="233">122</text>
+<text class="ptitle" x="16" y="282">稳态内存（Private，MB）</text><line class="rule" x1="128" x2="128" y1="292" y2="418"/>
+<text class="small" x="16" y="313">100 个元素</text>
+<path class="before" d="M128.0,299.0 H227.7 Q231.7,299.0 231.7,303.0 V304.0 Q231.7,308.0 227.7,308.0 H128.0 Z"><title>100 个元素 · 12-15 版: 94.7</title></path><path class="after" d="M128.0,310.0 H229.2 Q233.2,310.0 233.2,314.0 V315.0 Q233.2,319.0 229.2,319.0 H128.0 Z"><title>100 个元素 · 当前版: 96.0</title></path>
+<text class="small t2" x="236.7" y="307.5">94.7</text><text class="num" x="238.2" y="319">96.0</text>
+<text class="small" x="16" y="343">1,000 个元素</text>
+<path class="before" d="M128.0,329.0 H231.5 Q235.5,329.0 235.5,333.0 V334.0 Q235.5,338.0 231.5,338.0 H128.0 Z"><title>1,000 个元素 · 12-15 版: 98.1</title></path><path class="after" d="M128.0,340.0 H232.3 Q236.3,340.0 236.3,344.0 V345.0 Q236.3,349.0 232.3,349.0 H128.0 Z"><title>1,000 个元素 · 当前版: 98.9</title></path>
+<text class="small t2" x="240.5" y="337.5">98.1</text><text class="num" x="241.3" y="349">98.9</text>
+<text class="small" x="16" y="373">5,000 个元素</text>
+<path class="before" d="M128.0,359.0 H239.1 Q243.1,359.0 243.1,363.0 V364.0 Q243.1,368.0 239.1,368.0 H128.0 Z"><title>5,000 个元素 · 12-15 版: 105</title></path><path class="after" d="M128.0,370.0 H245.5 Q249.5,370.0 249.5,374.0 V375.0 Q249.5,379.0 245.5,379.0 H128.0 Z"><title>5,000 个元素 · 当前版: 111</title></path>
+<text class="small t2" x="248.1" y="367.5">105</text><text class="num" x="254.5" y="379">111</text>
+<text class="small" x="16" y="403">20 张照片</text>
+<path class="before" d="M128.0,389.0 H364.0 Q368.0,389.0 368.0,393.0 V394.0 Q368.0,398.0 364.0,398.0 H128.0 Z"><title>20 张照片 · 12-15 版: 219</title></path><path class="after" d="M128.0,400.0 H258.4 Q262.4,400.0 262.4,404.0 V405.0 Q262.4,409.0 258.4,409.0 H128.0 Z"><title>20 张照片 · 当前版: 123</title></path>
+<text class="small t2" x="373.0" y="397.5">219</text><text class="num" x="267.4" y="409">123</text>
+<text class="ptitle" x="440" y="282">操作时内存峰值（Private，MB）</text><line class="rule" x1="552" x2="552" y1="292" y2="418"/>
+<text class="small" x="440" y="313">100 个元素</text>
+<path class="before" d="M552.0,299.0 H687.3 Q691.3,299.0 691.3,303.0 V304.0 Q691.3,308.0 687.3,308.0 H552.0 Z"><title>100 个元素 · 12-15 版: 155</title></path><path class="after" d="M552.0,310.0 H688.0 Q692.0,310.0 692.0,314.0 V315.0 Q692.0,319.0 688.0,319.0 H552.0 Z"><title>100 个元素 · 当前版: 156</title></path>
+<text class="small t2" x="696.3" y="307.5">155</text><text class="num" x="697.0" y="319">156</text>
+<text class="small" x="440" y="343">1,000 个元素</text>
+<path class="before" d="M552.0,329.0 H680.1 Q684.1,329.0 684.1,333.0 V334.0 Q684.1,338.0 680.1,338.0 H552.0 Z"><title>1,000 个元素 · 12-15 版: 147</title></path><path class="after" d="M552.0,340.0 H698.1 Q702.1,340.0 702.1,344.0 V345.0 Q702.1,349.0 698.1,349.0 H552.0 Z"><title>1,000 个元素 · 当前版: 167</title></path>
+<text class="small t2" x="689.1" y="337.5">147</text><text class="num" x="707.1" y="349">167</text>
+<text class="small" x="440" y="373">5,000 个元素</text>
+<path class="before" d="M552.0,359.0 H723.4 Q727.4,359.0 727.4,363.0 V364.0 Q727.4,368.0 723.4,368.0 H552.0 Z"><title>5,000 个元素 · 12-15 版: 195</title></path><path class="after" d="M552.0,370.0 H780.4 Q784.4,370.0 784.4,374.0 V375.0 Q784.4,379.0 780.4,379.0 H552.0 Z"><title>5,000 个元素 · 当前版: 258</title></path>
+<text class="small t2" x="732.4" y="367.5">195</text><text class="num" x="789.4" y="379">258</text>
+<text class="small" x="440" y="403">20 张照片</text>
+<path class="before" d="M552.0,389.0 H788.0 Q792.0,389.0 792.0,393.0 V394.0 Q792.0,398.0 788.0,398.0 H552.0 Z"><title>20 张照片 · 12-15 版: 267</title></path><path class="after" d="M552.0,400.0 H756.2 Q760.2,400.0 760.2,404.0 V405.0 Q760.2,409.0 756.2,409.0 H552.0 Z"><title>20 张照片 · 当前版: 232</title></path>
+<text class="small t2" x="797.0" y="397.5">267</text><text class="num" x="765.2" y="409">232</text>
+</svg>

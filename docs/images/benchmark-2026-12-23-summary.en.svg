@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="root" viewBox="0 0 820 856" width="820" height="856" role="img" aria-label="Current build vs the 12-15 build at a glance">
+<style>
+  .root { --surface:#ffffff; --text:#191919; --text2:#666666; --rule:#d9d9d9; --before:#f47230; --after:#257de0; --worse:#ec4647; --same:#a3a3a3; }
+  @media (prefers-color-scheme: dark) {
+    .root { --surface:#191919; --text:#efefef; --text2:#9c9c9c; --rule:#383838; --before:#e76624; --after:#338ced; --worse:#eb6263; --same:#707070; }
+  }
+  text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: var(--text); }
+  .t2 { fill: var(--text2); } .title { font-size: 17px; font-weight: 600; } .sub { font-size: 12px; } .lbl { font-size: 13px; } .small { font-size: 11px; }
+  .num { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; } .ptitle { font-size: 13px; font-weight: 600; }
+  .before { fill: var(--before); } .after { fill: var(--after); } .worse { fill: var(--worse); } .same { fill: var(--same); }
+  .rule { stroke: var(--rule); stroke-width: 1; } .bg { fill: var(--surface); } .line { fill: none; stroke: var(--after); stroke-width: 2; stroke-linejoin: round; }
+  .dot { fill: var(--after); stroke: var(--surface); stroke-width: 2; }
+</style>
+<rect class="bg" width="820" height="856" rx="8"/>
+<text class="title" x="16" y="30">Current build vs the 12-15 build at a glance</text>
+<text class="sub t2" x="16" y="52">Blue = lower (better), red = higher (worse), grey = within run-to-run noise. Lower is better for every metric.</text>
+<text class="small t2" x="400.0" y="78" text-anchor="middle">−100%</text><line class="rule" x1="400.0" x2="400.0" y1="84" y2="810" stroke-dasharray="2 3"/>
+<text class="small t2" x="560.0" y="78" text-anchor="middle">0</text><line class="rule" x1="560.0" x2="560.0" y1="84" y2="810"/>
+<text class="small t2" x="720.0" y="78" text-anchor="middle">+100%</text><line class="rule" x1="720.0" x2="720.0" y1="84" y2="810" stroke-dasharray="2 3"/>
+<text class="ptitle" x="16" y="116">Documents (median of 7 scenarios)</text>
+<text class="lbl" x="16" y="152.5">Documents ready</text><text class="small t2" x="190" y="152.0">range −29% … +7%</text>
+<path class="same" d="M560.1,141.0 H559.9 Q559.6,141.0 559.6,141.2 V154.8 Q559.6,155.0 559.9,155.0 H560.1 Z"><title>Documents ready: range −29% … +7% (0%)</title></path>
+<text class="num" x="553.6" y="152.5" text-anchor="end">0%</text>
+<text class="lbl" x="16" y="180.5">Steady memory</text><text class="small t2" x="190" y="180.0">range −1% … +0%</text>
+<path class="same" d="M560.0,169.0 H559.5 Q559.1,169.0 559.1,169.5 V182.5 Q559.1,183.0 559.5,183.0 H560.0 Z"><title>Steady memory: range −1% … +0% (−1%)</title></path>
+<text class="num" x="553.1" y="180.5" text-anchor="end">−1%</text>
+<text class="lbl" x="16" y="208.5">Peak memory</text><text class="small t2" x="190" y="208.0">range −3% … +6%</text>
+<path class="same" d="M560.0,197.0 H561.1 Q562.3,197.0 562.3,198.1 V209.9 Q562.3,211.0 561.1,211.0 H560.0 Z"><title>Peak memory: range −3% … +6% (+1%)</title></path>
+<text class="num" x="568.3" y="208.5">+1%</text>
+<text class="lbl" x="16" y="236.5">Memory when minimized</text><text class="small t2" x="190" y="236.0">range −6% … −1%</text>
+<path class="after" d="M560.0,225.0 H555.4 Q551.4,225.0 551.4,229.0 V235.0 Q551.4,239.0 555.4,239.0 H560.0 Z"><title>Memory when minimized: range −6% … −1% (−5%)</title></path>
+<text class="num" x="545.4" y="236.5" text-anchor="end">−5%</text>
+<text class="lbl" x="16" y="264.5">Typing CPU per key</text><text class="small t2" x="190" y="264.0">range −9% … +19%</text>
+<path class="same" d="M560.0,253.0 H568.8 Q572.8,253.0 572.8,257.0 V263.0 Q572.8,267.0 568.8,267.0 H560.0 Z"><title>Typing CPU per key: range −9% … +19% (+8%)</title></path>
+<text class="num" x="578.8" y="264.5">+8%</text>
+<text class="lbl" x="16" y="292.5">Scrolling CPU</text><text class="small t2" x="190" y="292.0">range −23% … +14%</text>
+<path class="same" d="M560.0,281.0 H557.1 Q554.1,281.0 554.1,283.9 V292.1 Q554.1,295.0 557.1,295.0 H560.0 Z"><title>Scrolling CPU: range −23% … +14% (−4%)</title></path>
+<text class="num" x="548.1" y="292.5" text-anchor="end">−4%</text>
+<text class="ptitle" x="16" y="326">10 KB document at rest (caret now blinks)</text>
+<text class="lbl" x="16" y="362.5">Idle CPU</text><text class="small t2" x="190" y="362.0">0.26 → 1.3 %</text>
+<path class="worse" d="M560.0,351.0 H716.0 Q720.0,351.0 720.0,355.0 V361.0 Q720.0,365.0 716.0,365.0 H560.0 Z"><title>Idle CPU: 0.26 → 1.3 % (+417%)</title></path>
+<text class="num" x="726.0" y="362.5">+417% ▸</text>
+<text class="ptitle" x="16" y="396">Switching between ten 1 MB files</text>
+<text class="lbl" x="16" y="432.5">CPU per switch</text><text class="small t2" x="190" y="432.0">156 → 236 ms</text>
+<path class="worse" d="M560.0,421.0 H639.1 Q643.1,421.0 643.1,425.0 V431.0 Q643.1,435.0 639.1,435.0 H560.0 Z"><title>CPU per switch: 156 → 236 ms (+52%)</title></path>
+<text class="num" x="649.1" y="432.5">+52%</text>
+<text class="lbl" x="16" y="460.5">Switch latency P50</text><text class="small t2" x="190" y="460.0">15.5 → 21.2 ms</text>
+<path class="worse" d="M560.0,449.0 H614.8 Q618.8,449.0 618.8,453.0 V459.0 Q618.8,463.0 614.8,463.0 H560.0 Z"><title>Switch latency P50: 15.5 → 21.2 ms (+37%)</title></path>
+<text class="num" x="624.8" y="460.5">+37%</text>
+<text class="ptitle" x="16" y="494">Whiteboard · 5,000 elements</text>
+<text class="lbl" x="16" y="530.5">Open time</text><text class="small t2" x="190" y="530.0">668 → 369 ms</text>
+<path class="after" d="M560.0,519.0 H492.4 Q488.4,519.0 488.4,523.0 V529.0 Q488.4,533.0 492.4,533.0 H560.0 Z"><title>Open time: 668 → 369 ms (−45%)</title></path>
+<text class="num" x="482.4" y="530.5" text-anchor="end">−45%</text>
+<text class="lbl" x="16" y="558.5">Zoom frame P95</text><text class="small t2" x="190" y="558.0">282 → 59.1 ms</text>
+<path class="after" d="M560.0,547.0 H437.6 Q433.6,547.0 433.6,551.0 V557.0 Q433.6,561.0 437.6,561.0 H560.0 Z"><title>Zoom frame P95: 282 → 59.1 ms (−79%)</title></path>
+<text class="num" x="427.6" y="558.5" text-anchor="end">−79%</text>
+<text class="lbl" x="16" y="586.5">Zoom CPU</text><text class="small t2" x="190" y="586.0">72.0 → 51.5 %</text>
+<path class="after" d="M560.0,575.0 H518.3 Q514.3,575.0 514.3,579.0 V585.0 Q514.3,589.0 518.3,589.0 H560.0 Z"><title>Zoom CPU: 72.0 → 51.5 % (−29%)</title></path>
+<text class="num" x="508.3" y="586.5" text-anchor="end">−29%</text>
+<text class="lbl" x="16" y="614.5">Pan CPU</text><text class="small t2" x="190" y="614.0">38.1 → 27.6 %</text>
+<path class="after" d="M560.0,603.0 H520.0 Q516.0,603.0 516.0,607.0 V613.0 Q516.0,617.0 520.0,617.0 H560.0 Z"><title>Pan CPU: 38.1 → 27.6 % (−27%)</title></path>
+<text class="num" x="510.0" y="614.5" text-anchor="end">−27%</text>
+<text class="lbl" x="16" y="642.5">Steady memory</text><text class="small t2" x="190" y="642.0">105 → 111 MB</text>
+<path class="worse" d="M560.0,631.0 H564.8 Q568.8,631.0 568.8,635.0 V641.0 Q568.8,645.0 564.8,645.0 H560.0 Z"><title>Steady memory: 105 → 111 MB (+6%)</title></path>
+<text class="num" x="574.8" y="642.5">+6%</text>
+<text class="lbl" x="16" y="670.5">Peak memory</text><text class="small t2" x="190" y="670.0">195 → 258 MB</text>
+<path class="worse" d="M560.0,659.0 H608.0 Q612.0,659.0 612.0,663.0 V669.0 Q612.0,673.0 608.0,673.0 H560.0 Z"><title>Peak memory: 195 → 258 MB (+33%)</title></path>
+<text class="num" x="618.0" y="670.5">+33%</text>
+<text class="ptitle" x="16" y="704">Whiteboard · 20 photos</text>
+<text class="lbl" x="16" y="740.5">Steady memory</text><text class="small t2" x="190" y="740.0">219 → 123 MB</text>
+<path class="after" d="M560.0,729.0 H493.6 Q489.6,729.0 489.6,733.0 V739.0 Q489.6,743.0 493.6,743.0 H560.0 Z"><title>Steady memory: 219 → 123 MB (−44%)</title></path>
+<text class="num" x="483.6" y="740.5" text-anchor="end">−44%</text>
+<text class="lbl" x="16" y="768.5">Peak memory</text><text class="small t2" x="190" y="768.0">267 → 232 MB</text>
+<path class="after" d="M560.0,757.0 H542.8 Q538.8,757.0 538.8,761.0 V767.0 Q538.8,771.0 542.8,771.0 H560.0 Z"><title>Peak memory: 267 → 232 MB (−13%)</title></path>
+<text class="num" x="532.8" y="768.5" text-anchor="end">−13%</text>
+<text class="lbl" x="16" y="796.5">Zoom frame P95</text><text class="small t2" x="190" y="796.0">29.5 → 122 ms</text>
+<path class="worse" d="M560.0,785.0 H716.0 Q720.0,785.0 720.0,789.0 V795.0 Q720.0,799.0 716.0,799.0 H560.0 Z"><title>Zoom frame P95: 29.5 → 122 ms (+314%)</title></path>
+<text class="num" x="726.0" y="796.5">+314% ▸</text>
+<text class="small t2" x="16" y="836">i5-12600KF, 180 Hz, median of 3 runs per build and scenario. ▸ = beyond the axis. CPU is % of one core.</text></svg>
