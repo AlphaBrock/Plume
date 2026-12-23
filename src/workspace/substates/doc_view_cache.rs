@@ -16,6 +16,9 @@ use crate::workspace::types::{DocBlockIndex, MeasureCache};
 /// 按 `(标签页, 文档版本)` 缓存的文档派生数据
 pub(in crate::workspace) type DocCache<T> = RefCell<Option<((u64, u64), T)>>;
 
+/// 每块的 `(词数, 字符数)`，键是不含块 ID 的内容指纹，内容变了自然对不上，不会过期
+pub(in crate::workspace) type BlockCounts = HashMap<u128, (usize, usize)>;
+
 #[derive(Default)]
 pub(in crate::workspace) struct DocViewCache {
     /// 上一帧各叶子的排版几何（命中测试、光标定位、浮层锚点用）
@@ -24,8 +27,8 @@ pub(in crate::workspace) struct DocViewCache {
     pub(in crate::workspace) measured: Rc<RefCell<MeasureCache>>,
     /// 上一帧各块顶部在滚动内容里的位置（最后一项是文档末尾），给跳转和大纲跟随用
     pub(in crate::workspace) block_tops: RefCell<Vec<f32>>,
-    /// 字数统计按块 128 位内容指纹缓存
-    pub(in crate::workspace) stats_cache: RefCell<HashMap<u128, (usize, usize)>>,
+    /// 字数统计按块缓存；切标签时随标签另存，切回来不用把整篇重新数一遍
+    pub(in crate::workspace) stats_cache: RefCell<BlockCounts>,
     pub(in crate::workspace) stats: DocCache<DocStats>,
     pub(in crate::workspace) outline: DocCache<Arc<Vec<OutlineItem>>>,
     pub(in crate::workspace) display_numbers: DocCache<Arc<HashMap<usize, u32>>>,

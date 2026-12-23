@@ -18,7 +18,7 @@ mod source_mode;
 mod zoom;
 
 pub(in crate::workspace) use agent::AgentUiState;
-pub(in crate::workspace) use doc_view_cache::{DocViewCache, memo};
+pub(in crate::workspace) use doc_view_cache::{BlockCounts, DocViewCache, memo};
 pub(in crate::workspace) use find::FindState;
 pub(in crate::workspace) use footnote_hover::FootnoteHoverState;
 pub(in crate::workspace) use global_search::{GlobalSearchRow, GlobalSearchState, PendingSearchJump, SearchPreview, SearchQuery};

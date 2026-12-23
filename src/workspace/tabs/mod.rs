@@ -28,6 +28,7 @@ use crate::storage::{self, RecoveryData, sidebar};
 use crate::ui::i18n::Locale;
 use crate::ui::motion;
 use crate::workspace::{MarkdownWorkspace, recovered_doc};
+use crate::workspace::substates::BlockCounts;
 use crate::workspace::types::{EditorViewMode, MeasureCache};
 
 pub(in crate::workspace) use closing::PendingClose;
@@ -72,6 +73,8 @@ pub(in crate::workspace) struct DocTab {
     scroll: Point<Pixels>,
     collapsed_code_blocks: HashSet<u64>,
     measured: MeasureCache,
+    /// 每块数过的字数，切回来时接着用；休眠时和文档一起释放
+    block_counts: BlockCounts,
     pub(in crate::workspace) recovery_hash: Option<u64>,
     /// 恢复数据写到了文档的哪个版本，没变就不用再序列化一遍
     pub(in crate::workspace) recovery_rev: Option<u64>,
@@ -99,6 +102,7 @@ impl DocTab {
             scroll: Point::default(),
             collapsed_code_blocks: HashSet::new(),
             measured: MeasureCache::default(),
+            block_counts: BlockCounts::default(),
             recovery_hash: None,
             recovery_rev: None,
             last_active_seq: next_tab_access_seq(),
@@ -126,6 +130,7 @@ impl DocTab {
             scroll: Point::default(),
             collapsed_code_blocks: HashSet::new(),
             measured: MeasureCache::default(),
+            block_counts: BlockCounts::default(),
             recovery_hash: None,
             recovery_rev: None,
             last_active_seq: 0,
@@ -241,6 +246,7 @@ fn hibernate_tabs(
         tab.doc = stub;
         tab.pending_path = Some(path);
         tab.measured = MeasureCache::default();
+        tab.block_counts = BlockCounts::default();
     }
     evict_count
 }
@@ -381,6 +387,7 @@ impl MarkdownWorkspace {
         // 切入后台的标签立即可释放行内解析树（切回时仅对可见块按需重建，约 20µs/段），显著压低后台常驻内存
         doc.release_inline_views(|_| false);
         let measured = std::mem::take(&mut *self.view_cache.measured.borrow_mut());
+        let block_counts = std::mem::take(&mut *self.view_cache.stats_cache.borrow_mut());
         let tab = &mut self.tabs[ix];
         tab.doc = doc;
         tab.cursor_leaf = self.cursor_leaf;
@@ -390,6 +397,7 @@ impl MarkdownWorkspace {
         tab.scroll = self.scroll_handle.offset();
         tab.collapsed_code_blocks = std::mem::take(&mut self.collapsed_code_blocks);
         tab.measured = measured;
+        tab.block_counts = block_counts;
         tab.recovery_hash = self.last_recovery_hash;
         tab.recovery_rev = None;
         tab.disk_stamp = self.active_disk_stamp;
@@ -503,6 +511,7 @@ impl MarkdownWorkspace {
             (doc, tab.disk_stamp, None)
         };
         let measured = std::mem::take(&mut tab.measured);
+        let block_counts = std::mem::take(&mut tab.block_counts);
         let collapsed = std::mem::take(&mut tab.collapsed_code_blocks);
         let (cursor_leaf, anchor_leaf, cursor_anchor, cursor_head, scroll, recovery_hash) = (
             tab.cursor_leaf,
@@ -524,6 +533,7 @@ impl MarkdownWorkspace {
         self.last_recovery_hash = recovery_hash;
         self.active_disk_stamp = disk_stamp;
         self.reset_doc_view_state();
+        *self.view_cache.stats_cache.borrow_mut() = block_counts;
         self.clamp_cursor_after_doc_change();
         self.scroll_handle.set_offset(scroll);
         if self.hibernate_idle_background_tabs() > 0 {
