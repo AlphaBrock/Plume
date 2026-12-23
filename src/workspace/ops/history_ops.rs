@@ -47,7 +47,6 @@ pub(in crate::workspace) fn diff_rows(old: &str, new: &str) -> Vec<DiffRow> {
     let mut removed = |anchor: GhostAnchor| ghosts.remove(&anchor).unwrap_or_default();
     let edits: HashMap<u64, _> = diff.blocks.iter().map(|d| (d.block, d)).collect();
     let kept: HashSet<usize> = pairs.iter().map(|&(_, n)| n).collect();
-    let mut changed_old = changed_markdown(&old, &old_norm, &pairs);
     // 先全部展开，再把离改动远的没变的块折起来
     let mut rows = Vec::new();
     for (ix, block) in new.doc.blocks.iter().enumerate() {
@@ -55,15 +54,11 @@ pub(in crate::workspace) fn diff_rows(old: &str, new: &str) -> Vec<DiffRow> {
         let text = || block_text(&new.doc, ix, Some(new.block_markdown(&new_norm, ix)));
         rows.push(if let Some(d) = edits.get(&block.id()) {
             if d.old_text == d.new_text {
-                // 只有格式变了，文字一样：显示 Markdown 原文才看得出差别
-                match changed_old.remove(&d.old_text) {
-                    Some(before) => {
-                        let after = new.block_markdown(&new_norm, ix).trim_end().to_string();
-                        let words = word_diff::diff_words_within(&before, &after, &mut word_diff::LCS_CELLS.clone());
-                        DiffRow::Changed { old: before, deleted: words.deleted, new: after, inserted: words.inserted }
-                    }
-                    None => DiffRow::Added(clip(&text())),
-                }
+                // 只有格式或图片地址变了，文字一样：显示 Markdown 原文才看得出差别
+                let before = old.block_markdown(&old_norm, d.old_index).trim_end().to_string();
+                let after = new.block_markdown(&new_norm, ix).trim_end().to_string();
+                let words = word_diff::diff_words_within(&before, &after, &mut word_diff::LCS_CELLS.clone());
+                DiffRow::Changed { old: before, deleted: words.deleted, new: after, inserted: words.inserted }
             } else {
                 DiffRow::Changed {
                     old: d.old_text.clone(),
@@ -80,18 +75,6 @@ pub(in crate::workspace) fn diff_rows(old: &str, new: &str) -> Vec<DiffRow> {
         rows.extend(removed(GhostAnchor::After(block.id())));
     }
     fold_unchanged(rows)
-}
-
-/// 改过的旧块：显示文字 → Markdown 原文
-fn changed_markdown(old: &Layout<'_>, norm: &str, pairs: &[(usize, usize)]) -> HashMap<String, String> {
-    let kept: HashSet<usize> = pairs.iter().map(|&(o, _)| o).collect();
-    let changed = (0..old.doc.blocks.len()).filter(|i| !kept.contains(i));
-    changed
-        .map(|i| {
-            let markdown = old.block_markdown(norm, i);
-            (block_text(&old.doc, i, Some(markdown)), markdown.trim_end().to_string())
-        })
-        .collect()
 }
 
 fn fold_unchanged(rows: Vec<DiffRow>) -> Vec<DiffRow> {
@@ -275,6 +258,12 @@ mod tests {
         // 只加粗：文字一样，也要看得出改了什么
         let rows = diff_rows("some words here\n", "some **words** here\n");
         assert!(matches!(&rows[..], [DiffRow::Changed { old, new, .. }] if old == "some words here" && new == "some **words** here"), "{rows:?}");
+        // 几张图都换了地址、几段一样的字都改了格式：各配各的
+        let rows = diff_rows("![](a.png)\n\n![](b.png)\n", "![](https://x/1.png)\n\n![](https://x/2.png)\n");
+        assert!(matches!(&rows[..], [DiffRow::Changed { old: a, new: x, .. }, DiffRow::Changed { old: b, new: y, .. }]
+            if a == "![](a.png)" && x == "![](https://x/1.png)" && b == "![](b.png)" && y == "![](https://x/2.png)"), "{rows:?}");
+        let rows = diff_rows("*same*\n\n~~same~~\n", "**same**\n\n`same`\n");
+        assert!(matches!(&rows[..], [DiffRow::Changed { old: a, .. }, DiffRow::Changed { old: b, .. }] if a == "*same*" && b == "~~same~~"), "{rows:?}");
         let rows = diff_rows("", "new text\n");
         assert!(!rows.is_empty());
         let rows = diff_rows("old text\n", "");

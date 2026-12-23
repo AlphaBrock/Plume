@@ -119,6 +119,7 @@ pub(in crate::workspace) fn change_diff(old: &Layout<'_>, old_norm: &str, new: &
                         block: new.blocks[ni].id(),
                         new_text,
                         inserted: d.inserted,
+                        old_index: oi,
                         old_text: old_text.clone(),
                         deleted: d.deleted,
                     });
@@ -135,7 +136,6 @@ pub(in crate::workspace) fn change_diff(old: &Layout<'_>, old_norm: &str, new: &
                     } else if let Some(first) = new.blocks.first() {
                         GhostAnchor::Before(first.id())
                     } else {
-                        let _ = oi;
                         continue;
                     };
                     out.ghosts.push(GhostBlock { anchor, text: old_text.clone() });

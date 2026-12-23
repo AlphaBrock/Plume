@@ -99,6 +99,8 @@ pub(in crate::workspace) struct BlockDiff {
     /// 改后这块显示的文字：和当前文字不一样了（用户又改过）就不再高亮
     pub(in crate::workspace) new_text: String,
     pub(in crate::workspace) inserted: Vec<std::ops::Range<usize>>,
+    /// 改前是旧文档里的第几块
+    pub(in crate::workspace) old_index: usize,
     /// 改前这块的文字和其中删去的部分；没有删去的字就不显示旧版本
     pub(in crate::workspace) old_text: String,
     pub(in crate::workspace) deleted: Vec<std::ops::Range<usize>>,
