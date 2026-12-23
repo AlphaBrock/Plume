@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="root" viewBox="0 0 820 512" width="820" height="512" role="img" aria-label="动画跑满刷新率前后（180 Hz 屏）">
+<style>
+  .root { --surface:#ffffff; --text:#191919; --text2:#666666; --rule:#d9d9d9; --before:#f47230; --after:#257de0; --worse:#ec4647; --same:#a3a3a3; }
+  @media (prefers-color-scheme: dark) {
+    .root { --surface:#191919; --text:#efefef; --text2:#9c9c9c; --rule:#383838; --before:#e76624; --after:#338ced; --worse:#eb6263; --same:#707070; }
+  }
+  text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: var(--text); }
+  .t2 { fill: var(--text2); } .title { font-size: 17px; font-weight: 600; } .sub { font-size: 12px; } .lbl { font-size: 13px; } .small { font-size: 11px; }
+  .num { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; } .ptitle { font-size: 13px; font-weight: 600; }
+  .before { fill: var(--before); } .after { fill: var(--after); } .worse { fill: var(--worse); } .same { fill: var(--same); }
+  .rule { stroke: var(--rule); stroke-width: 1; } .bg { fill: var(--surface); } .line { fill: none; stroke: var(--after); stroke-width: 2; stroke-linejoin: round; }
+  .dot { fill: var(--after); stroke: var(--surface); stroke-width: 2; }
+</style>
+<rect class="bg" width="820" height="512" rx="8"/>
+<text class="title" x="16" y="30">动画跑满刷新率前后（180 Hz 屏）</text>
+<text class="sub t2" x="16" y="52">上：帧率，越高越好。下：白板每帧耗时 P95，低于虚线才跟得上 180 Hz。</text>
+<rect class="before" x="16" y="66" width="12" height="12" rx="3"/><text class="sub" x="34" y="76.5">改动前</text>
+<rect class="after" x="106" y="66" width="12" height="12" rx="3"/><text class="sub" x="124" y="76.5">改动后</text>
+<text class="ptitle" x="16" y="110">帧率（帧/秒）</text>
+<line class="rule" stroke-dasharray="4 3" style="stroke:var(--text2)" x1="710.0" x2="710.0" y1="118" y2="220"/><text class="small t2" x="710.0" y="113" text-anchor="middle">180</text>
+<text class="lbl" x="16" y="140">激光笔轨迹淡出</text><path class="before" d="M250.0,124.0 H333.7 Q337.7,124.0 337.7,128.0 V131.0 Q337.7,135.0 333.7,135.0 H250.0 Z"><title>激光笔轨迹淡出: 34.3</title></path><path class="after" d="M250.0,137.0 H702.7 Q706.7,137.0 706.7,141.0 V144.0 Q706.7,148.0 702.7,148.0 H250.0 Z"><title>激光笔轨迹淡出: 179</title></path>
+<text class="num t2" x="343.7" y="133.5">34.3</text><text class="num" x="716.0" y="147">179</text>
+<text class="lbl" x="16" y="174">拖动段落时自动滚动 *</text><path class="before" d="M250.0,158.0 H333.4 Q337.4,158.0 337.4,162.0 V165.0 Q337.4,169.0 333.4,169.0 H250.0 Z"><title>拖动段落时自动滚动 *: 34.2</title></path><path class="after" d="M250.0,171.0 H704.7 Q708.7,171.0 708.7,175.0 V178.0 Q708.7,182.0 704.7,182.0 H250.0 Z"><title>拖动段落时自动滚动 *: 180</title></path>
+<text class="num t2" x="343.4" y="167.5">34.2</text><text class="num" x="716.0" y="181">180</text>
+<text class="lbl" x="16" y="208">标签切换，窗口没有焦点 *</text><path class="before" d="M250.0,192.0 H322.7 Q326.7,192.0 326.7,196.0 V199.0 Q326.7,203.0 322.7,203.0 H250.0 Z"><title>标签切换，窗口没有焦点 *: 30.0</title></path><path class="after" d="M250.0,205.0 H696.8 Q700.8,205.0 700.8,209.0 V212.0 Q700.8,216.0 696.8,216.0 H250.0 Z"><title>标签切换，窗口没有焦点 *: 176</title></path>
+<text class="num t2" x="332.7" y="201.5">30.0</text><text class="num" x="716.0" y="215">176</text>
+<text class="ptitle" x="16" y="256">每帧耗时 P95（ms）</text>
+<line class="rule" stroke-dasharray="4 3" style="stroke:var(--text2)" x1="292.9" x2="292.9" y1="264" y2="468"/><text class="small t2" x="292.9" y="259" text-anchor="middle">5.6 ms</text>
+<text class="lbl" x="16" y="286">5,000 个元素 · 缩放</text><path class="before" d="M250.0,270.0 H706.0 Q710.0,270.0 710.0,274.0 V277.0 Q710.0,281.0 706.0,281.0 H250.0 Z"><title>5,000 个元素 · 缩放: 59.6 ms</title></path><path class="after" d="M250.0,283.0 H277.3 Q281.3,283.0 281.3,287.0 V290.0 Q281.3,294.0 277.3,294.0 H250.0 Z"><title>5,000 个元素 · 缩放: 4.0 ms</title></path>
+<text class="num t2" x="716.0" y="279.5">59.6</text><text class="num" x="298.9" y="293">4.0</text>
+<text class="lbl" x="16" y="320">5,000 个元素 · 平移</text><path class="before" d="M250.0,304.0 H587.9 Q591.9,304.0 591.9,308.0 V311.0 Q591.9,315.0 587.9,315.0 H250.0 Z"><title>5,000 个元素 · 平移: 44.3 ms</title></path><path class="after" d="M250.0,317.0 H281.6 Q285.6,317.0 285.6,321.0 V324.0 Q285.6,328.0 281.6,328.0 H250.0 Z"><title>5,000 个元素 · 平移: 4.6 ms</title></path>
+<text class="num t2" x="597.9" y="313.5">44.3</text><text class="num" x="298.9" y="327">4.6</text>
+<text class="lbl" x="16" y="354">1,000 个元素 · 缩放</text><path class="before" d="M250.0,338.0 H456.9 Q460.9,338.0 460.9,342.0 V345.0 Q460.9,349.0 456.9,349.0 H250.0 Z"><title>1,000 个元素 · 缩放: 27.3 ms</title></path><path class="after" d="M250.0,351.0 H273.0 Q277.0,351.0 277.0,355.0 V358.0 Q277.0,362.0 273.0,362.0 H250.0 Z"><title>1,000 个元素 · 缩放: 3.5 ms</title></path>
+<text class="num t2" x="466.9" y="347.5">27.3</text><text class="num" x="298.9" y="361">3.5</text>
+<text class="lbl" x="16" y="388">1,000 个元素 · 平移</text><path class="before" d="M250.0,372.0 H374.2 Q378.2,372.0 378.2,376.0 V379.0 Q378.2,383.0 374.2,383.0 H250.0 Z"><title>1,000 个元素 · 平移: 16.6 ms</title></path><path class="after" d="M250.0,385.0 H285.2 Q289.2,385.0 289.2,389.0 V392.0 Q289.2,396.0 285.2,396.0 H250.0 Z"><title>1,000 个元素 · 平移: 5.1 ms</title></path>
+<text class="num t2" x="384.2" y="381.5">16.6</text><text class="num" x="298.9" y="395">5.1</text>
+<text class="lbl" x="16" y="422">20 张照片 · 缩放</text><path class="before" d="M250.0,406.0 H413.9 Q417.9,406.0 417.9,410.0 V413.0 Q417.9,417.0 413.9,417.0 H250.0 Z"><title>20 张照片 · 缩放: 21.7 ms</title></path><path class="after" d="M250.0,419.0 H269.4 Q273.4,419.0 273.4,423.0 V426.0 Q273.4,430.0 269.4,430.0 H250.0 Z"><title>20 张照片 · 缩放: 3.0 ms</title></path>
+<text class="num t2" x="423.9" y="415.5">21.7</text><text class="num" x="298.9" y="429">3.0</text>
+<text class="lbl" x="16" y="456">20 张照片 · 平移</text><path class="before" d="M250.0,440.0 H321.8 Q325.8,440.0 325.8,444.0 V447.0 Q325.8,451.0 321.8,451.0 H250.0 Z"><title>20 张照片 · 平移: 9.8 ms</title></path><path class="after" d="M250.0,453.0 H266.8 Q270.8,453.0 270.8,457.0 V460.0 Q270.8,464.0 266.8,464.0 H250.0 Z"><title>20 张照片 · 平移: 2.7 ms</title></path>
+<text class="num t2" x="331.8" y="449.5">9.8</text><text class="num" x="298.9" y="463">2.7</text>
+<text class="small t2" x="16" y="498">i5-12600KF，RTX 4070 SUPER。3 轮中位数；带 * 的为单轮验证。</text></svg>

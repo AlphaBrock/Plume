@@ -422,7 +422,7 @@ This part fixes issues 1–3 from Part 4: frames drawn at close to the refresh r
    - **Before:** after every vertical blank, the VSync thread called `RedrawWindow` on every window, whether or not there was anything to draw.
    - **Now:** a frame goes out only when a window is dirty, an animation requests one, or a touchpad gesture is in progress. With no demand, the VSync thread sleeps and wakes every 100 ms to check whether windows are presentable (minimized, occluded). This implements the `frame_waker` / `schedule_frame` hooks that GPUI core already had but the Windows backend did not.
    - **Immediate first frame:** a request more than 20 ms after the previous frame (usually a key press or click) is drawn at once instead of waiting for the vertical blank. Continuous animation frames follow the vertical blank.
-   - **Animation frame cap:** at least 7.5 ms between two frames of the same window (about 133 fps at most; 90 fps in practice on a 180 Hz display). *Changed on 2026-12-23 to 4.5 ms, so animations never drop below 120 fps on faster displays: 144–200 Hz displays run at their full rate, 240 Hz at 120 fps.*
+   - **Animation frame cap:** at least 7.5 ms between two frames of the same window (about 133 fps at most; 90 fps in practice on a 180 Hz display). *Since 2026-12-23 there is no fixed interval: animations run at the full refresh rate of the display the window is on, up to about 240 fps. See [Animations at the full refresh rate](#animations-at-the-full-refresh-rate).*
    - **Precise waits:** when `DwmFlush` returns early, the fallback wait now uses a high-resolution waitable timer instead of `Sleep`, which the 15.6 ms Windows timer granularity could stretch.
 2. **Caret snaps on typing (`src/ui/wysiwyg.rs` and others):** after typing, IME input, delete or paste, the caret jumps straight to its new position instead of gliding. Each key now draws 1 frame instead of about 20. Arrow keys and clicks still glide.
 
@@ -747,6 +747,51 @@ The first three problems are fixed. Below, unmodified v0.7.0 and the fixed build
    - **About the remaining CPU:** the tab animation went from 90 to 180 frames/s in v0.7.0, a cost that small and large files share. Without it (10 × 1 MB minus 20 × 10 KB), the extra CPU per switch caused by file size is 1 ms in the 12-15 build, 69 ms in `d76e5df`, 54 ms in v0.7.0 and **15 ms** after the fix.
 
 **No new cost elsewhere:** a 1 MB document after 15 s at rest uses 110.0 → 109.9 MB, a 5 MB document 151.2 → 151.0 MB. Temporary memory from opening a 1 MB document is released about 1 s later than before.
+
+### Animations at the full refresh rate
+
+All animations now follow the refresh rate of the display the window is on, up to a limit. Below, the fixed build from the previous section (`7d1af41`) and the changed build were measured side by side (3 alternating runs). Per-run data: [`benchmark-results-2026-12-23-frame-rate-desktop.json`](benchmark-results-2026-12-23-frame-rate-desktop.json). Three small changes came after these runs (text in the overview, zooming while editing text, the covered-window check); a single run on the 5,000-element board afterwards gave the same results.
+
+![Animations before and after running at the full refresh rate](images/benchmark-2026-12-23-frame-rate.en.svg)
+
+**Frame rate rules**
+
+| Display | Animation frame rate |
+| :--- | :--- |
+| 60 / 120 / 144 / 165 / 180 / 240 Hz | Same as the refresh rate |
+| Above about 264 Hz, such as 280 / 360 / 480 / 500 Hz | One frame every two refreshes: 140 / 180 / 240 / 250 |
+| Window visible but not focused | Same as above (used to be fixed at 30) |
+| Window not focused and fully covered by another opaque window | 30 (windows that may be see-through, such as browsers, do not count, so Plume keeps its full rate behind them) |
+| Battery saver / overheating device | GPUI's own limits of 30 / 60, left in place |
+
+**What changed**
+
+1. **Pacing per display:** each window follows the display it is on, and the rate is read again after displays are plugged in, switched or reconfigured. It used to be read once at startup, and a 240 Hz display got only 120 fps.
+2. **Timer animations now run per frame:** the fading laser trail (whiteboard and presentation) and the auto-scroll while dragging blocks and tables were driven by timers at about 35 fps. They now draw on every refresh and compute positions from elapsed time, so their speed is the same as before on any display. The presentation laser went from 101 to 171 fps in a single run.
+3. **Panning and zooming a board no longer waits for a redraw:** the GPU moves and stretches the picture at hand while a background thread draws the new one. With 5,000 elements, frame time P95 goes from 59.6 to **4.0 ms** when zooming and from 44.3 to **4.6 ms** when panning, and zoom latency P95 from 65 to **9 ms**.
+   - **While moving:** newly exposed edges first show a low-resolution overview (with pale bars for text) and turn sharp once drawn. From the last input to a fully sharp picture, zooming takes about 0.2–0.3 s, much as before; panning takes 20–120 ms, 10–35 ms longer than before.
+   - **At rest:** screenshots are identical to the previous build, pixel for pixel.
+   - **Zooming while editing text:** handled the same way; with 5,000 elements, frame time P95 goes from 19.7 to 5.6 ms (single run).
+
+**What it costs**
+
+| Item | Before | After |
+| :--- | ---: | ---: |
+| CPU (one core) during the second in which the laser trail fades | 15–23% | 47–54% |
+| CPU (one core) during auto-scroll while dragging a block | 15% | 41% |
+| CPU (one core) while zooming a board: 1,000 / 5,000 elements | 32 / 52% | 40 / 49% |
+| Board with 5,000 elements, memory after opening | 110 MB | 114 MB |
+| Board with 5,000 elements, peak memory while editing | 257 MB | 267 MB |
+| Board with 20 photos, peak memory while editing | 225 MB | 198 MB |
+
+Nothing is drawn at rest, as before. Startup time, document memory and typing latency are within noise: typing latency P95 on the 1 MB document was 10.8 → 17.8 ms in these 3 runs with a wide spread, and 17.5 → 17.4 ms in a separate 5-run repeat. Opening and closing a board 30 times shows no steady growth in memory, handles or GDI objects.
+
+**Not covered**
+
+- **Only one 180 Hz display was measured.** Other refresh rates and several displays with different rates are covered by unit tests only. Laptops with Windows Dynamic Refresh Rate were not tested.
+- **Auto-scroll while drag-selecting text in input fields and source mode** still runs at about 60 fps. It is driven by a 16 ms timer inside the dependency `gpui-base`.
+- **Scrolling or zooming while dragging a board element** still redraws on the UI thread, so frames are slower on boards with many elements.
+- **Auto-scroll while dragging table rows or columns** shares its code with block dragging and has unit tests, but was not measured in the app.
 
 ### In-process micro-benchmarks (2026-12-23, `i5-12600KF`, current build)
 
