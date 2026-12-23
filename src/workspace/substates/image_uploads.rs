@@ -160,6 +160,11 @@ impl ImageUploads {
         Some((next.id, next.path.clone()))
     }
 
+    /// 还在排队的
+    pub fn queued(&self) -> Vec<u64> {
+        self.items.iter().filter(|u| u.phase == UploadPhase::Queued).map(|u| u.id).collect()
+    }
+
     pub fn remove(&mut self, id: u64) -> Option<ImageUpload> {
         let at = self.items.iter().position(|u| u.id == id)?;
         Some(self.items.remove(at))

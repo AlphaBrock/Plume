@@ -209,6 +209,10 @@ impl MarkdownWorkspace {
                     None
                 }
                 Err(error) => {
+                    // PicGo 没起来，排在后面的也传不了：一起报失败，不让每张都再等一遍
+                    if error.kind == UploadErrorKind::NotRunning {
+                        self.fail_queued(&error, window, cx);
+                    }
                     self.fail_upload(id, error, window, cx);
                     Some(false)
                 }
@@ -254,6 +258,16 @@ impl MarkdownWorkspace {
             });
         })
         .detach();
+    }
+
+    fn fail_queued(&mut self, error: &UploadError, window: &mut Window, cx: &mut Context<Self>) {
+        for id in self.image_uploads.queued() {
+            let origin = self.image_uploads.get(id).map(|u| u.origin);
+            self.fail_upload(id, error.clone(), window, cx);
+            if let Some(UploadOrigin::Batch(batch)) = origin {
+                self.image_uploads.count_in_batch(batch, false);
+            }
+        }
     }
 
     fn fail_upload(&mut self, id: u64, error: UploadError, window: &mut Window, cx: &mut Context<Self>) {

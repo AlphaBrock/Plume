@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -309,6 +309,22 @@ const START_PATIENCE: Duration = Duration::from_secs(20);
 /// 这段时间里不重复启动：PicGo 已经在运行时，再启动一次会把它的设置窗口弹到最前
 const START_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// 上次由 Plume 启动的 PicGo
+struct Launch {
+    at: Instant,
+    process: Child,
+    /// 启动后服务起来过
+    served: bool,
+}
+
+impl Launch {
+    /// 服务起来过、进程又没了：是用户关掉的，可以再启动。没起来过就退出的不算，
+    /// 那多半是 PicGo 早就在运行，新启动的这个把窗口交给它就走了
+    fn closed_by_user(&mut self) -> bool {
+        self.served && self.process.try_wait().is_ok_and(|status| status.is_some())
+    }
+}
+
 /// 桌面版程序对应的配置目录名；命令行版（npm 装的是 `picgo.cmd`）返回 `None`
 fn desktop_app(exe: &Path) -> Option<&'static str> {
     let name = exe.file_name()?.to_str()?.to_ascii_lowercase();
@@ -318,7 +334,7 @@ fn desktop_app(exe: &Path) -> Option<&'static str> {
 
 /// 启动后就不管了：Plume 退出时它继续运行。
 /// 不带 `upload` 参数，否则它启动时会自己传一遍，之后走服务又传一遍
-fn start_detached(exe: &Path) -> std::io::Result<()> {
+fn start_detached(exe: &Path) -> std::io::Result<Child> {
     use std::process::Stdio;
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -330,14 +346,14 @@ fn start_detached(exe: &Path) -> std::io::Result<()> {
         use std::os::windows::process::CommandExt as _;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.spawn().map(drop)
+    cmd.spawn()
 }
 
-/// 服务没起来就启动 `exe`，等到连得上为止。`last_start` 是上次启动的时刻
+/// 服务没起来就启动 `exe`，等到连得上为止，最多等 `patience`
 fn ensure_server(
     exe: &Path,
     addr: SocketAddr,
-    last_start: &mut Option<Instant>,
+    last: &mut Option<Launch>,
     patience: Duration,
 ) -> Result<(), UploadError> {
     let ready = || TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok();
@@ -345,18 +361,19 @@ fn ensure_server(
     if ready() {
         return Ok(());
     }
-    let started = match *last_start {
-        Some(at) if at.elapsed() < START_COOLDOWN => at,
-        _ => {
-            start_detached(exe).map_err(|e| {
-                UploadError::new(UploadErrorKind::NotRunning, format!("Failed to start PicGo ({}): {e}", exe.display()))
-            })?;
-            *last_start.insert(Instant::now())
-        }
-    };
-    while started.elapsed() < patience {
+    if last.as_mut().is_none_or(|launch| launch.at.elapsed() >= START_COOLDOWN || launch.closed_by_user()) {
+        let process = start_detached(exe).map_err(|e| {
+            UploadError::new(UploadErrorKind::NotRunning, format!("Failed to start PicGo ({}): {e}", exe.display()))
+        })?;
+        *last = Some(Launch { at: Instant::now(), process, served: false });
+    }
+    let waiting = Instant::now();
+    while waiting.elapsed() < patience {
         std::thread::sleep(Duration::from_millis(250));
         if ready() {
+            if let Some(launch) = last {
+                launch.served = true;
+            }
             return Ok(());
         }
     }
@@ -511,10 +528,10 @@ pub fn upload_images(picgo_path: &str, image_paths: &[PathBuf]) -> Result<Vec<St
         return Err(UploadError::new(UploadErrorKind::ServerOff, "PicGo Server is turned off in PicGo settings"));
     }
     // 锁一直拿到服务就绪：同时有几处要传时只启动一次
-    static LAST_START: Mutex<Option<Instant>> = Mutex::new(None);
+    static LAST: Mutex<Option<Launch>> = Mutex::new(None);
     {
-        let mut last_start = LAST_START.lock().unwrap_or_else(PoisonError::into_inner);
-        ensure_server(&exe, server_addr(), &mut last_start, START_PATIENCE)?;
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        ensure_server(&exe, server_addr(), &mut last, START_PATIENCE)?;
     }
     // 第一次运行时端口写在它刚生成的配置里，重新读一次
     http_result(upload_via_http(server_addr(), image_paths))
@@ -811,21 +828,35 @@ mod tests {
         drop(listener);
 
         let err = ensure_server(gone, addr, &mut last, Duration::ZERO).unwrap_err();
-        assert_eq!((err.kind, last), (UploadErrorKind::NotRunning, None));
+        assert!(err.kind == UploadErrorKind::NotRunning && last.is_none());
 
         // 启动后过一会儿服务才起来
-        let late = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(600));
-            std::net::TcpListener::bind(addr).unwrap()
-        });
+        let serve_later = || {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                std::net::TcpListener::bind(addr).unwrap()
+            })
+        };
+        let late = serve_later();
         ensure_server(&harmless, addr, &mut last, Duration::from_secs(15)).unwrap();
-        let started = last.expect("记下启动的时刻");
         drop(late.join().unwrap());
+        let launch = last.as_mut().expect("记下这次启动");
+        assert!(launch.served);
+        launch.process.wait().unwrap();
 
-        // 刚启动过、服务却没起来：不再启动，也不再从头等一遍
+        // 服务起来过、程序又被关掉了：马上可以再启动
         let err = ensure_server(gone, addr, &mut last, Duration::ZERO).unwrap_err();
-        assert_eq!((err.kind, last), (UploadErrorKind::NotRunning, Some(started)));
+        assert!(err.detail.contains("Failed to start"), "{}", err.detail);
+
+        // 刚启动过、服务还没起来：不重复启动，但照样等它，哪怕离启动已经很久了
+        let launch = last.as_mut().unwrap();
+        launch.served = false;
+        launch.at = Instant::now().checked_sub(Duration::from_secs(30)).unwrap();
+        let err = ensure_server(gone, addr, &mut last, Duration::ZERO).unwrap_err();
         assert!(err.detail.contains("did not come up"), "{}", err.detail);
+        let late = serve_later();
+        ensure_server(gone, addr, &mut last, Duration::from_secs(15)).unwrap();
+        drop(late.join().unwrap());
     }
 
     #[test]
