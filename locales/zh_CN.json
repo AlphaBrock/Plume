@@ -30,6 +30,8 @@
   "more_editor_zoom": "页面缩放",
   "menu_find_replace": "查找和替换",
   "menu_command_palette": "命令面板",
+  "menu_stray_breaks": "清理多余的反斜杠",
+  "stray_breaks_removed": "已清理 {count} 处，按 Ctrl+Z 可撤销",
   "menu_format_bar": "格式工具栏",
   "menu_shortcuts": "快捷键",
   "menu_theme": "主题",

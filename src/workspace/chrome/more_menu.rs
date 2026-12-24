@@ -132,6 +132,7 @@ impl MarkdownWorkspace {
                         // 顶栏不在遮罩里：菜单打开时收起命令面板和全局搜索，不叠在一起
                         ws.dismiss_centered_overlays();
                         ws.more_menu_epoch = ws.more_menu_epoch.wrapping_add(1);
+                        ws.stray_breaks = if ws.show_home { 0 } else { ws.doc.stray_break_count() };
                     } else {
                         ws.more_submenu = None;
                         ws.last_more_submenu = None;
@@ -171,6 +172,7 @@ impl MarkdownWorkspace {
                     typewriter,
                     format_bar,
                     focus_mode,
+                    stray_breaks,
                 ) = weak_more
                     .read_with(cx, |ws, _| {
                         (
@@ -186,6 +188,7 @@ impl MarkdownWorkspace {
                             ws.prefs.typewriter_mode,
                             ws.prefs.format_bar_open,
                             ws.immersive_kind() == Some(ImmersiveKind::Focus),
+                            ws.stray_breaks,
                         )
                     })
                     .unwrap_or((
@@ -201,6 +204,7 @@ impl MarkdownWorkspace {
                         false,
                         false,
                         false,
+                        0,
                     ));
                 let active_sub = if in_home { None } else { active_sub };
                 let last_sub = if in_home { None } else { last_sub };
@@ -485,7 +489,18 @@ impl MarkdownWorkspace {
                                     this.open_command_palette(window, cx);
                                 });
                             }),
-                        );
+                        )
+                        // 放在这组最后：上面几行的位置固定，二级面板按固定高度对齐
+                        .when(stray_breaks > 0, |d| {
+                            let (w, pop) = (weak_more.clone(), pop_ent.clone());
+                            d.child(
+                                main_row("more-stray-breaks", "icons/eraser.svg", locale.text("menu_stray_breaks"), None)
+                                    .on_click(move |_, window, cx| {
+                                        pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                        let _ = w.update(cx, |this, cx| this.remove_stray_breaks(window, cx));
+                                    }),
+                            )
+                        });
                 } else {
                     let w_cmd = weak_more.clone();
                     let pop_cmd = pop_ent.clone();

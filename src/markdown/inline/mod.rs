@@ -139,6 +139,22 @@ impl Elem {
         self.kind == Kind::Link && self.url.as_deref().is_some_and(|u| u.starts_with("[["))
     }
 
+    /// 里面能不能放换行，放进去这个元素还成立。`src` 是所在的整段源码。
+    /// 双链、尖括号网址、`[标签]` 式链接、图片、脚注引用、表情、注释、`^上标^` 里都放不了
+    pub fn holds_break(&self, src: &str) -> bool {
+        match self.kind {
+            Kind::Image | Kind::FootnoteRef | Kind::Emoji | Kind::Comment => false,
+            Kind::Sup => !src[self.src.clone()].starts_with('^'),
+            Kind::Link => {
+                let raw = &src[self.src.clone()];
+                let html = raw.starts_with('<') && self.label.as_deref() == Some("a");
+                let label_only = raw.starts_with('[') && matches!(&src[self.inner.end..self.src.end], "]" | "][]");
+                html || !(self.is_wiki() || raw.starts_with('<') || label_only)
+            }
+            _ => true,
+        }
+    }
+
     /// 能在中间断开、两边各补符号。没有显示文本的双链断开就成了两个找不到的文件名，不能断
     fn splittable(&self) -> bool {
         self.kind.splittable() && !(self.is_wiki() && self.inner.start == self.src.start + 2)
@@ -453,9 +469,25 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
-pub use ops::{delete, link_dest, merge, slice, split, unwrap_kind, wrap_range};
+pub use ops::{code_text, delete, join_code, link_dest, merge, slice, split, split_code, unwrap_kind, wrap_range};
 pub(crate) use scan::find_patterns;
 use builder::Builder;
+
+/// `s` 末尾有没有落单的反斜杠；成对的是转义出来的文字
+pub(crate) fn ends_with_lone_backslash(s: &str) -> bool {
+    (s.len() - s.trim_end_matches('\\').len()) % 2 == 1
+}
+
+/// 段落末尾（后面至多有空白）的反斜杠换行的范围
+pub(crate) fn trailing_break(src: &str) -> Option<Range<usize>> {
+    let body = src.trim_end_matches([' ', '\t', '\n']);
+    (src[body.len()..].starts_with('\n') && ends_with_lone_backslash(body)).then(|| body.len() - 1..body.len() + 1)
+}
+
+/// `s` 是不是以换行开头：换行符、反斜杠换行或 `<br>`
+pub(crate) fn starts_with_break(s: &str) -> bool {
+    s.starts_with('\n') || s.starts_with("\\\n") || is_br(s)
+}
 
 /// 解析行内源码。`defs` 是文档里的链接定义和脚注定义原文，`reveal` 是光标的源码偏移。
 /// 软换行 `\n` 无论是否聚焦均按换行渲染（与 Typora 所见即所得排版一致），避免单击进入编辑时重排跳动。
@@ -495,10 +527,12 @@ fn build_selected(
         cursor: 0,
     };
     if !src.is_empty() {
+        // 段落末尾的反斜杠换行按规范不算硬换行，解析时在后面垫一个字，让它和段落中间的一样
+        let pad = if trailing_break(src).is_some() { "x" } else { "" };
         let text = if defs.is_empty() {
-            src.to_string()
+            format!("{src}{pad}")
         } else {
-            format!("{src}\n\n{defs}")
+            format!("{src}{pad}\n\n{defs}")
         };
         if let Ok(mut root) = to_mdast(&text, &inline_options()) {
             if src.contains("[[") {
@@ -521,7 +555,7 @@ fn build_selected(
             let plain = Style::default();
             for k in &kids {
                 let Some(r) = pos(k) else { continue };
-                if r.end > src.len() {
+                if r.end > src.len() + pad.len() {
                     break;
                 }
                 if let Node::Paragraph(p) = k {

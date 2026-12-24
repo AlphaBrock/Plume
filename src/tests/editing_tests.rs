@@ -541,6 +541,25 @@ fn alert_tags_stay_plain_text_in_code_and_tables() {
 }
 
 #[test]
+fn leaving_a_callout_drops_the_whole_hard_break() {
+    let leaf = LeafAddr::Block(0);
+    for body in ["正文", "第一行\\\n第二行", r"路径 C:\\", r"路径 C:\\\\", "**粗体**"] {
+        for reveal in [false, true] {
+            let src = format!("> [!TIP]\n> {}", body.replace('\n', "\n> "));
+            let mut doc = RichDoc::from_markdown(&src, None);
+            let before = doc.to_markdown();
+            let end = doc.leaf_rendered_text(leaf).len();
+            let (caret, _) = doc.type_in_leaf(leaf, end..end, "\r", false, false);
+            if reveal {
+                doc.sync_reveal(Some(leaf), caret, None, caret);
+            }
+            doc.remove_trailing_empty_line(leaf);
+            assert_eq!(doc.to_markdown(), before, "{body:?} {reveal}");
+        }
+    }
+}
+
+#[test]
 fn converting_a_callout_to_a_quote_keeps_it_a_quote() {
     let mut doc = RichDoc::from_markdown("> [!NOTE]\n> hi", None);
     doc.convert_to_blockquote(0);
@@ -1212,4 +1231,523 @@ fn copied_video_replaces_only_the_tag_that_was_inserted() {
     assert!(doc.undo().is_some());
     assert!(!doc.to_markdown().contains("C:/lib/"));
     let _ = at;
+}
+
+/// 会产生硬换行的几种位置：`(只有 body 的文档, 叶子)`
+fn break_places(body: &str) -> Vec<(String, LeafAddr)> {
+    let leaf = LeafAddr::Block(0);
+    vec![
+        (format!("> [!TIP]\n> {body}"), leaf),
+        (format!("> {body}"), leaf),
+        (format!("- {body}"), leaf),
+        (format!("1. {body}"), leaf),
+        (format!("- [ ] {body}"), leaf),
+        (body.to_string(), leaf),
+        (format!("# {body}"), leaf),
+        (format!("| h |\n| --- |\n| {body} |"), LeafAddr::TableCell { block: 0, row: Some(0), col: 0 }),
+    ]
+}
+
+/// 像界面那样放光标：先露出光标处的符号，再返回新的光标位置
+fn put_caret(doc: &mut RichDoc, leaf: LeafAddr, at: usize) -> usize {
+    doc.sync_reveal(Some(leaf), at, None, at).1
+}
+
+fn press_shift_enter(doc: &mut RichDoc, leaf: LeafAddr, at: usize) -> usize {
+    let at = put_caret(doc, leaf, at);
+    let (caret, _) = doc.type_in_leaf(leaf, at..at, "\r", false, false);
+    put_caret(doc, leaf, caret)
+}
+
+fn press_backspace(doc: &mut RichDoc, leaf: LeafAddr, at: usize) -> usize {
+    let at = put_caret(doc, leaf, at);
+    let prev = doc.leaf_rich_text(leaf).unwrap().prev_boundary(at);
+    let (caret, _) = doc.type_in_leaf(leaf, prev..at, "", false, false);
+    put_caret(doc, leaf, caret)
+}
+
+fn press_delete(doc: &mut RichDoc, leaf: LeafAddr, at: usize) -> usize {
+    let at = put_caret(doc, leaf, at);
+    let next = doc.leaf_rich_text(leaf).unwrap().next_boundary(at).unwrap();
+    let (caret, _) = doc.type_in_leaf(leaf, at..next, "", false, false);
+    put_caret(doc, leaf, caret)
+}
+
+fn select_and_delete(doc: &mut RichDoc, leaf: LeafAddr, range: std::ops::Range<usize>) {
+    doc.clear_reveal();
+    let (start, end) = doc.sync_reveal(Some(leaf), range.end, Some(leaf), range.start);
+    doc.replace_in_leaf(leaf, start..end, "");
+}
+
+#[test]
+fn deleting_a_hard_break_leaves_nothing_behind() {
+    for body in ["甲乙", "**甲**乙", r"甲\*乙", r"C:\\乙", "`甲`乙", "[甲](u)乙", "***甲***乙"] {
+        for (src, leaf) in break_places(body) {
+            let doc = RichDoc::from_markdown(&src, None);
+            let before = doc.to_markdown();
+            let shown = doc.leaf_rendered_text(leaf);
+            // 中间和末尾各换一次行
+            for at in [shown.len() - "乙".len(), shown.len()] {
+                let with_break = format!("{}\n{}", &shown[..at], &shown[at..]);
+                let fresh = || {
+                    let mut doc = RichDoc::from_markdown(&src, None);
+                    press_shift_enter(&mut doc, leaf, at);
+                    doc.clear_reveal();
+                    assert_eq!(doc.leaf_rendered_text(leaf), with_break, "{src:?} {at}");
+                    doc
+                };
+
+                let mut doc = fresh();
+                let caret = press_backspace(&mut doc, leaf, at + 1);
+                if body == "甲乙" {
+                    assert_eq!(caret, at);
+                }
+                assert_eq!(doc.to_markdown(), before, "backspace {src:?} {at}");
+
+                let mut doc = fresh();
+                // 光标贴着格式末尾时会露出结尾符号，挪到符号后面、换行前面再按
+                put_caret(&mut doc, leaf, at);
+                let end = doc.leaf_rendered_text(leaf).find('\n').unwrap();
+                press_delete(&mut doc, leaf, end);
+                assert_eq!(doc.to_markdown(), before, "delete {src:?} {at}");
+
+                // 选中后删除和剪切走同一个入口
+                let mut doc = fresh();
+                let with = doc.to_markdown();
+                select_and_delete(&mut doc, leaf, at..at + 1);
+                assert_eq!(doc.to_markdown(), before, "selection {src:?} {at}");
+
+                doc.undo();
+                assert_eq!(doc.to_markdown(), with, "undo {src:?} {at}");
+                doc.redo();
+                assert_eq!(doc.to_markdown(), before, "redo {src:?} {at}");
+                doc.undo();
+                doc.undo();
+                assert_eq!(doc.to_markdown(), before, "undo the break too {src:?} {at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn deleting_next_to_hidden_markers_keeps_the_formatting() {
+    let leaf = LeafAddr::Block(0);
+    // 光标在字后面退格；`**`、反引号、链接地址隐藏着，不能跟着没了
+    for (src, at, after) in [
+        ("**a**x", 2, "**a**"),
+        ("**a**xy", 2, "**a**y"),
+        ("`a`x", 2, "`a`"),
+        ("[a](u)x", 2, "[a](u)"),
+        ("**a** b", 2, "**a**b"),
+        ("**a**\\\nb", 2, "**a**b"),
+        ("**a *b* c**", 4, "**a *b*c**"),
+    ] {
+        let mut doc = RichDoc::from_markdown(src, None);
+        press_backspace(&mut doc, leaf, at);
+        assert_eq!(doc.to_markdown().trim_end(), after, "{src:?}");
+    }
+    let mut doc = RichDoc::from_markdown("xy**a**", None);
+    press_delete(&mut doc, leaf, 1);
+    assert_eq!(doc.to_markdown().trim_end(), "x**a**");
+    // 符号露着时照样按看到的源码删：删光里面的字，两边的符号留着接着打字
+    let mut doc = RichDoc::from_markdown("**a**x", None);
+    press_backspace(&mut doc, leaf, 1);
+    assert_eq!(doc.to_markdown().trim_end(), "****x");
+}
+
+#[test]
+fn a_hard_break_at_the_edge_of_formatting_goes_outside_it() {
+    let leaf = LeafAddr::Block(0);
+    // (源码, 没露出符号时的光标位置, 换行后的源码)
+    for (src, at, after) in [
+        ("**ab**c", 2, "**ab**\\\nc"),
+        ("*ab*c", 2, "*ab*\\\nc"),
+        ("~~ab~~c", 2, "~~ab~~\\\nc"),
+        ("==ab==c", 2, "==ab==\\\nc"),
+        ("`ab`c", 2, "`ab`\\\nc"),
+        ("[ab](u)c", 2, "[ab](u)\\\nc"),
+        ("<u>ab</u>c", 2, "<u>ab</u>\\\nc"),
+        ("***ab***c", 2, "***ab***\\\nc"),
+        ("**x*ab***c", 3, "**x*ab***\\\nc"),
+        ("x**ab**", 1, "x\\\n**ab**"),
+        // 在里面换行，两边都还是粗体
+        ("**ab**c", 1, "**a\\\nb**c"),
+        ("**x*ab*y**c", 3, "**x*ab*\\\ny**c"),
+    ] {
+        let mut doc = RichDoc::from_markdown(src, None);
+        let caret = press_shift_enter(&mut doc, leaf, at);
+        assert_eq!(doc.to_markdown().trim_end(), after, "{src:?}");
+        press_backspace(&mut doc, leaf, caret);
+        assert_eq!(doc.to_markdown().trim_end(), src, "{src:?}");
+    }
+    // 光标露出符号后停在开头符号里侧、结尾符号中间
+    for (src, at, after) in [("x**ab**", 3, "x\\\n**ab**"), ("**ab**c", 5, "**ab**\\\nc")] {
+        let mut doc = RichDoc::from_markdown(src, None);
+        put_caret(&mut doc, leaf, if src.starts_with('x') { 1 } else { 2 });
+        doc.type_in_leaf(leaf, at..at, "\r", false, false);
+        assert_eq!(doc.to_markdown().trim_end(), after, "{src:?}");
+    }
+    let cell = LeafAddr::TableCell { block: 0, row: Some(0), col: 0 };
+    let mut doc = RichDoc::from_markdown("| h |\n| --- |\n| `a`**b**c |\n", None);
+    press_shift_enter(&mut doc, cell, 1);
+    doc.clear_reveal();
+    press_shift_enter(&mut doc, cell, 3);
+    assert!(doc.to_markdown().contains("| `a`<br>**b**<br>c |"), "{}", doc.to_markdown());
+}
+
+#[test]
+fn a_hard_break_inside_code_splits_the_code() {
+    // (代码的写法, 光标在第几个字节, 拆开后的左半, 右半)
+    for (code, at, left, right) in [
+        ("`abcd`", 2, "`ab`", "`cd`"),
+        ("``a`bc``", 3, "``a`b``", "``c``"),
+        ("``a`bc``", 2, "`` a` ``", "``bc``"),
+        ("`` `ab` ``", 2, "`` `a ``", "`` b` ``"),
+        ("`` a`b ``", 2, "`` a` ``", "`` b ``"),
+        ("`a``b`", 2, "`` a` ``", "`` `b ``"),
+        ("` a b `", 2, "` a  `", "` b `"),
+        ("` ab`", 2, "` a`", "`b`"),
+        ("`中文`", 3, "`中`", "`文`"),
+        ("`C:\\d`", 3, "`C:\\`", "`d`"),
+        ("**`abcd`**", 2, "**`ab`", "`cd`**"),
+        ("[`abcd`](u)", 2, "[`ab`", "`cd`](u)"),
+        ("*x **`abcd`** y*", 4, "*x **`ab`", "`cd`** y*"),
+    ] {
+        for (src, leaf) in break_places(&format!("甲 {code} 乙")) {
+            let doc = RichDoc::from_markdown(&src, None);
+            let shown = doc.leaf_rendered_text(leaf);
+            let at = "甲 ".len() + at;
+            let line_break = if src.starts_with(['#', '|']) { "<br>" } else { "\\\n" };
+            let mut doc = RichDoc::from_markdown(&src, None);
+            let before = doc.to_markdown();
+            // 界面里点进代码：露出反引号后偏移会变
+            let caret = press_shift_enter(&mut doc, leaf, at);
+            let raw = doc.leaf_rich_text(leaf).unwrap().src().to_string();
+            assert_eq!(raw, format!("甲 {left}{line_break}{right} 乙"), "{src:?}");
+            let reread = RichDoc::from_markdown(&doc.to_markdown(), None);
+            assert_eq!(reread.leaf_rendered_text(leaf), format!("{}\n{}", &shown[..at], &shown[at..]), "{src:?}");
+            let with = doc.to_markdown();
+            press_backspace(&mut doc, leaf, caret);
+            let again = RichDoc::from_markdown(&doc.to_markdown(), None);
+            assert_eq!(again.leaf_rendered_text(leaf), shown, "{src:?} {:?}", doc.to_markdown());
+            if !code.contains("a``b") && !code.contains("` ab`") {
+                assert_eq!(doc.to_markdown(), before, "{src:?}");
+            }
+            doc.undo();
+            assert_eq!(doc.to_markdown(), with, "{src:?}");
+            doc.undo();
+            assert_eq!(doc.to_markdown(), before, "undo {src:?}");
+
+            // 选中换行后删除（符号没露出）
+            let mut doc = RichDoc::from_markdown(&with, None);
+            select_and_delete(&mut doc, leaf, at..at + 1);
+            let again = RichDoc::from_markdown(&doc.to_markdown(), None);
+            assert_eq!(again.leaf_rendered_text(leaf), shown, "selection {src:?} {:?}", doc.to_markdown());
+        }
+    }
+    // 拆开后再删：在前一段末尾按 Delete，选中跨过换行的一段
+    for (src, joined, across) in [
+        ("`ab`\\\n`cd`", "`abcd`", "`ad`"),
+        ("**`ab`\\\n`cd`**", "**`abcd`**", "**`ad`**"),
+        ("# `ab`<br>`cd`", "# `abcd`", "# `ad`"),
+    ] {
+        let leaf = LeafAddr::Block(0);
+        let mut doc = RichDoc::from_markdown(src, None);
+        put_caret(&mut doc, leaf, 2);
+        let at = doc.leaf_rendered_text(leaf).find('\n').unwrap();
+        press_delete(&mut doc, leaf, at);
+        assert_eq!(doc.to_markdown().trim_end(), joined, "{src:?}");
+        let mut doc = RichDoc::from_markdown(src, None);
+        select_and_delete(&mut doc, leaf, 1..4);
+        assert_eq!(doc.to_markdown().trim_end(), across, "{src:?}");
+    }
+    // 单元格的代码里有转义的竖线：拆开不能多出一列，退格后回到原样
+    let cell = LeafAddr::TableCell { block: 0, row: Some(0), col: 0 };
+    let table = "| h | k |\n| --- | --- |\n| `a\\|bc` | z |";
+    for at in 1..=3 {
+        let mut doc = RichDoc::from_markdown(table, None);
+        let caret = press_shift_enter(&mut doc, cell, at);
+        let reread = RichDoc::from_markdown(&doc.to_markdown(), None);
+        let last = LeafAddr::TableCell { block: 0, row: Some(0), col: 1 };
+        assert_eq!(reread.leaf_rendered_text(last), "z", "{:?}", doc.to_markdown());
+        press_backspace(&mut doc, cell, caret);
+        assert_eq!(doc.to_markdown().trim_end(), table);
+    }
+    // 紧挨着的两段代码：删掉中间的字、合并段落都接成一段
+    let leaf = LeafAddr::Block(0);
+    let mut doc = RichDoc::from_markdown("`a` `b`", None);
+    press_backspace(&mut doc, leaf, 2);
+    assert_eq!(doc.to_markdown().trim_end(), "`ab`");
+    let mut doc = RichDoc::from_markdown("`a`\n\n`b`", None);
+    doc.merge_paragraph_into_prev(1);
+    assert_eq!(doc.to_markdown().trim_end(), "`ab`");
+}
+
+#[test]
+fn a_hard_break_inside_a_formula_never_writes_br_into_it() {
+    for (src, leaf) in break_places("x $a+b$ y") {
+        let mut doc = RichDoc::from_markdown(&src, None);
+        let before = doc.to_markdown();
+        // 光标碰到公式就露出源码，再往里走两格
+        let at = put_caret(&mut doc, leaf, 2) + 2;
+        doc.type_in_leaf(leaf, at..at, "\r", false, false);
+        let raw = doc.leaf_rich_text(leaf).unwrap().src();
+        let expected = if src.starts_with(['#', '|']) { "x $a+b$<br> y" } else { "x $a\n+b$ y" };
+        assert_eq!(raw, expected, "{src:?}");
+        doc.undo();
+        assert_eq!(doc.to_markdown(), before);
+    }
+}
+
+#[test]
+fn a_hard_break_never_breaks_links_and_other_whole_elements() {
+    // 光标碰到这些元素会露出源码；停在源码里任何一处换行，元素都要保持原样
+    for (whole, rest) in [
+        ("[[ab|cd]]", ""),
+        ("[[abcd]]", ""),
+        ("<https://a.bc>", ""),
+        ("<me@a.bc>", ""),
+        ("[ab]", "\n\n[ab]: u"),
+        ("[ab][]", "\n\n[ab]: u"),
+        ("[^1]", "\n\n[^1]: n"),
+        (":smile:", ""),
+        ("![al](u.png)", ""),
+        ("<!-- c -->", ""),
+        ("<img src=\"a.png\">", ""),
+        ("&amp;", ""),
+        ("^ab^", ""),
+    ] {
+        for (open, close) in [("", ""), ("**", "**")] {
+            let whole = format!("{open}{whole}{close}");
+            let cases = break_places(&format!("x {}z", whole.replace('|', "\\|") + " "));
+            for (src, leaf) in cases.into_iter().map(|(s, l)| (s + rest, l)) {
+                let src = if src.starts_with('|') { src } else { src.replace("\\|", "|") };
+                let fresh = |touch: usize| {
+                    let mut doc = RichDoc::from_markdown(&src, None);
+                    put_caret(&mut doc, leaf, touch);
+                    doc
+                };
+                let before = fresh(0).to_markdown();
+                let plain = fresh(0).leaf_rich_text(leaf).unwrap().src().to_string();
+                let places = fresh(0).leaf_rendered_text(leaf);
+                for touch in (0..=places.len()).filter(|&t| places.is_char_boundary(t)) {
+                    let shown = fresh(touch).leaf_rendered_text(leaf);
+                    for at in (0..=shown.len()).filter(|&a| shown.is_char_boundary(a)) {
+                        let mut doc = fresh(touch);
+                        doc.type_in_leaf(leaf, at..at, "\r", false, false);
+                        let raw = doc.leaf_rich_text(leaf).unwrap().src().to_string();
+                        let whole = &plain["x ".len()..plain.len() - " z".len()];
+                        assert!(raw.contains(whole), "{src:?} {touch} {at}: {raw:?}");
+                        doc.undo();
+                        assert_eq!(doc.to_markdown(), before);
+                    }
+                }
+            }
+        }
+    }
+    // 中间换行放到链接后面，光标跟到下一行
+    let leaf = LeafAddr::Block(0);
+    for (src, at, expected) in [
+        ("x [[ab|cdef]] y", 4, "x [[ab|cdef]]\\\n! y"),
+        ("**[[abcd]]** y", 2, "**[[abcd]]**\\\n! y"),
+        ("# x <https://a.bc> y", 6, "# x <https://a.bc><br>! y"),
+        // 直接写在正文里的网址就是文字，从光标处断开
+        ("https://a.bc/de y", 14, "https://a.bc/d\\\n!e y"),
+        ("[abcd](u) y", 2, "[ab\\\n!cd](u) y"),
+    ] {
+        let mut doc = RichDoc::from_markdown(src, None);
+        let caret = press_shift_enter(&mut doc, leaf, at);
+        doc.type_in_leaf(leaf, caret..caret, "!", false, false);
+        assert_eq!(doc.to_markdown().trim_end(), expected, "{src:?}");
+    }
+}
+
+#[test]
+fn a_hard_break_inside_a_highlight_splits_it() {
+    for (body, left, right) in [("==abcd==", "==ab==", "==cd=="), ("**==abcd==**", "**==ab==", "==cd==**")] {
+        for (src, leaf) in break_places(&format!("x {body} y")) {
+            let mut doc = RichDoc::from_markdown(&src, None);
+            let before = doc.to_markdown();
+            let caret = press_shift_enter(&mut doc, leaf, 4);
+            let line_break = if src.starts_with(['#', '|']) { "<br>" } else { "\\\n" };
+            assert_eq!(doc.leaf_rich_text(leaf).unwrap().src(), format!("x {left}{line_break}{right} y"));
+            let reread = RichDoc::from_markdown(&doc.to_markdown(), None);
+            assert_eq!(reread.leaf_rendered_text(leaf), "x ab\ncd y", "{src:?}");
+            press_backspace(&mut doc, leaf, caret);
+            assert_eq!(doc.to_markdown(), before);
+            doc.undo();
+            doc.undo();
+            assert_eq!(doc.to_markdown(), before);
+        }
+    }
+}
+
+#[test]
+fn typing_after_an_encoded_ampersand_keeps_it() {
+    let leaf = LeafAddr::Block(0);
+    for amp in ["&amp;", "&#38;", "&#x26;"] {
+        let src = format!("AT{amp}T & b; c");
+        let mut doc = RichDoc::from_markdown(&src, None);
+        assert_eq!(doc.leaf_rendered_text(leaf), "AT&T & b; c");
+        let at = put_caret(&mut doc, leaf, 3);
+        doc.type_in_leaf(leaf, at..at, "Z", false, false);
+        assert_eq!(doc.to_markdown().trim_end(), format!("AT{amp}ZT & b; c"));
+        // 退格把它整个删掉
+        let mut doc = RichDoc::from_markdown(&src, None);
+        press_backspace(&mut doc, leaf, 3);
+        assert_eq!(doc.to_markdown().trim_end(), "ATT & b; c");
+    }
+}
+
+#[test]
+fn the_caret_never_stops_inside_a_hard_break() {
+    for (src, leaf) in break_places("甲乙") {
+        for at in [3, 6] {
+            let mut doc = RichDoc::from_markdown(&src, None);
+            assert_eq!(press_shift_enter(&mut doc, leaf, at), at + 1, "{src:?}");
+            let text = doc.leaf_rendered_text(leaf);
+            assert_eq!(text, format!("{}\n{}", &"甲乙"[..at], &"甲乙"[at..]), "{src:?}");
+            // 从换行后面往左一步就到上一行末尾，在那里打字留在上一行，换行还在
+            let end = doc.leaf_rich_text(leaf).unwrap().prev_boundary(at + 1);
+            assert_eq!(end, at);
+            let end = put_caret(&mut doc, leaf, end);
+            doc.type_in_leaf(leaf, end..end, "x", true, false);
+            let reread = RichDoc::from_markdown(&doc.to_markdown(), None);
+            assert_eq!(reread.leaf_rendered_text(leaf), format!("{}x\n{}", &"甲乙"[..at], &"甲乙"[at..]), "{src:?}");
+        }
+    }
+}
+
+#[test]
+fn hard_breaks_survive_saving_and_reopening() {
+    // 没改过、改了别处，三种写法都原样保留
+    for src in ["> [!TIP]\n> 甲\\\n> 乙\n", "> 甲\\\n> 乙\n", "甲\\\n乙\n", "甲<br>乙\n", "甲  \n乙\n"] {
+        let leaf = LeafAddr::Block(0);
+        let mut doc = RichDoc::from_markdown(src, None);
+        assert_eq!(doc.leaf_rendered_text(leaf), "甲\n乙", "{src:?}");
+        let caret = put_caret(&mut doc, leaf, 4);
+        doc.type_in_leaf(leaf, caret..caret, "x", true, false);
+        assert_eq!(doc.to_markdown().trim_end(), src.replace('乙', "x乙").trim_end());
+        press_backspace(&mut doc, leaf, 5);
+        assert_eq!(doc.to_markdown().trim_end(), src.trim_end());
+        // 重新打开后再删换行，也不留下符号
+        let mut doc = RichDoc::from_markdown(src, None);
+        press_backspace(&mut doc, leaf, 4);
+        assert_eq!(doc.to_markdown().trim_end(), src.replace("\\\n> ", "").replace("\\\n", "").replace("<br>", "").replace("  \n", "").trim_end());
+    }
+
+    // 末尾的换行（后面有没有空格、有几个）存成 `<br>`，重新打开后还能干净地删掉
+    for (src, leaf) in break_places("甲") {
+        for (extra, breaks) in [("", 1), (" ", 1), ("", 2)] {
+            let mut doc = RichDoc::from_markdown(&src, None);
+            let before = doc.to_markdown();
+            let mut caret = 3;
+            for _ in 0..breaks {
+                caret = press_shift_enter(&mut doc, leaf, caret);
+            }
+            doc.type_in_leaf(leaf, caret..caret, extra, true, false);
+            let saved = doc.to_markdown();
+            let mut reread = RichDoc::from_markdown(&saved, None);
+            assert_eq!(reread.leaf_rendered_text(leaf).trim_end_matches(' '), format!("甲{}", "\n".repeat(breaks)), "{saved:?}");
+            for _ in 0..breaks {
+                let end = reread.leaf_rendered_text(leaf).trim_end_matches(' ').len();
+                press_backspace(&mut reread, leaf, end);
+            }
+            assert_eq!(reread.to_markdown().trim_end(), before.trim_end(), "{saved:?}");
+        }
+    }
+}
+
+#[test]
+fn backslashes_the_user_typed_survive_next_to_breaks() {
+    for (src, leaf) in break_places("甲") {
+        // 敲 `C:\` 再换行、再删掉换行
+        let mut doc = RichDoc::from_markdown(&src, None);
+        let mut end = 3;
+        for ch in [" ", "C", ":", "\\"] {
+            let at = put_caret(&mut doc, leaf, end);
+            end = doc.type_in_leaf(leaf, at..at, ch, true, false).0;
+        }
+        let caret = press_shift_enter(&mut doc, leaf, end);
+        doc.clear_reveal();
+        assert_eq!(doc.leaf_rendered_text(leaf), "甲 C:\\\n", "{src:?}");
+        let reread = RichDoc::from_markdown(&doc.to_markdown(), None);
+        assert_eq!(reread.leaf_rendered_text(leaf), "甲 C:\\\n", "{src:?} {:?}", doc.to_markdown());
+        press_backspace(&mut doc, leaf, caret);
+        let reread = RichDoc::from_markdown(&doc.to_markdown(), None);
+        assert_eq!(reread.leaf_rendered_text(leaf), "甲 C:\\", "{src:?}");
+
+        // 已有换行的行末敲反斜杠，以及删到反斜杠紧挨换行，反斜杠和换行都还在
+        let mut doc = RichDoc::from_markdown(&src, None);
+        press_shift_enter(&mut doc, leaf, 3);
+        let at = put_caret(&mut doc, leaf, 3);
+        let (at, _) = doc.type_in_leaf(leaf, at..at, "\\", true, false);
+        assert_eq!(doc.leaf_rendered_text(leaf), "甲\\\n", "{src:?}");
+        assert_eq!(at, 4);
+        doc.type_in_leaf(leaf, at..at, "u", true, false);
+        press_backspace(&mut doc, leaf, 5);
+        let reread = RichDoc::from_markdown(&doc.to_markdown(), None);
+        assert_eq!(reread.leaf_rendered_text(leaf), "甲\\\n", "{src:?} {:?}", doc.to_markdown());
+    }
+
+    // 反斜杠后面是软换行：删换行不动反斜杠
+    let leaf = LeafAddr::Block(0);
+    let mut doc = RichDoc::from_markdown("x\\\\\n*y*\n", None);
+    press_backspace(&mut doc, leaf, 3);
+    assert_eq!(doc.to_markdown(), "x\\\\*y*\n");
+
+    // 代码里的反斜杠是文字
+    let mut doc = RichDoc::from_markdown("`a\\\nb` c\n", None);
+    let at = doc.leaf_rendered_text(leaf).find('b').unwrap();
+    press_backspace(&mut doc, leaf, at);
+    assert_eq!(doc.to_markdown(), "`a\\b` c\n");
+    let mut doc = RichDoc::from_markdown("`ab` c\n", None);
+    let caret = press_shift_enter(&mut doc, leaf, 1);
+    assert_eq!(doc.to_markdown(), "`a`\\\n`b` c\n");
+    press_backspace(&mut doc, leaf, caret);
+    assert_eq!(doc.to_markdown(), "`ab` c\n");
+}
+
+#[test]
+fn hard_breaks_go_away_whole_in_wider_deletions() {
+    let leaf = LeafAddr::Block(0);
+    for (src, _) in break_places("甲").into_iter().take(6) {
+        // 选区跨到下一块：换行在选区里
+        let mut doc = RichDoc::from_markdown(&format!("{src}\n\n尾巴"), None);
+        press_shift_enter(&mut doc, leaf, 3);
+        let with = doc.to_markdown();
+        let start = DocPos { leaf, offset: 3 };
+        doc.delete_across(start, DocPos { leaf: LeafAddr::Block(1), offset: 3 });
+        assert_eq!(doc.to_markdown().trim_end(), src.replace('甲', "甲巴"));
+        doc.undo();
+        assert_eq!(doc.to_markdown(), with);
+
+        // 退格一直按到底
+        let mut doc = RichDoc::from_markdown(&src, None);
+        let mut caret = press_shift_enter(&mut doc, leaf, 3);
+        caret = press_shift_enter(&mut doc, leaf, caret);
+        for _ in 0..3 {
+            caret = press_backspace(&mut doc, leaf, caret);
+        }
+        assert_eq!((caret, doc.leaf_rich_text(leaf).unwrap().src()), (0, ""), "{src:?}");
+    }
+}
+
+#[test]
+fn turning_a_paragraph_with_a_break_into_a_heading_keeps_the_break() {
+    let leaf = LeafAddr::Block(0);
+    let mut doc = RichDoc::from_markdown("甲\\\n乙 `c\\\nd`\n", None);
+    for ch in ["#", " "] {
+        let at = put_caret(&mut doc, leaf, if ch == "#" { 0 } else { 1 });
+        doc.type_in_leaf(leaf, at..at, ch, true, false);
+    }
+    assert!(matches!(doc.blocks[0], RichBlock::Heading { .. }));
+    assert_eq!(doc.to_markdown(), "# 甲<br>乙 `c\\ d`\n");
+}
+
+#[test]
+fn leaving_a_reopened_callout_drops_its_br() {
+    let mut doc = RichDoc::from_markdown("> [!TIP]\n> 正文<br>\n", None);
+    doc.remove_trailing_empty_line(LeafAddr::Block(0));
+    assert_eq!(doc.to_markdown().trim_end(), "> [!TIP]\n> 正文");
 }

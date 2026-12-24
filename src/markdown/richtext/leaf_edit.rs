@@ -186,6 +186,19 @@ impl RichDoc {
         (caret, transformed)
     }
 
+    /// 删掉末尾的空行，连同硬换行的反斜杠一起删，否则正文末尾会留下一个 `\`。
+    pub fn remove_trailing_empty_line(&mut self, addr: LeafAddr) {
+        if !self.leaf_rich_text(addr).is_some_and(|rt| rt.rendered_text().ends_with('\n')) {
+            return;
+        }
+        self.push_undo();
+        self.dirty = true;
+        self.bump_revision();
+        if let Some(rt) = self.leaf_rich_text_mut(addr) {
+            rt.remove_trailing_break();
+        }
+    }
+
     /// 改文字但不记撤销、不做快捷语法转换（输入法组合过程中的拼音）。
     pub fn replace_in_leaf_silent(&mut self, addr: LeafAddr, range: Range<usize>, inserted: &str) -> usize {
         self.redo_stack.clear();
@@ -237,14 +250,9 @@ impl RichDoc {
             LeafAddr::TableCell { .. } => {}
         }
 
-        // 硬换行：表格单元格和标题里写 `<br>`，其余写反斜杠换行
+        // 硬换行在表格单元格和标题里写 `<br>`，其余写反斜杠换行
         let single_line = matches!(addr, LeafAddr::TableCell { .. })
             || matches!(addr, LeafAddr::Block(i) if matches!(self.blocks.get(i), Some(RichBlock::Heading { .. })));
-        let inserted = if inserted.contains(HARD_BREAK) {
-            inserted.replace(HARD_BREAK, if single_line { "<br>" } else { "\\\n" })
-        } else {
-            inserted.to_string()
-        };
         let is_footnote_def = matches!(addr, LeafAddr::Block(i) if matches!(self.blocks.get(i), Some(RichBlock::FootnoteDef { .. })));
         let Some(rt) = self.leaf_rich_text_mut(addr) else {
             return (0, false);
@@ -252,7 +260,7 @@ impl RichDoc {
         let had_def_marker = is_footnote_def || rt.src().contains("]:");
         // 行内语法不用转换：源码就是 Markdown，敲完 `**粗**` 解析出来就是粗体
         let pos = rt.delete_range(range);
-        let caret = rt.insert_str(pos, &inserted);
+        let caret = rt.insert_with_breaks(pos, inserted, single_line);
         let has_def_marker = had_def_marker || rt.src().contains("]:");
         if has_def_marker {
             self.refresh_defs();
@@ -273,7 +281,7 @@ impl RichDoc {
             let literal = self.blocks[idx].clone();
             let literal_nest = self.nest.get(&block_id).cloned();
             let mut meta = self.ordered_run_meta();
-            if let Some(new_caret) = self.try_paragraph_block_shortcut(idx, caret, &inserted) {
+            if let Some(new_caret) = self.try_paragraph_block_shortcut(idx, caret, inserted) {
                 let converted = std::mem::replace(&mut self.blocks[idx], literal);
                 let converted_nest = match literal_nest {
                     Some(old) => self.nest.insert(block_id, old),

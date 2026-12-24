@@ -30,6 +30,8 @@
   "more_editor_zoom": "Zoom",
   "menu_find_replace": "Find & Replace",
   "menu_command_palette": "Command palette",
+  "menu_stray_breaks": "Clean up stray backslashes",
+  "stray_breaks_removed": "Removed {count} leftover line break marks. Press Ctrl+Z to undo.",
   "menu_format_bar": "Formatting bar",
   "menu_shortcuts": "Keyboard Shortcuts",
   "menu_theme": "Theme",

@@ -464,13 +464,7 @@ impl<'a> Builder<'a> {
                     self.image(r, alt, url, None, None, style, w, h2);
                 } else if is_br(v) {
                     self.elem(Kind::Break, r.clone(), r.clone());
-                    if self.revealed(&r) {
-                        self.exact_src(r.clone(), &Self::marker_style(style));
-                    }
-                    let st = style.clone();
-                    let at = r.end;
-                    self.push(at..at, "\n", false, &st);
-                    self.cursor = self.cursor.max(r.end);
+                    self.push(r, "\n", false, style);
                 } else if lower.starts_with("<!--") {
                     self.elem(Kind::Comment, r.clone(), r.clone());
                     if self.revealed(&r) {
@@ -483,16 +477,12 @@ impl<'a> Builder<'a> {
                     self.exact_src(r, &Self::marker_style(style));
                 }
             }
+            // 硬换行（`\`、两个空格、`<br>`）是一个整体，光标挨着也不露出符号：
+            // 露出来就能只删掉其中一半，剩下的 `\` 或 `<br` 会变成正文
             Node::Break(_) => {
                 self.elem(Kind::Break, r.clone(), r.clone());
                 self.gap_to(r.start, style);
-                let backslash = self.src[r.clone()].starts_with('\\');
-                if backslash && self.revealed(&r) {
-                    self.exact_src(r.start..r.start + 1, &Self::marker_style(style));
-                    self.push(r.start + 1..r.end, "\n", false, style);
-                } else {
-                    self.push(r, "\n", false, style);
-                }
+                self.push(r, "\n", false, style);
             }
             Node::FootnoteReference(f) => {
                 self.elem(Kind::FootnoteRef, r.clone(), r.clone());

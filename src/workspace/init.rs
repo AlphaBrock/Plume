@@ -918,6 +918,7 @@ impl MarkdownWorkspace {
             presentation: None,
             more_menu_open: false,
             more_menu_epoch: 1,
+            stray_breaks: 0,
             workspace_root_bounds: Rc::default(),
             editor_panel_bounds: Rc::default(),
             editor_area_bounds: Rc::default(),

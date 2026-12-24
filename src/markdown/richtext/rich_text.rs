@@ -9,7 +9,7 @@ use gpui_kit::component::text::MarkdownNode;
 
 use crate::markdown::inline::build_shared as build_inline;
 use crate::markdown::inline::{self, ATOM_LEN, Atom, Elem, InlineView, Kind, Style, link_dest};
-use crate::markdown::richtext::{InlineContext, InlineFormat};
+use crate::markdown::richtext::{HARD_BREAK, InlineContext, InlineFormat};
 use crate::markdown::richtext::text_util::{
     clamp_str_boundary, escape_link_text, next_word_in_str, prev_word_in_str, set_html_attr,
     word_range_in,
@@ -46,6 +46,13 @@ pub fn shift_offset(at: usize, edits: &[SrcEdit]) -> usize {
         }
     }
     shifted
+}
+
+/// 源码偏移 `at` 是否在行内代码或公式里面
+fn in_code(view: &InlineView, at: usize) -> bool {
+    view.elems
+        .iter()
+        .any(|e| matches!(e.kind, Kind::Code | Kind::Math) && e.src.start < at && at < e.src.end)
 }
 
 /// 只由源码决定、每帧虚拟化规划都要用的派生信息。
@@ -559,15 +566,98 @@ impl RichText {
         edits
     }
 
+    /// `at` 前面是用户写的反斜杠、后面紧跟换行时，把它写成 `\\`：
+    /// 否则两者会合成一个硬换行（或把 `<br>` 转义掉），反斜杠就不见了。返回修正后的 `at`
+    fn keep_backslash_before_break(&self, src: &mut String, at: usize) -> usize {
+        if !inline::ends_with_lone_backslash(&src[..at]) || !inline::starts_with_break(&src[at..]) {
+            return at;
+        }
+        if in_code(&build_inline(src, &self.defs, None), at) {
+            return at;
+        }
+        src.insert(at, '\\');
+        at + 1
+    }
+
+    /// 硬换行插在哪个源码偏移：光标贴着粗体、链接、代码等内容的头尾时移到符号外面，
+    /// 否则 `**甲\⏎**` 的结尾符号前面是换行，整个元素就不成立了
+    fn hard_break_src(&self, offset: usize, single_line: bool) -> usize {
+        let mut at = self.to_src(offset, false);
+        // 由内到外，嵌套的元素一层层移出去
+        let mut elems: Vec<&Elem> = self.view().elems.iter().collect();
+        elems.sort_by_key(|e| e.src.len());
+        for e in elems {
+            // 只能写一行的地方，公式里也放不了：`<br>` 会变成公式的内容
+            let holds = e.holds_break(&self.src) && !(single_line && e.kind == Kind::Math);
+            let bare = e.inner == e.src || e.inner.is_empty();
+            if bare && holds {
+                continue;
+            }
+            // 光标在两侧符号里或挨着内容的边：移到近的那一侧；在放不了换行的元素中间：移到后面
+            let inner = if e.kind == Kind::Code { inline::code_text(&self.src, e) } else { e.inner.clone() };
+            if inner.end <= at && at < e.src.end {
+                at = e.src.end;
+            } else if !bare && e.src.start < at && at <= inner.start {
+                at = e.src.start;
+            } else if !holds && e.src.start < at && at < e.src.end {
+                at = e.src.end;
+            }
+        }
+        at
+    }
+
+    /// 在显示偏移处插入文字，其中的 `HARD_BREAK` 换成硬换行的写法，返回插入后的显示偏移。
+    pub fn insert_with_breaks(&mut self, offset: usize, inserted: &str, single_line: bool) -> usize {
+        if !inserted.contains(HARD_BREAK) {
+            return self.insert_str(offset, inserted);
+        }
+        let at = if inserted.starts_with(HARD_BREAK) {
+            self.hard_break_src(offset, single_line)
+        } else {
+            self.to_src(offset, false)
+        };
+        let inside = |e: &&Elem| e.src.start < at && at < e.src.end;
+        let around = |kind: Kind| self.view().elems.iter().filter(|e| e.kind == kind).find(inside).cloned();
+        let code = around(Kind::Code);
+        // 公式里反斜杠是公式的内容，只能用普通换行
+        let line_break = if single_line {
+            "<br>"
+        } else if code.is_none() && in_code(self.view(), at) {
+            "\n"
+        } else {
+            "\\\n"
+        };
+        let inserted = inserted.replace(HARD_BREAK, line_break);
+        // 行内代码里写不了硬换行（`\` 和 `<br>` 都是文字），`==高亮==` 不能跨行：拆成两段，换行放在中间
+        let halves = code.map(|e| (inline::split_code(&self.src, &e, at), e)).or_else(|| {
+            let e = around(Kind::Highlight)?;
+            let (open, close) = (&self.src[e.src.start..e.inner.start], &self.src[e.inner.end..e.src.end]);
+            let halves = (format!("{}{close}", &self.src[e.src.start..at]), format!("{open}{}", &self.src[at..e.src.end]));
+            Some((halves, e))
+        });
+        if let Some(((left, right), e)) = halves {
+            let mut src = self.src.clone();
+            src.replace_range(e.src.clone(), &format!("{left}{inserted}{right}"));
+            let caret = e.src.start + left.len() + inserted.len();
+            self.set_src(src, caret);
+            return self.to_disp(caret);
+        }
+        self.insert_at_src(at, &inserted)
+    }
+
     /// 在显示偏移处插入源码，返回插入后的显示偏移。
     pub fn insert_str(&mut self, offset: usize, inserted: &str) -> usize {
-        let at = self.to_src(offset, false);
+        self.insert_at_src(self.to_src(offset, false), inserted)
+    }
+
+    fn insert_at_src(&mut self, at: usize, inserted: &str) -> usize {
         if inserted.is_empty() {
             return self.to_disp(at);
         }
         let mut src = self.src.clone();
         src.insert_str(at, inserted);
-        let caret = at + inserted.len();
+        let at = self.keep_backslash_before_break(&mut src, at);
+        let caret = self.keep_backslash_before_break(&mut src, at + inserted.len());
         self.set_src(src, caret);
         self.to_disp(caret)
     }
@@ -579,7 +669,7 @@ impl RichText {
         let b = self.to_src(range.end, false).max(a);
         let mut src = self.src.clone();
         src.replace_range(a..b, replacement);
-        let caret = a + replacement.len();
+        let caret = self.keep_backslash_before_break(&mut src, a + replacement.len());
         self.set_src(src, caret);
     }
 
@@ -593,7 +683,23 @@ impl RichText {
         self.to_disp(caret)
     }
 
-    /// 删除显示范围，返回删除点的显示偏移。光标所在段落按看到的源码删；
+    /// 元素的符号正露着（硬换行从不露出符号）
+    fn is_revealed(&self, e: &Elem) -> bool {
+        e.kind != Kind::Break && self.reveal.is_some_and(|at| e.src.start <= at && at <= e.src.end)
+    }
+
+    /// 显示范围对应的源码，不带两边隐藏着的符号；内容整个在范围里的元素，隐藏的符号一起算
+    fn visible_src(&self, s: usize, e: usize) -> Range<usize> {
+        let mut r = self.to_src(s, true)..self.to_src(e, false);
+        for el in self.view().elems.iter().rev() {
+            if !self.is_revealed(el) && r.start <= el.inner.start && el.inner.end <= r.end && !el.inner.is_empty() {
+                r = r.start.min(el.src.start)..r.end.max(el.src.end);
+            }
+        }
+        r.start..r.end.max(r.start)
+    }
+
+    /// 删除显示范围，返回删除点的显示偏移。碰到露出符号的元素时按看到的源码删；
     /// 其余情况两侧补齐被切断的格式符号。
     pub fn delete_range(&mut self, range: Range<usize>) -> usize {
         let (s, e) = (range.start.min(range.end), range.start.max(range.end));
@@ -602,13 +708,35 @@ impl RichText {
             return self.to_disp(a);
         }
         let b = self.to_src(e, true).max(a);
-        let (src, at) = if self.reveal.is_some() {
+        // 两段代码或两段高亮中间的内容（多半是拆开时放的换行）整个删掉：接回一段，否则中间的符号会变成文字
+        let gap = self.visible_src(s, e);
+        let joined = [Kind::Code, Kind::Highlight].into_iter().find_map(|kind| {
+            let find = |f: &dyn Fn(&Elem) -> bool| self.view().elems.iter().find(|e| e.kind == kind && f(e));
+            Some((find(&|e| e.src.end == gap.start)?, find(&|e| e.src.start == gap.end)?))
+        });
+        if let Some((l, r)) = joined {
+            let (code, at) = if l.kind == Kind::Code {
+                inline::join_code((&self.src, l), (&self.src, r))
+            } else {
+                let left = &self.src[l.src.start..l.inner.end];
+                (format!("{left}{}", &self.src[r.inner.start..r.src.end]), left.len())
+            };
+            let (whole, at) = (l.src.start..r.src.end, l.src.start + at);
             let mut src = self.src.clone();
-            src.replace_range(a..b, "");
-            (src, a)
+            src.replace_range(whole, &code);
+            self.set_src(src, at);
+            return self.to_disp(at);
+        }
+        let on_revealed = self.view().elems.iter().any(|e| self.is_revealed(e) && e.src.start < b && a < e.src.end);
+        let (mut src, at) = if on_revealed {
+            let r = self.visible_src(s, e);
+            let mut src = self.src.clone();
+            src.replace_range(r.clone(), "");
+            (src, r.start)
         } else {
             inline::delete(&self.src, self.view(), a, b)
         };
+        let at = self.keep_backslash_before_break(&mut src, at);
         self.set_src(src, at);
         self.to_disp(at)
     }
@@ -617,6 +745,14 @@ impl RichText {
         let a = self.to_src(range.start, false);
         let b = self.to_src(range.end, true).max(a);
         RichText::from_markdown(&inline::slice(&self.src, self.view(), a, b))
+    }
+
+    /// 去掉末尾的换行；硬换行是一个整体，反斜杠或 `<br>` 一起去掉。
+    pub fn remove_trailing_break(&mut self) {
+        let end = self.rendered_len();
+        if self.view().display.ends_with('\n') {
+            self.delete_range(end - 1..end);
+        }
     }
 
     /// 在显示偏移处拆成两段，被切开的格式两边各自补齐。
@@ -633,7 +769,11 @@ impl RichText {
     /// 接上另一段；接缝两边是同一种格式时合并成一个（`**a**` + `**b**` → `**ab**`）。
     pub fn append(&mut self, other: RichText) {
         let caret = self.src.len();
-        let merged = inline::merge(&self.src, &other.src);
+        let mut left = self.src.clone();
+        if inline::ends_with_lone_backslash(&left) && inline::starts_with_break(&other.src) {
+            left.push('\\');
+        }
+        let merged = inline::merge(&left, &other.src);
         self.set_src(merged, caret);
     }
 
@@ -726,11 +866,23 @@ impl RichText {
     pub fn to_markdown_in(&self, ctx: InlineContext) -> String {
         match ctx {
             // 段落最后的反斜杠换行不算硬换行，会原样显示成反斜杠，写成 `<br>`
-            InlineContext::Block => match self.src.strip_suffix("\\\n") {
-                Some(body) => format!("{body}<br>"),
-                None => self.src.clone(),
-            },
-            InlineContext::SingleLine => self.src.replace('\n', " "),
+            InlineContext::Block => {
+                let mut out = self.src.clone();
+                if let Some(r) = inline::trailing_break(&out) {
+                    out.replace_range(r, "<br>");
+                }
+                out
+            }
+            InlineContext::SingleLine => {
+                let mut out = self.src.clone();
+                if out.contains("\\\n") {
+                    let breaks = self.view().elems.iter().filter(|e| e.kind == Kind::Break);
+                    for e in breaks.rev().filter(|e| self.src[e.src.clone()].starts_with('\\')) {
+                        out.replace_range(e.src.clone(), "<br>");
+                    }
+                }
+                out.replace('\n', " ")
+            }
             InlineContext::TableCell => {
                 let mut out = String::with_capacity(self.src.len());
                 // 前面有奇数个反斜杠才算已经转义；`\\\\|` 是一个反斜杠加一个没转义的竖线

@@ -48,6 +48,48 @@ fn split_parts(src: &str, view: &InlineView, at: usize) -> (String, String, usiz
     (left, right, at)
 }
 
+/// 行内代码里文字的源码范围：首尾都有空格时，规范规定各去掉一个，不算文字
+pub fn code_text(src: &str, e: &Elem) -> Range<usize> {
+    let text = &src[e.inner.clone()];
+    let blank = [' ', '\n'];
+    if text.len() > 2 && text.starts_with(blank) && text.ends_with(blank) && !text.trim_matches(blank).is_empty() {
+        e.inner.start + 1..e.inner.end - 1
+    } else {
+        e.inner.clone()
+    }
+}
+
+/// 把文字写成行内代码。优先用 `ticks` 个反引号，文字里正好有这么长的一串时改用更长的；
+/// `padded` 是原来两边就垫了空格。返回 (源码, 文字在其中的起点)
+fn write_code(text: &str, ticks: usize, padded: bool) -> (String, usize) {
+    let runs = || text.split(|c| c != '`').map(str::len);
+    let ticks = if runs().any(|n| n == ticks) { runs().max().unwrap_or(0) + 1 } else { ticks };
+    let blank = [' ', '\n'];
+    let pad = !text.trim_matches(blank).is_empty()
+        && (padded || text.starts_with('`') || text.ends_with('`') || text.starts_with(blank) && text.ends_with(blank));
+    let (fence, pad) = ("`".repeat(ticks), if pad { " " } else { "" });
+    (format!("{fence}{pad}{text}{pad}{fence}"), ticks + pad.len())
+}
+
+/// 从源码偏移 `at` 处把一段行内代码拆成两段，每段单独成立
+pub fn split_code(src: &str, e: &Elem, at: usize) -> (String, String) {
+    let text = code_text(src, e);
+    let at = at.clamp(text.start, text.end);
+    let write = |part: Range<usize>| write_code(&src[part], e.inner.start - e.src.start, text != e.inner).0;
+    (write(text.start..at), write(at..text.end))
+}
+
+/// 把两段行内代码接成一段（`split_code` 的反过来）。直接挨着写时中间的反引号会变成文字。
+/// 返回 (源码, 接缝在其中的位置)
+pub fn join_code(left: (&str, &Elem), right: (&str, &Elem)) -> (String, usize) {
+    let (l, r) = (code_text(left.0, left.1), code_text(right.0, right.1));
+    let ticks = |e: &Elem| e.inner.start - e.src.start;
+    let padded = l != left.1.inner && r != right.1.inner;
+    let text = format!("{}{}", &left.0[l.clone()], &right.0[r]);
+    let (code, start) = write_code(&text, ticks(left.1).max(ticks(right.1)), padded);
+    (code, start + l.len())
+}
+
 /// 拼接两段源码，首尾正好是同一种格式时去掉中间多余的一对符号（`**a**` + `**b**` → `**ab**`），
 /// 同时同步修正接缝光标偏移 `seam`，避免剥离闭合符号后偏移落入右侧多字节 UTF-8 字符内部。
 fn merge_with_seam(left: &str, right: &str, mut seam: usize) -> (String, usize) {
@@ -60,6 +102,11 @@ fn merge_with_seam(left: &str, right: &str, mut seam: usize) -> (String, usize) 
         }
         let lv = build(&l, "", None);
         let rv = build(&r, "", None);
+        let code = |v: &InlineView, f: &dyn Fn(&Elem) -> bool| v.elems.iter().find(|e| e.kind == Kind::Code && f(e)).cloned();
+        if let (Some(le), Some(re)) = (code(&lv, &|e| e.src.end == l.len()), code(&rv, &|e| e.src.start == 0)) {
+            let (code, at) = join_code((&l, &le), (&r, &re));
+            return (format!("{}{code}{}", &l[..le.src.start], &r[re.src.end..]), le.src.start + at);
+        }
         let pair = lv.elems.iter().filter(|e| e.kind.mergeable() && e.src.end == l.len() && !e.inner.is_empty()).find_map(|le| {
             let lopen = &l[le.src.start..le.inner.start];
             let lclose = &l[le.inner.end..le.src.end];

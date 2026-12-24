@@ -1,10 +1,14 @@
 //! 块级插入命令、斜杠 `/` 菜单过滤与执行、自定义 Emoji 选择器联动。
 
+use std::ops::Range;
+
 use gpui_kit::{App, Context, Focusable, Pixels, Point, Window, point, px};
 use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::WindowExt;
+use gpui_kit::component::notification::Notification;
 
 use crate::markdown::emoji;
-use crate::markdown::richtext::{LeafAddr, RichBlock, RichText, clamp_str_boundary};
+use crate::markdown::richtext::{LeafAddr, RichBlock, RichDoc, RichText, clamp_str_boundary};
 use crate::markdown::style::AlertKind;
 use crate::storage;
 use crate::ui::i18n::Locale;
@@ -15,6 +19,34 @@ use crate::workspace::types::{
 };
 
 impl MarkdownWorkspace {
+    /// 清理旧版本删换行时留在块末尾的 `\` 和 `<br`，说明清理了几处；一步撤销
+    pub(in crate::workspace) fn remove_stray_breaks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = if self.source_editor_live() {
+            // 源码模式以编辑器里的文字为准，文档随后跟着解析。只替换变了的那一段，是一步撤销
+            let old = self.source_editor.read(cx).text().to_string();
+            let mut doc = RichDoc::from_markdown(&old, None);
+            let count = doc.remove_stray_breaks();
+            if let Some((range, text)) = changed_span(&old, &doc.to_markdown()).filter(|_| count > 0) {
+                self.replace_in_source(vec![(range, text.to_string())], window, cx);
+            }
+            count
+        } else {
+            self.sync_doc_cursor();
+            let count = self.doc.remove_stray_breaks();
+            self.clamp_cursor_after_doc_change();
+            self.refresh_search(cx);
+            count
+        };
+        if count == 0 {
+            return;
+        }
+        window.push_notification(
+            Notification::success(Self::locale(cx).format("stray_breaks_removed", "count", &count)),
+            cx,
+        );
+        cx.notify();
+    }
+
     /// 插入新块后将光标定位到 `addr` 开头并恢复编辑器焦点；
     /// 仅在光标超出当前视口时微调滚动，绝不强制把新块顶到视口顶部。
     pub(in crate::workspace) fn focus_inserted_leaf(
@@ -699,6 +731,19 @@ impl MarkdownWorkspace {
 
 }
 
+/// `old` 改成 `new` 要换掉的那一段和换上的文字；两者相同返回 `None`
+fn changed_span<'a>(old: &str, new: &'a str) -> Option<(Range<usize>, &'a str)> {
+    if old == new {
+        return None;
+    }
+    let same = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| -> usize {
+        a.zip(b).take_while(|(x, y)| x == y).map(|(x, _)| x.len_utf8()).sum()
+    };
+    let head = same(&mut old.chars(), &mut new.chars());
+    let tail = same(&mut old[head..].chars().rev(), &mut new[head..].chars().rev());
+    Some((head..old.len() - tail, &new[head..new.len() - tail]))
+}
+
 /// 源码模式插入的空表格
 fn empty_table_source(cols: usize, body_rows: usize) -> String {
     let row = format!("|{}\n", "  |".repeat(cols));
@@ -708,7 +753,7 @@ fn empty_table_source(cols: usize, body_rows: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::empty_table_source;
+    use super::{changed_span, empty_table_source};
     use crate::markdown::richtext::{RichBlock, RichDoc};
     use crate::ui::i18n::Locale;
     use crate::workspace::MarkdownWorkspace;
@@ -724,6 +769,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn changed_span_covers_only_the_difference() {
+        assert_eq!(changed_span("甲\\\n乙\\\n", "甲\n乙\n"), Some((3..9, "\n乙")));
+        assert_eq!(changed_span("aa\\", "aa"), Some((2..3, "")));
+        assert_eq!(changed_span("aaa", "aa"), Some((2..3, "")));
+        assert_eq!(changed_span("a", "a"), None);
+    }
 
     #[test]
     fn table_inserted_in_source_mode_is_a_table() {

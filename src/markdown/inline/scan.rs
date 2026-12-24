@@ -15,6 +15,15 @@ pub(super) struct Piece {
 /// 把文本节点的源码和 markdown-rs 给出的值逐字对齐：转义和实体折成一个单元，
 /// 续行开头被去掉的空白隐藏，代码里的换行显示成空格。
 /// `allow_escapes` 仅对普通文本为 `true`；行内代码里的反斜杠与 `&...;` 是字面量，不做转义折叠。
+/// `&…;` 里的名字写的是不是 `&` 自己（`&amp;`、`&#38;`、`&#x26;`）
+fn is_ampersand(name: &str) -> bool {
+    let code = name.strip_prefix('#').and_then(|n| match n.strip_prefix(['x', 'X']) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => n.parse().ok(),
+    });
+    matches!(name, "amp" | "AMP") || code == Some(u32::from('&'))
+}
+
 pub(super) fn align(src: &str, base: usize, value: &str, allow_escapes: bool) -> Vec<Piece> {
     let mut out = Vec::new();
     let (mut i, mut k) = (0usize, 0usize);
@@ -35,13 +44,15 @@ pub(super) fn align(src: &str, base: usize, value: &str, allow_escapes: bool) ->
                 continue;
             }
         }
-        if allow_escapes && sc == '&' && vc != Some('&')
+        if allow_escapes && sc == '&'
             && let Some(semi) = src[i..].find(';').filter(|&s| (2..=32).contains(&s))
         {
             let name = &src[i + 1..i + semi];
             let looks = name.starts_with('#') || name.chars().all(|c| c.is_ascii_alphanumeric());
+            // 解码后还是 `&` 的也是一个整体，否则光标会落进 `&amp;` 中间；别的 `&` 就是它自己
             if looks
                 && let Some(vc) = vc
+                && (vc != '&' || is_ampersand(name))
             {
                 out.push(Piece {
                     src: base + i..base + i + semi + 1,

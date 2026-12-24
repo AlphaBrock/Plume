@@ -165,11 +165,7 @@ impl MarkdownWorkspace {
             };
             if ctrl || exit_alert {
                 if exit_alert {
-                    let text = self.doc.leaf_rendered_text(addr);
-                    if text.ends_with('\n') {
-                        let end = text.len();
-                        self.doc.type_in_leaf(addr, end - 1..end, "", false, false);
-                    }
+                    self.doc.remove_trailing_empty_line(addr);
                 }
                 let p = self.doc.new_empty_paragraph();
                 let next = self.doc.insert_block_after(idx, p);

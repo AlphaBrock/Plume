@@ -110,6 +110,7 @@ mod list_ops;
 mod reveal;
 mod rich_text;
 mod source_sync;
+mod stray_breaks;
 mod table_and_query;
 mod table_data;
 mod text_util;

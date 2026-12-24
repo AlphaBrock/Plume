@@ -601,6 +601,8 @@ pub struct MarkdownWorkspace {
     more_menu_open: bool,
     /// 顶栏 `…` 菜单每次打开递增，用于重置二级子面板初始纵坐标
     more_menu_epoch: u64,
+    /// 上次打开顶栏 `…` 菜单时，文档里有几处旧版本删换行留下的 `\`、`<br`；没有就不显示清理项
+    stray_breaks: usize,
     /// 上一帧量到的工作区根节点、编辑卡片、编辑区（侧栏收起时编辑卡片能占的区域）在窗口里的位置，
     /// 图片查看器的展开 / 收起动画以它们为起止
     workspace_root_bounds: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
