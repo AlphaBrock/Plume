@@ -86,7 +86,8 @@ impl MarkdownWorkspace {
             return;
         }
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
-        let shift = event.keystroke.modifiers.shift;
+        // 按住 Shift 按数字或符号键时，gpui 报的是上档字符（`?`、`&`）并去掉 Shift，要再看窗口记下的修饰键
+        let shift = event.keystroke.modifiers.shift || window.modifiers().shift;
         let alt = event.keystroke.modifiers.alt;
 
         if self.overlay.command_palette.is_some() {

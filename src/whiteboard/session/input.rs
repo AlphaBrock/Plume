@@ -224,7 +224,8 @@ impl WhiteboardSession {
         let keystroke = &event.keystroke;
         let key = keystroke.key.as_str();
         let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
-        let shift = keystroke.modifiers.shift;
+        // 上档字符（`!`、`}`）报上来时不带 Shift，要再看窗口记下的修饰键
+        let shift = keystroke.modifiers.shift || window.modifiers().shift;
         // 导入 Mermaid 对话框是模态的：Esc 关掉，Ctrl+Enter 插入；其它按键不落到后面的画布上，
         // 但也不拦（拦了就不交给输入法），留给对话框里的输入框
         if self.mermaid_open() {
@@ -340,8 +341,8 @@ impl WhiteboardSession {
             (true, "0") => self.glide_change(cx, |editor, viewport| editor.zoom_to(1., viewport * 0.5)),
             (true, "=" | "+") => self.zoom_by(BUTTON_ZOOM, cx),
             (true, "-") => self.zoom_by(1. / BUTTON_ZOOM, cx),
-            (true, "]") => editor.reorder(if shift { Order::Front } else { Order::Forward }),
-            (true, "[") => editor.reorder(if shift { Order::Back } else { Order::Backward }),
+            (true, "]" | "}") => editor.reorder(if shift { Order::Front } else { Order::Forward }),
+            (true, "[" | "{") => editor.reorder(if shift { Order::Back } else { Order::Backward }),
             (true, _) => return,
             (false, "delete" | "backspace") => editor.delete_selected(),
             (false, "escape") => {

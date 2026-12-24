@@ -80,31 +80,37 @@ impl ShortcutRow {
 
 /// 组装与当前代码实际绑定完全一致的快捷键与 Markdown 语法清单。
 pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSection> {
-    const MD_ZH: [&[KeyCombo]; 11] = [
+    const MD_ZH: [&[KeyCombo]; 14] = [
         &[&["# 空格"]],
         &[&["- 空格"], &["* 空格"]],
         &[&["1. 空格"]],
         &[&["[]"], &["[ ] 空格"]],
         &[&["> 空格"]],
-        &[&["> [!TIP] 空格"]],
+        &[&["> [!TIP] 空格"], &["/提示块"]],
         &[&["**文字**"], &["*文字*"]],
         &[&["~~文字~~"], &["==文字=="]],
         &[&["`代码`"], &["$公式$"]],
         &[&["[TOC]", "Enter"]],
         &[&[":名称:"], &["^上标^"]],
+        &[&["[文字](网址)"], &["![描述](地址)"]],
+        &[&["[[文件名]]"]],
+        &[&["/脚注"], &["[^1]"]],
     ];
-    const MD_EN: [&[KeyCombo]; 11] = [
+    const MD_EN: [&[KeyCombo]; 14] = [
         &[&["# Space"]],
         &[&["- Space"], &["* Space"]],
         &[&["1. Space"]],
         &[&["[]"], &["[ ] Space"]],
         &[&["> Space"]],
-        &[&["> [!TIP] Space"]],
+        &[&["> [!TIP] Space"], &["/callout"]],
         &[&["**text**"], &["*text*"]],
         &[&["~~text~~"], &["==text=="]],
         &[&["`code`"], &["$math$"]],
         &[&["[TOC]", "Enter"]],
         &[&[":name:"], &["^sup^"]],
+        &[&["[text](url)"], &["![alt](url)"]],
+        &[&["[[file]]"]],
+        &[&["/footnote"], &["[^1]"]],
     ];
     let [
         md_heading,
@@ -118,6 +124,9 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
         md_code,
         md_toc,
         md_emoji_sup,
+        md_link_image,
+        md_wikilink,
+        md_footnote,
     ] = if locale == Locale::Chinese { MD_ZH } else { MD_EN };
     let tab_mouse: &'static [KeyCombo] = if locale == Locale::Chinese {
         &[&["中键"], &["双击"]]
@@ -141,6 +150,17 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
     };
     let wb_align_combos: &'static [KeyCombo] =
         if locale == Locale::Chinese { &[&["Ctrl", "Shift", "方向键"]] } else { &[&["Ctrl", "Shift", "Arrows"]] };
+    let wb_snap_combos: &'static [KeyCombo] =
+        if locale == Locale::Chinese { &[&["Ctrl", "拖动"]] } else { &[&["Ctrl", "Drag"]] };
+    let wb_constrain_combos: &'static [KeyCombo] =
+        if locale == Locale::Chinese { &[&["Shift", "拖动"]] } else { &[&["Shift", "Drag"]] };
+    let wb_wheel_combos: &'static [KeyCombo] =
+        if locale == Locale::Chinese { &[&["滚轮"], &["Ctrl", "滚轮"]] } else { &[&["Scroll"], &["Ctrl", "Scroll"]] };
+    let extend_combos: &'static [KeyCombo] = if locale == Locale::Chinese {
+        &[&["Shift", "方向键"], &["Shift", "点击"]]
+    } else {
+        &[&["Shift", "Arrows"], &["Shift", "Click"]]
+    };
 
     vec![
         ShortcutSection {
@@ -158,14 +178,19 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "home editor zhuye shouye fanhui",
                 ),
                 ShortcutRow::key(
+                    locale.text("sc_home_search"),
+                    &[&["Ctrl", "F"]],
+                    "home search documents zhuye sousuo wendang",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_home_select"),
                     &[&["↑", "↓", "←", "→"], &["Enter"]],
                     "home select open arrows zhuye xuanze dakai",
                 ),
                 ShortcutRow::key(
-                    locale.text("sc_home_menu"),
+                    locale.text("sc_context_menu"),
                     &[&["Menu"], &["Shift", "F10"]],
-                    "home context menu pin remove zhuye youjian caidan zhiding",
+                    "context menu right click home editor pin youjian caidan zhuye zhiding",
                 ),
                 ShortcutRow::key(
                     locale.text("sc_home_up"),
@@ -185,9 +210,24 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "find replace search chazhao tihuan",
                 ),
                 ShortcutRow::key(
+                    locale.text("sc_find_step"),
+                    &[&["Enter"], &["Shift", "Enter"]],
+                    "find next previous match chazhao xiayichu shangyichu",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_global_search"),
                     &[&["Ctrl", "Shift", "F"]],
                     "search workspace all files global replace quanju sousuo",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_global_nav"),
+                    &[&["↑", "↓"], &["Enter"]],
+                    "global search results select open quanju sousuo jieguo xuanze dakai",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_history_nav"),
+                    &[&["↑", "↓"]],
+                    "version history previous next banben lishi qiehuan",
                 ),
                 ShortcutRow::key(locale.text("sc_toggle_sidebar"), &[&["Ctrl", "\\"]], "sidebar cebeilan"),
                 ShortcutRow::key(
@@ -353,6 +393,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                 ),
                 ShortcutRow::key(locale.text("sc_select_all"), &[&["Ctrl", "A"]], "select all quanxuan"),
                 ShortcutRow::key(
+                    locale.text("sc_extend_selection"),
+                    extend_combos,
+                    "extend selection select text table cells xuanze wenzi biaoge quyu",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_word_nav"),
                     &[&["Ctrl", "←/→"], &["Ctrl", "Backspace"]],
                     "word move delete",
@@ -380,12 +425,32 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                 ShortcutRow::key(
                     locale.text("sc_ctrl_enter"),
                     &[&["Ctrl", "Enter"]],
-                    "exit code block new paragraph",
+                    "exit leave code block math callout tiaochu daimakuai gongshi tishikuai",
                 ),
                 ShortcutRow::key(
                     locale.text("sc_move_block"),
                     &[&["Alt", "↑"], &["Alt", "↓"]],
                     "move block up down shangyi xiayi",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_table_cell"),
+                    &[&["Tab"], &["Shift", "Tab"]],
+                    "table next previous cell biaoge danyuange xiayige shangyige",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_table_row"),
+                    &[&["Enter"]],
+                    "table next row add biaoge xiayihang xinzeng",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_table_delete"),
+                    &[&["Delete"]],
+                    "table clear cells delete rows columns biaoge qingkong shanchu hang lie",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_source_cursors"),
+                    &[&["Ctrl", "Alt", "↑/↓"]],
+                    "source mode multiple cursors multi caret yuanma duoguangbiao",
                 ),
             ],
         },
@@ -402,7 +467,7 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                 ),
                 ShortcutRow::key(locale.text("sc_inline_code"), &[&["Ctrl", "`"]], "inline code daima"),
                 ShortcutRow::key(locale.text("sc_link"), &[&["Ctrl", "K"]], "link url lianjie"),
-                ShortcutRow::key(locale.text("sc_ctrl_click_link"), ctrl_click, "open link browser lianjie"),
+                ShortcutRow::key(locale.text("sc_ctrl_click_link"), ctrl_click, "open link browser document wikilink footnote lianjie wendang jiaozhu"),
                 ShortcutRow::key(locale.text("fmt_table"), &[&["Ctrl", "T"]], "table biaoge"),
                 ShortcutRow::key(
                     locale.text("sc_headings"),
@@ -432,7 +497,7 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                 ShortcutRow::key(
                     locale.text("sc_indent"),
                     &[&["Tab"], &["Shift", "Tab"], &["Ctrl", "]"], &["Ctrl", "["]],
-                    "indent outdent list table cell suojin",
+                    "indent outdent list suojin liebiao",
                 ),
                 ShortcutRow::key(
                     locale.text("sc_insert_code_block"),
@@ -491,6 +556,21 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "whiteboard lasso bucket laser comment eraser 0 taosuo youqitong jiguangbi pinglun xiangpi",
                 ),
                 ShortcutRow::key(
+                    locale.text("wb_keep_tool"),
+                    &[&["Q"]],
+                    "whiteboard keep tool pin lianxu shiyong gongju",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_constrain"),
+                    wb_constrain_combos,
+                    "whiteboard square circle angle shift zhengfangxing zhengyuan jiaodu",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_finish_line"),
+                    &[&["Enter"]],
+                    "whiteboard finish polyline line arrow duoduanxian zhexian jiantou",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_wb_hide_comments"),
                     &[&["Shift", "C"]],
                     "whiteboard comment pin hide show pinglun yincang xianshi",
@@ -506,6 +586,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "whiteboard undo redo duplicate delete chexiao chongzuo fuzhi shanchu",
                 ),
                 ShortcutRow::key(
+                    locale.text("sc_wb_clipboard"),
+                    &[&["Ctrl", "A"], &["Ctrl", "C"], &["Ctrl", "X"], &["Ctrl", "V"]],
+                    "whiteboard select all copy cut paste quanxuan fuzhi jianqie zhantie",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_wb_group"),
                     &[&["Ctrl", "G"], &["Ctrl", "Shift", "G"]],
                     "whiteboard group ungroup bianzu quxiaobianzu",
@@ -513,7 +598,12 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                 ShortcutRow::key(
                     locale.text("sc_wb_align"),
                     wb_align_combos,
-                    "whiteboard align left right top bottom snap duiqi xifu",
+                    "whiteboard align left right top bottom duiqi",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_wb_snap"),
+                    wb_snap_combos,
+                    "whiteboard snap align guides duiqi xifu cankaoxian",
                 ),
                 ShortcutRow::key(
                     locale.text("sc_wb_style"),
@@ -522,8 +612,8 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                 ),
                 ShortcutRow::key(
                     locale.text("sc_wb_lock"),
-                    &[&["Ctrl", "Shift", "L"], &["Q"]],
-                    "whiteboard lock unlock keep tool suoding jiesuo lianxu gongju",
+                    &[&["Ctrl", "Shift", "L"]],
+                    "whiteboard lock unlock suoding jiesuo",
                 ),
                 ShortcutRow::key(
                     locale.text("sc_wb_layers"),
@@ -541,9 +631,19 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "whiteboard zoom fit reset 100 suofang shiying",
                 ),
                 ShortcutRow::key(
+                    locale.text("sc_wb_wheel"),
+                    wb_wheel_combos,
+                    "whiteboard pan zoom wheel scroll pingyi suofang gunlun",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_wb_io"),
                     &[&["Ctrl", "F"], &["Ctrl", "O"], &["Ctrl", "Shift", "E"]],
                     "whiteboard find import export excalidraw chazhao daoru daochu",
+                ),
+                ShortcutRow::key(
+                    locale.text("wb_mermaid"),
+                    &[&["Ctrl", "M"]],
+                    "whiteboard import mermaid diagram flowchart daoru liuchengtu",
                 ),
                 ShortcutRow::key(
                     locale.text("sc_wb_save_exit"),
@@ -633,12 +733,12 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "icons/info.svg",
                     locale.text("fmt_alert"),
                     md_alert,
-                    "callout alert note tip warning [!tip] tishikuai",
+                    "callout alert note tip warning [!tip] slash tishikuai gaoliangkuai 提示块 高亮块",
                 ),
                 ShortcutRow::syntax(
                     "icons/separator-horizontal.svg",
                     locale.text("fmt_divider"),
-                    &[&["---"]],
+                    &[&["---", "Enter"]],
                     "divider hr rule fengexian",
                 ),
                 ShortcutRow::syntax(
@@ -664,6 +764,24 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     locale.text("sc_md_code_math"),
                     md_code,
                     "inline code math latex ` $ $$ gongshi",
+                ),
+                ShortcutRow::syntax(
+                    "icons/link.svg",
+                    locale.text("sc_md_link_image"),
+                    md_link_image,
+                    "link url image picture lianjie tupian",
+                ),
+                ShortcutRow::syntax(
+                    "icons/file-text.svg",
+                    locale.text("sc_md_wikilink"),
+                    md_wikilink,
+                    "wikilink wiki link backlink [[ ]] shuangxiang lianjie shuanglian",
+                ),
+                ShortcutRow::syntax(
+                    "icons/bookmark-plus.svg",
+                    locale.text("slash_footnote"),
+                    md_footnote,
+                    "footnote reference jiaozhu",
                 ),
                 ShortcutRow::syntax(
                     "icons/face-slightly-smiling-plus.svg",
@@ -703,8 +821,13 @@ pub(in crate::workspace) fn render_key_combos(combos: &'static [KeyCombo], max_w
         .items_center()
         .gap(px(4.));
     for (ci, combo) in combos.iter().enumerate() {
-        if ci > 0 {
-            row = row.child(
+        // 一个组合一组，放不下时只在组合之间换行
+        let mut group = h_flex().max_w_full().flex_wrap().justify_end().gap(px(4.));
+        for key in *combo {
+            group = group.child(render_keycap(key, pal));
+        }
+        if ci + 1 < combos.len() {
+            group = group.child(
                 div()
                     .px(px(2.))
                     .text_size(px(11.))
@@ -712,9 +835,7 @@ pub(in crate::workspace) fn render_key_combos(combos: &'static [KeyCombo], max_w
                     .child("/"),
             );
         }
-        for key in *combo {
-            row = row.child(render_keycap(key, pal));
-        }
+        row = row.child(group);
     }
     row
 }
@@ -997,7 +1118,87 @@ impl MarkdownWorkspace {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
     use super::*;
+
+    /// 清单里的全部组合，范围写法（`0–6`、方向键）拆成单个按键
+    fn listed_combos() -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for row in shortcut_sections(Locale::Chinese).iter().flat_map(|s| &s.rows) {
+            for combo in row.combos {
+                let Some((last, modifiers)) = combo.split_last() else { continue };
+                let keys: Vec<&str> = match *last {
+                    "0–6" => "0 1 2 3 4 5 6".split(' ').collect(),
+                    "1–9" => "1 2 3 4 5 6 7 8 9".split(' ').collect(),
+                    "方向键" => "← → ↑ ↓".split(' ').collect(),
+                    pair if pair.chars().count() > 1 && pair.contains('/') => pair.split('/').collect(),
+                    key => vec![key],
+                };
+                out.extend(keys.iter().map(|key| modifiers.iter().chain([key]).copied().collect::<Vec<_>>().join("+")));
+            }
+        }
+        out
+    }
+
+    /// 界面上写着的快捷键：菜单里的 `"ctrl-shift-v"`，按钮提示里的 `(Ctrl+S)` 和 `"Ctrl+D"`
+    fn hints_in(source: &str) -> Vec<String> {
+        let source = source.replace("\\\\", "\\");
+        let is_combo = |text: &str| {
+            text.len() <= 24 && !text.contains(char::is_whitespace) && ["Ctrl+", "Shift+", "Alt+"].iter().any(|m| text.starts_with(m))
+        };
+        let is_function_key =
+            |text: &str| text.strip_prefix('F').is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()));
+        let mut out = Vec::new();
+        for (open, close) in [("(", ")"), ("\"", "\"")] {
+            for (at, _) in source.match_indices(open) {
+                let Some(text) = source[at + 1..].split(close).next() else { continue };
+                if is_combo(text) || (open == "(" && is_function_key(text)) {
+                    out.push(text.to_string());
+                }
+                let spec: Vec<&str> = text.split('-').collect();
+                if open == "\"" && spec.len() >= 2 && spec[..spec.len() - 1].iter().all(|m| matches!(*m, "ctrl" | "shift" | "alt")) {
+                    let named = spec.iter().map(|part| {
+                        let mut chars = part.chars();
+                        chars.next().map_or(String::new(), |c| c.to_uppercase().chain(chars).collect())
+                    });
+                    out.push(named.collect::<Vec<_>>().join("+"));
+                }
+            }
+        }
+        out
+    }
+
+    fn visit(directory: &Path, hints: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(&path, hints);
+            } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("shortcuts_drawer.rs") {
+                hints.extend(hints_in(&std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn every_shortcut_shown_in_menus_and_tooltips_is_listed() {
+        let mut hints = BTreeSet::new();
+        visit(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut hints);
+        for locale in [include_str!("../../../locales/zh_CN.json"), include_str!("../../../locales/en_US.json")] {
+            hints.extend(hints_in(locale));
+        }
+        for shown in ["Ctrl+Shift+V", "Ctrl+Shift+L", "Ctrl+S", "Ctrl+\\", "F8"] {
+            assert!(hints.contains(shown), "the scan no longer finds {shown}");
+        }
+        let listed = listed_combos();
+        let missing: Vec<_> = hints
+            .iter()
+            // 放大按钮上写的是 Ctrl++，和 Ctrl+= 是同一个键；清单取的是中文
+            .filter(|hint| !listed.contains(&hint.replace("Ctrl++", "Ctrl+=").replace("Click", "点击")))
+            .collect();
+        assert!(missing.is_empty(), "not in the shortcuts panel: {missing:?}");
+    }
 
     #[test]
     fn shortcut_sections_cover_all_feature_groups_in_both_locales() {
@@ -1013,6 +1214,8 @@ mod tests {
                 for row in &section.rows {
                     assert!(!row.label.is_empty());
                     assert!(!row.combos.is_empty());
+                    // 搜索时只把输入转成小写，这里有大写就搜不到
+                    assert_eq!(row.keywords, row.keywords.to_lowercase(), "{}", row.label);
                     for combo in row.combos {
                         assert!(!combo.is_empty());
                     }

@@ -23,6 +23,12 @@ use crate::workspace::types::{action_button, lucide_icon};
 
 use super::{settings_dropdown_trigger, settings_group, settings_row};
 
+/// 缩进示例，和存盘时的写法一致：对齐时子列表顶到上级「- 」之后，续行总是跟着自己那项的文字
+fn indent_preview(width: usize, align: bool) -> String {
+    let sub = if align { 2 } else { width };
+    format!("- List item\n{:sub$}1. sub-item\n{:next$}line2", "", "", next = sub + 3)
+}
+
 impl MarkdownWorkspace {
     pub(super) fn render_settings_editor(
         &self,
@@ -367,13 +373,7 @@ impl MarkdownWorkspace {
             )
             .into_any_element();
 
-        let sub_pad = " ".repeat(indent_val as usize);
-        let line2_pad = " ".repeat(
-            indent_val as usize + if self.prefs.align_indent { 3 } else { indent_val as usize },
-        );
-        let indent_preview = format!(
-            "> Quote\n- List item\n{sub_pad}1. sub-bullet\n{line2_pad}line2"
-        );
+        let indent_preview = indent_preview(indent_val, self.prefs.align_indent);
         let indent_preview_row = div()
             .px(px(20.))
             .py(px(12.))
@@ -783,5 +783,21 @@ impl MarkdownWorkspace {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::indent_preview;
+    use crate::markdown::richtext::RichDoc;
+
+    #[test]
+    fn indent_preview_matches_what_is_saved() {
+        for (width, align) in [(2, false), (2, true), (4, false), (4, true)] {
+            let mut doc = RichDoc::from_markdown("- List item\n  1. sub-item\n\n     line2\n", None);
+            doc.set_indent_prefs(width, align);
+            let saved = doc.regenerate_all().replace("\n\n", "\n");
+            assert_eq!(indent_preview(usize::from(width), align), saved.trim_end(), "{width} {align}");
+        }
     }
 }
