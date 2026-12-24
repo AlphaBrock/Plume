@@ -662,6 +662,13 @@ impl WhiteboardSession {
         })
         .detach();
     }
+
+    /// 底部正显示着这条提示就马上收起，别的提示不动。
+    fn dismiss_notice(&mut self, text: &str) {
+        if self.notice.as_ref().is_some_and(|notice| notice.as_ref() == text) {
+            self.notice_open = false;
+        }
+    }
 }
 
 impl Render for WhiteboardSession {

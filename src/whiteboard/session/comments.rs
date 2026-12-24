@@ -421,9 +421,11 @@ impl WhiteboardSession {
     pub(super) fn toggle_comment_pins(&mut self, cx: &mut Context<Self>) {
         self.settle_comments(cx);
         self.comments.hidden = !self.comments.hidden;
-        if self.comments.hidden && self.editor.comments().next().is_some() {
-            let locale = cx.global::<Shell>().locale;
-            self.notify_user(locale.text("wb_comments_hidden"), cx);
+        let notice = cx.global::<Shell>().locale.text("wb_comments_hidden");
+        if !self.comments.hidden {
+            self.dismiss_notice(notice);
+        } else if self.editor.comments().next().is_some() {
+            self.notify_user(notice, cx);
         }
         cx.notify();
     }
