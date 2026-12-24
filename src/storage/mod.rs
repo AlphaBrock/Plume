@@ -15,8 +15,8 @@ pub use media_library::{
     relocate_cached_media, write_media_bytes_to,
 };
 pub use prefs::{
-    AgentConfirmLevel, DefaultLineEnding, ImageInsertAction, ImageUploaderKind, MotionPreference, PageWidth,
-    ThemePreference, UiScalePreference, WorkspacePrefs, flush_prefs, load_prefs, save_prefs,
+    AgentConfirmLevel, DefaultLineEnding, ImageInsertAction, MotionPreference, PageWidth,
+    ThemePreference, UiScalePreference, WorkspacePrefs, flush_prefs, load_prefs, save_language, save_prefs,
 };
 pub use recovery::{
     RecoveryData, clear_recovery_for, latest_recovery_matching, load_recovery_for, move_recovery,

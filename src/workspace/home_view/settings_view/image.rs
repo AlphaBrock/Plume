@@ -31,7 +31,7 @@ impl MarkdownWorkspace {
         card_shadow: &[BoxShadow],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use storage::{ImageInsertAction, ImageUploaderKind};
+        use storage::ImageInsertAction;
 
         let action_label = |act: ImageInsertAction, loc: Locale| match act {
             ImageInsertAction::NoAction => loc.text("settings_img_act_none"),
@@ -199,29 +199,11 @@ impl MarkdownWorkspace {
         );
 
         // ---- 3. 上传服务设定（PicGo app） ----
-        let uploader_key = menu_key("settings-dd-img-uploader", 0);
-        let uploader_control = self
-            .menu_trigger(
-                uploader_key,
-                settings_dropdown_trigger(
-                    "set-img-uploader-dropdown",
-                    "PicGo (app)",
-                    self.app_menu_key() == Some(uploader_key),
-                    pal,
-                )
-                .min_w(px(180.))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let entries = vec![
-                        MenuEntry::item("PicGo (app)", |this, _, cx| {
-                            this.prefs.image_uploader = ImageUploaderKind::PicGoApp;
-                            storage::save_prefs(&this.prefs);
-                            cx.notify();
-                        })
-                        .checked(this.prefs.image_uploader == ImageUploaderKind::PicGoApp),
-                    ];
-                    this.toggle_trigger_menu(uploader_key, Anchor::TopRight, entries, cx);
-                })),
-            )
+        let uploader_name = div()
+            .flex_shrink_0()
+            .text_size(px(13.))
+            .text_color(pal.text)
+            .child("PicGo")
             .into_any_element();
 
         let picgo_path_ctrl = h_flex()
@@ -349,7 +331,7 @@ impl MarkdownWorkspace {
             settings_row(
                 locale.text("settings_img_uploader").to_string(),
                 Some(locale.text("settings_img_uploader_desc").to_string()),
-                uploader_control,
+                uploader_name,
                 pal,
             ),
             settings_row(

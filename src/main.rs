@@ -36,6 +36,8 @@ pub struct Shell {
     pub glass: bool,
     /// 跟随系统深浅色。
     pub follow_system: bool,
+    /// 界面语言跟随系统（没有保存过语言选择）。
+    pub system_language: bool,
 }
 
 impl Global for Shell {}
@@ -101,7 +103,14 @@ pub fn apply_theme_preference(
     cx.refresh_windows();
 }
 
-pub fn apply_locale(
+/// 按语言选择切换界面，`None` 为跟随系统。
+pub fn apply_language(language: Option<&str>, active_window: Option<&mut gpui_kit::Window>, cx: &mut App) {
+    cx.global_mut::<Shell>().system_language = language.is_none();
+    apply_locale(locale_for(language), active_window, cx);
+    cx.refresh_windows();
+}
+
+fn apply_locale(
     locale: Locale,
     active_window: Option<&mut gpui_kit::Window>,
     cx: &mut App,
@@ -260,10 +269,12 @@ fn resolve_initial_locale(args: &[String], prefs: &storage::WorkspacePrefs) -> L
     if args.iter().any(|a| a == "--chinese") {
         return Locale::Chinese;
     }
-    if let Some(lang) = prefs.language.as_deref() {
-        return Locale::from_host(lang);
-    }
-    platform::system_locale()
+    locale_for(prefs.language.as_deref())
+}
+
+/// 保存的语言选择对应的界面语言；没有选择时跟随系统。
+fn locale_for(language: Option<&str>) -> Locale {
+    language.map_or_else(platform::system_locale, Locale::from_host)
 }
 
 fn main() {
@@ -329,6 +340,7 @@ fn main() {
         dark: matches!(theme_pref, ThemePreference::Dark),
         glass: !has("--no-glass") && platform::backdrop().is_some(),
         follow_system: matches!(theme_pref, ThemePreference::System),
+        system_language: prefs.language.is_none(),
     };
 
     application()
@@ -370,4 +382,27 @@ fn main() {
             theme::apply(cx);
             workspace::open(cx, initial_paths, external_open_rx, handoff_payload);
         });
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+
+    fn resolve(args: &[&str], language: Option<&str>) -> Locale {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let mut prefs = storage::WorkspacePrefs::default();
+        prefs.language = language.map(str::to_string);
+        resolve_initial_locale(&args, &prefs)
+    }
+
+    #[test]
+    fn launch_flags_win_over_the_saved_language_and_no_choice_follows_the_system() {
+        for saved in [None, Some("zh_CN"), Some("en_US")] {
+            assert_eq!(resolve(&["--english"], saved), Locale::English);
+            assert_eq!(resolve(&["--chinese"], saved), Locale::Chinese);
+        }
+        assert_eq!(resolve(&[], Some("zh_CN")), Locale::Chinese);
+        assert_eq!(resolve(&[], Some("en_US")), Locale::English);
+        assert_eq!(resolve(&[], None), platform::system_locale());
+    }
 }

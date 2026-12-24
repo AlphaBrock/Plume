@@ -118,14 +118,6 @@ pub enum ImageInsertAction {
     CopyToCustomPath,
 }
 
-/// 图片上传服务类型（目前仅提供 PicGo app）
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ImageUploaderKind {
-    #[default]
-    PicGoApp,
-}
-
 /// 新建文件的默认换行符风格（Windows 默认 CRLF，其他平台默认 LF）
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -233,8 +225,6 @@ pub struct WorkspacePrefs {
     pub image_prepend_dot_slash: bool,
     /// 图像语法偏好：插入时自动转义图片 URL
     pub image_escape_url: bool,
-    /// 图像上传服务
-    pub image_uploader: ImageUploaderKind,
     /// PicGo (app) 可执行文件路径
     pub picgo_path: String,
     /// 主页卡片/列表视图偏好
@@ -281,6 +271,15 @@ impl SyncedSnapshot {
             *g = Some(snapshot);
         }
     }
+
+    /// 忘掉一项的旧值，下次保存时一定写出这一项。
+    fn forget(&self, key: &str) {
+        if let Ok(mut g) = self.0.lock()
+            && let Some(snapshot) = g.as_mut()
+        {
+            snapshot.remove(key);
+        }
+    }
 }
 
 impl Default for WorkspacePrefs {
@@ -321,7 +320,6 @@ impl Default for WorkspacePrefs {
             image_prefer_relative: false,
             image_prepend_dot_slash: false,
             image_escape_url: true,
-            image_uploader: ImageUploaderKind::PicGoApp,
             picgo_path: String::new(),
             home_grid: false,
             home_sort: HomeSort::Modified,
@@ -559,6 +557,14 @@ fn prefs_object(prefs: &WorkspacePrefs) -> Option<serde_json::Map<String, serde_
     }
 }
 
+/// 保存语言选择，`None` 为跟随系统。界面语言是各窗口共用的：别的窗口可能刚改过，
+/// 所以就算和这份设置里的旧值一样也要写出。
+pub fn save_language(prefs: &mut WorkspacePrefs, language: Option<&str>) {
+    prefs.language = language.map(str::to_string);
+    prefs.synced.forget("language");
+    save_prefs(prefs);
+}
+
 /// 以磁盘上的设置为底，覆盖上这份设置自上次同步以来改过的顶层项（没同步过就整份覆盖）
 fn merge_changed_prefs(
     prefs: &WorkspacePrefs,
@@ -612,6 +618,29 @@ mod tests {
         assert_eq!(load(r#"{"wide_paper": false}"#), PageWidth::Standard);
         assert_eq!(load(r#"{"wide_paper": true, "page_width": "full"}"#), PageWidth::Full);
         assert_eq!(load(r#"{"page_width": "standard"}"#), PageWidth::Standard);
+    }
+
+    #[test]
+    fn prefs_with_the_removed_uploader_option_still_load() {
+        let old = r#"{"image_uploader": "pic_go_app", "picgo_path": "C:/PicGo.exe", "language": "zh_CN"}"#;
+        let prefs: WorkspacePrefs = serde_json::from_str(old).unwrap();
+        assert_eq!(prefs.picgo_path, "C:/PicGo.exe");
+        assert_eq!(prefs.language.as_deref(), Some("zh_CN"));
+    }
+
+    /// 这个窗口一直是跟随系统，别的窗口改成了中文；在这里再选跟随系统也要写进文件
+    #[test]
+    fn going_back_to_the_system_language_is_written_over_another_windows_choice() {
+        let mut window = WorkspacePrefs::default();
+        window.synced.set(prefs_object(&window).unwrap());
+        let disk = r#"{"language": "zh_CN"}"#;
+        assert_eq!(merge_changed_prefs(&window, Some(disk))["language"], "zh_CN");
+        window.language = None;
+        window.synced.forget("language");
+        let written = merge_changed_prefs(&window, Some(disk));
+        assert!(written["language"].is_null());
+        let reloaded: WorkspacePrefs = serde_json::from_value(written.into()).unwrap();
+        assert!(reloaded.language.is_none());
     }
 
     /// 两个窗口各持一份设置：各自改不同的项、先后保存，谁也不冲掉谁的修改

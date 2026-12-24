@@ -82,6 +82,7 @@ impl MarkdownWorkspace {
             .into_any_element();
 
         let lang_label = match locale {
+            _ if cx.global::<crate::Shell>().system_language => locale.text("settings_language_system"),
             Locale::Chinese => "中文",
             Locale::English => "English",
         };
@@ -96,20 +97,19 @@ impl MarkdownWorkspace {
                     pal,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let cur = Self::locale(cx);
+                    let loc = Self::locale(cx);
+                    let cur = (!cx.global::<crate::Shell>().system_language).then_some(loc);
+                    let lang_opt = |label: &'static str, language: Option<&'static str>, locale: Option<Locale>| {
+                        MenuEntry::item(label, move |this, window, cx| {
+                            storage::save_language(&mut this.prefs, language);
+                            crate::apply_language(language, Some(window), cx);
+                        })
+                        .checked(cur == locale)
+                    };
                     let entries = vec![
-                        MenuEntry::item("中文", |this, window, cx| {
-                            this.prefs.language = Some("zh_CN".into());
-                            storage::save_prefs(&this.prefs);
-                            crate::apply_locale(Locale::Chinese, Some(window), cx);
-                        })
-                        .checked(cur == Locale::Chinese),
-                        MenuEntry::item("English", |this, window, cx| {
-                            this.prefs.language = Some("en_US".into());
-                            storage::save_prefs(&this.prefs);
-                            crate::apply_locale(Locale::English, Some(window), cx);
-                        })
-                        .checked(cur == Locale::English),
+                        lang_opt(loc.text("settings_language_system"), None, None),
+                        lang_opt("中文", Some("zh_CN"), Some(Locale::Chinese)),
+                        lang_opt("English", Some("en_US"), Some(Locale::English)),
                     ];
                     this.toggle_trigger_menu(lang_key, Anchor::TopRight, entries, cx);
                 })),
