@@ -4,6 +4,32 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.7.1] - 2026-12-24
+
+### Added
+
+- **Align and Distribute on the Whiteboard**: Align or evenly space the selected elements from the style panel, or align them with `Ctrl+Shift+Arrows`. Hold `Ctrl` while dragging, drawing or resizing to snap to neighbouring elements.
+- **Lock and Reuse Styles**: Lock elements with `Ctrl+Shift+L` so they cannot be moved or changed. Copy the style of one element to others with `Ctrl+Shift+C` and `Ctrl+Shift+V`, turn an existing shape into another one, and set the text alignment.
+- **Keep Using the Same Tool**: Press `Q` or click the pin in the toolbar to draw several elements in a row without picking the tool again.
+- **Type to Make a Callout**: Type `> [!TIP]` and a space or Enter to get a callout. All five kinds work, in upper or lower case.
+- **Follow the System Language**: Settings → General → Language can follow Windows, so you can go back to it after choosing a language.
+- **Clean Up Stray Backslashes**: When a document has backslashes left behind by the line break bug fixed below, the More menu offers to remove them all in one undoable step.
+
+### Improved & Performance
+
+- **Whiteboard Comments as To-Dos**: Comments stick to the shape they are placed on and move with it. Pins merge when zoomed out, show a preview on hover, and can be hidden with `Shift+C`. A comment can be resolved in one click from the list.
+- **New Style Panel**: Fill, stroke, sloppiness, edge and arrowhead options are shown as hand-drawn previews.
+- **More Natural Drawing**: Sticky notes look like paper taped to the board, and hand-drawn strokes have been reworked. Existing boards look slightly different when reopened, but positions and sizes stay the same.
+- **Complete Shortcut List**: The shortcuts panel now covers tables, find, source mode, the whiteboard and wiki links. Several descriptions there and in Settings were corrected.
+
+### Fixed
+
+- Fixed “Show in Folder” opening the wrong folder for images and videos with a relative path.
+- Fixed shortcuts that combine Shift with a digit or symbol doing nothing, such as `Ctrl+Shift+/`, `Ctrl+Shift+7` and `Alt+Shift+5`, and `Shift+1` on the whiteboard.
+- Fixed deleting a line break inside a paragraph, list, quote, callout, heading or table cell leaving a `\` or part of a `<br>` in the file.
+- Fixed `Shift+Enter` breaking bold text, inline code, formulas, highlights and links when the caret is inside them or at their edge.
+- Fixed typing right after an `&` stored as `&amp;` corrupting it.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added
