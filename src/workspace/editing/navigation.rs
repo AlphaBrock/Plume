@@ -217,8 +217,14 @@ impl MarkdownWorkspace {
             cur_rt.split_at(split_pos)
         };
 
-        // 段落内输入 `[TOC]` / `---` / `***` / `___` 或 ```lang 按回车：块级快捷转换
+        // 段落内输入 `[TOC]` / `---` / `***` / `___` 或 ```lang、引用内输入 `[!TIP]` 按回车：块级快捷转换
         if range.is_empty() {
+            if self.doc.convert_alert_tag_on_enter(idx) {
+                self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
+                self.schedule_caret_reveal(window, cx);
+                cx.notify();
+                return;
+            }
             if let Some(next_addr) = self.doc.convert_toc_paragraph_on_enter(idx) {
                 self.place_caret(next_addr, Caret::new(0), false);
                 self.trigger_flow_expand(next_addr.block_index(), None, cx);

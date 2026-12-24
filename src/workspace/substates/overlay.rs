@@ -20,10 +20,10 @@ pub(in crate::workspace) struct OverlayState {
     /// 左侧块级操作菜单（2×6 转换网格 + 动作 + 在下方添加子菜单）。
     pub(in crate::workspace) block_menu: Option<BlockMenuState>,
     pub(in crate::workspace) block_menu_anim_epoch: u64,
-    /// 表情符号选择器（用于 `/` 插入表情或点击高亮块图标更换表情）。
+    /// 表情符号选择器（用于 `/` 插入表情或点击提示块图标更换表情）。
     pub(in crate::workspace) emoji_picker: Option<EmojiPickerState>,
     pub(in crate::workspace) emoji_anim_epoch: u64,
-    /// 随机 Emoji 的种子（「随机」按钮和新建高亮块图标用）
+    /// 随机 Emoji 的种子（「随机」按钮和新建提示块图标用）
     pub(in crate::workspace) emoji_seed: u64,
     /// 输入 `:keyword` 触发的行内 Emoji 自动补全浮层
     pub(in crate::workspace) emoji_autocomplete: Option<EmojiAutocompleteState>,

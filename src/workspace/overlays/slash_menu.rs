@@ -1,4 +1,4 @@
-//! `/` 斜杠快速插入浮层、高亮块/表格尺寸共享子菜单与 ```` ``` ```` 代码围栏语言补全浮层。
+//! `/` 斜杠快速插入浮层、提示块/表格尺寸共享子菜单与 ```` ``` ```` 代码围栏语言补全浮层。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -90,7 +90,7 @@ impl MarkdownWorkspace {
         }
     }
 
-    /// 复用高亮块子菜单（NOTE / TIP / IMPORTANT / WARNING / CAUTION + 自定义 Emoji 高亮块），供 `/` 菜单与左侧块菜单共用。
+    /// 复用提示块子菜单（NOTE / TIP / IMPORTANT / WARNING / CAUTION + 自定义 Emoji 提示块），供 `/` 菜单与左侧块菜单共用。
     pub(in crate::workspace) fn render_callout_submenu(
         &self,
         pal: Palette,

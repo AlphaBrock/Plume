@@ -51,7 +51,7 @@ impl MarkdownWorkspace {
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-            // 交互式高亮块卡片：支持点击图标切换任意 Emoji，点击类型标签切换 5 种提示风格
+            // 交互式提示块卡片：支持点击图标切换任意 Emoji，点击类型标签切换 5 种提示风格
             if let RichBlock::Alert { kind, emoji, .. } = block {
                 let alert_kind = *kind;
                 let (accent, tint_bg) = alert_kind.colors(dark);

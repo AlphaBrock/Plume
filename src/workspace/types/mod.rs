@@ -98,7 +98,7 @@ pub(super) enum UpdateCheckState {
 pub(super) enum EmojiTarget {
     /// 在正文当前光标处插入表情符号
     Inline(LeafAddr, usize),
-    /// 修改指定高亮块（Alert）的自定义 Emoji 图标
+    /// 修改指定提示块（Alert）的自定义 Emoji 图标
     AlertBlock(u64),
 }
 

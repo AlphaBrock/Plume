@@ -710,6 +710,20 @@ fn empty_table_source(cols: usize, body_rows: usize) -> String {
 mod tests {
     use super::empty_table_source;
     use crate::markdown::richtext::{RichBlock, RichDoc};
+    use crate::ui::i18n::Locale;
+    use crate::workspace::MarkdownWorkspace;
+    use crate::workspace::types::{SLASH_SPECS, SlashKind};
+
+    #[test]
+    fn callouts_are_found_by_their_old_name_too() {
+        for locale in [Locale::Chinese, Locale::English] {
+            for query in ["提示块", "高亮块", "tishikuai", "gaoliangkuai", "callout"] {
+                let found = MarkdownWorkspace::filter_slash_indices_for(query, locale);
+                assert!(found.first().is_some_and(|&i| SLASH_SPECS[i].kind == SlashKind::CalloutMenu), "{query} {locale:?}");
+            }
+        }
+    }
+
 
     #[test]
     fn table_inserted_in_source_mode_is_a_table() {

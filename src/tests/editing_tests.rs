@@ -1,6 +1,7 @@
 //! 撤销分组与跨块选区。
 
 use crate::markdown::richtext::{DocPos, InlineFormat, LeafAddr, RichBlock, RichDoc};
+use crate::markdown::style::AlertKind;
 
 fn text_of(doc: &RichDoc, idx: usize) -> String {
     doc.blocks[idx].rich_text().map(|rt| rt.plain_text()).unwrap_or_default()
@@ -488,6 +489,55 @@ fn steps_after_a_depth_merge_into_one_undo_step() {
     assert_eq!(doc.undo_depth(), depth);
     doc.redo();
     assert!(matches!(doc.blocks[1], RichBlock::Heading { level: 2, .. }));
+}
+
+#[test]
+fn typing_an_alert_tag_in_a_quote_makes_a_callout() {
+    for kind in AlertKind::ALL {
+        let mut doc = RichDoc::from_markdown("", None);
+        type_chars(&mut doc, 0, &format!("> [!{}] 正文", kind.label().to_lowercase()));
+        assert!(matches!(&doc.blocks[0], RichBlock::Alert { kind: k, .. } if *k == kind), "{kind:?}");
+        assert_eq!(doc.to_markdown().trim_end(), format!("> [!{}]\n> 正文", kind.label()));
+    }
+
+    // 撤销先退回敲出来的原文，接着打字不再转换
+    let mut doc = RichDoc::from_markdown("", None);
+    type_chars(&mut doc, 0, "> [!TIP] ");
+    doc.undo();
+    assert!(matches!(doc.blocks[0], RichBlock::Blockquote { .. }));
+    assert_eq!(text_of(&doc, 0), "[!TIP] ");
+    type_chars(&mut doc, 0, " 原文");
+    assert!(matches!(doc.blocks[0], RichBlock::Blockquote { .. }));
+
+    // 标记不在开头、不认识的标记、普通引用都不动
+    for text in ["> 说明 [!TIP] x", "> [!ABC] x", "> 普通 引用"] {
+        let mut doc = RichDoc::from_markdown("", None);
+        type_chars(&mut doc, 0, text);
+        assert!(matches!(doc.blocks[0], RichBlock::Blockquote { .. }), "{text}");
+    }
+
+    // 只写了标记就回车，也变成提示块
+    let mut doc = RichDoc::from_markdown("", None);
+    type_chars(&mut doc, 0, "> [!WARNING]");
+    assert!(doc.convert_alert_tag_on_enter(0));
+    assert!(matches!(&doc.blocks[0], RichBlock::Alert { kind: AlertKind::Warning, content, .. } if content.is_empty()));
+    doc.undo();
+    assert_eq!(text_of(&doc, 0), "[!WARNING]");
+    let mut doc = RichDoc::from_markdown("> 引用", None);
+    assert!(!doc.convert_alert_tag_on_enter(0));
+}
+
+#[test]
+fn alert_tags_stay_plain_text_in_code_and_tables() {
+    let mut doc = RichDoc::from_markdown("```\n\n```\n\n| a |\n| --- |\n| b |\n", None);
+    for leaf in [LeafAddr::Block(0), LeafAddr::TableCell { block: 1, row: Some(0), col: 0 }] {
+        for ch in "> [!TIP] x".chars() {
+            let end = doc.leaf_rendered_text(leaf).len();
+            doc.type_in_leaf(leaf, end..end, &ch.to_string(), true, false);
+        }
+        assert!(doc.leaf_rendered_text(leaf).ends_with("> [!TIP] x"), "{leaf:?}");
+    }
+    assert!(!doc.blocks.iter().any(|b| matches!(b, RichBlock::Alert { .. } | RichBlock::Blockquote { .. })));
 }
 
 #[test]

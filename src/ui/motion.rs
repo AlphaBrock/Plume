@@ -83,7 +83,7 @@ pub const SPRING_MORPH: SpringParams = SpringParams::new(0.34, 0.86);
 pub const SPRING_FULLSCREEN: SpringParams = SpringParams::new(0.46, 0.92);
 /// 浮层、命令面板、查找栏、行内工具条、抽屉卡片：临界阻尼丝滑落位（零反向弹回，绝不显生硬或卡顿）
 pub const SPRING_POPOVER: SpringParams = SpringParams::new(0.22, 1.0);
-/// 锚定下拉菜单（高亮块类型、代码语言选择、更多菜单、右键/斜杠/块/Emoji 菜单）：清脆临界阻尼零回弹
+/// 锚定下拉菜单（提示块类型、代码语言选择、更多菜单、右键/斜杠/块/Emoji 菜单）：清脆临界阻尼零回弹
 pub const SPRING_MENU: SpringParams = SpringParams::new(0.19, 1.0);
 /// 页面与标签视图切换：临界阻尼零回弹（避免整页文字终点回弹造成抖动感）
 pub const SPRING_VIEW: SpringParams = SpringParams::new(0.24, 1.0);

@@ -4,7 +4,7 @@
 //! - 原生 `Heading1`–`Heading6` + 书签锚点 + Word 自动目录域（`[TOC]`）
 //! - 富文本行内样式（粗体/斜体/删除线/下划线/荧光高亮/上下标/按键 `<kbd>`/行内代码/Emoji 短码/超链接/硬换行）
 //! - 复用 `crate::markdown::highlight` 的语法高亮代码块（浅色配色，保留缩进与语言标签）
-//! - GitHub 5 种提示块与自定义 Emoji 高亮块（柔和底纹 + 左侧 3pt 主题色竖条）
+//! - GitHub 5 种提示块与自定义 Emoji 提示块（柔和底纹 + 左侧 3pt 主题色竖条）
 //! - 精确 `w:tblGrid` + `w:tblHeader` + `w:cantSplit` + 左中右对齐的 GFM 表格
 //! - 真多级列表（`numbering.xml`）与任务清单复选框
 //! - 原生可编辑 OMML 公式（mathra MathML 优先 + 纯 Rust 回退 + SVG 高清图兜底）

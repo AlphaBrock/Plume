@@ -11,7 +11,7 @@ pub(in crate::workspace) enum SlashKind {
     Ordered,
     Task,
     Quote,
-    /// 统一「高亮块 >」子菜单入口（包含 NOTE / TIP / IMPORTANT / WARNING / CAUTION 与自定义表情高亮块）
+    /// 统一「提示块 >」子菜单入口（包含 NOTE / TIP / IMPORTANT / WARNING / CAUTION 与自定义表情提示块）
     CalloutMenu,
     Alert(AlertKind),
     AlertEmoji,
@@ -137,7 +137,7 @@ pub(in crate::workspace) const SLASH_SPECS: &[SlashSpec] = &[
         kind: SlashKind::CalloutMenu,
         icon: "icons/sparkles.svg",
         color: 0xf97316,
-        keywords: &["callout", "alert", "highlight", "gaoliang", "glk", "tishi", "高亮块", "提示块"],
+        keywords: &["callout", "alert", "highlight", "tishikuai", "tsk", "gaoliangkuai", "glk", "提示块", "高亮块"],
     },
     // 14
     SlashSpec {
@@ -216,7 +216,7 @@ pub(in crate::workspace) const SLASH_SPECS: &[SlashSpec] = &[
         color: 0x64748b,
         keywords: &["html", "raw", "embed", "网页"],
     },
-    // 25..30：高亮块子项（空查询折叠在「高亮块 >」子菜单内，输入关键字时可直接搜索命中）
+    // 25..30：提示块子项（空查询折叠在「提示块 >」子菜单内，输入关键字时可直接搜索命中）
     SlashSpec {
         kind: SlashKind::Alert(AlertKind::Note),
         icon: "icons/info.svg",
@@ -251,7 +251,7 @@ pub(in crate::workspace) const SLASH_SPECS: &[SlashSpec] = &[
         kind: SlashKind::AlertEmoji,
         icon: "icons/sparkles.svg",
         color: 0xf97316,
-        keywords: &["callout", "emoji", "custom", "gaoliang", "表情高亮块", "自定义高亮块"],
+        keywords: &["callout", "emoji", "custom", "tishikuai", "gaoliangkuai", "表情提示块", "表情高亮块", "自定义高亮块"],
     },
     // 31：本地视频（支持拖拽、粘贴与行内直接播放）
     SlashSpec {
@@ -272,7 +272,7 @@ pub(in crate::workspace) const SLASH_SPECS: &[SlashSpec] = &[
 /// 空查询时顶部 6 列「基础」图标网格（2 行 × 6 列 = 12 项，整齐紧凑）
 pub(in crate::workspace) const SLASH_GRID_INDICES: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 pub(in crate::workspace) const SLASH_GRID_COLS: usize = 6;
-/// 空查询时下方「常用」彩色列表（表格、高亮块子菜单、表情符号、图片、视频等常用 Markdown 元素）
+/// 空查询时下方「常用」彩色列表（表格、提示块子菜单、表情符号、图片、视频等常用 Markdown 元素）
 pub(in crate::workspace) const SLASH_COMMON_INDICES: &[usize] = &[12, 13, 14, 15, 16, 31, 10, 32, 17, 18, 19, 20, 21, 22, 23, 24];
 
 #[derive(Clone, Copy, PartialEq, Eq)]

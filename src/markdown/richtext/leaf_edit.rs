@@ -261,11 +261,12 @@ impl RichDoc {
             return (caret, false);
         }
 
-        // 块级快捷触发（支持普通段落、列表续行子段落与无序列表内输入 `# ` / `- ` / `1. ` / `[]` / `[ ] ` / `- [ ] ` / `> `）
+        // 块级快捷触发（支持普通段落、列表续行子段落与无序列表内输入 `# ` / `- ` / `1. ` / `[]` / `[ ] ` / `- [ ] ` / `> `，
+        // 以及引用里输入 `[!TIP] `）
         if let LeafAddr::Block(idx) = addr
             && matches!(
             self.blocks.get(idx),
-            Some(RichBlock::Paragraph { .. } | RichBlock::BulletListItem { .. })
+            Some(RichBlock::Paragraph { .. } | RichBlock::BulletListItem { .. } | RichBlock::Blockquote { .. })
             )
         {
             let block_id = self.blocks[idx].id();
@@ -627,6 +628,24 @@ impl RichDoc {
                 return Some(0);
             }
             return None;
+        }
+
+        // 引用里输入 `[!TIP] ` 转为提示块：逐字敲 `> [!TIP] ` 时，敲完 `> ` 就已经是引用了
+        if let Some(RichBlock::Blockquote { id, content }) = self.blocks.get(idx) {
+            if !typed.ends_with(' ') {
+                return None;
+            }
+            let plain = content.rendered_text();
+            let tag = plain.get(..caret)?.strip_suffix(' ')?;
+            if tag.contains(char::is_whitespace) {
+                return None;
+            }
+            let kind = AlertKind::parse_tag(tag)?;
+            let id = *id;
+            let mut rt = content.clone();
+            rt.delete_range(0..caret);
+            self.blocks[idx] = RichBlock::Alert { id, kind, emoji: None, content: rt };
+            return Some(0);
         }
 
         let RichBlock::Paragraph { id, content } = self.blocks.get(idx)? else {

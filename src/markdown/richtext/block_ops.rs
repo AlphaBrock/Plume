@@ -254,6 +254,21 @@ impl RichDoc {
         self.dirty = true;
     }
 
+    /// 引用里只写了 `[!TIP]` 这样的标记时，按回车转换为空的提示块。
+    pub fn convert_alert_tag_on_enter(&mut self, index: usize) -> bool {
+        let Some(RichBlock::Blockquote { content, .. }) = self.blocks.get(index) else {
+            return false;
+        };
+        let Some(kind) = AlertKind::parse_tag(&content.rendered_text()) else {
+            return false;
+        };
+        self.convert_to_alert(index, kind, None);
+        if let Some(RichBlock::Alert { content, .. }) = self.blocks.get_mut(index) {
+            *content = RichText::default();
+        }
+        true
+    }
+
     pub fn convert_to_code_block(&mut self, index: usize, lang: &str) {
         let Some(block) = self.blocks.get(index).cloned() else {
             return;

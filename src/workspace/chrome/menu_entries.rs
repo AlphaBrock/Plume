@@ -46,7 +46,7 @@ impl MarkdownWorkspace {
             .collect()
     }
 
-    /// 格式栏高亮块下拉。
+    /// 格式栏提示块下拉。
     pub(in crate::workspace) fn toolbar_alert_menu(&self, cx: &App) -> Vec<MenuEntry> {
         let locale = Self::locale(cx);
         let dark = theme::is_dark(cx);
@@ -293,7 +293,7 @@ impl MarkdownWorkspace {
             .collect()
     }
 
-    /// 高亮块左上角“类型”切换下拉，当前类型打勾。
+    /// 提示块左上角“类型”切换下拉，当前类型打勾。
     pub(in crate::workspace) fn alert_kind_menu(&self, block_id: u64, current: AlertKind, cx: &App) -> Vec<MenuEntry> {
         let locale = Self::locale(cx);
         let dark = theme::is_dark(cx);
