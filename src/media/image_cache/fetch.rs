@@ -615,7 +615,10 @@ pub fn resolve_image_source(
     is_zh: bool,
 ) -> ImageSource {
     match lookup_image_or_load(uri.as_ref(), base_dir) {
-        ImageLookup::Ready(img) => ImageSource::Render(img.render_image.clone()),
+        ImageLookup::Ready(img) => {
+            super::round_when_drawn(&img.render_image);
+            ImageSource::Render(img.render_image.clone())
+        }
         ImageLookup::Loading => ImageSource::Render(loading_placeholder_image(dark, is_zh)),
         ImageLookup::Failed => ImageSource::Render(error_placeholder_image(dark, is_zh)),
     }
@@ -696,6 +699,28 @@ mod tests {
         assert_eq!(opened, [true, false, false]);
         host.join().unwrap();
         assert!(!remote_image_opens(&url), "图床连不上");
+    }
+
+    #[test]
+    fn rounded_document_images_keep_their_corner_pixels() {
+        use crate::media::image_cache::corner_radius;
+        assert_eq!(corner_radius(219.0, 400.0), 0.0);
+        assert_eq!(corner_radius(400.0, 119.0), 0.0);
+        assert!(corner_radius(220.0, 120.0) > 0.0);
+
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="red"/></svg>"#;
+        let (cached, _, _) = rasterize_svg_bytes(svg, 760.0, 1.0).unwrap();
+        let path = "C:/plume-rounded-test/a.png";
+        seed_cached_image(path, None, cached);
+        let ImageSource::Render(drawn) = resolve_image_source(&path.into(), None, false, true) else {
+            panic!("the image is ready");
+        };
+        let ImageLookup::Ready(cached) = lookup_image_or_load(path, None) else {
+            panic!("the image is ready");
+        };
+        assert_eq!(drawn.id, cached.render_image.id);
+        let rgba = cached.to_rgba().unwrap();
+        assert_eq!((&rgba[..4], &rgba[rgba.len() - 4..]), (&[255, 0, 0, 255][..], &[255, 0, 0, 255][..]));
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod directx_atlas;
 mod directx_devices;
 mod directx_renderer;
 mod live_image;
+mod rounded_images;
 
 use std::sync::{
     Arc,
@@ -17,6 +18,7 @@ use windows::Win32::Foundation::HWND;
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 pub use directx_renderer::D3D11Renderer;
 pub use live_image::{LiveImage, RequestPresent};
+pub use rounded_images::{RoundedCorners, forget_rounded_image, round_image};
 
 /// Text rendering preferences used by the D3D11 glyph shaders.
 #[derive(Clone, Copy)]

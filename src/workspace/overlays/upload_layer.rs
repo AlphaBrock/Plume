@@ -296,7 +296,7 @@ impl MarkdownWorkspace {
                     }
                     let mark = match item.phase {
                         UploadPhase::Failed(_) => failed_tag(&ws, item, w, h, locale),
-                        _ => Some(busy_cover(item, w, h, 0.0, pal.paper_bg, reduce_motion)),
+                        _ => Some(busy_cover(item, w, h, image_cache::corner_radius(w, h), pal.paper_bg, reduce_motion)),
                     };
                     let id = ElementId::from((ElementId::from(("upload-mark", leaf)), ordinal.to_string()));
                     marks.extend(mark.map(|el| (rect, div().id(id).child(el).into_any_element())));

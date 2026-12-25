@@ -36,7 +36,7 @@ pub(crate) use wrapper::*;
 
 pub use frame_pacing::{WindowSight, window_sight};
 #[cfg(feature = "d3d11")]
-pub use gpui_renderer_d3d11::LiveImage;
+pub use gpui_renderer_d3d11::{LiveImage, RoundedCorners, forget_rounded_image, round_image};
 pub use platform::WindowsPlatform;
 pub use util::set_ui_scale_spec;
 pub use window::{suspend_window_gpu_for_minimize, trim_window_gpu_memory};

@@ -18,6 +18,7 @@ use gpui::{
 };
 
 use crate::live_image::{self, RequestPresent};
+use crate::rounded_images::{self, RoundedCorners};
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
@@ -178,6 +179,14 @@ impl DirectXAtlas {
                 None => live.left(hwnd),
             }
         }
+    }
+
+    /// Plume patch: the tiles of the images that are drawn with rounded corners.
+    pub(crate) fn rounded_tiles(&self) -> Vec<(AtlasTile, RoundedCorners)> {
+        rounded_images::all()
+            .into_iter()
+            .filter_map(|(image_id, corners)| Some((self.existing_tile(image_id)?, corners)))
+            .collect()
     }
 
     fn existing_tile(&self, image_id: ImageId) -> Option<AtlasTile> {

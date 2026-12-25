@@ -183,6 +183,7 @@ impl Region {
 
 /// 把图片画进圆角矩形 `frame` 里：GPUI 只能按矩形裁剪，图片放大盖到画布圆角时会露出直角。
 /// 这里中间一段整块画，靠近上下边缘的几行按圆角弧线逐设备像素收窄裁剪区，拼出圆角。
+/// 图片自己的四角保持原样：给一个看不出来的圆角，渲染层就不会再按正文大图的规则裁它。
 /// `hole` 那一块不画，留给盖在上面的清楚的那张：带透明的图画两遍，半透明的边会变深。
 fn paint_image_in_rounded_rect(
     image: &Arc<gpui_kit::RenderImage>,
@@ -197,7 +198,7 @@ fn paint_image_in_rounded_rect(
             return;
         }
         window.with_content_mask(Some(gpui_kit::ContentMask { bounds: clip }), |window| {
-            let _ = window.paint_image(rect, rect, gpui_kit::Corners::default(), image.clone(), 0, false);
+            let _ = window.paint_image(rect, rect, gpui_kit::Corners::all(px(0.01)), image.clone(), 0, false);
         });
     };
     let paint = |clip: Bounds<Pixels>, window: &mut Window| {

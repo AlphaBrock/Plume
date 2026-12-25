@@ -140,6 +140,28 @@ pub fn pixel_exact_size(img: &CachedImage, logical_width: f32) -> Option<(f32, f
     Some((img.width as f32 / scale, img.height as f32 / scale))
 }
 
+/// 大图的圆角半径（逻辑像素，和导出的网页一致），以及显示到多大才加：小徽章、SVG 按钮保留原来的轮廓。
+const CORNER_RADIUS: f32 = 8.0;
+const ROUNDED_MIN_WIDTH: f32 = 220.0;
+const ROUNDED_MIN_HEIGHT: f32 = 120.0;
+
+/// 显示成 `w`×`h`（逻辑像素）的图片该用多大的圆角。正文图片和 HTML 卡片里的图片都按这条规则。
+pub fn corner_radius(w: f32, h: f32) -> f32 {
+    if w >= ROUNDED_MIN_WIDTH && h >= ROUNDED_MIN_HEIGHT { CORNER_RADIUS } else { 0.0 }
+}
+
+/// 正文图片由 `gpui-base` 直接画，没有设圆角的地方：登记给渲染层，画的时候再裁。像素不变，复制出来的还是整张图。
+pub(super) fn round_when_drawn(image: &RenderImage) {
+    let scale = display_scale();
+    let corners = gpui_platform_windows::RoundedCorners {
+        radius: CORNER_RADIUS * scale,
+        // 画的时候尺寸已取整到屏幕像素，留半个像素
+        min_width: ROUNDED_MIN_WIDTH * scale - 0.5,
+        min_height: ROUNDED_MIN_HEIGHT * scale - 0.5,
+    };
+    gpui_platform_windows::round_image(image.id, corners);
+}
+
 /// 当前界面是否为深色模式：供内嵌 Excalidraw 白板数据的 SVG 光栅化时决定是否做 Excalidraw 风格反色。
 static DARK_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -275,6 +297,7 @@ pub fn drain_dropped_images(window: &mut gpui_kit::Window) {
         _ => return,
     };
     for img in pending {
+        gpui_platform_windows::forget_rounded_image(img.id);
         let _ = window.drop_image(img);
     }
 }

@@ -1299,7 +1299,7 @@ impl MarkdownWorkspace {
                     .w(px(dw))
                     .h(px(dh));
                 // 大幅截图赋予温和圆角，小尺寸徽章/SVG 按钮保留原矢量轮廓
-                let radius = if dw >= 220.0 && dh >= 120.0 { 6.0 } else { 0.0 };
+                let radius = image_cache::corner_radius(dw, dh);
                 if radius > 0.0 {
                     el = el.rounded(px(radius)).overflow_hidden();
                 }

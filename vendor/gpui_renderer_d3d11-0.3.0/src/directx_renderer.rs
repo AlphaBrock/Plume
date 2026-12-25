@@ -782,10 +782,14 @@ impl D3D11Renderer {
         }
 
         if !scene.polychrome_sprites.is_empty() {
+            let sprites = crate::rounded_images::round_sprites(
+                &scene.polychrome_sprites,
+                &self.atlas.rounded_tiles(),
+            );
             self.pipelines.poly_sprites.update_buffer(
                 &devices.device,
                 &devices.device_context,
-                &scene.polychrome_sprites,
+                &sprites,
             )?;
         }
 
