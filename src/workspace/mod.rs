@@ -927,6 +927,7 @@ impl Render for MarkdownWorkspace {
             self.task_check_anim = None;
         }
         self.last_reduce_motion = cx.reduce_motion();
+        crate::media::image_cache::set_reduce_motion(self.last_reduce_motion);
         // 段落聚焦模式（F8）聚光灯平滑透明度推进
         let want_focus_dim = if self.prefs.focus_mode { 0.30 } else { 1.0 };
         if (self.focus_dim_spring.target() - want_focus_dim).abs() > 0.001 {

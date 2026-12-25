@@ -729,6 +729,9 @@ impl MarkdownWorkspace {
             &img_url_val,
             base_dir_img.as_deref(),
         );
+        let animation = image_cache::get_cached_image(&img_url_val, base_dir_img.as_deref())
+            .and_then(|img| img.animation.clone())
+            .and_then(|animation| Some((animation.playing()?, animation)));
         let url_for_zoom = img_url_val.clone();
         let alt_for_zoom = img_alt_val.clone();
         let is_wb_svg = image_cache::cached_image_has_embedded_scene(&img_url_val, base_dir_img.as_deref())
@@ -822,6 +825,20 @@ impl MarkdownWorkspace {
                                 cx,
                             );
                         })),
+                    )
+                })
+                .when_some(animation, |bar, (playing, animation)| {
+                    let (icon, tip) = if playing {
+                        ("icons/pause.svg", locale.text("image_anim_pause"))
+                    } else {
+                        ("icons/play.svg", locale.text("image_anim_play"))
+                    };
+                    bar.child(
+                        tool_icon_btn(("btn-img-play", block_id), pal, false, icon, tip)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                animation.toggle();
+                                cx.notify();
+                            })),
                     )
                 })
                 .child(

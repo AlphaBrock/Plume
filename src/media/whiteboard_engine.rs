@@ -383,6 +383,7 @@ fn draw_transparent(
         logical_width: (px_w as f32 / scale).max(1.0),
         logical_height: (px_h as f32 / scale).max(1.0),
         has_embedded_scene: false,
+        animation: None,
     })
 }
 

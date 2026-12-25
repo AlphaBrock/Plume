@@ -67,6 +67,7 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::live_image::RequestPresent;
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -97,6 +98,8 @@ pub struct D3D11Renderer {
     /// Last non-minimized physical dimensions, used as a safety fallback if draw
     /// is ever invoked before a restore `WM_SIZE` resizes the swapchain back.
     pre_minimize_size: Option<(u32, u32)>,
+    /// Plume patch: lets a live image ask for a new presentation of the window.
+    request_present: Option<RequestPresent>,
 }
 
 /// Direct3D objects
@@ -243,7 +246,14 @@ impl D3D11Renderer {
             skip_draws: false,
             minimized_suspended: false,
             pre_minimize_size: None,
+            request_present: None,
         })
+    }
+
+    /// Plume patch: turns on live images in this window. `request_present` must make the window
+    /// call [`draw`](Self::draw) soon, even if its scene has not changed.
+    pub fn play_live_images(&mut self, request_present: RequestPresent) {
+        self.request_present = Some(request_present);
     }
 
     /// Returns the atlas used to store sprites for this renderer.
@@ -421,6 +431,10 @@ impl D3D11Renderer {
             {
                 self.try_resize(size(DevicePixels(w as i32), DevicePixels(h as i32)))?;
             }
+        }
+        if let Some(request_present) = &self.request_present {
+            self.atlas
+                .sync_live_images(scene, self.hwnd.0 as isize, request_present);
         }
         self.render(scene, background_appearance)?;
         self.present()
@@ -1550,6 +1564,9 @@ impl OpaqueQuadPipeline {
 
 impl Drop for D3D11Renderer {
     fn drop(&mut self) {
+        for live in crate::live_image::all() {
+            live.left(self.hwnd.0 as isize);
+        }
         #[cfg(debug_assertions)]
         if let Some(devices) = &self.devices {
             report_live_objects(&devices.device).ok();

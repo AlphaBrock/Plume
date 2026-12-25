@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
-    sync::{Arc, Once, atomic::AtomicBool},
+    sync::{Arc, Once, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -61,6 +61,8 @@ pub struct WindowsWindowState {
     /// Set to ask the vsync thread for a frame (see [`request_vsync_frame`]); shared with the
     /// platform's `TrackedWindow`.
     pub frame_requested: Arc<AtomicBool>,
+    /// Plume patch: the next frame must present the scene again even if nothing in it changed.
+    pub present_requested: Arc<AtomicBool>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
@@ -153,7 +155,16 @@ impl WindowsWindowState {
         let font_params = system_font_rendering_params();
         #[cfg(feature = "d3d11")]
         let font_params = font_params.into();
-        let renderer = graphics.create_renderer(hwnd, font_params)?;
+        let mut renderer = graphics.create_renderer(hwnd, font_params)?;
+        let frame_requested = Arc::new(AtomicBool::new(false));
+        let present_requested = Arc::new(AtomicBool::new(false));
+        renderer.play_live_images({
+            let (frame, present) = (frame_requested.clone(), present_requested.clone());
+            Arc::new(move || {
+                present.store(true, Ordering::Release);
+                request_vsync_frame(&frame);
+            })
+        });
         let callbacks = Callbacks::default();
         let input_handler = None;
         let pending_surrogate = None;
@@ -180,7 +191,8 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
-            frame_requested: Arc::new(AtomicBool::new(false)),
+            frame_requested,
+            present_requested,
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),

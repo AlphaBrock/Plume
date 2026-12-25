@@ -76,6 +76,7 @@ impl VectorView {
             logical_width: width as f32 / scale,
             logical_height: height as f32 / scale,
             has_embedded_scene: matches!(self.source, Source::Svg { has_scene: true, .. }),
+            animation: None,
         })
     }
 

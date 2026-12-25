@@ -13,8 +13,11 @@ use windows::Win32::Graphics::{
 
 use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
-    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+    AtlasTextureList, AtlasTile, Bounds, DevicePixels, ImageId, PlatformAtlas, Point,
+    RenderImageParams, Scene, Size,
 };
+
+use crate::live_image::{self, RequestPresent};
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
@@ -156,6 +159,51 @@ impl DirectXAtlas {
         removed
     }
 
+    /// Plume patch: brings the tiles of the live images in `scene` up to date, and tells every live
+    /// image whether the window shows it.
+    pub(crate) fn sync_live_images(
+        &self,
+        scene: &Scene,
+        hwnd: isize,
+        request_present: &RequestPresent,
+    ) {
+        for live in live_image::all() {
+            let tile = self.existing_tile(live.image_id()).filter(|tile| {
+                scene.polychrome_sprites.iter().any(|sprite| {
+                    sprite.tile.texture_id == tile.texture_id && sprite.tile.tile_id == tile.tile_id
+                })
+            });
+            match tile {
+                Some(tile) => live.drawn_in(hwnd, request_present, |bgra| self.rewrite(&tile, bgra)),
+                None => live.left(hwnd),
+            }
+        }
+    }
+
+    fn existing_tile(&self, image_id: ImageId) -> Option<AtlasTile> {
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id,
+            frame_index: 0,
+        });
+        self.state
+            .lock()
+            .get_or_insert_with(key, &mut || Ok(None))
+            .ok()
+            .flatten()
+    }
+
+    /// Writes new pixels over an image tile. Pixels of another size are ignored.
+    fn rewrite(&self, tile: &AtlasTile, bgra: &[u8]) {
+        let size = tile.bounds.size;
+        if bgra.len() != size.width.0 as usize * size.height.0 as usize * 4 {
+            return;
+        }
+        let lock = self.state.lock();
+        if let Some(texture) = lock.backend.texture(tile.texture_id) {
+            texture.upload(&lock.backend.device_context, tile.bounds, bgra);
+        }
+    }
+
     pub(crate) fn handle_device_lost(
         &self,
         device: &ID3D11Device,
@@ -179,7 +227,23 @@ impl PlatformAtlas for DirectXAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        // Plume patch: a live image whose tile was dropped comes back with its newest frame.
+        let live = match &key {
+            AtlasKey::Image(params) if params.frame_index == 0 => live_image::find(params.image_id),
+            _ => None,
+        };
+        let Some(live) = live else {
+            return self.state.lock().get_or_insert_with(key, build);
+        };
+        let mut inserted = false;
+        let tile = self.state.lock().get_or_insert_with(key, &mut || {
+            inserted = true;
+            build()
+        })?;
+        if inserted && let Some(tile) = &tile {
+            live.with_pixels(|bgra| self.rewrite(tile, bgra));
+        }
+        Ok(tile)
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -502,8 +566,7 @@ fn etagere_point_to_device(value: etagere::Point) -> Point<DevicePixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{ImageId, RenderImageParams};
-    use std::borrow::Cow;
+    use std::{borrow::Cow, sync::Arc};
     use windows::Win32::{
         Foundation::HMODULE,
         Graphics::{
@@ -593,6 +656,99 @@ mod tests {
             reused_tile.texture_id, keeper_tile.texture_id,
             "removed shared-page tile space must be reusable without allocating a new page"
         );
+    }
+
+    /// Reads one pixel of an image tile back from the GPU.
+    fn first_pixel(atlas: &DirectXAtlas, tile: &AtlasTile) -> [u8; 4] {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+        };
+        let lock = atlas.state.lock();
+        let source = &lock.backend.texture(tile.texture_id).unwrap().texture;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        let mut staging = None;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            source.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            lock.backend
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .unwrap();
+            let staging = staging.unwrap();
+            let context = &lock.backend.device_context;
+            context.CopyResource(&staging, source);
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+            let at = tile.bounds.origin;
+            let offset = at.y.0 as usize * mapped.RowPitch as usize + at.x.0 as usize * 4;
+            let pixel = *mapped.pData.cast::<u8>().add(offset).cast::<[u8; 4]>();
+            context.Unmap(&staging, 0);
+            pixel
+        }
+    }
+
+    #[test]
+    fn test_live_image_rewrites_its_tile_and_survives_eviction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let size = Size {
+            width: DevicePixels(300),
+            height: DevicePixels(100),
+        };
+        let key = make_image_key(42);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let presents = Arc::new(AtomicUsize::new(0));
+        let live = live_image::LiveImage::new(ImageId(42), {
+            let wakes = wakes.clone();
+            move || {
+                wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let request_present: RequestPresent = Arc::new({
+            let presents = presents.clone();
+            move || {
+                presents.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let frame = |value: u8| vec![value; 300 * 100 * 4];
+
+        let tile = insert_tile(&atlas, key.clone(), size);
+        live.publish(frame(7));
+        assert_eq!(presents.load(Ordering::Relaxed), 0, "no window shows it yet");
+
+        // The scene has no sprites: the image is out of view.
+        atlas.sync_live_images(&Scene::default(), 1, &request_present);
+        assert!(live.windows().is_empty());
+        assert_eq!(first_pixel(&atlas, &tile), [0; 4]);
+
+        live.drawn_in(1, &request_present, |bgra| atlas.rewrite(&tile, bgra));
+        assert_eq!((live.windows(), wakes.load(Ordering::Relaxed)), (vec![1], 1));
+        assert_eq!(first_pixel(&atlas, &tile), [7; 4]);
+
+        live.publish(frame(9));
+        assert_eq!(presents.load(Ordering::Relaxed), 1);
+        live.drawn_in(1, &request_present, |bgra| atlas.rewrite(&tile, bgra));
+        assert_eq!(first_pixel(&atlas, &tile), [9; 4]);
+        live.drawn_in(1, &request_present, |_| panic!("the tile already has this frame"));
+
+        // A frame of another size is ignored, and a tile made anew has the newest frame.
+        atlas.rewrite(&tile, &[1; 8]);
+        assert_eq!(first_pixel(&atlas, &tile), [9; 4]);
+        atlas.remove(&key);
+        let tile = insert_tile(&atlas, key.clone(), size);
+        assert_eq!(first_pixel(&atlas, &tile), [9; 4]);
+
+        drop(live);
+        atlas.remove(&key);
+        let tile = insert_tile(&atlas, key, size);
+        assert_eq!(first_pixel(&atlas, &tile), [0; 4]);
     }
 
     #[test]

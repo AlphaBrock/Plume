@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use gpui_kit::{ImageSource, SharedUri};
 
+use crate::media::image_cache::anim::{AnimSource, is_animated};
 use crate::media::image_cache::decode::{
     DecodePermit, data_uri_bytes, decode_data_uri, decode_data_uri_max, decode_image_bytes_max,
     decode_image_bytes_viewer, error_placeholder_image, loading_placeholder_image, needs_browser_svg_raster,
@@ -22,6 +23,10 @@ use crate::platform;
 /// 预写入缓存（例如粘贴剪贴板图片后立即可见，零闪烁）。
 pub fn seed_cached_image(raw_uri: &str, base_dir: Option<&Path>, img: CachedImage) {
     let norm = normalize_uri(raw_uri);
+    let img = match resolve_local_image_path(&norm, base_dir) {
+        Some(path) => img.animated_from(AnimSource::File(path)),
+        None => img,
+    };
     let key = cache_key_for(&norm, base_dir);
     if let Ok(mut s) = store().lock() {
         s.insert(key, CacheEntry::Ready(Arc::new(img)));
@@ -41,6 +46,10 @@ pub fn reuse_cached_image(old_uri: &str, base_dir: Option<&Path>, new_uri: &str)
     };
     if let Some(&width) = s.fit_widths.get(&old_key) {
         s.fit_widths.insert(new_key.clone(), width);
+    }
+    // 传完可能会删掉本地副本，动图改从新地址的磁盘缓存接着读
+    if let (Some(animation), Some(path)) = (&img.animation, disk_cache_path(&normalize_uri(new_uri))) {
+        animation.add_source(AnimSource::File(path));
     }
     s.insert(new_key, CacheEntry::Ready(img));
 }
@@ -183,6 +192,7 @@ fn load_for_display(
         std::fs::read(&path)
             .map_err(|e| e.to_string())
             .and_then(|bytes| decode_bytes_with_svg_upgrade(&bytes, path.to_str(), max_w))
+            .map(|(img, svg)| (img.animated_from(AnimSource::File(path)), svg))
     } else {
         Err("image not found".to_string())
     }
@@ -190,6 +200,14 @@ fn load_for_display(
 
 /// 后台加载结束：回填缓存（文档已关则丢弃）、登记复杂 SVG 升级、唤醒重绘。
 fn finish_display_load(key: String, res: Result<(CachedImage, Option<Vec<u8>>), String>) {
+    if let Ok((img, _)) = &res
+        && img.animation.is_some()
+    {
+        let old = store().lock().ok().and_then(|s| s.entries.get(&key)?.entry.image().cloned());
+        if let Some(old) = old {
+            img.continue_from(&old);
+        }
+    }
     let mut pending_svg = None;
     let mut inserted = false;
     if let Ok(mut s) = store().lock() {
@@ -244,7 +262,8 @@ fn load_full_resolution(
         fetch_and_decode_remote(norm, MAX_DECODE_WIDTH)
     } else if let Some(path) = resolve_local_image_path(norm, base_dir) {
         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-        decode_bytes_with_svg_upgrade(&bytes, path.to_str(), MAX_DECODE_WIDTH)
+        let (img, svg) = decode_bytes_with_svg_upgrade(&bytes, path.to_str(), MAX_DECODE_WIDTH)?;
+        Ok((img.animated_from(AnimSource::File(path)), svg))
     } else {
         Err("image not found".to_string())
     }
@@ -269,13 +288,13 @@ pub fn load_image_full(raw_uri: &str, base_dir: Option<&Path>) -> Result<Arc<Cac
 /// 可能读盘或联网，请在后台线程调用。
 pub fn load_image_original(raw_uri: &str, base_dir: Option<&Path>) -> Result<(Arc<CachedImage>, Option<VectorView>), String> {
     let norm = normalize_uri(raw_uri);
-    let (bytes, hint) = if norm.starts_with("data:") {
+    let (bytes, hint, file) = if norm.starts_with("data:") {
         let (bytes, mime) = data_uri_bytes(&norm)?;
-        (bytes, Some(mime))
+        (bytes, Some(mime), None)
     } else if is_remote_uri(&norm) {
-        (read_remote_bytes(&norm)?, Some(norm.clone()))
+        (read_remote_bytes(&norm)?, Some(norm.clone()), disk_cache_path(&norm))
     } else if let Some(path) = resolve_local_image_path(&norm, base_dir) {
-        (std::fs::read(&path).map_err(|e| e.to_string())?, path.to_str().map(str::to_string))
+        (std::fs::read(&path).map_err(|e| e.to_string())?, path.to_str().map(str::to_string), Some(path))
     } else {
         return Err("image not found".to_string());
     };
@@ -292,13 +311,21 @@ pub fn load_image_original(raw_uri: &str, base_dir: Option<&Path>) -> Result<(Ar
         let shown = get_cached_image(raw_uri, base_dir).map_or_else(|| load_image_full(raw_uri, base_dir), Ok)?;
         return Ok((shown, None));
     };
-    drop(bytes);
     let img = decoded?;
-    if let Some(hit) = get_cached_image(raw_uri, base_dir)
+    let hit = get_cached_image(raw_uri, base_dir);
+    if let Some(hit) = &hit
         && hit.width == img.width
         && hit.height == img.height
     {
-        return Ok((hit, None));
+        return Ok((hit.clone(), None));
+    }
+    let img = match file {
+        Some(path) => img.animated_from(AnimSource::File(path)),
+        None if is_animated(&bytes) => img.animated_from(AnimSource::Bytes(bytes.into())),
+        None => img,
+    };
+    if let Some(hit) = &hit {
+        img.continue_from(hit);
     }
     Ok((Arc::new(img), None))
 }
@@ -361,16 +388,22 @@ fn decode_bytes_with_svg_upgrade(
 }
 
 fn fetch_and_decode_remote(url: &str, max_width: u32) -> Result<(CachedImage, Option<Vec<u8>>), String> {
+    let disk_path = disk_cache_path(url);
+    // 动图播放时从磁盘缓存里逐帧读
+    let animated = |(img, svg): (CachedImage, _)| match &disk_path {
+        Some(path) => (img.animated_from(AnimSource::File(path.clone())), svg),
+        None => (img, svg),
+    };
     // 1. 先检查磁盘缓存
-    if let Some(disk_path) = disk_cache_path(url)
-        && let Ok(cached_bytes) = std::fs::read(&disk_path)
+    if let Some(disk_path) = &disk_path
+        && let Ok(cached_bytes) = std::fs::read(disk_path)
     {
         if let Ok(decoded) = decode_bytes_with_svg_upgrade(&cached_bytes, Some(url), max_width) {
-            return Ok(decoded);
+            return Ok(animated(decoded));
         }
-        let _ = std::fs::remove_file(&disk_path);
+        let _ = std::fs::remove_file(disk_path);
     }
-    download_and_decode(url, max_width)
+    download_and_decode(url, max_width).map(animated)
 }
 
 /// 不看磁盘缓存，真的去下载一次：原生 WinHTTP（自动代理 + TLS 1.2/1.3 回退 + 自动解压）
@@ -725,6 +758,7 @@ mod tests {
             logical_width: w as f32,
             logical_height: h as f32,
             has_embedded_scene: false,
+            animation: None,
         })
     }
 

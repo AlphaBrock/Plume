@@ -1479,7 +1479,9 @@ impl WindowsWindowInner {
             |(at, source)| (Some(at), source),
         );
         request_frame(RequestFrameOptions {
-            require_presentation: false,
+            // Plume patch: a live image has a new frame. A clean window presents the scene it has
+            // without rendering its views.
+            require_presentation: self.state.present_requested.swap(false, Ordering::AcqRel),
             force_render,
             signal_at,
             signal_source,

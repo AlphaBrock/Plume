@@ -45,6 +45,10 @@ mod unavailable {
     pub(crate) enum GraphicsRenderer {}
 
     impl GraphicsRenderer {
+        pub(crate) fn play_live_images(&mut self, _request_present: Arc<dyn Fn() + Send + Sync>) {
+            match *self {}
+        }
+
         pub(crate) fn resize(&mut self, _size: Size<DevicePixels>) {
             match *self {}
         }

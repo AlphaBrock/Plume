@@ -4,6 +4,12 @@
 
 All notable changes to Plume are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Animated Images**: GIF, APNG and animated WebP images now play in documents and the image viewer, and stop while they are out of sight. Pause or play them from the image toolbar, the right-click menu or the viewer. They do not play by themselves when animations are reduced.
+
 ## [0.7.1] - 2026-12-24
 
 ### Added

@@ -1531,6 +1531,24 @@ mod tests {
         assert!(body.contains("src=\"data:image/svg+xml;base64,"));
     }
 
+    /// 动图原样放进去，导出后还是动图
+    #[test]
+    fn animated_images_keep_all_their_frames() {
+        let dir = std::env::temp_dir().join(format!("plume-export-gif-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            for shade in [0u8, 120, 240] {
+                encoder.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(3, 3, image::Rgba([shade, 0, 0, 255])))).unwrap();
+            }
+        }
+        fs::write(dir.join("a.gif"), &gif).unwrap();
+        let body = markdown_to_html_body_with_base("![pic](a.gif)\n", false, Some(&dir));
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(body.contains(&format!("src=\"data:image/gif;base64,{}\"", base64_encode(&gif))));
+    }
+
     #[test]
     fn formulas_export_as_svg_and_broken_ones_keep_their_source() {
         // 公式现排成 SVG，不再依赖编辑器里是否出过图；写错的保留源码

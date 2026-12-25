@@ -643,6 +643,17 @@ impl ImageLightboxView {
         });
     }
 
+    /// 动图的播放 / 暂停；不是动图时返回 `false`
+    fn toggle_animation(&self, cx: &mut Context<Self>) -> bool {
+        let animation = self.current_image().and_then(|img| img.animation.clone());
+        let Some(animation) = animation.filter(|animation| animation.playing().is_some()) else {
+            return false;
+        };
+        animation.toggle();
+        cx.notify();
+        true
+    }
+
     fn copy_image(&self, window: &mut Window, cx: &mut Context<Self>) {
         let img = self.current_image();
         let url = self.url.clone();
@@ -971,6 +982,17 @@ impl Render for ImageLightboxView {
         } else {
             ("icons/maximize.svg", locale.text("image_zoom_fit"))
         };
+        // 动图：播放 / 暂停
+        let play_btn = current_img.as_ref().and_then(|img| img.animation.as_ref()?.playing()).map(|playing| {
+            let (icon, tip) = if playing {
+                ("icons/pause.svg", locale.text("image_anim_pause_space"))
+            } else {
+                ("icons/play.svg", locale.text("image_anim_play_space"))
+            };
+            lb_icon_btn("img-lb-play", icon, tip, c).on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_animation(cx);
+            }))
+        });
         let zoom_bar = h_flex()
             .absolute()
             .bottom(px(18.))
@@ -996,6 +1018,9 @@ impl Render for ImageLightboxView {
                     }])
                     // 点在缩放条上不触发拖动 / 关闭
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when_some(play_btn, |bar, play| {
+                        bar.child(play).child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(c.divider))
+                    })
                     .child(
                         lb_icon_btn("img-lb-zoom-out", "icons/zoom-out.svg", locale.text("image_zoom_out"), c)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1230,6 +1255,7 @@ impl Render for ImageLightboxView {
                         cx.stop_propagation();
                         this.zoom_by(1.0 / LIGHTBOX_ZOOM_STEP, None, false, window, cx);
                     }
+                    "space" if !ctrl && this.toggle_animation(cx) => cx.stop_propagation(),
                     "0" => {
                         cx.stop_propagation();
                         this.reset_fit(window, cx);

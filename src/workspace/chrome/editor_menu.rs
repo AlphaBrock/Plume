@@ -507,6 +507,22 @@ impl MarkdownWorkspace {
         Some(reveal_entry(locale.text("ctx_reveal_image"), path))
     }
 
+    /// 动图的播放 / 暂停，静态图没有
+    fn image_play_entry(&self, locale: Locale, url: &str) -> Option<MenuEntry> {
+        let image = image_cache::get_cached_image(url, self.asset_base_dir().as_deref())?;
+        let animation = image.animation.clone()?;
+        let (label, icon) = if animation.playing()? {
+            ("image_anim_pause", "icons/pause.svg")
+        } else {
+            ("image_anim_play", "icons/play.svg")
+        };
+        let entry = MenuEntry::item(locale.text(label), move |_, _, cx| {
+            animation.toggle();
+            cx.notify();
+        });
+        Some(entry.icon(icon, None))
+    }
+
     fn image_menu(&self, locale: Locale, source: SourceSpot) -> Vec<MenuEntry> {
         let Some((addr, _, alt, url)) = self.selected_image_info() else {
             return vec![locate_entry(locale, source)];
@@ -530,6 +546,7 @@ impl MarkdownWorkspace {
             paste_entry(locale),
             sep(),
         ];
+        out.splice(1..1, self.image_play_entry(locale, &url));
         let mut place = Vec::new();
         if self.is_whiteboard_image(&url)
             && let Some(id) = self.doc.blocks.get(addr.block_index()).map(RichBlock::id)
@@ -634,6 +651,7 @@ impl MarkdownWorkspace {
             .icon("icons/copy.svg", None),
             MenuEntry::separator(),
         ];
+        out.splice(1..1, self.image_play_entry(locale, &url));
         let mut place = self.upload_menu_entries(locale, &url);
         place.extend(self.image_place_entry(locale, &url));
         if !place.is_empty() {

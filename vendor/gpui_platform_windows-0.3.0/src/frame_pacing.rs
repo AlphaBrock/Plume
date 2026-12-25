@@ -15,9 +15,10 @@ use windows::Win32::{
         Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
     },
     UI::WindowsAndMessaging::{
-        GW_HWNDPREV, GWL_EXSTYLE, GetForegroundWindow, GetLayeredWindowAttributes, GetWindow,
-        GetWindowLongPtrW, GetWindowRect, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY,
-        WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
+        GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetLayeredWindowAttributes, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+        LWA_COLORKEY, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT, WS_THICKFRAME,
     },
 };
 
@@ -136,16 +137,42 @@ impl WindowPacing {
             .covered_checked
             .is_none_or(|at| now.saturating_duration_since(at) >= COVERED_CHECK_INTERVAL)
         {
-            self.covered = is_covered(hwnd);
+            self.covered = is_covered(hwnd, false);
             self.covered_checked = Some(now);
         }
         self.covered
     }
 }
 
+/// Plume patch: whether anyone can see a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowSight {
+    OnScreen,
+    /// One opaque window in front hides all of it, or it is on another virtual desktop. Nothing
+    /// tells when that ends.
+    Covered,
+    /// Minimized, hidden or closed. It draws again when it comes back.
+    Hidden,
+}
+
+/// Plume patch: see [`WindowSight`]. `hwnd` is a raw window handle; callable from any thread.
+pub fn window_sight(hwnd: isize) -> WindowSight {
+    let hwnd = HWND(hwnd as _);
+    if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+        WindowSight::Hidden
+    } else if !is_window_presentable(hwnd)
+        || (unsafe { GetForegroundWindow() } != hwnd && is_covered(hwnd, true))
+    {
+        WindowSight::Covered
+    } else {
+        WindowSight::OnScreen
+    }
+}
+
 /// Whether one opaque window in front hides all of `hwnd`. Click-through and see-through windows
 /// do not count, so an overlay across the screen never slows down what is visible behind it.
-fn is_covered(hwnd: HWND) -> bool {
+/// `trust_apps` takes app windows that may be see-through as opaque: see [`is_app_window`].
+fn is_covered(hwnd: HWND, trust_apps: bool) -> bool {
     let Some(area) = frame_bounds(hwnd) else {
         return false;
     };
@@ -160,7 +187,7 @@ fn is_covered(hwnd: HWND) -> bool {
         if unsafe { GetWindowRect(above, &mut rect) }.is_err() || !contains(&rect, &area) {
             continue;
         }
-        if !is_see_through(above)
+        if !is_see_through(above, trust_apps)
             && is_window_presentable(above)
             && frame_bounds(above).is_some_and(|bounds| contains(&bounds, &area))
         {
@@ -170,11 +197,24 @@ fn is_covered(hwnd: HWND) -> bool {
     false
 }
 
-fn is_see_through(hwnd: HWND) -> bool {
+/// Whether these styles are those of a normal app window: a title bar, resizable borders and a
+/// place in the taskbar. Browsers and other apps that draw with DirectComposition look like this,
+/// panels and overlays of the system do not.
+fn is_app_window(style: u32, ex_style: u32) -> bool {
+    let frame = WS_CAPTION.0 | WS_THICKFRAME.0;
+    style & frame == frame && ex_style & WS_EX_TOOLWINDOW.0 == 0
+}
+
+fn is_see_through(hwnd: HWND, trust_apps: bool) -> bool {
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if style & WS_EX_TRANSPARENT.0 != 0 {
+        return true;
+    }
     // Windows without a redirection bitmap may be see-through too, and nothing tells: the host of
     // the emoji panel covers the whole screen that way, but so do browsers.
-    if style & (WS_EX_TRANSPARENT.0 | WS_EX_NOREDIRECTIONBITMAP.0) != 0 {
+    if style & WS_EX_NOREDIRECTIONBITMAP.0 != 0
+        && !(trust_apps && is_app_window(unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32, style))
+    {
         return true;
     }
     if style & WS_EX_LAYERED.0 == 0 {
@@ -236,6 +276,16 @@ mod tests {
             }
         }
         f64::from(frames) / (ticks as f64 * tick.as_secs_f64())
+    }
+
+    #[test]
+    fn app_windows_are_told_from_panels_and_overlays() {
+        // Like Edge, an Electron app, the host of the emoji panel and a shell overlay.
+        assert!(is_app_window(0x16cf_0000, 0x0020_0100));
+        assert!(is_app_window(0x16cf_0000, 0x0028_0100));
+        assert!(!is_app_window(0x9400_0000, 0x0020_0000));
+        assert!(!is_app_window(0x9400_0000, 0x0820_0080));
+        assert!(!is_app_window(0x16cf_0000, WS_EX_TOOLWINDOW.0));
     }
 
     #[test]

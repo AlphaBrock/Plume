@@ -3,6 +3,7 @@
 //! - 内存中同步保留 `Arc<RenderImage>` 与原始 PNG / RGBA 像素，既可供 GPUI 零延迟渲染，也可供 `Ctrl+C` 一键复制真图片到系统剪贴板
 //! - 加载中与加载失败均渲染清晰的矢量提示卡片，彻底告别“图片静默消失”
 
+mod anim;
 mod blur;
 mod css_vars;
 mod decode;
@@ -31,6 +32,7 @@ pub use decode::{
 };
 #[cfg(test)]
 pub use decode::decode_png_with_logical_size;
+pub use anim::{Animation, set_reduce_motion};
 pub use blur::blurred_thumb;
 pub use fetch::{
     ImageLookup, cached_image_has_embedded_scene, cached_image_is_full, fit_display_width,
@@ -196,11 +198,19 @@ pub struct CachedImage {
     pub logical_height: f32,
     /// 该 SVG 是否内嵌了可编辑的 Excalidraw 白板场景数据（按内容检测，不依赖文件名后缀）。
     pub has_embedded_scene: bool,
+    /// 动图的播放状态；静态图没有。`render_image` 里始终只有第一帧。
+    pub animation: Option<Arc<Animation>>,
 }
 
 impl CachedImage {
-    #[inline]
+    /// 占多少内存：像素，加上动图播放时要用的。
     pub fn byte_size(&self) -> usize {
+        self.pixel_bytes() + self.animation.as_ref().map_or(0, |animation| animation.byte_size())
+    }
+
+    /// 像素占多少字节，也是 GPU 纹理的大小。
+    #[inline]
+    fn pixel_bytes(&self) -> usize {
         (self.width as usize)
             .saturating_mul(self.height as usize)
             .saturating_mul(4)
@@ -643,8 +653,9 @@ mod mem_diag {
         let gpu = s
             .entries
             .values()
-            .filter(|e| e.gpu_resident && e.entry.image().is_some())
-            .map(|e| e.entry.byte_size())
+            .filter(|e| e.gpu_resident)
+            .filter_map(|e| e.entry.image())
+            .map(|img| img.pixel_bytes())
             .sum::<usize>();
         let Ok(mut last) = LAST.lock() else { return };
         let now = Instant::now();

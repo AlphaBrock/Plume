@@ -8,6 +8,7 @@ use image::{Frame, RgbaImage};
 use resvg::usvg;
 use tiny_skia::{Pixmap, Transform};
 
+use crate::media::image_cache::anim::{self, AnimSource};
 use crate::media::image_cache::{
     CachedImage, MAX_DECODE_HEIGHT, MAX_DECODE_PIXELS, MAX_DECODE_WIDTH, percent_decode_utf8,
     system_fontdb,
@@ -92,6 +93,7 @@ pub fn decode_png_with_logical_size(
         logical_width: logical_width.max(1.0),
         logical_height: logical_height.max(1.0),
         has_embedded_scene: false,
+        animation: None,
     })
 }
 
@@ -195,6 +197,7 @@ fn rasterize_svg_with_options(
             logical_width: logical_w,
             logical_height: logical_h,
             has_embedded_scene,
+            animation: None,
         },
         logical_w,
         logical_h,
@@ -398,6 +401,7 @@ pub(super) fn decode_image_bytes_max(
         logical_width: logical_w as f32,
         logical_height: logical_h as f32,
         has_embedded_scene: false,
+        animation: None,
     })
 }
 
@@ -465,7 +469,8 @@ pub(super) fn decode_data_uri(uri: &str) -> Result<CachedImage, String> {
 
 pub(super) fn decode_data_uri_max(uri: &str, max_width: u32) -> Result<CachedImage, String> {
     let (bytes, mime) = data_uri_bytes(uri)?;
-    decode_image_bytes_max(&bytes, Some(&mime), max_width)
+    let img = decode_image_bytes_max(&bytes, Some(&mime), max_width)?;
+    Ok(if anim::is_animated(&bytes) { img.animated_from(AnimSource::Bytes(bytes.into())) } else { img })
 }
 
 /// 取出 data: URI 里的图片字节与 MIME 类型
@@ -537,6 +542,7 @@ pub(super) fn decode_image_bytes_viewer(bytes: &[u8], hint: Option<&str>) -> Opt
             logical_width: src_w as f32,
             logical_height: src_h as f32,
             has_embedded_scene: false,
+            animation: None,
         })
     })())
 }
