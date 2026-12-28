@@ -4,6 +4,17 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.7.3] - 2026-12-28
+
+### Added
+
+- **Image & Diagram Viewer in Exported Web Pages**: Clicking an image, Mermaid diagram or whiteboard in an exported HTML file opens an offline viewer where you can zoom with the scroll wheel or pinch, drag to pan, double-click to switch between Fit and 1:1, view full screen, copy a sharp image, or download a PNG. Wide vector diagrams stay crisp at any zoom level.
+
+### Fixed
+
+- Fixed copying a Mermaid diagram, whiteboard or SVG image from the editor or image viewer producing a blurry bitmap; copied images are now rendered at high resolution from the original vector size in the background.
+- Fixed exported Word (`.docx`) documents with large or complex Mermaid diagrams lagging heavily when scrolling or zooming in Word and WPS; Mermaid diagrams, whiteboards and complex SVGs are now embedded as high-resolution PNGs, while lightweight SVG icons keep their vector track.
+
 ## [0.7.2] - 2026-12-25
 
 ### Added
