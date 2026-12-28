@@ -4,7 +4,8 @@ use std::io::Cursor;
 use std::sync::{Arc, OnceLock};
 
 use gpui_kit::RenderImage;
-use image::{Frame, RgbaImage};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, Frame, ImageEncoder, RgbaImage};
 use resvg::usvg;
 use tiny_skia::{Pixmap, Transform};
 
@@ -15,13 +16,33 @@ use crate::media::image_cache::{
 };
 use crate::platform;
 
-pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let img = RgbaImage::from_raw(width, height, rgba.to_vec())
+fn encode_rgba_to_png_with(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    compression: CompressionType,
+) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| "invalid RGBA buffer".to_string())?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err("invalid RGBA buffer".to_string());
+    }
     let mut out = Vec::new();
-    img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+    PngEncoder::new_with_quality(&mut out, compression, FilterType::Sub)
+        .write_image(rgba, width, height, ExtendedColorType::Rgba8)
         .map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    encode_rgba_to_png_with(rgba, width, height, CompressionType::Fast)
+}
+
+/// 文件导出（如 DOCX）用标准压缩级别编码 PNG，在保持快速编码的同时显著减小文档体积。
+pub fn encode_rgba_to_png_compact(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    encode_rgba_to_png_with(rgba, width, height, CompressionType::Default)
 }
 
 pub fn rgba_vec_to_render_image(mut rgba: Vec<u8>, width: u32, height: u32) -> Option<Arc<RenderImage>> {
@@ -37,21 +58,23 @@ pub fn rgba_to_render_image(rgba: &[u8], width: u32, height: u32) -> Option<Arc<
     rgba_vec_to_render_image(rgba.to_vec(), width, height)
 }
 
+pub(super) fn looks_like_svg_uri(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    if lower.starts_with("data:image/svg+xml") || lower.starts_with("image/svg+xml") {
+        return true;
+    }
+    let path_part = lower.split_once('#').map_or(lower.as_str(), |(p, _)| p);
+    let path_part = path_part.split_once('?').map_or(path_part, |(p, _)| p);
+    path_part.ends_with(".svg") || path_part.ends_with(".svgz")
+}
+
 pub(super) fn looks_like_svg(bytes: &[u8], hint: Option<&str>) -> bool {
     // 已知光栅图魔数（PNG/JPEG/GIF/WebP/BMP/ICO）绝不误判为 SVG，避免路径含 "svg" 子串时把真图片当 XML 解析失败
     if image::guess_format(bytes).is_ok() {
         return false;
     }
-    if let Some(h) = hint {
-        let lower = h.trim().to_ascii_lowercase();
-        let mime_svg = lower.starts_with("image/svg+xml");
-        let path_part = lower
-            .split_once('#')
-            .map_or(lower.as_str(), |(p, _)| p);
-        let path_part = path_part.split_once('?').map_or(path_part, |(p, _)| p);
-        if mime_svg || path_part.ends_with(".svg") || path_part.ends_with(".svgz") {
-            return true;
-        }
+    if hint.is_some_and(looks_like_svg_uri) {
+        return true;
     }
     let prefix = bytes.iter().copied().take(2048).collect::<Vec<_>>();
     let s = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
@@ -511,9 +534,7 @@ pub(super) fn viewer_decode_dims(width: u32, height: u32) -> Option<(u32, u32)> 
     Some((((f64::from(width) * scale).round() as u32).max(1), ((f64::from(height) * scale).round() as u32).max(1)))
 }
 
-/// 看图弹窗用的光栅图解码：不受编辑区 1600px 上限约束，逻辑尺寸即原图像素尺寸（超过上限时像素缩小、逻辑尺寸不变）。
-/// SVG 返回 `None`，由调用方按矢量图处理。
-pub(super) fn decode_image_bytes_viewer(bytes: &[u8], hint: Option<&str>) -> Option<Result<CachedImage, String>> {
+fn decode_raster_rgba_viewer(bytes: &[u8], hint: Option<&str>) -> Option<Result<(RgbaImage, u32, u32), String>> {
     if bytes.is_empty() {
         return Some(Err("empty image data".to_string()));
     }
@@ -532,19 +553,44 @@ pub(super) fn decode_image_bytes_viewer(bytes: &[u8], hint: Option<&str>) -> Opt
         let dyn_img = reader.decode().map_err(|e| e.to_string())?;
         let (src_w, src_h) = (dyn_img.width(), dyn_img.height());
         let rgba_img = shrink_to_rgba(dyn_img, viewer_decode_dims(src_w, src_h));
-        let (w, h) = (rgba_img.width(), rgba_img.height());
-        let render_image = rgba_vec_to_render_image(rgba_img.into_raw(), w, h)
-            .ok_or_else(|| "RenderImage failed".to_string())?;
-        Ok(CachedImage {
-            render_image,
-            width: w,
-            height: h,
-            logical_width: src_w as f32,
-            logical_height: src_h as f32,
-            has_embedded_scene: false,
-            animation: None,
-        })
+        Ok((rgba_img, src_w, src_h))
     })())
+}
+
+/// 看图弹窗用的光栅图解码：不受编辑区 1600px 上限约束，逻辑尺寸即原图像素尺寸（超过上限时像素缩小、逻辑尺寸不变）。
+/// SVG 返回 `None`，由调用方按矢量图处理。
+pub(super) fn decode_image_bytes_viewer(bytes: &[u8], hint: Option<&str>) -> Option<Result<CachedImage, String>> {
+    let (rgba_img, src_w, src_h) = match decode_raster_rgba_viewer(bytes, hint)? {
+        Ok(res) => res,
+        Err(err) => return Some(Err(err)),
+    };
+    let (w, h) = (rgba_img.width(), rgba_img.height());
+    let Some(render_image) = rgba_vec_to_render_image(rgba_img.into_raw(), w, h) else {
+        return Some(Err("RenderImage failed".to_string()));
+    };
+    Some(Ok(CachedImage {
+        render_image,
+        width: w,
+        height: h,
+        logical_width: src_w as f32,
+        logical_height: src_h as f32,
+        has_embedded_scene: false,
+        animation: None,
+    }))
+}
+
+/// 复制图片用的光栅图解码：直接输出非预乘 RGBA（受看图弹窗同套上限保护），省去创建 GPU `RenderImage`。
+/// SVG 返回 `None`，由调用方按矢量图高倍光栅化。
+pub(super) fn decode_raster_rgba_for_copy(
+    bytes: &[u8],
+    hint: Option<&str>,
+) -> Option<Result<(Vec<u8>, u32, u32), String>> {
+    decode_raster_rgba_viewer(bytes, hint).map(|res| {
+        res.map(|(rgba_img, _, _)| {
+            let (w, h) = (rgba_img.width(), rgba_img.height());
+            (rgba_img.into_raw(), w, h)
+        })
+    })
 }
 
 fn render_badge_svg(svg: &str, w: u32, h: u32) -> Arc<RenderImage> {

@@ -656,13 +656,17 @@ impl ImageLightboxView {
     }
 
     fn copy_image(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let vector = self.vector.clone();
         let img = self.current_image();
         let url = self.url.clone();
+        let loading_full = self.loading_full;
         let _ = self.workspace.update(cx, |ws, cx| {
-            if let Some(cached) = img {
-                ws.copy_cached_image_to_clipboard(cached, window, cx);
-            } else if !url.is_empty() {
+            if let Some(vector) = vector {
+                ws.copy_vector_to_clipboard(vector, window, cx);
+            } else if !url.is_empty() && (loading_full || img.is_none()) {
                 ws.copy_image_to_clipboard(url, window, cx);
+            } else if let Some(cached) = img {
+                ws.copy_cached_image_to_clipboard(cached, window, cx);
             }
         });
     }

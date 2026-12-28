@@ -3,7 +3,8 @@
 //!   `mermaid-svg`、`mathra` 与 `resvg` / `miniz_oxide` 引擎；
 //! - 公式：`mathra` 出的 MathML → 原生 Word OMML，mathra 排不了的回退内置纯 Rust LaTeX → MathML，
 //!   产出原生可双击编辑公式；
-//! - Mermaid 与 SVG 图片按 `[MS-ODRAWXML]` 双轨嵌入（2× 高清 PNG 兜底 + `asvg:svgBlip` 矢量图）。
+//! - Mermaid / 白板与复杂 SVG 按原始尺寸光栅化为高清 PNG 嵌入（避免 Word 实时重绘矢量图卡顿）；
+//!   轻量外部 `.svg` 图标继续按 `[MS-ODRAWXML]` 双轨嵌入（高清 PNG + `asvg:svgBlip`）。
 
 mod builder;
 mod math_omml;
@@ -261,10 +262,10 @@ mod tests {
         // 原生可编辑 OMML 公式
         assert!(doc.contains("<m:oMath>"));
         assert!(doc.contains("<m:oMathPara>"));
-        // 双轨 Mermaid 矢量图（PNG 兜底 + asvg:svgBlip）
-        assert!(doc.contains("asvg:svgBlip"));
+        // Mermaid 图表以高清 PNG 嵌入，不附带易导致 Word 滚动卡顿的 asvg:svgBlip
+        assert!(!doc.contains("asvg:svgBlip"), "Mermaid diagrams should embed as HD PNG without svgBlip");
         assert!(rels.contains("media/image1.png"));
-        assert!(rels.contains("media/image2.svg"));
+        assert!(!rels.contains(".svg"));
         // 原生脚注 + 超链接 + 任务列表复选框 + 高亮 + kbd
         assert!(doc.contains("<w:footnoteReference w:id=\"1\"/>"));
         assert!(footnotes.contains("<w:footnote w:id=\"1\">"));
@@ -621,7 +622,8 @@ mod tests {
         assert_eq!(doc.matches("<w:footnoteReference ").count(), 3);
         assert!(!notes.contains("<w:footnoteReference "), "{notes}");
         assert_eq!(notes.matches("二，见").count(), 2, "{notes}");
-        assert!(notes.contains("asvg:svgBlip"), "{notes}");
+        assert!(notes.contains("<w:drawing>") && notes.contains("prst=\"rect\""), "{notes}");
+        assert!(!notes.contains("asvg:svgBlip"), "Mermaid in footnotes must also avoid svgBlip: {notes}");
     }
 
     #[test]
@@ -669,5 +671,86 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let photo = image::load_from_memory(&unzip_and_verify(&bytes)["word/media/image1.jpeg"]).unwrap();
         assert_eq!((photo.width(), photo.height()), (1, 2));
+    }
+
+    #[test]
+    fn mermaid_diagrams_export_as_hd_png_without_svg_blip() {
+        let md = "```mermaid\nflowchart LR\n  A[\"Step 1: Fetch SIEM Tasks (200ms)\"] --> B[\"Step 2: Parse JSON & Normalize\"]\n  B --> C[\"Step 3: Enrich OCSF Fields\"]\n  C --> D[\"Step 4: Send HTTPS mTLS Gateway\"]\n  D --> E[\"Step 5: Record Latency & Update State\"]\n  D -.-> F[\"Step 6: Retry Queue Buffer\"]\n```\n";
+        let bytes = render_docx("Mermaid HD", md, &ExportScope::new(None)).unwrap();
+        let files = unzip_and_verify(&bytes);
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        let types = String::from_utf8(files["[Content_Types].xml"].clone()).unwrap();
+        assert!(!doc.contains("asvg:svgBlip"), "Mermaid must not emit asvg:svgBlip");
+        assert!(doc.contains("prst=\"rect\""), "Mermaid diagram must keep square corners");
+        assert!(!files.keys().any(|k| k.ends_with(".svg")), "no .svg asset should be packaged for Mermaid");
+        assert!(!types.contains("Extension=\"svg\""));
+
+        let png = files.get("word/media/image1.png").expect("Mermaid PNG present");
+        let (w, h) = image::ImageReader::new(std::io::Cursor::new(png))
+            .with_guessed_format()
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        // 宽流程图应基于 SVG 原始尺寸放大（远高于旧版 A4 600px × 2 = 1200px），且受单边 8192px 上限保护
+        assert!(w > 1800 && w <= 8192, "expected HD natural-scale PNG width, got {w}x{h}");
+        assert!(h > 200 && h <= 8192, "unexpected height {w}x{h}");
+
+        let cx_at = doc.find("<wp:extent cx=\"").unwrap() + 15;
+        let cx: i64 = doc[cx_at..][..doc[cx_at..].find('"').unwrap()].parse().unwrap();
+        assert!(cx <= xml::MAX_IMAGE_W_EMU, "display width {cx} must fit A4 content area");
+    }
+
+    #[test]
+    fn complex_local_svg_drops_svg_blip_while_simple_icon_keeps_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "plume-docx-svg-policy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 轻量图标保留双轨，并支持放大显示尺寸高清光栅化
+        std::fs::write(
+            dir.join("simple.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#06c"/></svg>"##,
+        )
+        .unwrap();
+        // 复杂流程图 SVG（含 marker + 宽画布 + 多 text）必须去掉 asvg:svgBlip，只嵌高清 PNG
+        let complex_svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="500"><defs><marker id="a" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z"/></marker></defs>{}</svg>"##,
+            (0..12)
+                .map(|i| format!(r##"<rect x="{}" y="50" width="160" height="80" fill="#eef"/><text x="{}" y="95">Node {i}</text>"##, i * 190 + 10, i * 190 + 30))
+                .collect::<String>()
+        );
+        std::fs::write(dir.join("complex.svg"), complex_svg).unwrap();
+
+        let md = "![simple](simple.svg)\n\n<img src=\"simple.svg\" width=\"360\" />\n\n![complex](complex.svg)\n";
+        let bytes = render_docx("SVG Policy", md, &ExportScope::new(Some(&dir))).unwrap();
+        let files = unzip_and_verify(&bytes);
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+
+        // 前两处 simple.svg 保留双轨，第三处 complex.svg 不得附带 asvg:svgBlip
+        assert_eq!(doc.matches("asvg:svgBlip").count(), 2, "only the 2 simple SVGs should emit svgBlip");
+        assert_eq!(doc.matches("prst=\"rect\"").count(), 3, "all SVGs keep square corners");
+
+        // 32px simple.svg 被 width="360" 拉大时，PNG 兜底图应达到 3×360 = 1080px（而非模糊 96px）
+        let mut png_dims: Vec<(u32, u32)> = files
+            .iter()
+            .filter(|(k, _)| k.starts_with("word/media/") && k.ends_with(".png"))
+            .map(|(_, v)| {
+                image::ImageReader::new(std::io::Cursor::new(v))
+                    .with_guessed_format()
+                    .unwrap()
+                    .into_dimensions()
+                    .unwrap()
+            })
+            .collect();
+        png_dims.sort_unstable();
+        assert_eq!(png_dims[0], (96, 96), "32x32 icon at 3x: {png_dims:?}");
+        assert_eq!(png_dims[1], (1080, 1080), "upscaled 360px icon at 3x: {png_dims:?}");
+        assert!(png_dims[2].0 >= 4800 && png_dims[2].0 <= 8192, "2400x500 complex SVG rendered HD: {png_dims:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

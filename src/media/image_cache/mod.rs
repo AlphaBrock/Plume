@@ -27,19 +27,18 @@ pub(crate) use css_vars::resolve_css_vars;
 
 pub use decode::{
     bgra_pixmap_to_render_image, decode_base64_str, decode_image_bytes, encode_base64,
-    encode_rgba_to_png, parse_svg, rasterize_path_svg_bytes, rasterize_svg_bytes,
-    rasterize_svg_bytes_for_display, svg_pixmap_to_render_image,
+    encode_rgba_to_png, encode_rgba_to_png_compact, parse_svg, rasterize_path_svg_bytes,
+    rasterize_svg_bytes, rasterize_svg_bytes_for_display, svg_pixmap_to_render_image,
 };
 #[cfg(test)]
 pub use decode::decode_png_with_logical_size;
 pub use anim::{Animation, set_reduce_motion};
 pub use blur::blurred_thumb;
 pub use fetch::{
-    ImageLookup, cached_image_has_embedded_scene, cached_image_is_full, fit_display_width,
-    get_cached_image,
-    is_image_loading_or_reloading, load_image_full, load_image_original, lookup_image_or_load, remote_image_opens,
-    read_source_bytes, reload_image, resolve_image_source, reuse_cached_image,
-    seed_cached_image,
+    ImageLookup, cached_image_has_embedded_scene, fit_display_width, get_cached_image,
+    is_image_loading_or_reloading, load_image_for_copy, load_image_full, load_image_original,
+    lookup_image_or_load, read_source_bytes, reload_image, remote_image_opens,
+    resolve_image_source, reuse_cached_image, seed_cached_image,
 };
 
 use disk::{disk_cache_path, pending_browser_svgs, write_disk_cache};

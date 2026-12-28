@@ -601,6 +601,7 @@
   "export_images_skipped": "有 {count} 张图片没有放进导出文件：图片不在文档所在文件夹或工作区里，或者超过 20 MB",
   "export_outline_open": "展开大纲",
   "export_outline_close": "收起大纲",
+  "export_download_png": "下载高清图片",
   "exported_notice": "已导出 {name}",
   "exported_reveal_action": "查看文件",
   "replaced_notice": "已替换 {count} 处",

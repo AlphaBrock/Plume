@@ -20,8 +20,20 @@ struct ClipboardGuard;
 
 impl ClipboardGuard {
     fn open() -> anyhow::Result<Self> {
-        unsafe { OpenClipboard(None) }.context("OpenClipboard failed")?;
-        Ok(Self)
+        // 剪贴板历史或其它程序可能短暂占用剪贴板，做几次短退避重试避免偶发失败
+        let mut last_err = None;
+        for attempt in 0..8 {
+            match unsafe { OpenClipboard(None) } {
+                Ok(()) => return Ok(Self),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt + 1 < 8 {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap()).context("OpenClipboard failed")
     }
 }
 

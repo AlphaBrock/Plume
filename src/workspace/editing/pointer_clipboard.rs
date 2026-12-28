@@ -19,7 +19,8 @@ use crate::markdown::richtext::{
 };
 use crate::markdown::html_to_md::{escape_inline_text, escape_plain_text, format_link_url};
 use crate::markdown::TableAlign;
-use crate::media::image_cache;
+use crate::media::{image_cache, mermaid_engine};
+use crate::media::vector_view::VectorView;
 use crate::platform::clipboard_html::ClipboardHtml;
 use crate::{platform, storage};
 use crate::ui::wysiwyg::hit_test_leaves;
@@ -437,41 +438,88 @@ impl MarkdownWorkspace {
         None
     }
 
+    fn spawn_copy_rgba_to_clipboard<F>(
+        &self,
+        render: F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce() -> Result<(Vec<u8>, u32, u32), String> + Send + 'static,
+    {
+        cx.spawn_in(window, async move |_, cx| {
+            let res: anyhow::Result<()> = cx
+                .background_spawn(async move {
+                    let (rgba, width, height) = render().map_err(anyhow::Error::msg)?;
+                    #[cfg(windows)]
+                    {
+                        let png = image_cache::encode_rgba_to_png(&rgba, width, height)
+                            .map_err(anyhow::Error::msg)?;
+                        platform::write_image_to_clipboard(&png, &rgba, width, height)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = (rgba, width, height);
+                        Err(anyhow::anyhow!("image clipboard unsupported"))
+                    }
+                })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let locale = Self::locale(cx);
+                match res {
+                    Ok(()) => {
+                        window.push_notification(
+                            Notification::success(locale.text("image_copied_notice")),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        window.push_notification(
+                            Notification::error(locale.format("error_notice", "error", &err)),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(in crate::workspace) fn copy_cached_image_to_clipboard(
         &self,
         cached: Arc<image_cache::CachedImage>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let locale = Self::locale(cx);
-        #[cfg(windows)]
-        let res = cached
-            .to_rgba()
-            .and_then(|rgba| {
-                let png = image_cache::encode_rgba_to_png(&rgba, cached.width, cached.height)?;
-                Ok((png, rgba))
-            })
-            .map_err(anyhow::Error::msg)
-            .and_then(|(png, rgba)| {
-                platform::write_image_to_clipboard(&png, &rgba, cached.width, cached.height)
-            });
-        #[cfg(not(windows))]
-        let res: anyhow::Result<()> = Err(anyhow::anyhow!("image clipboard unsupported"));
+        self.spawn_copy_rgba_to_clipboard(
+            move || Ok((cached.to_rgba()?, cached.width, cached.height)),
+            window,
+            cx,
+        );
+    }
 
-        match res {
-            Ok(()) => {
-                window.push_notification(
-                    Notification::success(locale.text("image_copied_notice")),
-                    cx,
-                );
-            }
-            Err(err) => {
-                window.push_notification(
-                    Notification::error(locale.format("error_notice", "error", &err)),
-                    cx,
-                );
-            }
-        }
+    /// 后台按 SVG 原尺寸高倍光栅化 Mermaid 并写入剪贴板，避免阻塞 UI 线程或被编辑区 760px 宽度压糊。
+    pub(in crate::workspace) fn copy_mermaid_image_to_clipboard(
+        &self,
+        code: String,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_copy_rgba_to_clipboard(
+            move || mermaid_engine::render_mermaid_for_copy(&code, dark),
+            window,
+            cx,
+        );
+    }
+
+    /// 后台按矢量原尺寸高倍光栅化（图片查看器里的 Mermaid、SVG、白板）并写入剪贴板。
+    pub(in crate::workspace) fn copy_vector_to_clipboard(
+        &self,
+        vector: Arc<VectorView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_copy_rgba_to_clipboard(move || vector.render_for_copy(), window, cx);
     }
 
     pub(in crate::workspace) fn copy_image_to_clipboard(
@@ -481,26 +529,11 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         let base_dir = self.asset_base_dir();
-        if let Some(cached) = image_cache::cached_image_is_full(&url, base_dir.as_deref()) {
-            self.copy_cached_image_to_clipboard(cached, window, cx);
-            return;
-        }
-        // 未加载或只按屏幕解了缩小图：后台取清晰原图再复制
-        cx.spawn_in(window, async move |this, cx| {
-            let loaded = cx
-                .background_spawn(async move {
-                    image_cache::load_image_full(&url, base_dir.as_deref())
-                })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| match loaded {
-                Ok(cached) => this.copy_cached_image_to_clipboard(cached, window, cx),
-                Err(err) => {
-                    let msg = Self::locale(cx).format("error_notice", "error", &err);
-                    window.push_notification(Notification::error(msg), cx);
-                }
-            });
-        })
-        .detach();
+        self.spawn_copy_rgba_to_clipboard(
+            move || image_cache::load_image_for_copy(&url, base_dir.as_deref()),
+            window,
+            cx,
+        );
     }
 
     pub(in crate::workspace) fn copy_selection(&self, as_markdown: bool, window: &mut Window, cx: &mut Context<Self>) {

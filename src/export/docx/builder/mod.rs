@@ -8,7 +8,7 @@
 //! - 精确 `w:tblGrid` + `w:tblHeader` + `w:cantSplit` + 左中右对齐的 GFM 表格
 //! - 真多级列表（`numbering.xml`）与任务清单复选框
 //! - 原生可编辑 OMML 公式（mathra MathML 优先 + 纯 Rust 回退 + SVG 高清图兜底）
-//! - Mermaid v11 / `mermaid-svg` 双轨矢量图嵌入（`asvg:svgBlip` + 2× PNG 兜底）
+//! - Mermaid v11 / `mermaid-svg` 与白板按原始尺寸光栅化为高清 PNG 嵌入（无 Word 卡顿）
 //! - 原生 Word 脚注（`word/footnotes.xml`）
 
 mod html;
@@ -230,10 +230,10 @@ impl<'a> DocxBuilder<'a> {
         push_rel(rels, next, rel)
     }
 
-    /// 把一张 SVG 居中放成单独一段，返回有没有放成
+    /// 把一张图表/公式 SVG 居中放成单独一段（高清 PNG 嵌入，不附带 `<asvg:svgBlip>`），返回有没有放成
     fn emit_svg_paragraph(&mut self, svg: &str, alt: &str, max_px: f32, scale: f32, out: &mut String) -> bool {
         let (media, rels, next) = self.rel_target();
-        let Some(drawing) = media.embed_svg(svg, alt, max_px, scale, &mut |rel| push_rel(rels, next, rel)) else {
+        let Some(drawing) = media.embed_svg_diagram(svg, alt, max_px, scale, &mut |rel| push_rel(rels, next, rel)) else {
             return false;
         };
         let ind = self.ind_xml();
@@ -707,7 +707,7 @@ impl<'a> DocxBuilder<'a> {
         if raw_lang.eq_ignore_ascii_case("mermaid") {
             let max_px = self.image_max_px;
             if let Some(svg) = mermaid_engine::mermaid_svg_for_export(code.value.trim(), false)
-                && self.emit_svg_paragraph(&svg, "Mermaid Diagram", max_px, 2.0, out)
+                && self.emit_svg_paragraph(&svg, "Mermaid Diagram", max_px, 3.0, out)
             {
                 return;
             }
@@ -719,7 +719,7 @@ impl<'a> DocxBuilder<'a> {
                 crate::whiteboard::DocumentSvgExport::Empty => return,
                 crate::whiteboard::DocumentSvgExport::Svg(svg) => {
                     let max_px = self.image_max_px;
-                    if self.emit_svg_paragraph(&svg, "Whiteboard", max_px, 2.0, out) {
+                    if self.emit_svg_paragraph(&svg, "Whiteboard", max_px, 3.0, out) {
                         return;
                     }
                 }

@@ -8,7 +8,8 @@ use gpui_kit::{ImageSource, SharedUri};
 use crate::media::image_cache::anim::{AnimSource, is_animated};
 use crate::media::image_cache::decode::{
     DecodePermit, data_uri_bytes, decode_data_uri, decode_data_uri_max, decode_image_bytes_max,
-    decode_image_bytes_viewer, error_placeholder_image, loading_placeholder_image, needs_browser_svg_raster,
+    decode_image_bytes_viewer, decode_raster_rgba_for_copy, error_placeholder_image,
+    loading_placeholder_image, looks_like_svg_uri, needs_browser_svg_raster,
 };
 use crate::media::image_cache::{
     CacheEntry, CachedImage, MAX_DECODE_WIDTH, SYNC_DATA_URI_MAX_BYTES, cache_key_for,
@@ -362,9 +363,63 @@ fn read_remote_bytes(url: &str) -> Result<Vec<u8>, String> {
     Err("remote image fetch requires Windows WinHTTP".to_string())
 }
 
-/// 缓存里的图是否只够屏幕显示（复制前据此决定能否直接用，避免主线程读盘）。
-pub fn cached_image_is_full(raw_uri: &str, base_dir: Option<&Path>) -> Option<Arc<CachedImage>> {
-    get_cached_image(raw_uri, base_dir).filter(|img| !img.is_display_reduced())
+/// 复制图片到剪贴板用的高清 RGBA 位图：
+/// - 缓存里已是原尺寸的非 SVG 光栅图：直接从内存取像素，零磁盘/网络 IO；
+/// - 普通 SVG（不依赖浏览器特性）：按矢量原尺寸高倍光栅化，不受编辑区 760px 宽限制；
+/// - 依赖浏览器的复杂 SVG：沿用已缓存或加载好的高保真位图；
+/// - 大尺寸或缩小解码的光栅图：从原图按看图上限重解（不创建 GPU 纹理），原图不可读时回退内存缓存。
+/// 可能读盘或联网，请在后台线程调用。
+pub fn load_image_for_copy(raw_uri: &str, base_dir: Option<&Path>) -> Result<(Vec<u8>, u32, u32), String> {
+    let norm = normalize_uri(raw_uri);
+    let cached = get_cached_image(raw_uri, base_dir);
+    let cached_is_vector = |img: &CachedImage| {
+        img.has_embedded_scene || img.width as f32 > img.logical_width + 0.5
+    };
+    if let Some(hit) = &cached
+        && !looks_like_svg_uri(&norm)
+        && !cached_is_vector(hit)
+        && hit.is_original_size()
+    {
+        return Ok((hit.to_rgba()?, hit.width, hit.height));
+    }
+
+    let source = if norm.starts_with("data:") {
+        data_uri_bytes(&norm).map(|(bytes, mime)| (bytes, Some(mime)))
+    } else if is_remote_uri(&norm) {
+        read_remote_bytes(&norm).map(|bytes| (bytes, Some(norm.clone())))
+    } else if let Some(path) = resolve_local_image_path(&norm, base_dir) {
+        std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .map(|bytes| (bytes, path.to_str().map(str::to_string)))
+    } else {
+        Err("image not found".to_string())
+    };
+
+    let (bytes, hint) = match source {
+        Ok(src) => src,
+        Err(err) => {
+            if let Some(hit) = cached {
+                return Ok((hit.to_rgba()?, hit.width, hit.height));
+            }
+            return Err(err);
+        }
+    };
+
+    let decoded = {
+        let _permit = DecodePermit::acquire();
+        decode_raster_rgba_for_copy(&bytes, hint.as_deref())
+    };
+    if let Some(res) = decoded {
+        return res;
+    }
+
+    if !needs_browser_svg_raster(&bytes, hint.as_deref())
+        && let Ok(vector) = VectorView::svg(&bytes, super::is_dark_mode())
+    {
+        return vector.render_for_copy();
+    }
+    let fallback = cached.map_or_else(|| load_image_full(raw_uri, base_dir), Ok)?;
+    Ok((fallback.to_rgba()?, fallback.width, fallback.height))
 }
 
 /// 解码图片字节流；若为含 `@font-face` / `<feDisplacementMap>` / `<foreignObject>` 等复杂 SVG：
@@ -1037,6 +1092,37 @@ mod tests {
         s.touch_entry("a");
         s.release_all_gpu_textures();
         assert_eq!(s.take_gpu_releases().len(), 1);
+    }
+
+    #[test]
+    fn load_image_for_copy_renders_wide_svg_at_high_res_even_when_cached_at_760px() {
+        let dir = std::env::temp_dir().join(format!("plume-svg-copy-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let svg_file = dir.join("diagram.svg");
+        let wide_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="600"><rect width="2000" height="600" fill="teal"/></svg>"#;
+        std::fs::write(&svg_file, wide_svg).unwrap();
+
+        // 模拟编辑区先按 760px 上限缓存了这张 SVG（1520×456）
+        let (display_img, _, _) = rasterize_svg_bytes(wide_svg, 760.0, 2.0).unwrap();
+        assert_eq!((display_img.width, display_img.height), (1520, 456));
+        seed_cached_image("diagram.svg", Some(&dir), display_img);
+
+        let (rgba, w, h) = load_image_for_copy("diagram.svg", Some(&dir)).unwrap();
+        assert_eq!((w, h), (6000, 1800));
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+
+        // 大于 1600px 的普通光栅图复制时也保留原图分辨率
+        let png_file = dir.join("wide.png");
+        let png = encode_rgba_to_png(&vec![180u8; 2400 * 100 * 4], 2400, 100).unwrap();
+        std::fs::write(&png_file, &png).unwrap();
+        let display_png = super::super::decode::decode_image_bytes_max(&png, None, 820).unwrap();
+        seed_cached_image("wide.png", Some(&dir), display_png);
+
+        let (rgba, w, h) = load_image_for_copy("wide.png", Some(&dir)).unwrap();
+        assert_eq!((w, h), (2400, 100));
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn base64_encode(input: &[u8]) -> String {

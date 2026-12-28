@@ -601,6 +601,7 @@
   "export_images_skipped": "{count} image(s) were left out of the export: outside the document folder and workspace, or over 20 MB",
   "export_outline_open": "Show outline",
   "export_outline_close": "Hide outline",
+  "export_download_png": "Download HD PNG",
   "exported_notice": "Exported {name}",
   "exported_reveal_action": "Reveal",
   "replaced_notice": "Replaced {count} occurrences",

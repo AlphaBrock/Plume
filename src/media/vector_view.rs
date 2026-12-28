@@ -18,6 +18,35 @@ const OVERVIEW_MAX_SIDE: f32 = 3200.0;
 const OVERVIEW_MAX_BYTES: f32 = 8.0 * 1024.0 * 1024.0;
 /// 一块最多这么宽、这么高（4K 屏全屏也够）
 const REGION_MAX_SIDE: u32 = 8192;
+/// 复制到剪贴板的高清倍率与安全上限：按矢量原尺寸放大，不受编辑区 760px 宽或查看器 8MB 垫底图限制；
+/// 单边上限与主流 GPU/图像解码上限（16384px）对齐，超宽复杂流程图也能保留 2× 以上清晰度
+const COPY_SCALE: f32 = 3.0;
+const COPY_MAX_SIDE: f32 = 16384.0;
+const COPY_MAX_PIXELS: f32 = 28.0 * 1024.0 * 1024.0;
+
+/// 将 tiny-skia 的预乘 RGBA 位图原地反预乘为标准 RGBA（`invert` 时做 Excalidraw 深色反色）。
+fn demultiply_pixmap(pixmap: Pixmap, invert: bool) -> (Vec<u8>, u32, u32) {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let mut rgba = pixmap.take();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a > 0 {
+            if a < 255 {
+                let a32 = u32::from(a);
+                px[0] = ((u32::from(px[0]) * 255 + a32 / 2) / a32).min(255) as u8;
+                px[1] = ((u32::from(px[1]) * 255 + a32 / 2) / a32).min(255) as u8;
+                px[2] = ((u32::from(px[2]) * 255 + a32 / 2) / a32).min(255) as u8;
+            }
+            if invert {
+                let (r, g, b) = crate::whiteboard::render::invert_excalidraw_dark(px[0], px[1], px[2]);
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+            }
+        }
+    }
+    (rgba, width, height)
+}
 
 pub struct VectorView {
     source: Source,
@@ -78,6 +107,39 @@ impl VectorView {
             has_embedded_scene: matches!(self.source, Source::Svg { has_scene: true, .. }),
             animation: None,
         })
+    }
+
+    /// 复制图片到剪贴板用的高清全图：按矢量原尺寸以 [`COPY_SCALE`] 光栅化（单边与像素上限仅防极端大图 OOM），
+    /// 直接输出非预乘 RGBA，不创建 GPU 纹理。
+    pub fn render_for_copy(&self) -> Result<(Vec<u8>, u32, u32), String> {
+        let failed = || "invalid image size".to_string();
+        let (w, h) = self.size;
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return Err(failed());
+        }
+        let scale = COPY_SCALE
+            .min(COPY_MAX_SIDE / w.max(h))
+            .min((COPY_MAX_PIXELS / (w * h)).sqrt());
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(failed());
+        }
+        match &self.source {
+            Source::Svg { tree, invert, .. } => {
+                let width = ((w * scale).ceil() as u32).clamp(1, COPY_MAX_SIDE as u32);
+                let height = ((h * scale).ceil() as u32).clamp(1, COPY_MAX_SIDE as u32);
+                let draw_scale = scale.min(width as f32 / w).min(height as f32 / h);
+                let mut pixmap = Pixmap::new(width, height).ok_or_else(failed)?;
+                resvg::render(tree, Transform::from_scale(draw_scale, draw_scale), &mut pixmap.as_mut());
+                Ok(demultiply_pixmap(pixmap, *invert))
+            }
+            Source::Board { elements, dark, .. } => {
+                let refs: Vec<&Element> = elements.iter().collect();
+                let mut renderer = render::Renderer::default();
+                let pixmap = render::export_toned(&mut renderer, &refs, scale, true, *dark)
+                    .ok_or_else(failed)?;
+                Ok(demultiply_pixmap(pixmap, false))
+            }
+        }
     }
 
     /// 从 `origin`（图本来的坐标）开始画 `width` × `height` 个像素，`scale` 是图里一个单位占几个像素。
@@ -154,5 +216,49 @@ mod tests {
         assert!(bytes <= (OVERVIEW_MAX_BYTES as u64) + 64 * 1024, "overview memory spike: {bytes} bytes");
         assert!((img.logical_width - 1_000_000.0).abs() < 2_000.0);
         assert!((img.logical_height - 1_000_000.0).abs() < 2_000.0);
+    }
+
+    #[test]
+    fn render_for_copy_keeps_wide_svg_sharp_and_bounds_huge_svg() {
+        // 宽于编辑区 760px 的 SVG 复制时按原尺寸 3× 出图，不被压扁
+        let wide = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="600"><rect x="100" y="100" width="2" height="400" fill="red"/></svg>"#;
+        let view = VectorView::svg(wide.as_bytes(), false).unwrap();
+        let (rgba, w, h) = view.render_for_copy().unwrap();
+        assert_eq!((w, h), (6000, 1800));
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+
+        // 超宽 SVG（8000×400）的 overview 受 3200px 限制发糊，但 copy 能给到 16384px 宽（>2×），单像素竖线依然清晰
+        let ultra_wide = VectorView::svg(SVG.as_bytes(), false).unwrap();
+        let (rgba, w, h) = ultra_wide.render_for_copy().unwrap();
+        assert_eq!(w, 16384);
+        assert!((819..=821).contains(&h), "h={h}");
+        let row_start = ((h as usize / 2) * w as usize) * 4;
+        let max_alpha = rgba[row_start..row_start + w as usize * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[3])
+            .max()
+            .unwrap();
+        assert_eq!(max_alpha, 255, "1-unit stroke must stay solid in copied bitmap");
+
+        // 极端超大 SVG 受边长和像素上限约束，不 OOM
+        let huge = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000000" height="1000000"><rect x="0" y="0" width="1000000" height="1000000" fill="blue"/></svg>"#;
+        let view = VectorView::svg(huge.as_bytes(), false).unwrap();
+        let (rgba, w, h) = view.render_for_copy().unwrap();
+        assert!(w <= COPY_MAX_SIDE as u32 && h <= COPY_MAX_SIDE as u32);
+        assert!((w as u64) * (h as u64) <= COPY_MAX_PIXELS as u64 + 16384);
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+    }
+
+    #[test]
+    fn board_render_for_copy_produces_opaque_high_res_bitmap() {
+        let scene = r##"{"type":"excalidraw","elements":[
+            {"id":"a","type":"rectangle","x":0,"y":0,"width":200,"height":100,"seed":3,"backgroundColor":"#ff0000","fillStyle":"solid","roughness":0}]}"##;
+        let view = VectorView::board(scene, false).unwrap();
+        let (rgba, w, h) = view.render_for_copy().unwrap();
+        assert!(w >= 600 && h >= 300, "got {w}x{h}");
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+        assert_eq!(rgba[3], 255, "board copy includes opaque canvas background");
     }
 }

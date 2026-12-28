@@ -176,12 +176,8 @@ impl MarkdownWorkspace {
                         gpui_kit::component::tooltip::Tooltip::new(copy_img_tip).build(window, cx)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        // 屏上那张按屏幕倍率光栅化，复制时另画一张 2× 高清图
-                        if let Some(cached) =
-                            mermaid_engine::get_cached_mermaid_image(&code_for_img_copy, dark)
-                        {
-                            this.copy_cached_image_to_clipboard(cached, window, cx);
-                        }
+                        // 后台按 SVG 原尺寸高倍光栅化，不受卡片 760px 宽度限制
+                        this.copy_mermaid_image_to_clipboard(code_for_img_copy.clone(), dark, window, cx);
                     }))
             })
             .child(Icon::default().path("icons/image.svg").size(px(14.)));

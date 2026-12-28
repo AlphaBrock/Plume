@@ -1357,6 +1357,472 @@ fn build_pdf_anchor_strip(headings: &[ExportHeading]) -> String {
     out
 }
 
+fn body_has_zoomable_media(body: &str) -> bool {
+    if body.contains("<figure class=\"mermaid\"") {
+        return true;
+    }
+    body.as_bytes().windows(4).any(|w| {
+        w[0] == b'<'
+            && w[1].eq_ignore_ascii_case(&b'i')
+            && w[2].eq_ignore_ascii_case(&b'm')
+            && w[3].eq_ignore_ascii_case(&b'g')
+    })
+}
+
+fn build_html_lightbox(locale: Locale) -> (String, &'static str) {
+    let zoom_tip = escape_html(locale.text("image_zoom"));
+    let zoom_in = escape_html(locale.text("image_zoom_in"));
+    let zoom_out = escape_html(locale.text("image_zoom_out"));
+    let zoom_fit = escape_html(locale.text("image_zoom_fit"));
+    let zoom_actual = escape_html(locale.text("image_zoom_actual"));
+    let zoom_reset = escape_html(locale.text("image_zoom_reset"));
+    let copy_tip = escape_html(locale.text("copy_image"));
+    let copied = escape_html(locale.text("image_copied_notice"));
+    let dl_tip = escape_html(locale.text("export_download_png"));
+    let fs_tip = escape_html(locale.text("image_fullscreen"));
+    let exit_fs_tip = escape_html(locale.text("image_exit_fullscreen"));
+    let close_tip = escape_html(locale.text("tab_close"));
+    let html = format!(
+        r#"<div class="plume-lb" id="plume-lb" role="dialog" aria-modal="true" aria-hidden="true" data-zoom="{zoom_tip}" data-fs="{fs_tip}" data-exit-fs="{exit_fs_tip}" data-copied="{copied}">
+  <div class="plume-lb-stage" id="plume-lb-stage"></div>
+  <div class="plume-lb-head">
+    <div class="plume-lb-meta">
+      <span class="plume-lb-title" id="plume-lb-title"></span>
+      <span class="plume-lb-dims" id="plume-lb-dims"></span>
+    </div>
+    <div class="plume-lb-actions">
+      <button class="plume-lb-btn" id="plume-lb-copy" type="button" aria-label="{copy_tip}" title="{copy_tip}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+      <button class="plume-lb-btn" id="plume-lb-dl" type="button" aria-label="{dl_tip}" title="{dl_tip}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>
+      <button class="plume-lb-btn" id="plume-lb-fs" type="button" aria-label="{fs_tip}" title="{fs_tip}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg></button>
+      <button class="plume-lb-btn" id="plume-lb-close" type="button" aria-label="{close_tip}" title="{close_tip}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+    </div>
+  </div>
+  <div class="plume-lb-bar">
+    <button class="plume-lb-btn" id="plume-lb-out" type="button" aria-label="{zoom_out}" title="{zoom_out}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg></button>
+    <button class="plume-lb-btn plume-lb-pct" id="plume-lb-pct" type="button" aria-label="{zoom_reset}" title="{zoom_reset}">100%</button>
+    <button class="plume-lb-btn" id="plume-lb-in" type="button" aria-label="{zoom_in}" title="{zoom_in}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg></button>
+    <span class="plume-lb-div" aria-hidden="true"></span>
+    <button class="plume-lb-btn" id="plume-lb-fit" type="button" aria-label="{zoom_fit}" title="{zoom_fit}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg></button>
+    <button class="plume-lb-btn" id="plume-lb-actual" type="button" aria-label="{zoom_actual}" title="{zoom_actual}">1:1</button>
+  </div>
+  <div class="plume-lb-toast" id="plume-lb-toast" role="status" aria-live="polite"></div>
+</div>
+"#
+    );
+    let js = r#"(function () {
+  const lb = document.getElementById('plume-lb');
+  const stage = document.getElementById('plume-lb-stage');
+  if (!lb || !stage) return;
+  const titleEl = document.getElementById('plume-lb-title');
+  const dimsEl = document.getElementById('plume-lb-dims');
+  const pctEl = document.getElementById('plume-lb-pct');
+  const fsBtn = document.getElementById('plume-lb-fs');
+  const toastEl = document.getElementById('plume-lb-toast');
+  const ZOOM_STEP = 1.25;
+  const MAX_ZOOM = 8;
+  const PAD_X = 48;
+  const PAD_Y = 68;
+  const COPY_SCALE = 3;
+  const COPY_MAX_SIDE = 16384;
+  const COPY_MAX_PIXELS = 28 * 1024 * 1024;
+
+  let activeEl = null;
+  let sourceSvg = null;
+  let sourceImg = null;
+  let natW = 1;
+  let natH = 1;
+  let zoom = 1;
+  let manual = false;
+  let panX = 0;
+  let panY = 0;
+  let drag = null;
+  let pinch = null;
+  let toastTimer = 0;
+  let prevOverflow = '';
+
+  const showToast = (msg) => {
+    if (!toastEl) return;
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 1800);
+  };
+
+  const stageSize = () => ({ w: Math.max(1, stage.clientWidth), h: Math.max(1, stage.clientHeight) });
+  const fitScale = () => {
+    const s = stageSize();
+    return Math.min((s.w - PAD_X * 2) / natW, (s.h - PAD_Y * 2) / natH, 1);
+  };
+  const minZoom = () => Math.min(0.1, fitScale() * 0.5);
+
+  const clampPan = () => {
+    const s = stageSize();
+    const dw = natW * zoom;
+    const dh = natH * zoom;
+    const lim = (imgLen, stLen) => {
+      const keep = Math.min(imgLen, Math.max(stLen * 0.25, 120));
+      return Math.max(0, (imgLen + stLen) / 2 - keep);
+    };
+    const mx = lim(dw, s.w);
+    const my = lim(dh, s.h);
+    panX = Math.max(-mx, Math.min(mx, panX));
+    panY = Math.max(-my, Math.min(my, panY));
+  };
+
+  const layout = () => {
+    if (!activeEl) return;
+    const s = stageSize();
+    if (!manual) zoom = Math.max(minZoom(), Math.min(MAX_ZOOM, fitScale()));
+    clampPan();
+    const dw = Math.max(1, natW * zoom);
+    const dh = Math.max(1, natH * zoom);
+    const left = (s.w - dw) / 2 + panX;
+    const top = (s.h - dh) / 2 + panY;
+    // 用布局宽高而非 CSS scale()，浏览器会在每个缩放倍率下重新矢量光栅化 SVG，放大 800% 也不糊
+    activeEl.style.width = dw + 'px';
+    activeEl.style.height = dh + 'px';
+    activeEl.style.transform = 'translate3d(' + left + 'px,' + top + 'px,0)';
+    if (pctEl) pctEl.textContent = Math.max(1, Math.round(zoom * 100)) + '%';
+  };
+
+  const zoomTo = (next, anchorX, anchorY) => {
+    const clamped = Math.max(minZoom(), Math.min(MAX_ZOOM, next));
+    if (Math.abs(clamped - zoom) < 1e-4) {
+      manual = true;
+      layout();
+      return;
+    }
+    const s = stageSize();
+    const ax = anchorX == null ? 0 : anchorX - s.w / 2;
+    const ay = anchorY == null ? 0 : anchorY - s.h / 2;
+    const k = clamped / zoom;
+    panX = ax - (ax - panX) * k;
+    panY = ay - (ay - panY) * k;
+    zoom = clamped;
+    manual = true;
+    layout();
+  };
+
+  const resetFit = () => {
+    manual = false;
+    panX = 0;
+    panY = 0;
+    layout();
+  };
+
+  const prefixSvgIds = (svg, prefix) => {
+    const map = new Map();
+    svg.querySelectorAll('[id]').forEach((node) => {
+      const oldId = node.getAttribute('id');
+      if (oldId && !map.has(oldId)) {
+        const nextId = prefix + oldId;
+        map.set(oldId, nextId);
+        node.setAttribute('id', nextId);
+      }
+    });
+    if (!map.size) return;
+    const rewriteUrl = (val) => val.replace(/url\(\s*(['"]?)#([^)'"]+)\1\s*\)/g, (m, q, id) => {
+      const mapped = map.get(id);
+      return mapped ? 'url(' + q + '#' + mapped + q + ')' : m;
+    });
+    svg.querySelectorAll('*').forEach((node) => {
+      for (const attr of Array.from(node.attributes)) {
+        if (attr.value.includes('url(#')) node.setAttribute(attr.name, rewriteUrl(attr.value));
+        else if ((attr.name === 'href' || attr.name === 'xlink:href') && attr.value.startsWith('#')) {
+          const mapped = map.get(attr.value.slice(1));
+          if (mapped) node.setAttribute(attr.name, '#' + mapped);
+        }
+      }
+    });
+    svg.querySelectorAll('style').forEach((st) => {
+      st.textContent = st.textContent.replace(/#([A-Za-z0-9_-]+)/g, (m, id) => (map.has(id) ? '#' + map.get(id) : m));
+    });
+  };
+
+  const svgDims = (svg) => {
+    const vb = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+    if (vb.length >= 4 && vb[2] > 0 && vb[3] > 0) return { w: vb[2], h: vb[3] };
+    const w = parseFloat(svg.getAttribute('width') || '');
+    const h = parseFloat(svg.getAttribute('height') || '');
+    if (w > 0 && h > 0) return { w, h };
+    const r = svg.getBoundingClientRect();
+    return { w: Math.max(1, r.width), h: Math.max(1, r.height) };
+  };
+
+  const openMedia = (kind, el) => {
+    stage.innerHTML = '';
+    sourceSvg = null;
+    sourceImg = null;
+    let label = '';
+    if (kind === 'svg') {
+      sourceSvg = el;
+      const d = svgDims(el);
+      natW = d.w;
+      natH = d.h;
+      const clone = el.cloneNode(true);
+      prefixSvgIds(clone, 'plume-lb-');
+      clone.removeAttribute('width');
+      clone.removeAttribute('height');
+      if (!clone.getAttribute('viewBox')) clone.setAttribute('viewBox', '0 0 ' + natW + ' ' + natH);
+      clone.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+      clone.classList.add('plume-lb-item');
+      stage.appendChild(clone);
+      activeEl = clone;
+      label = el.getAttribute('data-title') || 'Mermaid';
+    } else {
+      sourceImg = el;
+      natW = el.naturalWidth || el.width || el.getBoundingClientRect().width || 800;
+      natH = el.naturalHeight || el.height || el.getBoundingClientRect().height || 600;
+      const clone = document.createElement('img');
+      clone.src = el.currentSrc || el.src;
+      clone.alt = el.alt || '';
+      const isSvgSrc = /^data:image\/svg\+xml|\.svg(?:[?#]|$)/i.test(clone.src);
+      clone.className = isSvgSrc ? 'plume-lb-item' : 'plume-lb-item is-raster';
+      clone.draggable = false;
+      stage.appendChild(clone);
+      activeEl = clone;
+      label = (el.alt || '').trim() || 'Image';
+    }
+    if (titleEl) titleEl.textContent = label;
+    if (dimsEl) dimsEl.textContent = Math.round(natW) + ' × ' + Math.round(natH);
+    prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    lb.classList.add('open');
+    lb.setAttribute('aria-hidden', 'false');
+    resetFit();
+  };
+
+  const closeLb = () => {
+    if (!lb.classList.contains('open')) return;
+    if (document.fullscreenElement === lb && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+    lb.classList.remove('open');
+    lb.setAttribute('aria-hidden', 'true');
+    document.body.style.overflow = prevOverflow;
+    stage.innerHTML = '';
+    activeEl = null;
+    sourceSvg = null;
+    sourceImg = null;
+    drag = null;
+    pinch = null;
+  };
+
+  const renderHdPngBlob = () => new Promise((resolve, reject) => {
+    const isDark = document.documentElement.classList.contains('dark');
+    const drawToBlob = (img, pxW, pxH, fillBg) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = pxW;
+      canvas.height = pxH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return reject(new Error('canvas unavailable'));
+      if (fillBg) {
+        ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim() || (isDark ? '#1d1d1f' : '#ffffff');
+        ctx.fillRect(0, 0, pxW, pxH);
+      }
+      ctx.drawImage(img, 0, 0, pxW, pxH);
+      canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('encode failed'))), 'image/png');
+    };
+    if (sourceSvg) {
+      const scale = Math.min(COPY_SCALE, COPY_MAX_SIDE / Math.max(natW, natH), Math.sqrt(COPY_MAX_PIXELS / (natW * natH)));
+      const pxW = Math.max(1, Math.min(COPY_MAX_SIDE, Math.ceil(natW * scale)));
+      const pxH = Math.max(1, Math.min(COPY_MAX_SIDE, Math.ceil(natH * scale)));
+      const clone = sourceSvg.cloneNode(true);
+      clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      clone.setAttribute('width', String(pxW));
+      clone.setAttribute('height', String(pxH));
+      if (!clone.getAttribute('viewBox')) clone.setAttribute('viewBox', '0 0 ' + natW + ' ' + natH);
+      const xml = new XMLSerializer().serializeToString(clone);
+      const bytes = new TextEncoder().encode(xml);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+      const img = new Image();
+      img.addEventListener('load', () => drawToBlob(img, pxW, pxH, isDark));
+      img.addEventListener('error', () => reject(new Error('svg rasterize failed')));
+      img.src = 'data:image/svg+xml;base64,' + btoa(bin);
+    } else if (sourceImg) {
+      const src = sourceImg.currentSrc || sourceImg.src;
+      const isSvg = /^data:image\/svg\+xml|\.svg(?:[?#]|$)/i.test(src);
+      const scale = isSvg
+        ? Math.min(COPY_SCALE, COPY_MAX_SIDE / Math.max(natW, natH), Math.sqrt(COPY_MAX_PIXELS / (natW * natH)))
+        : 1;
+      const pxW = Math.max(1, Math.round(natW * scale));
+      const pxH = Math.max(1, Math.round(natH * scale));
+      drawToBlob(sourceImg, pxW, pxH, false);
+    } else {
+      reject(new Error('no media'));
+    }
+  });
+
+  const downloadBlob = (blob) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const base = ((titleEl && titleEl.textContent) || 'diagram').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'diagram';
+    a.href = url;
+    a.download = base.toLowerCase().endsWith('.png') ? base : base + '.png';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  };
+
+  const copyHd = async () => {
+    try {
+      const blob = await renderHdPngBlob();
+      if (navigator.clipboard && window.ClipboardItem) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        showToast(lb.dataset.copied || 'Copied');
+        return;
+      }
+      downloadBlob(blob);
+    } catch (_) {
+      try {
+        downloadBlob(await renderHdPngBlob());
+      } catch (__) {}
+    }
+  };
+
+  const downloadHd = async () => {
+    try { downloadBlob(await renderHdPngBlob()); } catch (_) {}
+  };
+
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement === lb) {
+      if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+    } else if (lb.requestFullscreen) {
+      lb.requestFullscreen().catch(() => {});
+    }
+  };
+  document.addEventListener('fullscreenchange', () => {
+    if (!fsBtn) return;
+    const tip = document.fullscreenElement === lb ? (lb.dataset.exitFs || '') : (lb.dataset.fs || '');
+    fsBtn.title = tip;
+    fsBtn.setAttribute('aria-label', tip);
+    if (lb.classList.contains('open')) layout();
+  });
+
+  const bindBtn = (id, fn) => {
+    const btn = document.getElementById(id);
+    if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); fn(); });
+  };
+  bindBtn('plume-lb-close', closeLb);
+  bindBtn('plume-lb-in', () => zoomTo(zoom * ZOOM_STEP));
+  bindBtn('plume-lb-out', () => zoomTo(zoom / ZOOM_STEP));
+  bindBtn('plume-lb-fit', resetFit);
+  bindBtn('plume-lb-pct', resetFit);
+  bindBtn('plume-lb-actual', () => zoomTo(1));
+  bindBtn('plume-lb-fs', toggleFullscreen);
+  bindBtn('plume-lb-copy', copyHd);
+  bindBtn('plume-lb-dl', downloadHd);
+
+  stage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const factor = e.ctrlKey
+      ? Math.exp(-e.deltaY * 0.01)
+      : Math.pow(ZOOM_STEP, e.deltaY < 0 ? 1 : -1);
+    const r = stage.getBoundingClientRect();
+    zoomTo(zoom * factor, e.clientX - r.left, e.clientY - r.top);
+  }, { passive: false });
+
+  stage.addEventListener('dblclick', (e) => {
+    const r = stage.getBoundingClientRect();
+    if (!manual || Math.abs(zoom - 1) > 0.05) zoomTo(1, e.clientX - r.left, e.clientY - r.top);
+    else resetFit();
+  });
+
+  stage.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    const onItem = activeEl && activeEl.contains(e.target);
+    drag = { x: e.clientX, y: e.clientY, px: panX, py: panY, onItem, moved: false };
+    stage.classList.add('dragging');
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x;
+    const dy = e.clientY - drag.y;
+    if (!drag.moved && Math.hypot(dx, dy) > 4) drag.moved = true;
+    if (drag.moved) {
+      panX = drag.px + dx;
+      panY = drag.py + dy;
+      layout();
+    }
+  });
+  window.addEventListener('mouseup', () => {
+    if (!drag) return;
+    const wasBlankClick = !drag.moved && !drag.onItem;
+    drag = null;
+    stage.classList.remove('dragging');
+    if (wasBlankClick) closeLb();
+  });
+
+  stage.addEventListener('touchstart', (e) => {
+    if (e.touches.length === 1) {
+      const t = e.touches[0];
+      drag = { x: t.clientX, y: t.clientY, px: panX, py: panY, onItem: true, moved: false };
+      pinch = null;
+    } else if (e.touches.length === 2) {
+      const [a, b] = e.touches;
+      pinch = { dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), zoom };
+      drag = null;
+    }
+  }, { passive: true });
+  stage.addEventListener('touchmove', (e) => {
+    if (e.touches.length === 1 && drag) {
+      const t = e.touches[0];
+      panX = drag.px + (t.clientX - drag.x);
+      panY = drag.py + (t.clientY - drag.y);
+      layout();
+    } else if (e.touches.length === 2 && pinch) {
+      e.preventDefault();
+      const [a, b] = e.touches;
+      const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      const r = stage.getBoundingClientRect();
+      zoomTo(pinch.zoom * (dist / Math.max(1, pinch.dist)), (a.clientX + b.clientX) / 2 - r.left, (a.clientY + b.clientY) / 2 - r.top);
+    }
+  }, { passive: false });
+  stage.addEventListener('touchend', () => { drag = null; pinch = null; });
+
+  window.addEventListener('resize', () => { if (lb.classList.contains('open')) layout(); });
+  window.addEventListener('keydown', (e) => {
+    if (!lb.classList.contains('open')) return;
+    if (e.key === 'Escape') { e.preventDefault(); closeLb(); }
+    else if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomTo(zoom * ZOOM_STEP); }
+    else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomTo(zoom / ZOOM_STEP); }
+    else if (e.key === '0') { e.preventDefault(); resetFit(); }
+    else if (e.key === '1') { e.preventDefault(); zoomTo(1); }
+    else if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey) { e.preventDefault(); toggleFullscreen(); }
+    else if ((e.key === 'c' || e.key === 'C') && (e.ctrlKey || e.metaKey)) { e.preventDefault(); copyHd(); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); panX += 80; layout(); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); panX -= 80; layout(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); panY += 80; layout(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); panY -= 80; layout(); }
+  });
+
+  const zoomTip = lb.dataset.zoom || 'View Larger';
+  document.querySelectorAll('main figure.mermaid').forEach((fig) => {
+    const svg = fig.querySelector('svg');
+    if (!svg) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'plume-zoom-btn';
+    btn.title = zoomTip;
+    btn.setAttribute('aria-label', zoomTip);
+    btn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
+    btn.addEventListener('click', (e) => { e.stopPropagation(); openMedia('svg', svg); });
+    fig.appendChild(btn);
+    fig.addEventListener('click', () => {
+      const sel = window.getSelection && window.getSelection().toString();
+      if (sel) return;
+      openMedia('svg', svg);
+    });
+  });
+
+  document.querySelectorAll('main img').forEach((img) => {
+    if (img.closest('a[href]')) return;
+    img.addEventListener('click', () => openMedia('img', img));
+  });
+})();"#;
+    (html, js)
+}
+
 fn render_html_document(
     title: &str,
     body: &str,
@@ -1378,27 +1844,53 @@ fn render_html_document(
     } else {
         build_html_sidebar(headings, locale)
     };
+    let has_lightbox = !for_pdf && body_has_zoomable_media(body);
+    let (lightbox_html, lightbox_js) = if has_lightbox {
+        build_html_lightbox(locale)
+    } else {
+        (String::new(), "")
+    };
     let pdf_anchors = if for_pdf {
         build_pdf_anchor_strip(headings)
     } else {
         String::new()
     };
-    let body_class = if !for_pdf && !headings.is_empty() {
-        " class=\"has-sidebar\""
+    let mut body_classes = Vec::new();
+    if !for_pdf && !headings.is_empty() {
+        body_classes.push("has-sidebar");
+    }
+    if has_lightbox {
+        body_classes.push("has-lightbox");
+    }
+    let body_class = if body_classes.is_empty() {
+        String::new()
     } else {
-        ""
+        format!(" class=\"{}\"", body_classes.join(" "))
     };
-    // CSP 纵深防御：仅放行 Plume 自身精确哈希匹配的目录脚本，彻底阻断任何残余内联脚本或事件属性执行
-    let script_src = sidebar_js
+
+    // 合并 Plume 自身脚本为一个 `<script>` 块并计算精确 SHA-256 写入 CSP，彻底阻断残余内联脚本或事件属性
+    let mut script_parts = Vec::new();
+    if let Some(inner) = sidebar_js
         .strip_prefix("<script>")
         .and_then(|s| s.strip_suffix("</script>"))
-        .map(|inner| {
-            let hash = crate::platform::updater::sha256_bytes(inner.as_bytes());
-            format!("'sha256-{}'", base64_encode(&hash))
-        })
-        .unwrap_or_else(|| "'none'".to_string());
+    {
+        script_parts.push(inner.trim());
+    }
+    if !lightbox_js.is_empty() {
+        script_parts.push(lightbox_js);
+    }
+    let (page_js, script_src) = if script_parts.is_empty() {
+        (String::new(), "'none'".to_string())
+    } else {
+        let inner = format!("\n{}\n", script_parts.join("\n"));
+        let hash = crate::platform::updater::sha256_bytes(inner.as_bytes());
+        (
+            format!("<script>{inner}</script>"),
+            format!("'sha256-{}'", base64_encode(&hash)),
+        )
+    };
     let csp = format!(
-        "default-src 'self' data: https: http:; style-src 'unsafe-inline'; script-src {script_src}; object-src 'none'; base-uri 'none';"
+        "default-src 'self' data: blob: https: http:; style-src 'unsafe-inline'; script-src {script_src}; object-src 'none'; base-uri 'none';"
     );
     format!(
         r#"<!DOCTYPE html>
@@ -1418,7 +1910,7 @@ fn render_html_document(
 {body}
 </main>
 </div>
-{sidebar_js}
+{lightbox_html}{page_js}
 </body>
 </html>
 "#
@@ -1729,5 +2221,39 @@ classDiagram
         assert!(dark[dark.rfind("@media print").unwrap()..].contains("--ink: #1d1d1f"));
         let english = page(false, Locale::English);
         assert!(english.contains("<html lang=\"en\">") && english.contains("Outline") && !english.contains("目录"));
+    }
+
+    #[test]
+    fn html_export_adds_vector_lightbox_with_csp_hash_and_omits_it_for_pdf() {
+        let md = "```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n";
+        // 无标题文档里含 Mermaid 时也必须注入看图器与精确 CSP 脚本哈希
+        let html = render_standalone_html("Diagram", md, false, &ExportScope::new(None));
+        assert!(html.contains("class=\"has-lightbox\""), "body should mark lightbox active");
+        assert!(html.contains("id=\"plume-lb\""), "lightbox container must be emitted");
+        assert!(html.contains("id=\"plume-lb-dl\""), "HD PNG download button must be present");
+        assert!(html.contains("id=\"plume-lb-actual\""), "1:1 actual size button must be present");
+        assert!(html.contains("'sha256-"), "lightbox script must be pinned in CSP");
+        assert!(!html.contains("script-src 'none'"), "CSP must allow the hashed lightbox script");
+
+        // 验证 CSP 里的 sha256 哈希与实际 <script> 内容逐字节匹配
+        let script_open = html.find("<script>").unwrap() + "<script>".len();
+        let script_close = html[script_open..].find("</script>").unwrap() + script_open;
+        let expected_hash = base64_encode(&crate::platform::updater::sha256_bytes(
+            html[script_open..script_close].as_bytes(),
+        ));
+        assert!(
+            html.contains(&format!("script-src 'sha256-{expected_hash}'")),
+            "CSP hash must match exact inline script bytes"
+        );
+
+        // PDF 导出绝不注入看图器脚本
+        let (pdf_html, _) = render_pdf_html("Diagram", md, &ExportScope::new(None));
+        assert!(!pdf_html.contains("id=\"plume-lb\""));
+        assert!(pdf_html.contains("script-src 'none'"));
+
+        // 纯文字无图文档不注入看图器
+        let plain = render_standalone_html("Plain", "Just text.\n", false, &ExportScope::new(None));
+        assert!(!plain.contains("id=\"plume-lb\""));
+        assert!(plain.contains("script-src 'none'"));
     }
 }

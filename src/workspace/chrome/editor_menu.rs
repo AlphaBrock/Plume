@@ -10,7 +10,7 @@ use gpui_kit::component::notification::Notification;
 
 use crate::markdown::TableAlign;
 use crate::markdown::richtext::{DocPos, LeafAddr, RichBlock, RichDoc, RichText};
-use crate::media::{image_cache, mermaid_engine, video_player};
+use crate::media::{image_cache, video_player};
 use crate::ui::i18n::Locale;
 use crate::ui::theme;
 use crate::ui::wysiwyg::hit_test_leaves;
@@ -732,9 +732,7 @@ impl MarkdownWorkspace {
             edit_source_entry(locale, editing, move |this, window, cx| this.toggle_mermaid_edit(id, window, cx)),
             MenuEntry::separator(),
             MenuEntry::item(locale.text("ctx_copy_image"), move |this, window, cx| {
-                if let Some(image) = mermaid_engine::get_cached_mermaid_image(&image_code, dark) {
-                    this.copy_cached_image_to_clipboard(image, window, cx);
-                }
+                this.copy_mermaid_image_to_clipboard(image_code.clone(), dark, window, cx);
             })
             .icon("icons/image.svg", None)
             .disabled(!drawn),

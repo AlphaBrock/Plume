@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::App;
 
-use crate::media::image_cache::{self, CachedImage, fnv1a_64, rasterize_svg_bytes};
+use crate::media::image_cache::{self, fnv1a_64, rasterize_svg_bytes};
 use crate::platform;
 use crate::media::mermaid_engine::labels::split_labels;
 use crate::media::mermaid_engine::{
@@ -25,8 +25,6 @@ use crate::media::vector_view::VectorView;
 /// 内存里最多留多少张图、多少像素字节（按 BGRA 计，GPU 纹理另占约同等大小）。
 const MAX_MEMORY_DIAGRAMS: usize = 32;
 const MAX_MEMORY_DIAGRAM_BYTES: usize = 8 * 1024 * 1024;
-/// 复制图片到剪贴板时用的光栅倍率，与屏幕缩放无关，保证贴到别处够清楚。
-const COPY_SCALE: f32 = 2.0;
 /// 比可用宽度宽、要缩小的图按 8px 一档取宽度：拖动窗口时不至于每变一像素就重画一张。
 const WIDTH_STEP: f32 = 8.0;
 const MIN_DIAGRAM_WIDTH: f32 = 160.0;
@@ -408,7 +406,8 @@ fn rasterize_with_labels(svg_text: &str, max_width: f32, scale: f32) -> Result<M
     Ok(diagram)
 }
 
-/// 同步渲染一张图（不进缓存）：导出、复制图片与单元测试使用。
+/// 同步渲染一张图（不进缓存）：单元测试使用。
+#[cfg(test)]
 pub fn render_mermaid_sync(source: &str, dark: bool, scale: f32) -> Result<MermaidDiagram, String> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
@@ -498,12 +497,13 @@ pub fn render_mermaid(source: &str, dark: bool, scale: f32, avail_width: f32, cx
     MermaidStatus::Rendering
 }
 
-/// 复制图片按钮用：固定 2× 现画一张高清图（几毫秒），不占缓存。
-pub fn get_cached_mermaid_image(source: &str, dark: bool) -> Option<Arc<CachedImage>> {
-    render_mermaid_sync(source, dark, COPY_SCALE).ok().map(|d| d.cached)
+/// 复制图片到剪贴板用：按 SVG 原尺寸高倍光栅化（不受编辑区 760px 宽或查看器 8MB 垫底图限制），
+/// 直接产出非预乘 RGBA 像素，不创建 GPU 纹理也不占缓存。
+pub fn render_mermaid_for_copy(source: &str, dark: bool) -> Result<(Vec<u8>, u32, u32), String> {
+    mermaid_for_viewer(source, dark)?.render_for_copy()
 }
 
-/// 图片查看器用：矢量图，以 SVG 原尺寸为逻辑尺寸（不像卡片和复制那样压到 760px 宽），放大多少都清楚。
+/// 图片查看器用：矢量图，以 SVG 原尺寸为逻辑尺寸（不像卡片那样压到 760px 宽），放大多少都清楚。
 pub fn mermaid_for_viewer(source: &str, dark: bool) -> Result<VectorView, String> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
@@ -607,5 +607,21 @@ mod tests {
                 assert!(d.width <= max_w + 1.0 / scale);
             }
         }
+    }
+
+    #[test]
+    fn wide_mermaid_copy_renders_at_natural_size_without_760px_cap() {
+        let wide_src = "flowchart LR\n  A[请求入口服务] --> B[鉴权网关模块] --> C[业务编排中心] --> D[订单核心处理] --> E[库存扣减服务] --> F[消息队列投递] --> G[异步归档存储]";
+        let svg = native_svg_text(wide_src, false).unwrap();
+        let natural_w = svg_root_width(&svg).unwrap();
+        assert!(natural_w > MAX_DIAGRAM_WIDTH, "test diagram must exceed 760px: {natural_w}");
+
+        let (rgba, w, h) = render_mermaid_for_copy(wide_src, false).unwrap();
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+        // 不能再被压到 760 * 2 = 1520px，至少应达到原尺寸的 2.5 倍以上
+        assert!(
+            w as f32 >= natural_w * 2.5,
+            "copied width {w} should scale from natural width {natural_w}, not 760px cap"
+        );
     }
 }

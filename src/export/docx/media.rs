@@ -1,19 +1,37 @@
 //! DOCX 图片与矢量图嵌入器：
 //! - 本地图片（相对/绝对路径）、`data:` URI 与编辑器内存缓存中的远端图片均可内嵌到 `word/media/`；
 //! - WebP / BMP / ICO 自动转码为 PNG，确保 Word 2016–365 与 WPS 100% 兼容；
-//! - Mermaid 图表与 `.svg` 矢量图按 `[MS-ODRAWXML]` 双轨嵌入：主 `<a:blip>` 放 2× 高清 PNG 兜底，
-//!   `<a:extLst>` 内嵌 `<asvg:svgBlip>` 矢量 SVG（Word 2019/365 无限高清缩放）；
+//! - Mermaid / 白板 / 复杂 SVG 按原始尺寸光栅化为高分辨率 PNG（最高 3× / 8192px / 12M 像素），
+//!   不内嵌实时重绘的 `<asvg:svgBlip>`，彻底避免 Word / WPS 滚动卡顿及跨平台字体/箭头错乱；
+//! - 轻量级外部 `.svg` 图标与徽章继续按 `[MS-ODRAWXML]` 双轨嵌入（高清 PNG + `<asvg:svgBlip>`）；
 //! - 尺寸按 A4 版心自动等比限宽/限高，避免撑破页边距。
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Cursor;
 
+use tiny_skia::{Pixmap, Transform};
+
 use crate::export::scope::ExportScope;
 use crate::media::image_cache;
 use crate::whiteboard::render::picture::{decode_upright, turned_upright};
 use super::ooxml_parts::{DocRelationship, REL_IMAGE};
 use super::xml::{EMU_PER_PX, MAX_IMAGE_H_EMU, MAX_IMAGE_W_EMU, xml_escape};
+
+/// Word 内嵌图表/SVG 的光栅化倍率与安全上限：
+/// - 基于 SVG 原始尺寸（而非 A4 600px 版心）放大，保证在 Word 中放大至 500% 或 600 DPI 打印依然锐利；
+/// - 单边上限 8192px 兼容全代 DirectX/Metal GPU 硬件纹理，总像素上限 12M（约 48MB 解码位图，相当于单张 12MP 照片），
+///   既避免超宽流程图失真，也不会在 Word / WPS 中造成内存或重绘卡顿。
+const DOCX_SVG_DEFAULT_SCALE: f32 = 3.0;
+const DOCX_SVG_MAX_SIDE: f32 = 8192.0;
+const DOCX_SVG_MAX_PIXELS: f32 = 12.0 * 1024.0 * 1024.0;
+
+/// 允许保留 `<asvg:svgBlip>` 双轨矢量的轻量 SVG 上限：
+/// Word / WPS 在滚动和缩放时会在主线程实时重绘 `<asvg:svgBlip>`，仅小图标/徽章安全。
+const WORD_SAFE_SVG_MAX_BYTES: usize = 8 * 1024;
+const WORD_SAFE_SVG_MAX_SIDE: f32 = 1200.0;
+const WORD_SAFE_SVG_MAX_TEXTS: usize = 8;
+const WORD_SAFE_SVG_MAX_PRIMITIVES: usize = 64;
 
 pub struct MediaAsset {
     pub zip_path: String,
@@ -59,9 +77,8 @@ impl MediaRegistry {
         id
     }
 
-    /// 按 `[MS-ODRAWXML]` 双轨嵌入矢量 SVG（含 Mermaid 图表与本地 SVG 图片）：
-    /// 主 `<a:blip>` 指向 2× 高清 PNG，扩展槽 `<asvg:svgBlip>` 指向原矢量 `.svg`。
-    pub fn embed_svg(
+    /// 将 Mermaid / 白板 / 公式兜底 SVG 以纯高清 PNG 嵌入（不附带 `<asvg:svgBlip>`，避免 Word / WPS 滚动卡顿）。
+    pub fn embed_svg_diagram(
         &mut self,
         svg: &str,
         alt: &str,
@@ -69,9 +86,13 @@ impl MediaRegistry {
         scale: f32,
         alloc_rid: &mut impl FnMut(DocRelationship) -> String,
     ) -> Option<String> {
-        self.embed_svg_sized(svg, alt, max_px_w, None, None, scale, alloc_rid)
+        self.embed_svg_sized(svg, alt, max_px_w, None, None, scale, false, alloc_rid)
     }
 
+    /// 嵌入矢量 SVG（可选双轨 `<asvg:svgBlip>`）：
+    /// - 始终基于 SVG 原始尺寸与目标显示尺寸中的较大者光栅化高清 PNG（不再受 A4 600px 版心压扁）；
+    /// - 仅当 `allow_svg_blip == true` 且 SVG 足够轻量（无 `<marker>`/`<filter>`/`<mask>`、小尺寸、少文本图元）时
+    ///   附加 `<asvg:svgBlip>`，复杂图表一律只嵌高清 PNG。
     #[allow(clippy::too_many_arguments)]
     pub fn embed_svg_sized(
         &mut self,
@@ -81,14 +102,25 @@ impl MediaRegistry {
         want_px_w: Option<f32>,
         want_px_h: Option<f32>,
         scale: f32,
+        allow_svg_blip: bool,
         alloc_rid: &mut impl FnMut(DocRelationship) -> String,
     ) -> Option<String> {
-        // Word 的 SVG 渲染器同样不认 CSS 自定义属性：`fill: var(--x)` 会填黑。
-        // 先换成实际值，PNG 兜底图和 `<asvg:svgBlip>` 矢量图都用这一份
+        // Word 与 resvg 均不认 CSS 自定义属性：`fill: var(--x)` 会填黑，先替换为实际值
         let svg = image_cache::resolve_css_vars(svg.as_bytes());
-        let (cached, natural_w, natural_h) =
-            image_cache::rasterize_svg_bytes(&svg, max_px_w, scale).ok()?;
-        let png_bytes = cached.to_png().ok()?;
+        let tree = image_cache::parse_svg(&svg).ok()?;
+        let natural_w = tree.size().width().max(1.0);
+        let natural_h = tree.size().height().max(1.0);
+
+        let (disp_w, disp_h) = resolve_display_dims(
+            f64::from(natural_w),
+            f64::from(natural_h),
+            want_px_w,
+            want_px_h,
+            max_px_w,
+        );
+        let (cx_emu, cy_emu) = clamp_image_emu(disp_w, disp_h, max_px_w);
+
+        let png_bytes = rasterize_tree_to_docx_png(&tree, natural_w, natural_h, disp_w, disp_h, scale)?;
         let png_target = self.alloc_media_file("png", png_bytes, false);
         let png_rid = alloc_rid(DocRelationship {
             id: String::new(),
@@ -96,17 +128,22 @@ impl MediaRegistry {
             target: png_target,
             external: false,
         });
-        let svg_target = self.alloc_media_file("svg", svg.into_owned(), true);
-        let svg_rid = alloc_rid(DocRelationship {
-            id: String::new(),
-            rel_type: REL_IMAGE,
-            target: svg_target,
-            external: false,
-        });
-        let (disp_w, disp_h) =
-            resolve_display_dims(f64::from(natural_w), f64::from(natural_h), want_px_w, want_px_h, max_px_w);
-        let (cx_emu, cy_emu) = clamp_image_emu(disp_w, disp_h, max_px_w);
-        Some(self.drawing_xml(&png_rid, Some(&svg_rid), cx_emu, cy_emu, alt))
+
+        let attach_svg_blip = allow_svg_blip
+            && std::str::from_utf8(&svg)
+                .is_ok_and(|s| is_word_safe_svg(s, natural_w, natural_h));
+        let svg_rid = if attach_svg_blip {
+            let svg_target = self.alloc_media_file("svg", svg.into_owned(), true);
+            Some(alloc_rid(DocRelationship {
+                id: String::new(),
+                rel_type: REL_IMAGE,
+                target: svg_target,
+                external: false,
+            }))
+        } else {
+            None
+        };
+        Some(self.drawing_xml(&png_rid, svg_rid.as_deref(), cx_emu, cy_emu, alt, false))
     }
 
     /// 嵌入普通图片（本地路径、`data:` URI 或编辑器已缓存的远端图片），同时支持显式 `width` 与 `height`。
@@ -136,7 +173,8 @@ impl MediaRegistry {
                 effective_max_w,
                 want_px_w,
                 want_px_h,
-                2.0,
+                DOCX_SVG_DEFAULT_SCALE,
+                true,
                 alloc_rid,
             );
         }
@@ -182,7 +220,7 @@ impl MediaRegistry {
             .unwrap_or((f64::from(w), f64::from(h)));
         let (disp_w, disp_h) = resolve_display_dims(nat_w, nat_h, want_px_w, want_px_h, effective_max_w);
         let (cx_emu, cy_emu) = clamp_image_emu(disp_w, disp_h, effective_max_w);
-        Some(self.drawing_xml(&rid, None, cx_emu, cy_emu, alt))
+        Some(self.drawing_xml(&rid, None, cx_emu, cy_emu, alt, true))
     }
 
     fn drawing_xml(
@@ -192,6 +230,7 @@ impl MediaRegistry {
         cx_emu: i64,
         cy_emu: i64,
         alt: &str,
+        rounded: bool,
     ) -> String {
         let doc_id = self.alloc_doc_pr_id();
         let name = format!("Picture {doc_id}");
@@ -211,12 +250,12 @@ impl MediaRegistry {
         } else {
             let _ = write!(blip, "<a:blip r:embed=\"{blip_rid}\"/>");
         }
-        // 照片和截图带 8px 圆角；矢量图是图表和公式，保持直角
-        let geometry = if svg_rid.is_some() {
-            "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>".to_string()
-        } else {
+        // 照片和截图带 8px 圆角；图表、公式与矢量图保持直角
+        let geometry = if rounded {
             let radius = (8 * 9525 * 100_000 / cx_emu.min(cy_emu).max(1)).min(50_000);
             format!("<a:prstGeom prst=\"roundRect\"><a:avLst><a:gd name=\"adj\" fmla=\"val {radius}\"/></a:avLst></a:prstGeom>")
+        } else {
+            "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>".to_string()
         };
         format!(
             "<w:drawing>\
@@ -237,6 +276,103 @@ impl MediaRegistry {
              </w:drawing>"
         )
     }
+}
+
+fn rasterize_tree_to_docx_png(
+    tree: &resvg::usvg::Tree,
+    natural_w: f32,
+    natural_h: f32,
+    disp_w: f64,
+    disp_h: f64,
+    target_scale: f32,
+) -> Option<Vec<u8>> {
+    if !natural_w.is_finite() || !natural_h.is_finite() || natural_w <= 0.0 || natural_h <= 0.0 {
+        return None;
+    }
+    // 小图标被显式拉大显示（如 32px SVG 设 width="360"）时按显示尺寸放大；超宽图按自然尺寸保真
+    let disp_scale = ((disp_w as f32) / natural_w)
+        .max((disp_h as f32) / natural_h)
+        .max(1.0);
+    let desired_scale = target_scale.max(1.0) * disp_scale;
+    let scale = desired_scale
+        .min(DOCX_SVG_MAX_SIDE / natural_w.max(natural_h))
+        .min((DOCX_SVG_MAX_PIXELS / (natural_w * natural_h)).sqrt());
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let px_w = ((natural_w * scale).ceil() as u32).clamp(1, DOCX_SVG_MAX_SIDE as u32);
+    let px_h = ((natural_h * scale).ceil() as u32).clamp(1, DOCX_SVG_MAX_SIDE as u32);
+    let draw_scale = scale.min(px_w as f32 / natural_w).min(px_h as f32 / natural_h);
+    let mut pixmap = Pixmap::new(px_w, px_h)?;
+    resvg::render(tree, Transform::from_scale(draw_scale, draw_scale), &mut pixmap.as_mut());
+    // tiny-skia 输出预乘 RGBA，原地反预乘为标准 RGBA，防止抗锯齿边缘发暗
+    let mut rgba = pixmap.take();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let a32 = u32::from(a);
+            px[0] = ((u32::from(px[0]) * 255 + a32 / 2) / a32).min(255) as u8;
+            px[1] = ((u32::from(px[1]) * 255 + a32 / 2) / a32).min(255) as u8;
+            px[2] = ((u32::from(px[2]) * 255 + a32 / 2) / a32).min(255) as u8;
+        }
+    }
+    image_cache::encode_rgba_to_png_compact(&rgba, px_w, px_h).ok()
+}
+
+fn is_word_safe_svg(svg: &str, natural_w: f32, natural_h: f32) -> bool {
+    if svg.len() > WORD_SAFE_SVG_MAX_BYTES
+        || !natural_w.is_finite()
+        || !natural_h.is_finite()
+        || natural_w > WORD_SAFE_SVG_MAX_SIDE
+        || natural_h > WORD_SAFE_SVG_MAX_SIDE
+    {
+        return false;
+    }
+    let lower = svg.to_ascii_lowercase();
+    if lower.contains("excalidraw") {
+        return false;
+    }
+    let mut text_nodes = 0usize;
+    let mut primitives = 0usize;
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let start = i + 1;
+            if start < bytes.len() && bytes[start].is_ascii_alphabetic() {
+                let mut end = start + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b':' | b'-' | b'_'))
+                {
+                    end += 1;
+                }
+                let tag = &lower[start..end];
+                let local = tag.rsplit_once(':').map_or(tag, |(_, name)| name);
+                match local {
+                    "marker" | "filter" | "mask" | "foreignobject" | "image" | "textpath" => {
+                        return false;
+                    }
+                    "text" | "tspan" => {
+                        text_nodes += 1;
+                        if text_nodes > WORD_SAFE_SVG_MAX_TEXTS {
+                            return false;
+                        }
+                    }
+                    "path" | "rect" | "line" | "circle" | "ellipse" | "polygon" | "polyline" => {
+                        primitives += 1;
+                        if primitives > WORD_SAFE_SVG_MAX_PRIMITIVES {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    true
 }
 
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
