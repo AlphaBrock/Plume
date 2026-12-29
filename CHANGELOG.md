@@ -4,6 +4,12 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.7.6] - 2026-12-29
+
+### Fixed
+
+- Fixed bold, italic and strikethrough not rendering when CJK text sits directly next to punctuation (such as quotes, parentheses, brackets, or symbols like C++ and 100%) in the editor and in HTML, PDF and Word exports, while keeping standard CommonMark rules for non-CJK text and word-internal underscores intact.
+
 ## [0.7.5] - 2026-12-29
 
 ### Added
