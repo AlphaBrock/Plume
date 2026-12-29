@@ -4,6 +4,16 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.7.5] - 2026-12-29
+
+### Added
+
+- **Find & Replace Inside Code Blocks**: Click the find button in a code block's header, use the right-click or block menu, or press `Alt+F` inside a code block to open a docked find-and-replace bar scoped to that block. Supports match case, whole word, and regular expressions (including capture-group replacement), stays separate from document and workspace search, and remains open while scrolling or zooming.
+
+### Improved & Performance
+
+- **Unified Code Block Header**: Code blocks now use a persistent top header bar so the first line of code never overlaps controls and language labels and icons stay in place when folding or unfolding. Removed the redundant corner label and added clean read-only headers in presentation mode.
+
 ## [0.7.4] - 2026-12-29
 
 ### Added
