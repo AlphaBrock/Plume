@@ -196,7 +196,7 @@ pub(in crate::workspace) struct MeasureKey {
     pub(in crate::workspace) nest: Vec<Ctn>,
     /// 是不是引用的第一块 / 最后一块（决定进出引用时多留的那段空白）
     pub(in crate::workspace) edges: (bool, bool),
-    pub(in crate::workspace) state: [bool; 8],
+    pub(in crate::workspace) state: [bool; 10],
     /// 是否为可折叠源码块（HTML / 公式块，收起态缓存高度供展开→收起滚动补偿使用）
     pub(in crate::workspace) is_collapsible_raw: bool,
     pub(in crate::workspace) epoch: u64,

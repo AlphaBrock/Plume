@@ -74,10 +74,10 @@ pub fn wysiwyg_base_text_view_style(
     code_block.border_widths.right = Some(px(0.).into());
     code_block.border_widths.bottom = Some(px(0.).into());
     code_block.border_widths.left = Some(px(0.).into());
-    // 不再有整行标题栏（语言名和按钮挂在右上角），上下留白随字号等比缩放
+    // 顶部已有外层统一标题栏（语言与操作按钮不再叠在第一行代码上），正文上下留白紧凑均衡并随字号等比缩放
     let code_scale = (font_size / BODY_FONT_SIZE).clamp(0.5, 2.4);
-    code_block.padding.top = Some(px((14.0 * code_scale).round()).into());
-    code_block.padding.bottom = Some(px((14.0 * code_scale).round()).into());
+    code_block.padding.top = Some(px((12.0 * code_scale).round()).into());
+    code_block.padding.bottom = Some(px((12.0 * code_scale).round()).into());
     // 左边留出行号区：三位数行号 + 和代码之间的空（行号画在 code_line_numbers_overlay）
     code_block.padding.left = Some(px((font_size * 0.875 * 0.9 * 0.6 * 3.0 + 12.0 * code_scale + 12.0 * code_scale).round()).into());
     code_block.padding.right = Some(px((16.0 * code_scale).round()).into());

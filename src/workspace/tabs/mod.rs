@@ -423,6 +423,7 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn reset_doc_view_state(&mut self) {
         self.ime_marked_range = None;
         self.dragging = false;
+        self.code_find.close();
         self.close_anchored_overlays();
         self.view_cache.clear_doc();
         self.source.synced_key = None;

@@ -465,11 +465,14 @@ impl MarkdownWorkspace {
                 out.extend([self.cut_entry(locale), self.copy_entry(locale), paste_entry(locale), sep()]);
                 if let Some(block) = block {
                     if let RichBlock::CodeBlock { id, lang, .. } = block
-                        && crate::markdown::highlight::can_format_code(
-                            crate::markdown::richtext::code_lang(lang),
-                        )
+                        && !block.is_card_block()
                     {
-                        out.push(format_code_entry(locale, *id));
+                        out.push(find_in_code_entry(locale, *id));
+                        if crate::markdown::highlight::can_format_code(
+                            crate::markdown::richtext::code_lang(lang),
+                        ) {
+                            out.push(format_code_entry(locale, *id));
+                        }
                     }
                     out.extend(copy_raw_entry(locale, block));
                 }
@@ -712,11 +715,14 @@ impl MarkdownWorkspace {
                 _ => {
                     let mut items = Vec::new();
                     if let RichBlock::CodeBlock { lang, .. } = block
-                        && crate::markdown::highlight::can_format_code(
-                            crate::markdown::richtext::code_lang(lang),
-                        )
+                        && !block.is_card_block()
                     {
-                        items.push(format_code_entry(locale, id));
+                        items.push(find_in_code_entry(locale, id));
+                        if crate::markdown::highlight::can_format_code(
+                            crate::markdown::richtext::code_lang(lang),
+                        ) {
+                            items.push(format_code_entry(locale, id));
+                        }
                     }
                     match copy_raw_entry(locale, block) {
                         Some(copy) => items.push(copy),
@@ -1116,6 +1122,14 @@ fn locate_entry(locale: Locale, source: SourceSpot) -> MenuEntry {
         }
     })
     .icon("icons/code-xml.svg", None)
+}
+
+fn find_in_code_entry(locale: Locale, block_id: u64) -> MenuEntry {
+    MenuEntry::item(locale.text("ctx_code_find"), move |this, window, cx| {
+        this.open_code_find(block_id, false, window, cx);
+    })
+    .icon("icons/search.svg", None)
+    .shortcut("alt-f")
 }
 
 fn format_code_entry(locale: Locale, block_id: u64) -> MenuEntry {

@@ -100,7 +100,7 @@ mod tests {
                 block_fp: 0,
                 nest: Vec::new(),
                 edges: (false, false),
-                state: [false; 8],
+                state: [false; 10],
                 is_collapsible_raw: false,
                 epoch: 0,
                 defs_rev: 0,

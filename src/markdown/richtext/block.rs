@@ -847,11 +847,13 @@ impl RichBlock {
                     // Mermaid 与白板由工作区渲染为实时卡片与交互编辑器
                     return None;
                 }
-                // 信息串 `rust title="x"` 只拿第一个词做语言
+                // 信息串 `rust title="x"` 只拿第一个词做语言；写入 `meta` 供高亮器读取，
+                // `lang` 传 `None` 以关闭 gpui-base 右上角内置语言小字（由外层统一标题栏展示）。
                 let first = code_lang(lang);
                 let lang_opt = (!first.is_empty()).then(|| SharedString::from(first.to_string()));
                 Some(BlockNode::CodeBlock(
-                    CodeBlock::new(SharedString::from(code.clone()), lang_opt, None::<Span>)
+                    CodeBlock::new(SharedString::from(code.clone()), None, None::<Span>)
+                        .with_meta(lang_opt)
                         .with_leaf_key(key),
                 ))
             }
@@ -911,7 +913,8 @@ impl RichBlock {
                     _ => "markdown",
                 };
                 Some(BlockNode::CodeBlock(
-                    CodeBlock::new(SharedString::from(raw.clone()), Some(SharedString::from(lang)), None::<Span>)
+                    CodeBlock::new(SharedString::from(raw.clone()), None, None::<Span>)
+                        .with_meta(Some(SharedString::from(lang)))
                         .with_leaf_key(key),
                 ))
             }

@@ -104,6 +104,7 @@ impl MarkdownWorkspace {
             .with_code_block_highlighter(move |block| {
                 block
                     .lang()
+                    .or_else(|| block.meta())
                     .map(|lang| {
                         crate::markdown::highlight::highlight_styles(
                             lang.as_ref(),
@@ -197,8 +198,9 @@ impl MarkdownWorkspace {
             .selected_image
             .filter(|_| !presenting)
             .map(|(addr, _)| addr.block_index());
-        let block_state = |idx: usize, id: u64| -> [bool; 8] {
+        let block_state = |idx: usize, id: u64| -> [bool; 10] {
             let is_html = matches!(self.doc.blocks.get(idx), Some(RichBlock::HtmlBlock { .. }));
+            let code_find_here = !presenting && self.code_find.block_id == Some(id);
             [
                 if is_html {
                     cur_block == idx && self.editing_html_id == Some(id)
@@ -209,9 +211,11 @@ impl MarkdownWorkspace {
                 self.editing_code_lang_id == Some(id),
                 self.playing_video_id == Some(id) || self.editing_video_id == Some(id),
                 selected_image_block == Some(idx),
-                self.collapsed_code_blocks.contains(&id),
+                !presenting && self.collapsed_code_blocks.contains(&id),
                 active_link_block == Some(idx),
                 self.prefs.show_block_markdown_source && cur_block == idx,
+                code_find_here,
+                code_find_here && self.code_find.replace_open,
             ]
         };
         let effective_col_w = if view_w > 1.0 {
@@ -552,7 +556,8 @@ impl MarkdownWorkspace {
                 let Some(node) = maybe_node else {
                     continue;
                 };
-                let is_folded_code = matches!(block, RichBlock::CodeBlock { .. })
+                let is_folded_code = !presenting
+                    && matches!(block, RichBlock::CodeBlock { .. })
                     && !block.is_card_block()
                     && self.collapsed_code_blocks.contains(&block_id);
                 let table_motion = (!presenting && matches!(block, RichBlock::Table { .. }))
@@ -739,7 +744,7 @@ impl MarkdownWorkspace {
                 - indent_px)
                 .max(240.0);
 
-            rendered = self.wrap_code_and_raw_card(block, block_id, rendered, is_cursor_in_this, pal, locale, cx);
+            rendered = self.wrap_code_and_raw_card(block, block_id, rendered, is_cursor_in_this, pal, locale, window, cx);
             rendered = self.render_math_block_card(idx, block, block_id, rendered, is_cursor_in_this, font_size, pal, window, cx);
             rendered = match details_role {
                 DetailsBlockRole::Open {
@@ -946,6 +951,23 @@ impl MarkdownWorkspace {
                 .entry(hit.leaf_key)
                 .or_default()
                 .push((hit.byte_range.clone(), color));
+        }
+        if !presenting
+            && let Some(block_id) = self.code_find.block_id
+            && let Some(idx) = self.block_index_of(block_id)
+            && let Some(leaf_key) = self.doc.leaf_key_for(LeafAddr::Block(idx))
+        {
+            for (hit_idx, range) in self.code_find.hits.iter().enumerate() {
+                let color = if hit_idx == self.code_find.current {
+                    pal.active_match_bg
+                } else {
+                    pal.match_bg
+                };
+                decorations
+                    .entry(leaf_key)
+                    .or_default()
+                    .push((range.clone(), color));
+            }
         }
 
         let sel_color: Hsla = if dark {

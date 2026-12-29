@@ -56,6 +56,8 @@ impl MarkdownWorkspace {
             (&self.image_alt_input, "image_alt_placeholder"),
             (&self.find_input, "find_placeholder"),
             (&self.replace_input, "replace_placeholder"),
+            (&self.code_find_input, "code_find_placeholder"),
+            (&self.code_replace_input, "replace_placeholder"),
             (&self.global_search_input, "global_search_placeholder"),
             (&self.outline_filter_input, "outline_filter_placeholder"),
             (&self.global_replace_input, "replace_placeholder"),
@@ -385,6 +387,7 @@ impl MarkdownWorkspace {
         if open {
             self.close_whiteboard_editor_if_open(window, cx);
             self.cancel_pending_doc_open();
+            self.code_find.close();
         }
         self.close_transient_overlays();
         self.cancel_smooth_scroll();
@@ -428,6 +431,7 @@ impl MarkdownWorkspace {
         // 从白板过来的路径在这之后重新记下；别的入口打开设置不显示「返回白板」
         self.whiteboard_return = None;
         self.cancel_pending_doc_open();
+        self.code_find.close();
         self.close_transient_overlays();
         self.cancel_smooth_scroll();
         if !self.show_home {

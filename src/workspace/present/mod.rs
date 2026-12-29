@@ -233,6 +233,7 @@ impl MarkdownWorkspace {
         self.editing_mermaid_id = None;
         self.editing_html_id = None;
         self.editing_code_lang_id = None;
+        self.code_find.close();
         self.selected_image = None;
 
         self.enter_immersive(ImmersiveKind::Present, window, cx);

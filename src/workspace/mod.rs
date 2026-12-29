@@ -26,8 +26,9 @@ mod types;
 use chrome::menu;
 use ops::{block_drag, table_drag, table_ui};
 use substates::{
-    DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HistoryState, HomeSettingsState, LinksState,
-    MemoryLifecycleState, OverlayState, SourceModeState, SpellState, ZoomState, jump_beacon_intensity,
+    CodeFindState, DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HistoryState,
+    HomeSettingsState, LinksState, MemoryLifecycleState, OverlayState, SourceModeState, SpellState,
+    ZoomState, jump_beacon_intensity,
 };
 use tabs::{DocTab, PendingClose};
 use types::{
@@ -722,6 +723,10 @@ pub struct MarkdownWorkspace {
     find: FindState,
     find_input: Entity<InputState>,
     replace_input: Entity<InputState>,
+    /// 单个代码块内的独立「查找 / 替换」状态与输入框（不与文档级 `find` 冲突）
+    code_find: CodeFindState,
+    code_find_input: Entity<InputState>,
+    code_replace_input: Entity<InputState>,
     /// 侧栏「搜索」页
     global_search: GlobalSearchState,
     global_search_input: Entity<InputState>,
@@ -1417,6 +1422,12 @@ impl Render for MarkdownWorkspace {
                 if window.has_active_dialog(cx) || this.document_covered() {
                     return;
                 }
+                if this.code_find_focused(window, cx) {
+                    if let Some(id) = this.code_find.block_id {
+                        this.open_code_find(id, false, window, cx);
+                    }
+                    return;
+                }
                 if this.show_home && !this.home.settings_open {
                     this.focus_home_search(window, cx);
                 } else if !this.show_home {
@@ -1425,6 +1436,12 @@ impl Render for MarkdownWorkspace {
             }))
             .on_action(cx.listener(|this, _: &InputReplace, window, cx| {
                 if window.has_active_dialog(cx) || this.show_home || this.document_covered() {
+                    return;
+                }
+                if this.code_find_focused(window, cx) {
+                    if let Some(id) = this.code_find.block_id {
+                        this.open_code_find(id, true, window, cx);
+                    }
                     return;
                 }
                 this.open_find_panel(true, window, cx);
@@ -1442,8 +1459,11 @@ impl Render for MarkdownWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
-                // 居中浮层开着时 Esc 归它，不能先关掉底下的查找条
-                if this.find.open && !this.centered_overlay_open() {
+                // 居中浮层开着时 Esc 归它，不能先关掉底下的查找条；
+                // 代码块语言下拉等其他输入框的 Esc 放行给各自组件，不误关块内查找条。
+                if this.code_find_focused(window, cx) && !this.centered_overlay_open() {
+                    this.close_code_find(true, window, cx);
+                } else if this.find.open && !this.centered_overlay_open() {
                     this.close_find_panel(true, window, cx);
                 } else {
                     cx.propagate();

@@ -26,7 +26,7 @@ use crate::ui::{motion, theme};
 use crate::workspace::chrome::menu;
 use crate::workspace::{MarkdownWorkspace, recovered_doc};
 use crate::workspace::substates::{
-    DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HistoryState, HomeSettingsState,
+    CodeFindState, DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HistoryState, HomeSettingsState,
     LinksState, MemoryLifecycleState,
     OverlayState, ReclaimTier, SourceModeState, ZoomState,
     source_beacon_line_decoration_provider,
@@ -256,6 +256,10 @@ impl MarkdownWorkspace {
         let find_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(locale.text("find_placeholder")));
         let replace_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(locale.text("replace_placeholder")));
+        let code_find_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(locale.text("code_find_placeholder")));
+        let code_replace_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(locale.text("replace_placeholder")));
         let global_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.text("global_search_placeholder"))
@@ -722,6 +726,40 @@ impl MarkdownWorkspace {
             },
         ));
 
+        subscriptions.push(cx.subscribe_in(
+            &code_find_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if this.suppress_sync {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        this.refresh_code_find(cx);
+                        this.scroll_to_code_find_hit(window, cx);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { shift, .. } => {
+                        this.step_code_find(!*shift, window, cx);
+                    }
+                    _ => {}
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &code_replace_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if this.suppress_sync {
+                    return;
+                }
+                if let InputEvent::PressEnter { .. } = event {
+                    this.replace_current_in_code_block(window, cx);
+                }
+            },
+        ));
+
         let focus_handle = cx.focus_handle();
 
         // 注册操作系统级工作区文件系统监听（零轮询，250ms 合并防抖，实时刷新主页、侧栏与已打开标签）
@@ -992,6 +1030,9 @@ impl MarkdownWorkspace {
             find: FindState::default(),
             find_input,
             replace_input,
+            code_find: CodeFindState::default(),
+            code_find_input,
+            code_replace_input,
             global_search: GlobalSearchState::default(),
             global_search_input,
             global_replace_input,

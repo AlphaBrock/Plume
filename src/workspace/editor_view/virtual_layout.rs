@@ -472,7 +472,7 @@ mod virtual_tests {
         let doc = RichDoc::from_markdown(&md, None);
         let mut cache = MeasureCache::default();
         let env = (1000, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
-        let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false];
+        let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false, false, false];
         let pinned = [Some(0), None, Some(1), None, None];
 
         // Frame 0 (scroll_top = 0, view_h = 800): 离屏图片块不得被强制渲染
@@ -543,7 +543,7 @@ mod virtual_tests {
         }
         let doc = RichDoc::from_markdown(&md, None);
         let mut cache = MeasureCache::default();
-        let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false];
+        let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false, false, false];
         let pinned = [Some(0), None, Some(1), None, None];
         let env_narrow = (760, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
         let env_wide = (820, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
@@ -590,7 +590,7 @@ mod virtual_tests {
         let total = doc.blocks.len();
         let mut cache = MeasureCache::default();
         let env = (800, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
-        let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false];
+        let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false, false, false];
         let pinned = [Some(0), None, Some(1)];
         let budget = 48;
         let mut frames = 0;
@@ -656,7 +656,7 @@ mod virtual_tests {
             block_fp: doc.blocks[i].content_fingerprint(),
             nest: doc.nest_of(i).to_vec(),
             edges: quote_edges(&doc, i),
-            state: [false; 8],
+            state: [false; 10],
             is_collapsible_raw: false,
             epoch: 0,
             defs_rev: 0,
@@ -739,7 +739,7 @@ mod virtual_tests {
                     block_fp: doc.blocks[i].content_fingerprint(),
                     nest: doc.nest_of(i).to_vec(),
                     edges: quote_edges(doc, i),
-                    state: [false; 8],
+                    state: [false; 10],
                     is_collapsible_raw: false,
                     epoch: 0,
                     defs_rev: 0,

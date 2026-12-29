@@ -371,6 +371,18 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
+                if self.editing_code_lang_id.is_some() {
+                    self.editing_code_lang_id = None;
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.code_find.is_open() {
+                    self.close_code_find(true, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if self.find.open {
                     self.close_find_panel(true, window, cx);
                     cx.stop_propagation();
@@ -384,14 +396,12 @@ impl MarkdownWorkspace {
                 if self.selected_image.is_some()
                     || self.editing_mermaid_id.is_some()
                     || self.editing_html_id.is_some()
-                    || self.editing_code_lang_id.is_some()
                     || self.table_resize_block_id.is_some()
                 {
                     self.selected_image = None;
                     self.editing_mermaid_id = None;
                     self.collapse_expanded_block_keeping_viewport(None);
                     self.editing_html_id = None;
-                    self.editing_code_lang_id = None;
                     self.table_resize_block_id = None;
                     self.table_resize_hover = None;
                     window.focus(&self.focus_handle, cx);
@@ -654,6 +664,12 @@ impl MarkdownWorkspace {
             if target < self.tabs.len() {
                 self.switch_tab(target, window, cx);
             }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Alt+F：光标在普通代码块内时打开当前代码块局部查找/替换（不与文档级 Ctrl+F / 全局 Ctrl+Shift+F 冲突）
+        if alt && !ctrl && !shift && key == "f" && self.open_current_code_block_find(false, window, cx) {
             cx.stop_propagation();
             return;
         }

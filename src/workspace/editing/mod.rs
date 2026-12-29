@@ -361,8 +361,15 @@ impl MarkdownWorkspace {
         let trimmed = new_lang.trim().to_string();
         let changed = self.doc.set_code_block_lang_by_id(block_id, trimmed.clone());
         self.editing_code_lang_id = None;
-        if changed && trimmed.eq_ignore_ascii_case("mermaid") {
-            self.clamp_cursor_after_doc_change();
+        if changed {
+            if self
+                .block_index_of(block_id)
+                .and_then(|idx| self.doc.blocks.get(idx))
+                .is_some_and(RichBlock::is_card_block)
+            {
+                self.clamp_cursor_after_doc_change();
+            }
+            self.refresh_code_find(cx);
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -979,6 +986,7 @@ impl MarkdownWorkspace {
             return;
         }
         self.close_whiteboard_editor_if_open(window, cx);
+        self.code_find.close();
         self.close_anchored_overlays();
         self.cancel_smooth_scroll();
         let was_wysiwyg = self.mode == EditorViewMode::Wysiwyg;

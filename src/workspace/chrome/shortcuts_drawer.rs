@@ -505,6 +505,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "code block fence daimakuai",
                 ),
                 ShortcutRow::key(
+                    locale.text("sc_code_find"),
+                    &[&["Alt", "F"]],
+                    "code block find replace chazhao tihuan daimakuai",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_format_code"),
                     &[&["Alt", "Shift", "F"]],
                     "format code spl splunk logease geshihua paiban daimakuai",

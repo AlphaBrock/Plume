@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Styled, Window, div, px,
+    AnyElement, App, Context, Focusable, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Styled, Window, div, point, px,
 };
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -19,6 +19,7 @@ use crate::ui::motion;
 use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::substates::{replace_all_code_ranges, replace_code_range, search_code_ranges};
 use crate::workspace::types::{EditorViewMode, OverlayKind, lucide_icon};
 
 impl MarkdownWorkspace {
@@ -64,8 +65,9 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn open_find_panel(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // 顶栏和菜单里的入口在命令面板、全局搜索开着时也点得到，先收起它们
+        // 顶栏和菜单里的入口在命令面板、全局搜索开着时也点得到，先收起它们；与块内查找互斥
         self.dismiss_centered_overlays();
+        self.code_find.close();
         self.find.open_tab(replace);
         self.overlay.slash_menu = None;
         self.overlay.fence_menu = None;
@@ -92,6 +94,7 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        self.refresh_code_find(cx);
         if !self.find.open {
             self.find.clear_hits();
             self.source_editor.update(cx, |ed, cx| {
@@ -264,6 +267,347 @@ impl MarkdownWorkspace {
             Notification::success(locale.format("replaced_notice", "count", &count)),
             cx,
         );
+        cx.notify();
+    }
+
+    // ---- 代码块级局部「查找 / 替换」（与文档级 `find`、工作区 `global_search` 完全独立） ----
+
+    /// 焦点当前是否停留在代码块内查找框或替换框中。
+    pub(in crate::workspace) fn code_find_focused(&self, window: &Window, cx: &App) -> bool {
+        self.code_find.is_open()
+            && (self.code_find_input.focus_handle(cx).is_focused(window)
+                || self.code_replace_input.focus_handle(cx).is_focused(window))
+    }
+
+    /// 打开或聚焦指定代码块的局部查找/替换条：
+    /// - 若该代码块正处于折叠态，自动先展开再打开查找条；
+    /// - 与文档级查找条互斥，避免两套浮层和高亮相互干扰；
+    /// - 若用户已在该代码块内选中单行短词，自动预填到查找框。
+    pub(in crate::workspace) fn open_code_find(
+        &mut self,
+        block_id: u64,
+        replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block_idx) = self.block_index_of(block_id) else {
+            return;
+        };
+        let is_plain_code = self
+            .doc
+            .blocks
+            .get(block_idx)
+            .is_some_and(|b| matches!(b, RichBlock::CodeBlock { .. }) && !b.is_card_block());
+        if !is_plain_code {
+            return;
+        }
+        if self.find.open {
+            self.close_find_panel(false, window, cx);
+        }
+        if self.collapsed_code_blocks.remove(&block_id) {
+            let next_epoch = self
+                .code_fold_anim
+                .map_or(1, |(_, ep, _)| ep.wrapping_add(1));
+            self.code_fold_anim = Some((block_id, next_epoch, std::time::Instant::now()));
+        }
+        self.editing_code_lang_id = None;
+        self.overlay.slash_menu = None;
+        self.overlay.fence_menu = None;
+        self.overlay.block_menu = None;
+        self.overlay.emoji_picker = None;
+
+        // 若当前光标/选区落在这个代码块内部：
+        // - 单行短选区自动预填到块内查找框；
+        // - 记住起始字节偏移，首次打开或预填后从当前位置起跳，而不是每次跳回第 1 处。
+        let mut preferred_offset: Option<usize> = None;
+        let mut did_prefill = false;
+        if self.cross_selection().is_none()
+            && self.cursor_leaf == Some(LeafAddr::Block(block_idx))
+            && let Some(RichBlock::CodeBlock { code, .. }) = self.doc.blocks.get(block_idx)
+        {
+            let range = self.selected_byte_range();
+            if !range.is_empty()
+                && range.end <= code.len()
+                && code.is_char_boundary(range.start)
+                && code.is_char_boundary(range.end)
+            {
+                preferred_offset = Some(range.start);
+                let selected = &code[range];
+                if !selected.contains('\n') && !selected.contains('\r') && selected.len() <= 120 {
+                    let prefill = selected.to_string();
+                    did_prefill = true;
+                    self.with_sync_suppressed(|this| {
+                        this.code_find_input
+                            .update(cx, |s, cx| s.set_value(prefill, window, cx));
+                    });
+                }
+            } else {
+                preferred_offset = Some(self.cursor_head.index.min(code.len()));
+            }
+        }
+
+        let was_open_here = self.code_find.block_id == Some(block_id);
+        self.code_find.open(block_id, replace);
+        if replace && was_open_here {
+            self.code_replace_input.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.select_all(window, cx);
+            });
+        } else {
+            self.code_find_input.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.select_all(window, cx);
+            });
+        }
+        self.refresh_code_find(cx);
+        if (!was_open_here || did_prefill)
+            && let Some(off) = preferred_offset
+        {
+            self.code_find.select_at_or_after(off);
+        }
+        self.scroll_to_code_find_hit(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn toggle_code_find(
+        &mut self,
+        block_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.code_find.block_id == Some(block_id) {
+            self.close_code_find(true, window, cx);
+        } else {
+            self.open_code_find(block_id, false, window, cx);
+        }
+    }
+
+    /// 快捷键 `Alt+F`：光标位于普通代码块内时打开当前代码块的局部查找条（不劫持文档级 `Ctrl+F`）。
+    pub(in crate::workspace) fn open_current_code_block_find(
+        &mut self,
+        replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.mode != EditorViewMode::Wysiwyg || !self.focus_handle.is_focused(window) {
+            return false;
+        }
+        let Some(LeafAddr::Block(idx)) = self.cursor_leaf else {
+            return false;
+        };
+        let Some(block) = self.doc.blocks.get(idx) else {
+            return false;
+        };
+        if !matches!(block, RichBlock::CodeBlock { .. }) || block.is_card_block() {
+            return false;
+        }
+        let id = block.id();
+        self.open_code_find(id, replace, window, cx);
+        true
+    }
+
+    pub(in crate::workspace) fn close_code_find(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_hit_start = self.code_find.current_hit().map(|r| r.start);
+        let prev_id = self.code_find.close();
+        if restore_focus {
+            if let Some(id) = prev_id
+                && !self.collapsed_code_blocks.contains(&id)
+                && let Some(idx) = self.block_index_of(id)
+                && let Some(RichBlock::CodeBlock { code, .. }) = self.doc.blocks.get(idx)
+            {
+                if let Some(hit_start) = active_hit_start {
+                    let off = clamp_str_boundary(code, hit_start.min(code.len()));
+                    self.place_caret(LeafAddr::Block(idx), Caret::new(off), false);
+                } else if self.cursor_leaf != Some(LeafAddr::Block(idx)) {
+                    self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
+                }
+            }
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    /// 按当前目标代码块与查询词刷新局部匹配区间；目标块不存在或已折叠时自动关闭。
+    pub(in crate::workspace) fn refresh_code_find(&mut self, cx: &mut Context<Self>) {
+        let Some(block_id) = self.code_find.block_id else {
+            return;
+        };
+        if self.collapsed_code_blocks.contains(&block_id) {
+            self.code_find.close();
+            return;
+        }
+        let Some(code) = self.doc.blocks.iter().find_map(|b| match b {
+            RichBlock::CodeBlock { id, code, .. } if *id == block_id && !b.is_card_block() => {
+                Some(code.as_str())
+            }
+            _ => None,
+        }) else {
+            self.code_find.close();
+            return;
+        };
+        let query = self.code_find_input.read(cx).value().to_string();
+        match search_code_ranges(
+            code,
+            &query,
+            self.code_find.case_sensitive,
+            self.code_find.whole_word,
+            self.code_find.use_regex,
+        ) {
+            Ok(hits) => self.code_find.set_hits(hits),
+            Err(()) => {
+                self.code_find.hits.clear();
+                self.code_find.current = 0;
+                self.code_find.regex_error = true;
+            }
+        }
+    }
+
+    /// 将当前代码块内激活的匹配行滚动入视口（绝不抢走块内查找框焦点）。
+    pub(in crate::workspace) fn scroll_to_code_find_hit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block_id) = self.code_find.block_id else {
+            return;
+        };
+        let Some(idx) = self.block_index_of(block_id) else {
+            return;
+        };
+        let Some(hit) = self.code_find.current_hit() else {
+            return;
+        };
+        let addr = LeafAddr::Block(idx);
+        let geom_y = self.doc.leaf_key_for(addr).and_then(|key| {
+            let geoms = self.view_cache.geometries.borrow();
+            let geom = geoms.get(&key)?;
+            let pos = geom.position_for_caret(Caret::new(hit.start));
+            Some((pos.y, geom.line_height().max(px(20.))))
+        });
+        if let Some((y, lh)) = geom_y {
+            let vp = self.scroll_handle.bounds();
+            let top_margin = if self.code_find.replace_open { 120. } else { 88. };
+            if f32::from(vp.size.height) > 20.0
+                && (y < vp.top() + px(top_margin) || y + lh > vp.bottom() - px(24.))
+            {
+                let old = self.scroll_handle.offset();
+                let max = self.scroll_handle.max_offset().y.abs();
+                let target_y = (old.y + vp.top() + vp.size.height * 0.35 - y).clamp(-max, px(0.));
+                self.scroll_handle.set_offset(point(old.x, target_y));
+            }
+        } else {
+            self.smooth_scroll_to_leaf(addr, window, cx);
+        }
+    }
+
+    pub(in crate::workspace) fn step_code_find(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.code_find.hits.is_empty() {
+            return;
+        }
+        self.code_find.step(forward);
+        self.scroll_to_code_find_hit(window, cx);
+        cx.notify();
+    }
+
+    /// 替换当前代码块中的当前激活匹配（单步撤销），并自动跳至后续下一处匹配。
+    pub(in crate::workspace) fn replace_current_in_code_block(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block_id) = self.code_find.block_id else {
+            return;
+        };
+        let Some(hit) = self.code_find.current_hit() else {
+            return;
+        };
+        let Some(code) = self.doc.blocks.iter().find_map(|b| match b {
+            RichBlock::CodeBlock { id, code, .. } if *id == block_id && !b.is_card_block() => {
+                Some(code.clone())
+            }
+            _ => None,
+        }) else {
+            self.code_find.close();
+            cx.notify();
+            return;
+        };
+        let query = self.code_find_input.read(cx).value().to_string();
+        let replacement = self.code_replace_input.read(cx).value().to_string();
+        let Some((updated, new_end)) = replace_code_range(
+            &code,
+            hit,
+            &query,
+            &replacement,
+            self.code_find.case_sensitive,
+            self.code_find.whole_word,
+            self.code_find.use_regex,
+        ) else {
+            return;
+        };
+        self.sync_doc_cursor();
+        if self.doc.update_code_block_by_id(block_id, updated) {
+            self.clamp_cursor_after_doc_change();
+            self.refresh_code_find(cx);
+            self.code_find.select_at_or_after(new_end);
+            self.scroll_to_code_find_hit(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 替换当前代码块内的全部匹配（单步撤销，绝不影响块外文档内容）。
+    pub(in crate::workspace) fn replace_all_in_code_block(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block_id) = self.code_find.block_id else {
+            return;
+        };
+        let Some(code) = self.doc.blocks.iter().find_map(|b| match b {
+            RichBlock::CodeBlock { id, code, .. } if *id == block_id && !b.is_card_block() => {
+                Some(code.clone())
+            }
+            _ => None,
+        }) else {
+            self.code_find.close();
+            cx.notify();
+            return;
+        };
+        let query = self.code_find_input.read(cx).value().to_string();
+        let replacement = self.code_replace_input.read(cx).value().to_string();
+        let Some((updated, count)) = replace_all_code_ranges(
+            &code,
+            &query,
+            &replacement,
+            self.code_find.case_sensitive,
+            self.code_find.whole_word,
+            self.code_find.use_regex,
+        ) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        self.sync_doc_cursor();
+        if self.doc.update_code_block_by_id(block_id, updated) {
+            self.clamp_cursor_after_doc_change();
+            self.refresh_code_find(cx);
+            let locale = Self::locale(cx);
+            window.push_notification(
+                Notification::success(locale.format("code_replaced_notice", "count", &count)),
+                cx,
+            );
+        }
         cx.notify();
     }
 
