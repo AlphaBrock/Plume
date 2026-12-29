@@ -45,6 +45,22 @@ pub fn encode_rgba_to_png_compact(rgba: &[u8], width: u32, height: u32) -> Resul
     encode_rgba_to_png_with(rgba, width, height, CompressionType::Default)
 }
 
+/// 将 `tiny-skia` 预乘 RGBA 位图原地反预乘为标准 RGBA。
+pub fn demultiply_rgba_pixmap(pixmap: Pixmap) -> (Vec<u8>, u32, u32) {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let mut rgba = pixmap.take();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let a32 = u32::from(a);
+            px[0] = ((u32::from(px[0]) * 255 + a32 / 2) / a32).min(255) as u8;
+            px[1] = ((u32::from(px[1]) * 255 + a32 / 2) / a32).min(255) as u8;
+            px[2] = ((u32::from(px[2]) * 255 + a32 / 2) / a32).min(255) as u8;
+        }
+    }
+    (rgba, width, height)
+}
+
 pub fn rgba_vec_to_render_image(mut rgba: Vec<u8>, width: u32, height: u32) -> Option<Arc<RenderImage>> {
     // GPUI 的 RenderImage 像素格式为 BGRA，原地交换 R/B 通道，零额外整帧拷贝
     for px in rgba.as_chunks_mut::<4>().0 {
@@ -116,6 +132,7 @@ pub fn decode_png_with_logical_size(
         logical_width: logical_width.max(1.0),
         logical_height: logical_height.max(1.0),
         has_embedded_scene: false,
+        is_vector: false,
         animation: None,
     })
 }
@@ -220,6 +237,7 @@ fn rasterize_svg_with_options(
             logical_width: logical_w,
             logical_height: logical_h,
             has_embedded_scene,
+            is_vector: true,
             animation: None,
         },
         logical_w,
@@ -424,6 +442,7 @@ pub(super) fn decode_image_bytes_max(
         logical_width: logical_w as f32,
         logical_height: logical_h as f32,
         has_embedded_scene: false,
+        is_vector: false,
         animation: None,
     })
 }
@@ -575,6 +594,7 @@ pub(super) fn decode_image_bytes_viewer(bytes: &[u8], hint: Option<&str>) -> Opt
         logical_width: src_w as f32,
         logical_height: src_h as f32,
         has_embedded_scene: false,
+        is_vector: false,
         animation: None,
     }))
 }

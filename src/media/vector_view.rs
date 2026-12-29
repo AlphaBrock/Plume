@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gpui_kit::RenderImage;
 use resvg::usvg;
-use tiny_skia::{Pixmap, Transform};
+use tiny_skia::{Color, Pixmap, Transform};
 
 use crate::media::image_cache::{self, CachedImage};
 use crate::whiteboard::codec::file;
@@ -26,18 +26,10 @@ const COPY_MAX_PIXELS: f32 = 28.0 * 1024.0 * 1024.0;
 
 /// 将 tiny-skia 的预乘 RGBA 位图原地反预乘为标准 RGBA（`invert` 时做 Excalidraw 深色反色）。
 fn demultiply_pixmap(pixmap: Pixmap, invert: bool) -> (Vec<u8>, u32, u32) {
-    let (width, height) = (pixmap.width(), pixmap.height());
-    let mut rgba = pixmap.take();
-    for px in rgba.as_chunks_mut::<4>().0 {
-        let a = px[3];
-        if a > 0 {
-            if a < 255 {
-                let a32 = u32::from(a);
-                px[0] = ((u32::from(px[0]) * 255 + a32 / 2) / a32).min(255) as u8;
-                px[1] = ((u32::from(px[1]) * 255 + a32 / 2) / a32).min(255) as u8;
-                px[2] = ((u32::from(px[2]) * 255 + a32 / 2) / a32).min(255) as u8;
-            }
-            if invert {
+    let (mut rgba, width, height) = image_cache::demultiply_rgba_pixmap(pixmap);
+    if invert {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            if px[3] > 0 {
                 let (r, g, b) = crate::whiteboard::render::invert_excalidraw_dark(px[0], px[1], px[2]);
                 px[0] = r;
                 px[1] = g;
@@ -59,6 +51,8 @@ enum Source {
         /// 深色模式下按 Excalidraw 的办法反色（内嵌白板的 SVG）
         invert: bool,
         has_scene: bool,
+        /// 复制到剪贴板时预先填充的不透明底色（如深色 Mermaid 透明画布填深底，避免 CF_DIB 白底混色发虚）
+        copy_bg: Option<[u8; 3]>,
     },
     Board {
         elements: Vec<Element>,
@@ -70,10 +64,26 @@ enum Source {
 impl VectorView {
     /// `dark` 时内嵌了白板的 SVG 反色显示，和编辑区里一样；其他 SVG 保持原色。
     pub fn svg(bytes: &[u8], dark: bool) -> Result<Self, String> {
+        Self::svg_with_copy_bg(bytes, dark, None)
+    }
+
+    pub fn svg_with_copy_bg(
+        bytes: &[u8],
+        dark: bool,
+        copy_bg: Option<[u8; 3]>,
+    ) -> Result<Self, String> {
         let tree = image_cache::parse_svg(bytes)?;
         let size = (tree.size().width().max(1.0), tree.size().height().max(1.0));
         let has_scene = crate::whiteboard::codec::svg_embed::has_embedded_scene(bytes);
-        Ok(Self { source: Source::Svg { tree: Box::new(tree), invert: dark && has_scene, has_scene }, size })
+        Ok(Self {
+            source: Source::Svg {
+                tree: Box::new(tree),
+                invert: dark && has_scene,
+                has_scene,
+                copy_bg,
+            },
+            size,
+        })
     }
 
     pub fn board(scene: &str, dark: bool) -> Result<Self, WbError> {
@@ -105,6 +115,7 @@ impl VectorView {
             logical_width: width as f32 / scale,
             logical_height: height as f32 / scale,
             has_embedded_scene: matches!(self.source, Source::Svg { has_scene: true, .. }),
+            is_vector: true,
             animation: None,
         })
     }
@@ -124,11 +135,16 @@ impl VectorView {
             return Err(failed());
         }
         match &self.source {
-            Source::Svg { tree, invert, .. } => {
+            Source::Svg { tree, invert, copy_bg, .. } => {
                 let width = ((w * scale).ceil() as u32).clamp(1, COPY_MAX_SIDE as u32);
                 let height = ((h * scale).ceil() as u32).clamp(1, COPY_MAX_SIDE as u32);
                 let draw_scale = scale.min(width as f32 / w).min(height as f32 / h);
                 let mut pixmap = Pixmap::new(width, height).ok_or_else(failed)?;
+                if let Some([r, g, b]) = *copy_bg
+                    && !*invert
+                {
+                    pixmap.fill(Color::from_rgba8(r, g, b, 255));
+                }
                 resvg::render(tree, Transform::from_scale(draw_scale, draw_scale), &mut pixmap.as_mut());
                 Ok(demultiply_pixmap(pixmap, *invert))
             }

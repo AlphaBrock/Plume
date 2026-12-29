@@ -26,9 +26,10 @@ use crate::platform;
 pub(crate) use css_vars::resolve_css_vars;
 
 pub use decode::{
-    bgra_pixmap_to_render_image, decode_base64_str, decode_image_bytes, encode_base64,
-    encode_rgba_to_png, encode_rgba_to_png_compact, parse_svg, rasterize_path_svg_bytes,
-    rasterize_svg_bytes, rasterize_svg_bytes_for_display, svg_pixmap_to_render_image,
+    bgra_pixmap_to_render_image, decode_base64_str, decode_image_bytes, demultiply_rgba_pixmap,
+    encode_base64, encode_rgba_to_png, encode_rgba_to_png_compact, parse_svg,
+    rasterize_path_svg_bytes, rasterize_svg_bytes, rasterize_svg_bytes_for_display,
+    svg_pixmap_to_render_image,
 };
 #[cfg(test)]
 pub use decode::decode_png_with_logical_size;
@@ -219,6 +220,8 @@ pub struct CachedImage {
     pub logical_height: f32,
     /// 该 SVG 是否内嵌了可编辑的 Excalidraw 白板场景数据（按内容检测，不依赖文件名后缀）。
     pub has_embedded_scene: bool,
+    /// 是否由矢量源（SVG / 白板）光栅化得到：用于剪贴板复制时跳过显示缓存，按矢量原尺寸高倍重画。
+    pub is_vector: bool,
     /// 动图的播放状态；静态图没有。`render_image` 里始终只有第一帧。
     pub animation: Option<Arc<Animation>>,
 }

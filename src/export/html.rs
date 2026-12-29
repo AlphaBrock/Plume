@@ -1378,12 +1378,16 @@ fn build_html_lightbox(locale: Locale) -> (String, &'static str) {
     let zoom_reset = escape_html(locale.text("image_zoom_reset"));
     let copy_tip = escape_html(locale.text("copy_image"));
     let copied = escape_html(locale.text("image_copied_notice"));
+    let copy_err = match locale {
+        Locale::Chinese => "无法导出图片（可能受浏览器跨域或安全策略限制）",
+        Locale::English => "Unable to export image (blocked by browser security policy)",
+    };
     let dl_tip = escape_html(locale.text("export_download_png"));
     let fs_tip = escape_html(locale.text("image_fullscreen"));
     let exit_fs_tip = escape_html(locale.text("image_exit_fullscreen"));
     let close_tip = escape_html(locale.text("tab_close"));
     let html = format!(
-        r#"<div class="plume-lb" id="plume-lb" role="dialog" aria-modal="true" aria-hidden="true" data-zoom="{zoom_tip}" data-fs="{fs_tip}" data-exit-fs="{exit_fs_tip}" data-copied="{copied}">
+        r#"<div class="plume-lb" id="plume-lb" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1" data-zoom="{zoom_tip}" data-fs="{fs_tip}" data-exit-fs="{exit_fs_tip}" data-copied="{copied}" data-copy-err="{copy_err}">
   <div class="plume-lb-stage" id="plume-lb-stage"></div>
   <div class="plume-lb-head">
     <div class="plume-lb-meta">
@@ -1417,6 +1421,7 @@ fn build_html_lightbox(locale: Locale) -> (String, &'static str) {
   const dimsEl = document.getElementById('plume-lb-dims');
   const pctEl = document.getElementById('plume-lb-pct');
   const fsBtn = document.getElementById('plume-lb-fs');
+  const closeBtn = document.getElementById('plume-lb-close');
   const toastEl = document.getElementById('plume-lb-toast');
   const ZOOM_STEP = 1.25;
   const MAX_ZOOM = 8;
@@ -1439,6 +1444,7 @@ fn build_html_lightbox(locale: Locale) -> (String, &'static str) {
   let pinch = null;
   let toastTimer = 0;
   let prevOverflow = '';
+  let prevFocus = null;
 
   const showToast = (msg) => {
     if (!toastEl) return;
@@ -1527,7 +1533,7 @@ fn build_html_lightbox(locale: Locale) -> (String, &'static str) {
     });
     svg.querySelectorAll('*').forEach((node) => {
       for (const attr of Array.from(node.attributes)) {
-        if (attr.value.includes('url(#')) node.setAttribute(attr.name, rewriteUrl(attr.value));
+        if (/url\(\s*['"]?#/.test(attr.value)) node.setAttribute(attr.name, rewriteUrl(attr.value));
         else if ((attr.name === 'href' || attr.name === 'xlink:href') && attr.value.startsWith('#')) {
           const mapped = map.get(attr.value.slice(1));
           if (mapped) node.setAttribute(attr.name, '#' + mapped);
@@ -1586,10 +1592,13 @@ fn build_html_lightbox(locale: Locale) -> (String, &'static str) {
     if (titleEl) titleEl.textContent = label;
     if (dimsEl) dimsEl.textContent = Math.round(natW) + ' × ' + Math.round(natH);
     prevOverflow = document.body.style.overflow;
+    prevFocus = document.activeElement;
     document.body.style.overflow = 'hidden';
     lb.classList.add('open');
     lb.setAttribute('aria-hidden', 'false');
     resetFit();
+    const focusTarget = closeBtn || lb;
+    if (focusTarget && focusTarget.focus) focusTarget.focus({ preventScroll: true });
   };
 
   const closeLb = () => {
@@ -1604,6 +1613,8 @@ fn build_html_lightbox(locale: Locale) -> (String, &'static str) {
     sourceImg = null;
     drag = null;
     pinch = null;
+    if (prevFocus && prevFocus.focus) prevFocus.focus({ preventScroll: true });
+    prevFocus = null;
   };
 
   const renderHdPngBlob = () => new Promise((resolve, reject) => {
@@ -1665,23 +1676,32 @@ fn build_html_lightbox(locale: Locale) -> (String, &'static str) {
   };
 
   const copyHd = async () => {
+    let blob = null;
     try {
-      const blob = await renderHdPngBlob();
       if (navigator.clipboard && window.ClipboardItem) {
-        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-        showToast(lb.dataset.copied || 'Copied');
-        return;
+        const blobPromise = renderHdPngBlob().then((b) => { blob = b; return b; });
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blobPromise })]);
+          showToast(lb.dataset.copied || 'Copied');
+          return;
+        } catch (_) {
+          if (!blob) blob = await blobPromise;
+        }
+      } else {
+        blob = await renderHdPngBlob();
       }
       downloadBlob(blob);
     } catch (_) {
-      try {
-        downloadBlob(await renderHdPngBlob());
-      } catch (__) {}
+      showToast(lb.dataset.copyErr || 'Export failed');
     }
   };
 
   const downloadHd = async () => {
-    try { downloadBlob(await renderHdPngBlob()); } catch (_) {}
+    try {
+      downloadBlob(await renderHdPngBlob());
+    } catch (_) {
+      showToast(lb.dataset.copyErr || 'Export failed');
+    }
   };
 
   const toggleFullscreen = () => {
@@ -2232,6 +2252,9 @@ classDiagram
         assert!(html.contains("id=\"plume-lb\""), "lightbox container must be emitted");
         assert!(html.contains("id=\"plume-lb-dl\""), "HD PNG download button must be present");
         assert!(html.contains("id=\"plume-lb-actual\""), "1:1 actual size button must be present");
+        assert!(html.contains("data-copy-err="), "cross-origin/export failure notice must be present");
+        assert!(html.contains("tabindex=\"-1\""), "lightbox dialog should be focusable");
+        assert!(html.contains("/url\\(\\s*['\"]?#/"), "prefixSvgIds must match quoted/spaced url(#id)");
         assert!(html.contains("'sha256-"), "lightbox script must be pinned in CSP");
         assert!(!html.contains("script-src 'none'"), "CSP must allow the hashed lightbox script");
 

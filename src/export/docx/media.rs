@@ -305,17 +305,8 @@ fn rasterize_tree_to_docx_png(
     let draw_scale = scale.min(px_w as f32 / natural_w).min(px_h as f32 / natural_h);
     let mut pixmap = Pixmap::new(px_w, px_h)?;
     resvg::render(tree, Transform::from_scale(draw_scale, draw_scale), &mut pixmap.as_mut());
-    // tiny-skia 输出预乘 RGBA，原地反预乘为标准 RGBA，防止抗锯齿边缘发暗
-    let mut rgba = pixmap.take();
-    for px in rgba.as_chunks_mut::<4>().0 {
-        let a = px[3];
-        if a > 0 && a < 255 {
-            let a32 = u32::from(a);
-            px[0] = ((u32::from(px[0]) * 255 + a32 / 2) / a32).min(255) as u8;
-            px[1] = ((u32::from(px[1]) * 255 + a32 / 2) / a32).min(255) as u8;
-            px[2] = ((u32::from(px[2]) * 255 + a32 / 2) / a32).min(255) as u8;
-        }
-    }
+    // tiny-skia 输出预乘 RGBA，反预乘为标准 RGBA，防止抗锯齿边缘发暗
+    let (rgba, px_w, px_h) = image_cache::demultiply_rgba_pixmap(pixmap);
     image_cache::encode_rgba_to_png_compact(&rgba, px_w, px_h).ok()
 }
 

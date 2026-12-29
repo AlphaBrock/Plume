@@ -504,12 +504,14 @@ pub fn render_mermaid_for_copy(source: &str, dark: bool) -> Result<(Vec<u8>, u32
 }
 
 /// 图片查看器用：矢量图，以 SVG 原尺寸为逻辑尺寸（不像卡片那样压到 760px 宽），放大多少都清楚。
+/// 深色主题的 Mermaid SVG 画布透明且前景偏浅，复制到剪贴板时预填深色底，避免 CF_DIB 白底混色发虚。
 pub fn mermaid_for_viewer(source: &str, dark: bool) -> Result<VectorView, String> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Err("empty mermaid diagram".to_string());
     }
-    VectorView::svg(native_svg_text(trimmed, dark)?.as_bytes(), false)
+    let copy_bg = dark.then_some([0x1d, 0x1d, 0x1f]);
+    VectorView::svg_with_copy_bg(native_svg_text(trimmed, dark)?.as_bytes(), false, copy_bg)
 }
 
 
@@ -623,5 +625,10 @@ mod tests {
             w as f32 >= natural_w * 2.5,
             "copied width {w} should scale from natural width {natural_w}, not 760px cap"
         );
+
+        // 深色模式下复制 Mermaid 应预填不透明深色画布底（#1d1d1f），避免在 CF_DIB 白底上看不清浅色文字与箭头
+        let (dark_rgba, dw, dh) = render_mermaid_for_copy(wide_src, true).unwrap();
+        assert_eq!(dark_rgba.len(), (dw as usize) * (dh as usize) * 4);
+        assert_eq!(&dark_rgba[0..4], &[0x1d, 0x1d, 0x1f, 255]);
     }
 }

@@ -446,7 +446,24 @@ impl MarkdownWorkspace {
     ) where
         F: FnOnce() -> Result<(Vec<u8>, u32, u32), String> + Send + 'static,
     {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // 防止快速连点“复制图片”并行起多个大图光栅化任务，造成峰值内存叠加与剪贴板锁竞争
+        static COPY_IMAGE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        struct CopyInFlightGuard;
+        impl Drop for CopyInFlightGuard {
+            fn drop(&mut self) {
+                COPY_IMAGE_IN_FLIGHT.store(false, Ordering::Release);
+            }
+        }
+        if COPY_IMAGE_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard = CopyInFlightGuard;
         cx.spawn_in(window, async move |_, cx| {
+            let _guard = guard;
             let res: anyhow::Result<()> = cx
                 .background_spawn(async move {
                     let (rgba, width, height) = render().map_err(anyhow::Error::msg)?;
@@ -463,6 +480,7 @@ impl MarkdownWorkspace {
                     }
                 })
                 .await;
+            drop(_guard);
             let _ = cx.update(|window, cx| {
                 let locale = Self::locale(cx);
                 match res {

@@ -372,12 +372,9 @@ fn read_remote_bytes(url: &str) -> Result<Vec<u8>, String> {
 pub fn load_image_for_copy(raw_uri: &str, base_dir: Option<&Path>) -> Result<(Vec<u8>, u32, u32), String> {
     let norm = normalize_uri(raw_uri);
     let cached = get_cached_image(raw_uri, base_dir);
-    let cached_is_vector = |img: &CachedImage| {
-        img.has_embedded_scene || img.width as f32 > img.logical_width + 0.5
-    };
     if let Some(hit) = &cached
+        && !hit.is_vector
         && !looks_like_svg_uri(&norm)
-        && !cached_is_vector(hit)
         && hit.is_original_size()
     {
         return Ok((hit.to_rgba()?, hit.width, hit.height));
@@ -838,6 +835,7 @@ mod tests {
             logical_width: w as f32,
             logical_height: h as f32,
             has_embedded_scene: false,
+            is_vector: false,
             animation: None,
         })
     }
@@ -1121,6 +1119,17 @@ mod tests {
         let (rgba, w, h) = load_image_for_copy("wide.png", Some(&dir)).unwrap();
         assert_eq!((w, h), (2400, 100));
         assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+
+        // 无 `.svg` 后缀且以 1× 缓存（width == logical_width）的本地矢量文件也必须走 3× 高清矢量通道
+        let no_ext_path = dir.join("diagram_no_ext");
+        let small_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#06c"/></svg>"##;
+        std::fs::write(&no_ext_path, small_svg).unwrap();
+        let (cached_1x, _, _) = rasterize_svg_bytes(small_svg.as_bytes(), 760.0, 1.0).unwrap();
+        assert_eq!(cached_1x.width, 200);
+        assert!(cached_1x.is_vector);
+        seed_cached_image("diagram_no_ext", Some(&dir), cached_1x);
+        let (_, nw, nh) = load_image_for_copy("diagram_no_ext", Some(&dir)).unwrap();
+        assert_eq!((nw, nh), (600, 300), "1x cached extensionless SVG must still copy at 3x");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
