@@ -753,4 +753,15 @@ mod tests {
         assert!(png_dims[2].0 >= 4800 && png_dims[2].0 <= 8192, "2400x500 complex SVG rendered HD: {png_dims:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn docx_export_renders_cjk_friendly_bold_with_quotes() {
+        let md = "中文**“100% 原生组件示例”**正文。\n";
+        let bytes = render_docx("CJK Bold", md, &ExportScope::new(None)).unwrap();
+        let files = unzip_and_verify(&bytes);
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        assert!(!doc.contains("**"), "raw asterisks must not remain in DOCX: {doc}");
+        assert!(doc.contains("<w:b/>"), "bold run must be emitted: {doc}");
+        assert!(doc.contains("“100% 原生组件示例”"), "{doc}");
+    }
 }

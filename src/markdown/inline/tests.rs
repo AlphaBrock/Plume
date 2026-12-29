@@ -343,3 +343,90 @@ fn splitting_keeps_wikilinks_whole_unless_they_have_a_label() {
     let v = build(src, "", None);
     assert_eq!(split(src, &v, src.find("乙").unwrap()), ("[[f|甲]]".into(), "[[f|乙]]".into()));
 }
+
+#[test]
+fn cjk_friendly_emphasis_and_strikethrough_across_punctuation() {
+    // 中文紧贴 `**` 且内侧紧贴中文引号 `“”`（含数字、英文、顿号混排）
+    let quoted = "本方案采用**“100% 原生内置组件、零外部脚本、共享数据库异步重试”**模式，由多个独立模块协同工作：";
+    let v = build(quoted, "", None);
+    let inner = "“100% 原生内置组件、零外部脚本、共享数据库异步重试”";
+    assert_eq!(
+        v.display,
+        format!("本方案采用{inner}模式，由多个独立模块协同工作：")
+    );
+    assert!(
+        v.runs.iter().any(|(r, s)| &v.display[r.clone()] == inner && s.bold),
+        "quoted strong text must be bold: {:?}",
+        v.runs
+    );
+    assert!(v.elems.iter().any(|e| e.kind == Kind::Strong));
+
+    // 光标落入内部时正确露出 `**`，在非空白处拆分再合并后仍保持合法加粗
+    let caret = quoted.find("组件").unwrap();
+    let revealed = build(quoted, "", Some(caret));
+    assert_eq!(revealed.display, quoted);
+    let (l, r) = split(quoted, &v, caret);
+    assert_eq!(merge(&l, &r), quoted);
+    assert!(build(&l, "", None).runs.iter().any(|(_, s)| s.bold));
+    assert!(build(&r, "", None).runs.iter().any(|(_, s)| s.bold));
+
+    // 各类 CJK 标点与半角标点紧邻 CJK 字符的加粗
+    for (src, expected_disp, bold_piece) in [
+        ("中文**（括号说明）**中文", "中文（括号说明）中文", "（括号说明）"),
+        ("Rust**（零开销抽象）**API", "Rust（零开销抽象）API", "（零开销抽象）"),
+        ("中文**《书名》**中文", "中文《书名》中文", "《书名》"),
+        ("中文**「引用」**中文", "中文「引用」中文", "「引用」"),
+        ("中文**【重点】**中文", "中文【重点】中文", "【重点】"),
+        ("这是**测试。**继续", "这是测试。继续", "测试。"),
+        ("提升**100%**效率", "提升100%效率", "100%"),
+        ("支持**C++**语言", "支持C++语言", "C++"),
+        ("耗时**<5s**达标", "耗时<5s达标", "<5s"),
+        ("これは**テスト。**テスト", "これはテスト。テスト", "テスト。"),
+        ("한국어**（설명）**텍스트", "한국어（설명）텍스트", "（설명）"),
+        ("葛\u{E0100}**\"異体字\"**テスト", "葛\u{E0100}\"異体字\"テスト", "\"異体字\""),
+        ("a**“\u{FE01}全角”\u{FE01}**b", "a“\u{FE01}全角”\u{FE01}b", "“\u{FE01}全角”\u{FE01}"),
+    ] {
+        let view = build(src, "", None);
+        assert_eq!(view.display, expected_disp, "display mismatch for {src:?}");
+        assert!(
+            view.runs.iter().any(|(r, s)| &view.display[r.clone()] == bold_piece && s.bold),
+            "expected {bold_piece:?} bold in {src:?}, got {:?}",
+            view.runs
+        );
+    }
+
+    // 粗体包行内代码且外侧紧贴中文
+    let bold_code = build("使用**`code`**片段", "", None);
+    assert_eq!(bold_code.display, "使用code片段");
+    assert!(bold_code.runs.iter().any(|(r, s)| &bold_code.display[r.clone()] == "code" && s.bold && s.code));
+
+    // 斜体 `*` 与删除线 `~~` 同样生效
+    let em = build("包含*“斜体引号”*内容", "", None);
+    assert_eq!(em.display, "包含“斜体引号”内容");
+    assert!(em.runs.iter().any(|(r, s)| &em.display[r.clone()] == "“斜体引号”" && s.italic));
+
+    let del = build("包含~~“删除内容”~~正文与~~（补充）~~后文", "", None);
+    assert_eq!(del.display, "包含“删除内容”正文与（补充）后文");
+    assert!(del.runs.iter().any(|(r, s)| &del.display[r.clone()] == "“删除内容”" && s.strike));
+    assert!(del.runs.iter().any(|(r, s)| &del.display[r.clone()] == "（补充）" && s.strike));
+
+    // 下划线：两侧为 CJK 标点时生效，词内下划线保持原样不误判
+    let under_ok = build("（_斜体_）", "", None);
+    assert_eq!(under_ok.display, "（斜体）");
+    assert!(under_ok.runs.iter().any(|(r, s)| &under_ok.display[r.clone()] == "斜体" && s.italic));
+    for literal in ["foo_bar_baz", "中文_变量_名", "中文_（不斜体）_中文"] {
+        let view = build(literal, "", None);
+        assert_eq!(view.display, literal, "{literal:?} must remain literal");
+        assert!(view.runs.iter().all(|(_, s)| !s.italic), "{literal:?} must not italicize");
+    }
+
+    // 英文 CommonMark 语义保持完全兼容，不回归
+    for literal in [r#"a*"foo"*"#, r#"*"foo"*b"#, r#"a**"foo"**b"#, r#"a~~"foo"~~b"#] {
+        let view = build(literal, "", None);
+        assert_eq!(view.display, literal, "{literal:?} must preserve CommonMark behavior");
+        assert!(
+            view.runs.iter().all(|(_, s)| !s.bold && !s.italic && !s.strike),
+            "{literal:?} must not gain emphasis"
+        );
+    }
+}

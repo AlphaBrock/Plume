@@ -95,8 +95,11 @@ lto = "thin"
 [patch.crates-io]
 gpui_platform_windows = { path = "vendor/gpui_platform_windows-0.3.0" }
 gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11-0.3.0" }
-# markdown-rs 1.0.0 的 EditMap 每次加编辑都线性扫描，GFM 表格多的大文档解析退化为平方级（5MB 约 110s）；
-# 只在 src/util/edit_map.rs 加了位置索引，解析结果与上游逐字节一致
+# markdown-rs 1.0.0 打了两处补丁：
+# - EditMap 每次加编辑都线性扫描，GFM 表格多的大文档解析退化为平方级（5MB 约 110s），
+#   在 src/util/edit_map.rs 加了位置索引；
+# - 在 src/util/char.rs 与 src/construct/attention.rs 实现 markdown-cjk-friendly 侧翼定界符规则，
+#   修复中文紧邻标点时的加粗/斜体/删除线（如 `中文**“内容”**中文`、`中文**（说明）**中文`、`支持**C++**语言`）
 markdown = { path = "vendor/markdown-1.0.0" }
 # mermaid-svg 0.8.0 打了几处补丁：
 # - 边标签按单行量尺寸，带 \n 的多行标签布局只留一行高、背景框盖不住后几行（src/svg/label.rs、graph_edges.rs）；

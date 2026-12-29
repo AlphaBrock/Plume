@@ -2288,4 +2288,16 @@ classDiagram
         assert!(!plain.contains("id=\"plume-lb\""));
         assert!(plain.contains("script-src 'none'"));
     }
+
+    #[test]
+    fn html_export_supports_cjk_friendly_emphasis_and_strikethrough() {
+        let md = "中文**“100% 原生组件、零外部脚本、异步重试”**示例，并支持~~“旧写法”~~与`a`和 a*\"foo\"*。\n";
+        let body = markdown_to_html_body(md, false);
+        assert!(
+            body.contains("中文<strong>“100% 原生组件、零外部脚本、异步重试”</strong>示例"),
+            "{body}"
+        );
+        assert!(body.contains("支持<del>“旧写法”</del>与"), "{body}");
+        assert!(body.contains("a*&quot;foo&quot;*"), "CommonMark non-CJK rule stays intact: {body}");
+    }
 }

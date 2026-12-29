@@ -200,9 +200,11 @@ fn selections_never_nest() {
     assert_eq!(select("[a](1) 和 [[b|c]] 尾", "[a](1) 和 [[b|c]]"), "[a 和 c](n.md) 尾");
     assert_eq!(select("普通 **粗体** 字", "**粗体**"), "普通 **[粗体](n.md)** 字");
     assert_eq!(select("普通文字", "通文"), "普[通文](n.md)字");
-    // `**` 紧挨着方括号就不算加粗，所以链接放在外面
-    assert_eq!(select("中文**粗体**中文", "粗体"), "中文[**粗体**](n.md)中文");
-    assert_eq!(select("中文**粗体**中文", "粗"), "中文[**粗**](n.md)**体**中文");
+    // CJK-friendly 规则下 `中文**[粗体](n.md)**中文` 合法，直接放内侧；非 CJK 紧挨方括号时仍回退放外侧
+    assert_eq!(select("中文**粗体**中文", "粗体"), "中文**[粗体](n.md)**中文");
+    assert_eq!(select("中文**粗体**中文", "粗"), "中文**[粗](n.md)体**中文");
+    assert_eq!(select("a**bold**b", "bold"), "a[**bold**](n.md)b");
+    assert_eq!(select("a**bold**b", "bo"), "a[**bo**](n.md)**ld**b");
     let out = select("普通 **粗体** 字", "通 **粗");
     assert_eq!(links(&out).len(), 1, "{out}");
 }

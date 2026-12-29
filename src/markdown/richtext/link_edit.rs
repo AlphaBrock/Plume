@@ -460,7 +460,7 @@ impl RichText {
         let kept = |e: &&Elem| e.kind == Kind::FootnoteRef && (text == draft.text.trim() || e.src.end <= range.start || range.end <= e.src.start);
         let footnotes = v.elems.iter().filter(kept).count();
         let mut last = LinkChange::BadText;
-        // 先用最省事的写法。`中文**[粗体](u)**` 这样 `**` 紧挨着方括号时不算加粗，就把链接放到格式外面；
+        // 先用最省事的写法。`a**[bold](u)**b` 这样非 CJK 字符夹着 `**` 与方括号时不算加粗，就把链接放到格式外面；
         // 文字里的符号被当成格式时，把标点全部转义
         for (strict, outside) in [(false, false), (false, true), (true, false), (true, true)] {
             let escape = if strict { escape_all } else { escape_link_text };

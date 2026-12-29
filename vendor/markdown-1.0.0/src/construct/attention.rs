@@ -82,8 +82,7 @@ use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
 use crate::tokenizer::Tokenizer;
 use crate::util::char::{
-    after_index as char_after_index, before_index as char_before_index, classify_opt,
-    Kind as CharacterKind,
+    attention_after_index, attention_before_index, AttentionKind,
 };
 use alloc::{vec, vec::Vec};
 
@@ -239,18 +238,35 @@ fn get_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
                 let exit = &tokenizer.events[end];
 
                 let marker = tokenizer.parse_state.bytes[enter.point.index];
-                let before_char = char_before_index(tokenizer.parse_state.bytes, enter.point.index);
-                let before = classify_opt(before_char);
-                let after_char = char_after_index(tokenizer.parse_state.bytes, exit.point.index);
-                let after = classify_opt(after_char);
-                let open = after == CharacterKind::Other
-                    || (after == CharacterKind::Punctuation && before != CharacterKind::Other)
+                let (before_char, before) =
+                    attention_before_index(tokenizer.parse_state.bytes, enter.point.index);
+                let (after_char, after) =
+                    attention_after_index(tokenizer.parse_state.bytes, exit.point.index);
+                // `markdown-cjk-friendly` left/right-flanking rules:
+                // - Left-flanking: not followed by whitespace, and either not followed by
+                //   non-CJK punctuation, or followed by non-CJK punctuation and preceded by
+                //   whitespace, punctuation, or a CJK character/IVS (`before != NonCjkOther`).
+                // - Right-flanking: symmetric.
+                let open = matches!(
+                    after,
+                    AttentionKind::NonCjkOther
+                        | AttentionKind::CjkOther
+                        | AttentionKind::CjkPunctuation
+                ) || (after == AttentionKind::NonCjkPunctuation
+                    && before != AttentionKind::NonCjkOther)
                     // For regular attention markers (not strikethrough), the
                     // other attention markers can be used around them
                     || (marker != b'~' && matches!(after_char, Some('*' | '_')))
-                    || (marker != b'~' && tokenizer.parse_state.options.constructs.gfm_strikethrough && matches!(after_char, Some('~')));
-                let close = before == CharacterKind::Other
-                    || (before == CharacterKind::Punctuation && after != CharacterKind::Other)
+                    || (marker != b'~'
+                        && tokenizer.parse_state.options.constructs.gfm_strikethrough
+                        && matches!(after_char, Some('~')));
+                let close = matches!(
+                    before,
+                    AttentionKind::NonCjkOther
+                        | AttentionKind::CjkOther
+                        | AttentionKind::CjkPunctuation
+                ) || (before == AttentionKind::NonCjkPunctuation
+                    && after != AttentionKind::NonCjkOther)
                     || (marker != b'~' && matches!(before_char, Some('*' | '_')))
                     || (marker != b'~'
                         && tokenizer.parse_state.options.constructs.gfm_strikethrough
@@ -263,12 +279,12 @@ fn get_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
                     end_point: exit.point.clone(),
                     size: exit.point.index - enter.point.index,
                     open: if marker == b'_' {
-                        open && (before != CharacterKind::Other || !close)
+                        open && (!close || before.is_punctuation())
                     } else {
                         open
                     },
                     close: if marker == b'_' {
-                        close && (after != CharacterKind::Other || !open)
+                        close && (!open || after.is_punctuation())
                     } else {
                         close
                     },
