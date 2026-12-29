@@ -4,6 +4,18 @@
 
 All notable changes to Plume are documented in this file.
 
+## [0.7.4] - 2026-12-29
+
+### Added
+
+- **LogEase SPL & Splunk SPL Highlighting and Formatting**: Added built-in syntax highlighting and one-click formatting for LogEase SPL (`spl`, `logease`) and Splunk SPL (`splunk`, `spl2`) code blocks across WYSIWYG, Source mode, and HTML, PDF and Word exports, along with language picker entries and theme-aware vector logos. Format an SPL code block from its toolbar button, the right-click or block menu, or `Alt+Shift+F` in one undoable step.
+
+### Fixed
+
+- Fixed copying a Mermaid diagram in dark mode producing faint text and arrows when pasted into white-background apps; dark-mode Mermaid copies now fill an opaque dark background.
+- Fixed SVG images without a `.svg` extension copying at display resolution instead of high-resolution vector quality, prevented overlapping renders when clicking Copy repeatedly, and eliminated an extra full-image buffer copy when writing large images to the Windows clipboard.
+- Fixed the exported HTML image viewer missing quoted or spaced SVG `url(#...)` references, rendering large images twice when clipboard copy falls back to download, and not managing dialog focus; blocked copy or download attempts now show an error notice.
+
 ## [0.7.3] - 2026-12-28
 
 ### Added
