@@ -464,6 +464,13 @@ impl MarkdownWorkspace {
             ContextTarget::Raw => {
                 out.extend([self.cut_entry(locale), self.copy_entry(locale), paste_entry(locale), sep()]);
                 if let Some(block) = block {
+                    if let RichBlock::CodeBlock { id, lang, .. } = block
+                        && crate::markdown::highlight::can_format_code(
+                            crate::markdown::richtext::code_lang(lang),
+                        )
+                    {
+                        out.push(format_code_entry(locale, *id));
+                    }
                     out.extend(copy_raw_entry(locale, block));
                 }
                 out.push(locate_entry(locale, source));
@@ -702,10 +709,21 @@ impl MarkdownWorkspace {
                     sep(),
                 ],
                 RichBlock::Toc { .. } | RichBlock::ThematicBreak { .. } => Vec::new(),
-                _ => match copy_raw_entry(locale, block) {
-                    Some(copy) => vec![copy],
-                    None => vec![copy_text_entry(locale.text("ctx_copy_md"), block.to_markdown())],
-                },
+                _ => {
+                    let mut items = Vec::new();
+                    if let RichBlock::CodeBlock { lang, .. } = block
+                        && crate::markdown::highlight::can_format_code(
+                            crate::markdown::richtext::code_lang(lang),
+                        )
+                    {
+                        items.push(format_code_entry(locale, id));
+                    }
+                    match copy_raw_entry(locale, block) {
+                        Some(copy) => items.push(copy),
+                        None => items.push(copy_text_entry(locale.text("ctx_copy_md"), block.to_markdown())),
+                    }
+                    items
+                }
             }
         };
         let delete = if self.whiteboard_image_of(block).is_some() {
@@ -1098,6 +1116,14 @@ fn locate_entry(locale: Locale, source: SourceSpot) -> MenuEntry {
         }
     })
     .icon("icons/code-xml.svg", None)
+}
+
+fn format_code_entry(locale: Locale, block_id: u64) -> MenuEntry {
+    MenuEntry::item(locale.text("ctx_format_code"), move |this, window, cx| {
+        this.format_code_block_by_id(block_id, window, cx);
+    })
+    .icon("icons/wand-sparkles.svg", None)
+    .shortcut("alt-shift-f")
 }
 
 fn delete_block_entry(label: &'static str, block_id: u64) -> MenuEntry {

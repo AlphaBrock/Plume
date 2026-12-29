@@ -165,6 +165,8 @@ impl MarkdownWorkspace {
                 let is_editing_lang = self.editing_code_lang_id == Some(block_id);
                 let is_folded = self.collapsed_code_blocks.contains(&block_id);
                 let is_active_code = is_cursor_in_this || is_editing_lang;
+                let dark = theme::is_dark(cx);
+                let can_format = crate::markdown::highlight::can_format_code(&current_lang);
                 let weak_lang = cx.entity().downgrade();
                 let weak_lang_content = cx.entity().downgrade();
                 let lang_in_open = self.code_lang_input.clone();
@@ -199,11 +201,13 @@ impl MarkdownWorkspace {
                         label: lang_label.to_lowercase().into(),
                         tip: locale.text("tip_edit_code_lang"),
                         open: is_editing_lang,
+                        dark,
                         pal,
                     })
                     .content(move |_, _, cx| {
                         let query = lang_in_view.read(cx).value().trim().to_string();
                         let matches = lang::filter_languages(&query);
+                        let dark = theme::is_dark(cx);
                         let exact = !query.is_empty()
                             && matches.iter().any(|s| {
                                 s.token.eq_ignore_ascii_case(&query)
@@ -223,7 +227,7 @@ impl MarkdownWorkspace {
                                 || (active_lang_cmp.is_empty() && spec.token == "text");
                             let token = spec.token.to_string();
                             let w_pick = weak_lang_content.clone();
-                            let icon_el = crate::workspace::overlays::slash_menu::render_lang_icon(spec, 16.0);
+                            let icon_el = crate::workspace::overlays::slash_menu::render_lang_icon(spec, 16.0, dark);
                             items = items.child(
                                 h_flex()
                                     .id(("code-lang-opt", block_id * 100 + ix as u64))
@@ -355,6 +359,21 @@ impl MarkdownWorkspace {
                 );
                 let lang_icon = if shell_like { "icons/terminal.svg" } else { "icons/code-xml.svg" };
                 let line_count = code.lines().count().max(1);
+                let format_btn = can_format.then(|| {
+                    Button::new(("code-format-btn", block_id))
+                        .ghost()
+                        .xsmall()
+                        .icon(
+                            Icon::default()
+                                .path("icons/wand-sparkles.svg")
+                                .size(px(14.))
+                                .text_color(pal.text_muted),
+                        )
+                        .tooltip(locale.text("tip_format_code"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.format_code_block_by_id(block_id, window, cx);
+                        }))
+                });
                 let fold_btn = Button::new(("code-fold-toggle", block_id))
                     .ghost()
                     .xsmall()
@@ -380,7 +399,7 @@ impl MarkdownWorkspace {
                     .value(code_copy.clone())
                     .tooltip(locale.text("copy"));
                 // 折叠时只剩一行：语言图标 + 语言名 + 折叠了几行 + 按钮
-                let folded_bar = |lang_dropdown: Popover, fold_btn: Button, copy_btn: Clipboard| {
+                let folded_bar = |lang_dropdown: Popover, format_btn: Option<Button>, fold_btn: Button, copy_btn: Clipboard| {
                     h_flex()
                         .w_full()
                         .h(px(CODE_HEADER_H))
@@ -409,7 +428,14 @@ impl MarkdownWorkspace {
                                         .child(locale.format("code_folded_lines", "n", &line_count.to_string())),
                                 ),
                         )
-                        .child(h_flex().items_center().gap(px(2.)).child(fold_btn).child(copy_btn))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .when_some(format_btn, |d, b| d.child(b))
+                                .child(fold_btn)
+                                .child(copy_btn),
+                        )
                 };
 
                 // 展开时不占整行标题栏：语言名淡淡地挂在右上角（点开换语言），折叠/复制按钮在悬停或
@@ -440,7 +466,7 @@ impl MarkdownWorkspace {
                             })
                             .map(|(_, ep, _)| ep);
                         if is_folded {
-                            let bar = folded_bar(lang_dropdown, fold_btn, copy_btn);
+                            let bar = folded_bar(lang_dropdown, format_btn, fold_btn, copy_btn);
                             if let Some(ep) = fold_anim_epoch {
                                 motion::animate_popover_dir(
                                     bar,
@@ -470,11 +496,12 @@ impl MarkdownWorkspace {
                                 .rounded_bl(px(8.))
                                 .bg(pal.code_bg)
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                // 悬停/编辑时才出现：折叠、复制，和语言名之间一道竖线隔开
+                                // 悬停/编辑时才出现：格式化（支持时）、折叠、复制，和语言名之间一道竖线隔开
                                 .child(corner(
                                     h_flex()
                                         .items_center()
                                         .gap(px(1.))
+                                        .when_some(format_btn, |d, b| d.child(b))
                                         .child(fold_btn)
                                         .child(copy_btn)
                                         .child(div().w(px(1.)).h(px(12.)).mx(px(4.)).bg(pal.text_dimmed.opacity(0.25)))
@@ -911,6 +938,7 @@ struct CodeLangTrigger {
     label: SharedString,
     tip: &'static str,
     open: bool,
+    dark: bool,
     pal: Palette,
 }
 
@@ -929,8 +957,8 @@ impl IntoElement for CodeLangTrigger {
     type Element = AnyElement;
 
     fn into_element(self) -> AnyElement {
-        let Self { block_id, spec, label, tip, open, pal } = self;
-        let icon_el = spec.map(|s| crate::workspace::overlays::slash_menu::render_lang_icon(s, 13.5));
+        let Self { block_id, spec, label, tip, open, dark, pal } = self;
+        let icon_el = spec.map(|s| crate::workspace::overlays::slash_menu::render_lang_icon(s, 13.5, dark));
         div()
             .id(("code-lang-btn", block_id))
             .h(px(CODE_CTRL_H - 2.0))

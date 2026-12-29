@@ -240,7 +240,7 @@ impl MarkdownWorkspace {
             );
 
         let brand_icon: AnyElement = match lang::lookup("mermaid") {
-            Some(spec) => crate::workspace::overlays::slash_menu::render_lang_icon(spec, 15.0),
+            Some(spec) => crate::workspace::overlays::slash_menu::render_lang_icon(spec, 15.0, dark),
             None => Icon::default()
                 .path("icons/git-branch.svg")
                 .size(px(14.))

@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{App, Context, Hsla, Window, point, px, rgb};
 use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::WindowExt;
 use gpui_kit::component::input::{
     BufferPoint, OverviewRulerDecoration, OverviewRulerLane, Position, RopeExt as _,
 };
+use gpui_kit::component::notification::Notification;
 
 use crate::markdown::lang;
 use crate::markdown::richtext::{
@@ -364,6 +366,90 @@ impl MarkdownWorkspace {
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    /// 格式化指定 ID 的代码块（单步撤销；已格式化的代码仅轻提示，不产生冗余撤销步）。
+    pub(in crate::workspace) fn format_code_block_by_id(
+        &mut self,
+        block_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((lang, code)) = self.doc.blocks.iter().find_map(|b| match b {
+            RichBlock::CodeBlock { id, lang, code } if *id == block_id => {
+                Some((crate::markdown::richtext::code_lang(lang).to_string(), code.clone()))
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(formatted) = crate::markdown::highlight::format_code(&lang, &code) else {
+            return false;
+        };
+        let locale = Self::locale(cx);
+        if formatted == code {
+            window.push_notification(Notification::info(locale.text("code_already_formatted_notice")), cx);
+            window.focus(&self.focus_handle, cx);
+            return true;
+        }
+        self.sync_doc_cursor();
+        if self.doc.update_code_block_by_id(block_id, formatted) {
+            self.clamp_cursor_after_doc_change();
+            self.refresh_search(cx);
+            window.push_notification(Notification::success(locale.text("code_formatted_notice")), cx);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+        true
+    }
+
+    /// 格式化光标所在的受支持代码块（WYSIWYG 代码块与源码模式围栏代码块均适用；仅在编辑区持有焦点时响应）。
+    pub(in crate::workspace) fn format_current_code_block(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.mode == EditorViewMode::Wysiwyg {
+            if !self.focus_handle.is_focused(window) {
+                return false;
+            }
+            let Some(LeafAddr::Block(idx)) = self.cursor_leaf else {
+                return false;
+            };
+            let Some(RichBlock::CodeBlock { id, lang, .. }) = self.doc.blocks.get(idx) else {
+                return false;
+            };
+            if !crate::markdown::highlight::can_format_code(crate::markdown::richtext::code_lang(lang)) {
+                return false;
+            }
+            return self.format_code_block_by_id(*id, window, cx);
+        }
+
+        if !self.source_editor_focused(window, cx) {
+            return false;
+        }
+        let (text, cursor) = {
+            let ed = self.source_editor.read(cx);
+            (ed.text().to_string(), ed.cursor())
+        };
+        let Some((lang, body_range, indent_prefix)) = fenced_code_block_at_offset(&text, cursor) else {
+            return false;
+        };
+        let Some(body) = text.get(body_range.clone()) else {
+            return false;
+        };
+        let Some(formatted) = format_fenced_code_body(&lang, body, &indent_prefix) else {
+            return false;
+        };
+        let locale = Self::locale(cx);
+        if formatted == body {
+            window.push_notification(Notification::info(locale.text("code_already_formatted_notice")), cx);
+            return true;
+        }
+        self.replace_in_source(vec![(body_range, formatted)], window, cx);
+        window.push_notification(Notification::success(locale.text("code_formatted_notice")), cx);
+        cx.notify();
+        true
     }
 
     pub(in crate::workspace) fn commit_code_lang_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -966,4 +1052,176 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
+}
+
+/// 在 Markdown 源码中查找包含字节偏移 `offset` 的围栏代码块，返回 `(语言标识, 代码正文范围, 围栏前导缩进)`。
+/// 遵循 CommonMark（围栏前导缩进 0–3 空格，跳过 YAML Front Matter 与 `$$` 公式块），
+/// 同时支持 ```` ``` ```` 与 `~~~~`（以及 4 个以上围栏符，例如含 Splunk 三反引号注释的代码块），
+/// 闭合围栏不含行尾换行符，避免下一行第 0 列误命中上方代码块。
+fn fenced_code_block_at_offset(text: &str, offset: usize) -> Option<(String, Range<usize>, String)> {
+    let mut pos = 0usize;
+    let mut line_idx = 0usize;
+    let mut in_front_matter = false;
+    let mut in_math_block = false;
+    let mut open: Option<(u8, usize, String, String, usize, usize)> = None;
+
+    for raw_line in text.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let bytes = line.as_bytes();
+        let spaces = bytes.iter().take_while(|&&b| b == b' ').count();
+        let trimmed = &bytes[spaces..];
+
+        // YAML Front Matter（仅第 0 行 `---` 开启）
+        if line_idx == 0 && open.is_none() && spaces <= 3 && trimmed == b"---" {
+            in_front_matter = true;
+            pos += line_len;
+            line_idx += 1;
+            continue;
+        }
+        if in_front_matter {
+            if spaces <= 3 && (trimmed == b"---" || trimmed == b"...") {
+                in_front_matter = false;
+            }
+            pos += line_len;
+            line_idx += 1;
+            continue;
+        }
+
+        if let Some((fch, flen, lang, indent_prefix, block_start, body_start)) = open.as_ref() {
+            let run = trimmed.iter().take_while(|&&b| b == *fch).count();
+            if spaces <= 3 && run >= *flen && trimmed[run..].iter().all(|b| b.is_ascii_whitespace())
+            {
+                let block_end = pos + line.len();
+                if offset >= *block_start && offset <= block_end {
+                    return Some((lang.clone(), *body_start..pos, indent_prefix.clone()));
+                }
+                open = None;
+            }
+            pos += line_len;
+            line_idx += 1;
+            continue;
+        }
+
+        // 块级公式 `$$`
+        if spaces <= 3 && trimmed == b"$$" {
+            in_math_block = !in_math_block;
+            pos += line_len;
+            line_idx += 1;
+            continue;
+        }
+        if in_math_block {
+            pos += line_len;
+            line_idx += 1;
+            continue;
+        }
+
+        if spaces <= 3 && trimmed.len() >= 3 && matches!(trimmed[0], b'`' | b'~') {
+            let fch = trimmed[0];
+            let run = trimmed.iter().take_while(|&&b| b == fch).count();
+            if run >= 3 && (fch == b'~' || !trimmed[run..].contains(&b'`')) {
+                let lang = line[spaces + run..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(['{', '}'])
+                    .to_string();
+                let indent_prefix = line[..spaces].to_string();
+                open = Some((fch, run, lang, indent_prefix, pos, pos + line_len));
+            }
+        }
+        pos += line_len;
+        line_idx += 1;
+    }
+    if let Some((_, _, lang, indent_prefix, block_start, body_start)) = open
+        && offset >= block_start
+        && offset <= text.len()
+    {
+        return Some((lang, body_start..text.len(), indent_prefix));
+    }
+    None
+}
+
+/// 格式化源码模式围栏代码块正文：保留围栏前导缩进（如列表项内 2 空格代码块）与原有行尾换行风格。
+fn format_fenced_code_body(lang: &str, body: &str, indent_prefix: &str) -> Option<String> {
+    let stripped = if indent_prefix.is_empty() {
+        std::borrow::Cow::Borrowed(body)
+    } else {
+        let mut s = String::with_capacity(body.len());
+        for line in body.split_inclusive('\n') {
+            let cut = line
+                .strip_prefix(indent_prefix)
+                .unwrap_or_else(|| line.trim_start_matches(' '));
+            s.push_str(cut);
+        }
+        std::borrow::Cow::Owned(s)
+    };
+    let formatted = crate::markdown::highlight::format_code(lang, &stripped)?;
+    if formatted.is_empty() {
+        return Some(String::new());
+    }
+    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = String::with_capacity(formatted.len() + indent_prefix.len() * 8 + 2);
+    for (idx, line) in formatted.split('\n').enumerate() {
+        if idx > 0 {
+            out.push_str(eol);
+        }
+        if !line.is_empty() {
+            out.push_str(indent_prefix);
+            out.push_str(line);
+        }
+    }
+    if body.ends_with('\n') {
+        out.push_str(eol);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod spl_format_source_tests {
+    use super::{fenced_code_block_at_offset, format_fenced_code_body};
+
+    #[test]
+    fn locates_backtick_and_tilde_fenced_blocks_for_formatting() {
+        let md = "intro\n\n```spl\nappname:nginx | stats count()\n```\n\n~~~~splunk\nindex=main ``` note ``` | stats count\n~~~~\n";
+        let spl_off = md.find("stats count()").unwrap();
+        let (lang1, range1, indent1) = fenced_code_block_at_offset(md, spl_off).unwrap();
+        assert_eq!(lang1, "spl");
+        assert_eq!(indent1, "");
+        assert_eq!(&md[range1], "appname:nginx | stats count()\n");
+
+        let sp_off = md.find("index=main").unwrap();
+        let (lang2, range2, indent2) = fenced_code_block_at_offset(md, sp_off).unwrap();
+        assert_eq!(lang2, "splunk");
+        assert_eq!(indent2, "");
+        assert_eq!(&md[range2], "index=main ``` note ``` | stats count\n");
+
+        assert!(fenced_code_block_at_offset(md, 2).is_none());
+    }
+
+    #[test]
+    fn respects_closing_boundary_frontmatter_math_and_list_indent() {
+        // 闭合围栏下一行第 0 列不能命中上方代码块
+        let md = "```spl\na | stats count()\n```\nnext line\n";
+        let after_fence = md.find("next line").unwrap();
+        assert!(fenced_code_block_at_offset(md, after_fence).is_none());
+        // 闭合围栏行末尾（换行符前）依然命中
+        assert!(fenced_code_block_at_offset(md, after_fence - 1).is_some());
+
+        // YAML Front Matter 与 $$ 公式块内不误识别围栏
+        let fm_and_math = "---\ntitle: demo\n```spl\n---\n$$\n```spl\n$$\n    ```spl\n    indented code\n    ```\n";
+        for needle in ["title:", "indented code"] {
+            let off = fm_and_math.find(needle).unwrap();
+            assert!(fenced_code_block_at_offset(fm_and_math, off).is_none(), "must ignore {needle}");
+        }
+
+        // 列表项内 2 空格缩进围栏代码块保留缩进且支持 CRLF
+        let list_md = "- item\r\n  ```spl\r\n  a | stats count()\r\n  ```\r\n";
+        let off = list_md.find("stats").unwrap();
+        let (lang, range, indent) = fenced_code_block_at_offset(list_md, off).unwrap();
+        assert_eq!(lang, "spl");
+        assert_eq!(indent, "  ");
+        let formatted = format_fenced_code_body(&lang, &list_md[range], &indent).unwrap();
+        assert_eq!(formatted, "  a\r\n  |stats count()\r\n");
+    }
 }

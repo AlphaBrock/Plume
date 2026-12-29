@@ -13,7 +13,7 @@ use crate::markdown::highlight::palette::{
 
 use super::{
     MAX_HIGHLIGHT_LINE_BYTES, SemanticHighlights, find_syntax, global_engine, hash_source_key,
-    is_mermaid_lang, is_plain_lang, parse_with_syntax,
+    is_plain_lang, parse_builtin, parse_with_syntax,
 };
 
 pub(in crate::markdown::highlight) struct ParsedMarkdownSource {
@@ -658,15 +658,18 @@ pub(in crate::markdown::highlight) fn splice_fenced_code_highlights(
         let key = hash_source_key(lang, slice);
         let spans = match current.get(&key).or_else(|| previous.get(&key)) {
             Some(hit) => Arc::clone(hit),
-            None if is_mermaid_lang(lang) => Arc::new(crate::markdown::highlight::mermaid::parse(slice)),
             None => {
-                let set = syntaxes.get_or_insert_with(|| global_engine().acquire());
-                let Some(syntax) = find_syntax(set, lang) else {
-                    // 认不出的语言也记一笔空结果，免得每次按键都重新取引擎再查一遍
-                    current.insert(key, Arc::new(Vec::new()));
-                    continue;
-                };
-                Arc::new(parse_with_syntax(set, syntax, slice))
+                if let Some(builtin) = parse_builtin(lang, slice) {
+                    Arc::new(builtin)
+                } else {
+                    let set = syntaxes.get_or_insert_with(|| global_engine().acquire());
+                    let Some(syntax) = find_syntax(set, lang) else {
+                        // 认不出的语言也记一笔空结果，免得每次按键都重新取引擎再查一遍
+                        current.insert(key, Arc::new(Vec::new()));
+                        continue;
+                    };
+                    Arc::new(parse_with_syntax(set, syntax, slice))
+                }
             }
         };
         current.insert(key, Arc::clone(&spans));

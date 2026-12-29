@@ -671,6 +671,11 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
+                // 格式化当前代码块（支持 LogEase SPL / Splunk SPL）
+                "f" if self.format_current_code_block(window, cx) => {
+                    cx.stop_propagation();
+                    return;
+                }
                 _ => {}
             }
         }

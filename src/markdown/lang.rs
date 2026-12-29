@@ -1,4 +1,4 @@
-//! 代码块语言目录、58 种原版彩色语言 SVG 图标光栅缓存与模糊匹配
+//! 代码块语言目录、60 种原版彩色语言 SVG 图标光栅缓存与模糊匹配
 //! （供输入 ```` ``` ```` 实时下拉补全与代码块语言选择器共用）。
 
 use std::collections::HashMap;
@@ -23,8 +23,10 @@ pub struct LangSpec {
     pub color: u32,
     /// 常用别名与扩展名，用于前缀/包含匹配
     pub aliases: &'static [&'static str],
-    /// 内嵌原版彩色 SVG 字节流
+    /// 内嵌原版彩色 SVG 字节流（浅色或通用）
     pub icon_svg: &'static [u8],
+    /// 可选深色主题专用 SVG 字节流（深色底上需要反白的徽标）
+    pub icon_svg_dark: Option<&'static [u8]>,
 }
 
 macro_rules! lang_entry {
@@ -36,6 +38,22 @@ macro_rules! lang_entry {
             color: $color,
             aliases: $aliases,
             icon_svg: include_bytes!(concat!("../../assets/icons/langs/", $token, ".svg")),
+            icon_svg_dark: None,
+        }
+    };
+    ($token:literal, $label:literal, $badge:literal, $color:literal, $aliases:expr, dark) => {
+        LangSpec {
+            token: $token,
+            label: $label,
+            badge: $badge,
+            color: $color,
+            aliases: $aliases,
+            icon_svg: include_bytes!(concat!("../../assets/icons/langs/", $token, ".svg")),
+            icon_svg_dark: Some(include_bytes!(concat!(
+                "../../assets/icons/langs/",
+                $token,
+                "-dark.svg"
+            ))),
         }
     };
 }
@@ -53,6 +71,8 @@ pub const LANGS: &[LangSpec] = &[
     lang_entry!("bash", "bash", "$_", 0x16a34a, &["sh", "shell", "zsh", "ash"]),
     lang_entry!("powershell", "powershell", "PS", 0x2563eb, &["ps1", "pwsh"]),
     lang_entry!("sql", "sql", "DB", 0x7c3aed, &["mysql", "postgres", "sqlite"]),
+    lang_entry!("spl", "logease spl", "LE", 0x193356, &["logease", "logease-spl", "logease_spl", "rizhiyi"], dark),
+    lang_entry!("splunk", "splunk spl", "SP", 0xff6b2b, &["splunk-spl", "splunk_spl", "spl-splunk", "spl2"]),
     lang_entry!("json", "json", "{}", 0xca8a04, &["jsonc", "jsonl"]),
     lang_entry!("yaml", "yaml", "YM", 0xcb171e, &["yml"]),
     lang_entry!("toml", "toml", "[T]", 0x64748b, &["cfg"]),
@@ -116,16 +136,29 @@ fn rasterize_square_svg(svg_bytes: &[u8], px_size: u32) -> Option<Pixmap> {
 }
 
 /// 获取指定语言的原版彩色光栅图标（按需首次光栅化为 48×48 高清正方形纹理并全局复用）。
+#[cfg(test)]
 pub fn icon_render_image(spec: &'static LangSpec) -> Option<Arc<RenderImage>> {
-    type IconCache = Mutex<HashMap<&'static str, Option<Arc<RenderImage>>>>;
+    icon_render_image_for_theme(spec, false)
+}
+
+/// 按明暗主题获取指定语言的光栅图标；没有独立深色图标的语言在明暗模式下共享同一份缓存。
+pub fn icon_render_image_for_theme(spec: &'static LangSpec, dark: bool) -> Option<Arc<RenderImage>> {
+    type IconCache = Mutex<HashMap<(&'static str, bool), Option<Arc<RenderImage>>>>;
     static CACHE: OnceLock<IconCache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(LANGS.len())));
+    let use_dark = dark && spec.icon_svg_dark.is_some();
+    let key = (spec.token, use_dark);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(LANGS.len() + 2)));
     if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(spec.token)
+        && let Some(hit) = guard.get(&key)
     {
         return hit.clone();
     }
-    let rendered = rasterize_square_svg(spec.icon_svg, ICON_RASTER_PX).and_then(|pixmap| {
+    let svg_bytes = if use_dark {
+        spec.icon_svg_dark.unwrap_or(spec.icon_svg)
+    } else {
+        spec.icon_svg
+    };
+    let rendered = rasterize_square_svg(svg_bytes, ICON_RASTER_PX).and_then(|pixmap| {
         // tiny-skia 输出预乘 RGBA；反预乘并交换 R/B 通道得到 GPUI 所需的 BGRA
         let mut bgra = Vec::with_capacity((ICON_RASTER_PX as usize) * (ICON_RASTER_PX as usize) * 4);
         for pixel in pixmap.pixels() {
@@ -136,7 +169,7 @@ pub fn icon_render_image(spec: &'static LangSpec) -> Option<Arc<RenderImage>> {
         Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
     });
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(spec.token, rendered.clone());
+        guard.insert(key, rendered.clone());
     }
     rendered
 }
@@ -207,20 +240,35 @@ mod tests {
         assert_eq!(lookup("yml").unwrap().token, "yaml");
         assert_eq!(lookup("ini").unwrap().token, "ini");
         assert_eq!(lookup("toml").unwrap().token, "toml");
+        assert_eq!(lookup("spl").unwrap().token, "spl");
+        assert_eq!(lookup("logease").unwrap().token, "spl");
+        assert_eq!(lookup("logease-spl").unwrap().token, "spl");
+        assert_eq!(lookup("logease_spl").unwrap().token, "spl");
+        assert_eq!(lookup("splunk").unwrap().token, "splunk");
+        assert_eq!(lookup("splunk-spl").unwrap().token, "splunk");
+        assert_eq!(lookup("splunk_spl").unwrap().token, "splunk");
+
+        let spl = filter_languages("spl");
+        assert_eq!(spl[0].token, "spl");
+        assert_eq!(spl[1].token, "splunk");
     }
 
     #[test]
     fn all_language_svgs_rasterize_to_visible_icons() {
         assert!(LANGS.len() >= 50);
         for spec in LANGS {
-            let pixmap = rasterize_square_svg(spec.icon_svg, 32)
-                .unwrap_or_else(|| panic!("failed to rasterize SVG for {}", spec.token));
-            let visible_pixels = pixmap.pixels().iter().filter(|p| p.alpha() > 20).count();
-            assert!(
-                visible_pixels >= 16,
-                "language icon {} rendered too few visible pixels ({visible_pixels})",
-                spec.token
-            );
+            for (variant, bytes) in std::iter::once(("light", spec.icon_svg))
+                .chain(spec.icon_svg_dark.into_iter().map(|b| ("dark", b)))
+            {
+                let pixmap = rasterize_square_svg(bytes, 32)
+                    .unwrap_or_else(|| panic!("failed to rasterize {variant} SVG for {}", spec.token));
+                let visible_pixels = pixmap.pixels().iter().filter(|p| p.alpha() > 20).count();
+                assert!(
+                    visible_pixels >= 16,
+                    "language icon {} ({variant}) rendered too few visible pixels ({visible_pixels})",
+                    spec.token
+                );
+            }
         }
     }
 }

@@ -246,8 +246,15 @@ pub(super) fn canonical_lang(raw: &str) -> Cow<'_, str> {
     }
 }
 
-fn is_mermaid_lang(lang: &str) -> bool {
-    canonical_lang(lang) == "mermaid"
+pub(super) fn is_builtin_lang(lang: &str) -> bool {
+    canonical_lang(lang) == "mermaid" || super::spl::dialect_for_lang(lang).is_some()
+}
+
+pub(super) fn parse_builtin(lang: &str, text: &str) -> Option<SemanticHighlights> {
+    if canonical_lang(lang) == "mermaid" {
+        return Some(super::mermaid::parse(text));
+    }
+    super::spl::dialect_for_lang(lang).map(|dialect| super::spl::parse(dialect, text))
 }
 
 pub(super) fn is_plain_lang(lang: &str) -> bool {
@@ -299,9 +306,9 @@ pub(super) fn parse_language_with(
     if text.is_empty() || is_plain_lang(language) {
         return Vec::new();
     }
-    // Mermaid 走内置轻量词法（syntect 语法包里没有它），也不必为此加载 SyntaxSet
-    if is_mermaid_lang(language) {
-        return super::mermaid::parse(text);
+    // Mermaid / LogEase SPL / Splunk SPL 走内置轻量词法（syntect 语法包里没有），也不必为此加载 SyntaxSet
+    if let Some(spans) = parse_builtin(language, text) {
+        return spans;
     }
     let syntaxes = pool.acquire();
     let Some(syntax) = find_syntax(&syntaxes, language) else {
@@ -552,6 +559,9 @@ fn resolve_styles(
 pub(super) fn supports_syntax(language: &str) -> bool {
     if is_plain_lang(language) {
         return false;
+    }
+    if is_builtin_lang(language) {
+        return true;
     }
     let syntaxes = global_engine().acquire();
     find_syntax(&syntaxes, language).is_some()

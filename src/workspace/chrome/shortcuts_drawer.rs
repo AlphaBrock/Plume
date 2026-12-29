@@ -505,6 +505,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "code block fence daimakuai",
                 ),
                 ShortcutRow::key(
+                    locale.text("sc_format_code"),
+                    &[&["Alt", "Shift", "F"]],
+                    "format code spl splunk logease geshihua paiban daimakuai",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_insert_math_block"),
                     &[&["Ctrl", "Shift", "M"]],
                     "math latex formula gongshi",

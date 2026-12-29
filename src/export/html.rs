@@ -2029,6 +2029,15 @@ mod tests {
         assert!(body.contains("<div class=\"code-lang\">bash</div>"));
         assert!(body.contains(&span(p.function, false, "read")), "{body}");
         assert!(body.contains(&span(p.parameter, false, "$agent_ip")), "{body}");
+
+        // LogEase SPL 与 Splunk SPL 导出同样带完整高亮与友好语言标签
+        let spl_md = "```spl\nappname:nginx | stats count() as cnt\n```\n\n~~~~splunk\nindex=main ``` note ``` | stats dc(host) AS uv\n~~~~\n";
+        let spl_body = markdown_to_html_body(spl_md, false);
+        assert!(spl_body.contains("<div class=\"code-lang\">logease spl</div>"), "{spl_body}");
+        assert!(spl_body.contains("<div class=\"code-lang\">splunk spl</div>"), "{spl_body}");
+        assert!(spl_body.contains(&span(p.ty, false, "stats")), "{spl_body}");
+        assert!(spl_body.contains(&span(p.function, false, "dc")), "{spl_body}");
+        assert!(spl_body.contains(&span(p.comment, true, "``` note ```")), "{spl_body}");
     }
 
     #[test]

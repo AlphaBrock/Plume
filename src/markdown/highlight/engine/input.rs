@@ -16,7 +16,7 @@ use crate::markdown::highlight::palette::{is_current_dark, markdown_line_band_co
 
 use super::{
     SYNC_PARSE_MAX_BYTES, SemanticHighlights, canonical_lang, get_cached_source_highlights,
-    global_engine, hash_source_key, is_mermaid_lang, is_plain_lang, parse_language,
+    global_engine, hash_source_key, is_builtin_lang, is_plain_lang, parse_language,
     put_cached_source_highlights, resolve_styles,
 };
 use super::markdown_source::{
@@ -301,9 +301,9 @@ impl InputHighlighter for ReleasableSyntectHighlighter {
         }
 
         // 非 Markdown 语言：仅当引擎已热加载且为小文档增量打字时同步重解析；
-        // Mermaid 走内置轻量词法，不依赖引擎，小文档始终同步解析（首帧即有颜色）
+        // Mermaid / LogEase SPL / Splunk SPL 走内置轻量词法，不依赖引擎，小文档始终同步解析（首帧即有颜色）
         if text_str.len() <= SYNC_PARSE_MAX_BYTES
-            && (is_mermaid_lang(self.language.as_ref())
+            && (is_builtin_lang(self.language.as_ref())
                 || (edit.is_some() && global_engine().is_loaded()))
         {
             self.parse_task = None;

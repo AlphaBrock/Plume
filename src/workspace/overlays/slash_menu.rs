@@ -863,6 +863,7 @@ impl MarkdownWorkspace {
             return None;
         }
         let interactive = presence.open;
+        let dark = theme::is_dark(cx);
         let sel_ix = fence.selected.min(matches.len() - 1);
         let lens_y = motion::spring_px(
             "fence-lens-y",
@@ -892,7 +893,7 @@ impl MarkdownWorkspace {
         for (row_ix, spec) in matches.into_iter().enumerate() {
             let is_sel = row_ix == sel_ix;
             let token = spec.token.to_string();
-            let icon_el = render_lang_icon(spec, 17.0);
+            let icon_el = render_lang_icon(spec, 17.0, dark);
             rows_box = rows_box.child(
                 h_flex()
                     .id(("fence-lang", row_ix))
@@ -969,9 +970,13 @@ impl MarkdownWorkspace {
 
 }
 
-/// 渲染指定语言的原版彩色 SVG 光栅图标；若光栅化失败则回退到品牌色文字徽章。
-pub(in crate::workspace) fn render_lang_icon(spec: &'static lang::LangSpec, size_px: f32) -> AnyElement {
-    if let Some(render_img) = lang::icon_render_image(spec) {
+/// 渲染指定语言的原版彩色 SVG 光栅图标（按明暗主题自动切换反白徽标）；若光栅化失败则回退到品牌色文字徽章。
+pub(in crate::workspace) fn render_lang_icon(
+    spec: &'static lang::LangSpec,
+    size_px: f32,
+    dark: bool,
+) -> AnyElement {
+    if let Some(render_img) = lang::icon_render_image_for_theme(spec, dark) {
         div()
             .flex()
             .flex_none()

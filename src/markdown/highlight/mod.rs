@@ -14,6 +14,7 @@ pub type HighlightSpan = (Range<usize>, u32, bool);
 mod engine;
 mod mermaid;
 mod palette;
+mod spl;
 
 pub use engine::{
     SourceLineKinds, input_highlighter_factory, markdown_editor_highlighter_factory,
@@ -22,6 +23,7 @@ pub use engine::{
 #[cfg(test)]
 pub use palette::{DARK_PALETTE, LIGHT_PALETTE};
 pub use palette::{DARK_CODE_BG, LIGHT_CODE_BG, apply_to_highlight_theme, palette};
+pub use spl::{can_format_code, format_code};
 use engine::{canonical_lang, is_plain_lang, parse_language};
 use palette::style_of_semantic;
 
@@ -337,6 +339,96 @@ mod tests {
         let k = tokens("mmd", src);
         assert!(k.contains(&("flowchart".into(), LIGHT_PALETTE.storage)), "{k:?}");
         assert!(k.contains(&("Start".into(), LIGHT_PALETTE.string)), "{k:?}");
+    }
+
+    #[test]
+    fn spl_and_splunk_highlight_without_loading_syntax_set_and_format() {
+        let pool = engine::EnginePool::new();
+        let logease_src = "appname:nginx | stats count() as cnt by hostname";
+        let parsed_le = engine::parse_language_with(&pool, "spl", logease_src);
+        assert!(!pool.is_loaded(), "LogEase SPL must not load SyntaxSet");
+        assert!(parsed_le.iter().any(|(r, n)| &logease_src[r.clone()] == "stats" && *n == "type"));
+        let k_le = tokens("logease-spl", logease_src);
+        assert!(k_le.contains(&("stats".into(), LIGHT_PALETTE.ty)), "{k_le:?}");
+        assert!(k_le.contains(&("count".into(), LIGHT_PALETTE.function)), "{k_le:?}");
+        assert!(k_le.contains(&("as".into(), LIGHT_PALETTE.keyword)), "{k_le:?}");
+
+        let splunk_src = "index=main earliest=-24h@h | stats dc(src_ip) AS uv BY host";
+        let parsed_sp = engine::parse_language_with(&pool, "splunk", splunk_src);
+        assert!(!pool.is_loaded(), "Splunk SPL must not load SyntaxSet");
+        assert!(parsed_sp.iter().any(|(r, n)| &splunk_src[r.clone()] == "dc" && *n == "function"));
+        let k_sp = tokens("splunk-spl", splunk_src);
+        assert!(k_sp.contains(&("stats".into(), LIGHT_PALETTE.ty)), "{k_sp:?}");
+        assert!(k_sp.contains(&("dc".into(), LIGHT_PALETTE.function)), "{k_sp:?}");
+        assert!(k_sp.contains(&("-24h@h".into(), LIGHT_PALETTE.number)), "{k_sp:?}");
+
+        // Markdown 源码里的 spl / splunk 围栏同样拼入内置词法高亮
+        let doc = "```spl\nappname:nginx | stats count()\n```\n\n```splunk\nindex=main | stats count\n```\n";
+        let parsed_md = engine::parse_markdown_source(doc);
+        let cache = engine::FencedBlockCache::default();
+        let merged = engine::splice_fenced_code_highlights(
+            parsed_md.highlights,
+            &parsed_md.fenced_blocks,
+            doc,
+            &cache,
+        );
+        assert!(merged.iter().any(|(r, n)| &doc[r.clone()] == "stats" && *n == "type"));
+        assert!(merged.iter().any(|(r, n)| &doc[r.clone()] == "count" && *n == "function"));
+
+        // 格式化分发
+        assert!(can_format_code("spl"));
+        assert!(can_format_code("logease"));
+        assert!(can_format_code("splunk"));
+        assert!(!can_format_code("rust"));
+        assert_eq!(
+            format_code("spl", "appname:nginx | stats count()").as_deref(),
+            Some("appname:nginx\n|stats count()")
+        );
+        assert_eq!(
+            format_code("splunk", "index=main | stats count").as_deref(),
+            Some("index=main\n| stats count")
+        );
+
+        // 边界守卫：SPL 高亮严格只在围栏代码块内生效，绝不越界到正文段落、行内代码、Front Matter 或闭合围栏后
+        let mixed = concat!(
+            "---\n",
+            "query: index=main | stats count\n",
+            "---\n\n",
+            "正文里写 index=main | stats count 和 `appname:nginx | eval x=1` 不应触发 SPL 高亮。\n\n",
+            "```spl\n",
+            "appname:nginx | stats count()\n",
+            "```\n",
+            "紧跟闭合围栏后的 index=main | stats count 也不应触发 SPL 高亮。\n",
+        );
+        let parsed_mixed = engine::parse_markdown_source(mixed);
+        assert_eq!(parsed_mixed.fenced_blocks.len(), 1);
+        let fence_range = parsed_mixed.fenced_blocks[0].1.clone();
+        let cache2 = engine::FencedBlockCache::default();
+        let merged_mixed = engine::splice_fenced_code_highlights(
+            parsed_mixed.highlights,
+            &parsed_mixed.fenced_blocks,
+            mixed,
+            &cache2,
+        );
+        for (r, name) in &merged_mixed {
+            let outside_fence = r.end <= fence_range.start || r.start >= fence_range.end;
+            if outside_fence {
+                assert!(
+                    !matches!(*name, "type" | "function" | "keyword" | "operator" | "attribute"),
+                    "SPL highlight leaked outside code block at {r:?} ({:?}): {name}",
+                    &mixed[r.clone()]
+                );
+            }
+        }
+        assert!(
+            merged_mixed.iter().any(|(r, n)| {
+                r.start >= fence_range.start
+                    && r.end <= fence_range.end
+                    && &mixed[r.clone()] == "stats"
+                    && *n == "type"
+            }),
+            "expected SPL highlight inside code block"
+        );
     }
 
     #[test]
