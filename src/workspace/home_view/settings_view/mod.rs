@@ -1,4 +1,4 @@
-//! 主页软件设置内容视图（常规与外观、编辑器、存储与系统、关于与版本更新检查）。
+//! 主页软件设置内容视图（常规、编辑器、系统、关于与版本更新检查）。
 
 mod about;
 mod agent;
@@ -201,7 +201,7 @@ impl MarkdownWorkspace {
             SettingsPage::Editor => locale.text("settings_nav_editor"),
             SettingsPage::Image => locale.text("settings_nav_image"),
             SettingsPage::Agent => locale.text("settings_nav_agent"),
-            SettingsPage::Shortcuts => locale.text("menu_shortcuts"),
+            SettingsPage::Shortcuts => locale.text("settings_nav_shortcuts"),
             SettingsPage::Storage => locale.text("settings_nav_storage"),
             SettingsPage::About => locale.text("settings_nav_about"),
         };
