@@ -4,6 +4,17 @@
 
 All notable changes to Plume are documented in this file.
 
+## [Unreleased]
+
+### Improved & Performance
+
+- **Find & Replace**: The `Ctrl+F` panel now supports match case and regular expressions, can replace one match at a time, and has shorter hints. Searching long documents is faster.
+
+### Fixed
+
+- Fixed regular expression search and replace in documents, code blocks and workspace search: patterns can match across lines, whole word works with alternatives like `cat|catalog`, and capture groups such as `$1_x` are filled in correctly.
+- Fixed replacing in the editor breaking bold text and links, and Replace All in source mode not being undoable.
+
 ## [0.7.6] - 2026-12-29
 
 ### Fixed
