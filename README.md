@@ -17,7 +17,7 @@
   <a href="https://github.com/AlphaBrock/Plume/releases/latest"><img src="https://img.shields.io/github/v/release/AlphaBrock/Plume?label=release&color=2f6feb" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="Built with Rust and GPUI">
-  <img src="https://img.shields.io/badge/installer-~16%20MB-2ea043" alt="Installer size about 16 MB">
+  <img src="https://img.shields.io/badge/installer-~18%20MB-2ea043" alt="Installer size about 18 MB">
   <img src="https://img.shields.io/badge/license-MIT-6e7781" alt="MIT license">
 </p>
 
@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/posters/hero-bento.en.png" alt="Plume for Windows: Plain Markdown, native speed — showing the light editor with Mermaid, table and formula, dark theme with Rust code highlighting, and the built-in Excalidraw whiteboard" width="100%">
+  <img src="assets/posters/hero-bento.en.png" alt="The Plume editor with a file tree and a document that holds a hand-drawn whiteboard, a formula and code; below it, the built-in whiteboard and a Mermaid mind map" width="100%">
 </p>
 
 ## Why Plume
@@ -47,11 +47,12 @@
 - **Markdown coverage.** GFM tables (`Ctrl+T`, drag rows and columns), task lists, GFM alerts, footnotes with hover preview, `[TOC]`, `==highlight==`, `<kbd>`, `<sub>`/`<sup>` and emoji.
 - **HTML blocks.** Centered headings, badges, `<details>`, `<picture>`, CSS colors and inline `<svg>` render in place. Typing `</` closes the nearest open tag.
 - **Focus tools.** Focus mode (`F11`), paragraph focus (`F8`), typewriter mode (`F9`), three page widths (standard, wide, full) and editor zoom (`Ctrl+Wheel` or pinch).
+- **Paste from web pages and Word** as Markdown, with images filed for you. `Ctrl+Shift+V` pastes plain text.
 - **Command palette** (`Ctrl+P`) and a searchable shortcut reference (`Ctrl+Shift+/`).
 
 ### Code, math and diagrams
 
-- **Code blocks in 58 languages.** Type ```` ``` ```` to pick a language. Highlighting uses one palette in the editor, source mode and exports.
+- **Code blocks in 60 languages.** Type ```` ``` ```` to pick a language. Highlighting uses one palette in the editor, source mode and exports.
 - **Math.** `$...$` and `$$...$$` are typeset by [mathra](https://github.com/matheusmota-dev-br/mathra) with STIX Two Math, including `\ce{}` chemistry.
 - **Mermaid.** Diagrams are drawn natively with crisp text. Zoom and pan inside the card, or open one full screen.
 
@@ -68,16 +69,33 @@
   <img src="assets/screenshots/whiteboard.en.png" alt="Built-in whiteboard with shapes, arrows, sticky notes and freehand strokes" width="100%">
 </p>
 
+<p align="center">
+  <img src="assets/posters/slides.en.png" alt="Presenting with F5: a flowchart and data table circled with the pen, plus math, whiteboard and picture slides" width="100%">
+</p>
+
+### Working with AI (preview)
+
+- **Connect AI tools.** Plume has a built-in MCP server. Connect Claude Code, Codex, Claude Desktop or Antigravity in one click under Settings → AI Tools, and they can search, read and edit the documents in your workspaces. It is off by default.
+- **Review every edit.** AI changes are marked in red and green in the text. Step through them, then keep or undo each one.
+- **AI panel.** A panel on the right shows progress, the files to review and a timeline of every step. Deleting and other operations you choose wait for your approval.
+
+<p align="center">
+  <img src="assets/posters/ai-review.en.png" alt="Reviewing AI edits: the file tree on the left, changes marked in red and green in the middle, and progress, files to review and a timeline on the right" width="100%">
+</p>
+
 ### Images and media
 
 - **Paste or drag** images and videos. Plume deduplicates them and files them by date under `~/Pictures/Plume/` and `~/Videos/Plume/`.
 - **Upload to an image host** through [PicGo](https://github.com/Molunerfinn/PicGo). A local placeholder shows until the upload finishes.
 - **Image viewer** with zoom, pan and full screen (`F` / `F11`). `<video>` and `<audio>` play inline.
 
-### Files and tabs
+### Files and notes
 
 - **Workspaces and Home.** Switch between folders, browse recent files, or open a single `.md` from Explorer.
 - **Tabs.** Drag to reorder, middle-click to close, `Ctrl+Shift+T` to reopen. Many tabs restore lazily at startup.
+- **Workspace search and replace.** `Ctrl+Shift+F` searches every Markdown file in the workspace, with match case, whole word and regex.
+- **Wiki links.** Link documents with `[[file]]` or `[[file#heading]]`. Backlinks are listed under the outline, and links can be updated when you rename a file.
+- **Version history.** Every save keeps a version you can compare and restore.
 - **Safe editing.** Files changed on disk reload at once, and every document has crash-recovery snapshots in `%APPDATA%/Plume/`.
 
 ### Export
@@ -112,7 +130,7 @@
 ## Performance
 
 <p align="center">
-  <img src="assets/charts/performance-overview.en.svg" alt="Plume performance at a glance: 305 ms to first frame, 67 MB steady memory, 9.5 ms key to screen, 0.04% idle CPU, 15.7 MB installer, plus per-scenario load time, memory, typing latency and idle CPU" width="100%">
+  <img src="assets/charts/performance-overview.en.svg" alt="Plume performance at a glance: 305 ms to first frame, 67 MB steady memory, 9.5 ms key to screen, 0.04% idle CPU, 18.2 MB installer, plus per-scenario load time, memory, typing latency and idle CPU" width="100%">
 </p>
 
 Measured by launching the real `Plume.exe` and timing from process creation:

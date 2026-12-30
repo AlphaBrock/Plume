@@ -42,7 +42,7 @@
 <text class="tl" x="544.0" y="132">空闲 CPU</text>
 <text class="tl t2" x="544.0" y="148">空窗口，单核占比</text>
 <rect class="tile" x="700.0" y="76" width="160.0" height="86" rx="8"/>
-<text class="big" x="714.0" y="110">15.7 MB</text>
+<text class="big" x="714.0" y="110">18.2 MB</text>
 <text class="tl" x="714.0" y="132">Windows 安装包</text>
 <text class="tl t2" x="714.0" y="148">无 Electron 运行时</text>
 <text class="ptitle" x="20.0" y="192">启动后文档就绪时间（ms）</text>

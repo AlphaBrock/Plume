@@ -17,7 +17,7 @@
   <a href="https://github.com/AlphaBrock/Plume/releases/latest"><img src="https://img.shields.io/github/v/release/AlphaBrock/Plume?label=release&color=2f6feb" alt="最新版本"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4" alt="支持 Windows 10 和 11">
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-dea584?logo=rust" alt="使用 Rust 和 GPUI 构建">
-  <img src="https://img.shields.io/badge/installer-~16%20MB-2ea043" alt="安装包约 16 MB">
+  <img src="https://img.shields.io/badge/installer-~18%20MB-2ea043" alt="安装包约 18 MB">
   <img src="https://img.shields.io/badge/license-MIT-6e7781" alt="MIT 许可证">
 </p>
 
@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/posters/hero-bento.zh-CN.png" alt="Plume Windows 原生 Markdown 编辑器：展示浅色编辑区（Mermaid、表格与公式）、深色主题 Rust 代码高亮与内置 Excalidraw 白板" width="100%">
+  <img src="assets/posters/hero-bento.zh-CN.png" alt="Plume 编辑界面：左侧文件树，正文里嵌着手绘白板、公式和代码；下方是内置白板和 Mermaid 脑图" width="100%">
 </p>
 
 ## 为什么选择 Plume
@@ -47,11 +47,12 @@
 - **Markdown 支持。** GFM 表格（`Ctrl+T`，可拖拽行列）、任务清单、GFM 提示块、带悬停预览的脚注、`[TOC]`、`==高亮==`、`<kbd>`、`<sub>`/`<sup>` 与 Emoji。
 - **HTML 块。** 居中标题、徽章、`<details>`、`<picture>`、CSS 颜色和内联 `<svg>` 直接渲染；输入 `</` 自动补全最近未闭合的标签。
 - **专注工具。** 专注模式（`F11`）、段落聚焦（`F8`）、打字机模式（`F9`）、三档页宽（标准、宽屏、全宽）和编辑区缩放（`Ctrl+滚轮`或双指捏合）。
+- **粘贴网页和 Word 内容**时自动转成 Markdown，图片一并归档；`Ctrl+Shift+V` 粘贴为纯文本。
 - **命令面板**（`Ctrl+P`）和可搜索的快捷键列表（`Ctrl+Shift+/`）。
 
 ### 代码、公式与图表
 
-- **58 种语言的代码块。** 输入 ```` ``` ```` 选择语言；编辑区、源码模式和导出使用同一套配色。
+- **60 种语言的代码块。** 输入 ```` ``` ```` 选择语言；编辑区、源码模式和导出使用同一套配色。
 - **公式。** `$...$` 与 `$$...$$` 由 [mathra](https://github.com/matheusmota-dev-br/mathra) 以 STIX Two Math 排版，支持 `\ce{}` 化学式。
 - **Mermaid。** 原生绘制，文字清晰；可在卡片内缩放和平移，也可全屏查看。
 
@@ -68,16 +69,33 @@
   <img src="assets/screenshots/whiteboard.zh-CN.png" alt="内置白板：形状、箭头、便签与手绘笔迹" width="100%">
 </p>
 
+<p align="center">
+  <img src="assets/posters/slides.zh-CN.png" alt="按 F5 放映：带画笔圈注的流程图和数据表，以及公式、白板和图片页" width="100%">
+</p>
+
+### AI 协作（预览）
+
+- **接入 AI 工具。** Plume 自带 MCP 服务，可在「设置 → AI 工具接入」一键接入 Claude Code、Codex、Claude Desktop 和 Antigravity，让它们搜索、读取和修改工作区里的文档。默认关闭。
+- **逐处审阅。** AI 的改动在正文里用红绿标出，可以逐处查看，再保留或撤销。
+- **AI 面板。** 右侧面板显示进度、待审阅的文件和每一步的时间线；删除等操作要先经你同意。
+
+<p align="center">
+  <img src="assets/posters/ai-review.zh-CN.png" alt="AI 协作：左侧文件树，中间是红绿标出的改动，右侧是进度、待审阅文件和时间线" width="100%">
+</p>
+
 ### 图片与媒体
 
 - **粘贴或拖入**图片和视频，Plume 会去重并按日期归档到 `~/Pictures/Plume/` 与 `~/Videos/Plume/`。
 - **上传图床：** 通过 [PicGo](https://github.com/Molunerfinn/PicGo) 上传，完成前先显示本地占位图。
 - **图片查看器：** 支持缩放、平移和全屏（`F` / `F11`）；`<video>` 与 `<audio>` 可在文中直接播放。
 
-### 文件与标签
+### 文件与笔记
 
 - **工作区与主页。** 在多个文件夹之间切换、浏览最近文档，或从资源管理器直接打开单个 `.md`。
 - **标签。** 拖拽排序、中键关闭、`Ctrl+Shift+T` 重新打开；启动时大量标签按需延迟恢复。
+- **全局搜索与替换。** `Ctrl+Shift+F` 搜索工作区里的全部 Markdown 文件，支持区分大小写、全词匹配和正则。
+- **双向链接。** 用 `[[文件]]` 或 `[[文件#标题]]` 互相链接，大纲下方列出反向链接，重命名文件时可以一起更新。
+- **版本历史。** 每次保存都会留下一个版本，可以对比并恢复。
 - **安全编辑。** 磁盘上的外部修改即时重新加载，每篇文档都在 `%APPDATA%/Plume/` 保存崩溃恢复快照。
 
 ### 导出
@@ -112,7 +130,7 @@
 ## 性能
 
 <p align="center">
-  <img src="assets/charts/performance-overview.zh-CN.svg" alt="Plume 性能一览：启动到首帧 305 ms、稳定内存 67 MB、按键到上屏 9.5 ms、空闲 CPU 0.04%、安装包 15.7 MB，以及各场景的加载时间、内存、打字延迟和空闲 CPU" width="100%">
+  <img src="assets/charts/performance-overview.zh-CN.svg" alt="Plume 性能一览：启动到首帧 305 ms、稳定内存 67 MB、按键到上屏 9.5 ms、空闲 CPU 0.04%、安装包 18.2 MB，以及各场景的加载时间、内存、打字延迟和空闲 CPU" width="100%">
 </p>
 
 直接启动真实的 `Plume.exe`，从进程创建开始计时：
