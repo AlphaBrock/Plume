@@ -27,8 +27,21 @@ pub struct RichText {
     view: OnceLock<Arc<InlineView>>,
     /// 缓存纯文本（用于大纲、统计、搜索），仅在 `src` 或 `defs` 变动时失效，不受光标露出影响
     plain: OnceLock<Arc<str>>,
+    /// 缓存不露出符号的显示文字（查找用）。离屏段落的 `view` 随时会释放，它小得多，留着免得每次按键重新解析
+    hidden: OnceLock<Arc<str>>,
     /// 只由 `src` 决定的派生信息，仅在 `src` 变动时失效（见 [`TextFacts`]）
     facts: OnceLock<TextFacts>,
+}
+
+/// 源码里没有任何可能是语法的字符，显示出来就是它本身，不用解析
+fn is_literal(src: &str) -> bool {
+    src.trim() == src
+        && !src.starts_with('-')
+        && src.chars().all(|c| match c {
+            ' ' | ',' | '.' | ';' | '?' | '\'' | '"' | '(' | ')' | '/' | '%' | '-' => true,
+            c if c.is_ascii() => c.is_ascii_alphanumeric(),
+            c => !c.is_whitespace() && !c.is_control(),
+        })
 }
 
 /// 源码里换掉的一段：原来的范围和换后的长度
@@ -155,7 +168,7 @@ impl RichText {
         &self.defs
     }
 
-    fn view(&self) -> &InlineView {
+    pub(super) fn view(&self) -> &InlineView {
         self.view
             .get_or_init(|| Arc::new(build_inline(&self.src, &self.defs, self.reveal)))
     }
@@ -163,6 +176,7 @@ impl RichText {
     fn touch(&mut self) {
         self.view = OnceLock::new();
         self.plain = OnceLock::new();
+        self.hidden = OnceLock::new();
     }
 
     /// 换源码；光标原来在这一段时，露出跟着新的光标位置（确保落在合法 UTF-8 字符边界）
@@ -237,6 +251,30 @@ impl RichText {
     /// 显示文本（图片等原子占一个 U+FFFC），与 `LeafGeometry` 的字节索引严格一一对应。
     pub fn rendered_text(&self) -> String {
         self.view().display.clone()
+    }
+
+    /// 不露出符号时的显示文字：查找按它来，光标停在哪里结果都一样
+    pub(super) fn hidden_text(&self) -> &str {
+        if is_literal(&self.src) {
+            return &self.src;
+        }
+        match self.view.get() {
+            Some(view) if self.reveal.is_none() => &view.display,
+            _ => self.hidden.get_or_init(|| build_inline(&self.src, &self.defs, None).display.into()),
+        }
+    }
+
+    /// 不露出符号时的显示范围，换算成现在（露出符号）的显示范围
+    pub(super) fn shown_ranges(&self, ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+        let hidden = build_inline(&self.src, &self.defs, None);
+        ranges
+            .into_iter()
+            .map(|r| {
+                let src = hidden.src_covering(r);
+                let start = self.to_disp(src.start);
+                start..self.to_disp(src.end).max(start)
+            })
+            .collect()
     }
 
     pub fn rendered_len(&self) -> usize {
@@ -660,17 +698,6 @@ impl RichText {
         let caret = self.keep_backslash_before_break(&mut src, at + inserted.len());
         self.set_src(src, caret);
         self.to_disp(caret)
-    }
-
-    /// 把显示范围内的文字换掉，保留所在位置的格式（全部替换用）
-    pub fn replace_keep_style(&mut self, range: Range<usize>, replacement: &str) {
-        // 只换内容：起点在隐藏的开头符号之后，终点在结尾符号之前
-        let a = self.to_src(range.start, true);
-        let b = self.to_src(range.end, false).max(a);
-        let mut src = self.src.clone();
-        src.replace_range(a..b, replacement);
-        let caret = self.keep_backslash_before_break(&mut src, a + replacement.len());
-        self.set_src(src, caret);
     }
 
     pub fn insert_image(&mut self, offset: usize, alt: String, url: String) -> usize {

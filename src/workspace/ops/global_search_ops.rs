@@ -44,14 +44,16 @@ impl MarkdownWorkspace {
         if self.show_home {
             let typed = self.home_search_input.read(cx).value().trim().to_string();
             if !self.home.settings_open && !typed.is_empty() {
+                let query = self.global_search.opts.query_for(&typed);
                 self.global_search_input
-                    .update(cx, |s, cx| s.set_value(typed, window, cx));
+                    .update(cx, |s, cx| s.set_value(query, window, cx));
             }
         } else if self.mode != EditorViewMode::Wysiwyg {
             let selected = self.source_editor.read(cx).selected_text().to_string();
             if !selected.is_empty() && !selected.contains(['\n', '\r']) && selected.len() <= 120 {
+                let query = self.global_search.opts.query_for(&selected);
                 self.global_search_input
-                    .update(cx, |s, cx| s.set_value(selected, window, cx));
+                    .update(cx, |s, cx| s.set_value(query, window, cx));
             }
         }
         self.global_search_input.update(cx, |s, cx| {
@@ -142,6 +144,8 @@ impl MarkdownWorkspace {
                             })
                             .unwrap_or_default(),
                     };
+                    // 命中位置是不算 BOM 的
+                    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
                     (path, text.lines().map(str::to_string).collect::<Vec<_>>())
                 })
                 .await;
@@ -331,9 +335,15 @@ impl MarkdownWorkspace {
             match self.find_tab_by_path(&file.path) {
                 Some(ix) if ix == self.active_tab => {
                     let md = self.current_markdown(cx);
-                    let (new_md, n) = search::replace_in_text(&md, &matcher, &replacement);
+                    let edits = matcher.edits(&md, &replacement);
+                    let n = edits.len();
                     if n > 0 {
-                        self.replace_active_markdown(new_md, window, cx);
+                        // 源码模式进编辑器自己的撤销栈，整篇换掉的话按 Ctrl+Z 撤不回来
+                        if self.source_editor_live() {
+                            self.apply_source_edits(edits, window, cx);
+                        } else {
+                            self.replace_active_markdown(search::apply_edits(&md, &edits), window, cx);
+                        }
                         in_memory += n;
                         files_changed += 1;
                     }

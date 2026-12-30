@@ -251,8 +251,7 @@ impl RichDoc {
         }
 
         // 硬换行在表格单元格和标题里写 `<br>`，其余写反斜杠换行
-        let single_line = matches!(addr, LeafAddr::TableCell { .. })
-            || matches!(addr, LeafAddr::Block(i) if matches!(self.blocks.get(i), Some(RichBlock::Heading { .. })));
+        let single_line = self.is_single_line(addr);
         let is_footnote_def = matches!(addr, LeafAddr::Block(i) if matches!(self.blocks.get(i), Some(RichBlock::FootnoteDef { .. })));
         let Some(rt) = self.leaf_rich_text_mut(addr) else {
             return (0, false);

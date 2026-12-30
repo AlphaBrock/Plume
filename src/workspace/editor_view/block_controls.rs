@@ -22,6 +22,7 @@ use crate::ui::i18n::Locale;
 use crate::ui::motion;
 use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
+use crate::workspace::chrome::find_panel::search_option_toggles;
 use crate::workspace::chrome::menu::{
     floating_toolbar, menu_key, tool_cell, tool_divider, tool_icon, tool_icon_btn, tool_tip,
     toolbar_input_box,
@@ -948,7 +949,7 @@ impl MarkdownWorkspace {
         let regex_err = self.code_find.regex_error;
         let replace_open = self.code_find.replace_open;
         let count_text = if regex_err {
-            "!".to_string()
+            locale.text("find_invalid").to_string()
         } else if has_hits {
             format!("{} / {}", self.code_find.current + 1, self.code_find.hits.len())
         } else {
@@ -1009,69 +1010,21 @@ impl MarkdownWorkspace {
                             .appearance(false)
                             .bordered(false)
                             .suffix(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(1.))
-                                    .child(
-                                        Button::new(("code-find-case", block_id))
-                                            .ghost()
-                                            .xsmall()
-                                            .compact()
-                                            .icon(
-                                                Icon::default()
-                                                    .path("icons/case-sensitive.svg")
-                                                    .size(px(13.5)),
-                                            )
-                                            .selected(self.code_find.case_sensitive)
-                                            .tooltip(locale.text("find_case_sensitive"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.code_find.case_sensitive =
-                                                    !this.code_find.case_sensitive;
-                                                this.refresh_code_find(cx);
-                                                this.scroll_to_code_find_hit(window, cx);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("code-find-word", block_id))
-                                            .ghost()
-                                            .xsmall()
-                                            .compact()
-                                            .icon(
-                                                Icon::default()
-                                                    .path("icons/whole-word.svg")
-                                                    .size(px(13.5)),
-                                            )
-                                            .selected(self.code_find.whole_word)
-                                            .tooltip(locale.text("find_whole_word"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.code_find.whole_word =
-                                                    !this.code_find.whole_word;
-                                                this.refresh_code_find(cx);
-                                                this.scroll_to_code_find_hit(window, cx);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("code-find-regex", block_id))
-                                            .ghost()
-                                            .xsmall()
-                                            .compact()
-                                            .icon(
-                                                Icon::default()
-                                                    .path("icons/regex.svg")
-                                                    .size(px(13.5)),
-                                            )
-                                            .selected(self.code_find.use_regex)
-                                            .tooltip(locale.text("find_regex"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.code_find.use_regex =
-                                                    !this.code_find.use_regex;
-                                                this.refresh_code_find(cx);
-                                                this.scroll_to_code_find_hit(window, cx);
-                                                cx.notify();
-                                            })),
-                                    ),
+                                search_option_toggles(
+                                    [
+                                        ("code-find-case", block_id),
+                                        ("code-find-word", block_id),
+                                        ("code-find-regex", block_id),
+                                    ],
+                                    &self.code_find.opts,
+                                    cx,
+                                    |this, change, window, cx| {
+                                        change(&mut this.code_find.opts);
+                                        this.refresh_code_find(cx);
+                                        this.scroll_to_code_find_hit(window, cx);
+                                        cx.notify();
+                                    },
+                                ),
                             ),
                     ),
             )

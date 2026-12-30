@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Disableable, FocusTrapElement, Icon, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Disableable, FocusTrapElement, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
@@ -16,12 +16,12 @@ use gpui_kit::{
     TestSupportExt, Window, div, px, rgba, uniform_list,
 };
 
-use crate::search::SearchOptions;
 use crate::storage::sidebar;
 use crate::ui::motion;
 use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::chrome::find_panel::search_option_toggles;
 use crate::workspace::substates::GlobalSearchRow;
 use crate::workspace::types::lucide_icon;
 
@@ -35,28 +35,6 @@ const ROW_H: f32 = 28.;
 const PREVIEW_CONTEXT: usize = 3;
 /// 预览里一行最多排版多少字符；内嵌图片之类的行可能有几 MB，整行排版会卡住界面
 const PREVIEW_LINE_CHARS: usize = 400;
-
-/// 搜索框右侧的一个选项开关
-fn option_toggle(
-    id: &'static str,
-    icon: &'static str,
-    tip: &'static str,
-    on: bool,
-    cx: &mut Context<MarkdownWorkspace>,
-    flip: fn(&mut SearchOptions),
-) -> Button {
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .compact()
-        .icon(lucide_icon(icon))
-        .selected(on)
-        .tooltip(tip)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            flip(&mut this.global_search.opts);
-            this.run_global_search(cx);
-        }))
-}
 
 fn kbd_hint(spec: &'static str) -> Kbd {
     Kbd::new(Keystroke::parse(spec).unwrap_or_default()).outline().text_size(px(10.5))
@@ -158,7 +136,6 @@ impl MarkdownWorkspace {
     fn render_global_search_card(&self, pal: Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let locale = Self::locale(cx);
         let gs = &self.global_search;
-        let opts = gs.opts.clone();
         let match_count = gs.results.as_ref().map_or(0, |r| r.match_count());
         let file_count = gs.results.as_ref().map_or(0, |r| r.files.len());
         // 查询刚改、新结果还没出来时不让替换：显示的命中数是旧查询的
@@ -199,33 +176,10 @@ impl MarkdownWorkspace {
                         .bordered(false)
                         .prefix(Icon::default().path("icons/search.svg").size(px(14.)).text_color(pal.text_dimmed))
                         .suffix(
-                            h_flex()
-                                .items_center()
-                                .gap(px(1.))
-                                .child(option_toggle(
-                                    "gs-case",
-                                    "icons/case-sensitive.svg",
-                                    locale.text("search_match_case"),
-                                    opts.case_sensitive,
-                                    cx,
-                                    |o| o.case_sensitive = !o.case_sensitive,
-                                ))
-                                .child(option_toggle(
-                                    "gs-word",
-                                    "icons/whole-word.svg",
-                                    locale.text("find_whole_word"),
-                                    opts.whole_word,
-                                    cx,
-                                    |o| o.whole_word = !o.whole_word,
-                                ))
-                                .child(option_toggle(
-                                    "gs-regex",
-                                    "icons/regex.svg",
-                                    locale.text("search_use_regex"),
-                                    opts.regex,
-                                    cx,
-                                    |o| o.regex = !o.regex,
-                                )),
+                            search_option_toggles(["gs-case", "gs-word", "gs-regex"], &gs.opts, cx, |this, change, _, cx| {
+                                change(&mut this.global_search.opts);
+                                this.run_global_search(cx);
+                            }),
                         ),
                 ),
             );
@@ -296,8 +250,8 @@ impl MarkdownWorkspace {
         };
         let replace_row = motion::reveal_vertical("gs-replace-reveal", gs.replace_open, replace_body, window, cx);
 
-        let status: SharedString = if let Some(err) = &gs.error {
-            locale.format("search_regex_error", "error", err).into()
+        let status: SharedString = if gs.error.is_some() {
+            locale.text("search_regex_error").into()
         } else if gs.running() && gs.results.is_none() {
             locale.text("search_running").into()
         } else if let Some(r) = &gs.results {
@@ -516,7 +470,6 @@ impl MarkdownWorkspace {
         let file = results.files.get(fi)?;
         let hit = file.lines.get(li)?;
         let preview = self.global_search.preview.as_ref().filter(|p| p.path == file.path);
-        let matcher = self.global_search.query.as_ref().map(|q| &q.matcher);
         let first = hit.line.saturating_sub(PREVIEW_CONTEXT);
         let hit_style = HighlightStyle {
             background_color: Some(pal.match_bg),
@@ -534,13 +487,19 @@ impl MarkdownWorkspace {
             let Some(line) = line else { continue };
             let is_hit = n == hit.line;
             let clip = line.char_indices().nth(PREVIEW_LINE_CHARS).map(|(i, _)| i);
-            let content: AnyElement = match (matcher, is_hit) {
-                // 太长的命中行显示命中附近那一段（和结果列表里的一样）
-                (_, true) if clip.is_some() => StyledText::new(SharedString::from(hit.preview.clone()))
+            let content: AnyElement = match is_hit {
+                // 太长的命中行显示命中附近那一段（和结果列表里的一样）；文件还没读进来时也是
+                true if clip.is_some() || preview.is_none() => StyledText::new(SharedString::from(hit.preview.clone()))
                     .with_highlights(hit.ranges.iter().map(|r| (r.clone(), hit_style)))
                     .into_any_element(),
-                (Some(m), true) => StyledText::new(SharedString::from(line.to_string()))
-                    .with_highlights(m.find_in_line(line).into_iter().map(|r| (r, hit_style)))
+                // 文件可能在搜索之后改过，对不上的命中不画
+                true => StyledText::new(SharedString::from(line.to_string()))
+                    .with_highlights(
+                        hit.line_ranges
+                            .iter()
+                            .filter(|r| line.get((*r).clone()).is_some_and(|s| !s.is_empty()))
+                            .map(|r| (r.clone(), hit_style)),
+                    )
                     .into_any_element(),
                 _ => SharedString::from(line[..clip.unwrap_or(line.len())].to_string()).into_any_element(),
             };

@@ -174,6 +174,14 @@ impl LeafAddr {
             Self::Block(i) | Self::TableCell { block: i, .. } => i,
         }
     }
+
+    /// 在文档里的先后：(第几块, 第几行（表头是 0）, 第几列)
+    pub fn position(self) -> (usize, usize, usize) {
+        match self {
+            Self::Block(i) => (i, 0, 0),
+            Self::TableCell { block, row, col } => (block, row.map_or(0, |r| r + 1), col),
+        }
+    }
 }
 
 pub fn encode_block_leaf_key(block_id: u64) -> u64 {

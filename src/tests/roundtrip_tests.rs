@@ -212,8 +212,9 @@ fn block_start_line_matches_output() {
 fn replace_all_changes_only_visible_text() {
     let src = "看 [example 站点](https://example.com) 和 **Example** 加粗，`example` 代码。\n\n```\nexample\n```\n";
     let mut doc = RichDoc::from_markdown(src, None);
-    let hits = doc.search("example").len();
-    assert_eq!(doc.replace_all("example", "样例"), hits);
+    let matcher = crate::search::Matcher::new("example", &Default::default()).unwrap().unwrap();
+    let hits = doc.search_with(&matcher);
+    assert_eq!(doc.replace_hits(&hits, &matcher, "样例"), hits.len());
     assert_eq!(
         doc.to_markdown(),
         "看 [样例 站点](https://example.com) 和 **样例** 加粗，`样例` 代码。\n\n```\n样例\n```\n"

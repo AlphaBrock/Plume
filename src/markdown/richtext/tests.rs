@@ -13,6 +13,40 @@ use crate::markdown::richtext::text_util::{
 };
 use crate::markdown::richtext::{IMAGE_ATOM_LEN, InlineFormat, RichDoc};
 use crate::markdown::style::AlertKind;
+use crate::search::{Matcher, SearchOptions};
+
+fn matcher(query: &str, whole_word: bool, regex: bool) -> Matcher {
+    Matcher::new(query, &SearchOptions { whole_word, regex, ..Default::default() }).unwrap().unwrap()
+}
+
+fn find(query: &str) -> Matcher {
+    matcher(query, false, false)
+}
+
+fn word(query: &str) -> Matcher {
+    matcher(query, true, false)
+}
+
+fn regex(query: &str) -> Matcher {
+    matcher(query, false, true)
+}
+
+fn replace_all(doc: &mut RichDoc, matcher: &Matcher, with: &str) -> usize {
+    let hits = doc.search_with(matcher);
+    doc.replace_hits(&hits, matcher, with)
+}
+
+/// 全部替换后的 Markdown。写出来再读回去，看得见的文字要和内存里的一样，也就是没有弄坏格式符号
+fn replaced(src: &str, matcher: &Matcher, with: &str) -> String {
+    let texts = |doc: &RichDoc| -> Vec<String> {
+        doc.ordered_leaves().iter().map(|(_, addr)| doc.find_text(*addr).into_owned()).collect()
+    };
+    let mut doc = RichDoc::from_markdown(src, None);
+    replace_all(&mut doc, matcher, with);
+    let out = doc.to_markdown();
+    assert_eq!(texts(&RichDoc::from_markdown(&out, None)), texts(&doc), "{out:?}");
+    out.trim_end_matches('\n').to_string()
+}
 
 #[test]
 fn parses_html_img_and_markdown_img_in_tables() {
@@ -70,7 +104,7 @@ fn undo_redo_replace_and_table_mutations_work() {
     assert_eq!(redone_cursor.head, 12);
     assert_eq!(doc.leaf_rendered_text(LeafAddr::Block(1)), "Hello Plume");
 
-    let count = doc.replace_all("Plume", "GPUI");
+    let count = replace_all(&mut doc, &find("Plume"), "GPUI");
     assert_eq!(count, 1);
     assert!(doc.to_markdown().contains("Hello GPUI"));
 
@@ -514,9 +548,10 @@ fn footnote_atom_at_matches_only_footnote_atoms_not_adjacent_sup() {
 fn unicode_case_fold_search_replace_and_block_safety_and_fence_roundtrip() {
     // `İ` (2B -> 3B) 与 `ẞ` (3B -> 2B) 同行长度抵消但内部偏移变化：search/replace_all 不得 panic
     let mut doc = RichDoc::from_markdown("İ foo ẞ bar foo\n", None);
-    let hits = doc.search("foo");
-    assert!(!hits.is_empty());
-    let _ = doc.replace_all("foo", "baz");
+    let hits = doc.search_with(&find("foo"));
+    assert_eq!(hits.iter().map(|h| h.byte_range.clone()).collect::<Vec<_>>(), vec![3..6, 15..18]);
+    assert_eq!(replace_all(&mut doc, &find("foo"), "baz"), 2);
+    assert_eq!(doc.to_markdown(), "İ baz ẞ bar baz\n");
 
     // 对表格与代码块执行列表切换不得清空块内容
     let mut tbl_doc = RichDoc::from_markdown("| A | B |\n| - | - |\n| 1 | 2 |\n\n```rust\nfn x() {}\n```\n", None);
@@ -544,7 +579,7 @@ fn unicode_case_fold_search_replace_and_block_safety_and_fence_roundtrip() {
     // 引用块内嵌多级列表往返不丢缩进
     let quoted_list = "> - outer\n>   - inner\n";
     let mut ql_doc = RichDoc::from_markdown(quoted_list, None);
-    ql_doc.blocks[1].rich_text_mut().unwrap().replace_keep_style(5..5, "!");
+    ql_doc.blocks[1].rich_text_mut().unwrap().insert_str(5, "!");
     let out = ql_doc.to_markdown();
     let ql_reparsed = RichDoc::from_markdown(&out, None);
     assert_eq!(ql_reparsed.blocks[0].list_indent(), Some(0));
@@ -914,23 +949,22 @@ fn released_inline_views_rebuild_on_demand_and_keep_window() {
 #[test]
 fn search_keeps_leading_and_trailing_spaces_in_the_query() {
     let doc = RichDoc::from_markdown("ab c\n\nab\n\nx ab c y\n", None);
-    assert_eq!(doc.search("ab").len(), 3);
+    assert_eq!(doc.search_with(&find("ab")).len(), 3);
     // 带空格的查询只命中真的带空格的位置
-    assert_eq!(doc.search("ab ").len(), 2);
-    assert_eq!(doc.search(" ab ").len(), 1);
-    assert!(doc.search("").is_empty());
-}
+    assert_eq!(doc.search_with(&find("ab ")).len(), 2);
+    assert_eq!(doc.search_with(&find(" ab ")).len(), 1);
+    }
 
 #[test]
 fn whole_word_search_and_replace() {
     let mut doc = RichDoc::from_markdown("cat concat Cat_x cats\n\n(cat) aaa aa\n", None);
-    assert_eq!(doc.search("cat").len(), 5);
-    let hits = doc.search_with("cat", true);
+    assert_eq!(doc.search_with(&find("cat")).len(), 5);
+    let hits = doc.search_with(&word("cat"));
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].byte_range, 0..3);
     // 前一处不是整词时不吞掉后面的整词命中
-    assert_eq!(doc.search_with("aa", true).len(), 1);
-    assert_eq!(doc.replace_all_with("cat", "dog", true), 2);
+    assert_eq!(doc.search_with(&word("aa")).len(), 1);
+    assert_eq!(replace_all(&mut doc, &word("cat"), "dog"), 2);
     assert_eq!(doc.to_markdown(), "dog concat Cat_x cats\n\n(dog) aaa aa\n");
 }
 
@@ -1229,4 +1263,105 @@ fn an_escape_at_the_start_of_a_block_stays_escaped() {
         assert_eq!(doc.to_markdown(), src);
         assert_reopens_same(&RichDoc::from_markdown(&doc.regenerate_all(), None), src);
     }
+}
+
+#[test]
+fn replacing_keeps_the_format_around_the_match() {
+    // 命中正好是整段格式的内容
+    assert_eq!(replaced("**foo**\n", &find("foo"), "bar"), "**bar**");
+    assert_eq!(replaced("[foo](https://a.b) x\n", &find("foo"), "bar"), "[bar](https://a.b) x");
+    assert_eq!(replaced("***foo*** `foo` ~~foo~~ ==foo==\n", &find("foo"), "bar"), "***bar*** `bar` ~~bar~~ ==bar==");
+    assert_eq!(replaced("x **a foo b** y\n", &find("foo"), "bar"), "x **a bar b** y");
+    // 命中跨出格式：切断的部分补上符号
+    assert_eq!(replaced("x a **b** c\n", &find("a b"), "Y"), "x Y c");
+    assert_eq!(replaced("x a **b c** d\n", &find("a b"), "Y"), "x Y **c** d");
+    assert_eq!(replaced("x **a b** c d\n", &find("b c"), "Y"), "x **a** Y d");
+    assert_eq!(replaced("x a [b c](u) d\n", &find("a b"), "Y"), "x Y [c](u) d");
+    assert_eq!(replaced("a **b c** d\n", &regex("a b|c d"), "Y"), "Y Y");
+    // 双链的文件名不能从中间断开，这一处不换
+    assert_eq!(replaced("see [[My Note]] now\n", &find("see My"), "Y"), "see [[My Note]] now");
+    // 换空：内容没了的格式不留空符号，剩下的空白不留在符号里侧
+    assert_eq!(replaced("x **foo** y\n", &find("foo"), ""), "x  y");
+    assert_eq!(replaced("x [foo](u) y\n", &find("foo"), ""), "x  y");
+    assert_eq!(replaced("x **a foo** y\n", &find("foo"), ""), "x **a**  y");
+    assert_eq!(replaced("x **foo a** y\n", &find("foo"), ""), "x  **a** y");
+    assert_eq!(replaced("x **foo** y\n", &find("foo"), " bar "), "x  **bar**  y");
+}
+
+#[test]
+fn regex_replacement_in_rich_text_carries_groups_with_their_format() {
+    assert_eq!(replaced("**foo** bar\n", &regex(r"(\w+) (\w+)"), "$2 $1"), "bar **foo**");
+    assert_eq!(replaced("**foo bar**\n", &regex(r"(\w+) (\w+)"), "$2 $1"), "**bar foo**");
+    assert_eq!(replaced("a ![pic](p.png) [b](u) c\n", &regex("^(.+)$"), "<$1>"), "<a ![pic](p.png) [b](u) c>");
+    assert_eq!(replaced("use `a*b*c` now\n", &regex(r"(a\S+)"), "$1!"), "use `a*b*c!` now");
+    assert_eq!(replaced("| a | **x** b |\n| --- | --- |\n| 1 | 2 |\n", &regex("(x) (b)"), "$2 $1"),
+        "| a | b **x** |\n| --- | --- |\n| 1 | 2 |");
+    // 换行按所在位置写，表格和标题不会断开
+    assert_eq!(replaced("a,b\n", &regex(","), r"\n"), "a\\\nb");
+    assert_eq!(replaced("# a,b\n", &regex(","), r"\n"), "# a<br>b");
+    assert_eq!(replaced("| a,b |\n| --- |\n", &regex(","), r"\n"), "| a<br>b |\n| --- |");
+    assert_eq!(replaced("```\na,b\n```\n", &regex(","), r"\n"), "```\na\nb\n```");
+    assert_eq!(replaced("| a |\n| --- |\n", &find("a"), "x|y"), "| x\\|y |\n| --- |");
+}
+
+#[test]
+fn regex_search_in_rich_text() {
+    let count = |src: &str, query: &str| RichDoc::from_markdown(src, None).search_with(&regex(query)).len();
+    // 每块各自匹配，不跨块；代码块里 `^` `$` 按行
+    assert_eq!(count("foo\n\nbar\n", "^."), 2);
+    assert_eq!(count("foo\n\nbar\n", r"foo\s+bar"), 0);
+    assert_eq!(count("```\nab\nac\n\nb\n```\n", "^a.$"), 2);
+    assert_eq!(count("a **b** c\n", "a b c"), 1);
+    assert_eq!(count("abc\n\nd\n", "x*"), 0);
+    // 图片、公式只是占位字符，单独碰上不算命中，`\W+` 之类的替换不会把它们删掉
+    assert_eq!(count("a ![p](p.png) b $x$ c\n", r"\W+"), 0);
+    assert_eq!(count("a ![p](p.png) b\n", "^.+$"), 1);
+}
+
+#[test]
+fn find_text_is_what_is_shown() {
+    // 纯文字走捷径不解析，结果要和解析出来的一样
+    for src in [
+        "", "plain text", "1. a", "1) a", "a - b", "www.a.com/b?c", "中文，标点。（括号）", "a  b", "50% off; \"x\" 'y'",
+        "a **b** c", "a\\*b", "&amp; b", ":smile: x", "==h==", "- a", " a", "a ", "a\nb", "a\u{a0}b", "http://a.b x", "a@b.c",
+    ] {
+        let rt = RichText::from_markdown(src);
+        assert_eq!(rt.hidden_text(), rt.rendered_text(), "{src:?}");
+    }
+}
+
+#[test]
+fn hits_do_not_depend_on_the_caret() {
+    let mut doc = RichDoc::from_markdown("**foo** x [foo](https://foo.com)\n\nfoo\n", None);
+    let hits = doc.search_with(&find("foo"));
+    assert_eq!(hits.iter().map(|h| h.byte_range.clone()).collect::<Vec<_>>(), vec![0..3, 6..9, 0..3]);
+    let ranges = vec![0..3, 6..9];
+    assert_eq!(doc.shown_hit_ranges(LeafAddr::Block(0), ranges.clone()), ranges);
+    // 光标在粗体、链接里露出了符号和地址
+    for (at, shown) in [(1, vec![2..5, 10..13]), (7, vec![0..3, 7..10])] {
+        doc.clear_reveal();
+        doc.sync_reveal(Some(LeafAddr::Block(0)), at, None, at);
+        assert_eq!(doc.search_with(&find("foo")), hits);
+        let moved = doc.shown_hit_ranges(LeafAddr::Block(0), ranges.clone());
+        assert_eq!(moved, shown);
+        let text = doc.leaf_rendered_text(LeafAddr::Block(0));
+        assert!(moved.iter().all(|r| &text[r.clone()] == "foo"), "{text}");
+    }
+    assert_eq!(doc.replace_hits(&hits, &find("foo"), "bar"), 3);
+    assert_eq!(doc.to_markdown(), "**bar** x [bar](https://foo.com)\n\nbar\n");
+}
+
+#[test]
+fn replace_all_is_one_undo_step() {
+    let src = "a **a** a\n\n| a |\n| --- |\n| a |\n\n```\na\n```\n";
+    let mut doc = RichDoc::from_markdown(src, None);
+    // 换进去的文字又符合查询，只换一遍
+    assert_eq!(replace_all(&mut doc, &find("a"), "aa"), 6);
+    assert_eq!(doc.to_markdown(), "aa **aa** aa\n\n| aa |\n| --- |\n| aa |\n\n```\naa\n```\n");
+    doc.undo().unwrap();
+    assert_eq!(doc.to_markdown(), src);
+    assert!(doc.undo().is_none());
+    // 什么都没换时不记撤销
+    assert_eq!(replace_all(&mut doc, &find("zzz"), "a"), 0);
+    assert!(doc.undo().is_none());
 }

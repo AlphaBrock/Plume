@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    AnyElement, App, Context, Focusable, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, App, Context, Div, ElementId, Focusable, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Styled, Window, div, point, px,
 };
 use gpui_kit::base::text::editor_host::Caret;
@@ -14,13 +14,44 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::prelude::*;
 
-use crate::markdown::richtext::{LeafAddr, RichBlock, SearchHit, clamp_str_boundary};
+use crate::markdown::richtext::{LeafAddr, RichBlock, clamp_str_boundary, shift_offset};
+use crate::search::{Matcher, SearchOptions, apply_edits};
 use crate::ui::motion;
 use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::substates::{replace_all_code_ranges, replace_code_range, search_code_ranges};
 use crate::workspace::types::{EditorViewMode, OverlayKind, lucide_icon};
+
+/// 点开关时要翻转的那个选项
+type FlipOption = fn(&mut SearchOptions);
+
+/// 查找框右侧的三个选项开关：区分大小写、全词、正则。文档查找、代码块查找和工作区搜索共用
+pub(in crate::workspace) fn search_option_toggles<I: Into<ElementId>>(
+    ids: [I; 3],
+    opts: &SearchOptions,
+    cx: &mut Context<MarkdownWorkspace>,
+    flip: fn(&mut MarkdownWorkspace, FlipOption, &mut Window, &mut Context<MarkdownWorkspace>),
+) -> Div {
+    let (locale, pal) = (MarkdownWorkspace::locale(cx), theme::palette(cx));
+    let [case, word, regex] = ids.map(Into::into);
+    let toggles: [(_, _, _, _, FlipOption); 3] = [
+        (case, "icons/case-sensitive.svg", locale.text("search_match_case"), opts.case_sensitive, |o| o.case_sensitive = !o.case_sensitive),
+        (word, "icons/whole-word.svg", locale.text("find_whole_word"), opts.whole_word, |o| o.whole_word = !o.whole_word),
+        (regex, "icons/regex.svg", locale.text("search_use_regex"), opts.regex, |o| o.regex = !o.regex),
+    ];
+    h_flex().items_center().gap(px(1.)).children(toggles.map(|(id, icon, tip, on, change)| {
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .compact()
+            .icon(lucide_icon(icon))
+            .selected(on)
+            // 组件自带的选中底色在深色输入框里几乎看不出来
+            .when(on, |b| b.bg(pal.popover_active_bg))
+            .tooltip(tip)
+            .on_click(cx.listener(move |this, _, window, cx| flip(this, change, window, cx)))
+    }))
+}
 
 impl MarkdownWorkspace {
     pub(in crate::workspace) fn close_find_panel(
@@ -30,7 +61,7 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         let active_source_hit = if focus_editor && self.mode != EditorViewMode::Wysiwyg {
-            self.find.current_hit().map(|h| h.byte_range.start)
+            self.find.current_source_hit().map(|r| r.start)
         } else {
             None
         };
@@ -77,8 +108,9 @@ impl MarkdownWorkspace {
         if self.mode != EditorViewMode::Wysiwyg {
             let selected = self.source_editor.read(cx).selected_text().to_string();
             if !selected.is_empty() && !selected.contains('\n') && !selected.contains('\r') && selected.len() <= 120 {
+                let query = self.find.opts.query_for(&selected);
                 self.find_input.update(cx, |s, cx| {
-                    s.set_value(selected, window, cx);
+                    s.set_value(query, window, cx);
                 });
             }
         }
@@ -87,7 +119,7 @@ impl MarkdownWorkspace {
             s.select_all(window, cx);
         });
         self.refresh_search(cx);
-        if self.mode != EditorViewMode::Wysiwyg && !self.find.hits.is_empty() {
+        if self.mode != EditorViewMode::Wysiwyg && self.find.count() > 0 {
             self.jump_to_current_hit(window, cx);
         }
         cx.notify();
@@ -111,8 +143,14 @@ impl MarkdownWorkspace {
                     ed.close_search(cx);
                 }
             });
-            self.find
-                .set_hits(self.doc.search_with(&query, self.find.whole_word));
+            match Matcher::new(&query, &self.find.opts) {
+                Ok(Some(matcher)) => self.find.set_hits(self.doc.search_with(&matcher)),
+                Ok(None) => self.find.clear_hits(),
+                Err(_) => {
+                    self.find.clear_hits();
+                    self.find.regex_error = true;
+                }
+            }
         } else {
             // 查询词原样使用（不去首尾空白），才能搜带首尾空格的内容
             if query.is_empty() {
@@ -124,33 +162,23 @@ impl MarkdownWorkspace {
                 self.find.clear_hits();
                 return;
             }
-            let whole_word = self.find.whole_word;
-            let (ranges, active_ix) = self.source_editor.update(cx, |ed, cx| {
-                ed.set_search_whole_word(whole_word, cx);
-                ed.set_search_query(&query, true, cx);
-                let session = ed.search_session();
-                (
-                    session.matcher.matched_ranges(),
-                    session.matcher.current_match_index(),
-                )
+            // 命中由编辑器自己找（它要画高亮），规则和 `Matcher` 一致
+            let opts = self.find.opts.clone();
+            let (ranges, active_ix, invalid) = self.source_editor.update(cx, |ed, cx| {
+                ed.set_search_whole_word(opts.whole_word, cx);
+                ed.set_search_regex(opts.regex, cx);
+                ed.set_search_query(&query, !opts.case_sensitive, cx);
+                let matcher = &ed.search_session().matcher;
+                (matcher.matched_ranges(), matcher.current_match_index(), matcher.is_invalid())
             });
-            self.find.hits = ranges
-                .iter()
-                .cloned()
-                .map(|byte_range| SearchHit {
-                    block_index: 0,
-                    leaf_key: 0,
-                    addr: LeafAddr::Block(0),
-                    byte_range,
-                })
-                .collect();
-            self.find.set_current_clamped(active_ix);
+            self.find.set_source_hits(ranges, active_ix);
+            self.find.regex_error = invalid;
         }
     }
 
     pub(in crate::workspace) fn jump_to_current_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode != EditorViewMode::Wysiwyg {
-            if self.find.hits.is_empty() {
+            if self.find.count() == 0 {
                 return;
             }
             // 不调用 set_cursor_position（会抢走查找框焦点），通过原生搜索步进回环将当前匹配项平滑滚入视口
@@ -169,6 +197,8 @@ impl MarkdownWorkspace {
             Some(RichBlock::HtmlBlock { id, .. }) => Some(*id),
             _ => None,
         };
+        // 命中是按不露出符号的文字算的，先收起光标处露出的符号
+        self.doc.clear_reveal();
         let text = self.doc.leaf_rendered_text(hit.addr);
         let start = clamp_str_boundary(&text, hit.byte_range.start);
         let end = clamp_str_boundary(&text, hit.byte_range.end);
@@ -182,7 +212,7 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn step_search(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find.hits.is_empty() {
+        if self.find.count() == 0 {
             return;
         }
         if self.mode != EditorViewMode::Wysiwyg {
@@ -226,43 +256,92 @@ impl MarkdownWorkspace {
         self.clamp_cursor_after_doc_change();
     }
 
+    /// 在源码编辑器里一次改掉多处（按顺序、互不重叠），进编辑器自己的撤销栈，算一步撤销；
+    /// 光标跟着原来的位置走，滚动不动
+    pub(in crate::workspace) fn apply_source_edits(
+        &mut self,
+        edits: Vec<(Range<usize>, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.source_editor.update(cx, |ed, cx| {
+            let shifts: Vec<_> = edits.iter().map(|(r, new)| (r.clone(), new.len())).collect();
+            let cursor = shift_offset(ed.cursor(), &shifts);
+            let scroll_y = ed.scroll_y_f64();
+            ed.replace_ranges(edits, window, cx);
+            ed.set_selected_range(cursor..cursor, cx);
+            ed.set_scroll_y_f64(scroll_y, cx);
+        });
+    }
+
+    /// 当前查询的匹配器；查询为空或正则写错时没有
+    fn find_matcher(&self, cx: &App) -> Option<Matcher> {
+        Matcher::new(&self.find_input.read(cx).value(), &self.find.opts).ok().flatten()
+    }
+
+    /// 替换当前这一处，再跳到后面的下一处
+    pub(in crate::workspace) fn replace_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_search(cx);
+        let Some(matcher) = self.find_matcher(cx) else {
+            return;
+        };
+        let replacement = self.replace_input.read(cx).value().to_string();
+        if self.mode == EditorViewMode::Wysiwyg {
+            let Some(hit) = self.find.current_hit().cloned() else {
+                return;
+            };
+            self.sync_doc_cursor();
+            let tail = self.doc.find_text(hit.addr).len() - hit.byte_range.end;
+            let replaced = self.doc.replace_hits(std::slice::from_ref(&hit), &matcher, &replacement);
+            self.clamp_cursor_after_doc_change();
+            self.refresh_search(cx);
+            // 从换好的内容后面接着找，换进去的文字本身又符合查询时不会反复停在原地；这一处换不了时跳过它
+            let from = if replaced > 0 {
+                self.doc.find_text(hit.addr).len().saturating_sub(tail)
+            } else {
+                hit.byte_range.end
+            };
+            self.find.select_at_or_after(hit.addr, from);
+        } else {
+            let Some(range) = self.find.current_source_hit() else {
+                return;
+            };
+            let raw = self.source_editor.read(cx).text().to_string();
+            let new = matcher.expand(&raw, &range, &matcher.replacement(&replacement));
+            self.source_editor.update(cx, |ed, cx| {
+                // 编辑器替换当前匹配后会停在后面的下一处。内容已经展开好了，`$` 要原样写进去
+                let new = if self.find.opts.regex { new.replace('$', "$$") } else { new };
+                ed.replace_current_search_match(&new, window, cx);
+            });
+            self.refresh_search(cx);
+        }
+        if self.find.count() > 0 {
+            self.jump_to_current_hit(window, cx);
+        }
+        cx.notify();
+    }
+
     pub(in crate::workspace) fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
-        let query = self.find_input.read(cx).value().to_string();
+        let Some(matcher) = self.find_matcher(cx) else {
+            return;
+        };
         let replacement = self.replace_input.read(cx).value().to_string();
-        let whole_word = self.find.whole_word;
         let count = if self.mode == EditorViewMode::Wysiwyg {
-            let n = self.doc.replace_all_with(&query, &replacement, whole_word);
-            if n > 0 {
-                self.clamp_cursor_after_doc_change();
-                self.refresh_search(cx);
-            }
+            self.sync_doc_cursor();
+            let hits = self.doc.search_with(&matcher);
+            let n = self.doc.replace_hits(&hits, &matcher, &replacement);
+            self.clamp_cursor_after_doc_change();
             n
         } else {
-            let raw = self.source_editor.read(cx).text().to_string();
-            let ranges = {
-                let ed = self.source_editor.read(cx);
-                if ed.search_session().is_active() {
-                    ed.search_session().matcher.matched_ranges().as_ref().clone()
-                } else {
-                    search_source_ranges(&raw, &query, whole_word)
-                }
-            };
-            let n = ranges.len();
+            let edits = matcher.edits(&self.source_editor.read(cx).text().to_string(), &replacement);
+            let n = edits.len();
             if n > 0 {
-                let mut replaced = String::with_capacity(raw.len());
-                let mut last = 0usize;
-                for r in ranges {
-                    replaced.push_str(&raw[last..r.start]);
-                    replaced.push_str(&replacement);
-                    last = r.end;
-                }
-                replaced.push_str(&raw[last..]);
-                self.replace_active_markdown(replaced, window, cx);
-                self.refresh_search(cx);
+                self.apply_source_edits(edits, window, cx);
             }
             n
         };
+        self.refresh_search(cx);
         window.push_notification(
             Notification::success(locale.format("replaced_notice", "count", &count)),
             cx,
@@ -334,7 +413,7 @@ impl MarkdownWorkspace {
                 preferred_offset = Some(range.start);
                 let selected = &code[range];
                 if !selected.contains('\n') && !selected.contains('\r') && selected.len() <= 120 {
-                    let prefill = selected.to_string();
+                    let prefill = self.code_find.opts.query_for(selected);
                     did_prefill = true;
                     self.with_sync_suppressed(|this| {
                         this.code_find_input
@@ -450,18 +529,10 @@ impl MarkdownWorkspace {
             self.code_find.close();
             return;
         };
-        let query = self.code_find_input.read(cx).value().to_string();
-        match search_code_ranges(
-            code,
-            &query,
-            self.code_find.case_sensitive,
-            self.code_find.whole_word,
-            self.code_find.use_regex,
-        ) {
-            Ok(hits) => self.code_find.set_hits(hits),
-            Err(()) => {
-                self.code_find.hits.clear();
-                self.code_find.current = 0;
+        match Matcher::new(&self.code_find_input.read(cx).value(), &self.code_find.opts) {
+            Ok(matcher) => self.code_find.set_hits(matcher.map(|m| m.find(code)).unwrap_or_default()),
+            Err(_) => {
+                self.code_find.clear_hits();
                 self.code_find.regex_error = true;
             }
         }
@@ -519,6 +590,10 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
+    fn code_find_matcher(&self, cx: &App) -> Option<Matcher> {
+        Matcher::new(&self.code_find_input.read(cx).value(), &self.code_find.opts).ok().flatten()
+    }
+
     /// 替换当前代码块中的当前激活匹配（单步撤销），并自动跳至后续下一处匹配。
     pub(in crate::workspace) fn replace_current_in_code_block(
         &mut self,
@@ -541,19 +616,13 @@ impl MarkdownWorkspace {
             cx.notify();
             return;
         };
-        let query = self.code_find_input.read(cx).value().to_string();
-        let replacement = self.code_replace_input.read(cx).value().to_string();
-        let Some((updated, new_end)) = replace_code_range(
-            &code,
-            hit,
-            &query,
-            &replacement,
-            self.code_find.case_sensitive,
-            self.code_find.whole_word,
-            self.code_find.use_regex,
-        ) else {
+        let Some(matcher) = self.code_find_matcher(cx) else {
             return;
         };
+        let replacement = matcher.replacement(&self.code_replace_input.read(cx).value());
+        let new = matcher.expand(&code, &hit, &replacement);
+        let new_end = hit.start + new.len();
+        let updated = apply_edits(&code, &[(hit, new)]);
         self.sync_doc_cursor();
         if self.doc.update_code_block_by_id(block_id, updated) {
             self.clamp_cursor_after_doc_change();
@@ -583,21 +652,15 @@ impl MarkdownWorkspace {
             cx.notify();
             return;
         };
-        let query = self.code_find_input.read(cx).value().to_string();
-        let replacement = self.code_replace_input.read(cx).value().to_string();
-        let Some((updated, count)) = replace_all_code_ranges(
-            &code,
-            &query,
-            &replacement,
-            self.code_find.case_sensitive,
-            self.code_find.whole_word,
-            self.code_find.use_regex,
-        ) else {
+        let Some(matcher) = self.code_find_matcher(cx) else {
             return;
         };
+        let edits = matcher.edits(&code, &self.code_replace_input.read(cx).value());
+        let count = edits.len();
         if count == 0 {
             return;
         }
+        let updated = apply_edits(&code, &edits);
         self.sync_doc_cursor();
         if self.doc.update_code_block_by_id(block_id, updated) {
             self.clamp_cursor_after_doc_change();
@@ -623,11 +686,20 @@ impl MarkdownWorkspace {
             return None;
         }
         let locale = Self::locale(cx);
-        let has_hits = !self.find.hits.is_empty();
-        let count_text = if has_hits {
-            format!("{} / {}", self.find.current + 1, self.find.hits.len())
+        let has_hits = self.find.count() > 0;
+        let count_text = if self.find.regex_error {
+            locale.text("find_invalid").to_string()
+        } else if has_hits {
+            format!("{} / {}", self.find.current + 1, self.find.count())
         } else {
             "0 / 0".to_string()
+        };
+        let count_color = if self.find.regex_error {
+            pal.diff_removed
+        } else if has_hits {
+            pal.text
+        } else {
+            pal.text_dimmed
         };
         let replace = self.find.replace_tab;
 
@@ -674,91 +746,59 @@ impl MarkdownWorkspace {
             .pb(px(18.))
             .gap(px(12.))
             .child(
-                v_flex()
-                    .gap(px(6.))
-                    .when(replace, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.text_muted)
-                                .child(locale.text("find_tab_find")),
-                        )
-                    })
+                div()
+                    .w_full()
+                    .rounded(px(8.))
+                    .bg(pal.paper_bg)
+                    .border_1()
+                    .border_color(pal.border)
+                    .px(px(4.))
                     .child(
-                        div()
-                            .w_full()
-                            .rounded(px(8.))
-                            .bg(pal.paper_bg)
-                            .border_1()
-                            .border_color(pal.border)
-                            .px(px(4.))
-                            .child(
-                                text_field::input(&self.find_input)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .suffix(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .px(px(6.))
-                                                    .text_xs()
-                                                    .text_color(if has_hits {
-                                                        pal.text
-                                                    } else {
-                                                        pal.text_dimmed
-                                                    })
-                                                    .child(count_text),
-                                            )
-                                            .child(
-                                                Button::new("btn-find-whole-word")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .compact()
-                                                    .icon(lucide_icon("icons/whole-word.svg"))
-                                                    .selected(self.find.whole_word)
-                                                    .tooltip(locale.text("find_whole_word"))
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.find.whole_word = !this.find.whole_word;
-                                                        this.refresh_search(cx);
-                                                        if !this.find.hits.is_empty() {
-                                                            this.jump_to_current_hit(window, cx);
-                                                        }
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    ),
+                        text_field::input(&self.find_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .suffix(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .text_xs()
+                                            .text_color(count_color)
+                                            .child(count_text),
+                                    )
+                                    .child(search_option_toggles(
+                                        ["btn-find-case", "btn-find-whole-word", "btn-find-regex"],
+                                        &self.find.opts,
+                                        cx,
+                                        |this, change, window, cx| {
+                                            change(&mut this.find.opts);
+                                            this.refresh_search(cx);
+                                            if this.find.count() > 0 {
+                                                this.jump_to_current_hit(window, cx);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
                             ),
                     ),
             )
             .child(motion::reveal_vertical(
                 "find-replace-reveal",
                 replace,
-                v_flex()
-                    .gap(px(6.))
+                div()
+                    .w_full()
+                    .rounded(px(8.))
+                    .bg(pal.paper_bg)
+                    .border_1()
+                    .border_color(pal.border)
+                    .px(px(4.))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.text_muted)
-                            .child(locale.text("find_replace_with")),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .rounded(px(8.))
-                            .bg(pal.paper_bg)
-                            .border_1()
-                            .border_color(pal.border)
-                            .px(px(4.))
-                            .child(
-                                text_field::input(&self.replace_input)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .cleanable(true),
-                            ),
+                        text_field::input(&self.replace_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .cleanable(true),
                     ),
                 window,
                 cx,
@@ -771,6 +811,16 @@ impl MarkdownWorkspace {
                     .gap(px(8.))
                     .when(replace, |d| {
                         d.child(
+                            Button::new("btn-replace-one")
+                                .outline()
+                                .small()
+                                .label(locale.text("find_tab_replace"))
+                                .disabled(!has_hits)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.replace_current(window, cx);
+                                })),
+                        )
+                        .child(
                             Button::new("btn-replace-all")
                                 .outline()
                                 .small()
@@ -833,50 +883,4 @@ impl MarkdownWorkspace {
                 .into_any_element(),
         )
     }
-}
-
-/// 源码模式大小写不敏感查找：按字符折叠并保留原文精确 UTF-8 字节范围，兼容 `İ` / `ẞ` 等变长大小写字符。
-fn search_source_ranges(text: &str, query: &str, whole_word: bool) -> Vec<Range<usize>> {
-    let q = query.to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let mut folded = String::with_capacity(text.len());
-    let mut map: Vec<(usize, usize)> = Vec::new(); // (folded_byte_start, orig_byte_start)
-    for (orig_start, ch) in text.char_indices() {
-        let f_start = folded.len();
-        for lc in ch.to_lowercase() {
-            folded.push(lc);
-        }
-        map.push((f_start, orig_start));
-    }
-    map.push((folded.len(), text.len()));
-
-    let mut out = Vec::new();
-    let mut from = 0usize;
-    while let Some(rel) = folded[from..].find(&q) {
-        let f_start = from + rel;
-        let f_end = f_start + q.len();
-        if let (Ok(si), Ok(ei)) = (
-            map.binary_search_by_key(&f_start, |(fb, _)| *fb),
-            map.binary_search_by_key(&f_end, |(fb, _)| *fb),
-        ) {
-            let orig_start = map[si].1;
-            let orig_end = map[ei].1;
-            let word_ok = !whole_word || {
-                let is_word = |c: char| c.is_alphanumeric() || c == '_';
-                !text[..orig_start].chars().next_back().is_some_and(is_word)
-                    && !text[orig_end..].chars().next().is_some_and(is_word)
-            };
-            if orig_start < orig_end
-                && word_ok
-                && text.is_char_boundary(orig_start)
-                && text.is_char_boundary(orig_end)
-            {
-                out.push(orig_start..orig_end);
-            }
-        }
-        from = f_end;
-    }
-    out
 }

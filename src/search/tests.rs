@@ -20,36 +20,41 @@ fn empty_query_and_bad_regex() {
     assert!(Matcher::new("", &SearchOptions::default()).unwrap().is_none());
     assert!(Matcher::new("a(", &SearchOptions { regex: true, ..Default::default() }).is_err());
     // 普通模式下正则符号按字面匹配
-    assert_eq!(m("a(", false, false, false).find_in_line("x a( y"), vec![2..4]);
+    assert_eq!(m("a(", false, false, false).find("x a( y"), vec![2..4]);
 }
 
 #[test]
 fn case_sensitivity_including_unicode() {
-    assert_eq!(m("rust", false, false, false).find_in_line("Rust RUST rust").len(), 3);
-    assert_eq!(m("rust", true, false, false).find_in_line("Rust RUST rust"), vec![10..14]);
+    assert_eq!(m("rust", false, false, false).find("Rust RUST rust").len(), 3);
+    assert_eq!(m("rust", true, false, false).find("Rust RUST rust"), vec![10..14]);
     // 非 ASCII 大小写也按字符折叠，范围是原文的字节范围
-    assert_eq!(m("straße", false, false, false).find_in_line("STRASSE Straße"), vec![8..15]);
-    assert_eq!(m("émile", false, false, false).find_in_line("ÉMILE"), vec![0..6]);
+    assert_eq!(m("straße", false, false, false).find("STRASSE Straße"), vec![8..15]);
+    assert_eq!(m("émile", false, false, false).find("ÉMILE"), vec![0..6]);
 }
 
 #[test]
 fn whole_word_matches_find_panel_rules() {
     let mm = m("cat", false, true, false);
-    assert_eq!(mm.find_in_line("cat concat cat_x cats (cat)"), vec![0..3, 23..26]);
+    assert_eq!(mm.find("cat concat cat_x cats (cat)"), vec![0..3, 23..26]);
     // 前一处不是整词时不能吞掉紧挨着的整词命中
-    assert_eq!(m("aa", false, true, false).find_in_line("aaa aa"), vec![4..6]);
+    assert_eq!(m("aa", false, true, false).find("aaa aa"), vec![4..6]);
     // 汉字也算单词字符
-    assert!(m("猫", false, true, false).find_in_line("小猫").is_empty());
-    assert_eq!(m("猫", false, true, false).find_in_line("猫 狗"), vec![0..3]);
+    assert!(m("猫", false, true, false).find("小猫").is_empty());
+    assert_eq!(m("猫", false, true, false).find("猫 狗"), vec![0..3]);
 }
 
 #[test]
 fn regex_mode_and_empty_matches() {
     let mm = m(r"v\d+", false, false, true);
-    assert_eq!(mm.find_in_line("v1 and V22"), vec![0..2, 7..10]);
+    assert_eq!(mm.find("v1 and V22"), vec![0..2, 7..10]);
     // 空匹配不算命中，也不会死循环
-    assert!(m("x*", false, false, true).find_in_line("abc").is_empty());
-    assert_eq!(m("^#", false, false, true).find_in_line("# t"), vec![0..1]);
+    for empty in ["x*", "^", "$", r"\b", "", "(?:)", "a{0}"] {
+        if let Some(m) = Matcher::new(empty, &SearchOptions { regex: true, ..Default::default() }).unwrap() {
+            assert!(m.find("abc\n\ndef").is_empty(), "{empty}");
+        }
+    }
+    assert_eq!(m("a*", false, false, true).find("baab a"), vec![1..3, 5..6]);
+    assert_eq!(m("^#", false, false, true).find("# t"), vec![0..1]);
 }
 
 #[test]
@@ -213,4 +218,135 @@ fn hitting_the_line_limit_is_reported_even_in_the_last_file() {
     two.push(OpenDocText { path: PathBuf::from("next.md"), text: Some("x\n".into()) });
     let two = run(&two);
     assert_eq!((two.files.len(), two.truncated), (1, true));
+}
+
+#[test]
+#[allow(clippy::single_range_in_vec_init)]
+fn matches_run_over_the_whole_text_like_in_the_editor() {
+    let lines = |text: &str, query: &str| -> Vec<(usize, usize)> {
+        search_text(text, &m(query, false, false, true), 100).iter().map(|l| (l.line, l.count)).collect()
+    };
+    // 换行符写不写 `\r` 结果一样
+    for text in ["one\ntwo\n\nthree  \n", "one\r\ntwo\r\n\r\nthree  \r\n"] {
+        assert_eq!(lines(text, r"one\ntwo"), vec![(0, 1)]);
+        assert_eq!(lines(text, r"two\s+three"), vec![(1, 1)]);
+        assert_eq!(lines(text, "^t"), vec![(1, 1), (3, 1)]);
+        assert_eq!(lines(text, "o$"), vec![(1, 1)]);
+        assert_eq!(lines(text, "one.*"), vec![(0, 1)]);
+        assert_eq!(lines(text, "one.two"), vec![], "`.` 不跨行");
+        assert_eq!(lines(text, "(?s)one.two"), vec![(0, 1)]);
+        assert_eq!(lines(text, r"\n"), vec![(0, 1), (1, 1), (2, 1), (3, 1)]);
+        assert_eq!(lines(text, r"[ \t]+$"), vec![(3, 1)]);
+    }
+    // 跨行的命中只标到行尾，只命中换行符的没有可标的
+    let hit = search_text("say one\ntwo", &m(r"one\ntwo", false, false, true), 9).remove(0);
+    assert_eq!((hit.preview.as_str(), hit.ranges, hit.line_ranges), ("say one", vec![4..7], vec![4..7]));
+    let hit = search_text("say\n", &m(r"\n", false, false, true), 9).remove(0);
+    assert_eq!((hit.preview.as_str(), hit.ranges, hit.count, hit.char_col), ("say", vec![], 1, 3));
+}
+
+#[test]
+fn whole_word_applies_to_the_whole_pattern() {
+    // 每个分支都要整词，前一个分支不够长时换后一个
+    assert_eq!(m("foo|bar", false, true, true).find("foo foobar bar"), vec![0..3, 11..14]);
+    assert_eq!(m("cat|catalog", false, true, true).find("catalog"), vec![0..7]);
+    assert_eq!(m(r"\w+?", false, true, true).find("abc"), vec![0..3]);
+    // 头尾是标点的
+    assert_eq!(m(r"\(x\)", false, true, true).find("call (x) end"), vec![5..8]);
+    assert_eq!(m("c++", false, true, false).find("c++ xc++ c++"), vec![0..3, 9..12]);
+    // 以注释结尾的 (?x) 表达式不会把补上的右括号注释掉
+    assert_eq!(m("(?x)ab # c", false, true, true).find("ab abc"), vec![0..2]);
+    assert!(m("中文", false, true, true).find("中文字").is_empty());
+    assert_eq!(m("中文", false, true, true).find("（中文）"), vec![3..9]);
+    // 括号不成对的表达式不会因为外面套了一层括号反而成立
+    let opts = SearchOptions { regex: true, whole_word: true, ..Default::default() };
+    assert!(Matcher::new("a)(b", &opts).is_err());
+}
+
+#[test]
+fn offsets_stay_on_character_boundaries() {
+    // `İ` 转小写会变长，`ẞ` 会变短
+    assert_eq!(m("foo", false, false, false).find("İ foo ẞ foo"), vec![3..6, 11..14]);
+    assert_eq!(m("i", false, false, false).find("İi"), vec![2..3]);
+    assert_eq!(m("ß", false, false, false).find("ẞß"), vec![0..3, 3..5]);
+    // 纯 ASCII 的查询不命中长得像的符号（开尔文符号、长 s）
+    assert_eq!(m("k", false, false, false).find("\u{212a}k"), vec![3..4]);
+    assert_eq!(m(".", false, false, true).find("中😀e\u{301}"), vec![0..3, 3..7, 7..8, 8..10]);
+    assert_eq!(replace_in_text("a😀b😀", &m("😀", false, false, false), "中").0, "a中b中");
+}
+
+#[test]
+fn regex_replacement_syntax() {
+    let run = |query: &str, text: &str, with: &str| replace_in_text(text, &m(query, false, false, true), with).0;
+    assert_eq!(run(r"v(\d)", "v1", "$1_x"), "1_x", "组号后面能紧跟字母和下划线");
+    assert_eq!(run(r"v(\d)", "v1", "${1}0 $12 $0"), "10 12 v1");
+    assert_eq!(run(r"(?P<y>\d{4})-(?P<m>\d\d)", "2026-12", "$m/${y} $m_"), "12/2026 12_");
+    assert_eq!(run("a", "a", "$$1 $$ $"), "$1 $ $");
+    // 没有这个组：原样留着；有但没参与匹配：空
+    assert_eq!(run("price", "price", "$100 ${x} $name ${"), "$100 ${x} $name ${");
+    assert_eq!(run("(a)|(b)", "ab", "[$1$2]"), "[a][b]");
+    assert_eq!(run(",", "a,b", r"\n\t\\n\d"), "a\n\t\\n\\db");
+    // 普通模式全部原样
+    assert_eq!(replace_in_text("a", &m("a", false, false, false), r"$1\n$$").0, r"$1\n$$");
+    // 捕获组取决于前后文的
+    assert_eq!(run(r"\B(bar)", "foobar bar", "_$1"), "foo_bar bar");
+    // 换进去的文字又符合查询时不会再换一遍
+    assert_eq!(run("a", "aa", "aa"), "aaaa");
+}
+
+#[test]
+fn replacing_line_breaks_keeps_the_files_line_ending() {
+    let run = |text: &str, query: &str, with: &str| replace_in_text(text, &m(query, false, false, true), with);
+    assert_eq!(run("a,b\r\nc,d\r\n", ",", r"\n"), ("a\r\nb\r\nc\r\nd\r\n".into(), 2));
+    assert_eq!(run("a,b\n", ",", r"\n").0, "a\nb\n");
+    // 删掉换行时 `\r` 一起删；`$` 前面的内容换掉时换行原样
+    assert_eq!(run("a\r\nb\nc\r\n", r"\n", " "), ("a b c ".into(), 3));
+    assert_eq!(run("a  \r\nb \nc\r\n", " +$", ""), ("a\r\nb\nc\r\n".into(), 2));
+    assert_eq!(run("x\r\na\r\nb\r\ny", r"(a)\n(b)", "$2\\n$1").0, "x\r\nb\r\na\r\ny");
+}
+
+#[test]
+fn selected_text_is_escaped_for_regex_mode() {
+    let literal = SearchOptions::default();
+    let regex = SearchOptions { regex: true, ..Default::default() };
+    assert_eq!(literal.query_for("a(b"), "a(b");
+    let query = regex.query_for("a(b");
+    assert_eq!(Matcher::new(&query, &regex).unwrap().unwrap().find("x a(b"), vec![2..5]);
+}
+
+/// 源码模式的命中由编辑器组件找，其余地方用 `Matcher`：同一个查询必须找到同样的范围
+#[test]
+fn matches_the_source_editor() {
+    use gpui_kit::component::input::Rope;
+
+    let texts = [
+        "",
+        "foo Foo FOO foobar_foo\nbar\n\nfoo|bar  \n\tend",
+        "中文 中文字，猫。小猫 naïve Émile émile\n「引号」😀😀 e\u{301}",
+        "İstanbul i ẞ ß K k ſ s",
+        "a.b (x) c++ C++ $1 \\n a\\b\n# 标题\n- item\n",
+        "aaa aa a\naaaa\n\n\n",
+        "one\rtwo\r\nthree\n",
+    ];
+    let queries = [
+        "foo", "foo|bar", "^foo", "foo$", "^", "$", "a*", "a+", r"\b", r"\bfoo\b", ".", ".*", ".+$", r"\n", r"\n\n+", r"\s+",
+        r"\s*$", r"\W+", "[^a]+", "中文", "猫", "émile", "É", "i", "İ", "ß", "k", "s", "😀", "(x)", r"\(x\)", "c++", "a.b", "$1",
+        "aa", "a a", "(?x)a # c", "a)(b", "(", "[", "a{2}", "(?i)foo", "(?-m)^foo", "(?s)foo.bar", r"\p{Han}+", "|a", "\\", " ",
+    ];
+    for text in texts {
+        for query in queries {
+            for bits in 0..8 {
+                let opts = SearchOptions { case_sensitive: bits & 1 > 0, whole_word: bits & 2 > 0, regex: bits & 4 > 0 };
+                let mut editor = gpui_kit::base::input::SearchMatcher::new();
+                editor.set_regex(opts.regex);
+                editor.set_whole_word(opts.whole_word);
+                editor.update(&Rope::from(text));
+                editor.update_query(query, !opts.case_sensitive);
+                let ours = Matcher::new(query, &opts);
+                assert_eq!(ours.is_err(), editor.is_invalid(), "{query:?} {opts:?}");
+                let ours = ours.ok().flatten().map(|m| m.find(text)).unwrap_or_default();
+                assert_eq!(ours, *editor.matched_ranges(), "{query:?} in {text:?} {opts:?}");
+            }
+        }
+    }
 }

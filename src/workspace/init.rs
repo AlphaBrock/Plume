@@ -258,7 +258,7 @@ impl MarkdownWorkspace {
         let replace_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(locale.text("replace_placeholder")));
         let code_find_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder(locale.text("code_find_placeholder")));
+            .new(|cx| InputState::new(window, cx).placeholder(locale.text("find_placeholder")));
         let code_replace_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(locale.text("replace_placeholder")));
         let global_search_input = cx.new(|cx| {
@@ -723,6 +723,16 @@ impl MarkdownWorkspace {
                     this.step_search(!*shift, window, cx);
                 }
                 _ => {}
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &replace_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.replace_current(window, cx);
+                }
             },
         ));
 

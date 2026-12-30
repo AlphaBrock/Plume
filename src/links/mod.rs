@@ -484,8 +484,8 @@ fn group_by_line(text: &str, hits: &[Range<usize>]) -> Vec<LineMatch> {
         }
         let (count, byte_col) = (ranges.len(), ranges[0].start);
         let char_col = content[..byte_col].chars().count();
-        let (preview, ranges) = search::make_preview(content, &ranges);
-        out.push(LineMatch { line, char_col, byte_col, count, preview, ranges });
+        let (preview, preview_ranges) = search::make_preview(content, &ranges);
+        out.push(LineMatch { line, char_col, byte_col, count, preview, ranges: preview_ranges, line_ranges: ranges });
     }
     out
 }

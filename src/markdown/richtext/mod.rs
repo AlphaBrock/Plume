@@ -100,6 +100,7 @@ impl InlineFormat {
 mod block;
 mod block_ops;
 mod codec;
+mod find_replace;
 mod footnote_ops;
 mod history;
 mod leaf_edit;
@@ -120,7 +121,7 @@ mod tests;
 pub use block::{LeafAddr, RichBlock};
 pub use block_ops::WhiteboardUploadFinish;
 pub use link_edit::{LinkChange, LinkDraft};
-pub use rich_text::RichText;
+pub use rich_text::{RichText, shift_offset};
 pub use source_sync::SourceSyncTarget;
 pub use table_data::{grid_from_markdown, grid_from_sheet_text, grid_from_tsv, single_cell_text};
 pub use text_util::{

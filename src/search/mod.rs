@@ -2,17 +2,21 @@
 //!
 //! 不依赖 GPUI：界面（侧栏「搜索」页）和以后的 AI 工具（`search`）共用这一套。
 //! 搜索的是磁盘上的 Markdown 原文（已打开且有未保存修改的文档由调用方传入内存里的内容），
-//! 匹配不跨行。替换只改动命中的字节，其余内容（BOM、CRLF、混用的换行符）原样写回。
+//! 换行符先统一成 `\n` 再匹配，和编辑器里查找的结果一致。替换只改动命中的字节，
+//! 其余内容（BOM、CRLF、混用的换行符）原样写回。
 
 use std::fs;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use regex::{Regex, RegexBuilder};
-
 use crate::storage::{fileio, history};
 use crate::storage::sidebar::{is_ignored_entry_name, is_markdown_file, same_path};
+
+mod matcher;
+
+pub use matcher::{Matcher, Piece, Replacement, SearchOptions, apply_edits};
+use matcher::to_lf;
 
 /// 单个文件超过这个大小就不搜（几十 MB 的日志改成 .md 之类）
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -27,105 +31,7 @@ const PREVIEW_LEAD_CHARS: usize = 40;
 
 const BOM: &str = "\u{feff}";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SearchOptions {
-    pub case_sensitive: bool,
-    /// 只匹配整个单词：命中前后紧挨着的字符都不是字母、数字或下划线（和查找面板一致）
-    pub whole_word: bool,
-    /// 按正则表达式匹配
-    pub regex: bool,
-}
-
-/// 编译好的查询
-#[derive(Clone, Debug)]
-pub struct Matcher {
-    re: Regex,
-    whole_word: bool,
-    regex: bool,
-}
-
-impl Matcher {
-    /// 查询为空返回 `Ok(None)`；正则写错返回错误说明。
-    pub fn new(query: &str, opts: &SearchOptions) -> Result<Option<Self>, String> {
-        if query.is_empty() {
-            return Ok(None);
-        }
-        let pattern = if opts.regex {
-            query.to_string()
-        } else {
-            regex::escape(query)
-        };
-        let re = RegexBuilder::new(&pattern)
-            .case_insensitive(!opts.case_sensitive)
-            .size_limit(8 * 1024 * 1024)
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Some(Self {
-            re,
-            whole_word: opts.whole_word,
-            regex: opts.regex,
-        }))
-    }
-
-    /// 一行里所有命中（不含换行符）的字节范围，互不重叠。空匹配（如 `^`、`a*`）跳过。
-    pub fn find_in_line(&self, line: &str) -> Vec<Range<usize>> {
-        let mut out = Vec::new();
-        let mut at = 0;
-        while at <= line.len() {
-            let Some(m) = self.re.find_at(line, at) else {
-                break;
-            };
-            let r = m.range();
-            if r.is_empty() {
-                at = next_char_boundary(line, r.end);
-                continue;
-            }
-            if self.whole_word && !has_word_boundaries(line, &r) {
-                // 这一处不是整词：从它的下一个字符接着找，免得吞掉后面紧挨着的整词命中
-                at = next_char_boundary(line, r.start);
-                continue;
-            }
-            at = r.end;
-            out.push(r);
-        }
-        out
-    }
-
-    /// 把一处命中替换成什么：正则模式下展开 `$1`、`${name}`，普通模式原样
-    fn expand(&self, line: &str, range: &Range<usize>, replacement: &str) -> String {
-        if !self.regex {
-            return replacement.to_string();
-        }
-        match self.re.captures_at(line, range.start) {
-            Some(caps) if caps.get(0).is_some_and(|m| m.range() == *range) => {
-                let mut dst = String::new();
-                caps.expand(replacement, &mut dst);
-                dst
-            }
-            _ => replacement.to_string(),
-        }
-    }
-}
-
-fn next_char_boundary(s: &str, i: usize) -> usize {
-    let mut j = i + 1;
-    while j < s.len() && !s.is_char_boundary(j) {
-        j += 1;
-    }
-    j
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-fn has_word_boundaries(text: &str, r: &Range<usize>) -> bool {
-    let before = text[..r.start].chars().next_back();
-    let after = text[r.end..].chars().next();
-    !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
-}
-
-/// 一行命中
+/// 从某一行开始的命中
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineMatch {
     /// 行号，从 0 开始（按 `\n` 分行）
@@ -136,8 +42,10 @@ pub struct LineMatch {
     pub char_col: usize,
     /// 预览文字（太长时截掉首尾，制表符换成空格）
     pub preview: String,
-    /// 命中在 `preview` 里的字节范围
+    /// 命中在 `preview` 里的字节范围；跨行的命中只标到行尾，只命中换行符的没有可标的
     pub ranges: Vec<Range<usize>>,
+    /// 同样这些命中在整行里的字节范围
+    pub line_ranges: Vec<Range<usize>>,
     /// 这一行的命中数
     pub count: usize,
 }
@@ -172,30 +80,34 @@ impl SearchResults {
     }
 }
 
-/// 按行查找一段文本，最多收集 `limit` 行。
+/// 查找一段文本，把命中按所在行（跨行的算在开始那一行）归到一起，最多收集 `limit` 行。
 pub fn search_text(text: &str, matcher: &Matcher, limit: usize) -> Vec<LineMatch> {
-    let text = text.strip_prefix(BOM).unwrap_or(text);
+    let text = to_lf(text.strip_prefix(BOM).unwrap_or(text));
     let mut out = Vec::new();
-    for (line_no, raw) in text.split('\n').enumerate() {
-        if out.len() >= limit {
-            break;
+    let mut hits = matcher.find_iter(&text).peekable();
+    let (mut line, mut line_start) = (0, 0);
+    while out.len() < limit
+        && let Some(first) = hits.next()
+    {
+        line += text[line_start..first.start].matches('\n').count();
+        line_start = text[line_start..first.start].rfind('\n').map_or(line_start, |i| line_start + i + 1);
+        let line_end = text[first.start..].find('\n').map_or(text.len(), |i| first.start + i);
+        let content = &text[line_start..line_end];
+        let in_line = |r: Range<usize>| r.start - line_start..r.end.min(line_end) - line_start;
+        let byte_col = first.start - line_start;
+        // 一行可能有几百万处命中（几 MB 的内嵌图片里找一个字符），只留预览里放得下的那些
+        let keep_until = byte_col + PREVIEW_CHARS * 4;
+        let mut ranges = vec![in_line(first)];
+        let mut count = 1;
+        while let Some(next) = hits.next_if(|r| r.start <= line_end) {
+            count += 1;
+            if next.start - line_start <= keep_until {
+                ranges.push(in_line(next));
+            }
         }
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let ranges = matcher.find_in_line(line);
-        if ranges.is_empty() {
-            continue;
-        }
-        let byte_col = ranges[0].start;
-        let char_col = line[..byte_col].chars().count();
-        let (preview, preview_ranges) = make_preview(line, &ranges);
-        out.push(LineMatch {
-            line: line_no,
-            byte_col,
-            char_col,
-            preview,
-            ranges: preview_ranges,
-            count: ranges.len(),
-        });
+        let char_col = content[..byte_col].chars().count();
+        let (preview, preview_ranges) = make_preview(content, &ranges);
+        out.push(LineMatch { line, byte_col, char_col, preview, ranges: preview_ranges, line_ranges: ranges, count });
     }
     out
 }
@@ -231,7 +143,7 @@ pub(crate) fn make_preview(line: &str, ranges: &[Range<usize>]) -> (String, Vec<
     }
     let mapped = ranges
         .iter()
-        .filter(|r| r.start >= lead_start && r.end <= end)
+        .filter(|r| !r.is_empty() && r.start >= lead_start && r.end <= end)
         .map(|r| (r.start - lead_start + offset)..(r.end - lead_start + offset))
         .collect();
     (preview, mapped)
@@ -346,36 +258,36 @@ pub(crate) fn read_text(path: &Path) -> Option<String> {
     fileio::decode_text(fs::read(path).ok()?).ok().map(|(text, _)| text)
 }
 
-/// 替换一段文本里所有命中（按行，不跨行），返回新文本和替换次数。没命中的字节原样保留。
+/// 替换一段文本里所有命中，返回新文本和替换次数。没命中的字节原样保留；
+/// 换进去的换行（`\n` 或捕获组里带的）用原文里占多数的换行符。
 pub fn replace_in_text(text: &str, matcher: &Matcher, replacement: &str) -> (String, usize) {
-    let mut out = String::with_capacity(text.len());
-    let mut count = 0;
-    let mut first = true;
-    for raw in text.split('\n') {
-        if !first {
-            out.push('\n');
-        }
-        first = false;
-        let (line, cr) = match raw.strip_suffix('\r') {
-            Some(l) => (l, "\r"),
-            None => (raw, ""),
+    let lf = to_lf(text);
+    let mut edits = matcher.edits(&lf, replacement);
+    let count = edits.len();
+    if count > 0 && lf.len() != text.len() {
+        let crlf_count = text.len() - lf.len();
+        let crlf = crlf_count * 2 >= text.matches('\n').count();
+        // 统一换行符时去掉了 CRLF 里的 `\r`，把范围换回原文的位置。命中和 CRLF 都是从前往后的，一起往前走
+        let mut dropped = lf.match_indices('\n').zip(text.match_indices('\n')).filter_map(|((at, _), (orig, _))| {
+            text[..orig].ends_with('\r').then_some(at)
+        });
+        let mut next = dropped.next();
+        let mut passed = 0;
+        let mut to_orig = |at: usize| {
+            while next.is_some_and(|n| n < at) {
+                passed += 1;
+                next = dropped.next();
+            }
+            at + passed
         };
-        let ranges = matcher.find_in_line(line);
-        if ranges.is_empty() {
-            out.push_str(raw);
-            continue;
+        for (range, new) in &mut edits {
+            *range = to_orig(range.start)..to_orig(range.end);
+            if crlf && new.contains('\n') {
+                *new = new.replace('\n', "\r\n");
+            }
         }
-        let mut last = 0;
-        for r in &ranges {
-            out.push_str(&line[last..r.start]);
-            out.push_str(&matcher.expand(line, r, replacement));
-            last = r.end;
-        }
-        out.push_str(&line[last..]);
-        out.push_str(cr);
-        count += ranges.len();
     }
-    (out, count)
+    (apply_edits(text, &edits), count)
 }
 
 /// 替换磁盘上一个文件里的所有命中并原子写回；编码、BOM 和每一处换行符都保持原样。返回替换次数（0 时不写盘）。

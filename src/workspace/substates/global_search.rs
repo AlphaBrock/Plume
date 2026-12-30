@@ -218,6 +218,7 @@ mod tests {
                             char_col: 0,
                             preview: "x".into(),
                             ranges: std::iter::once(0..1).collect(),
+                            line_ranges: std::iter::once(0..1).collect(),
                             count: 1,
                         })
                         .collect(),

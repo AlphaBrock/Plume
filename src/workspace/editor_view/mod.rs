@@ -940,17 +940,21 @@ impl MarkdownWorkspace {
                 decorations.entry(*key).or_default().extend(ranges.iter().map(|r| (r.clone(), insert_color)));
             }
         }
-        let find_hits: &[_] = if presenting { &[] } else { &self.find.hits };
-        for (hit_idx, hit) in find_hits.iter().enumerate() {
-            let color = if hit_idx == self.find.current {
-                pal.active_match_bg
-            } else {
-                pal.match_bg
-            };
-            decorations
-                .entry(hit.leaf_key)
-                .or_default()
-                .push((hit.byte_range.clone(), color));
+        // 只管画出来的块：大文档里宽泛的查询可能有几十万处命中
+        if let Some(shown) = shown_blocks.clone().filter(|_| !presenting) {
+            let hits = &self.find.hits;
+            let first = hits.partition_point(|h| h.block_index < shown.start);
+            let last = hits.partition_point(|h| h.block_index < shown.end);
+            let mut hit_idx = first;
+            for leaf in hits[first..last].chunk_by(|a, b| a.addr == b.addr) {
+                let ranges = leaf.iter().map(|h| h.byte_range.clone()).collect();
+                let marks = decorations.entry(leaf[0].leaf_key).or_default();
+                for range in self.doc.shown_hit_ranges(leaf[0].addr, ranges) {
+                    let color = if hit_idx == self.find.current { pal.active_match_bg } else { pal.match_bg };
+                    marks.push((range, color));
+                    hit_idx += 1;
+                }
+            }
         }
         if !presenting
             && let Some(block_id) = self.code_find.block_id

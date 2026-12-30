@@ -1,4 +1,4 @@
-//! 表格行列/尺寸/对齐编辑，以及大纲、统计、搜索替换、`editor_host` 节点与有序列表编号查询。
+//! 表格行列/尺寸/对齐编辑，以及大纲、统计、`editor_host` 节点与有序列表编号查询。
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -7,16 +7,10 @@ use gpui_kit::base::text::editor_host::BlockNode;
 
 use crate::markdown::blocks::Ctn;
 use crate::markdown::{DocStats, OutlineItem, TableAlign};
-use crate::markdown::richtext::block::{LeafAddr, RichBlock};
+use crate::markdown::richtext::block::RichBlock;
 use crate::markdown::richtext::rich_text::RichText;
-use crate::markdown::richtext::{RichDoc, SearchHit};
+use crate::markdown::richtext::RichDoc;
 use crate::markdown::richtext::text_util::{block_stats, parallel_map};
-
-/// 仅当文本中每个字符转为小写后的 UTF-8 字节总长均与原字符一致时，小写串字节偏移才严格等于原串字节偏移。
-fn lowercase_preserves_byte_offsets(text: &str) -> bool {
-    text.chars()
-        .all(|c| c.is_ascii() || c.to_lowercase().map(char::len_utf8).sum::<usize>() == c.len_utf8())
-}
 
 impl RichDoc {
     /// 在表格末尾加一行（最后一行按回车时用）。
@@ -349,103 +343,6 @@ impl RichDoc {
         }
     }
 
-    /// 大小写不敏感查找。查询词原样使用（不去首尾空白），这样才能搜带首尾空格的内容。
-    #[cfg(test)]
-    pub fn search(&self, query: &str) -> Vec<SearchHit> {
-        self.search_with(query, false)
-    }
-
-    /// 同 [`Self::search`]；`whole_word` 为真时只保留整词命中（前后紧挨着的字符都不是字母、数字或下划线，
-    /// 和源码编辑器 `SearchMatcher::set_whole_word` 的规则一致）。
-    pub fn search_with(&self, query: &str, whole_word: bool) -> Vec<SearchHit> {
-        let q = query.to_lowercase();
-        if q.is_empty() {
-            return Vec::new();
-        }
-        let mut hits = Vec::new();
-        for (leaf_key, addr) in self.ordered_leaves() {
-            let block_index = addr.block_index();
-            let text = self.leaf_rendered_text(addr);
-            let lower = text.to_lowercase();
-            // 逐字符确认大小写转换不改变任何单字符 UTF-8 字节长，避免增短抵消（如 `İ` + `ẞ`）导致总长相等但内部偏移错位 panic
-            if lowercase_preserves_byte_offsets(&text) {
-                let mut from = 0usize;
-                while let Some(rel) = lower[from..].find(&q) {
-                    let start = from + rel;
-                    let end = start + q.len();
-                    if whole_word && !is_whole_word_at(&text, start, end) {
-                        // 从下一个字符接着找，不吞掉后面紧挨着的整词命中
-                        from = start + lower[start..].chars().next().map_or(1, char::len_utf8);
-                        continue;
-                    }
-                    if text.is_char_boundary(start) && text.is_char_boundary(end) {
-                        hits.push(SearchHit {
-                            block_index,
-                            leaf_key,
-                            addr,
-                            byte_range: start..end,
-                        });
-                    }
-                    from = end;
-                }
-            } else if !whole_word && lower.contains(&q) {
-                hits.push(SearchHit {
-                    block_index,
-                    leaf_key,
-                    addr,
-                    byte_range: 0..text.len(),
-                });
-            }
-        }
-        hits
-    }
-
-    /// 替换查找栏高亮的那些匹配（看得见的文字，规则和 [`Self::search`] 一样），
-    /// 不碰链接地址、图片路径和 Markdown 语法；替换后的文字沿用被替换文字的样式。整次替换算一步撤销。
-    #[cfg(test)]
-    pub fn replace_all(&mut self, query: &str, replacement: &str) -> usize {
-        self.replace_all_with(query, replacement, false)
-    }
-
-    /// 同 [`Self::replace_all`]，`whole_word` 的含义见 [`Self::search_with`]。
-    pub fn replace_all_with(&mut self, query: &str, replacement: &str, whole_word: bool) -> usize {
-        // 先收起光标处露出的符号，免得把露出的链接地址、语法符号也当成文字替换
-        self.clear_reveal();
-        let hits: Vec<SearchHit> = self
-            .search_with(query, whole_word)
-            .into_iter()
-            .filter(|hit| {
-                // 大小写转换会改变字节长度的文字无法精确定位，search 给的是整段范围，不替换
-                let text = self.leaf_rendered_text(hit.addr);
-                lowercase_preserves_byte_offsets(&text)
-                    && text.is_char_boundary(hit.byte_range.start)
-                    && text.is_char_boundary(hit.byte_range.end)
-            })
-            .collect();
-        if hits.is_empty() {
-            return 0;
-        }
-        self.push_undo();
-        // 同一段里从后往前替换，前面匹配的位置不受影响
-        for hit in hits.iter().rev() {
-            let range = hit.byte_range.clone();
-            if let LeafAddr::Block(idx) = hit.addr
-                && let Some(RichBlock::CodeBlock { code: raw, .. } | RichBlock::Frontmatter { yaml: raw, .. } | RichBlock::MathBlock { tex: raw, .. } | RichBlock::HtmlBlock { html: raw, .. } | RichBlock::Definition { text: raw, .. }) =
-                self.blocks.get_mut(idx)
-            {
-                raw.replace_range(range, replacement);
-                continue;
-            }
-            if let Some(rt) = self.leaf_rich_text_mut(hit.addr) {
-                rt.replace_keep_style(range, replacement);
-            }
-        }
-        self.dirty = true;
-        self.bump_revision();
-        self.refresh_defs();
-        hits.len()
-    }
-
     /// 供 `editor_host` 渲染用的 `Vec<(block_index, BlockNode)>`（不含 Mermaid 特殊块）。
     /// 只给要画的块（`render[i]` 为真）建编辑器节点。
     #[cfg(test)]
@@ -526,12 +423,4 @@ pub(super) fn move_span<T>(v: &mut Vec<T>, from: Range<usize>, to: usize) -> usi
     let at = if to > from.start { to - n } else { to };
     v.splice(at..at, moved);
     at
-}
-
-/// `start..end` 前后紧挨着的字符都不是单词字符（字母、数字、下划线）
-fn is_whole_word_at(text: &str, start: usize, end: usize) -> bool {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let before = text.get(..start).and_then(|s| s.chars().next_back());
-    let after = text.get(end..).and_then(|s| s.chars().next());
-    !before.is_some_and(is_word) && !after.is_some_and(is_word)
 }

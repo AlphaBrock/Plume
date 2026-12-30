@@ -156,7 +156,7 @@ impl Elem {
     }
 
     /// 能在中间断开、两边各补符号。没有显示文本的双链断开就成了两个找不到的文件名，不能断
-    fn splittable(&self) -> bool {
+    pub fn splittable(&self) -> bool {
         self.kind.splittable() && !(self.is_wiki() && self.inner.start == self.src.start + 2)
     }
 }
@@ -605,6 +605,23 @@ impl InlineView {
             }
         }
         best.unwrap_or(if right { self.src_len } else { 0 })
+    }
+
+    /// 显示范围里的字在原文中的范围，不含外侧的符号。`to_src` 在段首段尾会落到符号外面，这里不会
+    pub fn src_covering(&self, d: Range<usize>) -> Range<usize> {
+        let first = self.segs.iter().find(|s| s.disp.start <= d.start && d.start < s.disp.end);
+        let last = self.segs.iter().rev().find(|s| s.disp.start < d.end && d.end <= s.disp.end);
+        let start = match first {
+            Some(s) if s.exact => s.src.start + (d.start - s.disp.start),
+            Some(s) => s.src.start,
+            None => self.to_src(d.start, true),
+        };
+        let end = match last {
+            Some(s) if s.exact => s.src.start + (d.end - s.disp.start),
+            Some(s) => s.src.end,
+            None => self.to_src(d.end, false),
+        };
+        start..end.max(start)
     }
 
     /// 源码偏移 → 显示偏移。被隐藏的源码落到相邻显示位置。

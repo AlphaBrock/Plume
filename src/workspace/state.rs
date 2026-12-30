@@ -56,7 +56,7 @@ impl MarkdownWorkspace {
             (&self.image_alt_input, "image_alt_placeholder"),
             (&self.find_input, "find_placeholder"),
             (&self.replace_input, "replace_placeholder"),
-            (&self.code_find_input, "code_find_placeholder"),
+            (&self.code_find_input, "find_placeholder"),
             (&self.code_replace_input, "replace_placeholder"),
             (&self.global_search_input, "global_search_placeholder"),
             (&self.outline_filter_input, "outline_filter_placeholder"),

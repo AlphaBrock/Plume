@@ -260,7 +260,9 @@ fn replace_all_never_touches_revealed_syntax() {
     let leaf = LeafAddr::Block(0);
     doc.sync_reveal(Some(leaf), 2, None, 2);
     assert!(doc.leaf_rendered_text(leaf).contains("https://a.com"));
-    assert_eq!(doc.replace_all("a.com", "b.org"), 1);
+    let matcher = crate::search::Matcher::new("a.com", &Default::default()).unwrap().unwrap();
+    let hits = doc.search_with(&matcher);
+    assert_eq!(doc.replace_hits(&hits, &matcher, "b.org"), 1);
     assert_eq!(doc.to_markdown(), "[链接](https://a.com) b.org\n");
 }
 
