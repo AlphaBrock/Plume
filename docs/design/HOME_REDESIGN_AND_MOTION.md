@@ -30,13 +30,13 @@
 | 5 | 全局搜索（Ctrl+Shift+F）在主页按了没反应，但它的界面代码已经考虑了主页。 | 快捷键条件 `!self.show_home`，`src/workspace/editing/keymap.rs:479`；`chrome/global_search_view.rs:94` |
 | 6 | 在子文件夹里点“新建文档”，首次保存时对话框默认停在工作区根目录，不是正在看的文件夹。 | `asset_base_dir` 退回到 `folder_root`，`src/workspace/state.rs:254-260` |
 
-![图 1 现状：宫格](images/home-redesign/current-grid.png)
+![图 1 现状：宫格](../../assets/screenshots/home-redesign/current-grid.png)
 *图 1：1184×752 逻辑像素。首屏完整可见的文档只有 3 篇。*
 
-![图 2 现状：最近打开](images/home-redesign/current-recent.png)
+![图 2 现状：最近打开](../../assets/screenshots/home-redesign/current-recent.png)
 *图 2：最近打开跨工作区，但宫格卡片上看不出文档在哪。*
 
-![图 3 现状：搜索无结果](images/home-redesign/current-search-no-match.png)
+![图 3 现状：搜索无结果](../../assets/screenshots/home-redesign/current-search-no-match.png)
 *图 3：在根目录搜“2025”。*
 
 ### 1.2 布局
@@ -51,10 +51,10 @@
 | 12 | 窄窗口的列表里，标题只剩约 7 个字，“位置”列却在每行重复同一个文件夹名。 | 三个固定列宽 130/110/72，`doc_views.rs:569-573`；图 4 |
 | 13 | 摘要里会出现表格源码（`\| 项目 \| 状态 \|`），任务项丢了勾选状态。 | 图 1 |
 
-![图 4 现状：窄窗口列表](images/home-redesign/current-list-narrow.png)
+![图 4 现状：窄窗口列表](../../assets/screenshots/home-redesign/current-list-narrow.png)
 *图 4：窄窗口列表。*
 
-![图 5 现状：最小窗口](images/home-redesign/current-min-window.png)
+![图 5 现状：最小窗口](../../assets/screenshots/home-redesign/current-min-window.png)
 *图 5：最小窗口，搜索条已打开。*
 
 ### 1.3 操作

@@ -1,0 +1,28 @@
+# Plume 文档
+
+| 位置 | 内容 |
+| --- | --- |
+| [ROADMAP.md](ROADMAP.md) | 功能路线图：做什么、先后顺序 |
+| [DESIGN.md](DESIGN.md) | 界面设计规范，写界面代码前先看 |
+| [BENCHMARK.zh-CN.md](BENCHMARK.zh-CN.md) · [English](BENCHMARK.md) | 性能基准报告 |
+| [benchmark/](benchmark/) | 基准报告引用的逐轮原始数据 |
+| [design/](design/) | 各功能的设计说明，代码注释会引用 |
+| [archive/](archive/) | 已经做完的一次性实施方案，只作留档 |
+
+## 功能设计说明
+
+- [AI 工具接入（MCP）](design/AGENT_MCP_DESIGN.md)
+- [双链、拼写检查与版本历史](design/LINKS_SPELLING_HISTORY_DESIGN.md)
+- [演示模式](design/SLIDES_MODE_DESIGN.md)
+- [主页重构与全局动效](design/HOME_REDESIGN_AND_MOTION.md)
+- [交互动效重构](design/MOTION_REFACTOR_DESIGN.md)
+- [热更新](design/HOT_UPDATE_DESIGN.md)
+- [支持 Debian / Ubuntu](design/LINUX_SUPPORT_DESIGN.md)（未开工）
+- [支持 macOS](design/MACOS_SUPPORT_DESIGN.md)（未开工）
+
+## 归档
+
+- [gpui-kit 0.12 → 1.0 升级方案](archive/GPUI_KIT_1.0_UPGRADE_PLAN.md)
+- [白板修复方案](archive/WHITEBOARD_FIX_PLAN.md)
+
+图片不放在这里，统一放 [`assets/`](../assets/)：`charts/` 是图表，`screenshots/` 是截图，`posters/` 是海报。

@@ -154,7 +154,7 @@ A/B 基准里的两项回退经排查结论如下：
 | 5. 平移缩放补丁 | P8 | 设置页切换缩放即时生效，重启后保持 |
 | 6. Plume 侧迁移 | 3.2 与 3.3 中全部改动 | `cargo check`、`cargo clippy --all-targets` 零警告，`cargo test` 全过 |
 | 7. 验证 | 第 5 节清单 | 全部通过 |
-| 8. 收尾 | 删除 `vendor/gpui-pre-windows-0.3.15`；更新 `THIRD_PARTY_NOTICES.txt`（新 crate 的许可证）、`docs/HOT_UPDATE_DESIGN.md` 中的版本基线、双语 CHANGELOG | PR 可合并 |
+| 8. 收尾 | 删除 `vendor/gpui-pre-windows-0.3.15`；更新 `THIRD_PARTY_NOTICES.txt`（新 crate 的许可证）、`docs/design/HOT_UPDATE_DESIGN.md` 中的版本基线、双语 CHANGELOG | PR 可合并 |
 
 ## 5. 验证清单
 
@@ -178,7 +178,7 @@ A/B 基准里的两项回退经排查结论如下：
   结论：按需出帧（P6）仍然生效（空闲不出帧）；最小化挂起（P5）与恢复重绘（P9）行为与旧补丁一致，进程存活、恢复后画面完整。首帧单次测量略慢，次数太少不足以下结论，见下方 A/B。
 - ✅ **`PLUME_GPUI_LEGACY_DWRITE=1`**（Server 2016 字体路径）：可启动，首帧 341 ms，界面截图与默认路径一致，空闲不出帧。
 - ✅ **UI 缩放启动值（P8）**：分别写入 `ui_scale` = `system` / `auto` / `compact80` 的设置文件启动，截图中界面按 1.5× / 1.375× / 1.2× 渲染（本机系统缩放 150%），说明 `PLUME_UI_SCALE_SPEC` → `effective_ui_scale` 链路生效。运行时切换走的 `WM_GPUI_UI_SCALE_CHANGED` 未自动验证。
-- ⚠️ **A/B 基准**（`scripts/benchmark.ps1 -Runs 2 -IdleSeconds 15 -MinimizedSeconds 10 -Only single-small,single-media`，同一台 i7-1255U / Iris Xe / 59 Hz 笔记本，main@87bb234 与本分支均为 release 构建，下表为两次运行中位数；原始数据见 `docs/benchmark-results-2026-12-16-gpui-kit-1.0-ab.json`）：
+- ⚠️ **A/B 基准**（`scripts/benchmark.ps1 -Runs 2 -IdleSeconds 15 -MinimizedSeconds 10 -Only single-small,single-media`，同一台 i7-1255U / Iris Xe / 59 Hz 笔记本，main@87bb234 与本分支均为 release 构建，下表为两次运行中位数；原始数据见 `docs/benchmark/benchmark-results-2026-12-16-gpui-kit-1.0-ab.json`）：
 
   | 指标 | single-small main | single-small 新 | single-media main | single-media 新 |
   |---|---|---|---|---|
@@ -201,7 +201,7 @@ A/B 基准里的两项回退经排查结论如下：
   - **single-small 工作集翻倍**：统计假象。main 有一次采样时工作集刚被系统修剪（2.2 MB），两次取中位数才得出 64.9 MB；实际两边都在 128–147 MB，见 3.3.2。
   - **single-media 最小化后私有内存多约 7 MB**：GPUI 0.3.0 推迟释放上一帧画过的图片，最小化后不出帧，图片纹理一直留着。已用 P11 修复，修复后低于 main，见 3.3.3。表中数据是修复前测的。
   - 滚动 FPS 列受笔记本后台负载影响波动很大（同一构建两次可差一倍），未列入表格。
-- ✅ **完整 A/B 基准（2026-12-17，合并前验收）：没有性能回退。** 同一台 i7-1255U / Iris Xe / 59 Hz 笔记本，`main@87bb234` 对比本分支 `ed7a142`（含 P10、P11），均为本机 release 构建；`scripts/benchmark.ps1` 全部 7 个场景各 1 轮预热 + 5 轮逐轮交替，单文件小 / 大、多文件小再加测 8 轮；另做最小化 GPU 内存、反复最小化 / 恢复、加载里程碑等补充探针，以及 `perf_benchmark_suite` 两边各 5 次。完整结果与方法见 [`BENCHMARK.zh-CN.md` 第六部分](BENCHMARK.zh-CN.md#六2026-12-17-复测gpui-kit-10-升级-ab核显笔记本)，原始数据 `docs/benchmark-results-2026-12-17-gpui-kit-1.0-full.json`。
+- ✅ **完整 A/B 基准（2026-12-17，合并前验收）：没有性能回退。** 同一台 i7-1255U / Iris Xe / 59 Hz 笔记本，`main@87bb234` 对比本分支 `ed7a142`（含 P10、P11），均为本机 release 构建；`scripts/benchmark.ps1` 全部 7 个场景各 1 轮预热 + 5 轮逐轮交替，单文件小 / 大、多文件小再加测 8 轮；另做最小化 GPU 内存、反复最小化 / 恢复、加载里程碑等补充探针，以及 `perf_benchmark_suite` 两边各 5 次。完整结果与方法见 [`BENCHMARK.zh-CN.md` 第六部分](../BENCHMARK.zh-CN.md#六2026-12-17-复测gpui-kit-10-升级-ab核显笔记本)，原始数据 `docs/benchmark/benchmark-results-2026-12-17-gpui-kit-1.0-full.json`。
 
   | 重点（中位数，main → 本分支） | 结果 |
   |---|---|
@@ -223,7 +223,7 @@ A/B 基准里的两项回退经排查结论如下：
 
 **Windows 11 真机**
 - 冷启动、打开大文档、标签切换、所见即所得编辑、源码模式、白板、导出（HTML / DOCX / PDF）、Mermaid、公式。
-- **120Hz 及以上显示器的帧节奏**：本机是 60Hz 核显，无法验证"连续帧每窗口 7.5ms 上限 / 180Hz 下跳帧到 90fps"。需在 180Hz 台式机上用 `scripts/benchmark.ps1` 对 main 与本分支做 A/B（命令见 `docs/BENCHMARK.zh-CN.md` 第六部分），并与 `docs/benchmark-results-2026-12-15-desktop-frame-pacing.json` 对比（重点：空闲唤醒、打字延迟、滚动帧耗时与 FPS）。2026-12-17 的 59 Hz 笔记本完整 A/B 已确认其余指标没有回退。
+- **120Hz 及以上显示器的帧节奏**：本机是 60Hz 核显，无法验证"连续帧每窗口 7.5ms 上限 / 180Hz 下跳帧到 90fps"。需在 180Hz 台式机上用 `scripts/benchmark.ps1` 对 main 与本分支做 A/B（命令见 `docs/BENCHMARK.zh-CN.md` 第六部分），并与 `docs/benchmark/benchmark-results-2026-12-15-desktop-frame-pacing.json` 对比（重点：空闲唤醒、打字延迟、滚动帧耗时与 FPS）。2026-12-17 的 59 Hz 笔记本完整 A/B 已确认其余指标没有回退。
 - 触控板双指滚动与惯性（P7，本机无法自动模拟 Direct Manipulation 手势）。
 - 最小化 → 恢复：在独显机器上确认显存回落；恢复后画面完整无残影，图片、动图（GIF）重新上传时无闪烁或空白（P11 最小化时会清掉图片纹理；本机已自动验证进程存活与恢复后截图，见 5.1、3.3.3；核显上反复最小化 / 恢复 8 次内存与 GPU 共享内存不增长，见 5.1 完整 A/B）。
 - 长时间编辑后图集回收：字形重新填充无闪烁、无缺字（回收逻辑改用 `remove_where`，需重点看）。

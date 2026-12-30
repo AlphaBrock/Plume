@@ -2,7 +2,7 @@
 
 > 版本基线：Plume v0.5.2 之后的 main（Rust 2024 + gpui-kit 1.0 + 官方 GPUI 0.3.0 后端，目标平台 Windows 10/11 及 Windows Server 2016+）
 >
-> 状态：**设计稿，尚未实现**。对应路线图 [ROADMAP.md](ROADMAP.md) 中的 R3（第一期）和 R19（第二期 ACP）。
+> 状态：**设计稿，尚未实现**。对应路线图 [ROADMAP.md](../ROADMAP.md) 中的 R3（第一期）和 R19（第二期 ACP）。
 >
 > 当前决策：**第一期落地 MCP 服务端**。Plume.exe 自带一个 `mcp` 子命令，让 Codex、Claude Code、Antigravity 等 AI 工具在它们自己的对话里读写 Plume 文档，Plume 窗口实时显示 AI 改了什么。**第二期再评估 ACP**，也就是在 Plume 内置 AI 对话面板，详见第 13 节。
 
@@ -275,7 +275,7 @@ AI 很可能接下来会用自己的文件读取工具，或者跑 `git diff` �
 
 ## 7. Plume 侧的界面与控制
 
-> 实现说明（第一批落地后修订）：最初设计的顶栏状态胶囊和侧栏"AI 活动"页已经取消——用户认为它们是硬塞进现有界面的。现在的做法参照 Cursor、Zed、JetBrains：改动在正文里就地审阅（7.2），活动放在独立的右侧面板（7.3）。界面遵循 `docs/DESIGN.md` 和 `docs/MOTION_REFACTOR_DESIGN.md`。
+> 实现说明（第一批落地后修订）：最初设计的顶栏状态胶囊和侧栏"AI 活动"页已经取消——用户认为它们是硬塞进现有界面的。现在的做法参照 Cursor、Zed、JetBrains：改动在正文里就地审阅（7.2），活动放在独立的右侧面板（7.3）。界面遵循 `docs/DESIGN.md` 和 `docs/design/MOTION_REFACTOR_DESIGN.md`。
 
 ### 7.1 操作中的状态
 
@@ -392,7 +392,7 @@ AI 客户端会让 MCP 服务端进程常驻整个会话，可能长达数小时
 
 热更新期间如果有工具调用正在执行，返回可重试错误；交接完成后，新进程按 8.1 重新登记。
 
-`SwapGuard::swap` 这段逻辑在 gpui-kit 1.0 升级中没有改动，上面的问题依然存在。升级方案（[GPUI_KIT_1.0_UPGRADE_PLAN.md](GPUI_KIT_1.0_UPGRADE_PLAN.md) 5.2 节）把"从 v0.5.2 热更新到新版本"列为待人工验证项，`.old` 命名的修改可以和那次实测合并成一轮验证。
+`SwapGuard::swap` 这段逻辑在 gpui-kit 1.0 升级中没有改动，上面的问题依然存在。升级方案（[GPUI_KIT_1.0_UPGRADE_PLAN.md](../archive/GPUI_KIT_1.0_UPGRADE_PLAN.md) 5.2 节）把"从 v0.5.2 热更新到新版本"列为待人工验证项，`.old` 命名的修改可以和那次实测合并成一轮验证。
 
 ### 8.4 桥接进程 ⇄ GUI 的协议
 

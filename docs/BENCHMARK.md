@@ -102,7 +102,7 @@ Idle CPU is about the same for the two builds (before: 2.0–8.4%, as noisy as a
 | 20 small files (20 × 10 KB) | 100.7 → 101.3 MB | 90.7 MB | 144.8 → 144.7 MB | 124.3 MB | 102.4 MB | 44.4 / 1.7 MB | 0 |
 | 10 large files (10 × 1 MB) | 332.0 → **213.0 MB** | 201.1 MB | 811.0 → **360.5 MB** | 340.6 MB | 213.5 MB | 44.4 / 2.2 MB | 0 |
 
-Working set, scroll and GPU columns are for the fixed build. Across the 5 runs, steady memory varies by about ±2 MB; the very large file has one run about 13 MB higher. Full per-run data for both builds is in [`benchmark-results.json`](benchmark-results.json).
+Working set, scroll and GPU columns are for the fixed build. Across the 5 runs, steady memory varies by about ±2 MB; the very large file has one run about 13 MB higher. Full per-run data for both builds is in [`benchmark-results.json`](benchmark/benchmark-results.json).
 
 ### Problems found and fixed
 
@@ -159,7 +159,7 @@ Compared with the README's previous figures, 1 MB parse P50 dropped from 384.54 
 
 ## Part 3: 2026-12-14 rerun (v0.5.0, UMA laptop)
 
-> Date: 2026-12-14 · Build: v0.5.0 (based on `a604b29` plus the 3 fixes found in this round) · Release build (`Thin LTO`) · Full per-run data: [`benchmark-results-2026-12-14.json`](benchmark-results-2026-12-14.json)
+> Date: 2026-12-14 · Build: v0.5.0 (based on `a604b29` plus the 3 fixes found in this round) · Release build (`Thin LTO`) · Full per-run data: [`benchmark-results-2026-12-14.json`](benchmark/benchmark-results-2026-12-14.json)
 >
 > Hardware: 12th Gen Intel Core i7-1255U (15W ultrabook) / 15.8 GB RAM / Intel Iris Xe Graphics (UMA shared memory) · OS: Windows 11 Home (Build 26300)
 
@@ -225,7 +225,7 @@ Test process starts at 9.20 MB RSS (3.59 MB Private); peak working set over the 
 
 ## Part 4: 2026-12-14 rerun (desktop A/B, extended metrics)
 
-> Date: 2026-12-14 · Current build `b4958c6` (v0.5.x, plus this round's benchmark instrumentation) against the 2026-12-08 post-fix baseline `bb648e8` · Release build (`Thin LTO`) · Full per-run data: [`benchmark-results-2026-12-14-desktop.json`](benchmark-results-2026-12-14-desktop.json)
+> Date: 2026-12-14 · Current build `b4958c6` (v0.5.x, plus this round's benchmark instrumentation) against the 2026-12-08 post-fix baseline `bb648e8` · Release build (`Thin LTO`) · Full per-run data: [`benchmark-results-2026-12-14-desktop.json`](benchmark/benchmark-results-2026-12-14-desktop.json)
 >
 > Same hardware as Part 1: Intel Core i5-12600KF (10C/16T) / 31.8 GB RAM / RTX 4070 SUPER, **180 Hz** display · Windows 11 IoT Enterprise LTSC (Build 26100)
 
@@ -403,13 +403,13 @@ Every scenario is on par with or faster than 2026-12-08 (up to 17% faster). Thes
 
 ## Part 5: 2026-12-15 rerun: demand-driven frames and caret snap on typing
 
-> Date: 2026-12-15 · Before: `fd80163`; after: `fd80163` plus the changes in this part · Release build (`Thin LTO`) · 1 warm-up + **2 runs** per scenario, alternating builds, medians shown · Full per-run data: [`benchmark-results-2026-12-15-desktop-frame-pacing.json`](benchmark-results-2026-12-15-desktop-frame-pacing.json)
+> Date: 2026-12-15 · Before: `fd80163`; after: `fd80163` plus the changes in this part · Release build (`Thin LTO`) · 1 warm-up + **2 runs** per scenario, alternating builds, medians shown · Full per-run data: [`benchmark-results-2026-12-15-desktop-frame-pacing.json`](benchmark/benchmark-results-2026-12-15-desktop-frame-pacing.json)
 >
 > Same hardware as Part 4 (i5-12600KF / RTX 4070 SUPER / **180 Hz** display) and the same parameters: 20 s foreground idle, 15 s minimized. For this run the script temporarily turned off Windows execution-speed throttling (`ProcessPowerThrottling`) for both builds; it was later found to make no clear difference and was removed from the script.
 
 This part fixes issues 1–3 from Part 4: frames drawn at close to the refresh rate during interaction, and the VSync thread waking the UI thread about 700 times a second while idle or minimized.
 
-![Change per metric, before → after](images/benchmark-2026-12-15-summary.en.svg)
+![Change per metric, before → after](../assets/charts/benchmark-2026-12-15-summary.en.svg)
 
 - **Idle and background:** foreground idle wakeups drop about 80% (about 690 → 120–170 per second), and minimized CPU drops about 95% (4–6% → 0.05–1.2%).
 - **Interaction:** typing CPU drops by about two thirds (30–49% → 6–17%); scrolling and tab-switching CPU drop by about a quarter.
@@ -428,7 +428,7 @@ This part fixes issues 1–3 from Part 4: frames drawn at close to the refresh r
 
 ### Results by scenario
 
-![Per scenario: before vs after](images/benchmark-2026-12-15-detail.en.svg)
+![Per scenario: before vs after](../assets/charts/benchmark-2026-12-15-detail.en.svg)
 
 | Scenario | Idle CPU | Idle wakeups (/s) | Minimized CPU | Minimized wakeups (/s) | Typing CPU | Scrolling CPU | Tab-switch CPU |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -485,11 +485,11 @@ Typing latency is longer after the fix. Several rounds of investigation point no
 
 ## Part 6: 2026-12-17 rerun: gpui-kit 1.0 upgrade A/B (UMA laptop)
 
-> Date: 2026-12-17 · `main@87bb234` (v0.5.2, gpui-kit 0.12 / gpui-pre 0.3.15) against the upgrade branch `claude/gpui-kit-1-0-d90d92@ed7a142` (gpui-kit 1.0 / official GPUI 0.3.0 + vendored patches P1–P11) · Release build (`Thin LTO`) · 1 warm-up + 5 runs per scenario, alternating builds; the 3 scenarios whose result was unclear were rerun with 1 warm-up + 8 runs · Full data: [`benchmark-results-2026-12-17-gpui-kit-1.0-full.json`](benchmark-results-2026-12-17-gpui-kit-1.0-full.json)
+> Date: 2026-12-17 · `main@87bb234` (v0.5.2, gpui-kit 0.12 / gpui-pre 0.3.15) against the upgrade branch `claude/gpui-kit-1-0-d90d92@ed7a142` (gpui-kit 1.0 / official GPUI 0.3.0 + vendored patches P1–P11) · Release build (`Thin LTO`) · 1 warm-up + 5 runs per scenario, alternating builds; the 3 scenarios whose result was unclear were rerun with 1 warm-up + 8 runs · Full data: [`benchmark-results-2026-12-17-gpui-kit-1.0-full.json`](benchmark/benchmark-results-2026-12-17-gpui-kit-1.0-full.json)
 >
 > Hardware: Surface Laptop 5, 12th Gen Intel Core i7-1255U (10C/12T) / 15.8 GB RAM / Intel Iris Xe (UMA shared memory) / internal display 2496 × 1664 @ **59 Hz**, 150% scaling · Windows 11 Home (Build 26300) · on AC power, Balanced power plan · same machine as Part 3
 
-The upgrade branch replaces the GPUI backend `gpui-pre 0.3.15` with the official `gpui 0.3.0` and ports Plume's Windows patches into `vendor/gpui_platform_windows-0.3.0` and `vendor/gpui_renderer_d3d11-0.3.0` (patch list in section 2 of [`GPUI_KIT_1.0_UPGRADE_PLAN.md`](GPUI_KIT_1.0_UPGRADE_PLAN.md)). Before merging, this round ran both builds on one machine, alternating run by run, across every scenario, to decide whether anything regressed.
+The upgrade branch replaces the GPUI backend `gpui-pre 0.3.15` with the official `gpui 0.3.0` and ports Plume's Windows patches into `vendor/gpui_platform_windows-0.3.0` and `vendor/gpui_renderer_d3d11-0.3.0` (patch list in section 2 of [`GPUI_KIT_1.0_UPGRADE_PLAN.md`](archive/GPUI_KIT_1.0_UPGRADE_PLAN.md)). Before merging, this round ran both builds on one machine, alternating run by run, across every scenario, to decide whether anything regressed.
 
 **Verdict: no performance regression.** Across all 7 scenarios and 50-odd metrics, the upgrade branch is not worse on any metric beyond run-to-run noise. Memory and GPU memory while minimized are clearly lower, and the branch does not have main's growth of about 3 MB per minimize/restore cycle.
 
@@ -625,21 +625,21 @@ This is the same laptop as Part 3 (2026-12-14, v0.5.0). The numbers are only a s
 
 - Empty-start first frame was 199 ms on 12-14 against 214–218 ms for both builds now, and 1 MB docs ready 433 ms against 537–576 ms. The two builds agree in this round; the gap comes from code versions and conditions, not from the upgrade.
 - Foreground idle CPU was 0.94–2.5% on 12-14 against 0.1–1.4% now: Part 5's demand-driven frames, kept by both builds.
-- The two regressions measured before the fixes in the same-machine A/B of [the upgrade plan, §5.1](GPUI_KIT_1.0_UPGRADE_PLAN.md): single small / rich media first frame +96 ms and +97 ms, now +8 ms and −3 ms (noise); rich-media private while minimized 93.4 → 101.0 MB, now 90.9 → 85.9 MB. Both the P10 and P11 fixes are effective.
+- The two regressions measured before the fixes in the same-machine A/B of [the upgrade plan, §5.1](archive/GPUI_KIT_1.0_UPGRADE_PLAN.md): single small / rich media first frame +96 ms and +97 ms, now +8 ms and −3 ms (noise); rich-media private while minimized 93.4 → 101.0 MB, now 90.9 → 85.9 MB. Both the P10 and P11 fixes are effective.
 
 ### Still to verify on real hardware
 
-- **Frame pacing on 120 Hz and faster displays:** this machine runs at 59 Hz, so it cannot show the animation frame cap (at least 7.5 ms between two frames of one window) or typing latency and scroll frame rate on a high-refresh display. Run the same A/B on the 180 Hz desktop used in Parts 4 and 5 and compare against [`benchmark-results-2026-12-15-desktop-frame-pacing.json`](benchmark-results-2026-12-15-desktop-frame-pacing.json).
+- **Frame pacing on 120 Hz and faster displays:** this machine runs at 59 Hz, so it cannot show the animation frame cap (at least 7.5 ms between two frames of one window) or typing latency and scroll frame rate on a high-refresh display. Run the same A/B on the 180 Hz desktop used in Parts 4 and 5 and compare against [`benchmark-results-2026-12-15-desktop-frame-pacing.json`](benchmark/benchmark-results-2026-12-15-desktop-frame-pacing.json).
 - **Dedicated GPU memory release:** this machine has integrated graphics, so only GPU shared memory is visible; whether dedicated VRAM drops the same way when minimized needs measuring on a discrete GPU.
 - **Touchpad inertial scrolling (P7):** the script only posts wheel messages and cannot exercise DirectManipulation gestures.
 
 ## Part 7: 2026-12-23 rerun: whiteboard, version history, AI tools and other new scenarios (desktop A/B)
 
-> Date: 2026-12-23 | `dc080f6` (the 12-15 build, "after" in Part 5) against `main@d76e5df` (current build, after v0.6.1) | Release build (`Thin LTO`) | 1 warm-up + **3 runs** per scenario (2 runs for the two repeat-cycle scenarios), builds alternating, medians shown | Full per-run data: [`benchmark-results-2026-12-23-desktop.json`](benchmark-results-2026-12-23-desktop.json)
+> Date: 2026-12-23 | `dc080f6` (the 12-15 build, "after" in Part 5) against `main@d76e5df` (current build, after v0.6.1) | Release build (`Thin LTO`) | 1 warm-up + **3 runs** per scenario (2 runs for the two repeat-cycle scenarios), builds alternating, medians shown | Full per-run data: [`benchmark-results-2026-12-23-desktop.json`](benchmark/benchmark-results-2026-12-23-desktop.json)
 >
 > Same hardware as Parts 4 and 5 (i5-12600KF / RTX 4070 SUPER / **180 Hz** display). 10 s idle in the foreground, 8 s minimized. While the test ran, `main` gained 7 commits and released v0.7.0 (including an animation frame rate change). **This part does not cover v0.7.0.**
 
-![Change per metric, current build against the 12-15 build](images/benchmark-2026-12-23-summary.en.svg)
+![Change per metric, current build against the 12-15 build](../assets/charts/benchmark-2026-12-23-summary.en.svg)
 
 - **Documents: no heavier than before.** Steady memory changed by less than 2% in all 7 scenarios, memory when minimized is 3–6% lower with a document open, and scrolling CPU is within noise.
 - **Small documents use more CPU while idle:** the 10 KB and rich documents rise from about 0.25% to **1.1–1.3%** of one core, because the caret now blinks. Large documents and multiple files were already at this level.
@@ -661,7 +661,7 @@ In the tables below, ▲ means the current build is higher and ▼ lower, with n
 
 ### Documents
 
-![Documents: memory and CPU](images/benchmark-2026-12-23-documents.en.svg)
+![Documents: memory and CPU](../assets/charts/benchmark-2026-12-23-documents.en.svg)
 
 | Scenario | Documents ready | Steady Private | Peak Private | Minimized Private | Typing CPU per key | Typing latency P50 / P95 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -679,7 +679,7 @@ In the tables below, ▲ means the current build is higher and ▼ lower, with n
 
 ### Whiteboard
 
-![Whiteboard: speed and memory](images/benchmark-2026-12-23-whiteboard.en.svg)
+![Whiteboard: speed and memory](../assets/charts/benchmark-2026-12-23-whiteboard.en.svg)
 
 | Metric | 100 elements | 1,000 elements | 5,000 elements | 20 photos |
 | :--- | ---: | ---: | ---: | ---: |
@@ -715,7 +715,7 @@ In the tables below, ▲ means the current build is higher and ▼ lower, with n
 1. **Memory grows with every AI edit to a large document.**
    - **Symptom:** paragraphs were appended to a 1 MB document with `append_doc` (other edit tools were not tested). The first 10 edits add about 100 MB in total, then each adds about 3.5 MB until edit 200, where memory stops at about **880 MB**. After 260 edits and a rest it is still 811 MB. After 50 edits it is 356 MB, or 290 MB after a rest (the same in all 3 runs).
 
-     ![Memory during consecutive AI edits](images/benchmark-2026-12-23-ai-edits.en.svg)
+     ![Memory during consecutive AI edits](../assets/charts/benchmark-2026-12-23-ai-edits.en.svg)
    - **Cause:** growth stops exactly at the undo limit (`MAX_UNDO_STEPS`, 200), so undo history is holding the memory. Which part of it comes from reading the code and was not measured separately: undo snapshots share unchanged blocks, but every AI edit rebuilds the map of the whole document's original text (`SourceMap`) and each snapshot keeps its own copy (`src/markdown/richtext/history.rs`).
    - **Suggestion:** share `SourceMap` per block too, or cap undo history by memory.
 2. **Zooming stutters on photo boards.**
@@ -729,15 +729,15 @@ In the tables below, ▲ means the current build is higher and ▼ lower, with n
 
 ### Results after the fixes (on v0.7.0)
 
-The first three problems are fixed. Below, unmodified v0.7.0 and the fixed build were measured side by side (3 alternating runs). Per-run data: [`benchmark-results-2026-12-23-fixes-desktop.json`](benchmark-results-2026-12-23-fixes-desktop.json). v0.7.0 changed the animation frame rate, so do not compare these values with `d76e5df` above.
+The first three problems are fixed. Below, unmodified v0.7.0 and the fixed build were measured side by side (3 alternating runs). Per-run data: [`benchmark-results-2026-12-23-fixes-desktop.json`](benchmark/benchmark-results-2026-12-23-fixes-desktop.json). v0.7.0 changed the animation frame rate, so do not compare these values with `d76e5df` above.
 
-![The three problems before and after the fixes](images/benchmark-2026-12-23-fixes.en.svg)
+![The three problems before and after the fixes](../assets/charts/benchmark-2026-12-23-fixes.en.svg)
 
 1. **AI edits on a large document:** 882 → **230 MB** after 260 edits, and 810 → **163 MB** after a rest. After 50 edits and a rest: 290 → **128 MB** (the same in all 3 runs).
    - **Fix:** every undo step still has its own map of the original text, but untouched blocks share one copy and only changed blocks add new content. The number of undo steps is unchanged.
    - **What still grows:** the first 10 edits still add about 65 MB, most of which is released after a rest. After that each edit adds about 0.3 MB (about 3.5 MB before).
 
-   ![Memory during AI edits, before and after the fix](images/benchmark-2026-12-23-fixes-ai-edits.en.svg)
+   ![Memory during AI edits, before and after the fix](../assets/charts/benchmark-2026-12-23-fixes-ai-edits.en.svg)
 2. **Zooming a board with photos:** frame time P95 125 → **16 ms**, latency P95 339 → **16 ms**, zoom CPU 41 → **27%**. Peak memory while editing 235 → 223 MB, steady memory 122 → 123 MB.
    - **Fix:** zooming and panning stretch the small copy at hand. About 0.1 s after movement stops, the photos are decoded one by one on a background thread and swapped in. Screenshots taken after that are identical to the old build, pixel for pixel.
    - The 5,000-element board is unchanged.
@@ -750,9 +750,9 @@ The first three problems are fixed. Below, unmodified v0.7.0 and the fixed build
 
 ### Animations at the full refresh rate
 
-All animations now follow the refresh rate of the display the window is on, up to a limit. Below, the fixed build from the previous section (`7d1af41`) and the changed build were measured side by side (3 alternating runs). Per-run data: [`benchmark-results-2026-12-23-frame-rate-desktop.json`](benchmark-results-2026-12-23-frame-rate-desktop.json). Three small changes came after these runs (text in the overview, zooming while editing text, the covered-window check); a single run on the 5,000-element board afterwards gave the same results.
+All animations now follow the refresh rate of the display the window is on, up to a limit. Below, the fixed build from the previous section (`7d1af41`) and the changed build were measured side by side (3 alternating runs). Per-run data: [`benchmark-results-2026-12-23-frame-rate-desktop.json`](benchmark/benchmark-results-2026-12-23-frame-rate-desktop.json). Three small changes came after these runs (text in the overview, zooming while editing text, the covered-window check); a single run on the 5,000-element board afterwards gave the same results.
 
-![Animations before and after running at the full refresh rate](images/benchmark-2026-12-23-frame-rate.en.svg)
+![Animations before and after running at the full refresh rate](../assets/charts/benchmark-2026-12-23-frame-rate.en.svg)
 
 **Frame rate rules**
 

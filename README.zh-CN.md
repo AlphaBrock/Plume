@@ -56,7 +56,7 @@
 - **Mermaid。** 原生绘制，文字清晰；可在卡片内缩放和平移，也可全屏查看。
 
 <p align="center">
-  <img src="docs/images/screenshot-editor-dark.zh-CN.png" alt="深色主题下的 Rust 代码高亮与 Mermaid 时序图" width="100%">
+  <img src="assets/screenshots/editor-dark.zh-CN.png" alt="深色主题下的 Rust 代码高亮与 Mermaid 时序图" width="100%">
 </p>
 
 ### 白板与幻灯片
@@ -65,7 +65,7 @@
 - **幻灯片。** 按 `F5` 放映当前文档：标题和 `---` 自动分页，版式适配常见屏幕比例且没有黑边，放映时可用画笔（`P`）、激光笔（`K`）和橡皮擦（`E`）。
 
 <p align="center">
-  <img src="docs/images/screenshot-whiteboard.zh-CN.png" alt="内置白板：形状、箭头、便签与手绘笔迹" width="100%">
+  <img src="assets/screenshots/whiteboard.zh-CN.png" alt="内置白板：形状、箭头、便签与手绘笔迹" width="100%">
 </p>
 
 ### 图片与媒体
@@ -90,7 +90,7 @@
 
 - **安装程序。** 可选「使用 Plume 打开」右键菜单与 `.md` 文件关联；卸载不会删除你的笔记。
 - **外观。** 浅色与深色主题、Windows 11 Mica 材质、免重启界面缩放，支持中文和英文。
-- **更新。** 从 GitHub Releases 自动更新，下载经 SHA-256 校验，已打开的标签无缝保留，失败自动回滚（[设计文档](docs/HOT_UPDATE_DESIGN.md)）。
+- **更新。** 从 GitHub Releases 自动更新，下载经 SHA-256 校验，已打开的标签无缝保留，失败自动回滚（[设计文档](docs/design/HOT_UPDATE_DESIGN.md)）。
 
 ## 暂不支持
 
@@ -112,7 +112,7 @@
 ## 性能
 
 <p align="center">
-  <img src="docs/images/performance-overview.zh-CN.svg" alt="Plume 性能一览：启动到首帧 305 ms、稳定内存 67 MB、按键到上屏 9.5 ms、空闲 CPU 0.04%、安装包 15.7 MB，以及各场景的加载时间、内存、打字延迟和空闲 CPU" width="100%">
+  <img src="assets/charts/performance-overview.zh-CN.svg" alt="Plume 性能一览：启动到首帧 305 ms、稳定内存 67 MB、按键到上屏 9.5 ms、空闲 CPU 0.04%、安装包 15.7 MB，以及各场景的加载时间、内存、打字延迟和空闲 CPU" width="100%">
 </p>
 
 直接启动真实的 `Plume.exe`，从进程创建开始计时：
@@ -175,8 +175,8 @@ Plume/
 │   ├── workspace/     # 应用外壳：界面、编辑、视图、标签
 │   └── tests/         # 编辑、往返与性能测试
 ├── locales/           # 界面文案（英文、简体中文）
-├── assets/            # 字体与语言图标
-├── docs/              # 设计文档与性能基准报告
+├── assets/            # 字体、图标、截图、图表与海报
+├── docs/              # 路线图、设计文档与性能基准报告
 ├── installer/         # Inno Setup 脚本
 ├── scripts/           # 打包与基准测试脚本
 └── vendor/            # 打过补丁的 GPUI Windows 平台层（gpui_platform_windows、gpui_renderer_d3d11）与 markdown-rs

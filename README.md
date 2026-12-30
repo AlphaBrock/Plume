@@ -56,7 +56,7 @@
 - **Mermaid.** Diagrams are drawn natively with crisp text. Zoom and pan inside the card, or open one full screen.
 
 <p align="center">
-  <img src="docs/images/screenshot-editor-dark.en.png" alt="Dark theme with a highlighted Rust code block and a Mermaid sequence diagram" width="100%">
+  <img src="assets/screenshots/editor-dark.en.png" alt="Dark theme with a highlighted Rust code block and a Mermaid sequence diagram" width="100%">
 </p>
 
 ### Whiteboard and slides
@@ -65,7 +65,7 @@
 - **Slides.** Press `F5` to present the current document. Headings and `---` split the slides, layouts fit common screen ratios without black bars, and you can draw with a pen (`P`), laser pointer (`K`) or eraser (`E`).
 
 <p align="center">
-  <img src="docs/images/screenshot-whiteboard.en.png" alt="Built-in whiteboard with shapes, arrows, sticky notes and freehand strokes" width="100%">
+  <img src="assets/screenshots/whiteboard.en.png" alt="Built-in whiteboard with shapes, arrows, sticky notes and freehand strokes" width="100%">
 </p>
 
 ### Images and media
@@ -90,7 +90,7 @@
 
 - **Installer.** Optional **Open with Plume** context menu and `.md` association. Uninstalling never touches your notes.
 - **Appearance.** Light and dark themes, Windows 11 Mica backdrop, live UI scaling, English and Simplified Chinese.
-- **Updates.** Plume updates itself from GitHub Releases. Downloads are SHA-256 verified, open tabs carry over, and a failed update rolls back ([design](docs/HOT_UPDATE_DESIGN.md)).
+- **Updates.** Plume updates itself from GitHub Releases. Downloads are SHA-256 verified, open tabs carry over, and a failed update rolls back ([design](docs/design/HOT_UPDATE_DESIGN.md)).
 
 ## Not supported yet
 
@@ -112,7 +112,7 @@
 ## Performance
 
 <p align="center">
-  <img src="docs/images/performance-overview.en.svg" alt="Plume performance at a glance: 305 ms to first frame, 67 MB steady memory, 9.5 ms key to screen, 0.04% idle CPU, 15.7 MB installer, plus per-scenario load time, memory, typing latency and idle CPU" width="100%">
+  <img src="assets/charts/performance-overview.en.svg" alt="Plume performance at a glance: 305 ms to first frame, 67 MB steady memory, 9.5 ms key to screen, 0.04% idle CPU, 15.7 MB installer, plus per-scenario load time, memory, typing latency and idle CPU" width="100%">
 </p>
 
 Measured by launching the real `Plume.exe` and timing from process creation:
@@ -175,8 +175,8 @@ Plume/
 │   ├── workspace/     # App shell: chrome, editing, views, tabs
 │   └── tests/         # Editing, round-trip and performance tests
 ├── locales/           # UI strings (English, Simplified Chinese)
-├── assets/            # Fonts and language icons
-├── docs/              # Design notes and the benchmark report
+├── assets/            # Fonts, icons, screenshots, charts and posters
+├── docs/              # Roadmap, design notes and the benchmark report
 ├── installer/         # Inno Setup script
 ├── scripts/           # Packaging and benchmark scripts
 └── vendor/            # Patched GPUI Windows crates (gpui_platform_windows, gpui_renderer_d3d11) and markdown-rs

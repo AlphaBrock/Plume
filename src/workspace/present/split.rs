@@ -1,4 +1,4 @@
-//! 演示模式的分页规则（见 `docs/SLIDES_MODE_DESIGN.md`）。
+//! 演示模式的分页规则（见 `docs/design/SLIDES_MODE_DESIGN.md`）。
 //!
 //! 分页不直接看 `RichDoc`，而是看一串中性的块类型 [`SlideUnit`]：编辑区的 `RichDoc` 和以后导出用的
 //! markdown-rs AST 各自映射成这串类型，屏幕上播放和导出的分页就能保持一致。

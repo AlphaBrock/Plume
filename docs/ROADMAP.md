@@ -4,7 +4,7 @@
 >
 > 来源：对 GitHub 上的开源 Markdown 编辑器和业内闭源同类产品的功能调研，参照对象包括 Typora、Obsidian、MarkText、Zettlr、iA Writer、Bear、Ulysses、Yank Note、Ferrite。
 >
-> 本文只回答两件事：**做什么**、**先后顺序**。每一项真正开工前，按需另写设计文档，例如 [AGENT_MCP_DESIGN.md](AGENT_MCP_DESIGN.md)。
+> 本文只回答两件事：**做什么**、**先后顺序**。每一项真正开工前，按需另写设计文档，例如 [AGENT_MCP_DESIGN.md](design/AGENT_MCP_DESIGN.md)。
 
 ---
 
@@ -78,7 +78,7 @@
   - 在后台线程扫描 `.md` 文件，忽略规则复用 `fs_watch` 的（`.git`、`node_modules`、`target` 等）。第一版可以每次都全量扫描，不建索引；等大工作区的实测数据出来，再决定要不要做增量索引（随 `fs_watch` 事件失效）。
   - 跨文件替换时：已打开的标签改内存文档，记入撤销；未打开的文件原子写回。保存策略与 R3 设计文档 6.4 节一致。
   - 搜索引擎和 R3 的 `search` 工具共用一套。
-  - 顺带做：gpui-kit 1.0 的 `SearchMatcher::set_whole_word` 可以直接给现有查找面板加上"全词匹配"（见 [GPUI_KIT_1.0_UPGRADE_PLAN.md](GPUI_KIT_1.0_UPGRADE_PLAN.md) 第 8 节），全局搜索也沿用同样的选项。
+  - 顺带做：gpui-kit 1.0 的 `SearchMatcher::set_whole_word` 可以直接给现有查找面板加上"全词匹配"（见 [GPUI_KIT_1.0_UPGRADE_PLAN.md](archive/GPUI_KIT_1.0_UPGRADE_PLAN.md) 第 8 节），全局搜索也沿用同样的选项。
 
 #### R2 粘贴网页 / Word 内容时转成 Markdown
 
@@ -96,14 +96,14 @@
 
 - **现状**：AI 工具现在只能直接改磁盘文件，Plume 靠 `fs_watch` 重新加载。Plume 不知道是谁改的、改了哪里，也不能按步撤销。
 - **价值**：在 Codex、Claude Code、Antigravity 等工具的对话里直接操作 Plume 文档，并且在 Plume 里实时看到改动、随时撤销。
-- **落地要点**：详见 [AGENT_MCP_DESIGN.md](AGENT_MCP_DESIGN.md)。**前置条件**是修改热更新的 `.old` 备份文件命名，否则常驻的 MCP 进程会让热更新失败（见该文档 8.3 节）。
+- **落地要点**：详见 [AGENT_MCP_DESIGN.md](design/AGENT_MCP_DESIGN.md)。**前置条件**是修改热更新的 `.old` 备份文件命名，否则常驻的 MCP 进程会让热更新失败（见该文档 8.3 节）。
   - 界面不加侧栏标签、不放顶栏胶囊：AI 的改动在正文里就地审阅（块标记加底部审阅条，保留 / 撤销 / 逐处跳转，进度和确认请求也在审阅条上），活动放在可收起的右侧 AI 面板（见设计文档第 7 节）。
 
 ### 第二批
 
 #### R4 `[[双链]]`、反向链接、重命名时更新链接
 
-- **现状**：已实现，未发布。做法和没做的部分见 [LINKS_SPELLING_HISTORY_DESIGN.md](LINKS_SPELLING_HISTORY_DESIGN.md)。
+- **现状**：已实现，未发布。做法和没做的部分见 [LINKS_SPELLING_HISTORY_DESIGN.md](design/LINKS_SPELLING_HISTORY_DESIGN.md)。
 - **落地要点**：
   - 语法：`[[文件名]]`、`[[文件名#标题]]`、`[[文件名|显示文本]]`。输入 `[[` 时弹出文件名补全，复用斜杠菜单和 Emoji 补全的浮层。
   - 反向链接放在大纲页底部，是可折叠的一节，默认收起，没有就不显示；侧栏仍是“大纲 / 文件”两栏。链接关系和 R1 共用扫描。
@@ -112,7 +112,7 @@
 
 #### R5 拼写检查
 
-- **现状**：已实现，未发布，默认关闭。做法和没做的部分见 [LINKS_SPELLING_HISTORY_DESIGN.md](LINKS_SPELLING_HISTORY_DESIGN.md)。
+- **现状**：已实现，未发布，默认关闭。做法和没做的部分见 [LINKS_SPELLING_HISTORY_DESIGN.md](design/LINKS_SPELLING_HISTORY_DESIGN.md)。
 - **落地要点**：
   - 使用 Windows 8 起系统自带的 `ISpellChecker`（`Win32::Globalization` 加 `Win32::System::Com`），不打包词典。
   - 只检查正文，跳过代码、公式、链接地址、HTML；中日韩文字不检查。
@@ -120,7 +120,7 @@
 
 #### R6 版本历史
 
-- **现状**：已实现，未发布。做法和没做的部分见 [LINKS_SPELLING_HISTORY_DESIGN.md](LINKS_SPELLING_HISTORY_DESIGN.md)。`storage/recovery.rs` 的恢复快照只存**未保存内容**，用于崩溃恢复，和版本历史分开。
+- **现状**：已实现，未发布。做法和没做的部分见 [LINKS_SPELLING_HISTORY_DESIGN.md](design/LINKS_SPELLING_HISTORY_DESIGN.md)。`storage/recovery.rs` 的恢复快照只存**未保存内容**，用于崩溃恢复，和版本历史分开。
 - **落地要点**：
   - 每次保存时，在 `%APPDATA%/Plume/history/` 下记录一个版本：按内容哈希去重、做压缩；按时间和数量两种上限清理。
   - 界面：版本列表加差异视图，差异按块级比较，复用 R3 的块匹配算法；可以回滚，回滚本身也记为一步撤销。
@@ -169,7 +169,7 @@
 | R16 | Vim 键位 | 只做源码模式；需求小众 |
 | R17 | 更多图表类型 | 已有 Mermaid；Graphviz（DOT）有纯 Rust 实现的可能，PlantUML 依赖 Java，不适合 |
 | R18 | AI 来源标注 | 区分自己写的和粘贴或 AI 生成的文字；标注放在文件末尾，参考 iA Writer 7 的格式 |
-| R19 | 在 Plume 内与 AI 对话（ACP） | R3 的第二期，可以完整显示 AI 的计划和每一步进度；见 [AGENT_MCP_DESIGN.md](AGENT_MCP_DESIGN.md) 第 13 节 |
+| R19 | 在 Plume 内与 AI 对话（ACP） | R3 的第二期，可以完整显示 AI 的计划和每一步进度；见 [AGENT_MCP_DESIGN.md](design/AGENT_MCP_DESIGN.md) 第 13 节 |
 
 ---
 
