@@ -153,8 +153,11 @@ impl MarkdownWorkspace {
         let discard_weak = cx.entity().downgrade();
         let cancel_weak = cx.entity().downgrade();
         let save_label = locale.text("close_save");
+        // gpui-kit 1.1 起回车先交给聚焦的按钮，而默认聚焦的第一个按钮是“不保存”
+        let save_focus = cx.focus_handle();
         Self::open_confirm_alert_dialog(
             locale.format("unsaved_title", "name", &doc_title),
+            Some(save_focus.clone()),
             move |footer, _, cx| {
                 let danger_c = cx.theme().danger;
                 let save_w = save_weak.clone();
@@ -195,6 +198,7 @@ impl MarkdownWorkspace {
                             )
                             .child(
                                 action_button("close-save")
+                                    .track_focus(&save_focus)
                                     .primary()
                                     .label(save_label)
                                     .on_click(move |_, window, cx| {

@@ -332,7 +332,7 @@
 - **复杂 SVG 离屏光栅化**：针对依赖浏览器能力的复杂 SVG（含 `@font-face`、`<feDisplacementMap>`、`<feTurbulence>`、`<foreignObject>` 等），新增 WebView2 2x PNG 离屏光栅化与磁盘缓存（并开启 `resvg` `raster-images` 支持）。
 - **PDF 与 HTML 原生目录结构**：新增纯 Rust ISO 32000-1 PDF `/Outlines` 书签注入器（`pdf_outline`），支持 H1–H6 嵌套层级、UTF-16BE 中文标题、`/PageMode /UseOutlines` 与不改缩放比例的 `/XYZ null <top> null` 跳转；独立 HTML 导出新增可收起的 H1–H6 滚动跟随大纲侧边栏。
 - **Word（`.docx`）完整 HTML 块导出**：升级 OOXML 导出器以完整输出 HTML 块内的标题、链接、徽章、多图横排与 `<details>` 内容，并准确保留图片尺寸。
-- **方案 A 无感热更新引擎**：接入 GitHub Releases 资产解析、WinHTTP 流式进度下载、纯 Rust SHA-256 校验、NTFS 原子换壳与全内存多标签热交接，异常时自动回滚（架构详见 `docs/HOT_UPDATE_DESIGN.md`）。
+- **方案 A 无感热更新引擎**：接入 GitHub Releases 资产解析、WinHTTP 流式进度下载、纯 Rust SHA-256 校验、NTFS 原子换壳与全内存多标签热交接，异常时自动回滚（架构详见 `docs/design/HOT_UPDATE_DESIGN.md`）。
 - **58 种编程语言原版 SVG 图标补全**：输入 ```` ``` ```` 弹出支持别名模糊搜索的语言候选下拉框，全面展示 58 种语言原版全彩 SVG 图标。
 - **全块级菜单支持上下插入**：为所有块级右键/句柄菜单补充「在上方添加」与「在下方添加」入口。
 - **设置中心与多版本更新日志弹窗**：常规设置分段控件升级为下拉选择框，新增展示全部按键绑定的「快捷键」设置页，精简关于页卡片，并将版本说明弹窗升级为中英双语左侧目录 + 右侧时间线视图（直接读取 `CHANGELOG.md` / `CHANGELOG.zh-CN.md`）。

@@ -180,6 +180,7 @@ impl MarkdownWorkspace {
                 let weak = cx.entity().downgrade();
                 Self::open_confirm_alert_dialog(
                     title,
+                    None,
                     move |footer, _, _| {
                         let (weak, relocation) = (weak.clone(), relocation.clone());
                         footer

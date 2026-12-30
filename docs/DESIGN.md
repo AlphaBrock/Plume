@@ -275,7 +275,7 @@ components:
 
 > Plume 界面的视觉约束：新界面的颜色、字重、圆角、阴影与层次都以本文为准（以下为原文，未改动）。
 >
-> **Plume 的例外**：前后对比标记（AI 修改的增删）用系统绿 `#34C759`（深色 `#30D158`）和系统红 `#FF3B30`（深色 `#FF453A`），对应主题里的 `diff_added` / `diff_removed`；按钮、焦点、审阅条和其他一切仍只用单一强调色。（diff marks use the system green/red; everything else keeps the single accent.）
+> **Plume 的例外**：前后对比标记（AI 修改的增删、版本历史）用绿和红，照搬 VS Code 默认主题（2026 Light / Dark）的差异配色：细条是绿 `#587C0C`（深色 `#72C892`）和红 `#AD0707`（深色 `#F28772`），改动的行铺淡底，真正变了的字再叠一层，不加删除线；只有浅色的红行底从 20% 降到 14%。代码块、表格、提示块自己带底色，行底盖在它们上面。对应主题里的 `diff_added` / `diff_removed` 及各自的 `_line` / `_word`，画法统一在 `chrome/diff_mark.rs`；按钮、焦点、审阅条和其他一切仍只用单一强调色。（diff marks use muted green/red row tints modelled on VS Code; everything else keeps the single accent.）
 
 ## Overview
 

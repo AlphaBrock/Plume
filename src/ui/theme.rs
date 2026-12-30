@@ -387,10 +387,18 @@ pub struct Palette {
     pub code_border: Hsla,
     pub match_bg: Hsla,
     pub active_match_bg: Hsla,
-    /// 前后对比里新加的内容（系统绿）。`docs/DESIGN.md` 的单一强调色只有这一处例外：对比标记用系统红绿
+    /// 前后对比里新加的内容：左侧细条和 `+n` 计数。`docs/DESIGN.md` 的单一强调色只有这一处例外：对比标记用红绿，
+    /// 色值照搬 VS Code 默认主题（2026 Light / Dark）的 `diffEditor.*` 和 `editorGutter.*`；
+    /// 只有浅色的红行底从 20% 降到 14%，铺在大段正文上才不刺眼
     pub diff_added: Hsla,
-    /// 前后对比里删去的内容（系统红）
+    /// 新加（改过）的行整行的底色
+    pub diff_added_line: Hsla,
+    /// 行里新加的字，叠在行底色上
+    pub diff_added_word: Hsla,
+    /// 前后对比里删去的内容：左侧细条和 `−n` 计数
     pub diff_removed: Hsla,
+    pub diff_removed_line: Hsla,
+    pub diff_removed_word: Hsla,
 }
 
 /// 引用块左侧竖线的颜色（单段引用由 gpui-base 画，多段引用由块外框画，两边共用）
@@ -442,8 +450,12 @@ pub fn palette(cx: &App) -> Palette {
             code_border: white_alpha(0.07),
             match_bg: rgba(0xfacc1544).into(),
             active_match_bg: rgba(0xf9731688).into(),
-            diff_added: rgb(0x30D158).into(),
-            diff_removed: rgb(0xFF453A).into(),
+            diff_added: rgb(0x72C892).into(),
+            diff_added_line: rgba(0x347D3926).into(),
+            diff_added_word: rgba(0x57AB5A4D).into(),
+            diff_removed: rgb(0xF28772).into(),
+            diff_removed_line: rgba(0xC93C3726).into(),
+            diff_removed_word: rgba(0xF470674D).into(),
         }
     } else {
         Palette {
@@ -478,8 +490,12 @@ pub fn palette(cx: &App) -> Palette {
             code_border: rgb(0xece5e2).into(),
             match_bg: rgba(0xfef08acc).into(),
             active_match_bg: rgba(0xfb923c99).into(),
-            diff_added: rgb(0x34C759).into(),
-            diff_removed: rgb(0xFF3B30).into(),
+            diff_added: rgb(0x587C0C).into(),
+            diff_added_line: rgba(0x9BB95533).into(),
+            diff_added_word: rgba(0x587C0C26).into(),
+            diff_removed: rgb(0xAD0707).into(),
+            diff_removed_line: rgba(0xFF000024).into(),
+            diff_removed_word: rgba(0xAD070726).into(),
         }
     }
 }

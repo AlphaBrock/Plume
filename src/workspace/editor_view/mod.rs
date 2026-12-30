@@ -4,6 +4,7 @@ mod block_chrome;
 mod block_controls;
 mod html_card;
 mod media_cards;
+mod review_rows;
 mod virtual_layout;
 pub(super) mod whiteboard_card;
 
@@ -22,7 +23,7 @@ use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::prelude::*;
 
 use crate::markdown::blocks::Ctn;
-use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::markdown::richtext::{LeafAddr, RichBlock, encode_block_leaf_key};
 use crate::markdown::style as plugins_md;
 use crate::media::{image_cache, mermaid_engine};
 use crate::Shell;
@@ -37,6 +38,7 @@ use crate::workspace::types::{
     flow_margins, quote_edges, virtualization_disabled,
 };
 
+use review_rows::{GhostMetrics, ReviewRows, has_own_surface};
 use virtual_layout::{
     DetailsBlockRole, FIRST_MEASURE_PER_FRAME, anchor_correction, block_defs_rev,
     desired_resize_offset, details_roles_from_spans, is_sub_caption_paragraph, plan_virtual_blocks,
@@ -85,9 +87,9 @@ impl MarkdownWorkspace {
         let base_dir_for_html = base_dir.clone();
         let base_dir_for_links = base_dir.clone();
         let ws_for_links = cx.entity().downgrade();
-        // AI 改过、还没审阅的块：左侧色条加淡底色
+        // AI 新加或改过、还没审阅的块：整行淡绿底
         let review_marks = if presenting { std::collections::HashSet::new() } else { self.agent_review_block_set() };
-        // 审阅时的前后对比：旧版本和整块删掉的内容画成划掉的灰字，新加的字淡淡高亮
+        // 审阅时的前后对比：旧版本和整块删掉的内容淡红底显示在旁边，真正变了的字再深一档
         let diff_view = if presenting { None } else { self.agent_diff_view() };
         self.video_viewport_bounds.borrow_mut().clear();
         // 放映时没有光标块：取一个越界下标，所有「光标在这一块」的判断都不成立
@@ -439,6 +441,19 @@ impl MarkdownWorkspace {
                     );
                 }
             }
+        };
+
+        // 某块自己有没有对比底色；某块最上（最下）一行是不是对比行
+        let review_tinted = |id: u64| {
+            review_marks.contains(&id)
+                || diff_view.as_ref().is_some_and(|v| !v.ghosts(id, true).is_empty() || !v.ghosts(id, false).is_empty())
+        };
+        let review_edge = |i: usize, top: bool| {
+            diff_view.as_ref().is_some_and(|v| {
+                self.doc.blocks.get(i).map(RichBlock::id).is_some_and(|id| {
+                    review_marks.contains(&id) || !v.ghosts(id, top).is_empty()
+                })
+            })
         };
 
         for (idx, maybe_node) in host_blocks {
@@ -885,6 +900,8 @@ impl MarkdownWorkspace {
                 let agent = self.agent_flash_intensity(block_id, now);
                 // AI 改过的块闪系统绿（和对比标记一致），跳转定位仍用强调色
                 let flash_color = if agent > beacon { pal.diff_added } else { pal.accent };
+                // 带对比底色的块加深自己的底色来示意，不另外盖一层
+                let agent = if diff_view.is_some() && review_tinted(block_id) { 0.0 } else { agent };
                 Some(beacon.max(agent))
                     .and_then(|intensity| {
                         (intensity > 0.002).then(|| {
@@ -904,8 +921,14 @@ impl MarkdownWorkspace {
                     })
             };
 
-            // 新加或改过的块：正文左侧一道系统绿竖条（不加底色，逐字的红绿标记说明改了什么；旧版本那行是红条）
+            // 新加或改过的块整行淡绿底，改前的内容在上面、淡红底；和上下块的改动挨着时底色连成一片。
+            // 关掉前后对比时只留左侧细条
             let review_mark = review_marks.contains(&block_id);
+            let (ghosts_above, ghosts_below) =
+                diff_view.as_ref().map_or((&[][..], &[][..]), |v| (v.ghosts(block_id, true), v.ghosts(block_id, false)));
+            let has_diff = review_mark || !ghosts_above.is_empty() || !ghosts_below.is_empty();
+            let mut gutter_handle = gutter_handle;
+            let body_handle = if has_diff { gutter_handle.take() } else { None };
 
             let mut item_box = div()
                 .id(("blk-row", block_id))
@@ -932,37 +955,24 @@ impl MarkdownWorkspace {
                     } else {
                         rendered
                     };
-                    let body = if review_mark {
-                        div()
-                            .relative()
-                            .w_full()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(-6.))
-                                    .top(px(-2.))
-                                    .bottom(px(-2.))
-                                    .w(px(3.))
-                                    .rounded_full()
-                                    .bg(pal.diff_added),
-                            )
-                            .child(body)
-                            .into_any_element()
+                    if has_diff {
+                        let boost = self.agent_flash_intensity(block_id, std::time::Instant::now());
+                        let rows = ReviewRows {
+                            above: ghosts_above,
+                            below: ghosts_below,
+                            marked: review_mark,
+                            card: has_own_surface(block),
+                            tint: diff_view.is_some(),
+                            // 上一块的最后一行、下一块的第一行也是改动时，中间的外边距一起铺上底色
+                            joined_above: idx.checked_sub(1).is_some_and(|i| review_edge(i, false)).then_some(mt_px),
+                            joined_below: review_edge(idx + 1, true).then_some(mb_px),
+                            indent: indent_px,
+                            boost,
+                        };
+                        let metrics = GhostMetrics { font_size, line_height, body_weight: &body_weight, marker_col, zoom, base_dir: base_dir_for_html.as_deref() };
+                        self.render_review_rows(rows, body, body_handle, &metrics, &rcx, pal, locale, window, cx)
                     } else {
                         body
-                    };
-                    match diff_view.as_ref().filter(|v| v.ghosts(block_id, true).is_some() || v.ghosts(block_id, false).is_some()) {
-                        Some(v) => {
-                            let ghosts = |above: bool| {
-                                v.ghosts(block_id, above)
-                                    .into_iter()
-                                    .flatten()
-                                    .map(|g| crate::workspace::chrome::agent_review_bar::render_ghost(g, pal, dark, font_size, line_height, &body_weight))
-                                    .collect::<Vec<_>>()
-                            };
-                            v_flex().w_full().children(ghosts(true)).child(body).children(ghosts(false)).into_any_element()
-                        }
-                        None => body,
                     }
                 });
 
@@ -981,9 +991,15 @@ impl MarkdownWorkspace {
         // 构造选区、IME 组合态与查找高亮 decorations
         let mut decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>> = HashMap::new();
         if let Some(v) = &diff_view {
-            let insert_color = pal.diff_added.opacity(if dark { 0.25 } else { 0.18 });
             for (key, ranges) in &v.inserts {
-                decorations.entry(*key).or_default().extend(ranges.iter().map(|r| (r.clone(), insert_color)));
+                decorations.entry(*key).or_default().extend(ranges.iter().map(|r| (r.clone(), pal.diff_added_word)));
+            }
+            for (key, ranges) in &v.deletes {
+                decorations.entry(*key).or_default().extend(ranges.iter().map(|r| (r.clone(), pal.diff_removed_word)));
+            }
+            for g in v.above.values().chain(v.below.values()).flatten() {
+                let key = encode_block_leaf_key(g.old.block.id());
+                decorations.entry(key).or_default().extend(g.marked.iter().map(|r| (r.clone(), pal.diff_removed_word)));
             }
         }
         let find_hits: &[_] = if presenting { &[] } else { &self.find.hits };

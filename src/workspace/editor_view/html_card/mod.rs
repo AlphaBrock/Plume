@@ -1660,8 +1660,8 @@ mod tests {
         assert_eq!(f1.as_deref(), Some("性能"));
 
         // 2. 子目录相对链接（带 `./` 前缀）与上级目录回退到工作区根目录
-        let (p2, f2) = resolve_local_link_path("./docs/HOT_UPDATE_DESIGN.md", Some(root), None)
-            .expect("resolve ./docs/HOT_UPDATE_DESIGN.md");
+        let (p2, f2) = resolve_local_link_path("./docs/design/HOT_UPDATE_DESIGN.md", Some(root), None)
+            .expect("resolve ./docs/design/HOT_UPDATE_DESIGN.md");
         assert!(p2.ends_with("HOT_UPDATE_DESIGN.md"));
         assert!(f2.is_none());
 

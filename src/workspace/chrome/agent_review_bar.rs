@@ -1,5 +1,6 @@
-//! AI 改动的正文内审阅（设计文档 7.2）：被 AI 改过的块左侧一道色条加淡底色，一直留到用户“保留”或“撤销”；
-//! 编辑区底部居中浮出审阅条（参照 VS Code 的编辑区浮条和 Zed 的 agent diff 工具栏，只放图标和两个按钮）：
+//! AI 改动的正文内审阅（设计文档 7.2）：被 AI 改过的块整行淡绿底，改前的内容按原来的样式
+//! 淡红底显示在上面（画法见 `diff_mark`），一直留到用户“保留”或“撤销”；
+//! 编辑区底部居中浮出审阅条（参照 VS Code 的编辑区浮条和 Zed 的 agent diff 工具栏，只放图标，说明都在提示里）：
 //! AI 操作期间一个转圈图标（说明在提示里）、逐处跳转、保留、撤销、下一个文件；需要确认的操作也在这里问。
 //! 只在编辑区显示，主页和设置页上的确认请求转到右侧 AI 面板。
 //!
@@ -14,16 +15,16 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Selectable, Sizable, WindowExt, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, HighlightStyle, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StrikethroughStyle, Styled, StyledText, TestSupportExt, Window, div, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
+    TestSupportExt, Window, div, px,
 };
 
 use crate::markdown::richtext::LeafAddr;
-use crate::markdown::style::BodyWeight;
 use crate::ui::motion;
 use crate::ui::theme::Palette;
 use crate::workspace::chrome::agent_panel::step_text;
-use crate::workspace::substates::agent::{AgentFlash, GhostAnchor, ReviewChange};
+use crate::workspace::chrome::diff_mark::emphasis;
+use crate::workspace::substates::agent::{AgentFlash, GhostAnchor, OldBlock, ReviewChange};
 use crate::workspace::types::lucide_icon;
 use crate::workspace::{EditorViewMode, MarkdownWorkspace};
 
@@ -49,13 +50,12 @@ pub(in crate::workspace) fn group_hunks(marked: &[bool]) -> Vec<Vec<usize>> {
     hunks
 }
 
-/// 正文里显示的一段旧文字（改前的版本或整块删掉的内容）：不是文档内容，不能编辑、不会保存
+/// 正文里显示的一块旧内容（改前的版本或整块删掉的内容）：不是文档内容，不能编辑、不会保存
 pub(in crate::workspace) struct Ghost {
+    pub(in crate::workspace) old: OldBlock,
     pub(in crate::workspace) text: String,
-    /// 划掉的部分；整块删掉时是整段
-    pub(in crate::workspace) struck: Vec<std::ops::Range<usize>>,
-    /// 整块删掉的内容（整块淡红底）
-    pub(in crate::workspace) whole: bool,
+    /// 要加深的字；整块删掉时为空，整行的底色已经说明了
+    pub(in crate::workspace) marked: Vec<std::ops::Range<usize>>,
 }
 
 /// 当前文档这一帧要显示的前后对比
@@ -63,39 +63,19 @@ pub(in crate::workspace) struct Ghost {
 pub(in crate::workspace) struct DiffView {
     /// 新加的字（按叶子键，字节区间）
     pub(in crate::workspace) inserts: std::collections::HashMap<u64, Vec<std::ops::Range<usize>>>,
+    /// 旧表格里删去的字（按叶子键）
+    pub(in crate::workspace) deletes: std::collections::HashMap<u64, Vec<std::ops::Range<usize>>>,
     /// 显示在某块上面 / 下面的旧文字
     pub(in crate::workspace) above: std::collections::HashMap<u64, Vec<Ghost>>,
     pub(in crate::workspace) below: std::collections::HashMap<u64, Vec<Ghost>>,
 }
 
 impl DiffView {
-    /// 某块上下的旧文字，按顺序画成划掉的灰字
-    pub(in crate::workspace) fn ghosts(&self, block: u64, above: bool) -> Option<&Vec<Ghost>> {
-        if above { self.above.get(&block) } else { self.below.get(&block) }
+    /// 某块上面 / 下面的旧内容，按显示顺序
+    pub(in crate::workspace) fn ghosts(&self, block: u64, above: bool) -> &[Ghost] {
+        let side = if above { &self.above } else { &self.below };
+        side.get(&block).map_or(&[], Vec::as_slice)
     }
-}
-
-/// 一段旧文字：删去的部分淡红底加删除线（和 VS Code 一样红删绿增），其余淡灰；整块删掉的内容整块淡红底
-pub(in crate::workspace) fn render_ghost(g: &Ghost, pal: Palette, dark: bool, font_size: f32, line_height: f32, weight: &BodyWeight) -> AnyElement {
-    let struck = HighlightStyle {
-        color: Some(pal.text),
-        background_color: (!g.whole).then(|| pal.diff_removed.opacity(if dark { 0.28 } else { 0.18 })),
-        strikethrough: Some(StrikethroughStyle { thickness: px(1.), color: Some(pal.diff_removed) }),
-        ..Default::default()
-    };
-    weight
-        .apply(div())
-        .relative()
-        .w_full()
-        .my(px(2.))
-        .text_size(px(font_size))
-        .line_height(px(line_height))
-        .text_color(pal.text_dimmed)
-        // 旧内容左侧一道系统红竖条，和新内容的绿条对齐
-        .child(div().absolute().left(px(-6.)).top(px(0.)).bottom(px(0.)).w(px(3.)).rounded_full().bg(pal.diff_removed))
-        .when(g.whole, |d| d.rounded(px(4.)).bg(pal.diff_removed.opacity(if dark { 0.16 } else { 0.10 })))
-        .child(StyledText::new(SharedString::from(g.text.clone())).with_highlights(g.struck.iter().map(|r| (r.clone(), struck))))
-        .into_any_element()
 }
 
 impl MarkdownWorkspace {
@@ -119,14 +99,27 @@ impl MarkdownWorkspace {
                     && self.doc.leaf_rendered_text(LeafAddr::Block(ix)) == d.new_text
                     && let Some(key) = self.doc.leaf_key_for(LeafAddr::Block(ix))
                 {
-                    view.inserts.entry(key).or_default().extend(d.inserted.iter().cloned());
+                    view.inserts.entry(key).or_default().extend(emphasis(&d.new_text, &d.inserted));
                 }
-                if !d.deleted.is_empty() {
-                    view.above.entry(d.block).or_default().push(Ghost { text: d.old_text.clone(), struck: d.deleted.clone(), whole: false });
+                // 只多了字：旧的那行和新的一样，不用重复一遍。文字没变就是只改了格式，要看到旧的才知道变了什么
+                if !d.deleted.is_empty() || d.inserted.is_empty() {
+                    let marked = emphasis(&d.old_text, &d.deleted);
+                    view.above.entry(d.block).or_default().push(Ghost { old: d.old.clone(), text: d.old_text.clone(), marked });
+                }
+            }
+            for c in &r.diff.cells {
+                match c.now {
+                    None => view.deletes.entry(c.key).or_default().extend(c.ranges.iter().cloned()),
+                    Some((block, row, col)) => {
+                        let Some(&block) = index.get(&block) else { continue };
+                        if self.doc.leaf_rendered_text(LeafAddr::TableCell { block, row, col }) == c.text {
+                            view.inserts.entry(c.key).or_default().extend(c.ranges.iter().cloned());
+                        }
+                    }
                 }
             }
             for g in &r.diff.ghosts {
-                let ghost = Ghost { text: g.text.clone(), struck: std::iter::once(0..g.text.len()).collect(), whole: true };
+                let ghost = Ghost { old: g.old.clone(), text: g.text.clone(), marked: Vec::new() };
                 match g.anchor {
                     GhostAnchor::Before(id) if index.contains_key(&id) => view.above.entry(id).or_default().push(ghost),
                     GhostAnchor::After(id) if index.contains_key(&id) => view.below.entry(id).or_default().push(ghost),
@@ -155,7 +148,7 @@ impl MarkdownWorkspace {
         self.agent_tab_reviews(ix).into_iter().flat_map(|r| r.blocks).collect()
     }
 
-    /// 当前文档里新加或改过的块（左侧画绿色竖条；源码模式和主页上不标）。
+    /// 当前文档里新加或改过的块（整行淡绿底；源码模式和主页上不标）。
     /// 只因为旁边整块删掉了内容才算进审阅的块不画，删掉的内容自己用红色显示
     pub(in crate::workspace) fn agent_review_block_set(&self) -> HashSet<u64> {
         if self.show_home || self.mode != EditorViewMode::Wysiwyg || self.agent.reviews.is_empty() {
@@ -198,7 +191,7 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
-    /// 审阅条上的 ‹ ›：跳到上一处 / 下一处（`delta == 0` 跳到当前这处）
+    /// 审阅条上的 ↑ ↓：跳到上一处 / 下一处（`delta == 0` 跳到当前这处）
     pub(in crate::workspace) fn agent_review_jump(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let hunks = self.agent_review_hunks(self.active_tab);
         if hunks.is_empty() {
@@ -428,7 +421,7 @@ impl MarkdownWorkspace {
                     })
                     .when(*hunks > 0, |d| {
                         d.child(
-                            icon_btn("agent-review-prev", "icons/chevron-left.svg", locale.text("agent_review_prev"))
+                            icon_btn("agent-review-prev", "icons/arrow-up.svg", locale.text("agent_review_prev"))
                                 .on_click(cx.listener(|this, _, window, cx| this.agent_review_jump(-1, window, cx))),
                         )
                         .when(!compact, |d| {
@@ -442,7 +435,7 @@ impl MarkdownWorkspace {
                             )
                         })
                         .child(
-                            icon_btn("agent-review-next", "icons/chevron-right.svg", locale.text("agent_review_next"))
+                            icon_btn("agent-review-next", "icons/arrow-down.svg", locale.text("agent_review_next"))
                                 .on_click(cx.listener(|this, _, window, cx| this.agent_review_jump(1, window, cx))),
                         )
                         .child(
@@ -461,19 +454,11 @@ impl MarkdownWorkspace {
                         )
                         .child(div().w(px(4.)).flex_none())
                         .child(
-                            Button::new("agent-review-keep")
-                                .primary()
-                                .small()
-                                .rounded_full()
-                                .label(locale.text("agent_review_keep"))
+                            icon_btn("agent-review-keep", "icons/check.svg", locale.text("agent_review_keep"))
                                 .on_click(cx.listener(|this, _, _, cx| this.agent_keep_active_reviews(cx))),
                         )
                         .child(
-                            Button::new("agent-review-undo")
-                                .ghost()
-                                .small()
-                                .rounded_full()
-                                .label(locale.text("agent_review_undo"))
+                            icon_btn("agent-review-undo", "icons/undo-2.svg", locale.text("agent_review_undo"))
                                 .on_click(cx.listener(|this, _, window, cx| this.agent_undo_active_reviews(window, cx))),
                         )
                         .when(*next_file, |d| {

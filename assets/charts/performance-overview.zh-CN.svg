@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" class="root" viewBox="0 0 880 634" width="880" height="634" role="img" aria-label="Plume performance at a glance">
+<svg xmlns="http://www.w3.org/2000/svg" class="root" viewBox="0 0 880 634" width="880" height="634" role="img" aria-label="Plume 性能一览">
 
 <style>
   .root { --surface:#ffffff; --tile:#f5f6f8; --text:#191919; --text2:#666666; --rule:#d9d9d9; --bar:#257de0; }
@@ -23,31 +23,31 @@
 </style>
 
 <rect class="bg" width="880" height="634" rx="8"/>
-<text class="title" x="20" y="34">Plume performance at a glance</text>
-<text class="sub t2" x="20" y="56">Release build measured end to end by launching the real Plume.exe. Lower is better everywhere.</text>
+<text class="title" x="20" y="34">Plume 性能一览</text>
+<text class="sub t2" x="20" y="56">Release 构建，直接启动真实的 Plume.exe 端到端测量。所有指标都是越低越好。</text>
 <rect class="tile" x="20.0" y="76" width="160.0" height="86" rx="8"/>
 <text class="big" x="34.0" y="110">305 ms</text>
-<text class="tl" x="34.0" y="132">Start to first frame</text>
-<text class="tl t2" x="34.0" y="148">empty window</text>
+<text class="tl" x="34.0" y="132">启动到首帧</text>
+<text class="tl t2" x="34.0" y="148">空窗口</text>
 <rect class="tile" x="190.0" y="76" width="160.0" height="86" rx="8"/>
 <text class="big" x="204.0" y="110">67 MB</text>
-<text class="tl" x="204.0" y="132">Steady memory</text>
-<text class="tl t2" x="204.0" y="148">empty window, Private</text>
+<text class="tl" x="204.0" y="132">稳定内存</text>
+<text class="tl t2" x="204.0" y="148">空窗口，Private</text>
 <rect class="tile" x="360.0" y="76" width="160.0" height="86" rx="8"/>
 <text class="big" x="374.0" y="110">9.5 ms</text>
-<text class="tl" x="374.0" y="132">Key to screen</text>
-<text class="tl t2" x="374.0" y="148">1 MB document, P50</text>
+<text class="tl" x="374.0" y="132">按键到上屏</text>
+<text class="tl t2" x="374.0" y="148">1 MB 文档，P50</text>
 <rect class="tile" x="530.0" y="76" width="160.0" height="86" rx="8"/>
 <text class="big" x="544.0" y="110">0.04 %</text>
-<text class="tl" x="544.0" y="132">Idle CPU</text>
-<text class="tl t2" x="544.0" y="148">empty window, one core</text>
+<text class="tl" x="544.0" y="132">空闲 CPU</text>
+<text class="tl t2" x="544.0" y="148">空窗口，单核占比</text>
 <rect class="tile" x="700.0" y="76" width="160.0" height="86" rx="8"/>
-<text class="big" x="714.0" y="110">15.7 MB</text>
-<text class="tl" x="714.0" y="132">Windows installer</text>
-<text class="tl t2" x="714.0" y="148">no Electron runtime</text>
-<text class="ptitle" x="20.0" y="192">Documents ready after launch (ms)</text>
-<text class="lbl t2" x="20.0" y="218">Empty window</text>
-<path class="bar" d="M112.0,206.0 H144.8 Q148.8,206.0 148.8,210.0 V216.0 Q148.8,220.0 144.8,220.0 H112.0 Z"><title>Empty window: 305</title></path>
+<text class="big" x="714.0" y="110">18.2 MB</text>
+<text class="tl" x="714.0" y="132">Windows 安装包</text>
+<text class="tl t2" x="714.0" y="148">无 Electron 运行时</text>
+<text class="ptitle" x="20.0" y="192">启动后文档就绪时间（ms）</text>
+<text class="lbl t2" x="20.0" y="218">空窗口</text>
+<path class="bar" d="M112.0,206.0 H144.8 Q148.8,206.0 148.8,210.0 V216.0 Q148.8,220.0 144.8,220.0 H112.0 Z"><title>空窗口: 305</title></path>
 <text class="num" x="154.8" y="218">305</text>
 <text class="lbl t2" x="20.0" y="242">1 × 10 KB</text>
 <path class="bar" d="M112.0,230.0 H152.0 Q156.0,230.0 156.0,234.0 V240.0 Q156.0,244.0 152.0,244.0 H112.0 Z"><title>1 × 10 KB: 365</title></path>
@@ -65,9 +65,9 @@
 <path class="bar" d="M112.0,326.0 H365.0 Q369.0,326.0 369.0,330.0 V336.0 Q369.0,340.0 365.0,340.0 H112.0 Z"><title>10 × 1 MB: 2,131</title></path>
 <text class="num" x="375.0" y="338">2,131</text>
 <line class="base" x1="112.0" y1="202" x2="112.0" y2="344"/>
-<text class="ptitle" x="455.0" y="192">Steady memory, Private (MB)</text>
-<text class="lbl t2" x="455.0" y="218">Empty window</text>
-<path class="bar" d="M547.0,206.0 H654.9 Q658.9,206.0 658.9,210.0 V216.0 Q658.9,220.0 654.9,220.0 H547.0 Z"><title>Empty window: 67</title></path>
+<text class="ptitle" x="455.0" y="192">稳定内存，Private（MB）</text>
+<text class="lbl t2" x="455.0" y="218">空窗口</text>
+<path class="bar" d="M547.0,206.0 H654.9 Q658.9,206.0 658.9,210.0 V216.0 Q658.9,220.0 654.9,220.0 H547.0 Z"><title>空窗口: 67</title></path>
 <text class="num" x="664.9" y="218">67</text>
 <text class="lbl t2" x="455.0" y="242">1 × 10 KB</text>
 <path class="bar" d="M547.0,230.0 H696.1 Q700.1,230.0 700.1,234.0 V240.0 Q700.1,244.0 696.1,244.0 H547.0 Z"><title>1 × 10 KB: 91</title></path>
@@ -85,9 +85,9 @@
 <path class="bar" d="M547.0,326.0 H760.8 Q764.8,326.0 764.8,330.0 V336.0 Q764.8,340.0 760.8,340.0 H547.0 Z"><title>10 × 1 MB: 130</title></path>
 <text class="num" x="770.8" y="338">130</text>
 <line class="base" x1="547.0" y1="202" x2="547.0" y2="344"/>
-<text class="ptitle" x="20.0" y="396">Key to screen while typing, P50 (ms)</text>
-<text class="lbl t2" x="20.0" y="422">Rich content</text>
-<path class="bar" d="M112.0,410.0 H192.6 Q196.6,410.0 196.6,414.0 V420.0 Q196.6,424.0 192.6,424.0 H112.0 Z"><title>Rich content: 5.5</title></path>
+<text class="ptitle" x="20.0" y="396">打字时按键到上屏，P50（ms）</text>
+<text class="lbl t2" x="20.0" y="422">富内容文档</text>
+<path class="bar" d="M112.0,410.0 H192.6 Q196.6,410.0 196.6,414.0 V420.0 Q196.6,424.0 192.6,424.0 H112.0 Z"><title>富内容文档: 5.5</title></path>
 <text class="num" x="202.6" y="422">5.5</text>
 <text class="lbl t2" x="20.0" y="446">1 × 10 KB</text>
 <path class="bar" d="M112.0,434.0 H228.0 Q232.0,434.0 232.0,438.0 V444.0 Q232.0,448.0 228.0,448.0 H112.0 Z"><title>1 × 10 KB: 7.8</title></path>
@@ -100,10 +100,10 @@
 <text class="num" x="373.5" y="494">16.6</text>
 <line class="base" x1="112.0" y1="406" x2="112.0" y2="500"/>
 <line class="ref" x1="369.0" y1="404" x2="369.0" y2="518"/>
-<text class="small t2" x="363.0" y="516" text-anchor="end">16.7 ms = one 60 Hz frame</text>
-<text class="ptitle" x="455.0" y="396">Idle CPU (% of one core)</text>
-<text class="lbl t2" x="455.0" y="422">Empty window</text>
-<path class="bar" d="M547.0,410.0 H547.3 Q551.3,410.0 551.3,414.0 V420.0 Q551.3,424.0 547.3,424.0 H547.0 Z"><title>Empty window: 0.04</title></path>
+<text class="small t2" x="363.0" y="516" text-anchor="end">16.7 ms = 60 Hz 一帧</text>
+<text class="ptitle" x="455.0" y="396">空闲 CPU（单核占比 %）</text>
+<text class="lbl t2" x="455.0" y="422">空窗口</text>
+<path class="bar" d="M547.0,410.0 H547.3 Q551.3,410.0 551.3,414.0 V420.0 Q551.3,424.0 547.3,424.0 H547.0 Z"><title>空窗口: 0.04</title></path>
 <text class="num" x="557.3" y="422">0.04</text>
 <text class="lbl t2" x="455.0" y="446">1 × 10 KB</text>
 <path class="bar" d="M547.0,434.0 H567.8 Q571.8,434.0 571.8,438.0 V444.0 Q571.8,448.0 567.8,448.0 H547.0 Z"><title>1 × 10 KB: 0.23</title></path>
@@ -122,6 +122,6 @@
 <text class="num" x="732.3" y="542">1.66</text>
 <line class="base" x1="547.0" y1="406" x2="547.0" y2="548"/>
 <line class="base" x1="20" y1="578" x2="860" y2="578"/>
-<text class="small t2" x="20" y="594">i5-12600KF / RTX 4070 SUPER / 180 Hz, Windows 11. Load from the 2026-12-14 run (median of 5), the rest from the 2026-12-15 run.</text>
-<text class="small t2" x="20" y="610">Rich content: 30 sections with Mermaid, math, code, tables and images. Full method in docs/BENCHMARK.md.</text>
+<text class="small t2" x="20" y="594">i5-12600KF / RTX 4070 SUPER / 180 Hz，Windows 11。加载数据取自 2026-12-14（5 次中位数），其余取自 2026-12-15。</text>
+<text class="small t2" x="20" y="610">富内容文档含 30 节 Mermaid、公式、代码、表格与图片。完整方法见 docs/BENCHMARK.zh-CN.md。</text>
 </svg>

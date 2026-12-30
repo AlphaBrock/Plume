@@ -560,6 +560,7 @@ impl MarkdownWorkspace {
         self.restore_tree_or_workspace_focus(window, cx);
         Self::open_confirm_alert_dialog(
             title,
+            None,
             move |footer, _, _| {
                 let weak_ok = weak.clone();
                 let path = path.clone();

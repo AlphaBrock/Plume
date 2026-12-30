@@ -749,6 +749,10 @@ pub struct MarkdownWorkspace {
     agent_panel_tween: motion::Spring,
     shortcuts_filter_input: Entity<InputState>,
     shortcuts_scroll: ScrollHandle,
+    /// 快捷键抽屉里展开着的那组
+    shortcuts_group: Option<chrome::shortcuts_drawer::ShortcutGroup>,
+    /// 设置页「快捷键」选中的标签
+    shortcuts_page: chrome::shortcuts_drawer::ShortcutPage,
     format_bar_tween: motion::Spring,
     /// 行/块增删时的双向流式亚像素位移动效（回车/插块下移展开、退格/删块上移收拢）
     flow_shift_anim: Option<FlowShiftAnim>,
@@ -1066,7 +1070,7 @@ impl Render for MarkdownWorkspace {
         let history_overlay = self.render_history_overlay(pal, window, cx);
         let app_menu_overlay = self.render_app_menu(pal, window, cx);
         let shortcuts_drawer = self
-            .render_shortcuts_drawer(pal, shortcuts_outer_w, cx)
+            .render_shortcuts_drawer(pal, shortcuts_outer_w, window, cx)
             .filter(|_| !self.chrome_hidden());
         let agent_panel_outer_w = self.agent_panel_tween.value().max(0.0);
         let agent_panel = self
@@ -1105,6 +1109,7 @@ impl Render for MarkdownWorkspace {
             } else {
                 let main_area: AnyElement = match self.mode {
                     EditorViewMode::SourceCode => div()
+                        .key_context(editing::keymap::SOURCE_KEY_CONTEXT)
                         .flex_1()
                         .w_full()
                         .h_full()

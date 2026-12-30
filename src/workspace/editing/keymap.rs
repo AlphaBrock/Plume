@@ -1,8 +1,12 @@
 //! 全局与 WYSIWYG 模式快捷键分发（`on_key_down`）。
 
-use gpui_kit::{App, Context, KeyDownEvent, Keystroke, Window};
+use gpui_kit::{App, Context, KeyBinding, KeyDownEvent, Keystroke, Window};
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::WindowExt;
+use gpui_kit::component::input::{
+    CopyLineDown, CopyLineUp, DeleteLine, MoveLineDown, MoveLineUp, SelectAllOccurrences, SelectNextOccurrence,
+    ToggleComments,
+};
 
 use crate::markdown::lang;
 use crate::markdown::richtext::{InlineFormat, LeafAddr, RichBlock, RichDoc};
@@ -20,10 +24,26 @@ gpui_kit::actions!(plume, [EditorTab, EditorShiftTab]);
 /// `on_key_down` 执行，编辑区就收不到 Tab；在更深一层的上下文里把 Tab 绑回编辑区自己处理。
 pub(crate) const KEY_CONTEXT: &str = "MarkdownWorkspace";
 
+/// 源码编辑器外面一层的按键上下文
+pub(crate) const SOURCE_KEY_CONTEXT: &str = "MarkdownSource";
+
+/// 只在源码编辑器里生效。Ctrl+D 在输入框里本来是向后删一个字符，Alt+↑/↓ 是切换函数签名提示，
+/// 这里后注册，同一层上下文里以后注册的为准。删除整行没有用 VS Code 的 Ctrl+Shift+K，
+/// 那是插入代码块，两种模式都能用
+const SOURCE_INPUT: &str = "MarkdownSource > Input";
+
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        gpui_kit::KeyBinding::new("tab", EditorTab, Some(KEY_CONTEXT)),
-        gpui_kit::KeyBinding::new("shift-tab", EditorShiftTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("tab", EditorTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", EditorShiftTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-d", SelectNextOccurrence, Some(SOURCE_INPUT)),
+        KeyBinding::new("ctrl-shift-l", SelectAllOccurrences, Some(SOURCE_INPUT)),
+        KeyBinding::new("alt-up", MoveLineUp, Some(SOURCE_INPUT)),
+        KeyBinding::new("alt-down", MoveLineDown, Some(SOURCE_INPUT)),
+        KeyBinding::new("alt-shift-up", CopyLineUp, Some(SOURCE_INPUT)),
+        KeyBinding::new("alt-shift-down", CopyLineDown, Some(SOURCE_INPUT)),
+        KeyBinding::new("ctrl-shift-backspace", DeleteLine, Some(SOURCE_INPUT)),
+        KeyBinding::new("alt-shift-a", ToggleComments, Some(SOURCE_INPUT)),
     ]);
 }
 
