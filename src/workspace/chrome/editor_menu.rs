@@ -686,6 +686,7 @@ impl MarkdownWorkspace {
             match block {
                 RichBlock::CodeBlock { code, .. } if block.is_mermaid() => self.mermaid_entries(locale, id, code, cx),
                 RichBlock::CodeBlock { code, .. } if block.is_whiteboard() => self.whiteboard_entries(locale, id, code),
+                RichBlock::CodeBlock { code, .. } if block.is_carousel() => self.carousel_entries(locale, id, code),
                 RichBlock::MathBlock { tex, .. } => {
                     let end = tex.len();
                     vec![
@@ -760,6 +761,27 @@ impl MarkdownWorkspace {
             })
             .icon("icons/image.svg", None)
             .disabled(!drawn),
+            copy_text_entry(locale.text("ctx_copy_source"), code.to_string()),
+            MenuEntry::separator(),
+        ]
+    }
+
+    fn carousel_entries(&self, locale: Locale, id: u64, code: &str) -> Vec<MenuEntry> {
+        let image = self.carousel_image(id);
+        let editing = self.editing_mermaid_id == Some(id);
+        vec![
+            MenuEntry::item(locale.text("image_zoom"), {
+                let image = image.clone();
+                move |this, window, cx| {
+                    if let Some((alt, url)) = image.clone() {
+                        this.open_image_lightbox(url, alt, window, cx);
+                    }
+                }
+            })
+            .icon("icons/maximize-2.svg", None)
+            .disabled(image.is_none()),
+            edit_source_entry(locale, editing, move |this, window, cx| this.toggle_mermaid_edit(id, window, cx)),
+            MenuEntry::separator(),
             copy_text_entry(locale.text("ctx_copy_source"), code.to_string()),
             MenuEntry::separator(),
         ]
@@ -1151,6 +1173,7 @@ fn delete_label(locale: Locale, block: &RichBlock) -> &'static str {
     match block {
         _ if block.is_mermaid() => locale.text("ctx_delete_mermaid"),
         _ if block.is_whiteboard() => locale.text("ctx_delete_whiteboard"),
+        _ if block.is_carousel() => locale.text("ctx_delete_carousel"),
         RichBlock::CodeBlock { .. } => locale.text("ctx_delete_code"),
         RichBlock::MathBlock { .. } => locale.text("ctx_delete_math"),
         _ if block.video_src().is_some_and(|src| !video_player::is_audio_only(&src, None)) => {

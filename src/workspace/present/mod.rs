@@ -362,6 +362,12 @@ impl MarkdownWorkspace {
 
     pub(super) fn step_slide(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(p) = self.presentation.as_ref() else { return };
+        // 本页有轮播图时先把它翻完，再换放映页
+        let blocks = p.slides.get(p.current).cloned().unwrap_or_default();
+        if self.step_carousel(blocks, forward, cx) {
+            return;
+        }
+        let Some(p) = self.presentation.as_ref() else { return };
         let next = if forward { p.current + 1 } else { p.current.saturating_sub(1) };
         self.go_to_slide(next, cx);
     }

@@ -1,6 +1,7 @@
 //! Markdown 核心：块级/行内解析、富文本模型、语法高亮、排版样式、语言清单与 Emoji 目录。
 
 pub mod blocks;
+pub mod carousel;
 pub mod emoji;
 pub mod highlight;
 pub mod html_ast;

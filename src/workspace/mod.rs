@@ -570,6 +570,8 @@ pub struct MarkdownWorkspace {
     last_mermaid_preview: RefCell<HashMap<u64, mermaid_engine::MermaidDiagram>>,
     /// 各 Mermaid 卡片里图表实际可用的宽度（上一帧量出来的）：按它光栅化，图不会再被 GPU 缩放
     mermaid_avail_w: Rc<RefCell<HashMap<u64, f32>>>,
+    /// 轮播图解析好的各页，以及各自看到第几页
+    carousels: RefCell<HashMap<u64, editor_view::media_cards::carousel::Carousel>>,
     /// 白板阅读态卡片最近一次成图与实测可用宽度（重绘不跳高、按实测宽度清晰光栅化）
     last_whiteboard_preview: RefCell<HashMap<u64, crate::media::whiteboard_engine::WhiteboardDiagram>>,
     whiteboard_avail_w: Rc<RefCell<HashMap<u64, f32>>>,

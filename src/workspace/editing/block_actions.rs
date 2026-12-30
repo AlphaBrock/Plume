@@ -114,13 +114,7 @@ impl MarkdownWorkspace {
         if let Some(RichBlock::CodeBlock { id, code, .. }) = self.doc.blocks.get(next) {
             let id = *id;
             let code = code.clone();
-            self.editing_mermaid_id = Some(id);
-            self.with_sync_suppressed(|this| {
-                this.mermaid_input.update(cx, |s, cx| {
-                    s.set_value(code, window, cx);
-                    s.focus(window, cx);
-                });
-            });
+            self.open_card_source(id, code, window, cx);
         }
         cx.notify();
     }

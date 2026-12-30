@@ -1,6 +1,7 @@
 //! 媒体与富块卡片渲染：Mermaid 图表卡片、行内视频卡片、`[TOC]` 目录块与公式块。
 //! 这里是各种卡片共用的骨架、标题栏按钮和源码框行数估算，每种卡片在各自的子模块里。
 
+pub(in crate::workspace) mod carousel;
 mod diagram;
 mod toc;
 mod video;
@@ -14,7 +15,7 @@ use gpui_kit::prelude::*;
 
 use crate::ui::theme::Palette;
 
-/// 供 Mermaid、白板与视频/音频卡片共用的统一卡片骨架（12px 圆角、底色、边框、36px 标题栏、悬停边框与单击拦截）。
+/// 供 Mermaid、轮播图、白板与视频/音频卡片共用的统一卡片骨架（12px 圆角、底色、边框、36px 标题栏、悬停边框与单击拦截）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn diagram_card_shell(
     id: (&'static str, u64),
@@ -123,6 +124,35 @@ pub(super) fn diagram_icon_btn(
                 })
         })
         .child(Icon::default().path(icon).size(px(14.)))
+}
+
+/// 图片、表格右上角的「放大查看」按钮：鼠标移到 `group` 上才出现，位置由调用方给
+pub(in crate::workspace) fn hover_zoom_btn(
+    id: impl Into<gpui_kit::ElementId>,
+    group: gpui_kit::SharedString,
+    tip: &'static str,
+    pal: Palette,
+    cx: &gpui_kit::App,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .absolute()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded(px(6.))
+        .bg(pal.card_surface.opacity(0.92))
+        .border_1()
+        .border_color(pal.border)
+        .text_color(pal.text_muted)
+        .shadow(crate::ui::theme::card_shadow(cx))
+        .cursor_pointer()
+        .opacity(0.0)
+        .group_hover(group, |s| s.opacity(1.0))
+        .hover(move |s| s.bg(pal.card_surface).text_color(pal.text))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+        .child(Icon::default().path("icons/maximize-2.svg").size(px(13.)))
 }
 
 /// 估算软换行等宽代码编辑器在给定可用宽度下占用的可视行数（模拟标点/空格断行并计入宽字符宽度）。

@@ -480,9 +480,13 @@ impl RichBlock {
         )
     }
 
-    /// 不可在正文流中直接文本编辑的卡片型代码块（Mermaid 图表与 Excalidraw 白板）。
+    pub fn is_carousel(&self) -> bool {
+        matches!(self, Self::CodeBlock { lang, .. } if crate::markdown::carousel::is_carousel_lang(lang))
+    }
+
+    /// 不可在正文流中直接文本编辑的卡片型代码块（Mermaid 图表、Excalidraw 白板与轮播图）。
     pub fn is_card_block(&self) -> bool {
-        self.is_mermaid() || self.is_whiteboard()
+        self.is_mermaid() || self.is_whiteboard() || self.is_carousel()
     }
 
     /// 若当前块为 `<video ...>` HTML 块或独立 `<video ...></video>` 段落，返回解析出的视频源地址。

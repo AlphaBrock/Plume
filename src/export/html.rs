@@ -735,6 +735,9 @@ fn render_body_and_headings(
     } else {
         markdown
     };
+    // 轮播图没法在纸上翻页：各页按顺序排开
+    let expanded = crate::markdown::carousel::expand_for_export(md, &parse_options(md));
+    let md = expanded.as_ref();
     let parse = parse_options(md);
     let tree = markdown::to_mdast(md, &parse).ok();
     let mut edits = SourceEdits { md, edits: Vec::new(), headings: Vec::new() };
@@ -1953,6 +1956,16 @@ pub fn render_pdf_html(title: &str, markdown: &str, scope: &ExportScope) -> (Str
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_carousel_is_exported_page_by_page() {
+        let md = "````carousel\n![图注 (1×2) *星*](https://e.com/a.png)\n<!-- slide -->\n**二**\n\n```rust\nfn a() {}\n```\n<!-- slide -->\n```mermaid\nflowchart LR\nA-->B\n```\n````\n";
+        let html = markdown_to_html_body(md, false);
+        let at = |s: &str| html.find(s).unwrap_or_else(|| panic!("少了 {s}：{html}"));
+        assert!(at("src=\"https://e.com/a.png\"") < at("<sub>图注 (1×2) 星</sub>"));
+        assert!(at("<sub>") < at("<strong>二</strong>") && at("<strong>二</strong>") < at("<figure class=\"mermaid\"><svg"));
+        assert!(!html.contains("language-carousel"));
+    }
 
     #[test]
     fn html_export_renders_gfm_and_alerts() {

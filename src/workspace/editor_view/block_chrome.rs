@@ -434,6 +434,14 @@ impl MarkdownWorkspace {
                                 .into_any_element(),
                             0xa855f7,
                         ),
+                        RichBlock::CodeBlock { .. } if block.is_carousel() => (
+                            Icon::default()
+                                .path("icons/gallery-horizontal.svg")
+                                .size(px(12.5))
+                                .text_color(Hsla::from(rgb(0x006cca)))
+                                .into_any_element(),
+                            0x006cca,
+                        ),
                         RichBlock::CodeBlock { .. } if block.is_whiteboard() => (
                             Icon::default()
                                 .path("icons/shapes.svg")

@@ -39,6 +39,9 @@ pub fn render_docx(
     md: &str,
     scope: &ExportScope,
 ) -> Result<Vec<u8>, String> {
+    // 轮播图在 Word 里没法翻页：各页按顺序排开
+    let expanded = crate::markdown::carousel::expand_for_export(md, &parse_options(md));
+    let md = expanded.as_ref();
     let tree = markdown::to_mdast(md, &parse_options(md))
         .map_err(|e| format!("Markdown parse error: {e}"))?;
     let mut builder = DocxBuilder::new(*scope);
@@ -671,6 +674,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let photo = image::load_from_memory(&unzip_and_verify(&bytes)["word/media/image1.jpeg"]).unwrap();
         assert_eq!((photo.width(), photo.height()), (1, 2));
+    }
+
+    #[test]
+    fn a_carousel_is_exported_page_by_page() {
+        let md = "````carousel\n一页\n<!-- slide -->\n![图注](nope.png)\n<!-- slide -->\n- 三页\n````\n\n尾\n";
+        let files = unzip_and_verify(&render_docx("t", md, &ExportScope::new(None)).unwrap());
+        let doc = String::from_utf8(files["word/document.xml"].clone()).unwrap();
+        let at = |s: &str| doc.find(s).unwrap_or_else(|| panic!("少了 {s}"));
+        assert!(at("一页") < at("图注") && at("图注") < at("三页") && at("三页") < at("尾"));
+        assert!(!doc.contains("slide") && !doc.contains("carousel"));
     }
 
     #[test]

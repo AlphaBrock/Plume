@@ -949,6 +949,7 @@ impl MarkdownWorkspace {
             last_math_preview: RefCell::default(),
             last_mermaid_preview: RefCell::default(),
             mermaid_avail_w: Rc::default(),
+            carousels: RefCell::default(),
             last_whiteboard_preview: RefCell::default(),
             whiteboard_avail_w: Rc::default(),
             whiteboard_src_keys: RefCell::default(),

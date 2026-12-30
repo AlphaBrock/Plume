@@ -175,6 +175,13 @@ pub(super) fn collect_doc_media_refs(
     whiteboard_font_epoch: u64,
     refs: &mut DocMediaRefs,
 ) {
+    for block in doc.blocks.iter().filter(|b| b.is_carousel()) {
+        if let RichBlock::CodeBlock { code, .. } = block {
+            for page in crate::markdown::carousel::pages(code) {
+                collect_doc_media_refs(&RichDoc::from_markdown(page, None), base_dir, dark, whiteboard_font_epoch, refs);
+            }
+        }
+    }
     let mut record_url = |url: &str| {
         if !url.is_empty() {
             refs.images.insert(image_cache::cache_key_for_uri(url, base_dir));

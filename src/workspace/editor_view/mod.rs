@@ -3,8 +3,9 @@
 mod block_chrome;
 mod block_controls;
 mod html_card;
-mod media_cards;
+pub(super) mod media_cards;
 mod review_rows;
+mod static_block;
 mod virtual_layout;
 pub(super) mod whiteboard_card;
 
@@ -38,7 +39,8 @@ use crate::workspace::types::{
     flow_margins, quote_edges, virtualization_disabled,
 };
 
-use review_rows::{GhostMetrics, ReviewRows, has_own_surface};
+use review_rows::{ReviewRows, has_own_surface};
+use static_block::{StaticMetrics, static_indent};
 use virtual_layout::{
     DetailsBlockRole, FIRST_MEASURE_PER_FRAME, anchor_correction, block_defs_rev,
     desired_resize_offset, details_roles_from_spans, is_sub_caption_paragraph, plan_virtual_blocks,
@@ -574,6 +576,16 @@ impl MarkdownWorkspace {
                 let est_w = (if view_w > 1.0 { view_w.min(col_max_w_f32) } else { col_max_w_f32 })
                     - chrome_w - 30.0;
                 self.render_whiteboard_card(block_id, code, pal, dark, locale, window.scale_factor(), est_w, cx)
+            } else if let RichBlock::CodeBlock { code, .. } = block
+                && block.is_carousel()
+            {
+                // 列宽减左右手柄区、块自己的缩进、卡片边框和内边距
+                let indent = static_indent(block, self.doc.nest_of(idx), marker_col);
+                let width = ((if view_w > 1.0 { view_w.min(col_max_w_f32) } else { col_max_w_f32 })
+                    - chrome_w - indent - 30.0)
+                    .max(160.0);
+                let metrics = StaticMetrics { font_size, line_height, body_weight: &body_weight, marker_col, zoom, base_dir: base_dir_for_html.as_deref() };
+                self.render_carousel_card(block_id, code, &metrics, &rcx, width, pal, dark, locale, window, cx)
             } else if let RichBlock::Paragraph { content, .. } = block
                 && let Some((alt, url)) = content.sole_image()
                 && whiteboard_card::is_whiteboard_image(url, base_dir_for_video.as_deref())
@@ -970,7 +982,7 @@ impl MarkdownWorkspace {
                             indent: indent_px,
                             boost,
                         };
-                        let metrics = GhostMetrics { font_size, line_height, body_weight: &body_weight, marker_col, zoom, base_dir: base_dir_for_html.as_deref() };
+                        let metrics = StaticMetrics { font_size, line_height, body_weight: &body_weight, marker_col, zoom, base_dir: base_dir_for_html.as_deref() };
                         self.render_review_rows(rows, body, body_handle, &metrics, &rcx, pal, locale, window, cx)
                     } else {
                         body

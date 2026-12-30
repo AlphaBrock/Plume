@@ -28,13 +28,15 @@ use crate::markdown::richtext::{LeafAddr, RichBlock};
 use crate::markdown::style as plugins_md;
 use crate::ui::i18n::Locale;
 use crate::ui::motion;
-use crate::ui::theme::{self, Palette};
+use crate::ui::theme::Palette;
 use crate::workspace::MarkdownWorkspace;
 use crate::markdown::html_ast::{
     self, HtmlAlign, HtmlBlock, HtmlDim, HtmlImg, HtmlInline, HtmlMediaKind, HtmlTableCell,
     HtmlTextStyle,
 };
 use crate::media::image_cache::{self, ImageLookup};
+
+use super::media_cards::hover_zoom_btn;
 
 struct HtmlRenderCtx<'a> {
     block_id: u64,
@@ -105,25 +107,8 @@ impl MarkdownWorkspace {
         } else {
             col_content_w.max(200.0)
         };
-        let mut hctx = HtmlRenderCtx {
-            block_id,
-            font_size,
-            line_height,
-            max_w: preview_w,
-            base_dir,
-            pal,
-            dark,
-            locale,
-            node_seq: 0,
-            details_seq: 0,
-            image_seq: 0,
-        };
-        let preview = self
-            .doc_font_weight()
-            .apply(div())
-            .w_full()
-            .min_w_0()
-            .child(self.render_html_blocks(&parsed, &mut hctx, cx));
+        let preview =
+            self.html_preview(&parsed, block_id, font_size, line_height, preview_w, base_dir, pal, dark, locale, cx);
 
         if !is_editing_html {
             rendered = div()
@@ -180,6 +165,41 @@ impl MarkdownWorkspace {
 
         // 若外层已按跨块 `<details>` 开始/结束标签接管渲染，直接走对应的交互式折叠卡片
         rendered
+    }
+
+    /// 解析好的 HTML 排版后的样子，不带卡片和编辑入口
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn html_preview(
+        &self,
+        parsed: &[HtmlBlock],
+        block_id: u64,
+        font_size: f32,
+        line_height: f32,
+        max_w: f32,
+        base_dir: Option<&Path>,
+        pal: Palette,
+        dark: bool,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let mut hctx = HtmlRenderCtx {
+            block_id,
+            font_size,
+            line_height,
+            max_w,
+            base_dir,
+            pal,
+            dark,
+            locale,
+            node_seq: 0,
+            details_seq: 0,
+            image_seq: 0,
+        };
+        self.doc_font_weight()
+            .apply(div())
+            .w_full()
+            .min_w_0()
+            .child(self.render_html_blocks(parsed, &mut hctx, cx))
     }
 
     /// 跨块 `<details>` 开始块（例如 `<details>\n<summary>标题</summary>`，后续跟真实 Markdown 表格/代码块与 `</details>`）：
@@ -1323,29 +1343,9 @@ impl MarkdownWorkspace {
                         .group(grp.clone())
                         .child(el)
                         .child(
-                            div()
-                                .id(("html-img-zoom", zoom_id))
-                                .absolute()
+                            hover_zoom_btn(("html-img-zoom", zoom_id), grp, zoom_tip, pal, cx)
                                 .top(px(6.))
                                 .right(px(6.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(26.))
-                                .rounded(px(6.))
-                                .bg(pal.card_surface.opacity(0.92))
-                                .border_1()
-                                .border_color(pal.border)
-                                .text_color(pal.text_muted)
-                                .shadow(theme::card_shadow(cx))
-                                .cursor_pointer()
-                                .opacity(0.0)
-                                .group_hover(grp, |s| s.opacity(1.0))
-                                .hover(move |s| s.bg(pal.card_surface).text_color(pal.text))
-                                .tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(zoom_tip)
-                                        .build(window, cx)
-                                })
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
@@ -1357,11 +1357,6 @@ impl MarkdownWorkspace {
                                             cx,
                                         );
                                     }),
-                                )
-                                .child(
-                                    Icon::default()
-                                        .path("icons/maximize-2.svg")
-                                        .size(px(13.)),
                                 ),
                         )
                         .children(mark)

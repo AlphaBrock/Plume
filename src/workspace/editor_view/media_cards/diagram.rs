@@ -23,7 +23,124 @@ use crate::workspace::MarkdownWorkspace;
 
 use super::{diagram_card_shell, diagram_icon_btn};
 
+/// 画好的图表，以及它现在的状态
+pub(super) struct MermaidFigure {
+    pub(super) el: AnyElement,
+    drawn: bool,
+    rendering: bool,
+}
+
+/// 居中的公式图
+pub(super) fn math_figure(math: &mermaid_engine::MathImage) -> gpui_kit::Div {
+    div().w_full().flex().justify_center().overflow_hidden().py(px(6.)).child(
+        img(ImageSource::Render(math.cached.render_image.clone())).flex_none().w(px(math.width)).h(px(math.height)),
+    )
+}
+
+/// 标题栏上的「复制源码」
+pub(super) fn card_copy_btn(
+    block_id: u64,
+    code_for_copy: String,
+    pal: Palette,
+    locale: Locale,
+    cx: &mut Context<MarkdownWorkspace>,
+) -> impl IntoElement + use<> {
+    let copy_src_tip = locale.text("copy");
+    let copied_msg = locale.text("copied_notice").to_string();
+    div()
+        .id(("mmd-copy-src", block_id))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_color(pal.text_muted)
+        .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(copy_src_tip).build(window, cx)
+        })
+        .on_click(cx.listener(move |_this, _, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.clone()));
+            window.push_notification(Notification::success(copied_msg.clone()), cx);
+        }))
+        .child(Icon::default().path("icons/copy.svg").size(px(14.)))
+}
+
+/// 标题栏上的「编辑源码 / 完成」
+pub(super) fn card_edit_btn(
+    block_id: u64,
+    is_editing: bool,
+    pal: Palette,
+    locale: Locale,
+    cx: &mut Context<MarkdownWorkspace>,
+) -> impl IntoElement + use<> {
+    let edit_tip = if is_editing {
+        locale.text("done_edit")
+    } else {
+        locale.text("edit_mermaid")
+    };
+    // 只放图标，文字放进悬停提示，标题栏右侧更紧凑
+    div()
+        .id(("mmd-toggle", block_id))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .when(is_editing, |d| {
+            d.bg(pal.accent.opacity(0.13))
+                .text_color(pal.accent)
+                .border_1()
+                .border_color(pal.accent.opacity(0.35))
+        })
+        .when(!is_editing, |d| {
+            d.text_color(pal.text_muted)
+                .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
+        })
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(edit_tip).build(window, cx)
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.toggle_mermaid_edit(block_id, window, cx);
+        }))
+        .child(
+            Icon::default()
+                .path(if is_editing { "icons/check.svg" } else { "icons/code.svg" })
+                .size(px(14.)),
+        )
+}
+
 impl MarkdownWorkspace {
+    /// 卡片标题栏下面的源码编辑区
+    pub(super) fn card_source_editor(&self, block_id: u64, pal: Palette, cx: &Context<Self>) -> AnyElement {
+        // 代码编辑器不会自增高：按当前行数给出高度，和代码块一样完整显示全部源码、不出现内部滚动；
+        // 按换行数 + 1 计行，末尾回车后的空行也有位置放光标
+        const LINE_H: f32 = 22.;
+        const FRAME_PAD: f32 = 18.;
+        let rows = self.mermaid_input.read(cx).value().matches('\n').count() + 1;
+        motion::animate_popover_dir(
+            div()
+                .w_full()
+                .p(px(10.))
+                .border_b_1()
+                .border_color(pal.subtle_border)
+                // 输入框有自己的右键菜单，不再冒泡到编辑区弹第二个
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    text_field::editor(&self.mermaid_input)
+                        .h(px(rows as f32 * LINE_H + FRAME_PAD))
+                        .font(theme::mono_font())
+                        .text_size(px(14.))
+                        .line_height(px(LINE_H)),
+                ),
+            ("mmd-edit-anim", block_id),
+            motion::PopoverDirection::Down(8.0),
+        )
+        .into_any_element()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::workspace::editor_view) fn render_mermaid_card(
         &self,
@@ -48,72 +165,8 @@ impl MarkdownWorkspace {
         let code_for_copy = code.to_string();
         let code_for_img_copy = code.to_string();
         let code_for_zoom = code.to_string();
-        let grow = grow.max(1.0);
-        let layout_w = avail_w / grow;
-        let mut mermaid_status = mermaid_engine::render_mermaid(code, dark, scale * grow, layout_w, cx);
-        let is_rendering = matches!(mermaid_status, MermaidStatus::Rendering);
-        let last_good = self.last_mermaid_preview.borrow().get(&block_id).cloned();
-        match (&mermaid_status, &last_good) {
-            (MermaidStatus::Ready(diagram), _) => {
-                self.last_mermaid_preview
-                    .borrow_mut()
-                    .insert(block_id, diagram.clone());
-            }
-            // 新图仍在后台光栅化时沿用上一张成图，避免编辑源码时高度塌陷闪烁
-            (MermaidStatus::Rendering, Some(prev)) => {
-                mermaid_status = MermaidStatus::Ready(prev.clone());
-            }
-            _ => {}
-        }
-        let has_diagram = matches!(mermaid_status, MermaidStatus::Ready(_));
-        let diagram_el: AnyElement = match mermaid_status {
-            MermaidStatus::Ready(diagram) => {
-                let (dw, dh) = (diagram.width, diagram.height);
-                let target = mermaid_engine::diagram_width(diagram.natural_width, layout_w);
-                // 这张就是当前宽度画的：按它自己的尺寸显示，一个纹理像素对一个屏幕像素。
-                // 卡片宽度变了、新图还在画时，先把这张按目标尺寸等比缩放顶上
-                let current = (dw - target).abs() <= 1.0 / scale.max(1.0) + 0.01;
-                let (w, h) = if current { (dw, dh) } else { (target, dh * target / dw.max(1.0)) };
-                let (w, h) = (w * grow, h * grow);
-
-                let labels = diagram.labels.clone();
-                let mut frame = div()
-                    .relative()
-                    .flex_none()
-                    .w(px(w))
-                    .h(px(h))
-                    .child(img(ImageSource::Render(diagram.cached.render_image.clone())).size_full());
-                if !labels.is_empty() {
-                    frame = frame.child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, cx| paint_diagram_labels(bounds, dw, dh, &labels, window, cx),
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    );
-                }
-                h_flex().w_full().py(px(12.)).justify_center().overflow_hidden().child(frame).into_any_element()
-            }
-            MermaidStatus::Rendering => div()
-                .w_full()
-                .py(px(18.))
-                .flex()
-                .justify_center()
-                .text_size(px(12.5))
-                .text_color(pal.text_muted)
-                .child(locale.text("mermaid_rendering"))
-                .into_any_element(),
-            MermaidStatus::Error(err) => div()
-                .w_full()
-                .py(px(12.))
-                .text_size(px(12.5))
-                .text_color(cx.theme().danger)
-                .child(format!("Mermaid: {err}"))
-                .into_any_element(),
-        };
+        let MermaidFigure { el: diagram_el, drawn: has_diagram, rendering: is_rendering } =
+            self.mermaid_figure(block_id, code, pal, dark, locale, scale, avail_w, grow, cx);
 
         let tpl_key = menu_key("mmd-tpl", block_id);
         let tpl_open = self.app_menu_key() == Some(tpl_key);
@@ -182,62 +235,9 @@ impl MarkdownWorkspace {
             })
             .child(Icon::default().path("icons/image.svg").size(px(14.)));
 
-        let copy_src_tip = locale.text("copy");
-        let copied_msg = locale.text("copied_notice").to_string();
-        let copy_src_btn = div()
-            .id(("mmd-copy-src", block_id))
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(26.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .text_color(pal.text_muted)
-            .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
-            .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(copy_src_tip).build(window, cx)
-            })
-            .on_click(cx.listener(move |_this, _, window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.clone()));
-                window.push_notification(Notification::success(copied_msg.clone()), cx);
-            }))
-            .child(Icon::default().path("icons/copy.svg").size(px(14.)));
+        let copy_src_btn = card_copy_btn(block_id, code_for_copy, pal, locale, cx);
 
-        let edit_tip = if is_editing {
-            locale.text("done_edit")
-        } else {
-            locale.text("edit_mermaid")
-        };
-        // 只放图标，文字放进悬停提示，标题栏右侧更紧凑
-        let edit_btn = div()
-            .id(("mmd-toggle", block_id))
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(26.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .when(is_editing, |d| {
-                d.bg(pal.accent.opacity(0.13))
-                    .text_color(pal.accent)
-                    .border_1()
-                    .border_color(pal.accent.opacity(0.35))
-            })
-            .when(!is_editing, |d| {
-                d.text_color(pal.text_muted)
-                    .hover(move |s| s.bg(pal.hover_bg).text_color(pal.text))
-            })
-            .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(edit_tip).build(window, cx)
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_mermaid_edit(block_id, window, cx);
-            }))
-            .child(
-                Icon::default()
-                    .path(if is_editing { "icons/check.svg" } else { "icons/code.svg" })
-                    .size(px(14.)),
-            );
+        let edit_btn = card_edit_btn(block_id, is_editing, pal, locale, cx);
 
         let brand_icon: AnyElement = match lang::lookup("mermaid") {
             Some(spec) => crate::workspace::overlays::slash_menu::render_lang_icon(spec, 15.0, dark),
@@ -266,32 +266,7 @@ impl MarkdownWorkspace {
             .into_any_element();
 
         // 编辑源码时：源码编辑区置顶紧贴标题栏，下方同步实时渲染图表（与 HTML / 公式块编辑体验一致）
-        let extra_top = is_editing.then(|| {
-            // 代码编辑器不会自增高：按当前行数给出高度，和代码块一样完整显示全部源码、不出现内部滚动；
-            // 按换行数 + 1 计行，末尾回车后的空行也有位置放光标
-            const LINE_H: f32 = 22.;
-            const FRAME_PAD: f32 = 18.;
-            let rows = self.mermaid_input.read(cx).value().matches('\n').count() + 1;
-            motion::animate_popover_dir(
-                div()
-                    .w_full()
-                    .p(px(10.))
-                    .border_b_1()
-                    .border_color(pal.subtle_border)
-                    // 输入框有自己的右键菜单，不再冒泡到编辑区弹第二个
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        text_field::editor(&self.mermaid_input)
-                            .h(px(rows as f32 * LINE_H + FRAME_PAD))
-                            .font(theme::mono_font())
-                            .text_size(px(14.))
-                            .line_height(px(LINE_H)),
-                    ),
-                ("mmd-edit-anim", block_id),
-                motion::PopoverDirection::Down(8.0),
-            )
-            .into_any_element()
-        });
+        let extra_top = is_editing.then(|| self.card_source_editor(block_id, pal, cx));
 
         let body = div()
             .id(("mmd-body", block_id))
@@ -347,7 +322,109 @@ impl MarkdownWorkspace {
         )
     }
 
-    /// 打开或收起 Mermaid 卡片的源码编辑区
+    /// 图表本身，不带卡片：还没画好时是提示文字，源码有错时是错误信息
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mermaid_figure(
+        &self,
+        block_id: u64,
+        code: &str,
+        pal: Palette,
+        dark: bool,
+        locale: Locale,
+        scale: f32,
+        avail_w: f32,
+        grow: f32,
+        cx: &mut Context<Self>,
+    ) -> MermaidFigure {
+        let grow = grow.max(1.0);
+        let layout_w = avail_w / grow;
+        let mut mermaid_status = mermaid_engine::render_mermaid(code, dark, scale * grow, layout_w, cx);
+        let is_rendering = matches!(mermaid_status, MermaidStatus::Rendering);
+        let last_good = self.last_mermaid_preview.borrow().get(&block_id).cloned();
+        match (&mermaid_status, &last_good) {
+            (MermaidStatus::Ready(diagram), _) => {
+                self.last_mermaid_preview
+                    .borrow_mut()
+                    .insert(block_id, diagram.clone());
+            }
+            // 新图仍在后台光栅化时沿用上一张成图，避免编辑源码时高度塌陷闪烁
+            (MermaidStatus::Rendering, Some(prev)) => {
+                mermaid_status = MermaidStatus::Ready(prev.clone());
+            }
+            _ => {}
+        }
+        let has_diagram = matches!(mermaid_status, MermaidStatus::Ready(_));
+        let el: AnyElement = match mermaid_status {
+            MermaidStatus::Ready(diagram) => {
+                let (dw, dh) = (diagram.width, diagram.height);
+                let target = mermaid_engine::diagram_width(diagram.natural_width, layout_w);
+                // 这张就是当前宽度画的：按它自己的尺寸显示，一个纹理像素对一个屏幕像素。
+                // 卡片宽度变了、新图还在画时，先把这张按目标尺寸等比缩放顶上
+                let current = (dw - target).abs() <= 1.0 / scale.max(1.0) + 0.01;
+                let (w, h) = if current { (dw, dh) } else { (target, dh * target / dw.max(1.0)) };
+                let (w, h) = (w * grow, h * grow);
+
+                let labels = diagram.labels.clone();
+                let mut frame = div()
+                    .relative()
+                    .flex_none()
+                    .w(px(w))
+                    .h(px(h))
+                    .child(img(ImageSource::Render(diagram.cached.render_image.clone())).size_full());
+                if !labels.is_empty() {
+                    frame = frame.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, cx| paint_diagram_labels(bounds, dw, dh, &labels, window, cx),
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    );
+                }
+                h_flex().w_full().py(px(12.)).justify_center().overflow_hidden().child(frame).into_any_element()
+            }
+            MermaidStatus::Rendering => div()
+                .w_full()
+                .py(px(18.))
+                .flex()
+                .justify_center()
+                .text_size(px(12.5))
+                .text_color(pal.text_muted)
+                .child(locale.text("mermaid_rendering"))
+                .into_any_element(),
+            MermaidStatus::Error(err) => div()
+                .w_full()
+                .py(px(12.))
+                .text_size(px(12.5))
+                .text_color(cx.theme().danger)
+                .child(format!("Mermaid: {err}"))
+                .into_any_element(),
+        };
+        MermaidFigure { el, drawn: has_diagram, rendering: is_rendering }
+    }
+
+    /// 把 `code` 放进卡片的源码编辑区并聚焦。Mermaid 和轮播图共用一个编辑器，按块的语言高亮
+    pub(in crate::workspace) fn open_card_source(&mut self, block_id: u64, code: String, window: &mut Window, cx: &mut Context<Self>) {
+        let carousel = self.doc.blocks.iter().any(|b| b.id() == block_id && b.is_carousel());
+        let (lang, hint) = if carousel {
+            ("markdown", "![](a.png)\n<!-- slide -->\n![](b.png)")
+        } else {
+            ("mermaid", "flowchart LR\n  A --> B")
+        };
+        self.editing_mermaid_id = Some(block_id);
+        self.with_sync_suppressed(|this| {
+            this.mermaid_input.update(cx, |s, cx| {
+                s.set_highlighter(lang, cx);
+                s.set_placeholder(hint, window, cx);
+                s.set_value(code, window, cx);
+                s.focus(window, cx);
+            });
+        });
+    }
+
+    /// 打开或收起 Mermaid、轮播图卡片的源码编辑区
     pub(in crate::workspace) fn toggle_mermaid_edit(&mut self, block_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let found = self.doc.blocks.iter().enumerate().find_map(|(i, b)| match b {
             RichBlock::CodeBlock { id, code, .. } if *id == block_id => Some((i, code.clone())),
@@ -361,14 +438,8 @@ impl MarkdownWorkspace {
             self.trigger_flow_collapse(idx + 1, Some(48.0), cx);
             window.focus(&self.focus_handle, cx);
         } else {
-            self.editing_mermaid_id = Some(block_id);
+            self.open_card_source(block_id, code, window, cx);
             self.trigger_flow_expand(idx + 1, Some(48.0), cx);
-            self.with_sync_suppressed(|this| {
-                this.mermaid_input.update(cx, |s, cx| {
-                    s.set_value(code, window, cx);
-                    s.focus(window, cx);
-                });
-            });
         }
         cx.notify();
     }
@@ -409,24 +480,10 @@ impl MarkdownWorkspace {
                     (MathStatus::Pending, Some(prev)) => status = MathStatus::Ready(prev.clone()),
                     _ => {}
                 }
-                let formula = |math: &mermaid_engine::MathImage| {
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .overflow_hidden()
-                        .py(px(6.))
-                        .child(
-                            img(ImageSource::Render(math.cached.render_image.clone()))
-                                .flex_none()
-                                .w(px(math.width))
-                                .h(px(math.height)),
-                        )
-                };
                 let tex_len = tex.len();
                 match status {
                     MathStatus::Ready(math) if !is_cursor_in_this => {
-                        rendered = formula(&math)
+                        rendered = math_figure(&math)
                             .id(("math-preview", block_id))
                             .rounded(px(10.))
                             .border_1()
@@ -458,7 +515,7 @@ impl MarkdownWorkspace {
                                     .border_1()
                                     .border_color(pal.subtle_border)
                                     .py(px(4.))
-                                    .child(formula(&math)),
+                                    .child(math_figure(&math)),
                             )
                             .into_any_element();
                     }

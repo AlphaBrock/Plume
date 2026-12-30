@@ -9,6 +9,7 @@ All notable changes to Plume are documented in this file.
 ### Added
 
 - **Line Height and Font Weight**: Adjust the line height (1.3–2.2) and font weight (300–700) of body text and source in Settings → Editor. Changes apply right away, and one click restores the default.
+- **Carousels**: A ` ```carousel ` code block now shows as a card you can page through. Separate pages with `<!-- slide -->`; they can hold images, text, tables and diagrams. Paging never changes the document. In a presentation the page keys step through it, and exports list every page in order.
 
 ### Improved & Performance
 

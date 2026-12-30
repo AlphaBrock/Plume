@@ -233,7 +233,7 @@ pub(in crate::workspace) fn block_has_async_content(block: &RichBlock) -> bool {
     let text_async = |rt: &RichText| rt.facts().has_async;
     match block {
         RichBlock::MathBlock { .. } => true,
-        RichBlock::CodeBlock { .. } => block.is_mermaid() || block.is_whiteboard(),
+        RichBlock::CodeBlock { .. } => block.is_card_block(),
         RichBlock::HtmlBlock { html, .. } => {
             contains_ascii_ci(html, "<img")
                 || contains_ascii_ci(html, "<picture")
@@ -260,6 +260,7 @@ pub(in crate::workspace) fn estimate_block_height(block: &RichBlock, line_height
     match block {
         RichBlock::CodeBlock { .. } if block.is_mermaid() => 320.0,
         RichBlock::CodeBlock { .. } if block.is_whiteboard() => 300.0,
+        RichBlock::CodeBlock { .. } if block.is_carousel() => 480.0,
         RichBlock::CodeBlock { code, .. } => 58.0 + code.lines().count().max(1) as f32 * 20.0,
         RichBlock::Table { headers, rows, .. } => {
             // 单行的一行表格：行高加上下内边距和分割线（默认字号、行高下 41px）
@@ -341,7 +342,7 @@ pub(in crate::workspace) fn block_margins(block: &RichBlock) -> (f32, f32) {
         return (8.0, 10.0);
     }
     match block {
-        RichBlock::CodeBlock { .. } if block.is_mermaid() || block.is_whiteboard() => (8.0, 8.0),
+        RichBlock::CodeBlock { .. } if block.is_card_block() => (8.0, 8.0),
         RichBlock::Toc { .. } => (6.0, 10.0),
         RichBlock::Heading { level: 1, .. } => (22.0, 10.0),
         RichBlock::Heading { level: 2, .. } => (20.0, 8.0),

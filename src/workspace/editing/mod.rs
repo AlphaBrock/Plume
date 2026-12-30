@@ -597,17 +597,11 @@ impl MarkdownWorkspace {
         self.sync_doc_cursor();
         self.doc.push_undo();
         let id = self.doc.blocks[idx].id();
-        let is_mmd = lang_token.eq_ignore_ascii_case("mermaid");
+        let has_source_card = matches!(lang_token.to_ascii_lowercase().as_str(), "mermaid" | "carousel");
         // 段落原地变代码块；列表项里的挂到同层上一项下面
         self.doc.fence_into_code_block(idx, lang_token);
-        if is_mmd {
-            self.editing_mermaid_id = Some(id);
-            self.with_sync_suppressed(|this| {
-                this.mermaid_input.update(cx, |s, cx| {
-                    s.set_value("", window, cx);
-                    s.focus(window, cx);
-                });
-            });
+        if has_source_card {
+            self.open_card_source(id, String::new(), window, cx);
         } else {
             self.place_caret(LeafAddr::Block(idx), Caret::new(0), false);
             window.focus(&self.focus_handle, cx);
