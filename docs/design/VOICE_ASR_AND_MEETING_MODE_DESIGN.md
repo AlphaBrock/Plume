@@ -1,0 +1,223 @@
+# Plume 端侧语音听写与会议模式（`tinyasr`）实施方案
+
+> 版本基线：Plume v0.7.6（`4433d0e`）· 分支 `feat/voice-asr` · `tinyasr` `main@c2e03f2`（API v10，Apache-2.0）· 调研与原型实测日期 2026-12-31
+>
+> 状态：**阶段 0 技术原型已实测通过**（含 `vendor/tinyasr` 接入、Windows 原生 WASAPI 双轨采集与进程回环、有状态流式重采样、真机中文/中英混说转写与内存回落验收）；尚未改动主编辑器 UI。
+>
+> 标注约定：**[已核实]** 表示读过源码、查询过官方接口或在本机实测过；**[推断]** 表示尚未在真实产品 UI 中验证，待对应阶段核实。
+
+---
+
+## 1. 已确认的产品决策
+
+| 决策项 | 已确定方案 |
+| :--- | :--- |
+| **开发优先级** | **两步走**：阶段 1 先做**普通编辑器内实时语音听写**（WYSIWYG + 源码模式，含文档上下文热词偏置与静默内存回收）→ 阶段 2 再做**会议模式独立页面**（双轨监听 Google Meet / Teams / 腾讯会议等 + 左栏纪要 / 右栏实时逐字稿与原地手工修正） |
+| **会议录音留存** | 默认**只实时转写、不保存音频文件**（省磁盘且隐私风险最低）；提供显式开关「同时保存会议录音以支持点击时间戳回放」 |
+| **远端多人说话人区分** | 阶段 2 先凭双轨零开销实现 100% 准确的「我 vs 参会者」分离 + 飞书妙记式点选改名/拆分；**远端多人自动声纹分离先做调研留档（见第 6 节），不阻塞前两期落地** |
+| **代码隔离方式** | 全部改动在独立分支 `feat/voice-asr` 下推进，阶段 0 先验证原型再进入 UI 开发 |
+
+---
+
+## 2. 依赖选型与合规核查 `[已核实]`
+
+1. **为什么采用 `vendor/tinyasr/` 而非 `crates.io` 或 Cargo Git 依赖**：
+   * `crates.io` 上当前仅发布有 `tinyasr 0.1.0`（2026-12-16），许可证为 **`GPL-3.0-or-later`**，与 Plume 的 `MIT` 许可证冲突，且缺少 v10 API。
+   * 上游 GitHub `main` 已于 2026-12-29（`ded454f`）改签为 **Apache-2.0**，但仓库 `models/` 目录直接提交了 38 个语言包（总计约 **2.0 GB**），用 Cargo `git = ...` 会拖垮本地与 CI。
+   * 因此沿用 Plume 现有的 `vendor/` 惯例，仅收录上游 `main@c2e03f2` 的纯 Rust 源码至 [`vendor/tinyasr/`](../../vendor/tinyasr/)（**23 个文件，仅 751.2 KB，零外部 Cargo 依赖**），移除无用的 `staticlib` 目标，并在 [`THIRD_PARTY_NOTICES.txt`](../../THIRD_PARTY_NOTICES.txt) 中补充 Apache-2.0 与 Silero VAD（MIT）归属声明。
+2. **新增依赖盘点**：
+   * `tinyasr`（本地 path）：0 个传递依赖。
+   * `windows = "0.62"`：仅新增 WASAPI、进程快照与内存查询特性（`Win32_Media_Audio`、`Win32_Media_KernelStreaming`、`Win32_Media_Multimedia`、`Win32_Devices_FunctionDiscovery`、`Win32_System_Com_StructuredStorage`、`Win32_System_Diagnostics_ToolHelp`、`Win32_System_ProcessStatus`、`Win32_System_Variant`、`Win32_UI_Shell_PropertiesSystem`）。
+   * `windows-core = "0.62"`：已在 `Cargo.lock` 中，直接声明仅供 `#[windows::core::implement]` 宏展开（实现 `IActivateAudioInterfaceCompletionHandler` + `IAgileObject`）。
+   * `.gz` 模型解压：直接复用 Plume 已有的 `miniz_oxide`（[`src/asr/gzip.rs`](../../src/asr/gzip.rs)），零新增压缩库。
+3. **二进制体积增量 `[已核实]`**：
+   * 独立编译基线对比（`rustc 1.100.1`、`x86_64-pc-windows-msvc`、`+crt-static`、`strip = true`、`lto = "thin"`）：空程序 `222.5 KB`，完整链接 `tinyasr`（含 `Session`、`Transcription`、`lid::Model` 及全部 x86_64 SIMD 路径）为 `1,628.5 KB`，**裸 exe 净增 ~1.41 MB**（压缩进 Inno Setup 安装包预计增幅约 0.35–0.45 MB `[推断]`）。
+
+---
+
+## 3. 阶段 0 原型实现与真机实测结果 `[已核实]`
+
+### 3.1 阶段 0 已落地代码（不改动主界面）
+
+| 文件 | 职责 |
+| :--- | :--- |
+| [`vendor/tinyasr/`](../../vendor/tinyasr/) | 上游 Apache-2.0 纯 Rust 推理源码（751.2 KB） |
+| [`src/asr/resample.rs`](../../src/asr/resample.rs) | 有状态流式抗混叠 Sinc 重采样器（支持 8k 蓝牙 HFP 上采样、16k 直通、44.1k/48k/96k 下采样）+ `F32/I16/I24/I32` 交错解码与 RMS 电平 |
+| [`src/asr/gzip.rs`](../../src/asr/gzip.rs) | 基于 `miniz_oxide` 的 RFC 1952 `.gz` 解压器与 `.part` 原子落盘 |
+| [`src/asr/engine.rs`](../../src/asr/engine.rs) | `LoadedAsrModels` 共享只读模型封装、`DocContext` 文档热词注入、`DualTrackMeeting` 双轨共享权重会话、`EchoGate` 外放回声门控 |
+| [`src/asr/mod.rs`](../../src/asr/mod.rs) | 模块入口、基础单元测试与阶段 0 真机实测套件（`#[ignore]`） |
+| [`src/platform/windows/audio.rs`](../../src/platform/windows/audio.rs) | Windows 原生 WASAPI 设备枚举、常见会议软件进程探测、麦克风采集、Device Loopback、Win10 Build 20348+ / Win11 Process Loopback |
+| [`src/platform/windows/memory.rs`](../../src/platform/windows/memory.rs) | 补充 `process_memory_mb()` 读取真实进程 `PrivateUsage` 与 `WorkingSetSize` |
+
+### 3.2 真机实测数据（Surface 笔记本 · Windows 11 · Release 构建 · 4 线程）
+
+测试样本：Windows SAPI 中文女声（Microsoft Huihui）合成的 **27.17 秒**中英混说技术评审语音：
+> 原文：「大家好，今天我们来评审 Plume 会议模式的设计方案。我们计划先基于 tinyasr 实现本地离线的中文语音转写，然后再用 WASAPI 进程回环捕获腾讯会议和 Teams 的音频。另外，如果启用了 GPUI 渲染管线和 Markdown 热词偏置，专业术语的识别准确率会高很多。」
+
+测试模型：`zh.tzf.gz`（35.52 MiB → 解压 `zh.tzf` 47.54 MiB，耗时 607 ms）+ `silero_vad.onnx.gz`（1.85 MiB → 解压 2.10 MiB，耗时 38 ms），均存放在仓库外临时目录，**不入库**。
+
+#### A. 加载耗时、吞吐速度与准确率对比
+
+| 测试项 | 耗时 | 实时率 RTF（倍速） | 关键识别效果观察 |
+| :--- | ---: | :---: | :--- |
+| 模型流式加载（`Models::load_file`） | **720.7 ms** | — | 支持 `["zh-Hans", "zh-Hant"]`，无 AVX2 自动降档判定正常 |
+| 离线全上下文（无热词，`beam=4`） | **2.823 s** | **0.104（9.6× 实时）** | 中文标点与 `腾讯会议` / `Teams` / `GPUI` / `Markdown` 全部准确；`Plume` 识别为 `Plum`（注：`tinyasr`/`WASAPI` 因 SAPI 中文语音合成读音畸变） |
+| 离线全上下文（**开启文档热词**，`beam=4`） | **2.799 s** | **0.103（9.7× 实时）** | **`Plum` 成功纠偏为 `Plume`**，且无额外耗时开销 |
+| 实时流式 `Session`（`low_cpu=false`，`beam=4`） | **14.840 s** | **0.546（1.8× 实时）** | 37 次 `Partial` 实时更新，最终定稿与离线热词版**完全一致**（`Plume`/`Teams`/`GPUI`/`Markdown` 全中） |
+| 实时流式 `Session`（`low_cpu=true`） | **11.770 s** | **0.433（2.3× 实时）** | 速度更快，但句中贪婪刷新出现漏词（跳过「捕获腾讯会议和」）；**结论：AVX2+ 设备默认保持 `low_cpu=false`，仅无 AVX2 老 CPU 启用 `low_cpu=true`** |
+| 双轨会议并发（`LocalMic` + `RemoteLoopback` 共享单 `Models`） | 同步完成 | — | 两轨独立定稿互不干扰，成功验证单权重共享可行 |
+
+#### B. 真实进程内存加载与回收实测（Windows 原生堆）
+
+| 阶段 | Private Commit | Working Set | 较基线净增（Private） |
+| :--- | ---: | ---: | ---: |
+| 加载前基线 | 6.4 MB | 12.7 MB | — |
+| 加载 `zh.tzf` + `silero_vad.onnx` 后 | **79.3 MB** | 85.7 MB | **+72.8 MB**（低于官方预估的 120 MB） |
+| 会议双轨并发（2 个 `Session` 共享 1 个 `Models`） | **88.5 MB** | — | **+82.1 MB**（第 2 条轨道仅多占 **+9.2 MB**） |
+| `drop(Models)` + `compact_process_heap()` + `trim_process_working_set()` | **8.8 MB** | **0.2 MB** | **+2.3 MB（96.8% 模型内存立即可回收）** |
+
+#### C. WASAPI 硬件与进程回环真机实测
+
+* `supports_process_loopback = true`（Windows 11，Runtime `RtlGetVersion` 检测 ≥ 20348）。
+* 成功枚举本机全部采集设备（2 个）与播放设备（2 个），成功探测运行中的会议浏览器进程（`pid=18256 chrome.exe`）。
+* **Device Loopback**（`Surface Omnisonic 扬声器`, 48000 Hz, 2ch, F32）：600 ms 采集 15 块、精确产出 **9,600 样本（16 kHz）**。
+* **Process Loopback**（`pid=18256` Chrome 进程树）：Windows 11 **原生接受 `16000 Hz / 1ch / F32` 直接输出**（零软件重采样开销），600 ms 采集 60 块、精确产出 **9,600 样本（16 kHz）**。
+
+#### D. 阶段 0 实机暴露并已修复的两个关键工程坑
+
+1. **`windows 0.62` `PROPVARIANT` 析构对栈地址执行 `CoTaskMemFree` 导致 `0xc0000409` 崩溃**：`PROPVARIANT` 在 `windows 0.62` 中自带 `Drop`（调用 `PropVariantClear`），当 `VT_BLOB` 指向栈上的 `AUDIOCLIENT_ACTIVATION_PARAMS` 时离开作用域会直接触发堆/栈 fast-fail。已用 `ManuallyDrop<PROPVARIANT>` 包裹修复，复测 100% 通过。
+2. **WASAPI Device Loopback 在无音频播放时停止推送数据包**：当会议对方完全静音或尚无声音播放时，Windows 音频引擎不会向 Device Loopback 推送任何包（`GetNextPacketSize() == 0`），导致 `tinyasr` 的 VAD 与 EOU 停顿计时器停摆、上一句话无法及时定稿。已在采集循环加入 **40 ms 合成静音推进机制**，确保对方一停说话即可正常触发 EOU 定稿。
+
+> 复现命令：
+> ```powershell
+> # 1. 常规单元测试（无需模型，秒级完成）
+> cargo test asr::
+> cargo test platform::windows::audio::
+>
+> # 2. 阶段 0 真机实测（需在目录内放 zh.tzf.gz、silero_vad.onnx.gz、test_zh_en.wav）
+> $env:PLUME_ASR_TEST_DIR = "<模型与测试音频目录>"
+> cargo test --release asr::tests::phase0_ -- --ignored --nocapture --test-threads=1
+> ```
+
+---
+
+## 4. 阶段 1 设计：普通编辑器内实时语音听写（优先落地）
+
+### 4.1 交互入口与视觉规范（遵循 `DESIGN.md`）
+
+* **触发方式**：不往极简顶栏强塞新图标；提供三条自然入口：
+  1. 快捷键（如 `Alt+Space` 或 `Ctrl+Shift+V` 已用于纯文本粘贴，建议 `Ctrl+Alt+V` 或 `Ctrl+Shift+H`，并在「设置 → 快捷键」列出）；
+  2. `/` 斜杠菜单新增「语音听写」（输入 `/voice` 或 `/语音` 命中）；
+  3. 命令面板（`Ctrl+P`）「开始/停止语音听写」。
+* **听写中状态条**：复用 `chrome/agent_review_bar.rs` / `overlays/floating_bars.rs` 的底部居中浮动胶囊样式——展示克制的录音指示点、实时麦克风音量微条、当前语种快速切换（如「简体中文 / 繁体中文 / English」）、暂停与停止按钮；遵循单一强调色规范。
+
+### 4.2 模型存储与按需下载管理
+
+* **存储目录**：`%LOCALAPPDATA%\Plume\models\asr\`（避免大体积模型进入 Roaming `%APPDATA%` 漫游同步）。
+* **默认引导下载组合**：`zh.tzf.gz`（35.5 MiB，含简繁与中文内嵌英文词）+ `silero_vad.onnx.gz`（1.85 MiB），合计约 **37.4 MiB**；其余语言包（如 `en-ru-uk.tzf.gz` 31.9 MiB、`ja.tzf.gz` 37.0 MiB、`ko.tzf.gz` 36.0 MiB）、`tinylid.bin.gz`（3.7 MiB）和 `tinypar.tpar.gz`（0.7 MiB）在设置页按需勾选下载。
+* **下载管线**：
+  * 复用 `platform/windows/http.rs`，补充流式写盘版本（写 `.part` 临时文件 + 取消 + 实时进度），校验固定清单的 **SHA-256**（复用 `updater/package.rs` 的 `sha256_hex`），再经 `asr/gzip.rs` 解压为 `.tzf` / `.onnx` 原子重命名。
+  * 支持多源回退（HuggingFace `TelegramMessenger/TinyASR` → `hf-mirror.com`）与**本地离线手动导入**（对齐白板手写字体 `install_hand_font_from_path`）。
+* **内存生命周期**：
+  * 接入 [`workspace/memory.rs`](../../src/workspace/memory.rs) 与 [`memory_lifecycle.rs`](../../src/workspace/substates/memory_lifecycle.rs)：停止听写后保留 120 秒热缓存方便连续口述；超时或在非录音态触发 `WindowMinimize` / `WindowBlur` 时自动 `drop(LoadedAsrModels)` + `compact_process_heap()` + `trim_process_working_set()`，将进程内存压回基线。
+
+### 4.3 编辑器写入机制与并发安全
+
+* **WYSIWYG 模式**：复用 [`workspace/editing/ime.rs`](../../src/workspace/editing/ime.rs) 的组合态思路，维护独立 `DictationAnchor { tab_id, leaf_addr, byte_range, doc_revision }`：
+  * 收到 `Event::Partial { open, tail }` 时用 `replace_in_leaf_silent` 原地更新未定稿区间（不产生撤销步骤、不触发 Markdown 快捷语法），渲染层对 `tail` 叠淡色区分；
+  * 收到 `Event::Commit(words)` 时固化为正式文本并记为一步撤销，更新 `byte_range` 起点；
+  * **并发冲突保护**：若听写期间用户手动点击移走光标、编辑其他块、按 `Ctrl+Z`、切换标签或切源码模式，立即固化当前 `Partial` 并暂停/跟随新光标，确保 `LeafAddr` 永不越界、不损坏撤销栈。
+* **源码模式**：同样通过 `source_editor` 光标处增量替换/提交写入。
+* **文档上下文热词自动提取**：启动听写时提取当前文档标题（权重 2.0）、所有 H1–H4 标题与 frontmatter `tags`（权重 1.4）、光标所在段落前后各 2 段（权重 1.0）喂给 `DocContext`，实时提升专有名词准确率。
+
+---
+
+## 5. 阶段 2 设计：会议模式独立页面
+
+### 5.1 沉浸式架构与响应式布局
+
+* 在 [`src/workspace/chrome/immersive.rs`](../../src/workspace/chrome/immersive.rs) 增加 `ImmersiveKind::Meeting`：
+  * **`os_fullscreen: false`**（与演示模式不同，开会时用户需要与 Google Meet / Teams / 腾讯会议并排半屏显示）；
+  * 自动收起侧栏、标签栏、格式栏与状态栏，退出时按偏好完整还原。
+* **双栏布局**：
+  * **宽屏（≥ 960 px）**：左 55% 为 Plume 原生 Markdown 纪要编辑区（可自由写要点、待办 `- [ ]`、双链、插白板），右 45% 为实时逐字稿卡片流（支持拖拽分割线）。
+  * **窄窗/半屏（< 960 px）**：顶部提供 `[ 笔记 | 逐字稿 ]` 分段切换，看笔记时底部保留 1 行紧凑实时字幕条。
+* **底部精简控制条**：双通道独立实时音量电平（🎙 我 / 🔊 会议，一眼确认是否抓到会议声音）、音频源切换（自动探测的会议进程 / 系统输出 `eConsole` / `eCommunications` / 仅麦克风）、语种选择、暂停/继续、结束会议。
+
+### 5.2 双轨实时转写 + 原地手工修正
+
+* **双轨监听**：
+  * 轨道 1：WASAPI 麦克风（标记「我」）；
+  * 轨道 2：Win10 20348+ / Win11 优先 **WASAPI Process Loopback**（按进程树锁定腾讯会议 / Teams / Zoom / 飞书 / Chrome / Edge，天然过滤系统提示音），旧系统或目标进程重启失败时自动降级为 Device Loopback（含 `eConsole` / `eCommunications` 切换）并监听 `IMMNotificationClient` 处理蓝牙 HFP 切换重连。
+  * 启用 `EchoGate` 外放串音门控；持续检测到疑似外放串音时顶部温和提示「佩戴耳机可获得更佳人声分离」。
+* **手工修正体验（对标飞书妙记 + Granola）**：
+  * **滚动锁**：用户上滑回看或点击某条发言进入编辑时自动暂停滚动跟随，底部浮现「回到底部 · N 条新发言」按钮；
+  * **原地改错字 + 热词即时学习**：点击任意已定稿发言卡片原地修改，保存后自动提取修正差异词回灌至双轨 `Session::set_context`，后续再提到该术语识别率即刻提升；
+  * **说话人快捷管理**：点击说话人徽章可单条改名、批量全局改名（「参会者 → 张工」）或右键按句拆分；
+  * **双向引用**：卡片「← 引用」将发言（含 `[mm:ss]`）插入左侧纪要光标处；卡片「⭐」标为重点供筛选；左侧用户新写的术语每 10 秒增量同步至右侧热词上下文。
+
+### 5.3 纯 `.md` 落盘格式与可选录音
+
+* 会议文档本身是标准 Markdown 文件，用轻量注释划分纪要区与逐字稿区（退出会议模式后完全可读、可搜索、可导出 HTML/PDF/Word）：
+  ```markdown
+  ---
+  type: meeting
+  date: 2026-12-31 14:00
+  duration: 32:15
+  speakers: [我, 张工]
+  ---
+
+  # 产品周会
+
+  ## 会议纪要
+  - [ ] ...
+
+  <!-- plume:transcript:start -->
+  ## 会议逐字稿
+
+  > **[00:15:02] 张工**：……
+  >
+  > **[00:15:18] 我**：……
+  <!-- plume:transcript:end -->
+  ```
+* **录音保存策略（已确认）**：默认**不保存音频**；若用户在会议开始前打开「同时保存会议录音」开关，则将混音/双轨 PCM 流式压缩写入 `~/Videos/Plume/YYYY/MM/DD/`（复用媒体库归档规则）并在文档头部挂标准 `<audio>` 卡片，会后点击逐字稿 `[mm:ss]` 时间戳即可跳转播放校对。
+* **会后 AI 纪要整理**：不内置云端 LLM API，直接联动 Plume 已有 **MCP 服务 + 红绿差异审阅面板**——外部 AI（Claude Code / Codex / Antigravity）读取这份同时包含「人工核心锚点 + 完整逐字稿」的 `.md`，就地整理成结构化纪要与 Action Items，用户逐处确认保留。
+
+---
+
+## 6. 远端多人说话人区分：HuggingFace 轻量开源模型调研 `[已核实]`
+
+双轨采集已能零误差区分「我」与「远端会议音频」，但当远端会议室有 **3–10 位远程发言人**都在同一条系统音频轨说话时，仅靠 `tinyasr` 无法自动分辨「对方 A / 对方 B / 对方 C」。以下对 HuggingFace 上截至 2026 年底主流的轻量开源说话人分离与声纹嵌入模型做了实盘核查（均通过 HuggingFace API 核验真实文件体积、许可与访问门槛）：
+
+### 6.1 候选模型横向对比
+
+| 路线 | 代表模型（HuggingFace 仓库） | 真实体积（单文件） | 许可证 / Gated | 适用人数与能力 | 对 Plume 的工程评价 |
+| :--- | :--- | :---: | :---: | :--- | :--- |
+| **路线 A：两段式（推荐方向）<br>声纹嵌入（主）+ 可选分割** | **`funasr/campplus`** / **`csukuangfj/speaker-embedding-models`** 中的 `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`（阿里 3D-Speaker **CAM++ 中英双语**） | FP32 **26.97 MB**<br>（INT8 约 **7–8 MB** `[推断]`） | **Apache-2.0**<br>Non-gated | 不限人数（按余弦相似度聚类）；中英双语针对性训练，输出 192 维声纹 | **⭐ 最契合 Plume / `tinyasr`**：输入与 `tinyasr` 完全一致（**80 维 Kaldi Fbank**），网络仅为 2D ResNet + D-TDNN + 统计池化（~7.2M 参数） |
+| **路线 A（英文/多语极轻现成 Q8）** | **`Younicorn/pyannote-speaker-diarization-community-1-ONNX`**（`embedding_model_q8.onnx` + `segmentation_model_q8.onnx`） | 嵌入 **6.43 MB** + 分割 **1.48 MB** = **7.91 MB** | **CC-BY-4.0**<br>Non-gated | 完整两段式（支持短时重叠说话检测 + 聚类），现成 INT8 量化 | 体积极其惊艳（< 8 MB 全套），适合作为英文/通用多语备选；中文会议表现待对比 CAM++ |
+| **路线 A（纯分割前端）** | **`onnx-community/pyannote-segmentation-3.0`**（`onnx/model_int8.onnx`） | INT8 **1.47 MB**<br>FP32 **5.71 MB** | **MIT**<br>Non-gated（官方原仓为 gated，社区 ONNX 仓免审批） | 10s 窗口内检测说话人切换点与最多 3 人同时重叠发言 | 极轻量（1.47 MB），可与 CAM++ 组成经典 `sherpa-onnx` 黄金组合（总计 < 10 MB INT8） |
+| **路线 A（其他 WeSpeaker）** | `Wespeaker/wespeaker-voxceleb-campplus` / `Wespeaker/wespeaker-cnceleb-resnet34` | **27.94 MB** / **25.30 MB**（FP32） | **Apache-2.0**<br>Non-gated | `cnceleb-resnet34` 专为中文多场景训练；`voxceleb` 偏英文 | 许可干净、精度高，但 ResNet34 算力高于 CAM++ |
+| **路线 B：端到端流式大模型** | **`onnx-community/Nemotron-3-Diarization-ONNX`**（`model_q4f16.onnx` + `.onnx_data`） | Q4F16 **70.08 MB**<br>FP16 **190.40 MB** | `openmdw-1.1`<br>Non-gated | 端到端流式直接输出说话人时间线，擅长重叠语音 | 体积是 `tinyasr` 主语言包的 **2 倍**，算力要求高，且许可非标准 MIT/Apache |
+| **路线 B（NVIDIA Sortformer）** | **`handy-computer/diar_streaming_sortformer_4spk-v2.1-gguf`**（上游 `nvidia/diar_streaming_sortformer_4spk-v2.1`） | Q8_0 **132.86 MB**<br>FP16 **225.65 MB** | 上游 `cc-by-4.0` / 衍生仓标 `other` | 端到端流式，但**上限写死 4 人** | 133 MB 过重且 4 人上限在团队周会不够用，不推荐 |
+
+### 6.2 对 Plume 最优的远期实现路线（阶段 3+ 预研结论）
+
+**结论：HuggingFace 上确实存在与 `tinyasr` 同量级（< 10 MB INT8、Apache-2.0/MIT）的极轻量模型——最推荐「3D-Speaker CAM++（中英双语）+ 轻量在线聚类」，并可选配 `pyannote-segmentation-3.0 (INT8, 1.47 MB)` 处理重叠发言。**
+
+更值得关注的是**运行时零膨胀潜力**：
+* 如果为了跑声纹模型而引入 `ort`（ONNX Runtime），会额外带来 **20–30 MB 的 `onnxruntime.dll`**，破坏 Plume 的极简安装包。
+* 观察 **CAM++** 的输入与结构：它与 `tinyasr` **共用完全相同的 80 维 Kaldi Fbank**，网络仅由常规 Conv2d / Conv1d / BatchNorm（可折叠进卷积权重）/ ReLU / Sigmoid / Linear 组成；而 `tinyasr` 本身已经自带零依赖 ONNX Protobuf 权重读取器（`src/onnx.rs`）与 AVX2/AVX-512/NEON 量化矩阵乘内核（`src/kernels.rs`）——就像 `tinyasr` 不依赖 ONNX Runtime 直接手写 ~150 行 Rust 推理 `silero_vad.onnx` 一样，**未来阶段 3 完全可以用约 350–450 行纯 Rust 直接跑通 INT8/INT4 量化后的 CAM++ 声纹提取（0 MB 运行时 DLL + ~8 MB 按需下载权重）**。
+* **两级渐进策略**：
+  1. **阶段 2（会议模式 MVP）**：不加载任何声纹模型，靠 WASAPI 双轨解决 100%「我 / 对方」分离，远端多人通过「点击说话人徽章一键改名 / 全局重命名 / 拆分」手动标注；
+  2. **阶段 3+（可选增强）**：在远端轨每次 EOU 切出的句子（≥ 1.0 秒）上提取 192 维 CAM++ 声纹向量，做在线余弦相似度聚类（自动标出「参会者 1 / 参会者 2 / 参会者 3」），并在会议结束后可选执行一次层次聚类（AHC）重排提高准确率；若需支持多人同时插话重叠，再按需挂接 1.47 MB 的 `pyannote-segmentation-3.0` INT8。
+
+---
+
+## 7. 总体分期路线图与验收标准
+
+| 阶段 | 核心范围 | 关键验收指标 | 状态 |
+| :--- | :--- | :--- | :---: |
+| **阶段 0：原型验证** | `vendor/tinyasr` 接入、WASAPI 双轨（含 Process Loopback）、有状态重采样、真机中英混说 + 热词 + 内存回收验证 | 单元测试全绿；Release 实测 RTF < 0.6、双轨共享权重增量 < 15 MB、卸载回收 > 90% | **✅ 已完成** |
+| **阶段 1：编辑器行内实时听写** | `%LOCALAPPDATA%\Plume\models\asr\` 模型管理器（WinHTTP 流式下载 + SHA-256 + 镜像/手动导入）+ 底部浮动听写条 + WYSIWYG/源码组合态写入 + 文档热词偏置 + 静默内存自动卸载 + 快捷键与设置页 | 听写不掉帧（120fps+）、手动移光标/Undo 零崩溃、闲置卸载后 Private 内存回落至基线 +5 MB 内 | ⏳ 下一步 |
+| **阶段 2：会议模式独立页面** | `ImmersiveKind::Meeting` 响应式双栏（左纪要 / 右逐字稿）+ WASAPI 双轨自动监听（含蓝牙 HFP 断流重连与外放回声门控）+ 原地手工修正与修正词热词回灌 + 说话人改名/拆分 + 纯 `.md` 分区落盘 + 可选录音开关与时间戳回放 | 真实腾讯会议 / Teams / Chrome Google Meet 连续 30 分钟稳定无断流、手工修正不中断识别、退出后生成干净标准 `.md` | ⏳ 待开工 |
+| **阶段 3：扩展能力与跨平台对齐** | `<audio>`/`<video>` 卡片一键转文字（Media Foundation `IMFSourceReader` + `ffmpeg` 回退）+ `tinylid` 语种自动检测 + `tinypar` 自动分段 + 远端多人 CAM++ 纯 Rust 声纹聚类（可选）+ `platform::audio` 对齐 R20/R21 | 1 小时录音转录音频内存稳定 < 5 MB；无 ffmpeg 机器可直转 MP3/M4A/MP4/WAV/FLAC | ⏳ 远期 |

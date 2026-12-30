@@ -37,39 +37,53 @@ syntect = { version = "5.3", default-features = false, features = ["parsing", "r
 tiny-skia = "0.11"
 two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
 emojis = "0.9"
+# 端侧零依赖语音识别引擎（上游 Git 仓库含 2GB 模型且 crates.io 0.1.0 为旧版 GPL-3.0；
+# 此处仅收录上游 Apache-2.0 `main@c2e03f2` 的纯 Rust 源码 ~750 KB）
+tinyasr = { path = "vendor/tinyasr" }
 
 [target.'cfg(windows)'.dependencies]
 # 直接依赖只为调用补丁导出的 trim_window_gpu_memory 等函数；版本必须与 gpui-kit 锁定的官方 GPUI 后端一致
 gpui_platform_windows = "=0.3.0"
 webview2-com = "0.39.1"
+# `#[windows::core::implement]` 宏展开需要根作用域的 `::windows_core`；版本与 `windows 0.62` 完全一致，零新增依赖
+windows-core = "0.62"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
     "UI_ViewManagement",
     "Wdk_System_SystemServices",
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_System_Variant",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
 

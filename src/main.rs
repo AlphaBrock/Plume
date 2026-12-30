@@ -2,6 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod agent;
+mod asr;
 mod export;
 mod links;
 mod markdown;

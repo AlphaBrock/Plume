@@ -1,6 +1,7 @@
 //! Windows 平台适配。仅使用 Windows Server 2016 / 1607 均存在的 API。
 //! 包含原生 WinHTTP 客户端（自动跟随系统代理、兼容 TLS 1.2/1.3 与自动解压）以及原生双格式（PNG + CF_DIB）剪贴板图片写入。
 
+pub mod audio;
 mod clipboard;
 mod http;
 mod memory;
@@ -58,6 +59,8 @@ pub use memory::{
     collect_allocator_light, compact_process_heap, detect_window_uma_gpu, is_low_memory_or_uma,
     suspend_window_gpu_for_minimize, trim_process_working_set, trim_window_gpu_memory,
 };
+#[allow(unused_imports)]
+pub use memory::process_memory_mb;
 pub use shell::{
     is_dangerous_local_target, move_to_recycle_bin, open_folder_in_explorer, open_local_path,
     reveal_in_explorer,
@@ -197,7 +200,7 @@ pub fn cursor_in_top_strip(window: &Window, height: f32) -> bool {
 }
 
 /// 系统内部版本号；RtlGetVersion 不受程序清单影响，读到的是真实版本。
-fn build_number() -> u32 {
+pub(super) fn build_number() -> u32 {
     static BUILD: OnceLock<u32> = OnceLock::new();
     *BUILD.get_or_init(|| {
         let mut version = OSVERSIONINFOW {

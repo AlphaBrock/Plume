@@ -54,3 +54,8 @@ This application includes components from the following open-source projects:
 14. Material Icon Theme (programming language SVG icons, embedded in assets/icons/langs/)
     License: MIT
     Source: https://github.com/PKief/vscode-material-icon-theme
+
+15. tinyasr (on-device quantized INT4 multilingual speech recognition library, vendored pure-Rust source in vendor/tinyasr/)
+    License: Apache-2.0 (full text: vendor/tinyasr/LICENSE)
+    Source: https://github.com/dkaraush/tinyasr
+    Note: Optional downloaded runtime models include tinyasr models (Apache-2.0, trained primarily on ESPnet YODAS v3 CC BY 3.0) and Silero VAD (MIT, https://github.com/snakers4/silero-vad).
