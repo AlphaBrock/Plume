@@ -1,4 +1,4 @@
-//! 导出 HTML、PDF 和 Word：选位置、后台生成、进度与完成提示。
+//! 导出 HTML、PDF 和 Word：选位置、后台生成、进度与完成提示；复制到微信公众号。
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -11,6 +11,7 @@ use gpui_kit::prelude::*;
 
 use crate::export::html as export;
 use crate::export::scope::ExportScope;
+use crate::export::wechat;
 use crate::{Shell, platform};
 use crate::storage::{self, fileio};
 use crate::ui::overwrite::may_write_to;
@@ -19,6 +20,7 @@ use crate::workspace::types::{action_button, lucide_icon, with_export_extension}
 
 struct PdfExportProgressNotice;
 struct DocxExportProgressNotice;
+struct WechatCopyNotice;
 
 /// 有图片没放进导出文件时说一声，不让用户发出去才发现缺图
 fn notify_skipped_images(count: usize, window: &mut Window, cx: &mut App) {
@@ -161,6 +163,53 @@ impl MarkdownWorkspace {
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 整篇文档转成公众号能用的富文本放进剪贴板，始终是浅色样式，不受选区影响。
+    pub(in crate::workspace) fn copy_for_wechat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = Self::locale(cx);
+        let base_dir = self.asset_base_dir().filter(|p| p.is_dir());
+        let image_dirs = self.export_image_dirs();
+        let md = self.export_source(cx);
+
+        let task = cx.background_spawn(async move {
+            let scope = ExportScope {
+                base_dir: base_dir.as_deref(),
+                extra_roots: &image_dirs,
+                locale,
+                skipped: None,
+            };
+            let article = wechat::render(&md.read(), &scope);
+            platform::clipboard_html::write_clipboard_html(&article.html, &article.text).map(|()| article.missing)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            // 图多或要下载图片时才需要等，等得久了给个提示
+            let mut task = std::pin::pin!(task);
+            let slow = cx.background_executor().timer(std::time::Duration::from_millis(400));
+            let result = match futures::future::select(task.as_mut(), std::pin::pin!(slow)).await {
+                futures::future::Either::Left((result, _)) => result,
+                futures::future::Either::Right(_) => {
+                    let _ = this.update_in(cx, |_this, window, cx| {
+                        let notice = Notification::info(Self::locale(cx).text("wechat_copying_notice"));
+                        window.push_notification(notice.id::<WechatCopyNotice>().autohide(false), cx);
+                    });
+                    task.await
+                }
+            };
+            let _ = this.update_in(cx, |_this, window, cx| {
+                window.remove_notification::<WechatCopyNotice>(cx);
+                let locale = Self::locale(cx);
+                let notice = match result {
+                    Ok(0) => Notification::success(locale.text("wechat_copied_notice")),
+                    Ok(missing) => {
+                        Notification::warning(locale.format("wechat_copied_missing_notice", "count", &missing)).autohide(false)
+                    }
+                    Err(error) => Notification::error(locale.format("error_notice", "error", &error)),
+                };
+                window.push_notification(notice, cx);
             });
         })
         .detach();

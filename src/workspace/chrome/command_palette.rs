@@ -160,6 +160,13 @@ impl MarkdownWorkspace {
             ),
             (
                 CommandItem::new()
+                    .label(locale.text("copy_for_wechat"))
+                    .icon(lucide_icon("icons/copy.svg"))
+                    .keywords(["wechat", "weixin", "copy", "公众号", "微信", "gongzhonghao", "fuzhi"]),
+                PaletteAction::CopyForWechat,
+            ),
+            (
+                CommandItem::new()
                     .label(locale.text("home_try_sample"))
                     .icon(lucide_icon("icons/sparkles.svg"))
                     .keywords(["sample", "guide", "syntax", "help", "shili", "yufa", "jiaocheng"]),
@@ -602,6 +609,7 @@ impl MarkdownWorkspace {
             PaletteAction::ExportHtml => self.export_html(window, cx),
             PaletteAction::ExportPdf => self.export_pdf(window, cx),
             PaletteAction::ExportDocx => self.export_docx(window, cx),
+            PaletteAction::CopyForWechat => self.copy_for_wechat(window, cx),
             PaletteAction::OpenSample => self.open_welcome_sample(window, cx),
             PaletteAction::ToggleFind => {
                 self.show_editor_area(window, cx);

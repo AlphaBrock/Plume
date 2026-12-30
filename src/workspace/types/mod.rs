@@ -212,6 +212,7 @@ pub(super) enum PaletteAction {
     ExportHtml,
     ExportPdf,
     ExportDocx,
+    CopyForWechat,
     OpenSample,
     ToggleFind,
     SetMode(EditorViewMode),

@@ -1117,6 +1117,16 @@ impl MarkdownWorkspace {
                                 )
                                 .on_click(close_and_run(PaletteAction::ExportDocx)),
                             )
+                            .child(
+                                plain_row(
+                                    "more-copy-wechat",
+                                    "icons/copy.svg",
+                                    locale.text("copy_for_wechat"),
+                                    None,
+                                    false,
+                                )
+                                .on_click(close_and_run(PaletteAction::CopyForWechat)),
+                            )
                             .into_any_element(),
                     };
 
