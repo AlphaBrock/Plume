@@ -174,6 +174,7 @@ impl MarkdownWorkspace {
                 self.doc.release_inline_views(|_| false);
                 self.reclaim_closed_doc_media(true, window);
                 self.clear_unused_source_editor(window, cx);
+                self.unload_asr_if_idle();
                 #[cfg(windows)]
                 {
                     // 不置 force_render_pending（膨胀字形页已在 PostTabClose 收敛为紧凑单页），
@@ -196,6 +197,7 @@ impl MarkdownWorkspace {
                 self.release_offscreen_inline_views();
                 crate::markdown::highlight::release_engine();
                 self.clear_unused_source_editor(window, cx);
+                self.unload_asr_if_idle();
                 #[cfg(windows)]
                 {
                     platform::trim_window_gpu_memory(window, None, true, true);
@@ -212,6 +214,7 @@ impl MarkdownWorkspace {
                 self.doc.release_inline_views(|_| false);
                 self.reclaim_closed_doc_media(true, window);
                 self.clear_unused_source_editor(window, cx);
+                self.unload_asr_if_idle();
                 #[cfg(windows)]
                 {
                     platform::suspend_window_gpu_for_minimize(window);

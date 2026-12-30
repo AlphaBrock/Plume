@@ -408,6 +408,11 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
+                if self.asr.bar_should_show() && !self.asr.is_dictating() {
+                    self.dismiss_dictation_bar(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(head) = self.head_pos().filter(|_| self.cross_selection().is_some()) {
                     self.place_caret(head.leaf, Caret::new(head.offset), false);
                     cx.notify();
@@ -709,6 +714,12 @@ impl MarkdownWorkspace {
                 }
                 // 格式化当前代码块（支持 LogEase SPL / Splunk SPL）
                 "f" if self.format_current_code_block(window, cx) => {
+                    cx.stop_propagation();
+                    return;
+                }
+                // 开始 / 停止实时语音听写（本地离线 tinyasr）
+                "v" => {
+                    self.toggle_dictation(window, cx);
                     cx.stop_propagation();
                     return;
                 }

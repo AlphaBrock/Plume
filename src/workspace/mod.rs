@@ -762,6 +762,9 @@ pub struct MarkdownWorkspace {
     wysiwyg_jump_beacon: Option<WysiwygJumpBeacon>,
     /// AI 工具接入：状态胶囊、修改闪烁、窗口最近获得焦点的时间
     agent: substates::AgentUiState,
+    /// 本地离线语音听写状态机与后台推理服务
+    asr: substates::AsrUiState,
+    asr_service: crate::asr::service::DictationService,
     /// 后台异步读取与解析文档时的过渡态（防大文档冷启动卡在主页后硬切）
     pending_doc_open: Option<PendingDocOpen>,
     /// 每次发起异步文档打开递增（区分多次请求的 UI 元素键与最新骨架）
@@ -1076,6 +1079,8 @@ impl Render for MarkdownWorkspace {
         let review_left = if self.show_home { 0.0 } else { anim_outer_w };
         let agent_review_bar =
             self.render_agent_review_bar(pal, review_left, agent_panel_outer_w + shortcuts_outer_w, window, cx);
+        let dictation_bar =
+            self.render_dictation_bar(pal, review_left, agent_panel_outer_w + shortcuts_outer_w, window, cx);
 
         let workspace_body: AnyElement = if self.show_home {
             self.render_home_page(pal, window, cx)
@@ -1578,6 +1583,7 @@ impl Render for MarkdownWorkspace {
             .children(image_viewer)
             .children(whiteboard_overlay)
             .children(agent_review_bar)
+            .children(dictation_bar)
             .when_some(command_palette_overlay, |d, ov| d.child(ov))
             .when_some(global_search_overlay, |d, ov| d.child(ov))
             .when_some(history_overlay, |d, ov| d.child(ov))

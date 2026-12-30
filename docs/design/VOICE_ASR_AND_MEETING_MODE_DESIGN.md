@@ -14,7 +14,7 @@
 | :--- | :--- |
 | **开发优先级** | **两步走**：阶段 1 先做**普通编辑器内实时语音听写**（WYSIWYG + 源码模式，含文档上下文热词偏置与静默内存回收）→ 阶段 2 再做**会议模式独立页面**（双轨监听 Google Meet / Teams / 腾讯会议等 + 左栏纪要 / 右栏实时逐字稿与原地手工修正） |
 | **会议录音留存** | 默认**只实时转写、不保存音频文件**（省磁盘且隐私风险最低）；提供显式开关「同时保存会议录音以支持点击时间戳回放」 |
-| **远端多人说话人区分** | 阶段 2 先凭双轨零开销实现 100% 准确的「我 vs 参会者」分离 + 飞书妙记式点选改名/拆分；**远端多人自动声纹分离先做调研留档（见第 6 节），不阻塞前两期落地** |
+| **远端多人说话人区分** | 阶段 2 先用双轨区分「我 vs 参会者」（戴耳机且每端一人时可靠，外放与多人共用设备的情况需实测），验证从会议软件界面读取说话人名字，并提供飞书妙记式点选改名/合并/拆分；**声纹分离作为读不到名字时的后备，留到阶段 3（见第 6 节），不阻塞前两期落地** |
 | **代码隔离方式** | 全部改动在独立分支 `feat/voice-asr` 下推进，阶段 0 先验证原型再进入 UI 开发 |
 
 ---
@@ -149,11 +149,15 @@
 * **双轨监听**：
   * 轨道 1：WASAPI 麦克风（标记「我」）；
   * 轨道 2：Win10 20348+ / Win11 优先 **WASAPI Process Loopback**（按进程树锁定腾讯会议 / Teams / Zoom / 飞书 / Chrome / Edge，天然过滤系统提示音），旧系统或目标进程重启失败时自动降级为 Device Loopback（含 `eConsole` / `eCommunications` 切换）并监听 `IMMNotificationClient` 处理蓝牙 HFP 切换重连。
-  * 启用 `EchoGate` 外放串音门控；持续检测到疑似外放串音时顶部温和提示「佩戴耳机可获得更佳人声分离」。
+  * 启用 `EchoGate` 外放串音门控；持续检测到疑似外放串音时顶部温和提示「佩戴耳机可获得更佳人声分离」。当前门控只比较两轨音量，需实测用户小声说话时是否被误静音。
+* **说话人名字自动填充（先验证，见 6.1）**：
+  * 尝试用 Windows UI Automation 从会议软件界面读取参会者名字与「谁在说话」，按时间对齐到远端轨的发言；
+  * 读不到时显示「参会者」，由用户手动改名；用户改过的名字不被自动结果覆盖；
+  * 只读取名字与说话状态，不读取聊天内容。
 * **手工修正体验（对标飞书妙记 + Granola）**：
   * **滚动锁**：用户上滑回看或点击某条发言进入编辑时自动暂停滚动跟随，底部浮现「回到底部 · N 条新发言」按钮；
   * **原地改错字 + 热词即时学习**：点击任意已定稿发言卡片原地修改，保存后自动提取修正差异词回灌至双轨 `Session::set_context`，后续再提到该术语识别率即刻提升；
-  * **说话人快捷管理**：点击说话人徽章可单条改名、批量全局改名（「参会者 → 张工」）或右键按句拆分；
+  * **说话人快捷管理**：点击说话人徽章可单条改名、批量全局改名（「参会者 → 张工」）、合并同一人，或右键按句拆分；
   * **双向引用**：卡片「← 引用」将发言（含 `[mm:ss]`）插入左侧纪要光标处；卡片「⭐」标为重点供筛选；左侧用户新写的术语每 10 秒增量同步至右侧热词上下文。
 
 ### 5.3 纯 `.md` 落盘格式与可选录音
@@ -185,31 +189,91 @@
 
 ---
 
-## 6. 远端多人说话人区分：HuggingFace 轻量开源模型调研 `[已核实]`
+## 6. 远端多人说话人区分：路线与轻量开源模型调研
 
-双轨采集已能零误差区分「我」与「远端会议音频」，但当远端会议室有 **3–10 位远程发言人**都在同一条系统音频轨说话时，仅靠 `tinyasr` 无法自动分辨「对方 A / 对方 B / 对方 C」。以下对 HuggingFace 上截至 2026 年底主流的轻量开源说话人分离与声纹嵌入模型做了实盘核查（均通过 HuggingFace API 核验真实文件体积、许可与访问门槛）：
+双轨采集能把「我」与「远端会议音频」分开，但有两个前提：用户戴耳机，且每端只有一个人说话。外放会让对方的声音串进麦克风；`EchoGate` 目前只比较两轨音量，用户小声说话时也可能被误静音。这两点在阶段 2 要实测。
 
-### 6.1 候选模型横向对比
+远端有 **3–10 位发言人**共用一条系统音频轨时，`tinyasr` 本身分不出是谁在说话。可选的路线有两条：从会议软件界面读取说话人名字（6.1），或用声纹模型区分（6.2 起）。**建议先试前者，后者作为读不到名字时的后备。**
 
-| 路线 | 代表模型（HuggingFace 仓库） | 真实体积（单文件） | 许可证 / Gated | 适用人数与能力 | 对 Plume 的工程评价 |
+> 本章的模型体积、许可证与访问门槛来自 HuggingFace API 和 ModelScope 模型页，代码结论来自阅读源码，核查日期 2026-12-31。**这些模型尚未在本机实际运行过。**
+
+### 6.1 优先验证：从会议软件界面读取说话人名字
+
+* **业内先例 `[已核实]`**：Granola 在 Windows 与 macOS 上支持 Google Meet、Zoom 桌面版和 Teams 桌面版的真实姓名标注，做法是[读取会议软件界面里的参会者名字和「谁在说话」](https://docs.granola.ai/help-center/taking-notes/speaker-attribution.md)；读不到时退回「我 / 对方」。Windows 上不需要额外授权，Google Meet 需使用 Chrome，或在 Chrome / Edge / Arc / Brave 中安装它的扩展。
+* **对 Plume 的做法 `[推断]`**：用 Windows UI Automation 读取会议窗口，得到「时间段 → 名字」，再与远端轨的词级时间戳对齐。
+* **优点**：直接得到「张工」而不是「参会者 1」，不下载模型，几乎不占算力。
+* **局限**：
+  * 依赖会议软件的界面结构，对方改版后可能失效，必须能自动退回「参会者」。
+  * 多人共用一台会议室设备时，只能读到设备名。
+  * 腾讯会议、飞书是否暴露这些信息未知，需逐个实测。
+* **验证任务（阶段 2 开工时先做）**：对腾讯会议、Teams、Zoom、飞书、Chrome 里的 Google Meet 各开一场测试会议，记录能否读到参会者名单、能否读到当前说话人、切换延迟，以及窗口最小化或被遮挡时是否仍可读。
+
+### 6.2 候选模型横向对比 `[已核实]`
+
+| 路线 | 代表模型（HuggingFace 仓库） | 单文件体积 | 许可证 | 能力 | 对 Plume 的评价 |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| **路线 A：两段式（推荐方向）<br>声纹嵌入（主）+ 可选分割** | **`funasr/campplus`** / **`csukuangfj/speaker-embedding-models`** 中的 `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`（阿里 3D-Speaker **CAM++ 中英双语**） | FP32 **26.97 MB**<br>（INT8 约 **7–8 MB** `[推断]`） | **Apache-2.0**<br>Non-gated | 不限人数（按余弦相似度聚类）；中英双语针对性训练，输出 192 维声纹 | **⭐ 最契合 Plume / `tinyasr`**：输入与 `tinyasr` 完全一致（**80 维 Kaldi Fbank**），网络仅为 2D ResNet + D-TDNN + 统计池化（~7.2M 参数） |
-| **路线 A（英文/多语极轻现成 Q8）** | **`Younicorn/pyannote-speaker-diarization-community-1-ONNX`**（`embedding_model_q8.onnx` + `segmentation_model_q8.onnx`） | 嵌入 **6.43 MB** + 分割 **1.48 MB** = **7.91 MB** | **CC-BY-4.0**<br>Non-gated | 完整两段式（支持短时重叠说话检测 + 聚类），现成 INT8 量化 | 体积极其惊艳（< 8 MB 全套），适合作为英文/通用多语备选；中文会议表现待对比 CAM++ |
-| **路线 A（纯分割前端）** | **`onnx-community/pyannote-segmentation-3.0`**（`onnx/model_int8.onnx`） | INT8 **1.47 MB**<br>FP32 **5.71 MB** | **MIT**<br>Non-gated（官方原仓为 gated，社区 ONNX 仓免审批） | 10s 窗口内检测说话人切换点与最多 3 人同时重叠发言 | 极轻量（1.47 MB），可与 CAM++ 组成经典 `sherpa-onnx` 黄金组合（总计 < 10 MB INT8） |
-| **路线 A（其他 WeSpeaker）** | `Wespeaker/wespeaker-voxceleb-campplus` / `Wespeaker/wespeaker-cnceleb-resnet34` | **27.94 MB** / **25.30 MB**（FP32） | **Apache-2.0**<br>Non-gated | `cnceleb-resnet34` 专为中文多场景训练；`voxceleb` 偏英文 | 许可干净、精度高，但 ResNet34 算力高于 CAM++ |
-| **路线 B：端到端流式大模型** | **`onnx-community/Nemotron-3-Diarization-ONNX`**（`model_q4f16.onnx` + `.onnx_data`） | Q4F16 **70.08 MB**<br>FP16 **190.40 MB** | `openmdw-1.1`<br>Non-gated | 端到端流式直接输出说话人时间线，擅长重叠语音 | 体积是 `tinyasr` 主语言包的 **2 倍**，算力要求高，且许可非标准 MIT/Apache |
-| **路线 B（NVIDIA Sortformer）** | **`handy-computer/diar_streaming_sortformer_4spk-v2.1-gguf`**（上游 `nvidia/diar_streaming_sortformer_4spk-v2.1`） | Q8_0 **132.86 MB**<br>FP16 **225.65 MB** | 上游 `cc-by-4.0` / 衍生仓标 `other` | 端到端流式，但**上限写死 4 人** | 133 MB 过重且 4 人上限在团队周会不够用，不推荐 |
+| **A：声纹嵌入 + 聚类（首选）** | `csukuangfj/speaker-embedding-models` 中的 `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`（3D-Speaker **CAM++ 中英双语**） | FP32 **26.97 MiB**<br>（INT8 约 7–8 MiB `[推断]`） | **Apache-2.0**（以 [ModelScope 原始页](https://modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced)为准，该 HF 仓库未标许可证） | 不限人数；192 维声纹 | **⭐ 最契合**：7.2M 参数，中英双语训练，结构简单 |
+| **A（现成 Q8 全套）** | `Younicorn/pyannote-speaker-diarization-community-1-ONNX`（`embedding_model_q8.onnx` + `segmentation_model_q8.onnx`） | 6.43 + 1.48 = **7.91 MiB** | **CC-BY-4.0** | 分割 + 嵌入 + 聚类，支持重叠说话 | 体积最小的全套方案，可作对照；量化后的精度未见公布 |
+| **A（仅分割）** | `onnx-community/pyannote-segmentation-3.0`（`model_int8.onnx`） | INT8 **1.47 MiB**<br>FP32 5.71 MiB | **MIT** | 10 秒窗口内最多 3 人，检测切换点与重叠 | 可与 CAM++ 组合；含 LSTM，需另写一套推理 |
+| **A（其他 WeSpeaker）** | `Wespeaker/wespeaker-voxceleb-campplus`<br>`Wespeaker/wespeaker-cnceleb-resnet34` | 27.94 MiB<br>25.30 MiB（FP32） | **Apache-2.0** | 前者偏英文，后者面向中文 | 可作对照 |
+| **B：端到端流式** | `onnx-community/Nemotron-3-Diarization-ONNX`（`model_q4f16.onnx` + `.onnx_data`） | Q4F16 **70.08 MiB**<br>FP16 190.40 MiB | `openmdw-1.1`（模型卡注明可商用） | **最多 8 人**，延迟 0.32–30.4 秒，直接处理重叠说话 | 1 亿参数，算力与体积都高；可作可选的高精度档，不适合默认使用 |
+| **B（上一代）** | `handy-computer/diar_streaming_sortformer_4spk-v2.1-gguf` | Q8_0 **132.86 MiB** | NVIDIA Open Model License | 最多 4 人 | 体积更大、人数更少、准确率更低，已被 Nemotron 3 取代 |
 
-### 6.2 对 Plume 最优的远期实现路线（阶段 3+ 预研结论）
+> `funasr/campplus` 收录的是**中文版** CAM++ 的 PyTorch 权重（`campplus_cn_common.bin`），不是中英双语版，不能与上表首行混用。
 
-**结论：HuggingFace 上确实存在与 `tinyasr` 同量级（< 10 MB INT8、Apache-2.0/MIT）的极轻量模型——最推荐「3D-Speaker CAM++（中英双语）+ 轻量在线聚类」，并可选配 `pyannote-segmentation-3.0 (INT8, 1.47 MB)` 处理重叠发言。**
+### 6.3 公开准确率对比 `[已核实]`
 
-更值得关注的是**运行时零膨胀潜力**：
-* 如果为了跑声纹模型而引入 `ort`（ONNX Runtime），会额外带来 **20–30 MB 的 `onnxruntime.dll`**，破坏 Plume 的极简安装包。
-* 观察 **CAM++** 的输入与结构：它与 `tinyasr` **共用完全相同的 80 维 Kaldi Fbank**，网络仅由常规 Conv2d / Conv1d / BatchNorm（可折叠进卷积权重）/ ReLU / Sigmoid / Linear 组成；而 `tinyasr` 本身已经自带零依赖 ONNX Protobuf 权重读取器（`src/onnx.rs`）与 AVX2/AVX-512/NEON 量化矩阵乘内核（`src/kernels.rs`）——就像 `tinyasr` 不依赖 ONNX Runtime 直接手写 ~150 行 Rust 推理 `silero_vad.onnx` 一样，**未来阶段 3 完全可以用约 350–450 行纯 Rust 直接跑通 INT8/INT4 量化后的 CAM++ 声纹提取（0 MB 运行时 DLL + ~8 MB 按需下载权重）**。
-* **两级渐进策略**：
-  1. **阶段 2（会议模式 MVP）**：不加载任何声纹模型，靠 WASAPI 双轨解决 100%「我 / 对方」分离，远端多人通过「点击说话人徽章一键改名 / 全局重命名 / 拆分」手动标注；
-  2. **阶段 3+（可选增强）**：在远端轨每次 EOU 切出的句子（≥ 1.0 秒）上提取 192 维 CAM++ 声纹向量，做在线余弦相似度聚类（自动标出「参会者 1 / 参会者 2 / 参会者 3」），并在会议结束后可选执行一次层次聚类（AHC）重排提高准确率；若需支持多人同时插话重叠，再按需挂接 1.47 MB 的 `pyannote-segmentation-3.0` INT8。
+说话人错误率（DER，%），越低越好，均为各项目自报：
+
+| 方案 | AISHELL-4 | AliMeeting 远场 | AMI 远场（SDM） |
+| :--- | ---: | ---: | ---: |
+| [3D-Speaker 完整流程](https://github.com/modelscope/3D-Speaker) | 10.30 | 19.73 | 21.76 |
+| [pyannote community-1](https://github.com/pyannote/pyannote-audio) | 11.7 | 20.3 | 19.9 |
+| [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization)（延迟 30.4 秒 → 0.32 秒） | 未公布 | 10.47 → 11.60 | 11.14 → 12.95 |
+
+* Nemotron 在 AliMeeting 与 AMI 上使用重新对齐的标注，模型卡明确说明**不能与其他标注下的结果直接比较**。
+* 3D-Speaker 的数字对应它的完整流程，页面没有注明用的是哪个声纹模型，不能当作 CAM++ 的成绩。
+* 这些都是会议室录音，且前两行是离线处理。线上会议有编解码压缩和降噪，实时处理也更难，**选型必须以自测为准**。
+* CAM++ 中英双语版自报的声纹验证等错误率：CN-Celeb 5.98%，VoxCeleb-O 1.16%。这是「两段话是否同一人」的指标，与 DER 不是一回事。
+
+### 6.4 纯 Rust 推理的可行性与工作量
+
+引入 ONNX Runtime 会额外带来约 20–30 MB 的 `onnxruntime.dll` `[推断]`，因此仍倾向沿用 `tinyasr` 手写推理的思路。CAM++ 由 Conv2d、Conv1d、BatchNorm、ReLU、Sigmoid 和统计池化组成，可以手写，但**不能直接复用 `tinyasr` 的现成代码**：
+
+| 项目 | `tinyasr` 现状 | CAM++ 需要 | 处理 |
+| :--- | :--- | :--- | :--- |
+| Mel 频率上限 | 7600 Hz | 8000 Hz（3D-Speaker 官方代码的默认值） | 滤波器组参数化 |
+| 首尾帧 | `snip_edges = false`，边缘镜像 | `snip_edges = true` | 帧起点相差 120 个样本，需另行切帧 |
+| 特征归一化 | 无 | 按整段减去均值 | 提取声纹前补做 |
+| 模块可见性 | `fbank`、`onnx`、`kernels` 均为私有模块 | 需从外部调用 | 改动 `vendor/tinyasr`，并记录与上游的差异 |
+| 二维卷积 | 只服务自身前端：3×3，输入通道限 1/8/32，时间方向不补零 | 时间方向补零、1×1 残差捷径 | 另写通用版本 |
+
+* 相同之处：80 维、25 ms 窗、10 ms 步长、Povey 窗、预加重 0.97、频率下限 20 Hz、不加抖动。
+* 上述特征差异对准确率的影响尚未测量。先与官方实现逐帧对齐，再决定能否简化。
+* 原估的 350–450 行偏乐观，未计入 vendor 改动、INT8 量化工具和聚类 `[推断]`。
+* 验收方式：同一段音频，Rust 输出与官方实现输出的声纹余弦相似度 ≥ 0.999；INT8 版另测 DER 的下降幅度。
+
+### 6.5 实时聚类要定好的规则
+
+1. **切窗**：不能只按停顿切句，抢话时一句里可能有两个人。3D-Speaker 使用 1.5 秒窗口、0.75 秒步长，可照此起步，再用 `tinyasr` 的词级时间戳（`Word.start` / `Word.end`）把文字分给各人。
+2. **短句**：「嗯」「对」这类短于约 1.5 秒的发言，声纹不可靠，标为「待定」或沿用上下文，不强行新建说话人。具体阈值由自测确定。
+3. **标签稳定**：实时聚类会改判。只允许在最近一小段时间内修改标签，更早的保持不变，避免用户看到历史记录跳动。
+4. **手动优先**：用户改过名、合并或拆分过的发言一律锁定，实时改判和会后重排都不得覆盖。
+5. **会后重排**：结束后可对全部声纹做一次离线聚类，只调整未锁定的发言，并允许撤销。
+6. **重叠说话**：首版不处理，只标出「多人同时发言」。需要时再接入分割模型或 Nemotron。
+
+### 6.6 隐私
+
+* 声纹属于生物识别信息。默认只保存在内存中，会议结束即删除，不写入 `.md`，也不写入缓存。
+* 「跨会议记住某个人」必须是单独的开关，默认关闭，并提供查看与删除入口。
+* 从会议软件读取名字时，只读取参会者名字与说话状态，不读取聊天内容。
+
+### 6.7 推荐的推进顺序
+
+1. **阶段 2**：双轨区分 + 验证从会议软件读取名字 + 手动改名、合并、拆分。不加载声纹模型。
+2. **阶段 3 开工前的选型测试**：用几段取得参会者同意的真实中文线上会议录音（含 2–4 人与 5 人以上、抢话、会议室共用设备），人工标注后对比 CAM++、pyannote community-1 与 Nemotron 3 的 DER、人数判断、CPU 占用和内存。测试阶段可以直接用官方 Python 实现，不必先写 Rust。
+3. **阶段 3**：选型达标后再实现纯 Rust 推理与在线聚类。首选 CAM++；若它在 5 人以上或抢话场景明显落后，再考虑把 Nemotron 3 作为按需下载的高精度档。
+4. **更远期**：重叠说话的处理与跨会议声纹记忆。
 
 ---
 
@@ -218,6 +282,12 @@
 | 阶段 | 核心范围 | 关键验收指标 | 状态 |
 | :--- | :--- | :--- | :---: |
 | **阶段 0：原型验证** | `vendor/tinyasr` 接入、WASAPI 双轨（含 Process Loopback）、有状态重采样、真机中英混说 + 热词 + 内存回收验证 | 单元测试全绿；Release 实测 RTF < 0.6、双轨共享权重增量 < 15 MB、卸载回收 > 90% | **✅ 已完成** |
-| **阶段 1：编辑器行内实时听写** | `%LOCALAPPDATA%\Plume\models\asr\` 模型管理器（WinHTTP 流式下载 + SHA-256 + 镜像/手动导入）+ 底部浮动听写条 + WYSIWYG/源码组合态写入 + 文档热词偏置 + 静默内存自动卸载 + 快捷键与设置页 | 听写不掉帧（120fps+）、手动移光标/Undo 零崩溃、闲置卸载后 Private 内存回落至基线 +5 MB 内 | ⏳ 下一步 |
-| **阶段 2：会议模式独立页面** | `ImmersiveKind::Meeting` 响应式双栏（左纪要 / 右逐字稿）+ WASAPI 双轨自动监听（含蓝牙 HFP 断流重连与外放回声门控）+ 原地手工修正与修正词热词回灌 + 说话人改名/拆分 + 纯 `.md` 分区落盘 + 可选录音开关与时间戳回放 | 真实腾讯会议 / Teams / Chrome Google Meet 连续 30 分钟稳定无断流、手工修正不中断识别、退出后生成干净标准 `.md` | ⏳ 待开工 |
-| **阶段 3：扩展能力与跨平台对齐** | `<audio>`/`<video>` 卡片一键转文字（Media Foundation `IMFSourceReader` + `ffmpeg` 回退）+ `tinylid` 语种自动检测 + `tinypar` 自动分段 + 远端多人 CAM++ 纯 Rust 声纹聚类（可选）+ `platform::audio` 对齐 R20/R21 | 1 小时录音转录音频内存稳定 < 5 MB；无 ffmpeg 机器可直转 MP3/M4A/MP4/WAV/FLAC | ⏳ 远期 |
+| **阶段 1：编辑器行内实时听写** | `%LOCALAPPDATA%\Plume\models\asr\` 模型管理器（WinHTTP 流式下载 + SHA-256 + 镜像/手动导入）+ 底部浮动听写条 + WYSIWYG/源码组合态写入 + 文档热词偏置 + 静默内存自动卸载 + 快捷键与设置页 | 听写不掉帧（120fps+）、手动移光标/Undo 零崩溃、闲置卸载后 Private 内存回落至基线 +5 MB 内 | **✅ 已完成** |
+| **阶段 2：会议模式独立页面** | `ImmersiveKind::Meeting` 响应式双栏（左纪要 / 右逐字稿）+ WASAPI 双轨自动监听（含蓝牙 HFP 断流重连与外放回声门控）+ 验证从会议软件读取说话人名字（6.1）+ 原地手工修正与修正词热词回灌 + 说话人改名/合并/拆分 + 纯 `.md` 分区落盘 + 可选录音开关与时间戳回放 | 真实腾讯会议 / Teams / Chrome Google Meet 连续 30 分钟稳定无断流、手工修正不中断识别、退出后生成干净标准 `.md`；给出各会议软件能否读取名字的实测结论，读不到时自动退回「参会者」；外放与小声说话场景完成实测 | ⏳ 下一步 |
+| **阶段 3：扩展能力与跨平台对齐** | `<audio>`/`<video>` 卡片一键转文字（Media Foundation `IMFSourceReader` + `ffmpeg` 回退）+ `tinylid` 语种自动检测 + `tinypar` 自动分段 + 远端多人声纹区分（可选：先做 6.7 的选型测试，达标后再写纯 Rust 推理，首选 CAM++）+ `platform::audio` 对齐 R20/R21 | 1 小时录音转录音频内存稳定 < 5 MB；无 ffmpeg 机器可直转 MP3/M4A/MP4/WAV/FLAC；声纹选型有自测的 DER、人数判断、CPU 与内存对比 | ⏳ 远期 |
+
+> **阶段 1 实测验收记录**（`feat/voice-asr`）：
+> - 全量单元测试 `1170 passed / 0 failed`（含 `asr::models` 魔数/SHA-256/镜像校验、`workspace::substates::asr` 锚点漂移校验、`workspace::ops::asr_ops` 文档上下文热词提取、`ui::i18n` 中英键值对齐及 `shortcuts_drawer` 快捷键全覆盖），集成测试 `mcp_stdio` 通过，`cargo clippy --all-targets` 改动文件零警告。
+> - 通过 `gpui_kit::driver` 在后台隔离环境（独立 `APPDATA`/`LOCALAPPDATA`/`USERNAME`、`foreground off`）完成双链路 UI 验证：
+>   - **无本地模型链路**：编辑器 `Alt+Shift+V` → 弹出底部缺模型胶囊（`立即下载` / `前往设置`）→ 跳转「设置 → 语音输入」验证语种、麦克风、上下文热词开关、三模型下载/导入/打开目录/返回编辑器按钮 → 返回编辑器 `Esc` 关闭胶囊，正常退出（`ExitCode: 0`）。
+>   - **已安装 `zh.tzf` + `silero_vad.onnx` 链路**：编辑器 `Alt+Shift+V` → 后台 `plume-asr-worker` 加载实模型并启动 WASAPI 麦克风进入聆听态（`简体中文` 语种切换、`暂停听写`、`停止听写` 正常渲染，零错误）→ 点击暂停、停止干净收起胶囊 → 进入设置页核验 VAD/中文模型显示「移除」、英文模型显示「一键下载」，正常退出（`ExitCode: 0`）。

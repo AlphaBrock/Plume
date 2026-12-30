@@ -1,6 +1,7 @@
 //! 工作区核心操作：文件与导出、媒体导入、目录树增删改、滚动控制、块拖拽与表格交互。
 
 pub(in crate::workspace) mod agent_ops;
+pub(in crate::workspace) mod asr_ops;
 pub(in crate::workspace) mod block_drag;
 mod export_ops;
 pub(in crate::workspace) mod file_ops;

@@ -7,7 +7,9 @@
 
 pub mod engine;
 pub mod gzip;
+pub mod models;
 pub mod resample;
+pub mod service;
 
 #[cfg(test)]
 mod tests {

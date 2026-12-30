@@ -1,0 +1,745 @@
+//! 编辑器内实时语音听写与离线模型管理操作：
+//! - 提取当前 Markdown 文档上下文（标题、大纲、邻近段落）喂给 `tinyasr` 热词偏置；
+//! - 消费后台 `DictationService` 事件流，无冲突写入 WYSIWYG 组合区间或源码编辑器；
+//! - 按需下载、导入、移除离线模型，以及在空闲/失焦/最小化时卸载权重归还内存。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui_kit::base::text::editor_host::Caret;
+use gpui_kit::component::WindowExt;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::{Context, Window};
+
+use crate::asr::engine::DocContext;
+use crate::asr::models::{self, AsrLanguage, AsrModelId};
+use crate::asr::service::{DictationError, DictationEvent};
+use crate::markdown::richtext::{LeafAddr, RichBlock, RichDoc, clamp_str_boundary};
+use crate::storage;
+use crate::workspace::MarkdownWorkspace;
+use crate::workspace::substates::asr::{
+    AsrDownloadState, AsrDownloadTarget, DictationAnchor, DictationPhase,
+};
+use crate::workspace::types::{EditorViewMode, SettingsPage};
+
+/// 从当前文档提取供 `tinyasr` 浅层融合使用的上下文热词源（纯函数，可直接单测）。
+pub(in crate::workspace) fn extract_doc_context(
+    doc: &RichDoc,
+    cursor_leaf: Option<LeafAddr>,
+) -> DocContext {
+    let mut title = doc
+        .file_path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut headings = Vec::new();
+    for b in &doc.blocks {
+        match b {
+            RichBlock::Heading { level, content, .. } => {
+                let text = content.plain_text();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    if *level == 1 && title.is_empty() {
+                        title = trimmed.to_string();
+                    } else if *level == 1 {
+                        title.push(' ');
+                        title.push_str(trimmed);
+                    }
+                    if *level <= 4 && headings.len() < 24 {
+                        headings.push(trimmed.to_string());
+                    }
+                }
+            }
+            RichBlock::Frontmatter { yaml, .. } => {
+                for line in yaml.lines().take(20) {
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed
+                        .strip_prefix("title:")
+                        .or_else(|| trimmed.strip_prefix("tags:"))
+                    {
+                        let val = rest.trim().trim_matches(['"', '\'', '[', ']']);
+                        if !val.is_empty() {
+                            headings.push(val.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 收集光标所在块及前后各 2 块的正文文本作为局部上下文
+    let focus_ix = cursor_leaf.map_or_else(
+        || doc.blocks.len().saturating_sub(1),
+        |addr| match addr {
+            LeafAddr::Block(i) | LeafAddr::TableCell { block: i, .. } => i,
+        },
+    );
+    let lo = focus_ix.saturating_sub(2);
+    let hi = (focus_ix + 3).min(doc.blocks.len());
+    let mut nearby = Vec::new();
+    for b in doc.blocks.get(lo..hi).unwrap_or(&[]) {
+        match b {
+            RichBlock::Paragraph { content, .. }
+            | RichBlock::Blockquote { content, .. }
+            | RichBlock::BulletListItem { content, .. }
+            | RichBlock::OrderedListItem { content, .. }
+            | RichBlock::TaskListItem { content, .. } => {
+                let t = content.plain_text();
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    nearby.push(trimmed.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    DocContext {
+        title,
+        headings_and_terms: headings.join(" "),
+        nearby_text: nearby.join(" "),
+    }
+}
+
+/// 拼接 `Partial { open, tail }` 为单段临时预览文字，兼顾中英文间隔规则。
+pub(in crate::workspace) fn combine_partial_text(open: &str, tail: &str) -> String {
+    if open.is_empty() {
+        return tail.to_string();
+    }
+    if tail.is_empty() {
+        return open.to_string();
+    }
+    let last_open = open.chars().next_back().unwrap_or(' ');
+    let first_tail = tail.chars().next().unwrap_or(' ');
+    let need_space = last_open.is_ascii_alphanumeric() && first_tail.is_ascii_alphanumeric();
+    if need_space {
+        format!("{open} {tail}")
+    } else {
+        format!("{open}{tail}")
+    }
+}
+
+impl MarkdownWorkspace {
+    /// 切换编辑器内实时语音听写：正在听写时停止，未听写时启动。
+    pub(in crate::workspace) fn toggle_dictation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.asr.is_dictating() {
+            self.stop_dictation(window, cx);
+        } else {
+            self.start_dictation(window, cx);
+        }
+    }
+
+    /// 启动编辑器内实时语音听写。
+    pub(in crate::workspace) fn start_dictation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.presenting() || self.whiteboard_editor.is_some() || self.image_viewer.is_some() {
+            return;
+        }
+        self.show_editor_area(window, cx);
+        self.close_transient_overlays();
+
+        let lang = self.prefs.asr_language;
+        models::refresh_status_cache();
+        if !models::is_language_ready(lang) {
+            self.asr.phase = DictationPhase::NeedsModel(lang);
+            cx.notify();
+            return;
+        }
+
+        // 确保 WYSIWYG 下存在有效文本光标落点
+        if self.mode == EditorViewMode::Wysiwyg && self.cursor_leaf.is_none() {
+            self.ensure_dictation_caret();
+        }
+        let anchor = self.make_dictation_anchor();
+        let ctx = self
+            .prefs
+            .asr_context_biasing
+            .then(|| extract_doc_context(&self.doc, self.cursor_leaf));
+        let device_id = self.prefs.asr_device_id.clone();
+
+        let session_gen = self.asr.next_session_gen();
+        self.asr.anchor = anchor;
+        self.asr.phase = DictationPhase::LoadingModel(lang);
+        let mut rx = self.asr_service.start(lang, device_id, ctx);
+        cx.notify();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            use futures::StreamExt as _;
+            while let Some(ev) = rx.next().await {
+                let keep = weak
+                    .update_in(cx, |this, window, cx| {
+                        if this.asr.session_gen != session_gen {
+                            return false;
+                        }
+                        this.handle_dictation_event(ev, window, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn ensure_dictation_caret(&mut self) {
+        // 找文档最后一个可编辑文本叶子；若文档为空或末尾为非文本块则退回第 0 块
+        for ix in (0..self.doc.blocks.len()).rev() {
+            let addr = LeafAddr::Block(ix);
+            if self.doc.leaf_rich_text(addr).is_some() {
+                let end = self.doc.leaf_rendered_text(addr).len();
+                self.place_caret(addr, Caret::new(end), false);
+                return;
+            }
+        }
+        if !self.doc.blocks.is_empty() {
+            self.place_caret(LeafAddr::Block(0), Caret::new(0), false);
+        }
+    }
+
+    fn make_dictation_anchor(&self) -> Option<DictationAnchor> {
+        let tab_id = self.tabs.get(self.active_tab).map(|t| t.id)?;
+        let leaf = self.cursor_leaf?;
+        Some(DictationAnchor {
+            tab_id,
+            leaf,
+            marked_range: None,
+            doc_revision: self.doc.revision,
+        })
+    }
+
+    fn handle_dictation_event(
+        &mut self,
+        ev: DictationEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            DictationEvent::LoadingModel(lang) => {
+                self.asr.phase = DictationPhase::LoadingModel(lang);
+                cx.notify();
+            }
+            DictationEvent::Listening { lang } => {
+                self.asr.phase = DictationPhase::Listening {
+                    lang,
+                    paused: false,
+                    level: 0.0,
+                    preview_open: String::new(),
+                    preview_tail: String::new(),
+                };
+                cx.notify();
+            }
+            DictationEvent::Level(level) => {
+                if let DictationPhase::Listening { level: cur, .. } = &mut self.asr.phase {
+                    let next = if level < 0.004 { 0.0 } else { level };
+                    if (*cur - next).abs() > 0.015 || (next == 0.0 && *cur != 0.0) {
+                        *cur = next;
+                        cx.notify();
+                    }
+                }
+            }
+            DictationEvent::Paused(p) => {
+                if let DictationPhase::Listening { paused, level, .. } = &mut self.asr.phase {
+                    *paused = p;
+                    if p {
+                        *level = 0.0;
+                    }
+                    cx.notify();
+                }
+            }
+            DictationEvent::Partial { open, tail } => {
+                if let DictationPhase::Listening {
+                    preview_open,
+                    preview_tail,
+                    ..
+                } = &mut self.asr.phase
+                {
+                    *preview_open = open.clone();
+                    *preview_tail = tail.clone();
+                }
+                let combined = combine_partial_text(&open, &tail);
+                self.apply_dictation_partial(&combined, window, cx);
+                cx.notify();
+            }
+            DictationEvent::Commit(text) => {
+                if let DictationPhase::Listening {
+                    preview_open,
+                    preview_tail,
+                    ..
+                } = &mut self.asr.phase
+                {
+                    preview_open.clear();
+                    preview_tail.clear();
+                }
+                self.apply_dictation_commit(&text, window, cx);
+                cx.notify();
+            }
+            DictationEvent::Stopped => {
+                self.asr.anchor = None;
+                if matches!(
+                    self.asr.phase,
+                    DictationPhase::LoadingModel(_) | DictationPhase::Listening { .. }
+                ) {
+                    self.asr.phase = DictationPhase::Idle;
+                }
+                cx.notify();
+            }
+            DictationEvent::Unloaded => {}
+            DictationEvent::Error(err) => {
+                self.asr.anchor = None;
+                self.asr.phase = match err {
+                    DictationError::ModelMissing(lang) => DictationPhase::NeedsModel(lang),
+                    other => DictationPhase::Error(other),
+                };
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_dictation_partial(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 源码模式只在底部胶囊预览未定稿文本，定稿时写入，保持 Rope 撤销历史整洁
+        if self.show_home || self.mode != EditorViewMode::Wysiwyg {
+            return;
+        }
+        let Some(tab_id) = self.tabs.get(self.active_tab).map(|t| t.id) else {
+            return;
+        };
+        let Some(addr) = self.cursor_leaf else {
+            return;
+        };
+
+        // 核验锚点是否因用户手工点走光标或修改其他块而漂移；漂移则丢弃旧区间并在新光标重锚
+        let aligned = self
+            .asr
+            .anchor
+            .as_ref()
+            .is_some_and(|a| a.matches(tab_id, Some(addr), self.doc.revision));
+        if !aligned {
+            self.asr.anchor = Some(DictationAnchor {
+                tab_id,
+                leaf: addr,
+                marked_range: None,
+                doc_revision: self.doc.revision,
+            });
+        }
+
+        let first_mark = self
+            .asr
+            .anchor
+            .as_ref()
+            .is_none_or(|a| a.marked_range.is_none());
+        let replace_range = self
+            .asr
+            .anchor
+            .as_ref()
+            .and_then(|a| a.marked_range.clone())
+            .unwrap_or_else(|| self.selected_byte_range());
+        let pre_start = replace_range.start.min(replace_range.end);
+
+        if first_mark && text.is_empty() {
+            return;
+        }
+
+        let raw_end = if first_mark {
+            self.doc
+                .type_in_leaf(addr, replace_range, text, false, false)
+                .0
+        } else {
+            self.doc.replace_in_leaf_silent(addr, replace_range, text)
+        };
+        let rendered_after = self.doc.leaf_rendered_text(addr);
+        let end = clamp_str_boundary(&rendered_after, raw_end);
+        let start = if text.is_empty() {
+            end
+        } else {
+            let cand = end.saturating_sub(text.len());
+            if rendered_after.get(cand..end) == Some(text) {
+                cand
+            } else {
+                clamp_str_boundary(&rendered_after, pre_start.min(end))
+            }
+        };
+
+        let marked = (!text.is_empty() && start < end).then_some(start..end);
+        self.asr.anchor = Some(DictationAnchor {
+            tab_id,
+            leaf: addr,
+            marked_range: marked,
+            doc_revision: self.doc.revision,
+        });
+        self.place_caret(addr, Caret::upstream(end), false);
+        self.schedule_caret_reveal(window, cx);
+    }
+
+    fn apply_dictation_commit(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_home || text.is_empty() {
+            return;
+        }
+        if self.mode == EditorViewMode::SourceCode {
+            self.ensure_source_loaded(window, cx);
+            let s = text.to_string();
+            self.source_editor
+                .update(cx, |ed, cx| ed.replace(s, window, cx));
+            return;
+        }
+
+        let Some(tab_id) = self.tabs.get(self.active_tab).map(|t| t.id) else {
+            return;
+        };
+        let Some(addr) = self.cursor_leaf else {
+            return;
+        };
+        let aligned = self
+            .asr
+            .anchor
+            .as_ref()
+            .is_some_and(|a| a.matches(tab_id, Some(addr), self.doc.revision));
+        let (replace_range, composing) = if aligned
+            && let Some(marked) = self
+                .asr
+                .anchor
+                .as_mut()
+                .and_then(|a| a.marked_range.take())
+        {
+            (marked, true)
+        } else {
+            (self.selected_byte_range(), false)
+        };
+
+        let (caret, _) = self
+            .doc
+            .type_in_leaf(addr, replace_range, text, false, composing);
+        self.place_caret(addr, Caret::upstream(caret), false);
+        self.asr.anchor = Some(DictationAnchor {
+            tab_id,
+            leaf: addr,
+            marked_range: None,
+            doc_revision: self.doc.revision,
+        });
+        self.refresh_search(cx);
+        self.schedule_caret_reveal(window, cx);
+    }
+
+    pub(in crate::workspace) fn toggle_dictation_pause(&mut self, cx: &mut Context<Self>) {
+        if let DictationPhase::Listening { paused, .. } = &self.asr.phase {
+            self.asr_service.set_paused(!*paused);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::workspace) fn stop_dictation(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.asr_service.stop();
+        self.asr.anchor = None;
+        if self.asr.phase.is_active() {
+            self.asr.phase = DictationPhase::Idle;
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn dismiss_dictation_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.asr.is_dictating() {
+            self.stop_dictation(window, cx);
+        }
+        self.asr.phase = DictationPhase::Idle;
+        self.asr.anchor = None;
+        cx.notify();
+    }
+
+    /// 切换默认识别语种；若正在听写则平滑切换到新语种。
+    pub(in crate::workspace) fn set_asr_language(
+        &mut self,
+        lang: AsrLanguage,
+        restart_if_listening: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_active = self.asr.is_dictating();
+        let was_needs = matches!(self.asr.phase, DictationPhase::NeedsModel(_));
+        if self.prefs.asr_language != lang {
+            self.prefs.asr_language = lang;
+            storage::save_prefs(&self.prefs);
+        }
+        if restart_if_listening && (was_active || was_needs) {
+            if was_active {
+                self.stop_dictation(window, cx);
+            }
+            self.start_dictation(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// 从编辑区听写浮条跳转到「设置 → 语音输入」，记下来路供装完模型后一键返回。
+    pub(in crate::workspace) fn open_voice_settings_from_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.asr.return_to_editor = !self.show_home;
+        self.dismiss_dictation_bar(window, cx);
+        self.open_settings_page(Some(SettingsPage::Voice), window, cx);
+    }
+
+    /// 后台刷新本机可用麦克风列表（避免在渲染帧里做 COM 枚举）。
+    #[cfg(windows)]
+    pub(in crate::workspace) fn refresh_mic_devices(&mut self, cx: &mut Context<Self>) {
+        if self.asr.mic_refreshing {
+            return;
+        }
+        self.asr.mic_refreshing = true;
+        cx.spawn(async move |weak, cx| {
+            let list = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::platform::audio::enumerate_audio_devices(
+                        crate::platform::audio::AudioEndpointKind::Capture,
+                    )
+                    .unwrap_or_default()
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.asr.mic_refreshing = false;
+                this.asr.mic_devices = Some(list);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 在后台下载缺失的模型（支持单模型或语种完整包），支持进度条与取消。
+    #[cfg(windows)]
+    pub(in crate::workspace) fn start_download_asr_models(
+        &mut self,
+        target: AsrDownloadTarget,
+        auto_start_lang: Option<AsrLanguage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.asr.download.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.asr.download = Some(AsrDownloadState {
+            target,
+            pct: 0,
+            cancel: Arc::clone(&cancel),
+            auto_start_lang,
+        });
+        self.asr.download_error = None;
+        cx.notify();
+
+        let (pct_tx, mut pct_rx) = futures::channel::mpsc::unbounded::<u8>();
+        cx.spawn_in(window, async move |weak, cx| {
+            use futures::StreamExt as _;
+            while let Some(pct) = pct_rx.next().await {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(dl) = &mut this.asr.download
+                        && dl.pct != pct
+                    {
+                        dl.pct = pct;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut last_pct = 0u8;
+                    match target {
+                        AsrDownloadTarget::Single(id) => {
+                            models::download_model_with_progress(id, cancel, move |done, total| {
+                                let pct = total
+                                    .filter(|&t| t > 0)
+                                    .map_or(0, |t| ((done.saturating_mul(100)) / t).min(99) as u8);
+                                if pct != last_pct {
+                                    last_pct = pct;
+                                    let _ = pct_tx.unbounded_send(pct);
+                                }
+                            })
+                            .map(|_| ())
+                        }
+                        AsrDownloadTarget::Language(lang) => {
+                            models::ensure_language_models_with_progress(lang, cancel, move |p| {
+                                if p.overall_pct != last_pct {
+                                    last_pct = p.overall_pct;
+                                    let _ = pct_tx.unbounded_send(p.overall_pct);
+                                }
+                            })
+                        }
+                    }
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let auto_lang = this.asr.download.take().and_then(|d| d.auto_start_lang);
+                let locale = Self::locale(cx);
+                match res {
+                    Ok(()) => {
+                        this.asr.download_error = None;
+                        window.push_notification(
+                            Notification::success(locale.text("asr_model_installed_notice")),
+                            cx,
+                        );
+                        if let Some(lang) = auto_lang
+                            && !this.show_home
+                        {
+                            this.prefs.asr_language = lang;
+                            this.start_dictation(window, cx);
+                        }
+                    }
+                    Err(err) if models::is_download_cancelled(&err) => {
+                        this.asr.download_error = None;
+                    }
+                    Err(err) => {
+                        this.asr.download_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::workspace) fn cancel_asr_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(dl) = &self.asr.download {
+            dl.cancel.store(true, Ordering::Relaxed);
+            cx.notify();
+        }
+    }
+
+    /// 手动选择本地 `.tzf`/`.tzf.gz`/`.onnx`/`.onnx.gz` 导入安装。
+    pub(in crate::workspace) fn import_local_asr_model(
+        &mut self,
+        id: AsrModelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = Self::locale(cx).text("settings_asr_import");
+        let dialog = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let res = cx
+                .background_executor()
+                .spawn(async move { models::import_model_from_path(id, &path) })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let locale = Self::locale(cx);
+                match res {
+                    Ok(_) => {
+                        this.asr.download_error = None;
+                        window.push_notification(
+                            Notification::success(locale.text("asr_model_installed_notice")),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.asr.download_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 删除指定离线模型（先尝试卸载内存中缓存的权重，避免 Windows 文件占用锁）。
+    pub(in crate::workspace) fn remove_asr_model(
+        &mut self,
+        id: AsrModelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.asr.is_dictating() {
+            self.stop_dictation(window, cx);
+        }
+        self.asr_service.unload_if_idle();
+        match models::remove_model(id) {
+            Ok(()) => {
+                self.asr.download_error = None;
+                window.push_notification(
+                    Notification::success(Self::locale(cx).text("asr_model_removed_notice")),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.asr.download_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 供 `MemoryLifecycleState`（空闲主页、窗口失焦、窗口最小化）调用：非录音时卸载后台模型权重归还内存。
+    pub(in crate::workspace) fn unload_asr_if_idle(&self) {
+        if !self.asr.is_dictating() {
+            self.asr_service.unload_if_idle();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_doc_context_gathers_title_headings_and_nearby_paragraphs() {
+        let md = "---\ntitle: Plume 架构\ntags: [GPUI, tinyasr]\n---\n\n# 会议纪要\n\n## WASAPI 采集\n\n第一段测试正文。\n\n第二段讨论 Mermaid 与 Rust。\n";
+        let doc = RichDoc::from_markdown(md, None);
+        let ctx = extract_doc_context(&doc, Some(LeafAddr::Block(doc.blocks.len() - 1)));
+        assert!(ctx.title.contains("会议纪要"));
+        assert!(ctx.headings_and_terms.contains("WASAPI 采集"));
+        assert!(ctx.headings_and_terms.contains("tinyasr"));
+        assert!(ctx.nearby_text.contains("Mermaid"));
+    }
+
+    #[test]
+    fn combine_partial_text_handles_cjk_and_latin() {
+        assert_eq!(combine_partial_text("今天", "开会"), "今天开会");
+        assert_eq!(combine_partial_text("Hello", "world"), "Hello world");
+        assert_eq!(combine_partial_text("", "测试"), "测试");
+        assert_eq!(combine_partial_text("测试", ""), "测试");
+    }
+}

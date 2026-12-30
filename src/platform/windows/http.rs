@@ -418,14 +418,15 @@ pub fn fetch_url_bytes(url: &str, method: &str) -> anyhow::Result<(u16, Option<S
 
 pub const DOWNLOAD_CANCELLED_ERR: &str = "download cancelled";
 
-fn download_with_winhttp_once(
+fn download_with_winhttp_into(
     url: &str,
     access_type: WINHTTP_ACCESS_TYPE,
     force_legacy_tls12: bool,
     max_bytes: usize,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    writer: &mut dyn std::io::Write,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
-) -> anyhow::Result<(u16, Vec<u8>)> {
+) -> anyhow::Result<u16> {
     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
         bail!("{DOWNLOAD_CANCELLED_ERR}");
     }
@@ -554,11 +555,8 @@ fn download_with_winhttp_once(
             .ok()
     });
 
-    let mut body = Vec::with_capacity(
-        total_len
-            .map(|n| (n as usize).min(max_bytes))
-            .unwrap_or(256 * 1024),
-    );
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut written: usize = 0;
     on_progress(0, total_len);
     loop {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -570,30 +568,159 @@ fn download_with_winhttp_once(
         if available == 0 {
             break;
         }
-        let chunk_len = (available as usize).min(128 * 1024);
-        if body.len() + chunk_len > max_bytes {
+        let chunk_len = (available as usize).min(buf.len());
+        if written.saturating_add(chunk_len) > max_bytes {
             bail!("download exceeds {} MB limit for {url}", max_bytes / (1024 * 1024));
         }
-        let start = body.len();
-        body.resize(start + chunk_len, 0);
         let mut read: u32 = 0;
         unsafe {
             WinHttpReadData(
                 req.0,
-                body[start..].as_mut_ptr().cast(),
+                buf.as_mut_ptr().cast(),
                 chunk_len as u32,
                 &mut read,
             )
         }
         .with_context(|| format!("WinHttpReadData failed for {url}"))?;
-        body.truncate(start + read as usize);
-        on_progress(body.len() as u64, total_len);
         if read == 0 {
             break;
         }
+        writer
+            .write_all(&buf[..read as usize])
+            .with_context(|| format!("failed to write download chunk for {url}"))?;
+        written += read as usize;
+        on_progress(written as u64, total_len);
     }
 
-    Ok((status_code as u16, body))
+    writer
+        .flush()
+        .with_context(|| format!("failed to flush download stream for {url}"))?;
+    Ok(status_code as u16)
+}
+
+fn download_with_winhttp_once(
+    url: &str,
+    access_type: WINHTTP_ACCESS_TYPE,
+    force_legacy_tls12: bool,
+    max_bytes: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> anyhow::Result<(u16, Vec<u8>)> {
+    let mut body = Vec::with_capacity(256 * 1024);
+    let status = download_with_winhttp_into(
+        url,
+        access_type,
+        force_legacy_tls12,
+        max_bytes,
+        cancel,
+        &mut body,
+        on_progress,
+    )?;
+    Ok((status, body))
+}
+
+fn download_to_file_once(
+    url: &str,
+    dest: &std::path::Path,
+    access_type: WINHTTP_ACCESS_TYPE,
+    force_legacy_tls12: bool,
+    max_bytes: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> anyhow::Result<u16> {
+    let file = std::fs::File::create(dest)
+        .with_context(|| format!("failed to create download file {}", dest.display()))?;
+    let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
+    let res = download_with_winhttp_into(
+        url,
+        access_type,
+        force_legacy_tls12,
+        max_bytes,
+        cancel,
+        &mut writer,
+        on_progress,
+    );
+    drop(writer);
+    if res.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    res
+}
+
+/// 流式下载远程大文件直接落盘（不将几十 MB 滞留内存），支持代理自动回退、TLS 1.2 兜底、取消与进度回调。
+pub fn download_url_to_file_cancellable(
+    url: &str,
+    dest: &std::path::Path,
+    max_bytes: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> anyhow::Result<u16> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    let first = download_to_file_once(
+        url,
+        dest,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        false,
+        max_bytes,
+        cancel,
+        &mut on_progress,
+    );
+    if first.is_ok() || is_cancelled() {
+        return first;
+    }
+    if let Err(err) = &first
+        && (err.to_string().contains("exceeds ")
+            || err.to_string().contains("empty URL")
+            || err.to_string().contains(DOWNLOAD_CANCELLED_ERR))
+    {
+        return first;
+    }
+    if let Ok(ok) = download_to_file_once(
+        url,
+        dest,
+        WINHTTP_ACCESS_TYPE_NO_PROXY,
+        false,
+        max_bytes,
+        cancel,
+        &mut on_progress,
+    ) {
+        return Ok(ok);
+    }
+    if is_cancelled() {
+        bail!("{DOWNLOAD_CANCELLED_ERR}");
+    }
+    let is_https = url
+        .trim()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if is_https {
+        if let Ok(ok) = download_to_file_once(
+            url,
+            dest,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            true,
+            max_bytes,
+            cancel,
+            &mut on_progress,
+        ) {
+            return Ok(ok);
+        }
+        if is_cancelled() {
+            bail!("{DOWNLOAD_CANCELLED_ERR}");
+        }
+        if let Ok(ok) = download_to_file_once(
+            url,
+            dest,
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            true,
+            max_bytes,
+            cancel,
+            &mut on_progress,
+        ) {
+            return Ok(ok);
+        }
+    }
+    first
 }
 
 /// 流式下载远程二进制资产（支持大文件上限、取消标记与实时进度回调）。

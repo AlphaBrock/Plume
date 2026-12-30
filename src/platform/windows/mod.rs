@@ -53,7 +53,8 @@ use crate::ui::icon;
 pub use clipboard::write_image_to_clipboard;
 pub use http::{
     DOWNLOAD_CANCELLED_ERR, WinHttpClient, download_url_bytes_cancellable,
-    download_url_bytes_with_progress, fetch_url_bytes, fetch_url_bytes_with_headers,
+    download_url_to_file_cancellable, download_url_bytes_with_progress, fetch_url_bytes,
+    fetch_url_bytes_with_headers,
 };
 pub use memory::{
     collect_allocator_light, compact_process_heap, detect_window_uma_gpu, is_low_memory_or_uma,

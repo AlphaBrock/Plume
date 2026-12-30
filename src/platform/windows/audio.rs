@@ -40,10 +40,12 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-    WaitForSingleObject,
+    THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::System::Variant::VT_BLOB;
-use windows::core::{GUID, HSTRING, Interface, Ref, implement};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, Ref, implement, w};
 
 use crate::asr::resample::{SampleFormat, StreamResampler};
 
@@ -132,6 +134,27 @@ pub struct AudioChunk {
 /// 当前 Windows 版本是否支持进程级回环（`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`，Build ≥ 20348）。
 pub fn supports_process_loopback() -> bool {
     super::build_number() >= 20348
+}
+
+/// 将当前推理工作线程设为较低优先级，避免后台识别任务与 GPUI 120–180 Hz 主渲染线程争抢大核。
+pub fn set_current_thread_below_normal() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// 打开 Windows 系统「隐私与安全性 → 麦克风」设置页（当用户被系统拒绝麦克风访问时一键跳转）。
+pub fn open_microphone_privacy_settings() {
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:privacy-microphone"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 struct ComGuard(bool);

@@ -9,6 +9,7 @@ mod image;
 mod release_notes;
 mod shortcuts;
 mod system;
+mod voice;
 
 use std::sync::{Arc, OnceLock};
 
@@ -181,6 +182,7 @@ impl MarkdownWorkspace {
             SettingsPage::Editor => locale.text("settings_nav_editor"),
             SettingsPage::Image => locale.text("settings_nav_image"),
             SettingsPage::Agent => locale.text("settings_nav_agent"),
+            SettingsPage::Voice => locale.text("settings_nav_voice"),
             SettingsPage::Shortcuts => locale.text("menu_shortcuts"),
             SettingsPage::Storage => locale.text("settings_nav_storage"),
             SettingsPage::About => locale.text("settings_nav_about"),
@@ -193,6 +195,7 @@ impl MarkdownWorkspace {
             SettingsPage::Editor => self.render_settings_editor(pal, locale, card_shadow, cx),
             SettingsPage::Image => self.render_settings_image(pal, locale, card_shadow, cx),
             SettingsPage::Agent => self.render_settings_agent(pal, locale, card_shadow, cx),
+            SettingsPage::Voice => self.render_settings_voice(pal, locale, card_shadow, cx),
             SettingsPage::Shortcuts => self.render_settings_shortcuts(pal, locale, cx),
             SettingsPage::Storage => self.render_settings_storage(pal, locale, card_shadow, cx),
             SettingsPage::About => self.render_settings_about(pal, locale, card_shadow, cx),

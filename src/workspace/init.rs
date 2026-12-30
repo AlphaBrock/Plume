@@ -26,7 +26,7 @@ use crate::ui::{motion, theme};
 use crate::workspace::chrome::menu;
 use crate::workspace::{MarkdownWorkspace, recovered_doc};
 use crate::workspace::substates::{
-    CodeFindState, DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HistoryState, HomeSettingsState,
+    AsrUiState, CodeFindState, DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HistoryState, HomeSettingsState,
     LinksState, MemoryLifecycleState,
     OverlayState, ReclaimTier, SourceModeState, ZoomState,
     source_beacon_line_decoration_provider,
@@ -1055,6 +1055,8 @@ impl MarkdownWorkspace {
             page_width_anim: None,
             wysiwyg_jump_beacon: None,
             agent: Default::default(),
+            asr: AsrUiState::default(),
+            asr_service: crate::asr::service::DictationService::new(),
             pending_doc_open: None,
             pending_doc_open_seq: 0,
             pending_doc_cancel_gen: 0,
