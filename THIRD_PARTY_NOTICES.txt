@@ -54,3 +54,8 @@ This application includes components from the following open-source projects:
 14. Material Icon Theme (programming language SVG icons, embedded in assets/icons/langs/)
     License: MIT
     Source: https://github.com/PKief/vscode-material-icon-theme
+
+15. doocs/md (WeChat article compatibility rules, reimplemented in src/export/wechat/)
+    Copyright (C) 2025 Doocs <admin@doocs.org>
+    License: WTFPL 2.0
+    Source: https://github.com/doocs/md

@@ -4,6 +4,12 @@
 
 All notable changes to Plume are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Copy for WeChat**: Copy the whole document from More → Export or the command palette and paste it into the WeChat article editor, with code, tables, formulas and diagrams already styled.
+
 ## [0.7.6] - 2026-12-29
 
 ### Fixed
