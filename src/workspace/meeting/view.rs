@@ -19,6 +19,7 @@ use crate::asr::engine::MeetingTrack;
 use crate::asr::meeting_service::RemoteAudioTarget;
 use crate::asr::models::{self, AsrLanguage};
 use crate::ui::i18n::Locale;
+use crate::ui::motion;
 use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
@@ -50,12 +51,12 @@ impl MarkdownWorkspace {
         let viewport_w = f32::from(window.viewport_size().width);
         let is_narrow = viewport_w < NARROW_BREAKPOINT;
 
-        let header = self.render_meeting_header(m, is_narrow, pal, locale, cx);
+        let header = self.render_meeting_header(m, is_narrow, pal, locale, window, cx);
         let control_bar = self.render_meeting_control_bar(m, pal, locale, cx);
-        let transcript_pane = self.render_meeting_transcript_pane(m, pal, locale, cx);
+        let transcript_pane = self.render_meeting_transcript_pane(m, pal, locale, window, cx);
 
         let main_body: AnyElement = if is_narrow {
-            match m.narrow_tab {
+            let narrow_inner: AnyElement = match m.narrow_tab {
                 MeetingNarrowTab::Notes => {
                     let caption = m.latest_live_caption().map(|(spk, text)| {
                         h_flex()
@@ -65,14 +66,14 @@ impl MarkdownWorkspace {
                             .px(px(14.))
                             .gap(px(8.))
                             .items_center()
-                            .bg(pal.card_surface)
+                            .bg(pal.home_canvas_bg)
                             .border_t_1()
                             .border_color(pal.subtle_border)
                             .cursor_pointer()
                             .test_support()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(m) = &mut this.meeting {
-                                    m.narrow_tab = MeetingNarrowTab::Transcript;
+                                    m.select_narrow_tab(MeetingNarrowTab::Transcript);
                                     cx.notify();
                                 }
                             }))
@@ -81,7 +82,7 @@ impl MarkdownWorkspace {
                                 div()
                                     .flex_none()
                                     .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.accent)
                                     .child(spk),
                             )
@@ -96,8 +97,7 @@ impl MarkdownWorkspace {
                             )
                     });
                     v_flex()
-                        .flex_1()
-                        .w_full()
+                        .size_full()
                         .min_h_0()
                         .min_w_0()
                         .child(div().flex_1().w_full().min_h_0().min_w_0().child(editor_column))
@@ -105,7 +105,25 @@ impl MarkdownWorkspace {
                         .into_any_element()
                 }
                 MeetingNarrowTab::Transcript => transcript_pane,
-            }
+            };
+            let animated: AnyElement = if m.narrow_tab_epoch > 0 {
+                motion::animate_view_dir(
+                    div().size_full().min_h_0().min_w_0().child(narrow_inner),
+                    ("meeting-narrow-view", m.narrow_tab_epoch),
+                    m.narrow_tab_dir,
+                )
+                .into_any_element()
+            } else {
+                narrow_inner
+            };
+            div()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(animated)
+                .into_any_element()
         } else {
             let split_ratio = m.split_ratio.clamp(0.35, 0.72);
             let resizing = m.resizing_split;
@@ -132,7 +150,9 @@ impl MarkdownWorkspace {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(pal.canvas_bg)
+                        .bg(pal.home_canvas_bg)
+                        .border_l_1()
+                        .border_color(pal.subtle_border)
                         .cursor_col_resize()
                         .test_support()
                         .on_mouse_down(
@@ -148,7 +168,7 @@ impl MarkdownWorkspace {
                         .child(
                             div()
                                 .w(px(3.))
-                                .h(px(40.))
+                                .h(px(36.))
                                 .rounded_full()
                                 .bg(if resizing {
                                     pal.accent.opacity(0.8)
@@ -190,6 +210,7 @@ impl MarkdownWorkspace {
         is_narrow: bool,
         pal: Palette,
         locale: Locale,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let recording = matches!(m.phase, MeetingPhase::Recording { paused: false, .. });
@@ -238,16 +259,31 @@ impl MarkdownWorkspace {
             );
 
         let narrow_tabs = is_narrow.then(|| {
+            const TAB_W: f32 = 68.0;
+            const TAB_GAP: f32 = 2.0;
+            let active_ix = match m.narrow_tab {
+                MeetingNarrowTab::Notes => 0usize,
+                MeetingNarrowTab::Transcript => 1usize,
+            };
+            // 对齐全站 Traveling Lens 弹簧滑动胶囊（`motion::LENS_SPRING`）
+            let lens_x = motion::spring_px(
+                "meeting-narrow-lens-x",
+                active_ix as f32 * motion::lens_pitch(TAB_W, TAB_GAP, window),
+                motion::LENS_SPRING,
+                window,
+                cx,
+            );
             let tab_btn = |id: &'static str,
                            label: &'static str,
                            active: bool,
                            target: MeetingNarrowTab| {
                 h_flex()
                     .id(id)
+                    .w(px(TAB_W))
                     .h(px(26.))
-                    .px(px(10.))
-                    .rounded(px(6.))
+                    .rounded_full()
                     .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .text_size(px(12.))
                     .font_weight(if active {
@@ -255,35 +291,49 @@ impl MarkdownWorkspace {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .bg(if active { pal.paper_bg } else { transparent_black() })
+                    .bg(transparent_black())
                     .text_color(if active { pal.text } else { pal.text_muted })
                     .test_support()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(m) = &mut this.meeting {
-                            m.narrow_tab = target;
+                            m.select_narrow_tab(target);
                             cx.notify();
                         }
                     }))
                     .child(label)
             };
-            h_flex()
-                .items_center()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(px(8.))
-                .bg(pal.muted_surface)
-                .child(tab_btn(
-                    "meeting-narrow-notes",
-                    locale.text("meeting_tab_notes"),
-                    m.narrow_tab == MeetingNarrowTab::Notes,
-                    MeetingNarrowTab::Notes,
-                ))
-                .child(tab_btn(
-                    "meeting-narrow-transcript",
-                    locale.text("meeting_tab_transcript"),
-                    m.narrow_tab == MeetingNarrowTab::Transcript,
-                    MeetingNarrowTab::Transcript,
-                ))
+            div().p(px(2.)).rounded_full().bg(pal.muted_surface).child(
+                h_flex()
+                    .relative()
+                    .items_center()
+                    .gap(px(TAB_GAP))
+                    .child(motion::offset(
+                        lens_x,
+                        0.0,
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(TAB_W))
+                            .h(px(26.))
+                            .rounded_full()
+                            .bg(pal.paper_bg)
+                            .border_1()
+                            .border_color(pal.subtle_border),
+                    ))
+                    .child(tab_btn(
+                        "meeting-narrow-notes",
+                        locale.text("meeting_tab_notes"),
+                        m.narrow_tab == MeetingNarrowTab::Notes,
+                        MeetingNarrowTab::Notes,
+                    ))
+                    .child(tab_btn(
+                        "meeting-narrow-transcript",
+                        locale.text("meeting_tab_transcript"),
+                        m.narrow_tab == MeetingNarrowTab::Transcript,
+                        MeetingNarrowTab::Transcript,
+                    )),
+            )
         });
 
         let right = h_flex()
@@ -317,6 +367,7 @@ impl MarkdownWorkspace {
                 Button::new("meeting-exit-btn")
                     .outline()
                     .small()
+                    .rounded_full()
                     .icon(lucide_icon("icons/x.svg"))
                     .label(locale.text("meeting_exit_btn"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -333,7 +384,7 @@ impl MarkdownWorkspace {
             .items_center()
             .justify_between()
             .gap(px(12.))
-            .bg(pal.card_surface)
+            .bg(pal.paper_bg)
             .border_b_1()
             .border_color(pal.subtle_border)
             .test_support()
@@ -348,19 +399,23 @@ impl MarkdownWorkspace {
         m: &MeetingSession,
         pal: Palette,
         locale: Locale,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let filtered = m.filtered_indices();
         let has_audio = m.recorded_audio_path.as_ref().is_some_and(|p| p.is_file());
+        let reduce = cx.reduce_motion();
 
-        // 顶部检索与重点筛选条
+        // 顶部检索与重点筛选条（重点筛选激活态采用柔和蓝底，避免与主 CTA 实心蓝块抢焦点）
+        let filter_starred_active = m.filter_starred_only;
         let filter_bar = h_flex()
             .flex_none()
             .w_full()
-            .h(px(40.))
+            .h(px(44.))
             .px(px(12.))
             .gap(px(8.))
             .items_center()
+            .bg(pal.home_canvas_bg)
             .border_b_1()
             .border_color(pal.subtle_border)
             .child(
@@ -371,24 +426,64 @@ impl MarkdownWorkspace {
                 ),
             )
             .child(
-                Button::new("meeting-filter-starred")
-                    .ghost()
-                    .small()
-                    .icon(lucide_icon("icons/star.svg"))
-                    .label(locale.text("meeting_filter_starred"))
-                    .when(m.filter_starred_only, |b| b.primary())
+                h_flex()
+                    .id("meeting-filter-starred")
+                    .flex_none()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(5.))
+                    .items_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if filter_starred_active {
+                        pal.accent.opacity(0.35)
+                    } else {
+                        pal.border
+                    })
+                    .bg(if filter_starred_active {
+                        pal.accent.opacity(0.12)
+                    } else {
+                        pal.card_surface
+                    })
+                    .text_size(px(12.))
+                    .font_weight(if filter_starred_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if filter_starred_active {
+                        pal.accent
+                    } else {
+                        pal.text_muted
+                    })
+                    .hover(move |s| s.border_color(pal.accent.opacity(0.55)))
+                    .test_support()
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(m) = &mut this.meeting {
                             m.filter_starred_only = !m.filter_starred_only;
                             cx.notify();
                         }
-                    })),
+                    }))
+                    .child(
+                        Icon::default()
+                            .path("icons/star.svg")
+                            .size(px(13.))
+                            .text_color(if filter_starred_active {
+                                pal.accent
+                            } else {
+                                pal.text_muted
+                            }),
+                    )
+                    .child(locale.text("meeting_filter_starred")),
             );
 
-        // 外放串音温和提醒条
-        let leak_banner = (m.speaker_leak_warned && !m.speaker_leak_dismissed).then(|| {
+        // 外放串音温和提醒条（用 `motion::reveal_vertical` 平滑展开/收起）
+        let show_leak = m.speaker_leak_warned && !m.speaker_leak_dismissed;
+        let leak_banner = motion::reveal_vertical(
+            "meeting-echo-banner",
+            show_leak,
             h_flex()
-                .flex_none()
                 .w_full()
                 .px(px(12.))
                 .py(px(7.))
@@ -424,6 +519,7 @@ impl MarkdownWorkspace {
                         .ghost()
                         .xsmall()
                         .compact()
+                        .rounded_full()
                         .icon(lucide_icon("icons/x.svg"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(m) = &mut this.meeting {
@@ -431,8 +527,22 @@ impl MarkdownWorkspace {
                                 cx.notify();
                             }
                         })),
-                )
-        });
+                ),
+            window,
+            cx,
+        );
+
+        let spinner_el = |reduce: bool, pal: Palette| -> AnyElement {
+            if reduce {
+                Icon::default()
+                    .path("icons/loader.svg")
+                    .size(px(14.))
+                    .text_color(pal.accent)
+                    .into_any_element()
+            } else {
+                Spinner::new().small().color(pal.accent).into_any_element()
+            }
+        };
 
         // 缺模型 / 下载中 / 错误内联引导卡片
         let state_banner: Option<AnyElement> = if let Some(dl) = &self.asr.download {
@@ -440,7 +550,7 @@ impl MarkdownWorkspace {
                 h_flex()
                     .m(px(12.))
                     .p(px(12.))
-                    .rounded(px(10.))
+                    .rounded(px(11.))
                     .bg(pal.card_surface)
                     .border_1()
                     .border_color(pal.border)
@@ -451,7 +561,7 @@ impl MarkdownWorkspace {
                         h_flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(Spinner::new().small().color(pal.accent))
+                            .child(spinner_el(reduce, pal))
                             .child(
                                 div()
                                     .text_size(px(12.5))
@@ -463,6 +573,7 @@ impl MarkdownWorkspace {
                         Button::new("meeting-dl-cancel")
                             .ghost()
                             .small()
+                            .rounded_full()
                             .label(locale.text("cancel"))
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_asr_download(cx))),
                     )
@@ -483,7 +594,7 @@ impl MarkdownWorkspace {
                             .m(px(14.))
                             .p(px(16.))
                             .gap(px(10.))
-                            .rounded(px(10.))
+                            .rounded(px(11.))
                             .bg(pal.card_surface)
                             .border_1()
                             .border_color(pal.border)
@@ -491,7 +602,7 @@ impl MarkdownWorkspace {
                             .child(
                                 div()
                                     .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text)
                                     .child(locale.format("asr_bar_need_model", "size", &total_mb)),
                             )
@@ -505,6 +616,7 @@ impl MarkdownWorkspace {
                                             Button::new("meeting-download-models")
                                                 .primary()
                                                 .small()
+                                                .rounded_full()
                                                 .label(locale.text("asr_bar_download_btn"))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.meeting_download_models(target_lang, window, cx);
@@ -520,6 +632,7 @@ impl MarkdownWorkspace {
                                         Button::new("meeting-open-voice-settings")
                                             .outline()
                                             .small()
+                                            .rounded_full()
                                             .label(locale.text("wb_go_download_font"))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.meeting_open_voice_settings(window, cx);
@@ -533,13 +646,13 @@ impl MarkdownWorkspace {
                     h_flex()
                         .m(px(12.))
                         .p(px(12.))
-                        .rounded(px(10.))
+                        .rounded(px(11.))
                         .bg(pal.card_surface)
                         .border_1()
                         .border_color(pal.border)
                         .items_center()
                         .gap(px(8.))
-                        .child(Spinner::new().small().color(pal.accent))
+                        .child(spinner_el(reduce, pal))
                         .child(
                             div()
                                 .text_size(px(12.5))
@@ -552,7 +665,7 @@ impl MarkdownWorkspace {
                     h_flex()
                         .m(px(12.))
                         .p(px(12.))
-                        .rounded(px(10.))
+                        .rounded(px(11.))
                         .bg(pal.card_surface)
                         .border_1()
                         .border_color(pal.border)
@@ -638,8 +751,22 @@ impl MarkdownWorkspace {
             ));
         }
 
-        // 滚动锁定时底部浮现「回到底部」按钮
-        let scroll_pill = (m.scroll_locked && m.unseen_count > 0).then(|| {
+        // 滚动锁定时底部浮现「回到底部」胶囊（采用临界阻尼 `overlay_presence` 进退场，不瞬闪）
+        let show_scroll_pill = m.scroll_locked && m.unseen_count > 0;
+        let pill_presence =
+            motion::overlay_presence("meeting-scroll-pill", show_scroll_pill, window, cx);
+        let scroll_pill = pill_presence.visible().then(|| {
+            let btn = Button::new("meeting-scroll-bottom")
+                .primary()
+                .small()
+                .rounded_full()
+                .icon(lucide_icon("icons/arrow-down.svg"))
+                .label(locale.format("meeting_new_entries_pill", "count", &m.unseen_count.max(1).to_string()))
+                .when(pill_presence.open, |b| {
+                    b.on_click(cx.listener(|this, _, _, cx| {
+                        this.meeting_scroll_to_bottom(cx);
+                    }))
+                });
             div()
                 .absolute()
                 .bottom(px(12.))
@@ -647,17 +774,7 @@ impl MarkdownWorkspace {
                 .right_0()
                 .flex()
                 .justify_center()
-                .child(
-                    Button::new("meeting-scroll-bottom")
-                        .primary()
-                        .small()
-                        .rounded_full()
-                        .icon(lucide_icon("icons/arrow-down.svg"))
-                        .label(locale.format("meeting_new_entries_pill", "count", &m.unseen_count.to_string()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.meeting_scroll_to_bottom(cx);
-                        })),
-                )
+                .child(pill_presence.apply(div().child(btn), motion::PopoverDirection::Up(8.0)))
         });
 
         let scroll_area = div()
@@ -688,15 +805,16 @@ impl MarkdownWorkspace {
             .vertical_scrollbar(&m.transcript_scroll)
             .when_some(scroll_pill, |d, pill| d.child(pill));
 
+        // 遵循 `DESIGN.md`：右栏用羊皮纸灰 `home_canvas_bg`（浅色 #f6f7f9 / 深色 #191a1c），与左栏纯白纸面形成清晰分区
         v_flex()
             .id("meeting-transcript-pane")
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(pal.canvas_bg)
+            .bg(pal.home_canvas_bg)
             .test_support()
             .child(filter_bar)
-            .when_some(leak_banner, |d, b| d.child(b))
+            .child(leak_banner)
             .when_some(state_banner, |d, b| d.child(b))
             .child(scroll_area)
             .into_any_element()
@@ -822,7 +940,8 @@ impl MarkdownWorkspace {
                 .into_any_element()
         };
 
-        // 卡片右上角轻量操作组（引用到左侧、星标、合并、拆分）
+        // 卡片右上角轻量操作组（星标激活态采用柔和蓝底圆徽章，不抢主 CTA 实心蓝块视觉焦点）
+        let starred = entry.starred;
         let actions = h_flex()
             .items_center()
             .gap(px(2.))
@@ -831,6 +950,7 @@ impl MarkdownWorkspace {
                     .ghost()
                     .xsmall()
                     .compact()
+                    .rounded_full()
                     .icon(lucide_icon("icons/quote.svg"))
                     .tooltip(locale.text("meeting_action_quote"))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -838,16 +958,41 @@ impl MarkdownWorkspace {
                     })),
             )
             .child(
-                Button::new(("meeting-star", pos))
-                    .ghost()
-                    .xsmall()
-                    .compact()
-                    .icon(lucide_icon("icons/star.svg"))
-                    .tooltip(locale.text("meeting_action_star"))
-                    .when(entry.starred, |b| b.primary())
+                h_flex()
+                    .id(("meeting-star", pos))
+                    .size(px(22.))
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(if starred {
+                        pal.accent.opacity(0.14)
+                    } else {
+                        transparent_black()
+                    })
+                    .hover(move |s| {
+                        s.bg(if starred {
+                            pal.accent.opacity(0.20)
+                        } else {
+                            pal.hover_bg
+                        })
+                    })
+                    .tooltip({
+                        let tip = locale.text("meeting_action_star");
+                        move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+                        }
+                    })
+                    .test_support()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.meeting_toggle_star(entry_id, cx);
-                    })),
+                    }))
+                    .child(
+                        Icon::default()
+                            .path("icons/star.svg")
+                            .size(px(13.))
+                            .text_color(if starred { pal.accent } else { pal.text_muted }),
+                    ),
             )
             .when(can_merge_up, |row| {
                 row.child(
@@ -855,6 +1000,7 @@ impl MarkdownWorkspace {
                         .ghost()
                         .xsmall()
                         .compact()
+                        .rounded_full()
                         .icon(lucide_icon("icons/merge.svg"))
                         .tooltip(locale.text("meeting_action_merge"))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -867,6 +1013,7 @@ impl MarkdownWorkspace {
                     .ghost()
                     .xsmall()
                     .compact()
+                    .rounded_full()
                     .icon(lucide_icon("icons/scissors.svg"))
                     .tooltip(locale.text("meeting_action_split"))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -925,15 +1072,17 @@ impl MarkdownWorkspace {
         v_flex()
             .id(("meeting-entry", pos))
             .w_full()
-            .p(px(10.))
+            .p(px(12.))
             .gap(px(6.))
-            .rounded(px(9.))
+            .rounded(px(11.))
             .bg(pal.card_surface)
             .border_1()
-            .border_color(if is_editing || entry.starred {
-                pal.accent.opacity(0.45)
+            .border_color(if is_editing {
+                pal.accent.opacity(0.55)
+            } else if entry.starred {
+                pal.accent.opacity(0.30)
             } else {
-                pal.subtle_border
+                pal.border
             })
             .test_support()
             .child(
@@ -1108,6 +1257,7 @@ impl MarkdownWorkspace {
             Button::new("meeting-source-dropdown")
                 .outline()
                 .small()
+                .rounded_full()
                 .icon(lucide_icon("icons/headphones.svg"))
                 .label(src_label)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1202,6 +1352,7 @@ impl MarkdownWorkspace {
             Button::new("meeting-lang-pill")
                 .ghost()
                 .small()
+                .rounded_full()
                 .label(cur_lang.short_label())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let cur = this.prefs.asr_language;
@@ -1218,7 +1369,7 @@ impl MarkdownWorkspace {
                 })),
         );
 
-        // 录音控制按钮组
+        // 录音控制按钮组（遵循 `DESIGN.md` 主行动按钮使用胶囊圆角）
         let transport = if recording {
             h_flex()
                 .items_center()
@@ -1227,6 +1378,7 @@ impl MarkdownWorkspace {
                     Button::new("meeting-pause-btn")
                         .outline()
                         .small()
+                        .rounded_full()
                         .icon(lucide_icon(if paused {
                             "icons/play.svg"
                         } else {
@@ -1243,6 +1395,7 @@ impl MarkdownWorkspace {
                     Button::new("meeting-stop-btn")
                         .primary()
                         .small()
+                        .rounded_full()
                         .icon(lucide_icon("icons/square.svg"))
                         .label(locale.text("meeting_stop_recording"))
                         .on_click(cx.listener(|this, _, _, cx| this.meeting_stop_recording(cx))),
@@ -1252,6 +1405,7 @@ impl MarkdownWorkspace {
                 Button::new("meeting-record-btn")
                     .primary()
                     .small()
+                    .rounded_full()
                     .icon(lucide_icon("icons/mic.svg"))
                     .label(locale.text("meeting_start_recording"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1264,12 +1418,12 @@ impl MarkdownWorkspace {
             .id("meeting-control-bar")
             .flex_none()
             .w_full()
-            .h(px(46.))
+            .h(px(48.))
             .px(px(16.))
             .items_center()
             .justify_between()
             .gap(px(12.))
-            .bg(pal.card_surface)
+            .bg(pal.paper_bg)
             .border_t_1()
             .border_color(pal.subtle_border)
             .test_support()

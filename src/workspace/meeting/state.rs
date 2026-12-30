@@ -10,6 +10,7 @@ use gpui_kit::ScrollHandle;
 use crate::asr::engine::{DocContext, MeetingTrack};
 use crate::asr::meeting_service::RemoteAudioTarget;
 use crate::asr::models::AsrLanguage;
+use crate::ui::motion::ViewDirection;
 use crate::workspace::meeting::format::{extract_correction_terms, split_utterance_text};
 
 #[cfg(windows)]
@@ -116,6 +117,8 @@ pub(in crate::workspace) struct MeetingSession {
     pub split_ratio: f32,
     pub resizing_split: bool,
     pub narrow_tab: MeetingNarrowTab,
+    pub narrow_tab_epoch: u64,
+    pub narrow_tab_dir: ViewDirection,
     /// 左侧文档版本同步热词的防抖记录
     pub last_notes_sync_rev: u64,
     pub last_notes_sync_at: Instant,
@@ -172,6 +175,8 @@ impl MeetingSession {
             split_ratio: split_ratio.clamp(0.35, 0.72),
             resizing_split: false,
             narrow_tab: MeetingNarrowTab::Notes,
+            narrow_tab_epoch: 0,
+            narrow_tab_dir: ViewDirection::Left,
             last_notes_sync_rev: 0,
             last_notes_sync_at: Instant::now(),
             transcript_dirty: false,
@@ -184,6 +189,19 @@ impl MeetingSession {
     pub fn next_gen(&mut self) -> u64 {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.session_gen
+    }
+
+    /// 切换窄屏 `[ 笔记 | 逐字稿 ]` 标签，仅在实际切换时更新方向与视图动效版本号。
+    pub fn select_narrow_tab(&mut self, target: MeetingNarrowTab) {
+        if self.narrow_tab == target {
+            return;
+        }
+        self.narrow_tab_dir = match target {
+            MeetingNarrowTab::Transcript => ViewDirection::Left,
+            MeetingNarrowTab::Notes => ViewDirection::Right,
+        };
+        self.narrow_tab = target;
+        self.narrow_tab_epoch = self.narrow_tab_epoch.wrapping_add(1);
     }
 
     pub fn push_commit(&mut self, track: MeetingTrack, text: String, start_secs: u64) -> u64 {

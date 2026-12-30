@@ -123,10 +123,23 @@ impl MarkdownWorkspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             });
 
+        let reduce = cx.reduce_motion();
+        let spinner_icon = || -> AnyElement {
+            if reduce {
+                Icon::default()
+                    .path("icons/loader.svg")
+                    .size(px(14.))
+                    .text_color(pal.accent)
+                    .into_any_element()
+            } else {
+                Spinner::new().small().color(pal.accent).into_any_element()
+            }
+        };
+
         // 1. 正在行内下载模型
         if let Some(pct) = snap.downloading_pct {
             return shell
-                .child(Spinner::new().small().color(pal.accent))
+                .child(spinner_icon())
                 .child(
                     div()
                         .min_w_0()
@@ -147,7 +160,7 @@ impl MarkdownWorkspace {
 
         match &snap.phase {
             DictationPhase::LoadingModel(lang) => shell
-                .child(Spinner::new().small().color(pal.accent))
+                .child(spinner_icon())
                 .child(
                     div()
                         .min_w_0()

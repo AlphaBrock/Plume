@@ -896,7 +896,7 @@ impl MarkdownWorkspace {
         let end = self.doc.leaf_rendered_text(LeafAddr::Block(next_idx)).len();
         self.place_caret(LeafAddr::Block(next_idx), Caret::new(end), false);
         if let Some(m) = &mut self.meeting {
-            m.narrow_tab = MeetingNarrowTab::Notes;
+            m.select_narrow_tab(MeetingNarrowTab::Notes);
         }
         window.focus(&self.focus_handle, cx);
         self.schedule_caret_reveal(window, cx);

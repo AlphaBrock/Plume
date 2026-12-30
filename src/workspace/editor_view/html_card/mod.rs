@@ -90,6 +90,30 @@ impl MarkdownWorkspace {
             return rendered;
         }
 
+        // Plume 会议模式写入的内部逐字稿分区注释：在 WYSIWYG 阅读态隐藏，
+        // 不再渲染成两张 `</> HTML` 源码卡；源码模式与 `.md` 磁盘落盘仍原样保留。
+        let is_editing_html = is_cursor_in_this && self.editing_html_id == Some(block_id);
+        let trimmed_html = html.trim();
+        if !is_editing_html {
+            if trimmed_html == crate::workspace::meeting::format::TRANSCRIPT_START {
+                return div()
+                    .id(("meeting-marker-start", block_id))
+                    .w_full()
+                    .h(px(1.))
+                    .my(px(4.))
+                    .bg(pal.subtle_border)
+                    .into_any_element();
+            }
+            if trimmed_html == crate::workspace::meeting::format::TRANSCRIPT_END {
+                return div()
+                    .id(("meeting-marker-end", block_id))
+                    .w_full()
+                    .h_0()
+                    .overflow_hidden()
+                    .into_any_element();
+            }
+        }
+
         let parsed = html_ast::parse_html_block(html);
         if !html_ast::has_visible_content(&parsed) {
             return rendered;
@@ -97,7 +121,6 @@ impl MarkdownWorkspace {
 
         // 仅在用户显式点击进入该 HTML 块（或搜索命中/插入）且光标仍在其内时展开源码；
         // 默认打开文档光标落在首块时不自动弹出 HTML 源码编辑卡。
-        let is_editing_html = is_cursor_in_this && self.editing_html_id == Some(block_id);
 
         // 编辑态预览放进带 12px 左右内边距的框里，同步扣减内边距宽度以免宽图撑出边框
         let preview_w = if is_editing_html {
