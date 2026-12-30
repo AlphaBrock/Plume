@@ -11,6 +11,8 @@ use futures::channel::oneshot;
 use serde_json::Value;
 
 use super::source_mode::jump_beacon_intensity;
+use crate::markdown::blocks::Ctn;
+use crate::markdown::richtext::RichBlock;
 
 /// 最后一次调用之后多久内算“AI 正在操作”（审阅条显示操作中）
 pub(in crate::workspace) const ACTIVE_FOR: Duration = Duration::from_secs(8);
@@ -104,6 +106,15 @@ pub(in crate::workspace) struct BlockDiff {
     /// 改前这块的文字和其中删去的部分；没有删去的字就不显示旧版本
     pub(in crate::workspace) old_text: String,
     pub(in crate::workspace) deleted: Vec<std::ops::Range<usize>>,
+    pub(in crate::workspace) old: OldBlock,
+}
+
+/// 改前的一块，审阅时照它原来的样子（标题、列表、加粗…）只读地画出来。
+/// 换过块 ID：没改过的旧块和现在文档里的块 ID 相同，照用会和正文抢同一个叶子的位置记录
+#[derive(Clone, Debug)]
+pub(in crate::workspace) struct OldBlock {
+    pub(in crate::workspace) block: Rc<RichBlock>,
+    pub(in crate::workspace) nest: Rc<[Ctn]>,
 }
 
 /// 整块删掉的内容显示在哪
@@ -118,6 +129,18 @@ pub(in crate::workspace) enum GhostAnchor {
 pub(in crate::workspace) struct GhostBlock {
     pub(in crate::workspace) anchor: GhostAnchor,
     pub(in crate::workspace) text: String,
+    pub(in crate::workspace) old: OldBlock,
+}
+
+/// 改前改后都是表格时，某一格里变了的字
+#[derive(Clone, Debug)]
+pub(in crate::workspace) struct CellDiff {
+    /// 格子的叶子键（旧表格用它留底那份的块 ID）
+    pub(in crate::workspace) key: u64,
+    /// 新表格里的位置，用来核对用户之后有没有又改过；旧表格为 `None`
+    pub(in crate::workspace) now: Option<(u64, Option<usize>, usize)>,
+    pub(in crate::workspace) text: String,
+    pub(in crate::workspace) ranges: Vec<std::ops::Range<usize>>,
 }
 
 /// 一次 AI 修改的全部前后对比
@@ -125,6 +148,8 @@ pub(in crate::workspace) struct GhostBlock {
 pub(in crate::workspace) struct ChangeDiff {
     pub(in crate::workspace) blocks: Vec<BlockDiff>,
     pub(in crate::workspace) ghosts: Vec<GhostBlock>,
+    /// 表格里变了的格子
+    pub(in crate::workspace) cells: Vec<CellDiff>,
     pub(in crate::workspace) words_added: usize,
     pub(in crate::workspace) words_removed: usize,
     /// 时间线上显示的一句摘录：新加的第一段文字（没有新加就是删去的第一段），以及它是不是删去的

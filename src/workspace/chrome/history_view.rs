@@ -16,7 +16,7 @@ use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::chrome::agent_panel::{file_name, when_text};
-use crate::workspace::chrome::agent_review_bar::{Ghost, render_ghost};
+use crate::workspace::chrome::diff_mark::{DiffKind, Edge, emphasis, row_backdrop};
 use crate::workspace::substates::{DiffRow, HistoryDiff};
 use crate::workspace::types::{action_button, lucide_icon};
 
@@ -35,28 +35,23 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
-/// 只在现在的文档里有的内容：左侧一道绿条，整块新加的铺淡绿底
-fn added_block(text: &str, inserted: &[std::ops::Range<usize>], whole: bool, pal: Palette, dark: bool) -> Div {
-    let green = HighlightStyle {
-        background_color: Some(pal.diff_added.opacity(if dark { 0.28 } else { 0.22 })),
-        ..Default::default()
-    };
+/// 一行差异：红色是只在所选版本里有的，绿色是只在现在的文档里有的。画法和 AI 改动审阅一样
+fn diff_line(kind: DiffKind, text: &str, changed: &[std::ops::Range<usize>], top: Edge, bottom: Edge, pal: Palette) -> Div {
+    let word = HighlightStyle { background_color: Some(kind.word(pal)), ..Default::default() };
     div()
         .relative()
         .w_full()
-        .my(px(2.))
         .text_size(px(FONT))
         .line_height(px(LINE))
         .text_color(pal.text)
-        .child(div().absolute().left(px(-6.)).top_0().bottom_0().w(px(3.)).rounded_full().bg(pal.diff_added))
-        .when(whole, |d| d.rounded(px(4.)).bg(pal.diff_added.opacity(if dark { 0.16 } else { 0.10 })))
-        .child(StyledText::new(SharedString::from(text.to_string())).with_highlights(inserted.iter().map(|r| (r.clone(), green))))
+        .child(row_backdrop(kind, pal, 0., top, bottom, true, 0.))
+        .child(
+            StyledText::new(SharedString::from(text.to_string()))
+                .with_highlights(emphasis(text, changed).into_iter().map(|r| (r, word))),
+        )
 }
 
-fn render_row(row: &DiffRow, pal: Palette, dark: bool, locale: Locale) -> AnyElement {
-    let ghost = |text: &str, struck: Vec<std::ops::Range<usize>>, whole| {
-        render_ghost(&Ghost { text: text.to_string(), struck, whole }, pal, dark, FONT, LINE)
-    };
+fn render_row(row: &DiffRow, pal: Palette, locale: Locale) -> AnyElement {
     let body = match row {
         DiffRow::Same(text) => {
             div().w_full().text_size(px(FONT)).line_height(px(LINE)).text_color(pal.text_muted).child(text.clone())
@@ -70,13 +65,16 @@ fn render_row(row: &DiffRow, pal: Palette, dark: bool, locale: Locale) -> AnyEle
             .child(div().flex_1().h(px(1.)).bg(pal.border))
             .child(locale.format("history_unchanged_blocks", "count", n))
             .child(div().flex_1().h(px(1.)).bg(pal.border)),
-        DiffRow::Removed(text) => div().w_full().child(ghost(text, std::iter::once(0..text.len()).collect(), true)),
-        DiffRow::Added(text) => added_block(text, &[], true, pal, dark),
+        DiffRow::Removed(text) => diff_line(DiffKind::Removed, text, &[], Edge::END, Edge::END, pal),
+        DiffRow::Added(text) => diff_line(DiffKind::Added, text, &[], Edge::END, Edge::END, pal),
+        // 只多了字：旧的那行和新的一样，不用重复一遍
+        DiffRow::Changed { deleted, new, inserted, .. } if deleted.is_empty() => {
+            diff_line(DiffKind::Added, new, inserted, Edge::END, Edge::END, pal)
+        }
         DiffRow::Changed { old, deleted, new, inserted } => div()
             .w_full()
-            // 只多了字：旧的那行和新的一样，不用重复一遍
-            .when(!deleted.is_empty(), |d| d.child(ghost(old, deleted.clone(), false)))
-            .child(added_block(new, inserted, false, pal, dark)),
+            .child(diff_line(DiffKind::Removed, old, deleted, Edge::END, Edge::FLUSH, pal))
+            .child(diff_line(DiffKind::Added, new, inserted, Edge::FLUSH, Edge::END, pal)),
     };
     div().w_full().pl(px(20.)).pr(px(18.)).py(px(4.)).child(body).into_any_element()
 }
@@ -241,7 +239,6 @@ impl MarkdownWorkspace {
         .size_full()
         .p(px(8.));
 
-        let dark = theme::is_dark(cx);
         let same = matches!(&self.history.diff, HistoryDiff::Rows(rows) if rows.is_empty());
         let ready = matches!(&self.history.diff, HistoryDiff::Rows(_));
         let diff_view = match &self.history.diff {
@@ -258,7 +255,7 @@ impl MarkdownWorkspace {
                     .size_full()
                     .child(
                         list(self.history.rows.clone(), move |ix, _, _| {
-                            rows.get(ix).map_or_else(|| div().into_any_element(), |r| render_row(r, pal, dark, locale))
+                            rows.get(ix).map_or_else(|| div().into_any_element(), |r| render_row(r, pal, locale))
                         })
                         .size_full()
                         .py(px(10.)),

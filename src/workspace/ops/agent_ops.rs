@@ -24,11 +24,11 @@ use crate::agent::pipe::{SESSION_END_TOOL, STATUS_TOOL};
 use crate::agent::tools::{self, Args, ToolError, block_ref};
 use crate::agent::{activity, paths};
 use gpui_kit::base::text::editor_host::Caret;
-use crate::markdown::richtext::{LeafAddr, RichDoc};
+use crate::markdown::richtext::{LeafAddr, RichBlock, RichDoc, RichText, encode_table_cell_key, next_global_block_id};
 use crate::storage::{self, fileio, history, sidebar};
 use crate::agent::word_diff;
 use crate::workspace::substates::agent::{
-    ACTIVE_FOR, AgentActivity, AgentFlash, AgentLogItem, BlockDiff, ChangeDiff, EditTrace, GhostAnchor, GhostBlock,
+    ACTIVE_FOR, AgentActivity, AgentFlash, AgentLogItem, BlockDiff, CellDiff, ChangeDiff, EditTrace, GhostAnchor, GhostBlock, OldBlock,
     PROGRESS_FOR, PendingConfirm, ProgressNote, ReviewChange, friendly_client_name,
 };
 use crate::workspace::substates::ReclaimTier;
@@ -61,6 +61,49 @@ pub(in crate::workspace) fn block_text(doc: &RichDoc, index: usize, markdown: Op
     markdown.map(|m| m.trim_end().to_string()).unwrap_or_default()
 }
 
+/// 留一份改前的块给审阅时画（见 [`OldBlock`]）
+fn old_block(doc: &RichDoc, index: usize) -> OldBlock {
+    let mut block = doc.blocks[index].clone();
+    block.set_id(next_global_block_id());
+    OldBlock { block: block.into(), nest: doc.nest_of(index).into() }
+}
+
+/// 逐格比较两张表：开头和结尾一样的行先对齐，中间剩下的行按顺序对应；列数变了就不比
+fn diff_table_cells(old: &RichBlock, new: &RichBlock, budget: &mut usize, out: &mut Vec<CellDiff>) {
+    let (RichBlock::Table { headers: old_head, rows: old_rows, .. }, RichBlock::Table { headers: new_head, rows: new_rows, .. }) = (old, new)
+    else {
+        return;
+    };
+    if old_head.len() != new_head.len() {
+        return;
+    }
+    let texts = |row: &[RichText]| row.iter().map(RichText::rendered_text).collect::<Vec<_>>();
+    let olds: Vec<_> = old_rows.iter().map(|r| texts(r)).collect();
+    let news: Vec<_> = new_rows.iter().map(|r| texts(r)).collect();
+    let head = olds.iter().zip(&news).take_while(|(a, b)| a == b).count();
+    let tail = olds[head..].iter().rev().zip(news[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (old_mid, new_mid) = (head..olds.len() - tail, head..news.len() - tail);
+    let mut compare = |or: Option<usize>, nr: Option<usize>, a: &[String], b: &[String]| {
+        for (col, (x, y)) in a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y) {
+            let d = word_diff::diff_words_within(x, y, budget);
+            if !d.deleted.is_empty() {
+                out.push(CellDiff { key: encode_table_cell_key(old.id(), or, col), now: None, text: x.clone(), ranges: d.deleted });
+            }
+            if !d.inserted.is_empty() {
+                let now = Some((new.id(), nr, col));
+                out.push(CellDiff { key: encode_table_cell_key(new.id(), nr, col), now, text: y.clone(), ranges: d.inserted });
+            }
+        }
+    };
+    compare(None, None, &texts(old_head), &texts(new_head));
+    // 多出来的行整行都是新加（删掉）的，每一格都标
+    for i in 0..old_mid.len().max(new_mid.len()) {
+        let (o, n) = (old_mid.clone().nth(i), new_mid.clone().nth(i));
+        let blank = vec![String::new(); old_head.len()];
+        compare(o, n, o.map_or(&blank, |r| &olds[r]), n.map_or(&blank, |r| &news[r]));
+    }
+}
+
 /// 算出一次修改的前后对比：没变的块按 `pairs` 对齐，两个对齐点之间改前改后的块按顺序一一配对比较，
 /// 多出来的旧块是整块删掉（记下它在新文档里的位置），多出来的新块是整块新加
 pub(in crate::workspace) fn change_diff(old: &Layout<'_>, old_norm: &str, new: &RichDoc, pairs: &[(usize, usize)]) -> ChangeDiff {
@@ -80,6 +123,7 @@ pub(in crate::workspace) fn change_diff(old: &Layout<'_>, old_norm: &str, new: &
         // 两边都有上千块要配时只往后找一段，免得比较次数按平方涨
         let reach = (1_000_000 / old_texts.len().max(1)).max(50);
         let mut inserted_new: Vec<usize> = Vec::new();
+        let ghosts_before = out.ghosts.len();
         let bags = word_diff::word_bags(old_texts.iter().chain(&new_texts));
         let (old_bags, new_bags) = bags.split_at(old_texts.len());
         for (t, old_text) in old_texts.iter().enumerate() {
@@ -122,6 +166,7 @@ pub(in crate::workspace) fn change_diff(old: &Layout<'_>, old_norm: &str, new: &
                         old_index: oi,
                         old_text: old_text.clone(),
                         deleted: d.deleted,
+                        old: old_block(&old.doc, oi),
                     });
                 }
                 None => {
@@ -138,11 +183,21 @@ pub(in crate::workspace) fn change_diff(old: &Layout<'_>, old_norm: &str, new: &
                     } else {
                         continue;
                     };
-                    out.ghosts.push(GhostBlock { anchor, text: old_text.clone() });
+                    out.ghosts.push(GhostBlock { anchor, text: old_text.clone(), old: old_block(&old.doc, oi) });
                 }
             }
         }
         inserted_new.extend(next_new..new_texts.len());
+        // 表格没有自己的文字，配不上对；同一段里的旧表格和新表格按顺序一一对应，逐格比较
+        let old_tables: Vec<OldBlock> = out.ghosts[ghosts_before..]
+            .iter()
+            .filter(|g| matches!(&*g.old.block, RichBlock::Table { .. }))
+            .map(|g| g.old.clone())
+            .collect();
+        let new_tables = inserted_new.iter().map(|k| &new.blocks[news.start + k]).filter(|b| matches!(b, RichBlock::Table { .. }));
+        for (o, n) in old_tables.iter().zip(new_tables) {
+            diff_table_cells(&o.block, n, &mut mark_budget, &mut out.cells);
+        }
         // 整块新加的新块：块标记就够了，不再逐字高亮
         for k in inserted_new {
             let text = &new_texts[k];
@@ -1031,6 +1086,17 @@ mod tests {
         assert_eq!(d.words_added, 2);
         assert_eq!(d.words_removed, 5, "today + Gone paragraph . + 今");
         assert_eq!(d.excerpt, Some(("tomorrow".to_string(), false)));
+    }
+
+    #[test]
+    fn change_diff_marks_the_table_cells_that_changed() {
+        let table = |rows: &str| format!("| 名称 | 数量 |\n| --- | --- |\n{rows}");
+        let (d, doc) = diff_of(&table("| 苹果 | 1 |\n| 梨 | 2 |\n"), &table("| 苹果 | 25 |\n| 香蕉 | 3 |\n| 梨 | 2 |\n"));
+        let now: Vec<_> = d.cells.iter().filter_map(|c| Some((c.now?, c.text.as_str()))).collect();
+        let id = doc.blocks[0].id();
+        assert_eq!(now, [((id, Some(0), 1), "25"), ((id, Some(1), 0), "香蕉"), ((id, Some(1), 1), "3")]);
+        let old: Vec<_> = d.cells.iter().filter(|c| c.now.is_none()).map(|c| c.text.as_str()).collect();
+        assert_eq!(old, ["1"]);
     }
 
     #[test]
