@@ -22,6 +22,7 @@ use crate::ui::i18n::Locale;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::overlays::anchor::typing_menu;
 use crate::workspace::types::{
     FenceMenuState, InsertEdge, OverlayKind, SLASH_COMMON_INDICES, SLASH_GRID_COLS,
     SLASH_GRID_INDICES, SLASH_SPECS, SlashKind, SlashMenuState, SlashSub,
@@ -351,16 +352,9 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let active: Option<(Point<Pixels>, SlashMenuState)> =
+        let active: Option<(Bounds<Pixels>, SlashMenuState)> =
             self.overlay.slash_menu.as_ref().and_then(|slash| {
-                let key = self.doc.leaf_key_for(slash.addr)?;
-                let (pos, lh) = {
-                    let geoms = self.view_cache.geometries.borrow();
-                    let geom = geoms.get(&key)?;
-                    let offset = slash.trigger_offset.unwrap_or(0);
-                    (geom.position_for_index(offset), geom.line_height().max(px(20.)))
-                };
-                Some((point(pos.x, pos.y + lh + px(4.)), slash.clone()))
+                Some((self.typing_spot(slash.addr, slash.trigger_offset.unwrap_or(0))?, slash.clone()))
             });
 
         #[derive(Default)]
@@ -380,7 +374,7 @@ impl MarkdownWorkspace {
         let last_slot = window.use_keyed_state(
             "slash-menu-last",
             cx,
-            |_, _| None::<(Point<Pixels>, SlashMenuState)>,
+            |_, _| None::<(Bounds<Pixels>, SlashMenuState)>,
         );
         let last_sub_slot =
             window.use_keyed_state("slash-menu-sub-last", cx, |_, _| None::<SlashSub>);
@@ -432,7 +426,7 @@ impl MarkdownWorkspace {
             *geom.borrow_mut() = SlashMenuGeom::default();
             return None;
         }
-        let (anchor_pos, slash) = active.or_else(|| last_slot.read(cx).clone())?;
+        let (spot, slash) = active.or_else(|| last_slot.read(cx).clone())?;
         let interactive = presence.open;
         let locale = Self::locale(cx);
         let is_empty_query = slash.query.trim().is_empty();
@@ -745,16 +739,13 @@ impl MarkdownWorkspace {
             .child(list.overflow_y_scrollbar());
 
         let geom_main = geom.clone();
+        let (place, dir) = typing_menu(spot, px(400.), window);
         let main_el = deferred(
-            anchored()
-                .position(anchor_pos)
-                .anchor(Anchor::TopLeft)
-                .snap_to_window_with_margin(px(10.))
-                .child(
-                    div()
-                        .on_prepaint(move |bounds, _, _| geom_main.borrow_mut().main = Some(bounds))
-                        .child(presence.apply(main_panel, motion::PopoverDirection::Down(6.0))),
-                ),
+            place.child(
+                div()
+                    .on_prepaint(move |bounds, _, _| geom_main.borrow_mut().main = Some(bounds))
+                    .child(presence.apply(main_panel, dir)),
+            ),
         )
         .with_priority(2);
 
@@ -783,7 +774,7 @@ impl MarkdownWorkspace {
                 let parent_bounds = geom
                     .borrow()
                     .main
-                    .unwrap_or_else(|| Bounds::new(anchor_pos, size(px(272.), px(360.))));
+                    .unwrap_or_else(|| Bounds::new(point(spot.left(), spot.bottom()), size(px(272.), px(360.))));
                 let anchor_y = row_top
                     .map(|y| (y - px(8.)).clamp(parent_bounds.top(), parent_bounds.bottom()))
                     .unwrap_or(parent_bounds.top());
@@ -820,25 +811,18 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let active: Option<(Point<Pixels>, FenceMenuState)> =
+        let active: Option<(Bounds<Pixels>, FenceMenuState)> =
             self.overlay.fence_menu.as_ref().and_then(|fence| {
                 if lang::filter_languages(&fence.query).is_empty() {
                     return None;
                 }
-                let key = self.doc.leaf_key_for(fence.addr)?;
-                let (pos, lh) = {
-                    let geoms = self.view_cache.geometries.borrow();
-                    let geom = geoms.get(&key)?;
-                    let offset = self.cursor_head.index;
-                    (geom.position_for_index(offset), geom.line_height().max(px(20.)))
-                };
-                Some((point(pos.x, pos.y + lh + px(4.)), fence.clone()))
+                Some((self.typing_spot(fence.addr, self.cursor_head.index)?, fence.clone()))
             });
 
         let last_slot = window.use_keyed_state(
             "fence-menu-last",
             cx,
-            |_, _| None::<(Point<Pixels>, FenceMenuState)>,
+            |_, _| None::<(Bounds<Pixels>, FenceMenuState)>,
         );
         if let Some(cur) = active.clone() {
             last_slot.update(cx, |s, _| *s = Some(cur));
@@ -857,7 +841,7 @@ impl MarkdownWorkspace {
             }
             return None;
         }
-        let (anchor_pos, fence) = active.or_else(|| last_slot.read(cx).clone())?;
+        let (spot, fence) = active.or_else(|| last_slot.read(cx).clone())?;
         let matches = lang::filter_languages(&fence.query);
         if matches.is_empty() {
             return None;
@@ -955,17 +939,8 @@ impl MarkdownWorkspace {
             })
             .child(list.overflow_y_scrollbar());
 
-        Some(
-            deferred(
-                anchored()
-                    .position(anchor_pos)
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(10.))
-                    .child(presence.apply(panel, motion::PopoverDirection::Down(6.0))),
-            )
-            .with_priority(2)
-            .into_any_element(),
-        )
+        let (place, dir) = typing_menu(spot, px(300.), window);
+        Some(deferred(place.child(presence.apply(panel, dir))).with_priority(2).into_any_element())
     }
 
 }

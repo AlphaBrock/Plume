@@ -479,6 +479,17 @@ impl RichText {
         })
     }
 
+    /// 偏移所在的链接现在占着的显示范围：光标在里面时露出来的 `[`、`](网址)` 也算在内。
+    pub fn link_shown_range(&self, offset: usize) -> Option<Range<usize>> {
+        let v = self.view();
+        let pos = clamp_str_boundary(&v.display, offset);
+        v.elems.iter().rev().filter(|e| e.kind == Kind::Link).find_map(|e| {
+            let text = v.to_disp(e.inner.start)..v.to_disp(e.inner.end);
+            (text.start <= pos && pos <= text.end && !text.is_empty())
+                .then(|| v.to_disp(e.src.start)..v.to_disp(e.src.end))
+        })
+    }
+
     /// 偏移在行内公式内部或边界时，返回 `(显示范围, 公式源码)`，源码不含两侧的 `$`。
     pub fn math_at(&self, offset: usize) -> Option<(Range<usize>, String)> {
         let v = self.view();

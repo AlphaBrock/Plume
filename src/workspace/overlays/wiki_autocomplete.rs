@@ -9,8 +9,8 @@ use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point,
-    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px,
+    AnyElement, Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 
 use crate::links::{self, Files};
@@ -19,6 +19,7 @@ use crate::storage::sidebar::{relative_display_path, same_path};
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::overlays::anchor::typing_menu;
 use crate::workspace::substates::{WikiAutocomplete, WikiSuggestion};
 
 const MAX_SUGGESTIONS: usize = 8;
@@ -219,14 +220,9 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let active: Option<(Point<Pixels>, WikiAutocomplete)> = self.active_wiki_autocomplete().and_then(|ac| {
-            let key = self.doc.leaf_key_for(ac.addr)?;
-            let geoms = self.view_cache.geometries.borrow();
-            let geom = geoms.get(&key)?;
-            let pos = geom.position_for_index(ac.trigger);
-            Some((point(pos.x, pos.y + geom.line_height().max(px(20.)) + px(6.)), ac.clone()))
-        });
-        let last = window.use_keyed_state("wiki-ac-last", cx, |_, _| None::<(Point<Pixels>, WikiAutocomplete)>);
+        let active: Option<(Bounds<Pixels>, WikiAutocomplete)> =
+            self.active_wiki_autocomplete().and_then(|ac| Some((self.typing_spot(ac.addr, ac.trigger)?, ac.clone())));
+        let last = window.use_keyed_state("wiki-ac-last", cx, |_, _| None::<(Bounds<Pixels>, WikiAutocomplete)>);
         if let Some(cur) = active.clone() {
             last.update(cx, |s, _| *s = Some(cur));
         }
@@ -244,7 +240,7 @@ impl MarkdownWorkspace {
             }
             return None;
         }
-        let (anchor_pos, ac) = active.or_else(|| last.read(cx).clone())?;
+        let (spot, ac) = active.or_else(|| last.read(cx).clone())?;
         let interactive = presence.open;
         let selected = ac.selected;
         let lens_y = motion::spring_px(
@@ -306,17 +302,8 @@ impl MarkdownWorkspace {
             .p(px(6.))
             .when(interactive, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
             .child(list);
-        Some(
-            deferred(
-                anchored()
-                    .position(anchor_pos)
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(12.))
-                    .child(presence.apply(card, motion::PopoverDirection::Down(6.0))),
-            )
-            .with_priority(2)
-            .into_any_element(),
-        )
+        let (place, dir) = typing_menu(spot, px(ROW_H * MAX_SUGGESTIONS as f32 + 28.), window);
+        Some(deferred(place.child(presence.apply(card, dir))).with_priority(2).into_any_element())
     }
 }
 

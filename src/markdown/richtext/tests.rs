@@ -1365,3 +1365,19 @@ fn replace_all_is_one_undo_step() {
     assert_eq!(replace_all(&mut doc, &find("zzz"), "a"), 0);
     assert!(doc.undo().is_none());
 }
+
+#[test]
+fn a_link_under_the_caret_covers_its_revealed_address() {
+    let src = "| a |\n| --- |\n| 看 [文档](https://a.b/c) 吧 |\n";
+    let mut doc = RichDoc::from_markdown(src, None);
+    let addr = LeafAddr::TableCell { block: 0, row: Some(0), col: 0 };
+    let shown = |doc: &RichDoc, at: usize| {
+        let range = doc.leaf_rich_text(addr).unwrap().link_shown_range(at)?;
+        Some(doc.leaf_rendered_text(addr)[range].to_string())
+    };
+    assert_eq!(shown(&doc, "看 文".len()).as_deref(), Some("文档"));
+    assert_eq!(shown(&doc, 0), None);
+    let caret = "看 [文".len();
+    doc.sync_reveal(Some(addr), "看 文".len(), None, "看 文".len());
+    assert_eq!(shown(&doc, caret).as_deref(), Some("[文档](https://a.b/c)"));
+}

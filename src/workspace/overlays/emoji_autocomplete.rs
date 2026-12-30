@@ -1,8 +1,8 @@
 //! 输入 `:keyword` 触发的行内 Emoji 自动补全浮层（受设置中心「开启 Emoji 自动补全」开关控制）。
 
 use gpui_kit::{
-    Anchor, AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Point, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px,
+    AnyElement, Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{h_flex, v_flex};
@@ -14,6 +14,7 @@ use crate::storage;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::overlays::anchor::typing_menu;
 use crate::workspace::types::EmojiAutocompleteState;
 
 const MAX_EMOJI_SUGGESTIONS: usize = 8;
@@ -121,27 +122,18 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let active: Option<(Point<Pixels>, EmojiAutocompleteState)> =
+        let active: Option<(Bounds<Pixels>, EmojiAutocompleteState)> =
             self.overlay.emoji_autocomplete.as_ref().and_then(|ac| {
                 if emoji::search(&ac.query).is_empty() {
                     return None;
                 }
-                let key = self.doc.leaf_key_for(ac.addr)?;
-                let (pos, line_h) = {
-                    let geoms = self.view_cache.geometries.borrow();
-                    let geom = geoms.get(&key)?;
-                    (
-                        geom.position_for_index(ac.trigger_offset),
-                        geom.line_height().max(px(20.)),
-                    )
-                };
-                Some((point(pos.x, pos.y + line_h + px(6.)), ac.clone()))
+                Some((self.typing_spot(ac.addr, ac.trigger_offset)?, ac.clone()))
             });
 
         let last_slot = window.use_keyed_state(
             "emoji-ac-last",
             cx,
-            |_, _| None::<(Point<Pixels>, EmojiAutocompleteState)>,
+            |_, _| None::<(Bounds<Pixels>, EmojiAutocompleteState)>,
         );
         if let Some(cur) = active.clone() {
             last_slot.update(cx, |s, _| *s = Some(cur));
@@ -160,7 +152,7 @@ impl MarkdownWorkspace {
             }
             return None;
         }
-        let (anchor_pos, ac) = active.or_else(|| last_slot.read(cx).clone())?;
+        let (spot, ac) = active.or_else(|| last_slot.read(cx).clone())?;
         let items: Vec<&'static emojis::Emoji> = emoji::search(&ac.query)
             .into_iter()
             .take(MAX_EMOJI_SUGGESTIONS)
@@ -241,16 +233,7 @@ impl MarkdownWorkspace {
             })
             .child(list);
 
-        Some(
-            deferred(
-                anchored()
-                    .position(anchor_pos)
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(12.))
-                    .child(presence.apply(card, motion::PopoverDirection::Down(6.0))),
-            )
-            .with_priority(2)
-            .into_any_element(),
-        )
+        let (place, dir) = typing_menu(spot, px(32. * MAX_EMOJI_SUGGESTIONS as f32 + 12.), window);
+        Some(deferred(place.child(presence.apply(card, dir))).with_priority(2).into_any_element())
     }
 }

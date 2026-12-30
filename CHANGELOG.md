@@ -14,9 +14,12 @@ All notable changes to Plume are documented in this file.
 
 - **Find & Replace**: The `Ctrl+F` panel now supports match case and regular expressions, can replace one match at a time, and has shorter hints. Searching long documents is faster.
 - Shortened the category names in the settings sidebar: "Storage & System" is now "System", and "Keyboard Shortcuts" is now "Shortcuts".
+- The table toolbar now stays next to the selected rows or column instead of always sitting at the top of the table.
 
 ### Fixed
 
+- Fixed the link bar showing below the whole table when clicking a link in a cell. It now sits right under the link, or above it near the bottom of the window.
+- Fixed the `/` menu and the `[[` and emoji suggestions covering the text being typed near the bottom of the window.
 - Fixed regular expression search and replace in documents, code blocks and workspace search: patterns can match across lines, whole word works with alternatives like `cat|catalog`, and capture groups such as `$1_x` are filled in correctly.
 - Fixed replacing in the editor breaking bold text and links, and Replace All or updating links after a rename in source mode not being undoable.
 - Fixed the line being edited shifting up or down in the window after changing the body font size.

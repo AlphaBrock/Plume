@@ -254,18 +254,7 @@ impl MarkdownWorkspace {
             return None;
         }
         let leaf_key = self.doc.leaf_key_for(addr)?;
-        let geom = geoms.get(&leaf_key)?;
-        let start_pt = geom.position_for_caret(Caret::new(fn_range.start));
-        let end_pt = geom.position_for_caret(Caret::upstream(fn_range.end));
-        let line_h = geom.line_height().max(px(18.0));
-        let trigger_bounds = if (start_pt.y - end_pt.y).abs() < px(2.0) {
-            Bounds::new(
-                start_pt,
-                size((end_pt.x - start_pt.x).max(px(18.0)), line_h),
-            )
-        } else {
-            Bounds::new(start_pt, size(px(36.0), line_h))
-        };
+        let trigger_bounds = self.leaf_range_bounds(addr, fn_range.clone())?;
         // 用叶子键与起点组合稳定动画键，编辑同一脚注标签时不反复重播淡入动画
         let anim_key = leaf_key.wrapping_mul(131).wrapping_add(fn_range.start as u64);
         Some(ResolvedFootnoteTarget {

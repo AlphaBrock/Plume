@@ -37,6 +37,8 @@ const CODE_HEADER_H: f32 = 36.0;
 const CODE_CTRL_H: f32 = 24.0;
 /// 代码块圆角（在编辑器内容密度下略微收敛圆角）
 pub(crate) const CODE_RADIUS: f32 = 12.0;
+/// 链接操作条最宽这么多，再长的网址截断
+pub(in crate::workspace) const LINK_BAR_W: f32 = 560.0;
 
 impl MarkdownWorkspace {
     #[allow(clippy::too_many_arguments)]
@@ -634,75 +636,14 @@ impl MarkdownWorkspace {
         locale: Locale,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
-            // 光标位于超链接内时，展示与格式栏同一套风格的链接操作条（打开 / 编辑 / 移除链接）
+            // 光标位于超链接内时，展示与格式栏同一套风格的链接操作条（打开 / 编辑 / 移除链接）；
+            // 表格单元格里的链接改由浮动栏贴着链接显示（见 `render_table_link_floating_bar`）
             if let Some((link_blk, link_url)) = active_link_info.as_ref()
                 && *link_blk == idx && self.selected_byte_range().is_empty() && self.selected_image.is_none()
+                && !matches!(self.cursor_leaf, Some(LeafAddr::TableCell { .. }))
             {
-                let open_url = link_url.clone();
                 item_box = item_box.child(motion::animate_popover_dir(
-                    h_flex()
-                        .mt(px(6.))
-                        .child(
-                            floating_toolbar(cx, true)
-                                .max_w(px(560.))
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(30.))
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .pl(px(8.))
-                                        .pr(px(4.))
-                                        .child(
-                                            Icon::default()
-                                                .path(if link_url.starts_with("[[") {
-                                                    "icons/file-text.svg"
-                                                } else {
-                                                    "icons/globe.svg"
-                                                })
-                                                .size(px(15.))
-                                                .flex_shrink_0()
-                                                .text_color(pal.accent),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(12.5))
-                                                .text_color(pal.text_muted)
-                                                .child(link_url.clone()),
-                                        ),
-                                )
-                                .child(tool_divider(pal))
-                                .child(
-                                    tool_cell(("lnk-open", block_id), pal, false)
-                                        .child(tool_icon("icons/external-link.svg"))
-                                        .child(locale.text("link_open"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_document_link(&open_url, None, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    tool_cell(("lnk-edit", block_id), pal, false)
-                                        .child(tool_icon("icons/pencil.svg"))
-                                        .child(locale.text("link_edit"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_link_dialog(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    tool_icon_btn(
-                                        ("lnk-remove", block_id),
-                                        pal,
-                                        false,
-                                        "icons/unlink.svg",
-                                        locale.text("link_remove"),
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| this.remove_link(window, cx))),
-                                ),
-                        ),
+                    h_flex().mt(px(6.)).child(self.link_toolbar(block_id, link_url, pal, locale, cx).max_w(px(LINK_BAR_W))),
                     ("lnk-bar-anim", block_id),
                     motion::PopoverDirection::Down(6.0),
                 ));
@@ -726,6 +667,76 @@ impl MarkdownWorkspace {
             }
 
         item_box
+    }
+
+    /// 链接操作条：网址、打开、编辑、移除
+    pub(in crate::workspace) fn link_toolbar(
+        &self,
+        block_id: u64,
+        link_url: &str,
+        pal: Palette,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let open_url = link_url.to_string();
+        floating_toolbar(cx, true)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(30.))
+                    .items_center()
+                    .gap(px(6.))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .child(
+                        Icon::default()
+                            .path(if link_url.starts_with("[[") {
+                                "icons/file-text.svg"
+                            } else {
+                                "icons/globe.svg"
+                            })
+                            .size(px(15.))
+                            .flex_shrink_0()
+                            .text_color(pal.accent),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(pal.text_muted)
+                            .child(link_url.to_string()),
+                    ),
+            )
+            .child(tool_divider(pal))
+            .child(
+                tool_cell(("lnk-open", block_id), pal, false)
+                    .child(tool_icon("icons/external-link.svg"))
+                    .child(locale.text("link_open"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_document_link(&open_url, None, window, cx);
+                    })),
+            )
+            .child(
+                tool_cell(("lnk-edit", block_id), pal, false)
+                    .child(tool_icon("icons/pencil.svg"))
+                    .child(locale.text("link_edit"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_link_dialog(window, cx);
+                    })),
+            )
+            .child(
+                tool_icon_btn(
+                    ("lnk-remove", block_id),
+                    pal,
+                    false,
+                    "icons/unlink.svg",
+                    locale.text("link_remove"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.remove_link(window, cx))),
+            )
     }
 
     /// 移除光标处的链接，保留文字

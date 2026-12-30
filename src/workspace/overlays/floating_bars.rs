@@ -1,9 +1,10 @@
-//! 表格浮动工具条（含行列网格调整器）、表格内图片属性浮动条与文本选区快捷格式化浮动条。
+//! 表格浮动工具条（含行列网格调整器）、表格内图片与链接的浮动条、文本选区快捷格式化浮动条。
 
 use gpui_kit::{
-    Anchor, AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, StatefulInteractiveElement, Styled, anchored, deferred, div, point, px, rgb, rgba,
+    Anchor, AnyElement, Bounds, Context, Div, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, StatefulInteractiveElement, Styled, anchored, deferred, div, point, px, rgb, rgba, size,
 };
+use gpui_kit::base::Positioner;
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::{ActiveTheme, Icon, Selectable, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -19,27 +20,18 @@ use crate::workspace::chrome::menu::{
     floating_toolbar, menu_key, tool_cell, tool_divider, tool_icon, tool_icon_btn,
 };
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::editor_view::LINK_BAR_W;
 use crate::workspace::types::{EditorViewMode, lucide_icon};
 
 impl MarkdownWorkspace {
-    /// 渲染浮动在当前表格左上角上方的工具条（绝不插入文档流，点击表格时页面零抖动）。
+    /// 渲染浮动在表格选中部分上方的工具条（绝不插入文档流，点击表格时页面零抖动）。
     /// 只在选中了单元格（点行列把手或跨格拖选）时出现，作用在选区上；平时在格子里打字不挡住表格上方的内容。
     pub(in crate::workspace) fn render_table_floating_bar(
         &self,
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        // 看图查看器、命令面板、全局搜索都是普通图层，延迟浮层会画在它们上面，打开时一律收起；
-        // 对话框打开时工具条点不了，也收起
-        if self.mode != EditorViewMode::Wysiwyg
-            || self.centered_overlay_open()
-            || window.has_active_dialog(cx)
-            || self.editor_menu_open()
-            || self.overlay.slash_menu.is_some()
-            || self.image_viewer.is_some()
-            || self.whiteboard_editor.is_some()
-            || self.table_motion_active()
-        {
+        if self.table_bars_hidden(window, cx) || self.table_motion_active() {
             return None;
         }
         let cur_idx = self.current_block_index();
@@ -61,31 +53,17 @@ impl MarkdownWorkspace {
                 _ => return None,
             };
 
-        let first_cell_addr = LeafAddr::TableCell {
-            block: cur_idx,
-            row: None,
-            col: 0,
-        };
-        let first_key = self.doc.leaf_key_for(first_cell_addr)?;
         // 表格整个滚出编辑区时不画（离屏块的几何是旧的，会钉在顶部盖住格式栏）；
-        // 表头滚上去了就贴在编辑区顶部，不越过格式栏
+        // 选中的地方滚上去了就贴在编辑区顶部，不越过格式栏
         let min_y = self.visible_block_min_y(cur_idx)?;
-        let table_top_left = self.table_top_left(block_id);
-        let anchor_pos = {
-            let geoms = self.view_cache.geometries.borrow();
-            let geom = geoms.get(&first_key)?;
-            let b = geom.bounds();
-            // 停在列把手和插入点上面，不挡住它们
-            let top = table_top_left.map_or(b.top() - px(14.), |(_, t)| px(t - 36.));
-            // 定位到表格左上角外沿上方，单元格左内边距约 10px、上内边距约 8px
-            // 横向对齐表格外框左边（列表、引用里的表格会缩进）；还没画出把手时按正文左边缘，再不行退回单元格位置
-            let left = match (table_top_left, self.content_left.get()) {
-                (Some((l, _)), _) => px(l + 2.),
-                (None, l) if l > 0. => px(l + 3.),
-                _ => b.left() - px(10.),
-            };
-            point(left.max(px(16.)), top.max(min_y))
-        };
+        let view = self.scroll_handle.bounds();
+        let spot = self.table_sel_spot(block_id)?;
+        if view.size.height > px(1.) && (px(spot.bottom) < view.top() || px(spot.top) > view.bottom()) {
+            return None;
+        }
+        // 选中的部分含表头时停在列把手和插入点上面，不挡住它们；选中的是下面的行就紧贴在这几行上方
+        let gap = if spot.first_row { 36. } else { 6. };
+        let anchor_pos = point(px(spot.left + 2.).max(px(16.)), px(spot.top - gap).max(min_y));
 
         let locale = Self::locale(cx);
         let active_align = target_cols
@@ -534,24 +512,26 @@ impl MarkdownWorkspace {
         )
     }
 
-    /// 表格单元格里选中图片时，属性工具条浮在那张图片正下方（不插入文档流）。
-    /// 图片底边超出编辑区时贴着编辑区底部显示，保证一眼就能看到；图片整个滚出编辑区或打开看图查看器时不画。
-    pub(in crate::workspace) fn render_table_image_floating_bar(
-        &self,
-        window: &mut gpui_kit::Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        const BAR_W: f32 = 660.;
-        const BAR_H: f32 = 40.;
-        const GAP: f32 = 6.;
-        if self.mode != EditorViewMode::Wysiwyg
+    /// 看图查看器、命令面板、全局搜索都是普通图层，延迟浮层会画在它们上面，打开时一律收起；
+    /// 对话框打开时工具条点不了，也收起
+    fn table_bars_hidden(&self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) -> bool {
+        self.mode != EditorViewMode::Wysiwyg
             || self.centered_overlay_open()
             || window.has_active_dialog(cx)
             || self.editor_menu_open()
             || self.overlay.slash_menu.is_some()
             || self.image_viewer.is_some()
             || self.whiteboard_editor.is_some()
-        {
+    }
+
+    /// 表格单元格里选中图片时，属性工具条浮在那张图片正下方（不插入文档流），图片滚出编辑区就不画。
+    pub(in crate::workspace) fn render_table_image_floating_bar(
+        &self,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        const BAR_W: f32 = 660.;
+        if self.table_bars_hidden(window, cx) {
             return None;
         }
         let (img_addr, img_piece_idx) = self.selected_image?;
@@ -561,51 +541,55 @@ impl MarkdownWorkspace {
         let block_id = self.doc.blocks.get(img_addr.block_index())?.id();
         let range = self.doc.leaf_rich_text(img_addr)?.image_display_range(img_piece_idx)?;
         let key = self.doc.leaf_key_for(img_addr)?;
-        let (img_left, img_top, img_bottom) = {
+        let image = {
             let geoms = self.view_cache.geometries.borrow();
             let geom = geoms.get(&key)?;
             // 图片原子的插入点落在“底边减一行高”处，底边即再加一行高
             let pos = geom.position_for_caret(Caret::new(range.start));
-            let bottom = pos.y + geom.line_height();
-            (pos.x, geom.bounds().top().min(pos.y), bottom)
+            let top = geom.bounds().top().min(pos.y);
+            Bounds::new(point(pos.x, top), size(px(1.), pos.y + geom.line_height() - top))
         };
-
-        let viewport = self.scroll_handle.bounds();
-        let (x, y, bar_w) = if viewport.size.height > px(1.) {
-            if img_bottom < viewport.top() || img_top > viewport.bottom() {
-                return None;
-            }
-            let bar_w = px(BAR_W).min(viewport.size.width - px(2. * GAP)).max(px(240.));
-            let max_y = viewport.bottom() - px(BAR_H + GAP);
-            let min_y = viewport.top() + px(44.);
-            let y = (img_bottom + px(GAP)).min(max_y).max(min_y);
-            let max_x = (viewport.right() - bar_w - px(GAP)).max(viewport.left());
-            let x = img_left.min(max_x).max(viewport.left() + px(GAP));
-            (x, y, bar_w)
-        } else {
-            (img_left, img_bottom + px(GAP), px(BAR_W))
-        };
-
-        let pal = theme::palette(cx);
-        let locale = Self::locale(cx);
+        let place = self.beside_content(image)?;
         let bar = self
-            .image_props_toolbar(img_addr, img_piece_idx, block_id, pal, locale, cx)
-            .w(bar_w);
-
-        Some(
-            deferred(
-                anchored()
-                    .position(point(x, y))
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(10.))
-                    .child(motion::animate_popover_dir(
-                        bar,
-                        ("tbl-img-bar-anim", block_id),
-                        motion::PopoverDirection::Down(6.0),
-                    )),
-            )
-            .with_priority(1)
-            .into_any_element(),
-        )
+            .image_props_toolbar(img_addr, img_piece_idx, block_id, theme::palette(cx), Self::locale(cx), cx)
+            .w(self.cell_bar_width(BAR_W));
+        Some(cell_bar(place, bar, ("tbl-img-bar-anim", block_id)))
     }
+
+    /// 光标在表格单元格的链接里时，链接操作条浮在那条链接正下方。普通段落里的仍接在段落后面。
+    pub(in crate::workspace) fn render_table_link_floating_bar(
+        &self,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.table_bars_hidden(window, cx)
+            || self.links.autocomplete.is_some()
+            || self.selected_image.is_some()
+            || self.has_selection()
+            || self.table_ui.sel.is_some()
+        {
+            return None;
+        }
+        let addr = self.cursor_leaf.filter(|a| matches!(a, LeafAddr::TableCell { .. }))?;
+        let text = self.doc.leaf_rich_text(addr)?;
+        let (_, _, url) = text.link_at(self.cursor_head.index)?;
+        let shown = text.link_shown_range(self.cursor_head.index)?;
+        let place = self.beside_content(self.leaf_range_bounds(addr, shown)?)?;
+        let block_id = self.doc.blocks.get(addr.block_index())?.id();
+        let bar = self
+            .link_toolbar(block_id, &url, theme::palette(cx), Self::locale(cx), cx)
+            .max_w(self.cell_bar_width(LINK_BAR_W));
+        Some(cell_bar(place, bar, ("tbl-lnk-bar-anim", block_id)))
+    }
+
+    /// 单元格工具条的宽度：编辑区窄时跟着收窄
+    fn cell_bar_width(&self, full: f32) -> Pixels {
+        let view_w = self.scroll_handle.bounds().size.width;
+        if view_w > px(1.) { px(full).min(view_w - px(20.)).max(px(240.)) } else { px(full) }
+    }
+}
+
+fn cell_bar(place: Positioner, bar: Div, anim_id: (&'static str, u64)) -> AnyElement {
+    let bar = motion::animate_popover_dir(bar, anim_id, motion::PopoverDirection::Down(6.0));
+    deferred(place.occlude().child(bar)).with_priority(1).into_any_element()
 }

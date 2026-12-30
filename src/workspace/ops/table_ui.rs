@@ -98,6 +98,28 @@ impl CellSel {
     }
 }
 
+/// 选中的部分在窗口里的位置
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(in crate::workspace) struct SelSpot {
+    pub left: f32,
+    pub top: f32,
+    pub bottom: f32,
+    /// 含表头那一行
+    pub first_row: bool,
+}
+
+impl SelSpot {
+    fn of(sel: &CellSel, nrows: usize, ncols: usize, edges: &TableEdges) -> Option<Self> {
+        let (rows, cols) = sel.rect(nrows, ncols);
+        Some(Self {
+            left: *edges.cols.get(cols.start)?,
+            top: *edges.rows.get(rows.start)?,
+            bottom: *edges.rows.get(rows.end)?,
+            first_row: rows.start == 0,
+        })
+    }
+}
+
 /// 表格操作的作用范围。行号同 [`CellSel`]：0 是表头。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(in crate::workspace) struct TableSpot {
@@ -1193,11 +1215,12 @@ impl MarkdownWorkspace {
         (i == idx).then(|| sel.rect(nrows, ncols).1.collect())
     }
 
-    /// 工具条锚点用：当前表格上一帧画出来的左上角
-    pub(in crate::workspace) fn table_top_left(&self, block_id: u64) -> Option<(f32, f32)> {
+    /// 工具条锚点用：选中的部分上一帧画在哪
+    pub(in crate::workspace) fn table_sel_spot(&self, block_id: u64) -> Option<SelSpot> {
+        let (_, sel, nrows, ncols) = self.valid_table_sel()?;
         let geom = self.table_geom.borrow();
-        let g = geom.as_ref().filter(|g| g.block_id == block_id)?;
-        Some((*g.edges.cols.first()?, *g.edges.rows.first()?))
+        let geom = geom.as_ref().filter(|g| g.block_id == block_id && sel.block_id == block_id)?;
+        SelSpot::of(&sel, nrows, ncols, &geom.edges)
     }
 
     /// 工具条「删除」按钮的文案，以及它是不是只清空内容
@@ -1288,6 +1311,21 @@ mod tests {
         assert_eq!(zone_at(&e, at(250.0, 240.0)), None);
         assert_eq!(zone_at(&e, at(300.0, 180.0)), None);
         assert_eq!(zone_at(&e, at(80.0, 230.0)), None);
+    }
+
+    #[test]
+    fn the_toolbar_follows_the_selected_part_of_a_tall_table() {
+        let edges = TableEdges { cols: vec![100., 200., 300., 400.], rows: vec![50., 90., 130., 170., 900.] };
+        let spot = |sel: CellSel| SelSpot::of(&sel, 4, 3, &edges).unwrap();
+        // 选中最后一行：贴着这一行，不是贴着表头
+        assert_eq!(spot(CellSel::line(7, false, 3, 3)), SelSpot { left: 100., top: 170., bottom: 900., first_row: false });
+        // 选中一列：在表格上方，和这一列对齐
+        assert_eq!(spot(CellSel::line(7, true, 2, 2)), SelSpot { left: 300., top: 50., bottom: 900., first_row: true });
+        // 倒着拖出来的区域也从左上角算
+        let range = CellSel { block_id: 7, kind: SelKind::Range, anchor: (3, 2), head: (2, 1) };
+        assert_eq!(spot(range), SelSpot { left: 200., top: 130., bottom: 900., first_row: false });
+        // 表格刚少了几行、位置还是旧的：先不画
+        assert_eq!(SelSpot::of(&CellSel::line(7, false, 8, 8), 9, 3, &edges), None);
     }
 
     #[test]
