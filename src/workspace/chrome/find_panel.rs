@@ -233,32 +233,33 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
-    /// 用整篇新的 Markdown 换掉当前文档内容（记撤销、标为已修改）；源码模式下同步改写源码编辑器。
-    pub(in crate::workspace) fn replace_active_markdown(
+    /// 用整篇新的 Markdown 换掉当前文档内容（记撤销、标为已修改）。
+    /// 源码编辑器开着时不能用：它有自己的撤销栈，要走 [`Self::apply_source_edits`]
+    pub(in crate::workspace) fn replace_active_markdown(&mut self, markdown: &str) {
+        self.doc.replace_from_markdown(markdown);
+        self.doc.dirty = true;
+        self.clamp_cursor_after_doc_change();
+    }
+
+    /// 改掉当前文档的多处内容，`edits` 是它们在 `markdown`（当前全文）里的位置（按顺序、互不重叠）。算一步撤销
+    pub(in crate::workspace) fn apply_active_edits(
         &mut self,
-        markdown: String,
+        markdown: &str,
+        edits: Vec<(Range<usize>, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.doc.replace_from_markdown(&markdown);
-        self.doc.dirty = true;
         // 主页上源码编辑器已清空时只改文档，回到编辑区再载入
         if self.source_editor_live() {
-            self.doc.bump_revision();
-            self.source.prev_len.set(markdown.len());
-            self.with_sync_suppressed(|this| {
-                this.source_editor
-                    .update(cx, |s, cx| s.set_value(markdown, window, cx));
-            });
-            self.source.synced_key = Some(self.doc_cache_key());
-            self.source.edited_since_sync = false;
+            self.apply_source_edits(edits, window, cx);
+        } else {
+            self.replace_active_markdown(&apply_edits(markdown, &edits));
         }
-        self.clamp_cursor_after_doc_change();
     }
 
     /// 在源码编辑器里一次改掉多处（按顺序、互不重叠），进编辑器自己的撤销栈，算一步撤销；
     /// 光标跟着原来的位置走，滚动不动
-    pub(in crate::workspace) fn apply_source_edits(
+    fn apply_source_edits(
         &mut self,
         edits: Vec<(Range<usize>, String)>,
         window: &mut Window,

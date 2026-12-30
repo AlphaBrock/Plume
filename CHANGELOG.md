@@ -13,7 +13,7 @@ All notable changes to Plume are documented in this file.
 ### Fixed
 
 - Fixed regular expression search and replace in documents, code blocks and workspace search: patterns can match across lines, whole word works with alternatives like `cat|catalog`, and capture groups such as `$1_x` are filled in correctly.
-- Fixed replacing in the editor breaking bold text and links, and Replace All in source mode not being undoable.
+- Fixed replacing in the editor breaking bold text and links, and Replace All or updating links after a rename in source mode not being undoable.
 
 ## [0.7.6] - 2026-12-29
 

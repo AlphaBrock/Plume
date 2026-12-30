@@ -545,8 +545,14 @@ impl Relocation {
 
     /// 改写 `path`（现在的路径）这篇文档里的链接，返回新内容和改了几处。没改到的字节不动
     pub fn rewrite(&self, text: &str, path: &Path) -> (String, usize) {
+        let edits = self.edits(text, path);
+        (search::apply_edits(text, &edits), edits.len())
+    }
+
+    /// `path`（现在的路径）这篇文档里要改的链接：在 `text` 里的位置和换成的内容，按顺序排好
+    pub fn edits(&self, text: &str, path: &Path) -> Vec<(Range<usize>, String)> {
         if !self.worth_parsing(text, path) {
-            return (text.to_string(), 0);
+            return Vec::new();
         }
         let was = remap_moved_path(path, &self.new, &self.old).unwrap_or_else(|| path.to_path_buf());
         let mut edits: Vec<(Range<usize>, String)> = Vec::new();
@@ -560,15 +566,7 @@ impl Relocation {
             };
             edits.extend(edit.filter(|(r, new)| text[r.clone()] != **new));
         }
-        let mut out = String::with_capacity(text.len());
-        let mut last = 0;
-        for (r, new) in &edits {
-            out.push_str(&text[last..r.start]);
-            out.push_str(new);
-            last = r.end;
-        }
-        out.push_str(&text[last..]);
-        (out, edits.len())
+        edits
     }
 
     fn moved(&self, p: &Path) -> PathBuf {

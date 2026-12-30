@@ -213,7 +213,7 @@ impl MarkdownWorkspace {
             return;
         }
         if self.mode == EditorViewMode::Wysiwyg {
-            self.replace_active_markdown(text, window, cx);
+            self.replace_active_markdown(&text);
             return;
         }
         // 源码模式用编辑器自己的撤销栈

@@ -338,12 +338,7 @@ impl MarkdownWorkspace {
                     let edits = matcher.edits(&md, &replacement);
                     let n = edits.len();
                     if n > 0 {
-                        // 源码模式进编辑器自己的撤销栈，整篇换掉的话按 Ctrl+Z 撤不回来
-                        if self.source_editor_live() {
-                            self.apply_source_edits(edits, window, cx);
-                        } else {
-                            self.replace_active_markdown(search::apply_edits(&md, &edits), window, cx);
-                        }
+                        self.apply_active_edits(&md, edits, window, cx);
                         in_memory += n;
                         files_changed += 1;
                     }

@@ -161,7 +161,7 @@ impl MarkdownWorkspace {
                         let Some(text) = in_memory.or_else(|| search::read_text(path)) else {
                             continue;
                         };
-                        let n = relocation.rewrite(text.strip_prefix('\u{feff}').unwrap_or(&text), path).1;
+                        let n = relocation.edits(text.strip_prefix('\u{feff}').unwrap_or(&text), path).len();
                         count += n;
                         files += usize::from(n > 0);
                     }
@@ -219,16 +219,16 @@ impl MarkdownWorkspace {
             match self.find_tab_by_path(path) {
                 Some(ix) if ix == self.active_tab || !self.tabs[ix].is_lazy() => {
                     let Some(text) = self.loaded_tab_text(ix, cx) else { continue };
-                    let (new, n) = relocation.rewrite(&text, path);
-                    if n == 0 {
+                    let edits = relocation.edits(&text, path);
+                    if edits.is_empty() {
                         continue;
                     }
-                    in_memory += n;
+                    in_memory += edits.len();
                     if ix == self.active_tab {
-                        self.replace_active_markdown(new, window, cx);
+                        self.apply_active_edits(&text, edits, window, cx);
                     } else {
                         let tab = &mut self.tabs[ix];
-                        tab.doc.replace_from_markdown(&new);
+                        tab.doc.replace_from_markdown(&search::apply_edits(&text, &edits));
                         tab.doc.dirty = true;
                         tab.preview = false;
                     }
