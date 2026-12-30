@@ -46,7 +46,7 @@
 | R12 | 文献引用（BibTeX / Zotero / CSL） | 第三批 | 💡 | Zettlr |
 | R13 | 模板与每日笔记 | 待验证 | 💡 | Obsidian |
 | R14 | `#标签` 浏览 | 待验证 | 💡 | Bear、Obsidian |
-| R15 | 源码模式多光标与列选择 | 待验证 | 💡 | VS Code、Zettlr |
+| R15 | 源码模式多光标与列选择 | 待验证 | 🚧 | VS Code、Zettlr |
 | R16 | Vim 键位 | 待验证 | 💡 | Obsidian、Zettlr |
 | R17 | 更多图表类型（Graphviz 等） | 待验证 | 💡 | Yank Note |
 | R18 | AI 来源标注 | 待验证 | 💡 | iA Writer 7 |
@@ -165,7 +165,7 @@
 | :--- | :--- | :--- |
 | R13 | 模板与每日笔记 | 从模板目录新建文档；一键打开今天的日记（按日期命名） |
 | R14 | `#标签` 浏览 | 识别正文里的 `#标签` 和 frontmatter 的 tags 字段，侧栏按标签筛选；依赖 R1 的扫描 |
-| R15 | 源码模式多光标与列选择 | 只做源码模式；所见即所得模式下多光标的成本很高。gpui-kit 1.0 的源码编辑器已经支持多选区（`selections` / `set_selections`），成本比调研时估计的低，可以考虑提前 |
+| R15 | 源码模式多光标与列选择 | 只做源码模式；所见即所得模式下多光标的成本很高。已实现，未发布：用 gpui-kit 1.2 源码编辑器自带的动作，按键绑在 `editing/keymap.rs`，清单见设置页「快捷键」的编辑标签 |
 | R16 | Vim 键位 | 只做源码模式；需求小众 |
 | R17 | 更多图表类型 | 已有 Mermaid；Graphviz（DOT）有纯 Rust 实现的可能，PlantUML 依赖 Java，不适合 |
 | R18 | AI 来源标注 | 区分自己写的和粘贴或 AI 生成的文字；标注放在文件末尾，参考 iA Writer 7 的格式 |

@@ -1048,6 +1048,8 @@ impl MarkdownWorkspace {
             agent_panel_tween: motion::Spring::new(agent_panel_initial_w, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),
             shortcuts_filter_input,
             shortcuts_scroll: ScrollHandle::new(),
+            shortcuts_group: None,
+            shortcuts_page: Default::default(),
             format_bar_tween: motion::Spring::new(format_bar_initial_h, motion::SPRING_PANEL).with_rest(motion::PIXEL_REST),
             flow_shift_anim: None,
             page_width_anim: None,

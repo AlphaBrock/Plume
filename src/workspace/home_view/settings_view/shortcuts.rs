@@ -1,46 +1,32 @@
-//! 设置页「快捷键」分组：按类别列出全部快捷键。
+//! 设置页「快捷键」：按标签分页列出全部快捷键，搜索时跨标签查找。
 
-use gpui_kit::BoxShadow;
-
-use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, div, px};
+use gpui_kit::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 
 use crate::ui::i18n::Locale;
-use crate::ui::text_field;
 use crate::ui::theme::Palette;
+use crate::ui::{motion, text_field};
 use crate::workspace::MarkdownWorkspace;
-
-use super::settings_group_with_intro;
+use crate::workspace::chrome::shortcuts_drawer::{
+    ShortcutPage, ShortcutSection, render_key_combos, shortcut_sections,
+};
 
 impl MarkdownWorkspace {
-    pub(super) fn render_settings_shortcuts(
-        &self,
-        pal: Palette,
-        locale: Locale,
-        card_shadow: &[BoxShadow],
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        use crate::workspace::chrome::shortcuts_drawer::{render_key_combos, shortcut_sections};
-
-        let query = self
-            .shortcuts_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
+    pub(super) fn render_settings_shortcuts(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.shortcuts_filter_input.read(cx).value().trim().to_lowercase();
+        let searching = !query.is_empty();
+        let page = self.shortcuts_page;
 
         let search_box = h_flex()
             .w_full()
-            .h(px(40.))
-            .items_center()
+            .h(px(38.))
             .gap(px(8.))
             .rounded(px(10.))
-            .bg(pal.card_surface)
-            .border_1()
-            .border_color(pal.border)
+            .bg(pal.text.opacity(0.05))
             .px(px(12.))
-            .shadow(card_shadow.to_vec())
             .child(
                 Icon::default()
                     .path("icons/search.svg")
@@ -57,71 +43,16 @@ impl MarkdownWorkspace {
                 ),
             );
 
-        let mut list = v_flex().w_full().gap(px(20.)).child(search_box);
-        let mut shown_sections = 0usize;
-
-        for section in shortcut_sections(locale) {
-            let section_matched = !query.is_empty() && section.title.to_lowercase().contains(&query);
-            let matched: Vec<_> = section
-                .rows
-                .into_iter()
-                .filter(|row| section_matched || row.matches(&query))
-                .collect();
-            if matched.is_empty() {
-                continue;
-            }
-            shown_sections += 1;
-
-            let rows: Vec<AnyElement> = matched
-                .into_iter()
-                .map(|item| {
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(16.))
-                        .px(px(20.))
-                        .py(px(12.))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap(px(9.))
-                                .when_some(item.icon, |d, icon_path| {
-                                    d.child(
-                                        Icon::default()
-                                            .path(icon_path)
-                                            .size(px(15.))
-                                            .flex_shrink_0()
-                                            .text_color(pal.text_muted),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(13.5))
-                                        .text_color(pal.text)
-                                        .child(item.label),
-                                ),
-                        )
-                        .child(render_key_combos(item.combos, 280.0, pal))
-                        .into_any_element()
-                })
-                .collect();
-
-            let intro = section.intro.filter(|_| query.is_empty());
-            list = list.child(settings_group_with_intro(
-                section.title,
-                intro,
-                rows,
-                pal,
-                card_shadow,
-            ));
-        }
-
-        if shown_sections == 0 {
+        let sections: Vec<ShortcutSection> = shortcut_sections(locale)
+            .into_iter()
+            .filter(|section| searching || section.group.page() == page)
+            .map(|section| section.filtered(&query))
+            .filter(|section| !section.rows.is_empty())
+            .collect();
+        // 只有一组时标签已经说明了是什么，不再写一遍标题
+        let titled = searching || sections.len() > 1;
+        let mut list = v_flex().w_full().gap(px(24.));
+        if sections.is_empty() {
             list = list.child(
                 div()
                     .w_full()
@@ -132,7 +63,65 @@ impl MarkdownWorkspace {
                     .child(locale.text("shortcuts_no_match")),
             );
         }
+        for section in sections {
+            list = list.child(render_section(section, titled, pal));
+        }
 
-        list.into_any_element()
+        let body = v_flex().w_full().gap(px(16.)).child(search_box);
+        if searching {
+            return body.child(list).into_any_element();
+        }
+        body.child(
+            TabBar::new("settings-shortcut-pages")
+                .segmented()
+                .w_full()
+                .selected_index(page as usize)
+                .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                    this.shortcuts_page = ShortcutPage::ALL[*ix];
+                    cx.notify();
+                }))
+                .children(ShortcutPage::ALL.map(|page| Tab::new().flex_1().label(page.label(locale)))),
+        )
+        .child(motion::fade_in(list, ("settings-shortcut-page", page as usize)))
+        .into_any_element()
     }
+}
+
+fn render_section(section: ShortcutSection, titled: bool, pal: Palette) -> impl IntoElement {
+    let mut card = v_flex()
+        .w_full()
+        .rounded(px(12.))
+        .bg(pal.card_surface)
+        .border_1()
+        .border_color(pal.border)
+        .overflow_hidden();
+    for (ix, row) in section.rows.into_iter().enumerate() {
+        if ix > 0 {
+            card = card.child(div().w_full().px(px(16.)).child(Separator::horizontal()));
+        }
+        card = card.child(
+            h_flex()
+                .w_full()
+                .min_h(px(44.))
+                .justify_between()
+                .gap(px(16.))
+                .px(px(16.))
+                .py(px(8.))
+                .child(div().flex_1().min_w_0().text_size(px(13.5)).text_color(pal.text).child(row.label))
+                .child(render_key_combos(row.combos, 340.0, pal)),
+        );
+    }
+    v_flex()
+        .w_full()
+        .gap(px(10.))
+        .when(titled, |d| {
+            d.child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text)
+                    .child(section.title),
+            )
+        })
+        .child(card)
 }

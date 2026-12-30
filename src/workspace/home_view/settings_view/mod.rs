@@ -44,16 +44,6 @@ fn settings_group(
     pal: Palette,
     card_shadow: &[BoxShadow],
 ) -> AnyElement {
-    settings_group_with_intro(title, None, rows, pal, card_shadow)
-}
-
-fn settings_group_with_intro(
-    title: &'static str,
-    intro: Option<&'static str>,
-    rows: Vec<AnyElement>,
-    pal: Palette,
-    card_shadow: &[BoxShadow],
-) -> AnyElement {
     let mut card = v_flex()
         .w_full()
         .rounded(px(12.))
@@ -70,7 +60,7 @@ fn settings_group_with_intro(
         card = card.child(row);
     }
 
-    let mut group = v_flex()
+    v_flex()
         .w_full()
         .gap(px(8.))
         .child(
@@ -80,19 +70,9 @@ fn settings_group_with_intro(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pal.text_muted)
                 .child(title),
-        );
-    if let Some(text) = intro {
-        group = group.child(
-            div()
-                .px(px(4.))
-                .mt(px(-4.))
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .text_color(pal.text_dimmed)
-                .child(text),
-        );
-    }
-    group.child(card).into_any_element()
+        )
+        .child(card)
+        .into_any_element()
 }
 
 fn standalone_card(
@@ -213,7 +193,7 @@ impl MarkdownWorkspace {
             SettingsPage::Editor => self.render_settings_editor(pal, locale, card_shadow, cx),
             SettingsPage::Image => self.render_settings_image(pal, locale, card_shadow, cx),
             SettingsPage::Agent => self.render_settings_agent(pal, locale, card_shadow, cx),
-            SettingsPage::Shortcuts => self.render_settings_shortcuts(pal, locale, card_shadow, cx),
+            SettingsPage::Shortcuts => self.render_settings_shortcuts(pal, locale, cx),
             SettingsPage::Storage => self.render_settings_storage(pal, locale, card_shadow, cx),
             SettingsPage::About => self.render_settings_about(pal, locale, card_shadow, cx),
         };
@@ -229,11 +209,24 @@ impl MarkdownWorkspace {
                     .max_w(px(680.))
                     .gap(px(22.))
                     .child(
-                        div()
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text)
-                            .child(heading),
+                        v_flex()
+                            .w_full()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(heading),
+                            )
+                            .when(self.home.settings_page == SettingsPage::Shortcuts, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(pal.text_muted)
+                                        .child(locale.text("shortcuts_hint")),
+                                )
+                            }),
                     )
                     .child(body),
             )
