@@ -78,7 +78,9 @@ impl MarkdownWorkspace {
         let view = self.scroll_handle.bounds();
         let target = visible_part(target, view)?;
         let place = Positioner::side(target).placement(Placement::Bottom).align(Align::Start).offset(px(GAP)).margin(px(MARGIN));
-        Some(if view.size.height > px(1.) { place.boundary(view) } else { place })
+        // `margin` 只管窗口边缘，编辑区两侧的边距自己留
+        let inner = Bounds::new(view.origin + point(px(MARGIN), px(0.)), size(view.size.width - px(MARGIN * 2.), view.size.height));
+        Some(if view.size.height > px(1.) { place.boundary(inner) } else { place })
     }
 }
 
