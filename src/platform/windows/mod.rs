@@ -49,6 +49,7 @@ use windows::core::{BOOL, HSTRING, PWSTR, w};
 
 use crate::ui::icon;
 
+pub(in crate::platform) use clipboard::write_cf_html_to_clipboard;
 pub use clipboard::write_image_to_clipboard;
 pub use http::{
     DOWNLOAD_CANCELLED_ERR, WinHttpClient, download_url_bytes_cancellable,

@@ -1,6 +1,6 @@
-//! 读取 Windows 剪贴板的 `HTML Format`（CF_HTML）。
+//! 读写剪贴板里的 HTML，Windows 上是 `HTML Format`（CF_HTML）。
 //!
-//! GPUI 的剪贴板只认纯文本、图片和文件列表，这里由 Plume 自己用 Win32 读取，不改 vendor。
+//! GPUI 的剪贴板只认纯文本、图片和文件列表，这里由 Plume 自己用 Win32 读写，不改 vendor。
 //! CF_HTML 是 UTF-8 文本：开头一段 `Key:Value` 头部，用字节偏移标出 HTML 和片段的范围，
 //! 片段两端另有 `<!--StartFragment-->` / `<!--EndFragment-->` 注释。
 
@@ -63,6 +63,42 @@ pub fn parse_cf_html(raw: &[u8]) -> Option<ClipboardHtml> {
         return None;
     }
     Some(ClipboardHtml { fragment, source_url })
+}
+
+/// 把 HTML 片段包成 CF_HTML 字节。头部的偏移按 UTF-8 字节数算，不是字符数。
+pub fn build_cf_html(fragment: &str) -> Vec<u8> {
+    const PRE: &str = "<html><body>\r\n<!--StartFragment-->";
+    const POST: &str = "<!--EndFragment-->\r\n</body></html>";
+    // 偏移都写成 10 位，头部长度固定，可以先算长度再填数
+    let header = |start_html: usize, end_html: usize, start: usize, end: usize| {
+        format!(
+            "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start:010}\r\nEndFragment:{end:010}\r\n"
+        )
+    };
+    let start_html = header(0, 0, 0, 0).len();
+    let start = start_html + PRE.len();
+    let end = start + fragment.len();
+    let mut out = header(start_html, end + POST.len(), start, end);
+    out.reserve(PRE.len() + fragment.len() + POST.len() + 1);
+    out.push_str(PRE);
+    out.push_str(fragment);
+    out.push_str(POST);
+    out.push('\0');
+    out.into_bytes()
+}
+
+/// 把 HTML 和纯文本一起写进剪贴板：富文本编辑器粘贴 HTML，记事本一类的粘贴纯文本。
+/// 剪贴板被别的程序占着时会稍等重试，可以在后台线程调用。
+pub fn write_clipboard_html(fragment: &str, plain: &str) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        super::windows::write_cf_html_to_clipboard(&build_cf_html(fragment), plain)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (fragment, plain);
+        anyhow::bail!("HTML clipboard is not supported on this platform yet")
+    }
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -179,6 +215,22 @@ mod tests {
         let html = parse_cf_html(raw).unwrap();
         assert_eq!(html.fragment, "<i>x</i>");
         assert_eq!(html.source_url, None);
+    }
+
+    #[test]
+    fn built_offsets_count_bytes_of_chinese_text() {
+        let fragment = "<p>复制到<b>微信公众号</b> 🚀</p>";
+        let raw = build_cf_html(fragment);
+        let text = std::str::from_utf8(&raw).unwrap();
+        let offset = |key: &str| -> usize {
+            let at = text.find(&format!("{key}:")).unwrap() + key.len() + 1;
+            text[at..at + 10].parse().unwrap()
+        };
+        assert_eq!(&raw[offset("StartFragment")..offset("EndFragment")], fragment.as_bytes());
+        assert!(raw[offset("StartHTML")..].starts_with(b"<html>"));
+        assert!(raw[..offset("EndHTML")].ends_with(b"</html>"));
+        assert_eq!(raw.last(), Some(&0));
+        assert_eq!(parse_cf_html(&raw).unwrap().fragment, fragment);
     }
 
     #[test]

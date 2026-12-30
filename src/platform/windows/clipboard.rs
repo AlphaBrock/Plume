@@ -1,4 +1,4 @@
-//! 剪贴板图片写入（PNG + CF_DIB 双格式）。
+//! 剪贴板写入：图片（PNG + CF_DIB 双格式）、HTML（带纯文本）。
 
 use std::sync::OnceLock;
 
@@ -9,7 +9,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_DIB;
+use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::core::{Owned, w};
 
 // ============================================================================
@@ -62,6 +62,22 @@ fn set_clipboard_bytes(data: &[u8], format: u32) -> anyhow::Result<()> {
 fn png_clipboard_format() -> u32 {
     static FMT: OnceLock<u32> = OnceLock::new();
     *FMT.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("PNG")) })
+}
+
+/// 把 CF_HTML 数据和纯文本一起写进剪贴板，两样都写成功才算成功
+pub(in crate::platform) fn write_cf_html_to_clipboard(cf_html: &[u8], plain: &str) -> anyhow::Result<()> {
+    let html_format = unsafe { RegisterClipboardFormatW(w!("HTML Format")) };
+    if html_format == 0 {
+        bail!("RegisterClipboardFormatW failed");
+    }
+    // Windows 的纯文本约定用 CRLF 换行、以 NUL 结尾
+    let plain = plain.replace("\r\n", "\n").replace('\n', "\r\n");
+    let wide: Vec<u8> = plain.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+
+    let _guard = ClipboardGuard::open()?;
+    unsafe { EmptyClipboard() }.context("EmptyClipboard failed")?;
+    set_clipboard_bytes(cf_html, html_format)?;
+    set_clipboard_bytes(&wide, u32::from(CF_UNICODETEXT.0))
 }
 
 /// 直接在 `HGLOBAL` 锁定缓冲中写入 32 位自底向上 `CF_DIB`（透明像素与白底混合），
