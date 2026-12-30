@@ -143,8 +143,8 @@
 
 | 问题 | 位置 | 后果 | 处理 |
 | :--- | :--- | :--- | :--- |
-| 路径统一转小写后再计算标识 | `storage/recovery.rs`、`storage/history.rs` | `A.md` 与 `a.md` 共用恢复稿和历史版本，互相覆盖 | Linux 按原始字节比较；Windows 规则不变 |
-| `same_path` 等判断忽略大小写 | `storage/sidebar.rs`、`storage/prefs.rs`、`links/`、`storage/fs_watch.rs` | 把两个文件当成同一个 | 收拢成一个 `PathIdentity`，按系统决定规则 |
+| 路径统一转小写后再计算标识 | `storage/recovery.rs`、`storage/history.rs` | `A.md` 与 `a.md` 共用恢复稿和历史版本，互相覆盖 | Linux 按原始字节比较；Windows 规则不变；macOS 按所在的卷判断 |
+| `same_path` 等判断忽略大小写 | `storage/sidebar.rs`、`storage/prefs.rs`、`links/`、`storage/fs_watch.rs` | 把两个文件当成同一个 | 收拢成一个 `PathIdentity`，规则由平台层提供 |
 | `\` 被当作分隔符 | 同上 | Linux 文件名里允许有 `\`，会识别错 | Linux 不做替换 |
 | "只改大小写"的重命名跳过了重名检查 | `storage/sidebar.rs` 的 `rename_entry` | 已有 `A.md` 时把 `a.md` 改名会覆盖前者 | 使用 `renameat2(RENAME_NOREPLACE)` |
 | `rename_no_clobber` 在非 Windows 上是普通重命名 | `agent/headless.rs` | AI 工具重命名时静默覆盖已有文件 | 同上；文件系统不支持时先检查再报错 |
@@ -164,7 +164,7 @@
 | `icu_collator` | 拼音排序 | Unicode-3.0 | 先看体积增量，过大就退回按码点排序 |
 | `jiff`、`rustix`、`cosmic-text`、`swash` | 时间、系统调用、白板文字 | — | 已在依赖树中，只是改为直接依赖 |
 
-全部放在 `[target.'cfg(target_os = "linux")'.dependencies]` 下，Windows 的构建结果不变。
+与 macOS 共用的放在 `[target.'cfg(unix)'.dependencies]` 下（`ureq`、`rustls`、`icu_collator`、`jiff`、`rustix`、`cosmic-text`、`swash`），其余放在 `cfg(target_os = "linux")` 下。Windows 的构建结果不变。
 
 ---
 
@@ -173,11 +173,13 @@
 ```
 src/platform/
 ├── mod.rs            # 门面：对外的函数名和签名只在这里定义一次
-├── path_identity.rs  # 路径比较规则
+├── capabilities.rs   # 各系统可用的能力，以及主修饰键（Ctrl / Cmd）
+├── path_identity.rs  # 路径比较规则，按文件所在的卷决定是否区分大小写
 ├── updater/          # 版本比较、校验等通用部分
 ├── windows/          # 现有实现，单实例和注册表集成移进来
-├── unix/             # Linux 与以后的 macOS 共用：套接字、进程判断、权限、HTTP
-└── linux/            # 字体、回收站、门户、.desktop、拼写
+├── unix/             # Linux 与 macOS 共用：套接字、进程判断、权限、HTTP、白板文字
+├── linux/            # 字体、回收站、门户、.desktop、拼写
+└── macos/            # 阶段 1 只放能编译的占位实现，见 MACOS_SUPPORT_DESIGN.md
 ```
 
 规则：
@@ -186,7 +188,7 @@ src/platform/
 2. **Windows 行为不变。** 现有实现只搬动位置。每个阶段都要跑 Windows 的 clippy 和全部测试。
 3. **能力查询集中在一处。** 新增 `platform::capabilities()`，列出内嵌视频、动图、界面缩放、Mica、应用内更新等是否可用，设置页和菜单据此显示。
 4. **名称保持中性。** `reveal_in_explorer` 改为 `reveal_in_file_manager`，`WinHttpClient` 改为 `HttpClientImpl`。改名单独一次提交，不混入行为改动。
-5. **给 macOS 留位置，但不写代码。** 只保证 `unix/` 不使用 Linux 独有的接口。
+5. **接口按三个系统设计，macOS 先只有占位实现。** 两个系统缺少的平台函数完全相同（见 [MACOS_SUPPORT_DESIGN.md](MACOS_SUPPORT_DESIGN.md) 第 2 节）。`unix/` 不使用 Linux 独有的接口，例如 `renameat2` 放在 `linux/`；共用依赖声明在 `cfg(unix)` 下。
 
 ---
 
@@ -225,7 +227,7 @@ src/platform/
 
 ### 阶段 1：能编译、能启动
 
-- **内容**：建立平台门面和 `linux/` 目录；字体、时间、语言、数据目录；`main.rs` 里没有加条件的 Windows 调用；动图和圆角的依赖改为可选；窗口声明客户端装饰和 `app_id`；加入 Linux CI。
+- **内容**：建立平台门面和 `linux/` 目录；字体、时间、语言、数据目录；`main.rs` 里没有加条件的 Windows 调用；动图和圆角的依赖改为可选；窗口声明客户端装饰和 `app_id`；加入 Linux CI，以及只验证编译和测试的 macOS CI。
 - **涉及文件**：`Cargo.toml`、`src/main.rs`、`src/platform/**`、`src/storage/mod.rs`、`src/media/image_cache/{mod,anim}.rs`、`src/ui/theme.rs`、`src/workspace/mod.rs`、`.github/workflows/ci.yml`。
 - **验收**：Linux 上 `cargo build --release`、clippy 零警告、测试通过；能打开并显示 `.md`；Windows 的 clippy 和测试仍全部通过。
 
