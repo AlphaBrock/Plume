@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 # 不启用 gpui-kit 的 syntect（其内置 LazyLock<SyntaxSet> 永不释放且附带冗余 default-syntaxes）；
 # 由 Plume 统一维护单实例可按需加载、空闲/关文档即时释放的 syntect + two-face 高亮引擎
-gpui-kit = { version = "~1.0" }
+gpui-kit = { version = "~1.2" }
 anyhow = "1"
 bytes = "1"
 futures = "0.3"

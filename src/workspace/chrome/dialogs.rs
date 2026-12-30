@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    App, Context, Focusable, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement,
+    App, Context, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 use gpui_kit::base::text::editor_host::Caret;
@@ -56,8 +56,11 @@ impl MarkdownWorkspace {
             }))
     }
 
+    /// `initial_focus`：打开时聚焦的按钮，回车就是按它；`None` 时聚焦第一个按钮，
+    /// 所以第一个按钮会丢东西的弹窗必须传
     pub(in crate::workspace) fn open_confirm_alert_dialog<F>(
         title: String,
+        initial_focus: Option<FocusHandle>,
         build_footer: F,
         window: &mut Window,
         cx: &mut App,
@@ -65,7 +68,11 @@ impl MarkdownWorkspace {
         F: Fn(DialogFooter, &mut Window, &mut App) -> DialogFooter + 'static,
     {
         let build_footer = Rc::new(build_footer);
+        let initial_focus = Cell::new(initial_focus);
         window.open_alert_dialog(cx, move |alert, window, cx| {
+            if let Some(focus) = initial_focus.take() {
+                window.defer(cx, move |window, cx| focus.focus(window, cx));
+            }
             let footer = build_footer(
                 DialogFooter::new()
                     .font(theme::ui_font())
