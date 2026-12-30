@@ -23,6 +23,7 @@ mod style;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use crate::Locale;
 use crate::markdown::html_ast::{DomElement, DomNode, parse_dom};
 use crate::markdown::richtext::{is_image_extension, is_video_extension, ordered_marker};
 use crate::markdown::style::AlertKind;
@@ -289,11 +290,10 @@ impl Renderer<'_> {
                 }
                 Reference::Note(id) => {
                     let body = self.notes.get(id).cloned().unwrap_or_default();
-                    let mut paragraphs = 0;
-                    for node in body.iter().filter(|n| !is_blank(n)) {
+                    for (index, node) in body.iter().filter(|n| !is_blank(n)).enumerate() {
                         match node {
                             DomNode::Element(el) if el.tag == "p" => {
-                                if paragraphs > 0 {
+                                if index > 0 {
                                     self.out.push_str("<br/>");
                                 }
                                 self.inline(&el.children, ctx);
@@ -301,7 +301,6 @@ impl Renderer<'_> {
                             node if is_block(node) => self.blocks(std::slice::from_ref(node), ctx),
                             node => self.inline(std::slice::from_ref(node), ctx),
                         }
-                        paragraphs += 1;
                     }
                 }
             }
@@ -449,19 +448,20 @@ impl Renderer<'_> {
 
     fn quote(&mut self, el: &DomElement, ctx: Ctx) {
         if let Some((kind, title, body)) = split_alert(el) {
-            let (color, tint, key) = match kind {
-                AlertKind::Note => ("#0066cc", "#eff5fc", "wechat_alert_note"),
-                AlertKind::Tip => ("#1a7f37", "#eff7f1", "wechat_alert_tip"),
-                AlertKind::Important => ("#7c3aed", "#f5f1fd", "wechat_alert_important"),
-                AlertKind::Warning => ("#a85400", "#fcf4ea", "wechat_alert_warning"),
-                AlertKind::Caution => ("#c9252d", "#fcf0f0", "wechat_alert_caution"),
+            let locale = self.scope.locale;
+            let (color, tint, name) = match kind {
+                AlertKind::Note => ("#0066cc", "#eff5fc", locale.text("wechat_alert_note")),
+                AlertKind::Tip => ("#1a7f37", "#eff7f1", locale.text("wechat_alert_tip")),
+                AlertKind::Important => ("#7c3aed", "#f5f1fd", locale.text("wechat_alert_important")),
+                AlertKind::Warning => ("#a85400", "#fcf4ea", locale.text("wechat_alert_warning")),
+                AlertKind::Caution => ("#c9252d", "#fcf0f0", locale.text("wechat_alert_caution")),
             };
             self.open("section", &style::alert(ctx.margin, tint));
             self.open("p", &style::alert_title(color));
             if let Some(emoji) = title {
                 self.text(&format!("{emoji} "));
             }
-            self.out.push_str(self.scope.locale.text(key));
+            self.out.push_str(name);
             self.close("p");
             self.blocks(&body, Ctx { on_surface: true, ink: None, ..ctx.tight() });
             self.close("section");
@@ -720,8 +720,8 @@ impl Renderer<'_> {
             return;
         }
         let src = attr(el, "src");
-        if let Some(label) = media_label(src) {
-            return self.missing_block(self.scope.locale.text(label), &file_name_of(src));
+        if let Some(label) = media_label(src, self.scope.locale) {
+            return self.missing_block(label, &file_name_of(src));
         }
         let Some(resolved) = self.resolve(src) else {
             return self.missing_block(self.scope.locale.text("wechat_missing_image"), &file_name_of(src));
@@ -757,8 +757,8 @@ impl Renderer<'_> {
             return;
         }
         let src = attr(el, "src");
-        if let Some(media) = media_label(src) {
-            return self.missing_mark(self.scope.locale.text(media), &file_name_of(src));
+        if let Some(media) = media_label(src, self.scope.locale) {
+            return self.missing_mark(media, &file_name_of(src));
         }
         match self.resolve(src) {
             Some(picture) => self.inline_img(&picture, el),
@@ -886,8 +886,8 @@ impl Renderer<'_> {
                     _ => None,
                 });
                 let src = Some(attr(el, "src")).filter(|s| !s.is_empty()).or(source).unwrap_or("");
-                let label = if el.tag == "audio" { "wechat_missing_audio" } else { "wechat_missing_video" };
-                self.missing_mark(self.scope.locale.text(label), &file_name_of(src));
+                let label = if el.tag == "audio" { self.scope.locale.text("wechat_missing_audio") } else { self.scope.locale.text("wechat_missing_video") };
+                self.missing_mark(label, &file_name_of(src));
             }
             // 网页播放器一类的嵌入内容，写出地址
             "iframe" | "embed" | "object" => {
@@ -1102,12 +1102,12 @@ fn take_checkbox(children: &mut Vec<DomNode>) -> Option<bool> {
 }
 
 /// 写成图片语法的视频、音频对应的提示文案
-fn media_label(src: &str) -> Option<&'static str> {
+fn media_label(src: &str, locale: Locale) -> Option<&'static str> {
     if is_audio_extension_uri(src) {
-        return Some("wechat_missing_audio");
+        return Some(locale.text("wechat_missing_audio"));
     }
     let ext = src.split(['?', '#']).next()?.rsplit('.').next()?;
-    is_video_extension(ext).then_some("wechat_missing_video")
+    is_video_extension(ext).then(|| locale.text("wechat_missing_video"))
 }
 
 /// 图片下面的说明：优先用标题；替代文字只是文件名或「图片」一类的占位词时不显示
