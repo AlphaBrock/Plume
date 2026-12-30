@@ -14,7 +14,7 @@ use gpui_kit::{
 use crate::markdown::blocks::Ctn;
 use crate::markdown::highlight::highlight_styles;
 use crate::markdown::richtext::RichBlock;
-use crate::markdown::style::{AlertKind, BodyWeight};
+use crate::markdown::style::{AlertKind, BodyWeight, body_line_height};
 use crate::ui::i18n::Locale;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
@@ -100,6 +100,35 @@ pub(super) fn raw_code(
 }
 
 impl MarkdownWorkspace {
+    /// 编辑器里（不是放映）现在用的字号、行高等
+    pub(super) fn static_metrics<'a>(&self, body_weight: &'a BodyWeight, base_dir: Option<&'a Path>) -> StaticMetrics<'a> {
+        let (zoom, base_font) = (self.zoom.factor(), self.base_font_size());
+        StaticMetrics {
+            font_size: base_font * zoom,
+            line_height: body_line_height(base_font, self.body_line_height()) * zoom,
+            body_weight,
+            marker_col: (base_font * 1.6).round() * zoom,
+            zoom,
+            base_dir,
+        }
+    }
+
+    /// 放大查看时的整张表格
+    pub(in crate::workspace) fn render_enlarged_table(
+        &self,
+        block: &RichBlock,
+        node: &BlockNode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (body_weight, base_dir) = (self.doc_font_weight(), self.asset_base_dir());
+        let metrics = self.static_metrics(&body_weight, base_dir.as_deref());
+        let rcx = self.document_render_context(metrics.font_size, true, cx);
+        self.render_static_node(
+            "enlarged-table", block, node, &[], None, &metrics, &rcx, theme::palette(cx), Self::locale(cx), window, cx,
+        )
+    }
+
     /// 文字类的块（段落、标题、列表项、引用、提示块、表格）。`number` 是有序列表项的编号，不给就用它自己记的
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_static_node(

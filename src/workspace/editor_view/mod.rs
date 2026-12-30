@@ -72,9 +72,81 @@ fn with_body_weight(
     Some(weight.apply(div().w_full().min_w_0()).child(el).into_any_element())
 }
 
+/// 表格右边放「放大查看」的一条有多宽：按钮加上和表格的间隔
+const TABLE_ZOOM_STRIP: f32 = 34.;
+
+fn table_zoom_group(block_id: u64) -> gpui_kit::SharedString {
+    format!("table-{block_id}").into()
+}
+
+fn is_web_link(href: &str) -> bool {
+    let href = href.trim().to_ascii_lowercase();
+    ["http://", "https://", "mailto:"].iter().any(|scheme| href.starts_with(scheme))
+}
+
 impl MarkdownWorkspace {
     /// 画所见即所得文档。`slide` 不为空时画的是放映页（见 `workspace::present`）：只画本页的块，
     /// 不画光标、选区、块手柄和各种浮层，按放映画布排版，用放映自己的滚动句柄和测量缓存。
+    /// 排正文用的样式、代码高亮、图片来源和链接点击。
+    /// `reading` 是只读的放大查看：点一下就打开链接；编辑时点一下是放光标，Ctrl+点击才打开
+    fn document_render_context(&self, font_size: f32, reading: bool, cx: &mut Context<Self>) -> RenderContext {
+        let locale = Self::locale(cx);
+        let dark = cx.global::<Shell>().dark;
+        let base_dir = self.asset_base_dir();
+        let base_dir_for_links = base_dir.clone();
+        let ws_for_links = cx.entity().downgrade();
+        let base_rcx = RenderContext::from_app(cx);
+        let mut wysiwyg_style =
+            plugins_md::wysiwyg_base_text_view_style(base_rcx.style().clone(), font_size, dark);
+        // 代码字号默认取主题的固定等宽字号；放映页放大很多，代码要跟着正文一起放大
+        if self.presenting() {
+            let mut code_block = wysiwyg_style.code_block().clone();
+            code_block.text.font_size = Some(px((font_size * 0.875).round()).into());
+            wysiwyg_style = wysiwyg_style.with_code_block(code_block);
+        }
+        base_rcx
+            .with_style(wysiwyg_style)
+            .with_code_block_highlighter(move |block| {
+                block
+                    .lang()
+                    .or_else(|| block.meta())
+                    .map(|lang| {
+                        crate::markdown::highlight::highlight_styles(
+                            lang.as_ref(),
+                            block.code().as_ref(),
+                            dark,
+                        )
+                    })
+                    .unwrap_or_default()
+            })
+            .with_markdown_extensions(plugins_md::markdown_extensions())
+            .with_image_source(move |uri| {
+                plugins_md::resolve_image_source(
+                    uri,
+                    base_dir.as_deref(),
+                    dark,
+                    locale == Locale::Chinese,
+                )
+            })
+            .with_body_font_size(px(font_size))
+            // 打开链接：外部网址、工作区相对路径文件、文内 `#标题` 锚点
+            .on_link_click(move |url, event, window, cx| {
+                let ctrl = event.modifiers().control || event.modifiers().platform;
+                if !reading && !ctrl {
+                    return;
+                }
+                let href = url.to_string();
+                let base = base_dir_for_links.clone();
+                let _ = ws_for_links.update(cx, |this, cx| {
+                    // 要去文档里的别处或另一篇文档：先收起浮层，不然看不到
+                    if reading && !is_web_link(&href) {
+                        this.close_image_viewer(window, cx);
+                    }
+                    this.open_document_link(&href, base.as_deref(), window, cx);
+                });
+            })
+    }
+
     pub(super) fn render_wysiwyg_document(
         &self,
         pal: Palette,
@@ -88,8 +160,6 @@ impl MarkdownWorkspace {
         let base_dir = self.asset_base_dir();
         let base_dir_for_video = base_dir.clone();
         let base_dir_for_html = base_dir.clone();
-        let base_dir_for_links = base_dir.clone();
-        let ws_for_links = cx.entity().downgrade();
         // AI 新加或改过、还没审阅的块：整行淡绿底
         let review_marks = if presenting { std::collections::HashSet::new() } else { self.agent_review_block_set() };
         // 审阅时的前后对比：旧版本和整块删掉的内容淡红底显示在旁边，真正变了的字再深一档
@@ -120,50 +190,7 @@ impl MarkdownWorkspace {
         let chrome_w = col_pl + 46.0 + col_pr;
         let measured_rc = slide.map_or_else(|| self.view_cache.measured.clone(), |s| s.measured.clone());
 
-        let base_rcx = RenderContext::from_app(cx);
-        let mut wysiwyg_style =
-            plugins_md::wysiwyg_base_text_view_style(base_rcx.style().clone(), font_size, dark);
-        // 代码字号默认取主题的固定等宽字号；放映页放大很多，代码要跟着正文一起放大
-        if presenting {
-            let mut code_block = wysiwyg_style.code_block().clone();
-            code_block.text.font_size = Some(px((font_size * 0.875).round()).into());
-            wysiwyg_style = wysiwyg_style.with_code_block(code_block);
-        }
-        let rcx = base_rcx
-            .with_style(wysiwyg_style)
-            .with_code_block_highlighter(move |block| {
-                block
-                    .lang()
-                    .or_else(|| block.meta())
-                    .map(|lang| {
-                        crate::markdown::highlight::highlight_styles(
-                            lang.as_ref(),
-                            block.code().as_ref(),
-                            dark,
-                        )
-                    })
-                    .unwrap_or_default()
-            })
-            .with_markdown_extensions(plugins_md::markdown_extensions())
-            .with_image_source(move |uri| {
-                plugins_md::resolve_image_source(
-                    uri,
-                    base_dir.as_deref(),
-                    dark,
-                    locale == Locale::Chinese,
-                )
-            })
-            .with_body_font_size(px(font_size))
-            // Ctrl+点击打开链接（外部网址、工作区相对路径文件、文内 `#标题` 锚点）；普通点击原地落标编辑
-            .on_link_click(move |url, event, window, cx| {
-                if event.modifiers().control || event.modifiers().platform {
-                    let href = url.to_string();
-                    let base = base_dir_for_links.clone();
-                    let _ = ws_for_links.update(cx, |this, cx| {
-                        this.open_document_link(&href, base.as_deref(), window, cx);
-                    });
-                }
-            });
+        let rcx = self.document_render_context(font_size, false, cx);
 
         // 检测当前光标是否位于超链接内（渲染无侵入浮动链接操作条）
         // 正在补全双链的文件名时，浮层占着这个位置，先不显示
@@ -765,15 +792,24 @@ impl MarkdownWorkspace {
                 }
             }
 
-            // 记下表格外框的位置，行列把手按它对齐（首列居中/右对齐时光看文字推不出左边界）
+            // 记下表格外框的位置，行列把手按它对齐（首列居中/右对齐时光看文字推不出左边界）。
+            // 右边正文外的空档里放「放大查看」，不挡表头和行列把手；表头滚出去以后停在看得见的最上面
             if matches!(block, RichBlock::Table { .. }) {
                 let frames = self.table_frames.clone();
                 rendered = div()
                     .w_full()
                     .min_w_0()
+                    .relative()
+                    .group(table_zoom_group(block_id))
                     .child(rendered)
                     .on_prepaint(move |bounds, _, _| {
                         frames.borrow_mut().insert(block_id, bounds);
+                    })
+                    .when(!presenting && self.table_ui.drag.is_none(), |d| {
+                        let height = self.table_frames.borrow().get(&block_id).map_or(0., |b| f32::from(b.size.height));
+                        let hidden_above = scroll_top - tops.get(idx).copied().unwrap_or(0.) - mt_px;
+                        let top = (hidden_above + 6.).min(height - 32.).max(2.);
+                        d.child(self.table_zoom_strip(block_id, top, pal, locale, cx))
                     })
                     .into_any_element();
             }
@@ -1614,6 +1650,27 @@ impl MarkdownWorkspace {
             .when_some(wiki_ac_overlay, |d, ov| d.child(ov))
             .vertical_scrollbar(&self.scroll_handle)
             .into_any_element()
+    }
+
+    /// 表格右边那一条空档：鼠标在表格上或在这一条里时露出「放大查看」
+    fn table_zoom_strip(&self, block_id: u64, top: f32, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id(("table-zoom-strip", block_id))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(px(-TABLE_ZOOM_STRIP))
+            .w(px(TABLE_ZOOM_STRIP))
+            .opacity(0.)
+            .group_hover(table_zoom_group(block_id), |s| s.opacity(1.))
+            .hover(|s| s.opacity(1.))
+            .child(
+                media_cards::zoom_btn(("table-zoom", block_id), locale.text("image_zoom"), pal, cx)
+                    .top(px(top))
+                    .right_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_table_viewer(block_id, window, cx))),
+            )
     }
 
     /// 状态栏：左边是刚才操作的提示，右边是字数统计。专注、打字机开关在 `Aa` 里，这里不重复。

@@ -7,6 +7,7 @@ mod wiki_autocomplete;
 mod emoji_picker;
 mod floating_bars;
 mod footnote_popover;
+mod page_viewer;
 pub(in crate::workspace) mod image_lightbox;
 pub(in crate::workspace) mod slash_menu;
 mod upload_layer;

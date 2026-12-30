@@ -126,10 +126,20 @@ pub(super) fn diagram_icon_btn(
         .child(Icon::default().path(icon).size(px(14.)))
 }
 
-/// 图片、表格右上角的「放大查看」按钮：鼠标移到 `group` 上才出现，位置由调用方给
+/// 图片右上角的「放大查看」按钮：鼠标移到 `group` 上才出现，位置由调用方给
 pub(in crate::workspace) fn hover_zoom_btn(
     id: impl Into<gpui_kit::ElementId>,
     group: gpui_kit::SharedString,
+    tip: &'static str,
+    pal: Palette,
+    cx: &gpui_kit::App,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    zoom_btn(id, tip, pal, cx).opacity(0.0).group_hover(group, |s| s.opacity(1.0))
+}
+
+/// 「放大查看」按钮本身，什么时候露出来由调用方定
+pub(in crate::workspace) fn zoom_btn(
+    id: impl Into<gpui_kit::ElementId>,
     tip: &'static str,
     pal: Palette,
     cx: &gpui_kit::App,
@@ -148,8 +158,6 @@ pub(in crate::workspace) fn hover_zoom_btn(
         .text_color(pal.text_muted)
         .shadow(crate::ui::theme::card_shadow(cx))
         .cursor_pointer()
-        .opacity(0.0)
-        .group_hover(group, |s| s.opacity(1.0))
         .hover(move |s| s.bg(pal.card_surface).text_color(pal.text))
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
         .child(Icon::default().path("icons/maximize-2.svg").size(px(13.)))

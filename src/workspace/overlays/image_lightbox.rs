@@ -4,6 +4,7 @@
 //! Ctrl+滚轮 / 鼠标滚轮 / 触控板捏合以指针为中心缩放，触控板双指滑动或按住拖动平移，双击在适应窗口与 100% 间切换，
 //! 点击图片外的空白处关闭。高清原图后台加载，弹窗关闭即释放。
 //! 矢量图（SVG、Mermaid、白板）放大停稳后，把看得见的那一块按屏幕像素重画一遍盖在上面，多大都清楚。
+//! 表格和轮播图里不是图片的页也在这个浮层里看，内容见 `page_viewer`；轮播图放大后可以接着翻页。
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -20,12 +21,15 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 
-use crate::media::image_cache;
+use crate::markdown::carousel::SolePicture;
+use crate::media::{image_cache, mermaid_engine};
 use crate::media::vector_view::VectorView;
 use crate::Shell;
 use crate::ui::i18n::Locale;
 use crate::ui::{motion, theme};
 use crate::workspace::MarkdownWorkspace;
+
+use super::page_viewer::{Deck, PageViewer};
 
 const LIGHTBOX_MIN_ZOOM: f32 = 0.1;
 const LIGHTBOX_MAX_ZOOM: f32 = 8.0;
@@ -45,9 +49,9 @@ fn lb_color(hex_rgba: u32) -> Hsla {
 
 /// 看图画布配色：跟随应用主题，画布与标题栏渐隐底沿用编辑器纸面底色，查看器像是编辑区本身展开
 #[derive(Clone, Copy)]
-struct LbColors {
-    canvas: Hsla,
-    fg: Hsla,
+pub(super) struct LbColors {
+    pub(super) canvas: Hsla,
+    pub(super) fg: Hsla,
     fg_muted: Hsla,
     fg_dim: Hsla,
     hover: Hsla,
@@ -62,7 +66,7 @@ struct LbColors {
 }
 
 impl LbColors {
-    fn for_theme(dark: bool, paper: Hsla) -> Self {
+    pub(super) fn for_theme(dark: bool, paper: Hsla) -> Self {
         if dark {
             Self {
                 canvas: paper,
@@ -98,7 +102,7 @@ impl LbColors {
 }
 
 /// 画布上的图标按钮
-fn lb_icon_btn(
+pub(super) fn lb_icon_btn(
     id: &'static str,
     icon: &'static str,
     tip: &'static str,
@@ -118,6 +122,114 @@ fn lb_icon_btn(
         .active(move |s| s.bg(c.active))
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
         .child(Icon::default().path(icon).size(px(16.)))
+}
+
+/// 顶部标题栏：浮在画布上沿，底色自上而下渐隐
+pub(super) fn lb_header(c: LbColors, radius: f32) -> gpui_kit::Stateful<gpui_kit::Div> {
+    h_flex()
+        .id("img-lb-header")
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(56.))
+        .px(px(14.))
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        // 点在标题栏上不算点空白（不关闭、不拖动）
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .rounded_t(px(radius))
+        .bg(gpui_kit::linear_gradient(
+            180.,
+            gpui_kit::linear_color_stop(c.header_fade, 0.),
+            gpui_kit::linear_color_stop(c.header_fade.opacity(0.), 1.),
+        ))
+}
+
+pub(super) fn lb_title(title: impl Into<gpui_kit::SharedString>, c: LbColors) -> gpui_kit::Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(px(13.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(c.fg)
+        .child(title.into())
+}
+
+/// 标题栏右边的「全屏」按钮，点击由调用方接
+pub(super) fn lb_fullscreen_btn(fullscreen: bool, locale: Locale, c: LbColors) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let (icon, tip) = if fullscreen {
+        ("icons/minimize-2.svg", locale.text("image_exit_fullscreen"))
+    } else {
+        ("icons/maximize-2.svg", locale.text("image_fullscreen"))
+    };
+    lb_icon_btn("img-lb-fullscreen", icon, tip, c)
+}
+
+/// 底部居中的一条控件；点在上面不触发拖动和关闭
+pub(super) fn lb_bar(c: LbColors, controls: impl IntoElement) -> gpui_kit::Div {
+    h_flex().absolute().bottom(px(18.)).left_0().right_0().justify_center().child(
+        h_flex()
+            .id("img-lb-zoom-bar")
+            .items_center()
+            .gap(px(2.))
+            .p(px(4.))
+            .rounded(px(12.))
+            .bg(c.bar_bg)
+            .border_1()
+            .border_color(c.bar_border)
+            .shadow(vec![gpui_kit::BoxShadow {
+                color: c.bar_shadow,
+                offset: point(px(0.), px(8.)),
+                blur_radius: px(24.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(controls),
+    )
+}
+
+fn lb_divider(c: LbColors) -> gpui_kit::Div {
+    div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(c.divider)
+}
+
+/// 轮播图放大后的「上一张 · 2 / 5 · 下一张」
+pub(super) fn lb_deck_nav(
+    (current, total): (usize, usize),
+    workspace: WeakEntity<MarkdownWorkspace>,
+    locale: Locale,
+    c: LbColors,
+) -> gpui_kit::Div {
+    let step = |id, icon, tip, forward: bool, on: bool| {
+        let workspace = workspace.clone();
+        lb_icon_btn(id, icon, tip, c).when(!on, |d| d.opacity(0.35).cursor_default()).when(on, |d| {
+            d.on_click(move |_, window, cx| request_step(&workspace, forward, window, cx))
+        })
+    };
+    h_flex()
+        .items_center()
+        .gap(px(2.))
+        .child(step("img-lb-prev", "icons/chevron-left.svg", locale.text("carousel_prev"), false, current > 0))
+        .child(
+            div()
+                .min_w(px(48.))
+                .text_center()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c.fg)
+                .child(format!("{} / {total}", current + 1)),
+        )
+        .child(step("img-lb-next", "icons/chevron-right.svg", locale.text("carousel_next"), true, current + 1 < total))
+}
+
+/// 翻页会换掉正在处理事件的视图，等这次事件走完再翻
+pub(super) fn request_step(workspace: &WeakEntity<MarkdownWorkspace>, forward: bool, window: &mut Window, cx: &mut gpui_kit::App) {
+    let workspace = workspace.clone();
+    window.defer(cx, move |window, cx| {
+        let _ = workspace.update(cx, |ws, cx| ws.step_viewer(forward, window, cx));
+    });
 }
 
 /// 图片里有没有（明显）透明的像素；BGRA，每像素第 4 字节是 alpha
@@ -239,7 +351,7 @@ struct DragState {
     moved: bool,
 }
 
-struct ImageLightboxView {
+pub(super) struct ImageLightboxView {
     workspace: WeakEntity<MarkdownWorkspace>,
     base_dir: Option<PathBuf>,
     url: String,
@@ -279,6 +391,10 @@ struct ImageLightboxView {
     /// 当前显示的图是否带透明像素（按图片指针缓存）：透明图（如 SVG）不画阴影，否则阴影会透出来成一片灰底
     transparency: Option<(usize, bool)>,
     load_gen: u64,
+    /// 这张图是轮播图的一页：`(第几页, 共几页)`
+    deck: Option<(usize, usize)>,
+    /// 翻页进来的：`(第几次翻, 方向)`，按它滑入
+    enter: Option<(u64, motion::ViewDirection)>,
 }
 
 impl Drop for ImageLightboxView {
@@ -737,25 +853,7 @@ impl Render for ImageLightboxView {
             .map(|i| format!("{} × {}", i.logical_width.round() as u32, i.logical_height.round() as u32));
 
         // ── 顶部：标题 + 尺寸 + 操作（浮在画布上沿，自上而下渐隐的暗色底保证在亮色图片上也看得清）
-        let header = h_flex()
-            .id("img-lb-header")
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .h(px(56.))
-            .px(px(14.))
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            // 点在标题栏上不算点空白（不关闭、不拖动）
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .rounded_t(px(self.corner_radius))
-            .bg(gpui_kit::linear_gradient(
-                180.,
-                gpui_kit::linear_color_stop(c.header_fade, 0.),
-                gpui_kit::linear_color_stop(c.header_fade.opacity(0.), 1.),
-            ))
+        let header = lb_header(c, self.corner_radius)
             .child(
                 h_flex()
                     .min_w_0()
@@ -763,15 +861,7 @@ impl Render for ImageLightboxView {
                     .items_center()
                     .gap(px(10.))
                     .pl(px(4.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c.fg)
-                            .child(display_title),
-                    )
+                    .child(lb_title(display_title, c))
                     .when_some(dims, |d, dims| {
                         d.child(
                             div()
@@ -805,16 +895,9 @@ impl Render for ImageLightboxView {
                             ),
                         )
                     })
-                    .child({
-                        let (icon, tip) = if self.fullscreen {
-                            ("icons/minimize-2.svg", locale.text("image_exit_fullscreen"))
-                        } else {
-                            ("icons/maximize-2.svg", locale.text("image_fullscreen"))
-                        };
-                        lb_icon_btn("img-lb-fullscreen", icon, tip, c).on_click(
-                            cx.listener(|this, _, window, cx| this.request_fullscreen_toggle(window, cx)),
-                        )
-                    })
+                    .child(lb_fullscreen_btn(self.fullscreen, locale, c).on_click(
+                        cx.listener(|this, _, window, cx| this.request_fullscreen_toggle(window, cx)),
+                    ))
                     .child(
                         lb_icon_btn("img-lb-close", "icons/x.svg", locale.text("tab_close"), c)
                             .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
@@ -998,35 +1081,18 @@ impl Render for ImageLightboxView {
                 this.toggle_animation(cx);
             }))
         });
-        let zoom_bar = h_flex()
-            .absolute()
-            .bottom(px(18.))
-            .left_0()
-            .right_0()
-            .justify_center()
-            .child(
-                h_flex()
-                    .id("img-lb-zoom-bar")
-                    .items_center()
-                    .gap(px(2.))
-                    .p(px(4.))
-                    .rounded(px(12.))
-                    .bg(c.bar_bg)
-                    .border_1()
-                    .border_color(c.bar_border)
-                    .shadow(vec![gpui_kit::BoxShadow {
-                        color: c.bar_shadow,
-                        offset: point(px(0.), px(8.)),
-                        blur_radius: px(24.),
-                        spread_radius: px(0.),
-                    inset: false,
-                    }])
-                    // 点在缩放条上不触发拖动 / 关闭
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when_some(play_btn, |bar, play| {
-                        bar.child(play).child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(c.divider))
-                    })
-                    .child(
+        let has_image = current_img.is_some();
+        let nav = self.deck.map(|deck| lb_deck_nav(deck, self.workspace.clone(), locale, c));
+        let bar = (has_image || nav.is_some()).then(|| {
+            let split = has_image && nav.is_some();
+            let controls = h_flex()
+                .items_center()
+                .gap(px(2.))
+                .children(nav)
+                .when(split, |bar| bar.child(lb_divider(c)))
+                .when_some(play_btn, |bar, play| bar.child(play).child(lb_divider(c)))
+                .when(has_image, |bar| {
+                    bar.child(
                         lb_icon_btn("img-lb-zoom-out", "icons/zoom-out.svg", locale.text("image_zoom_out"), c)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.zoom_by(1.0 / LIGHTBOX_ZOOM_STEP, None, false, window, cx)
@@ -1039,7 +1105,7 @@ impl Render for ImageLightboxView {
                                 this.zoom_by(LIGHTBOX_ZOOM_STEP, None, false, window, cx)
                             })),
                     )
-                    .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(c.divider))
+                    .child(lb_divider(c))
                     .child(lb_icon_btn("img-lb-fit-toggle", toggle_icon, toggle_tip, c).on_click(cx.listener(
                         move |this, _, window, cx| {
                             if is_fit && !at_actual {
@@ -1048,8 +1114,10 @@ impl Render for ImageLightboxView {
                                 this.reset_fit(window, cx);
                             }
                         },
-                    ))),
-            );
+                    )))
+                });
+            lb_bar(c, controls)
+        });
 
         // ── 画布：接住滚轮、捏合、拖动与点击空白关闭
         let stage_slot = self.stage.clone();
@@ -1261,6 +1329,10 @@ impl Render for ImageLightboxView {
                         this.zoom_by(1.0 / LIGHTBOX_ZOOM_STEP, None, false, window, cx);
                     }
                     "space" if !ctrl && this.toggle_animation(cx) => cx.stop_propagation(),
+                    "left" | "right" if this.deck.is_some() => {
+                        cx.stop_propagation();
+                        request_step(&this.workspace, key == "right", window, cx);
+                    }
                     "0" => {
                         cx.stop_propagation();
                         this.reset_fit(window, cx);
@@ -1277,15 +1349,45 @@ impl Render for ImageLightboxView {
                 }
             }))
             .child(stage_events)
-            .child(content)
+            .child(match self.enter {
+                Some((turn, dir)) => {
+                    motion::animate_view_dir(div().absolute().inset_0().child(content), ("img-lb-page", turn), dir).into_any_element()
+                }
+                None => content,
+            })
             .child(header)
-            .when(current_img.is_some(), |d| d.child(zoom_bar))
+            .children(bar)
     }
 }
 
-/// 覆盖编辑区的图片查看浮层及其动画状态
+/// 浮层里正在看的东西
+pub(super) enum ViewerBody {
+    Image(gpui_kit::Entity<ImageLightboxView>),
+    /// 表格，或轮播图里不是单张图片的一页
+    Page(PageViewer),
+}
+
+impl ViewerBody {
+    fn focus_handle(&self, cx: &gpui_kit::App) -> FocusHandle {
+        match self {
+            Self::Image(view) => view.read(cx).focus_handle.clone(),
+            Self::Page(page) => page.focus.clone(),
+        }
+    }
+
+    /// 先放掉原图（纹理排进释放队列并刷新一帧），实体随后销毁
+    fn release(&self, cx: &mut gpui_kit::App) {
+        if let Self::Image(view) = self {
+            view.update(cx, |view, _| view.release_full_image());
+        }
+    }
+}
+
+/// 覆盖编辑区的放大查看浮层及其动画状态
 pub(in crate::workspace) struct ImageViewer {
-    view: gpui_kit::Entity<ImageLightboxView>,
+    body: ViewerBody,
+    /// 从轮播图打开的：各页，以及现在看到第几页
+    deck: Option<Deck>,
     /// 0 = 编辑卡片的位置（打开前 / 收起后），1 = 铺满编辑区（盖住侧栏）
     open: motion::Spring,
     /// 0 = 编辑区，1 = 全屏
@@ -1303,6 +1405,18 @@ impl ImageViewer {
     /// 查看器是否已完全盖住编辑区（可跳过背后正文树渲染，把帧预算全部留给看图缩放与全屏动画）
     pub(in crate::workspace) fn fully_open(&self) -> bool {
         !self.closing && self.open.value() >= 0.995 && !self.open.is_moving()
+    }
+
+    pub(super) fn page(&self) -> Option<&PageViewer> {
+        match &self.body {
+            ViewerBody::Page(page) => Some(page),
+            ViewerBody::Image(_) => None,
+        }
+    }
+
+    /// 是不是全屏，或者正要进全屏
+    fn is_fullscreen(&self) -> bool {
+        self.full_pending.map_or(self.full.target() > 0.5, |(entering, _)| entering)
     }
 }
 
@@ -1338,7 +1452,7 @@ impl MarkdownWorkspace {
         }
         let view = self.new_lightbox_view(trimmed, alt, cx);
         view.update(cx, |this, cx| this.start_full_load(window, cx));
-        self.show_lightbox_view(view, window, cx);
+        self.show_viewer(ViewerBody::Image(view), None, window, cx);
     }
 
     /// 打开图片查看器看一张现场画出来的矢量图（如白板）：先显示加载中，`render` 在后台出图后交给查看器，
@@ -1354,21 +1468,44 @@ impl MarkdownWorkspace {
     {
         let view = self.new_lightbox_view(String::new(), title, cx);
         view.update(cx, |this, cx| this.start_rendered_load(render, window, cx));
-        self.show_lightbox_view(view, window, cx);
+        self.show_viewer(ViewerBody::Image(view), None, window, cx);
+    }
+
+    /// 轮播图里只有一张图片（或一张 Mermaid 图）的一页
+    pub(super) fn deck_image_body(
+        &self,
+        picture: SolePicture<'_>,
+        deck: (usize, usize),
+        enter: Option<(u64, motion::ViewDirection)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ViewerBody {
+        let (alt, url) = match picture {
+            SolePicture::Image { alt, url } => (alt, url),
+            SolePicture::Mermaid(_) => ("Mermaid", ""),
+        };
+        let view = self.new_lightbox_view(url.to_string(), alt.to_string(), cx);
+        let dark = theme::is_dark(cx);
+        view.update(cx, |this, cx| {
+            this.deck = (deck.1 > 1).then_some(deck);
+            this.enter = enter;
+            match picture {
+                SolePicture::Image { .. } => this.start_full_load(window, cx),
+                SolePicture::Mermaid(code) => {
+                    let code = code.to_string();
+                    this.start_rendered_load(move || mermaid_engine::mermaid_for_viewer(&code, dark), window, cx);
+                }
+            }
+        });
+        ViewerBody::Image(view)
     }
 
     fn new_lightbox_view(
-        &mut self,
+        &self,
         url: String,
         alt: String,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Entity<ImageLightboxView> {
-        self.close_transient_overlays();
-        // 上一个还在收起动画里的直接换掉
-        if let Some(old) = self.image_viewer.take() {
-            old.view.update(cx, |v, _| v.release_full_image());
-        }
-
         let base_dir = self.asset_base_dir();
         let weak_ws = cx.entity().downgrade();
         cx.new(|cx| ImageLightboxView {
@@ -1398,17 +1535,18 @@ impl MarkdownWorkspace {
             corner_radius: theme::PANEL_RADIUS,
             transparency: None,
             load_gen: 0,
+            deck: None,
+            enter: None,
         })
     }
 
-    fn show_lightbox_view(
-        &mut self,
-        view: gpui_kit::Entity<ImageLightboxView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let fh = view.read(cx).focus_handle.clone();
-        window.focus(&fh, cx);
+    pub(super) fn show_viewer(&mut self, body: ViewerBody, deck: Option<Deck>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_transient_overlays();
+        // 上一个还在收起动画里的直接换掉
+        if let Some(old) = self.image_viewer.take() {
+            old.body.release(cx);
+        }
+        window.focus(&body.focus_handle(cx), cx);
 
         // 弹簧展开：从编辑卡片弹到编辑区，到位前轻轻冲过头再落回
         let mut open = motion::Spring::new(0.0, motion::SPRING_ENTER);
@@ -1418,7 +1556,8 @@ impl MarkdownWorkspace {
             open.animate_to(1.0);
         }
         self.image_viewer = Some(ImageViewer {
-            view,
+            body,
+            deck,
             open,
             full: motion::Spring::new(0.0, motion::SPRING_FULLSCREEN),
             full_pending: None,
@@ -1426,6 +1565,28 @@ impl MarkdownWorkspace {
             tab: self.active_tab,
             entered_os_fullscreen: false,
         });
+        cx.notify();
+    }
+
+    /// 轮播图放大后翻一页。正文里的卡片跟着翻，关掉后停在同一页
+    pub(super) fn step_viewer(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(v) = self.image_viewer.as_mut().filter(|v| !v.closing) else { return };
+        let fullscreen = v.is_fullscreen();
+        let Some(deck) = v.deck.as_mut() else { return };
+        if !deck.step(forward) {
+            return;
+        }
+        let deck = deck.clone();
+        self.turn_carousel(deck.block_id, deck.current, cx);
+        let dir = if forward { motion::ViewDirection::Left } else { motion::ViewDirection::Right };
+        let body = self.deck_body(&deck, Some((deck.turns, dir)), window, cx);
+        if let ViewerBody::Image(view) = &body {
+            view.update(cx, |view, _| view.fullscreen = fullscreen);
+        }
+        window.focus(&body.focus_handle(cx), cx);
+        if let Some(v) = self.image_viewer.as_mut() {
+            std::mem::replace(&mut v.body, body).release(cx);
+        }
         cx.notify();
     }
 
@@ -1494,10 +1655,12 @@ impl MarkdownWorkspace {
                 v.full.animate_to_with(0.0, motion::SPRING_FULLSCREEN);
             }
         }
-        v.view.update(cx, |view, cx| {
-            view.fullscreen = entering;
-            cx.notify();
-        });
+        if let ViewerBody::Image(view) = &v.body {
+            view.update(cx, |view, cx| {
+                view.fullscreen = entering;
+                cx.notify();
+            });
+        }
         cx.notify();
     }
 
@@ -1523,8 +1686,7 @@ impl MarkdownWorkspace {
         }
         if left_doc || (v.closing && !v.open.is_moving()) {
             if let Some(v) = self.image_viewer.take() {
-                // 先放掉原图（纹理排进释放队列并刷新一帧），实体随后销毁
-                v.view.update(cx, |view, _| view.release_full_image());
+                v.body.release(cx);
                 self.image_viewer_flush_frames = 8;
                 window.request_animation_frame();
                 self.schedule_memory_reclaim(
@@ -1571,10 +1733,22 @@ impl MarkdownWorkspace {
         );
         let rect = lerp_bounds(lerp_bounds(start, area, t), screen, f);
         let radius = base_radius * (1.0 - f);
-        v.view.update(cx, |view, _| {
-            view.corner_radius = radius;
-            view.stage_size_override = Some(rect.size);
-        });
+        let v = self.image_viewer.as_ref()?;
+        let content = match &v.body {
+            ViewerBody::Image(view) => {
+                view.update(cx, |view, _| {
+                    view.corner_radius = radius;
+                    view.stage_size_override = Some(rect.size);
+                });
+                view.clone().into_any_element()
+            }
+            ViewerBody::Page(page) => {
+                // 内容按最后停下来的大小排，展开、收起和进出全屏时不用每帧重排
+                let fullscreen = v.is_fullscreen();
+                let settled = if fullscreen { screen.size } else { area.size };
+                self.render_page_viewer(page, v.deck.as_ref(), rect.size, settled, fullscreen, radius, window, cx)
+            }
+        };
         Some(
             div()
                 .id("image-viewer-layer")
@@ -1587,7 +1761,7 @@ impl MarkdownWorkspace {
                 .overflow_hidden()
                 .opacity((t / 0.55).clamp(0.0, 1.0))
                 .occlude()
-                .child(v.view.clone())
+                .child(content)
                 .into_any_element(),
         )
     }

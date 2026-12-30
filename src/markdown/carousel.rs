@@ -49,11 +49,30 @@ pub fn pages(code: &str) -> Vec<&str> {
     page_ranges(code).into_iter().map(|r| code[r].trim_matches(['\n', '\r'])).collect()
 }
 
+/// 整页唯一的一张图
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SolePicture<'a> {
+    Image { alt: &'a str, url: &'a str },
+    /// Mermaid 源码
+    Mermaid(&'a str),
+}
+
 /// 整页只有一张图片时，返回 `(图注, 地址)`
 pub fn sole_image(doc: &RichDoc) -> Option<(&str, &str)> {
+    match sole_picture(doc)? {
+        SolePicture::Image { alt, url } => Some((alt, url)),
+        SolePicture::Mermaid(_) => None,
+    }
+}
+
+/// 整页只有一张图片或一张 Mermaid 图时，返回它
+pub fn sole_picture(doc: &RichDoc) -> Option<SolePicture<'_>> {
     let mut filled = doc.blocks.iter().filter(|b| !matches!(b, RichBlock::Paragraph { content, .. } if content.is_empty()));
     match (filled.next(), filled.next()) {
-        (Some(RichBlock::Paragraph { content, .. }), None) => content.sole_image(),
+        (Some(RichBlock::Paragraph { content, .. }), None) => {
+            content.sole_image().map(|(alt, url)| SolePicture::Image { alt, url })
+        }
+        (Some(block @ RichBlock::CodeBlock { code, .. }), None) if block.is_mermaid() => Some(SolePicture::Mermaid(code)),
         _ => None,
     }
 }
@@ -167,6 +186,8 @@ mod tests {
         assert_eq!(sole_image(&doc("![x](a.png)\n\n说明")), None);
         assert_eq!(sole_image(&doc("文字")), None);
         assert_eq!(sole_image(&doc("")), None);
+        assert_eq!(sole_picture(&doc("```mermaid\nflowchart LR\nA-->B\n```")), Some(SolePicture::Mermaid("flowchart LR\nA-->B")));
+        assert_eq!(sole_picture(&doc("```rust\nfn a() {}\n```")), None);
     }
 
     #[test]

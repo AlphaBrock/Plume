@@ -23,13 +23,13 @@ use crate::media::image_cache::{self, ImageLookup};
 use crate::media::mermaid_engine::{self, MathStatus};
 use crate::ui::i18n::Locale;
 use crate::ui::motion::{self, ViewDirection};
-use crate::ui::theme::Palette;
+use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::editor_view::static_block::{StaticMetrics, raw_code, static_indent};
 use crate::workspace::types::flow_margins;
 
 use super::diagram::{card_copy_btn, card_edit_btn, math_figure};
-use super::{diagram_card_shell, hover_zoom_btn};
+use super::{diagram_card_shell, diagram_icon_btn, hover_zoom_btn};
 
 /// 图片最高占卡片宽度的这么多：常见的横图正好铺满宽度，竖图缩小显示，不把其他页撑出大片空白
 const IMAGE_MAX_RATIO: f32 = 0.625;
@@ -42,9 +42,18 @@ const MAX_DOTS: usize = 15;
 /// 翻页动画播完之后不再包动画层
 const TURN_WINDOW: Duration = Duration::from_millis(900);
 
-struct Page {
-    doc: RichDoc,
+/// 轮播图的一页，解析好的内容
+pub(in crate::workspace) struct Page {
+    pub(in crate::workspace) doc: RichDoc,
     numbering: std::collections::HashMap<usize, u32>,
+}
+
+impl Page {
+    pub(in crate::workspace) fn parse(src: &str) -> Self {
+        let doc = RichDoc::from_markdown(src, None);
+        let numbering = doc.display_numbers();
+        Self { doc, numbering }
+    }
 }
 
 /// 一个轮播图解析好的各页，以及现在看到第几页
@@ -64,11 +73,7 @@ impl Carousel {
     fn parse(code: &str, code_hash: u64) -> Self {
         let pages = carousel::pages(code)
             .into_iter()
-            .map(|src| {
-                let doc = RichDoc::from_markdown(src, None);
-                let numbering = doc.display_numbers();
-                Page { doc, numbering }
-            })
+            .map(Page::parse)
             .collect();
         Self { code_hash, pages: Rc::new(pages), current: 0, forward: true, turns: 0, turned_at: None, tallest: Rc::default() }
     }
@@ -100,6 +105,10 @@ fn hash_code(code: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     code.hash(&mut h);
     h.finish()
+}
+
+fn is_empty(doc: &RichDoc) -> bool {
+    doc.blocks.iter().all(|b| matches!(b, RichBlock::Paragraph { content, .. } if content.is_empty()))
 }
 
 /// 显示哪几个导航点
@@ -151,11 +160,29 @@ impl MarkdownWorkspace {
         stepped
     }
 
-    /// 轮播图现在这一页如果只有一张图片，返回 `(图注, 地址)`
-    pub(in crate::workspace) fn carousel_image(&self, block_id: u64) -> Option<(String, String)> {
+    /// 轮播图的各页，以及现在看到第几页；全是空页时没有
+    pub(in crate::workspace) fn carousel_pages(&self, block_id: u64) -> Option<(Rc<Vec<Page>>, usize)> {
         let carousels = self.carousels.borrow();
         let c = carousels.get(&block_id)?;
-        carousel::sole_image(&c.pages[c.current].doc).map(|(alt, url)| (alt.to_string(), url.to_string()))
+        c.pages.iter().any(|p| !is_empty(&p.doc)).then(|| (c.pages.clone(), c.current))
+    }
+
+    /// 放大查看时的一页（不是单张图片的那种）
+    pub(in crate::workspace) fn render_enlarged_slide(
+        &self,
+        page: &Page,
+        block_id: u64,
+        index: usize,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (body_weight, base_dir) = (self.doc_font_weight(), self.asset_base_dir());
+        let metrics = self.static_metrics(&body_weight, base_dir.as_deref());
+        let rcx = self.document_render_context(metrics.font_size, true, cx);
+        mermaid_engine::drain_svg_raster_queue(cx);
+        let env = PageCtx { metrics: &metrics, rcx: &rcx, width, pal: theme::palette(cx), dark: theme::is_dark(cx), locale: Self::locale(cx) };
+        self.render_carousel_page(page, block_id, index, &env, window, cx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -241,6 +268,12 @@ impl MarkdownWorkspace {
             h_flex()
                 .items_center()
                 .gap(px(2.))
+                .when(pages.iter().any(|p| !is_empty(&p.doc)), |d| {
+                    d.child(
+                        diagram_icon_btn(("carousel-enlarge", block_id), "icons/maximize-2.svg", true, locale.text("image_zoom"), pal)
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_carousel_viewer(block_id, window, cx))),
+                    )
+                })
                 .child(card_copy_btn(block_id, code.to_string(), pal, locale, cx))
                 .child(div().w(px(1.)).h(px(13.)).mx(px(4.)).bg(pal.subtle_border))
                 .child(card_edit_btn(block_id, is_editing, pal, locale, cx))
@@ -351,8 +384,7 @@ impl MarkdownWorkspace {
         if let Some((alt, url)) = carousel::sole_image(doc) {
             return self.carousel_image_page(alt, url, (block_id, index), env, cx);
         }
-        let empty = doc.blocks.iter().all(|b| matches!(b, RichBlock::Paragraph { content, .. } if content.is_empty()));
-        if empty {
+        if is_empty(doc) {
             return div()
                 .w_full()
                 .py(px(28.))
@@ -468,7 +500,6 @@ impl MarkdownWorkspace {
                 let (w, h) = image_cache::pixel_exact_size(&image, w).unwrap_or((w, h));
                 let radius = image_cache::corner_radius(w, h);
                 let group: SharedString = format!("carousel-img-{seed}").into();
-                let (zoom_url, zoom_alt) = (url.to_string(), alt.to_string());
                 div()
                     .relative()
                     .flex_none()
@@ -486,7 +517,7 @@ impl MarkdownWorkspace {
                                 .right(px(6.))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_image_lightbox(zoom_url.clone(), zoom_alt.clone(), window, cx);
+                                    this.open_carousel_viewer(block_id, window, cx);
                                 })),
                         )
                     })

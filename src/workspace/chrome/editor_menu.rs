@@ -767,19 +767,11 @@ impl MarkdownWorkspace {
     }
 
     fn carousel_entries(&self, locale: Locale, id: u64, code: &str) -> Vec<MenuEntry> {
-        let image = self.carousel_image(id);
         let editing = self.editing_mermaid_id == Some(id);
         vec![
-            MenuEntry::item(locale.text("image_zoom"), {
-                let image = image.clone();
-                move |this, window, cx| {
-                    if let Some((alt, url)) = image.clone() {
-                        this.open_image_lightbox(url, alt, window, cx);
-                    }
-                }
-            })
+            MenuEntry::item(locale.text("image_zoom"), move |this, window, cx| this.open_carousel_viewer(id, window, cx))
             .icon("icons/maximize-2.svg", None)
-            .disabled(image.is_none()),
+            .disabled(self.carousel_pages(id).is_none()),
             edit_source_entry(locale, editing, move |this, window, cx| this.toggle_mermaid_edit(id, window, cx)),
             MenuEntry::separator(),
             copy_text_entry(locale.text("ctx_copy_source"), code.to_string()),
@@ -902,6 +894,7 @@ impl MarkdownWorkspace {
         col.extend(sort_entries(locale, &spot));
         col.extend([sep(), select_line_entry(locale, &spot, true)]);
         let table = vec![
+            zoom_table_entry(locale, id),
             select_table_entry(locale, id),
             MenuEntry::item(locale.text("table_copy_all"), move |this, window, cx| {
                 if let Some(block) = this.block_index_of(id).and_then(|i| this.doc.blocks.get(i)) {
@@ -972,6 +965,7 @@ impl MarkdownWorkspace {
             _ => {
                 let id = spot.block_id;
                 let table = vec![
+                    zoom_table_entry(locale, id),
                     select_table_entry(locale, id),
                     locate_entry(locale, source),
                     sep(),
@@ -999,6 +993,7 @@ impl MarkdownWorkspace {
             remove_line_entry(locale, &spot, false),
             remove_line_entry(locale, &spot, true),
             sep(),
+            zoom_table_entry(locale, spot.block_id),
             select_table_entry(locale, spot.block_id),
             delete_block_entry(locale.text("table_delete_all"), spot.block_id),
         ]);
@@ -1247,6 +1242,11 @@ fn sort_entries(locale: Locale, spot: &TableSpot) -> [MenuEntry; 2] {
             .icon(icon, None)
             .disabled(!spot.can_sort())
     })
+}
+
+fn zoom_table_entry(locale: Locale, block_id: u64) -> MenuEntry {
+    MenuEntry::item(locale.text("image_zoom"), move |this, window, cx| this.open_table_viewer(block_id, window, cx))
+        .icon("icons/maximize-2.svg", None)
 }
 
 fn select_table_entry(locale: Locale, block_id: u64) -> MenuEntry {
