@@ -128,6 +128,13 @@ fn has_text(group: &usvg::Group) -> bool {
     })
 }
 
+/// 一个 `<text>` 里的各行文字；旋转、混排等不能按「一行一个样式」画的返回 `None`。
+pub fn svg_text_labels(text: &usvg::Text) -> Option<Vec<DiagramLabel>> {
+    let mut labels = Vec::new();
+    text_labels(text, &mut labels)?;
+    Some(labels)
+}
+
 fn text_labels(text: &usvg::Text, out: &mut Vec<DiagramLabel>) -> Option<()> {
     let ts = text.abs_transform();
     // 只接受平移 + 等比缩放

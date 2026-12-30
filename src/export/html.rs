@@ -285,16 +285,9 @@ fn highlight_code_blocks(html: &str, dark: bool) -> String {
         let raw_lang = unescape_html(class_tail.split_whitespace().next().unwrap_or(""));
         let raw_code = unescape_html(&rest[body_start..body_end]);
         let highlighted = highlight::highlight_html(&raw_lang, &raw_code, dark);
-        let display_lang = lang::lookup(&raw_lang)
-            .map(|spec| spec.label.to_string())
-            .unwrap_or_else(|| raw_lang.clone());
-        let is_plain = display_lang.is_empty()
-            || display_lang.eq_ignore_ascii_case("plain text")
-            || raw_lang.eq_ignore_ascii_case("text")
-            || raw_lang.eq_ignore_ascii_case("plaintext");
 
         out.push_str("<pre>");
-        if !is_plain {
+        if let Some(display_lang) = code_label(&raw_lang) {
             let _ = write!(out, "<div class=\"code-lang\">{}</div>", escape_html(&display_lang));
         }
         let _ = write!(
@@ -721,12 +714,8 @@ fn extract_html_id_attr(open_tag: &str) -> Option<String> {
     None
 }
 
-fn render_body_and_headings(
-    markdown: &str,
-    dark: bool,
-    scope: &ExportScope,
-    for_pdf: bool,
-) -> (String, Vec<ExportHeading>) {
+/// 编辑区认的写法全部换成 HTML 后的正文，还没有清理，不能直接写进文件；`tagfilter` 把 `<iframe>` 一类的标签转成文字。
+pub(super) fn render_raw_html(markdown: &str, tagfilter: bool) -> RawHtml {
     // 统一 CRLF -> LF，确保 Windows 文档的文本节点切片与 mdast 偏移精确对齐
     let normalized_md;
     let md = if markdown.contains('\r') {
@@ -746,14 +735,29 @@ fn render_body_and_headings(
         parse,
         compile: markdown::CompileOptions {
             allow_dangerous_html: true,
-            gfm_tagfilter: true,
+            gfm_tagfilter: tagfilter,
             // 图片地址全放行，由下面的清理和内嵌两步把关；默认会把 `C:/…`、`file:`、`data:` 清空
             allow_any_img_src: true,
             ..markdown::CompileOptions::gfm()
         },
     };
-    let mut body = markdown::to_html_with_options(&source, &options)
+    let body = markdown::to_html_with_options(&source, &options)
         .unwrap_or_else(|_| format!("<pre>{}</pre>", escape_html(md)));
+    RawHtml { body, md_headings }
+}
+
+pub(super) struct RawHtml {
+    pub(super) body: String,
+    md_headings: Vec<MdHeading>,
+}
+
+fn render_body_and_headings(
+    markdown: &str,
+    dark: bool,
+    scope: &ExportScope,
+    for_pdf: bool,
+) -> (String, Vec<ExportHeading>) {
+    let RawHtml { mut body, md_headings } = render_raw_html(markdown, true);
     // 清除原生 HTML 中的事件处理器（on*）、危险协议（javascript:/vbscript:/data:text/html）与高危嵌入标签，防御导出 HTML 存储型 XSS
     body = sanitize_exported_html(&body, for_pdf);
 
@@ -1242,6 +1246,16 @@ fn unique_svg_ids(svg: &str, n: usize) -> String {
         pos += ch.len_utf8();
     }
     out
+}
+
+/// 代码块上显示的语言名；纯文本不显示
+pub(super) fn code_label(raw_lang: &str) -> Option<String> {
+    let label = lang::lookup(raw_lang).map_or(raw_lang, |spec| spec.label);
+    let is_plain = label.is_empty()
+        || label.eq_ignore_ascii_case("plain text")
+        || raw_lang.eq_ignore_ascii_case("text")
+        || raw_lang.eq_ignore_ascii_case("plaintext");
+    (!is_plain).then(|| label.to_string())
 }
 
 const PAGE_CSS: &str = include_str!("page.css");

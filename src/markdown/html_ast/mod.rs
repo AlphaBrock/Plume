@@ -10,7 +10,7 @@ mod tag_balance;
 
 use std::collections::HashMap;
 
-pub use color::rgba_to_hex6;
+pub use color::{parse_html_color, rgba_to_hex6};
 use dom::parse_open_tag;
 pub(crate) use dom::{DomElement, DomNode, parse_dom};
 pub use images::image_srcs;

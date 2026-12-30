@@ -47,7 +47,7 @@ mod math;
 mod mermaid;
 mod worker;
 
-pub use labels::{DiagramLabel, LabelAnchor};
+pub use labels::{DiagramLabel, LabelAnchor, svg_text_labels};
 
 pub use math::{math_cache_key, math_mathml_for_export, math_svg_for_export, render_math};
 pub use mermaid::{

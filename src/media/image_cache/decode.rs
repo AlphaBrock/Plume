@@ -516,7 +516,7 @@ pub(super) fn decode_data_uri_max(uri: &str, max_width: u32) -> Result<CachedIma
 }
 
 /// 取出 data: URI 里的图片字节与 MIME 类型
-pub(super) fn data_uri_bytes(uri: &str) -> Result<(Vec<u8>, String), String> {
+pub fn data_uri_bytes(uri: &str) -> Result<(Vec<u8>, String), String> {
     let rest = uri.strip_prefix("data:").ok_or("not a data URI")?;
     let (meta, payload) = rest.split_once(',').ok_or("malformed data URI")?;
     let is_base64 = meta

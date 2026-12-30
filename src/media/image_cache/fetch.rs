@@ -343,11 +343,14 @@ pub fn read_source_bytes(raw_uri: &str, base_dir: Option<&Path>) -> Result<Vec<u
     }
 }
 
+/// 已经下载过的远程图片；没下载过就返回 `None`，不联网
+pub fn cached_remote_bytes(url: &str) -> Option<Vec<u8>> {
+    std::fs::read(disk_cache_path(url)?).ok()
+}
+
 /// 远程图片字节：先读磁盘缓存，没有再下载并写盘
 fn read_remote_bytes(url: &str) -> Result<Vec<u8>, String> {
-    if let Some(disk_path) = disk_cache_path(url)
-        && let Ok(bytes) = std::fs::read(&disk_path)
-    {
+    if let Some(bytes) = cached_remote_bytes(url) {
         return Ok(bytes);
     }
     #[cfg(windows)]
