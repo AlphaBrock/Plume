@@ -704,7 +704,7 @@ impl MarkdownWorkspace {
                         .child(nav_row(
                             "settings-nav-shortcuts",
                             "icons/keyboard.svg",
-                            locale.text("menu_shortcuts"),
+                            locale.text("settings_nav_shortcuts"),
                             SettingsPage::Shortcuts,
                             cx,
                         ))

@@ -6,14 +6,20 @@ All notable changes to Plume are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Line Height and Font Weight**: Adjust the line height (1.3–2.2) and font weight (300–700) of body text and source in Settings → Editor. Changes apply right away, and one click restores the default.
+
 ### Improved & Performance
 
 - **Find & Replace**: The `Ctrl+F` panel now supports match case and regular expressions, can replace one match at a time, and has shorter hints. Searching long documents is faster.
+- Shortened the category names in the settings sidebar: "Storage & System" is now "System", and "Keyboard Shortcuts" is now "Shortcuts".
 
 ### Fixed
 
 - Fixed regular expression search and replace in documents, code blocks and workspace search: patterns can match across lines, whole word works with alternatives like `cat|catalog`, and capture groups such as `$1_x` are filled in correctly.
 - Fixed replacing in the editor breaking bold text and links, and Replace All or updating links after a rename in source mode not being undoable.
+- Fixed the line being edited shifting up or down in the window after changing the body font size.
 
 ## [0.7.6] - 2026-12-29
 
@@ -329,7 +335,7 @@ All notable changes to Plume are documented in this file.
 - **Complex SVG Rasterization**: Added an offscreen WebView2 2x PNG rasterizer with disk caching (plus `resvg` `raster-images` support) for browser-dependent SVGs using `@font-face`, `<feDisplacementMap>`, `<feTurbulence>`, or `<foreignObject>`.
 - **Native PDF & HTML Document Outlines**: Added a pure-Rust ISO 32000-1 PDF `/Outlines` bookmark injector (`pdf_outline`) with nested H1–H6 hierarchy, UTF-16BE titles, `/PageMode /UseOutlines`, and zoom-preserving `/XYZ null <top> null` destinations; added a collapsible scroll-spying H1–H6 outline sidebar to standalone HTML exports.
 - **HTML Block Export for Word (`.docx`)**: Upgraded the OOXML `.docx` exporter to preserve HTML blocks—including headings, links, badges, multi-image rows, and `<details>`—with accurate sizing.
-- **Scheme A Hot-Update Engine**: Implemented in-app hot updates via GitHub Releases, WinHTTP streaming download with progress bar, pure-Rust SHA-256 verification, NTFS atomic binary swap, and full in-memory multi-tab session handoff with automatic rollback (see `docs/HOT_UPDATE_DESIGN.md`).
+- **Scheme A Hot-Update Engine**: Implemented in-app hot updates via GitHub Releases, WinHTTP streaming download with progress bar, pure-Rust SHA-256 verification, NTFS atomic binary swap, and full in-memory multi-tab session handoff with automatic rollback (see `docs/design/HOT_UPDATE_DESIGN.md`).
 - **58-Language Fence Picker with Authentic SVG Icons**: Typing ```` ``` ```` opens a searchable dropdown displaying authentic full-color SVG language icons with fuzzy alias matching.
 - **Block Menu Insert Above & Below**: Added both Insert Above and Insert Below actions across all block context menus.
 - **Settings & Multi-Version Changelog Dialog**: Switched General settings controls to dropdown selects, added a dedicated Shortcuts reference page listing all keybindings, streamlined About cards, and upgraded Release Notes to a bilingual master-detail multi-version timeline backed by `CHANGELOG.md` and `CHANGELOG.zh-CN.md`.

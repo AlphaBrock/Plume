@@ -4,6 +4,7 @@ mod block_chrome;
 mod block_controls;
 mod html_card;
 mod media_cards;
+mod review_rows;
 mod virtual_layout;
 pub(super) mod whiteboard_card;
 
@@ -13,7 +14,7 @@ use std::ops::Range;
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Pixels, StatefulInteractiveElement,
-    Styled, Window, deferred, div, point, px, rgba, transparent_black,
+    Styled, TextStyleRefinement, Window, deferred, div, point, px, rgba, transparent_black,
 };
 use gpui_kit::base::text::editor_host::{Caret, FlowPosition, RenderContext};
 use gpui_kit::component::{ElementExt, h_flex, v_flex};
@@ -22,7 +23,7 @@ use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::prelude::*;
 
 use crate::markdown::blocks::Ctn;
-use crate::markdown::richtext::{LeafAddr, RichBlock};
+use crate::markdown::richtext::{LeafAddr, RichBlock, encode_block_leaf_key};
 use crate::markdown::style as plugins_md;
 use crate::media::{image_cache, mermaid_engine};
 use crate::Shell;
@@ -33,10 +34,11 @@ use crate::ui::wysiwyg::WysiwygSurface;
 use crate::workspace::{MarkdownWorkspace, ops};
 use crate::workspace::present::SlideFrame;
 use crate::workspace::types::{
-    MeasureKey, Measured, ResizeAnchor, RULE_ROW_HEIGHT, ViewportAnchor, block_has_async_content,
+    MeasureKey, Measured, ResizeAnchor, RULE_ROW_HEIGHT, TextKey, ViewportAnchor, block_has_async_content,
     flow_margins, quote_edges, virtualization_disabled,
 };
 
+use review_rows::{GhostMetrics, ReviewRows, has_own_surface};
 use virtual_layout::{
     DetailsBlockRole, FIRST_MEASURE_PER_FRAME, anchor_correction, block_defs_rev,
     desired_resize_offset, details_roles_from_spans, is_sub_caption_paragraph, plan_virtual_blocks,
@@ -47,6 +49,25 @@ pub(super) use virtual_layout::multiblock_details_spans;
 
 /// 画出来的块：(块下标, 块 ID, 量高度用的状态, 上外边距, 下外边距, 拖动让位的偏移)；占位为 None
 type MeasureMeta = Option<(usize, u64, MeasureKey, f32, f32, f32)>;
+
+/// 按正文字重画一段内容。表格在渲染时就按当前文字样式量列宽，等不到外层 `div` 的字重生效，所以两处都要给；
+/// 常规字重和不设一样，不多包一层。
+fn with_body_weight(
+    weight: &plugins_md::BodyWeight,
+    window: &mut Window,
+    render: impl FnOnce(&mut Window) -> Option<AnyElement>,
+) -> Option<AnyElement> {
+    if weight.is_default() {
+        return render(window);
+    }
+    let style = TextStyleRefinement {
+        font_weight: Some(weight.weight),
+        font_features: Some(weight.features.clone()),
+        ..Default::default()
+    };
+    let el = window.with_text_style(Some(style), render)?;
+    Some(weight.apply(div().w_full().min_w_0()).child(el).into_any_element())
+}
 
 impl MarkdownWorkspace {
     /// 画所见即所得文档。`slide` 不为空时画的是放映页（见 `workspace::present`）：只画本页的块，
@@ -66,9 +87,9 @@ impl MarkdownWorkspace {
         let base_dir_for_html = base_dir.clone();
         let base_dir_for_links = base_dir.clone();
         let ws_for_links = cx.entity().downgrade();
-        // AI 改过、还没审阅的块：左侧色条加淡底色
+        // AI 新加或改过、还没审阅的块：整行淡绿底
         let review_marks = if presenting { std::collections::HashSet::new() } else { self.agent_review_block_set() };
-        // 审阅时的前后对比：旧版本和整块删掉的内容画成划掉的灰字，新加的字淡淡高亮
+        // 审阅时的前后对比：旧版本和整块删掉的内容淡红底显示在旁边，真正变了的字再深一档
         let diff_view = if presenting { None } else { self.agent_diff_view() };
         self.video_viewport_bounds.borrow_mut().clear();
         // 放映时没有光标块：取一个越界下标，所有「光标在这一块」的判断都不成立
@@ -76,7 +97,13 @@ impl MarkdownWorkspace {
         let zoom = slide.map_or_else(|| self.zoom.factor(), |s| s.zoom);
         let base_font = self.base_font_size();
         let font_size = base_font * zoom;
-        let line_height = plugins_md::body_line_height(base_font) * zoom;
+        // 放映页有自己的排版，不跟行高和字重设置走（字号本来也不跟）
+        let line_ratio = if presenting { plugins_md::BODY_LINE_HEIGHT } else { self.body_line_height() };
+        let line_height = plugins_md::body_line_height(base_font, line_ratio) * zoom;
+        let body_weight = self.doc_font_weight();
+        // 左侧手柄按默认行高摆在第一行中间，行高变了跟着挪
+        let default_line_height = plugins_md::body_line_height(base_font, plugins_md::BODY_LINE_HEIGHT) * zoom;
+        let handle_shift = ((line_height - default_line_height) * 0.5).round();
         let col_max_w_f32 = match slide {
             Some(s) => s.canvas_w,
             None => ops::zoom::proportional_col_max_width(self.prefs.page_width, zoom),
@@ -224,16 +251,17 @@ impl MarkdownWorkspace {
             0
         };
         let scale_bits = window.scale_factor().to_bits();
+        let text_key: TextKey = (font_size.to_bits(), line_height.to_bits(), body_weight.weight.0.to_bits());
         let env = (
             effective_col_w,
-            font_size.to_bits(),
+            text_key,
             self.prefs.page_width as u8,
             scale_bits,
         );
         let layout_key = (
             effective_col_w,
             view_h.round() as u32,
-            font_size.to_bits(),
+            text_key,
             self.prefs.page_width as u8,
             scale_bits,
         );
@@ -272,6 +300,7 @@ impl MarkdownWorkspace {
                         *pending = Some(ResizeAnchor {
                             anchor: *prev,
                             remaining_frames: 4,
+                            painted_block_top: None,
                         });
                     }
                 }
@@ -414,6 +443,19 @@ impl MarkdownWorkspace {
             }
         };
 
+        // 某块自己有没有对比底色；某块最上（最下）一行是不是对比行
+        let review_tinted = |id: u64| {
+            review_marks.contains(&id)
+                || diff_view.as_ref().is_some_and(|v| !v.ghosts(id, true).is_empty() || !v.ghosts(id, false).is_empty())
+        };
+        let review_edge = |i: usize, top: bool| {
+            diff_view.as_ref().is_some_and(|v| {
+                self.doc.blocks.get(i).map(RichBlock::id).is_some_and(|id| {
+                    review_marks.contains(&id) || !v.ghosts(id, top).is_empty()
+                })
+            })
+        };
+
         for (idx, maybe_node) in host_blocks {
             settle_empty(&rendered_items, &mut measure_metas, &mut planned_tops);
             if idx > next_unplaced {
@@ -551,7 +593,8 @@ impl MarkdownWorkspace {
                         scroll_top + effective_view_h + toc_overscan - tops[idx],
                     )
                 });
-                self.render_toc_card(block_id, toc_window, line_height, pal, locale, cx)
+                let card = self.render_toc_card(block_id, toc_window, line_height, pal, locale, cx);
+                body_weight.apply(div().w_full().min_w_0()).child(card).into_any_element()
             } else {
                 let Some(node) = maybe_node else {
                     continue;
@@ -561,7 +604,11 @@ impl MarkdownWorkspace {
                     && !block.is_card_block()
                     && self.collapsed_code_blocks.contains(&block_id);
                 let table_motion = (!presenting && matches!(block, RichBlock::Table { .. }))
-                    .then(|| self.render_table_motion(block_id, &node, &rcx, font_size, pal, dark, window, cx))
+                    .then(|| {
+                        with_body_weight(&body_weight, window, |window| {
+                            self.render_table_motion(block_id, &node, &rcx, font_size, pal, dark, window, cx)
+                        })
+                    })
                     .flatten();
                 if is_folded_code {
                     div().into_any_element()
@@ -572,7 +619,10 @@ impl MarkdownWorkspace {
                     // 分割线按最后一块画（不加下方留白），上下间距统一交给 block_margins
                     let is_rule = matches!(block, RichBlock::ThematicBreak { .. });
                     let flow = FlowPosition::at(&[&node], 0, is_rule || idx + 1 == total);
-                    let el = node.render_with_id(("rich-blk", block_id), flow, &rcx, window, cx);
+                    let el = with_body_weight(&body_weight, window, |window| {
+                        Some(node.render_with_id(("rich-blk", block_id), flow, &rcx, window, cx))
+                    })
+                    .unwrap_or_else(|| div().into_any_element());
                     if is_rule {
                         // 分割线本身只有一两像素高：行撑到和左侧手柄一样高、线居中，
                         // 否则手柄大半悬在行外，鼠标移上去就离开了悬停区，手柄消失点不到（还会压住下一块）
@@ -610,7 +660,8 @@ impl MarkdownWorkspace {
                 && self.overlay.fence_menu.is_none()
                 && self.ime_marked_range.is_none()
             {
-                let hint_el = div()
+                let hint_el = body_weight
+                    .apply(div())
                     .absolute()
                     .top_0()
                     .left(px(2.))
@@ -821,8 +872,18 @@ impl MarkdownWorkspace {
             let (row_group, gutter_handle) = if presenting {
                 (gpui_kit::SharedString::default(), None)
             } else {
+                // 只有第一行就是正文的块才挪，标题和各种卡片的第一行不随行高变
+                let text_line = match block {
+                    RichBlock::Paragraph { content, .. } => content.sole_image().is_none(),
+                    RichBlock::BulletListItem { .. }
+                    | RichBlock::OrderedListItem { .. }
+                    | RichBlock::TaskListItem { .. }
+                    | RichBlock::Blockquote { .. } => true,
+                    _ => false,
+                };
+                let handle_top = if text_line { 1.0 + handle_shift } else { 1.0 };
                 self.render_block_gutter_handle(
-                    idx, block, block_id, is_empty_para, handle_active, &numbering, font_size, marker_col, indent_px, pal, cx,
+                    idx, block, block_id, is_empty_para, handle_active, &numbering, font_size, marker_col, indent_px, handle_top, pal, cx,
                 )
             };
 
@@ -839,6 +900,8 @@ impl MarkdownWorkspace {
                 let agent = self.agent_flash_intensity(block_id, now);
                 // AI 改过的块闪系统绿（和对比标记一致），跳转定位仍用强调色
                 let flash_color = if agent > beacon { pal.diff_added } else { pal.accent };
+                // 带对比底色的块加深自己的底色来示意，不另外盖一层
+                let agent = if diff_view.is_some() && review_tinted(block_id) { 0.0 } else { agent };
                 Some(beacon.max(agent))
                     .and_then(|intensity| {
                         (intensity > 0.002).then(|| {
@@ -858,8 +921,14 @@ impl MarkdownWorkspace {
                     })
             };
 
-            // 新加或改过的块：正文左侧一道系统绿竖条（不加底色，逐字的红绿标记说明改了什么；旧版本那行是红条）
+            // 新加或改过的块整行淡绿底，改前的内容在上面、淡红底；和上下块的改动挨着时底色连成一片。
+            // 关掉前后对比时只留左侧细条
             let review_mark = review_marks.contains(&block_id);
+            let (ghosts_above, ghosts_below) =
+                diff_view.as_ref().map_or((&[][..], &[][..]), |v| (v.ghosts(block_id, true), v.ghosts(block_id, false)));
+            let has_diff = review_mark || !ghosts_above.is_empty() || !ghosts_below.is_empty();
+            let mut gutter_handle = gutter_handle;
+            let body_handle = if has_diff { gutter_handle.take() } else { None };
 
             let mut item_box = div()
                 .id(("blk-row", block_id))
@@ -886,37 +955,24 @@ impl MarkdownWorkspace {
                     } else {
                         rendered
                     };
-                    let body = if review_mark {
-                        div()
-                            .relative()
-                            .w_full()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(-6.))
-                                    .top(px(-2.))
-                                    .bottom(px(-2.))
-                                    .w(px(3.))
-                                    .rounded_full()
-                                    .bg(pal.diff_added),
-                            )
-                            .child(body)
-                            .into_any_element()
+                    if has_diff {
+                        let boost = self.agent_flash_intensity(block_id, std::time::Instant::now());
+                        let rows = ReviewRows {
+                            above: ghosts_above,
+                            below: ghosts_below,
+                            marked: review_mark,
+                            card: has_own_surface(block),
+                            tint: diff_view.is_some(),
+                            // 上一块的最后一行、下一块的第一行也是改动时，中间的外边距一起铺上底色
+                            joined_above: idx.checked_sub(1).is_some_and(|i| review_edge(i, false)).then_some(mt_px),
+                            joined_below: review_edge(idx + 1, true).then_some(mb_px),
+                            indent: indent_px,
+                            boost,
+                        };
+                        let metrics = GhostMetrics { font_size, line_height, body_weight: &body_weight, marker_col, zoom, base_dir: base_dir_for_html.as_deref() };
+                        self.render_review_rows(rows, body, body_handle, &metrics, &rcx, pal, locale, window, cx)
                     } else {
                         body
-                    };
-                    match diff_view.as_ref().filter(|v| v.ghosts(block_id, true).is_some() || v.ghosts(block_id, false).is_some()) {
-                        Some(v) => {
-                            let ghosts = |above: bool| {
-                                v.ghosts(block_id, above)
-                                    .into_iter()
-                                    .flatten()
-                                    .map(|g| crate::workspace::chrome::agent_review_bar::render_ghost(g, pal, dark, font_size, line_height))
-                                    .collect::<Vec<_>>()
-                            };
-                            v_flex().w_full().children(ghosts(true)).child(body).children(ghosts(false)).into_any_element()
-                        }
-                        None => body,
                     }
                 });
 
@@ -935,9 +991,15 @@ impl MarkdownWorkspace {
         // 构造选区、IME 组合态与查找高亮 decorations
         let mut decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>> = HashMap::new();
         if let Some(v) = &diff_view {
-            let insert_color = pal.diff_added.opacity(if dark { 0.25 } else { 0.18 });
             for (key, ranges) in &v.inserts {
-                decorations.entry(*key).or_default().extend(ranges.iter().map(|r| (r.clone(), insert_color)));
+                decorations.entry(*key).or_default().extend(ranges.iter().map(|r| (r.clone(), pal.diff_added_word)));
+            }
+            for (key, ranges) in &v.deletes {
+                decorations.entry(*key).or_default().extend(ranges.iter().map(|r| (r.clone(), pal.diff_removed_word)));
+            }
+            for g in v.above.values().chain(v.below.values()).flatten() {
+                let key = encode_block_leaf_key(g.old.block.id());
+                decorations.entry(key).or_default().extend(g.marked.iter().map(|r| (r.clone(), pal.diff_removed_word)));
             }
         }
         // 只管画出来的块：大文档里宽泛的查询可能有几十万处命中
@@ -1064,7 +1126,6 @@ impl MarkdownWorkspace {
             && self.scroll_anim_target.is_none()
             && self.pending_scroll_leaf.is_none();
         let doc_rev_for_anchor = self.doc.revision;
-        let font_bits_for_anchor = font_size.to_bits();
         let wide_for_anchor = self.prefs.page_width as u8;
         let col_max_w_for_anchor = col_max_w_f32;
         let scale_bits_for_anchor = scale_bits;
@@ -1166,7 +1227,7 @@ impl MarkdownWorkspace {
                 let painted_layout_key = (
                     painted_col_w,
                     new_view_h.round() as u32,
-                    font_bits_for_anchor,
+                    text_key,
                     wide_for_anchor,
                     scale_bits_for_anchor,
                 );
@@ -1183,6 +1244,7 @@ impl MarkdownWorkspace {
                                 *pending = Some(ResizeAnchor {
                                     anchor: *prev,
                                     remaining_frames: 4,
+                                    painted_block_top: None,
                                 });
                             }
                         }
@@ -1199,15 +1261,22 @@ impl MarkdownWorkspace {
                             .iter()
                             .position(|m| m.as_ref().is_some_and(|(bi, ..)| *bi == ra.anchor.block_idx));
                         let target_key = resize_cursor_key.or(saved_cursor_key);
-                        let actual_y = target_key
+                        // 光标坐标是上一帧的，和这一帧差着上次修正的滚动量：只取它在块里的位置，加到这一帧的块顶上，
+                        // 否则每帧都会把同一段偏差再修一遍
+                        let block_top = slot.and_then(|s| bounds.get(s)).map(|b| f32::from(b.top()));
+                        let caret_in_block = ra
+                            .painted_block_top
+                            .zip(target_key)
                             .zip(ra.anchor.caret_offset)
-                            .and_then(|(k, off)| {
-                                geoms_for_anchor
-                                    .borrow()
-                                    .get(&k)
-                                    .map(|g| f32::from(g.position_for_caret(Caret::new(off)).y))
+                            .and_then(|((painted_top, key), off)| {
+                                let geoms = geoms_for_anchor.borrow();
+                                Some(f32::from(geoms.get(&key)?.position_for_caret(Caret::new(off)).y) - painted_top)
                             })
-                            .or_else(|| slot.and_then(|s| bounds.get(s).map(|b| f32::from(b.top()))));
+                            .unwrap_or(ra.anchor.caret_in_block);
+                        let actual_y = block_top.map(|top| top + caret_in_block);
+                        // 第一帧还不知道光标在新排版里的位置，至少再排一帧
+                        let settled = ra.painted_block_top.is_some();
+                        ra.painted_block_top = block_top;
 
                         if let Some(actual_y) = actual_y {
                             let desired = desired_resize_offset(
@@ -1226,11 +1295,12 @@ impl MarkdownWorkspace {
                             let above_resized =
                                 slot.is_some_and(|s| resized.iter().take(s).any(|r| *r));
                             ra.remaining_frames = ra.remaining_frames.saturating_sub(1);
-                            if ra.remaining_frames == 0 || (!moved && !above_resized) {
+                            if ra.remaining_frames == 0 || (settled && !moved && !above_resized) {
                                 *resize_anchor_sink.borrow_mut() = None;
                             } else {
                                 *resize_anchor_sink.borrow_mut() = Some(ra);
-                                window.refresh();
+                                // 正在绘制，`refresh` 不起作用，要排到下一帧
+                                window.request_animation_frame();
                             }
                         } else {
                             ra.remaining_frames = ra.remaining_frames.saturating_sub(1);
@@ -1238,7 +1308,8 @@ impl MarkdownWorkspace {
                                 *resize_anchor_sink.borrow_mut() = None;
                             } else {
                                 *resize_anchor_sink.borrow_mut() = Some(ra);
-                                window.refresh();
+                                // 正在绘制，`refresh` 不起作用，要排到下一帧
+                                window.request_animation_frame();
                             }
                         }
                     }
@@ -1280,12 +1351,18 @@ impl MarkdownWorkspace {
                             (y + lh >= cur_view_top - 4.0 && y <= cur_view_bottom + 4.0).then(
                                 || {
                                     let offset_from_top = (y - cur_view_top).clamp(0.0, cur_view_h);
+                                    let block_top = measure_metas
+                                        .iter()
+                                        .position(|m| m.as_ref().is_some_and(|(bi, ..)| *bi == addr.block_index()))
+                                        .and_then(|i| bounds.get(i))
+                                        .map_or(y, |b| f32::from(b.top()));
                                     ViewportAnchor {
                                         layout_key: painted_layout_key,
                                         doc_rev: doc_rev_for_anchor,
                                         block_idx: addr.block_index(),
                                         leaf_addr: Some(addr),
                                         caret_offset: Some(off),
+                                        caret_in_block: y - block_top,
                                         offset_from_top,
                                         rel_y: (offset_from_top / cur_view_h).clamp(0.0, 0.95),
                                     }
@@ -1308,6 +1385,7 @@ impl MarkdownWorkspace {
                                             block_idx: *bi,
                                             leaf_addr: None,
                                             caret_offset: None,
+                                            caret_in_block: 0.0,
                                             offset_from_top,
                                             rel_y: (offset_from_top.max(0.0) / cur_view_h).clamp(0.0, 0.95),
                                         }

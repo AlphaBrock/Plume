@@ -190,7 +190,7 @@ impl MarkdownWorkspace {
         let swap_meta = neighbor_idx.and_then(|n_idx| {
             let moved_id = self.doc.blocks.get(idx)?.id();
             let neighbor_id = self.doc.blocks.get(n_idx)?.id();
-            let default_h = self.font_size() * 1.85;
+            let default_h = self.line_px(1.85);
             let tops = self.view_cache.block_tops.borrow();
             let span_h = |i: usize| -> f32 {
                 match (tops.get(i), tops.get(i + 1)) {

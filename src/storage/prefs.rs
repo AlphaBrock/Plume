@@ -188,6 +188,11 @@ pub struct WorkspacePrefs {
     /// 在打字机模式下始终保持光标位于视口正中
     pub typewriter_keep_center: bool,
     pub font_size: f32,
+    /// 正文行高（字号的倍数）；用时经 `markdown::style::clamp_body_line_height` 夹到可选范围
+    pub line_height: f64,
+    /// 正文字重（OpenType 数值，400 为常规）；用时经 `markdown::style::clamp_body_font_weight` 归到可选的一档。
+    /// 存数值而不是枚举：读到这一版不认识的档位时，不会让整份设置解析失败、全部回到默认
+    pub font_weight: u16,
     /// 正文版心宽度；旧版 `wide_paper: true` 在 [`load_prefs`] 里迁移为 `Wide`
     pub page_width: PageWidth,
     /// 换了存储字段名：旧配置里默认存下的 `format_bar_open: true` 不再生效，大家都从收起开始
@@ -302,6 +307,8 @@ impl Default for WorkspacePrefs {
             typewriter_mode: false,
             typewriter_keep_center: true,
             font_size: 15.5,
+            line_height: 1.6,
+            font_weight: 400,
             page_width: PageWidth::Standard,
             format_bar_open: false,
             default_indent: 2,
@@ -736,6 +743,29 @@ mod tests {
         assert_eq!(old.opened_secs(Path::new("C:/n/a.md")), None);
         assert!(!WorkspacePrefs::default().home_grid);
         assert_eq!(old.motion, MotionPreference::System, "没存过的跟随系统");
+    }
+
+    #[test]
+    fn body_text_settings_default_for_older_files_and_survive_a_round_trip() {
+        use crate::markdown::style::{BODY_FONT_WEIGHT, BODY_FONT_WEIGHT_MAX, BODY_LINE_HEIGHT, clamp_body_font_weight, clamp_body_line_height};
+
+        // 旧文件里没有这两项：读成默认值，原来的字号不变
+        let old: WorkspacePrefs = serde_json::from_str(r#"{"font_size": 18.0, "page_width": "wide"}"#).unwrap();
+        assert_eq!((old.font_size, old.page_width), (18.0, PageWidth::Wide));
+        assert_eq!(clamp_body_line_height(old.line_height), BODY_LINE_HEIGHT);
+        assert_eq!(clamp_body_font_weight(old.font_weight), BODY_FONT_WEIGHT);
+
+        let raw = serde_json::to_string(&WorkspacePrefs { line_height: 1.9, font_weight: 300, ..Default::default() }).unwrap();
+        assert!(raw.contains(r#""line_height":1.9,"#), "文件里是整齐的小数");
+        let back: WorkspacePrefs = serde_json::from_str(&raw).unwrap();
+        assert_eq!((back.line_height, back.font_weight), (1.9, 300));
+
+        // 手改出界或以后版本写下的值：用时归到能用的范围，别的设置照常读出
+        let odd: WorkspacePrefs =
+            serde_json::from_str(r#"{"line_height": 9, "font_weight": 950, "focus_mode": true}"#).unwrap();
+        assert!(odd.focus_mode);
+        assert_eq!(clamp_body_line_height(odd.line_height), 2.2);
+        assert_eq!(clamp_body_font_weight(odd.font_weight), BODY_FONT_WEIGHT_MAX);
     }
 
     #[test]

@@ -102,7 +102,7 @@
 | 多文件 · 小（20 × 10 KB） | 100.7 → 101.3 MB | 90.7 MB | 144.8 → 144.7 MB | 124.3 MB | 102.4 MB | 44.4 / 1.7 MB | 0 |
 | 多文件 · 大（10 × 1 MB） | 332.0 → **213.0 MB** | 201.1 MB | 811.0 → **360.5 MB** | 340.6 MB | 213.5 MB | 44.4 / 2.2 MB | 0 |
 
-工作集、滚动和 GPU 各列为修复后的构建。5 轮之间稳态内存的差异约 ±2 MB（超大文档有 1 轮多出约 13 MB）。两个构建的完整逐轮数据见 [`benchmark-results.json`](benchmark-results.json)。
+工作集、滚动和 GPU 各列为修复后的构建。5 轮之间稳态内存的差异约 ±2 MB（超大文档有 1 轮多出约 13 MB）。两个构建的完整逐轮数据见 [`benchmark-results.json`](benchmark/benchmark-results.json)。
 
 ### 发现并已修复的问题
 
@@ -159,7 +159,7 @@
 
 ## 三、2026-12-14 复测（v0.5.0，低功耗核显笔记本）
 
-> 测试日期：2026-12-14 ｜ 版本：v0.5.0（基于 `a604b29` 并包含本轮基准发现的 3 项性能修复）｜ Release 构建（`Thin LTO`）｜ 完整逐轮数据：[`benchmark-results-2026-12-14.json`](benchmark-results-2026-12-14.json)
+> 测试日期：2026-12-14 ｜ 版本：v0.5.0（基于 `a604b29` 并包含本轮基准发现的 3 项性能修复）｜ Release 构建（`Thin LTO`）｜ 完整逐轮数据：[`benchmark-results-2026-12-14.json`](benchmark/benchmark-results-2026-12-14.json)
 >
 > 硬件：12th Gen Intel Core i7-1255U（15W 低压核显笔记本）/ 15.8 GB RAM / Intel Iris Xe Graphics（UMA 共享显存）｜ 系统：Windows 11 家庭版（Build 26300）
 
@@ -225,7 +225,7 @@
 
 ## 四、2026-12-14 复测（台式机 A/B，指标扩展）
 
-> 测试日期：2026-12-14 ｜ 当前版本 `b4958c6`（v0.5.x，另加本轮的基准埋点）对比 12-08 修复后基线 `bb648e8` ｜ Release 构建（`Thin LTO`）｜ 完整逐轮数据：[`benchmark-results-2026-12-14-desktop.json`](benchmark-results-2026-12-14-desktop.json)
+> 测试日期：2026-12-14 ｜ 当前版本 `b4958c6`（v0.5.x，另加本轮的基准埋点）对比 12-08 修复后基线 `bb648e8` ｜ Release 构建（`Thin LTO`）｜ 完整逐轮数据：[`benchmark-results-2026-12-14-desktop.json`](benchmark/benchmark-results-2026-12-14-desktop.json)
 >
 > 硬件与第一部分相同：Intel Core i5-12600KF（10C/16T）/ 31.8 GB RAM / RTX 4070 SUPER，显示器 **180 Hz** ｜ Windows 11 IoT Enterprise LTSC（Build 26100）
 
@@ -403,13 +403,13 @@ CPU 为单核百分比。重绘一列只有当前版本有数据：1.9 帧/秒�
 
 ## 五、2026-12-15 复测：按需出帧与打字光标直接落位
 
-> 测试日期：2026-12-15 ｜ 改动前 `fd80163` 对比「`fd80163` + 本节改动」｜ Release 构建（`Thin LTO`）｜ 每个场景 1 轮预热 + **2 轮**，逐轮交替，表中为中位数 ｜ 完整逐轮数据：[`benchmark-results-2026-12-15-desktop-frame-pacing.json`](benchmark-results-2026-12-15-desktop-frame-pacing.json)
+> 测试日期：2026-12-15 ｜ 改动前 `fd80163` 对比「`fd80163` + 本节改动」｜ Release 构建（`Thin LTO`）｜ 每个场景 1 轮预热 + **2 轮**，逐轮交替，表中为中位数 ｜ 完整逐轮数据：[`benchmark-results-2026-12-15-desktop-frame-pacing.json`](benchmark/benchmark-results-2026-12-15-desktop-frame-pacing.json)
 >
 > 硬件与第四部分相同（i5-12600KF / RTX 4070 SUPER / **180 Hz** 显示器），参数同第四部分：前台静置 20 秒、最小化 15 秒。本轮运行时脚本临时对两个构建都关闭了 Windows 的执行速度节流（`ProcessPowerThrottling`），事后确认它对结果没有明显影响，已从脚本中撤掉。
 
 本节修复第四部分发现的问题 1–3：交互时以接近刷新率持续出帧，以及 VSync 线程在空闲、最小化时每秒唤醒 UI 线程约 700 次。
 
-![改动前后各项指标的变化](images/benchmark-2026-12-15-summary.zh-CN.svg)
+![改动前后各项指标的变化](../assets/charts/benchmark-2026-12-15-summary.zh-CN.svg)
 
 - **空闲与后台：** 前台空闲唤醒减少约 80%（约 690 → 120–170 次/秒），最小化 CPU 减少约 95%（4–6% → 0.05–1.2%）。
 - **交互：** 打字 CPU 减少约 2/3（30–49% → 6–17%），滚动与切换标签 CPU 减少约 1/4。
@@ -428,7 +428,7 @@ CPU 为单核百分比。重绘一列只有当前版本有数据：1.9 帧/秒�
 
 ### 分场景结果
 
-![分场景：改动前 vs 改动后](images/benchmark-2026-12-15-detail.zh-CN.svg)
+![分场景：改动前 vs 改动后](../assets/charts/benchmark-2026-12-15-detail.zh-CN.svg)
 
 | 场景 | 前台空闲 CPU | 空闲唤醒（次/秒） | 最小化 CPU | 最小化唤醒（次/秒） | 打字 CPU | 滚动 CPU | 切换标签 CPU |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -485,11 +485,11 @@ CPU 为单核百分比。重绘一列只有当前版本有数据：1.9 帧/秒�
 
 ## 六、2026-12-17 复测：gpui-kit 1.0 升级 A/B（核显笔记本）
 
-> 测试日期：2026-12-17 ｜ `main@87bb234`（v0.5.2，gpui-kit 0.12 / gpui-pre 0.3.15）对比升级分支 `claude/gpui-kit-1-0-d90d92@ed7a142`（gpui-kit 1.0 / 官方 GPUI 0.3.0 + vendor 补丁 P1–P11）｜ Release 构建（`Thin LTO`）｜ 每个场景 1 轮预热 + 5 轮，逐轮交替；结论有疑问的 3 个场景另测 1 轮预热 + 8 轮 ｜ 完整数据：[`benchmark-results-2026-12-17-gpui-kit-1.0-full.json`](benchmark-results-2026-12-17-gpui-kit-1.0-full.json)
+> 测试日期：2026-12-17 ｜ `main@87bb234`（v0.5.2，gpui-kit 0.12 / gpui-pre 0.3.15）对比升级分支 `claude/gpui-kit-1-0-d90d92@ed7a142`（gpui-kit 1.0 / 官方 GPUI 0.3.0 + vendor 补丁 P1–P11）｜ Release 构建（`Thin LTO`）｜ 每个场景 1 轮预热 + 5 轮，逐轮交替；结论有疑问的 3 个场景另测 1 轮预热 + 8 轮 ｜ 完整数据：[`benchmark-results-2026-12-17-gpui-kit-1.0-full.json`](benchmark/benchmark-results-2026-12-17-gpui-kit-1.0-full.json)
 >
 > 硬件：Surface Laptop 5，12th Gen Intel Core i7-1255U（10C/12T）/ 15.8 GB RAM / Intel Iris Xe 核显（UMA 共享显存）/ 内屏 2496 × 1664 @ **59 Hz**、150% 缩放 ｜ Windows 11 家庭版（Build 26300）｜ 接电源、平衡电源计划 ｜ 与第三部分是同一台机器
 
-升级分支把 GPUI 后端从 `gpui-pre 0.3.15` 换成官方 `gpui 0.3.0`，Plume 的 Windows 补丁移植到 `vendor/gpui_platform_windows-0.3.0` 与 `vendor/gpui_renderer_d3d11-0.3.0`（补丁清单见 [`GPUI_KIT_1.0_UPGRADE_PLAN.md`](GPUI_KIT_1.0_UPGRADE_PLAN.md) 第 2 节）。本轮在合并前把两个构建放在同一台机器上逐轮交替，跑完全部场景，判断有没有性能回退。
+升级分支把 GPUI 后端从 `gpui-pre 0.3.15` 换成官方 `gpui 0.3.0`，Plume 的 Windows 补丁移植到 `vendor/gpui_platform_windows-0.3.0` 与 `vendor/gpui_renderer_d3d11-0.3.0`（补丁清单见 [`GPUI_KIT_1.0_UPGRADE_PLAN.md`](archive/GPUI_KIT_1.0_UPGRADE_PLAN.md) 第 2 节）。本轮在合并前把两个构建放在同一台机器上逐轮交替，跑完全部场景，判断有没有性能回退。
 
 **结论：没有性能回退。** 全部 7 个场景、50 多项指标里，升级分支没有一项在噪声之外变差；最小化后的内存与显存明显更低，也没有 main 上每次最小化再恢复就增长约 3 MB 的问题。
 
@@ -625,21 +625,21 @@ CPU 为单核百分比。重绘一列只有当前版本有数据：1.9 帧/秒�
 
 - 空启动首帧 199 ms（12-14）对本轮两边 214–218 ms，1 MB 文档就绪 433 ms 对 537–576 ms。两个构建在本轮一致，差异来自代码版本与测量条件，不是升级造成的。
 - 前台空闲 CPU 0.94–2.5%（12-14）对本轮 0.1–1.4%：第五部分的按需出帧生效，两边都保留了这一改进。
-- [升级方案 §5.1](GPUI_KIT_1.0_UPGRADE_PLAN.md) 里同机 A/B 测到的、修复前的两项回退：单文件小 / 富内容首帧 +96 ms 与 +97 ms，本轮为 +8 ms 与 −3 ms（噪声内）；富内容最小化后 Private 93.4 → 101.0 MB，本轮为 90.9 → 85.9 MB。P10、P11 的修复都已生效。
+- [升级方案 §5.1](archive/GPUI_KIT_1.0_UPGRADE_PLAN.md) 里同机 A/B 测到的、修复前的两项回退：单文件小 / 富内容首帧 +96 ms 与 +97 ms，本轮为 +8 ms 与 −3 ms（噪声内）；富内容最小化后 Private 93.4 → 101.0 MB，本轮为 90.9 → 85.9 MB。P10、P11 的修复都已生效。
 
 ### 仍需真机验证
 
-- **120 Hz 及以上显示器的帧节奏：** 本机是 59 Hz，测不到动画限帧（同一窗口两帧间隔 ≥ 7.5 ms）与高刷屏上的打字延迟、滚动帧率。需要在第四、五部分用的 180 Hz 台式机上用同样的命令 A/B，并与 [`benchmark-results-2026-12-15-desktop-frame-pacing.json`](benchmark-results-2026-12-15-desktop-frame-pacing.json) 对照。
+- **120 Hz 及以上显示器的帧节奏：** 本机是 59 Hz，测不到动画限帧（同一窗口两帧间隔 ≥ 7.5 ms）与高刷屏上的打字延迟、滚动帧率。需要在第四、五部分用的 180 Hz 台式机上用同样的命令 A/B，并与 [`benchmark-results-2026-12-15-desktop-frame-pacing.json`](benchmark/benchmark-results-2026-12-15-desktop-frame-pacing.json) 对照。
 - **独显上的显存回落：** 本机是核显，只能看 GPU 共享内存；独显机器上的专用显存在最小化后能否同样回落需要实测。
 - **触控板惯性滚动（P7）：** 脚本只投递滚轮消息，测不到 DirectManipulation 手势。
 
 ## 七、2026-12-23 复测：加入白板、历史版本、AI 工具等新场景（台式机 A/B）
 
-> 测试日期：2026-12-23 ｜ `dc080f6`（12-15 版，即第五部分的「改动后」）对比 `main@d76e5df`（当前版，v0.6.1 之后）｜ Release 构建（`Thin LTO`）｜ 每个场景 1 轮预热 + **3 轮**（反复操作的两个场景为 2 轮），逐轮交替，表中为中位数 ｜ 完整逐轮数据：[`benchmark-results-2026-12-23-desktop.json`](benchmark-results-2026-12-23-desktop.json)
+> 测试日期：2026-12-23 ｜ `dc080f6`（12-15 版，即第五部分的「改动后」）对比 `main@d76e5df`（当前版，v0.6.1 之后）｜ Release 构建（`Thin LTO`）｜ 每个场景 1 轮预热 + **3 轮**（反复操作的两个场景为 2 轮），逐轮交替，表中为中位数 ｜ 完整逐轮数据：[`benchmark-results-2026-12-23-desktop.json`](benchmark/benchmark-results-2026-12-23-desktop.json)
 >
 > 硬件与第四、五部分相同（i5-12600KF / RTX 4070 SUPER / **180 Hz** 显示器）。前台静置 10 秒、最小化 8 秒。测试期间 `main` 又合入 7 个提交并发布 v0.7.0（含动画帧率调整），**本节没有覆盖 v0.7.0**。
 
-![当前版与 12-15 版各项指标的变化](images/benchmark-2026-12-23-summary.zh-CN.svg)
+![当前版与 12-15 版各项指标的变化](../assets/charts/benchmark-2026-12-23-summary.zh-CN.svg)
 
 - **文档编辑：没有变重。** 7 个场景的稳态内存变化都不到 2%，有文档时最小化后内存低 3–6%，滚动 CPU 在波动范围内。
 - **小文档静置时 CPU 升高：** 10 KB 与富内容文档从约 0.25% 升到 **1.1–1.3%**（单核），因为光标现在会闪烁；大文档和多文件本来就是这个水平。
@@ -661,7 +661,7 @@ CPU 为单核百分比。重绘一列只有当前版本有数据：1.9 帧/秒�
 
 ### 文档场景
 
-![文档场景：内存与 CPU](images/benchmark-2026-12-23-documents.zh-CN.svg)
+![文档场景：内存与 CPU](../assets/charts/benchmark-2026-12-23-documents.zh-CN.svg)
 
 | 场景 | 文档就绪 | 稳态 Private | 峰值 Private | 最小化后 Private | 打字 CPU（每键） | 打字延迟 P50 / P95 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -679,7 +679,7 @@ CPU 为单核百分比。重绘一列只有当前版本有数据：1.9 帧/秒�
 
 ### 白板
 
-![白板：速度与内存](images/benchmark-2026-12-23-whiteboard.zh-CN.svg)
+![白板：速度与内存](../assets/charts/benchmark-2026-12-23-whiteboard.zh-CN.svg)
 
 | 指标 | 100 个元素 | 1,000 个元素 | 5,000 个元素 | 20 张照片 |
 | :--- | ---: | ---: | ---: | ---: |
@@ -715,7 +715,7 @@ CPU 为单核百分比。重绘一列只有当前版本有数据：1.9 帧/秒�
 1. **AI 反复修改大文档时，内存随修改次数一直涨。**
    - **现象：** 用 `append_doc` 对 1 MB 文档连续追加段落（没有测其他修改工具）。前 10 次共涨约 100 MB，之后每次约 3.5 MB，到第 200 次停住，约 **880 MB**；260 次做完静置后仍有 811 MB。改 50 次时为 356 MB，静置后 290 MB（3 轮一致）。
 
-     ![AI 连续修改时的内存](images/benchmark-2026-12-23-ai-edits.zh-CN.svg)
+     ![AI 连续修改时的内存](../assets/charts/benchmark-2026-12-23-ai-edits.zh-CN.svg)
    - **原因：** 涨到 200 次就停，正好是撤销步数上限（`MAX_UNDO_STEPS`），说明内存被撤销历史占着。具体是哪部分来自读代码、没有单独测量：撤销快照会共享没改过的块，但每次 AI 修改都重新生成整篇的原文划分表（`SourceMap`），每个快照各留一份（`src/markdown/richtext/history.rs`）。
    - **建议：** 让 `SourceMap` 也按块共享，或给撤销历史加内存上限。
 2. **照片白板缩放时卡顿。**
@@ -729,15 +729,15 @@ CPU 为单核百分比。重绘一列只有当前版本有数据：1.9 帧/秒�
 
 ### 修复结果（基于 v0.7.0）
 
-前三个问题都已修复。下面是未修改的 v0.7.0 与修复后的构建同时对比（3 轮，逐轮交替），逐轮数据：[`benchmark-results-2026-12-23-fixes-desktop.json`](benchmark-results-2026-12-23-fixes-desktop.json)。v0.7.0 改了动画帧率，数值不能和上文的 `d76e5df` 直接比。
+前三个问题都已修复。下面是未修改的 v0.7.0 与修复后的构建同时对比（3 轮，逐轮交替），逐轮数据：[`benchmark-results-2026-12-23-fixes-desktop.json`](benchmark/benchmark-results-2026-12-23-fixes-desktop.json)。v0.7.0 改了动画帧率，数值不能和上文的 `d76e5df` 直接比。
 
-![三个问题修复前后](images/benchmark-2026-12-23-fixes.zh-CN.svg)
+![三个问题修复前后](../assets/charts/benchmark-2026-12-23-fixes.zh-CN.svg)
 
 1. **AI 连续修改大文档：** 260 次修改后 882 → **230 MB**，静置后 810 → **163 MB**；改 50 次静置后 290 → **128 MB**（3 轮一致）。
    - **做法：** 每步撤销仍各留一份原文划分表，但没变的块共用同一条原文，只为改动的块新增内容。撤销步数不变。
    - **剩下的增长：** 前 10 次仍会涨约 65 MB，大部分静置后会释放；之后每次约 0.3 MB（原来约 3.5 MB）。
 
-   ![AI 连续修改时的内存，修复前后](images/benchmark-2026-12-23-fixes-ai-edits.zh-CN.svg)
+   ![AI 连续修改时的内存，修复前后](../assets/charts/benchmark-2026-12-23-fixes-ai-edits.zh-CN.svg)
 2. **照片白板缩放：** 帧耗时 P95 125 → **16 ms**，延迟 P95 339 → **16 ms**，缩放 CPU 41 → **27%**；操作时内存峰值 235 → 223 MB，稳态 122 → 123 MB。
    - **做法：** 缩放和平移时先拉伸手头的小图，停下约 0.1 秒后在后台线程逐张解码，再换上清楚的。停稳后的截图与修复前逐像素相同。
    - 5,000 个元素的白板没有变化。
@@ -750,9 +750,9 @@ CPU 为单核百分比。重绘一列只有当前版本有数据：1.9 帧/秒�
 
 ### 动画跑满刷新率
 
-所有动画改为跟随窗口所在显示器的刷新率，并设上限。下面是上一节修复后的构建（`7d1af41`）与改动后的同时对比（3 轮，逐轮交替），逐轮数据：[`benchmark-results-2026-12-23-frame-rate-desktop.json`](benchmark-results-2026-12-23-frame-rate-desktop.json)。测完后又小改了三处（草图里的字、改字时的缩放、遮挡判断），用 5,000 个元素的白板单轮复查，结果一致。
+所有动画改为跟随窗口所在显示器的刷新率，并设上限。下面是上一节修复后的构建（`7d1af41`）与改动后的同时对比（3 轮，逐轮交替），逐轮数据：[`benchmark-results-2026-12-23-frame-rate-desktop.json`](benchmark/benchmark-results-2026-12-23-frame-rate-desktop.json)。测完后又小改了三处（草图里的字、改字时的缩放、遮挡判断），用 5,000 个元素的白板单轮复查，结果一致。
 
-![动画跑满刷新率前后](images/benchmark-2026-12-23-frame-rate.zh-CN.svg)
+![动画跑满刷新率前后](../assets/charts/benchmark-2026-12-23-frame-rate.zh-CN.svg)
 
 **帧率规则**
 

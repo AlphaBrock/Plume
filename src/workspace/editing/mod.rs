@@ -222,7 +222,7 @@ impl MarkdownWorkspace {
         let Some(old_h) = old_h else {
             return;
         };
-        let line_h = plugins_md::body_line_height(self.font_size());
+        let line_h = plugins_md::body_line_height(self.font_size(), self.body_line_height());
         let collapsed_h = self
             .collapsed_block_heights
             .borrow()
@@ -803,7 +803,7 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let vh = self.source_editor_viewport_height(window);
-        let fallback_lh = f64::from((self.font_size() * 1.65).max(16.0));
+        let fallback_lh = f64::from(self.line_px(1.65).max(16.0));
         let rel = f64::from(rel_y.clamp(0.08, 0.78));
         let mut exact = false;
         self.source_editor.update(cx, |ed, cx| {
@@ -925,7 +925,7 @@ impl MarkdownWorkspace {
             .line_height()
             .map(|h| f64::from(f32::from(h)))
             .filter(|&h| h > 4.0)
-            .unwrap_or_else(|| f64::from((self.font_size() * 1.65).max(16.0)));
+            .unwrap_or_else(|| f64::from(self.line_px(1.65).max(16.0)));
         let vis_drows = (vh / lh).max(4.0);
         let top_drow = (-ed.scroll_y_f64()).max(0.0) / lh;
         let byte_off = ed.cursor();

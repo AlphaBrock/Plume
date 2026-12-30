@@ -17,7 +17,7 @@ pub(super) use crate::ui::theme::action_button;
 
 pub(super) use layout::{
     DetailsSpan, DocBlockIndex, MeasureCache, MeasureKey, Measured, PlanKey, PlanMemo,
-    RULE_ROW_HEIGHT, ResizeAnchor, ViewportAnchor, block_has_async_content, estimate_block_height,
+    RULE_ROW_HEIGHT, ResizeAnchor, TextKey, ViewportAnchor, block_has_async_content, estimate_block_height,
     flow_margins, quote_edges, virtualization_disabled,
 };
 pub(super) use slash::{

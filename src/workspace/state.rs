@@ -11,6 +11,7 @@ use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::*;
 
 use crate::markdown::richtext::{RichBlock, RichDoc};
+use crate::markdown::style as plugins_md;
 use crate::{Shell, platform};
 use crate::storage::{self, home};
 use crate::storage::sidebar::{self, scan_tree_nodes, tree_nodes_to_items};
@@ -19,6 +20,9 @@ use crate::ui::{motion, theme};
 use crate::workspace::{FootnoteRefIndex, MarkdownWorkspace, editor_view, tabs};
 use crate::workspace::substates::memo;
 use crate::workspace::types::{DocBlockIndex, SettingsPage, SidebarTab};
+
+/// 源码模式在默认行高下的行高（字号的倍数）
+pub(in crate::workspace) const SOURCE_LINE_HEIGHT: f32 = 1.65;
 
 impl MarkdownWorkspace {
     /// 系统切换深浅色时：跟随系统外观更新深浅主题，并推迟重设 MicaAlt 的 DWM 深浅框架。
@@ -76,6 +80,46 @@ impl MarkdownWorkspace {
 
     pub(super) fn font_size(&self) -> f32 {
         self.base_font_size() * self.zoom.factor()
+    }
+
+    /// 正文行高（字号的倍数）
+    pub(super) fn body_line_height(&self) -> f32 {
+        plugins_md::clamp_body_line_height(self.prefs.line_height)
+    }
+
+    pub(super) fn set_body_line_height(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        // 经十进制取整再存，设置文件里是 1.7 而不是 1.7000000476837158
+        let snapped = plugins_md::clamp_body_line_height(f64::from(ratio));
+        self.prefs.line_height = (f64::from(snapped) * 10.0).round() / 10.0;
+        storage::save_prefs(&self.prefs);
+        cx.notify();
+    }
+
+    /// 正文字重（300–700）
+    pub(super) fn body_font_weight(&self) -> u16 {
+        plugins_md::clamp_body_font_weight(self.prefs.font_weight)
+    }
+
+    pub(super) fn set_body_font_weight(&mut self, weight: u16, cx: &mut Context<Self>) {
+        self.prefs.font_weight = plugins_md::clamp_body_font_weight(weight);
+        storage::save_prefs(&self.prefs);
+        cx.notify();
+    }
+
+    /// 画文档正文用的字重。放映页有自己的排版，不跟设置走
+    pub(super) fn doc_font_weight(&self) -> plugins_md::BodyWeight {
+        if self.presenting() { Default::default() } else { plugins_md::BodyWeight::new(self.prefs.font_weight) }
+    }
+
+    /// 默认行高下是字号 `ratio` 倍的一段高度，按现在的行高设置折算（px）。
+    /// 用来估算行、段增删时挪动的距离
+    pub(super) fn line_px(&self, ratio: f32) -> f32 {
+        self.font_size() * ratio * (self.body_line_height() / plugins_md::BODY_LINE_HEIGHT)
+    }
+
+    /// 源码模式的行高（字号的倍数）：等宽字默认 1.65，跟着正文行高同比例变
+    pub(super) fn source_line_height(&self) -> f32 {
+        SOURCE_LINE_HEIGHT * (self.body_line_height() / plugins_md::BODY_LINE_HEIGHT)
     }
 
     pub(super) fn asset_base_dir(&self) -> Option<PathBuf> {

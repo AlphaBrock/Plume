@@ -133,6 +133,14 @@ optional = true
 default-features = false
 package = "zed-scap"
 
+# Plume patch: glyph outlines and their rasterizer, for weights a font has no face for
+# (src/glyph_outline.rs)
+[target.'cfg(target_os = "windows")'.dependencies.skrifa]
+version = "0.44"
+
+[target.'cfg(target_os = "windows")'.dependencies.zeno]
+version = "0.3.3"
+
 [target.'cfg(target_os = "windows")'.dependencies.smallvec]
 version = "1.6"
 features = [

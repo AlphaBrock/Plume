@@ -16,7 +16,7 @@ use gpui_kit::component::text::{
 };
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, Size, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, FontWeight, HighlightStyle, Hsla, ImageSource, InteractiveElement,
+    AnyElement, App, FontFeatures, FontWeight, HighlightStyle, Hsla, ImageSource, InteractiveElement,
     IntoElement, ParentElement, Pixels, SharedUri, StyleRefinement, Styled, Window, div, img,
     linear, px, relative, rems, rgb, rgba,
 };
@@ -29,6 +29,12 @@ use crate::ui::theme;
 
 /// 正文默认字号与行高（1.6×，中文段落读起来不挤）。
 pub const BODY_FONT_SIZE: f32 = 15.5;
+pub const BODY_LINE_HEIGHT: f32 = 1.6;
+/// 行高可选范围：下限刚好放得下微软雅黑一行字的上下伸（约 1.27×），再小字就会叠到邻行
+pub const BODY_LINE_HEIGHT_MIN: f32 = 1.3;
+pub const BODY_LINE_HEIGHT_MAX: f32 = 2.2;
+/// 行高按整像素排版，最小字号 11px 下每 0.1 也至少差一个像素，再细的档位看不出变化
+pub const BODY_LINE_HEIGHT_STEP: f32 = 0.1;
 /// 表格单元格内边距单一数据源（`wysiwyg_base_text_view_style` 渲染与 `wysiwyg::TableGrid` 命中测试共用）。
 pub const TABLE_CELL_PAD_X: f32 = 12.0;
 pub const TABLE_CELL_PAD_Y: f32 = 7.0;
@@ -41,8 +47,72 @@ pub const FOOTNOTE_REF_NODE: &str = "md-footnote-ref";
 pub const IMAGE_LOADING_NODE: &str = "md-img-loading";
 pub const IMAGE_FAILED_NODE: &str = "md-img-failed";
 
-pub fn body_line_height(font_size: f32) -> f32 {
-    (font_size * 1.6).round()
+/// 正文一行的高度（px），`ratio` 为字号的倍数。
+/// 只管正文、列表、引用和表格：标题用自己更紧的行高，代码块固定 1.5 倍，都不跟着变。
+pub fn body_line_height(font_size: f32, ratio: f32) -> f32 {
+    (font_size * ratio).round()
+}
+
+/// 把存下的行高归到可选档位上；不是正常数字时用默认值
+pub fn clamp_body_line_height(stored: f64) -> f32 {
+    if !stored.is_finite() {
+        return BODY_LINE_HEIGHT;
+    }
+    let ratio = stored.clamp(f64::from(BODY_LINE_HEIGHT_MIN), f64::from(BODY_LINE_HEIGHT_MAX));
+    ((ratio * 10.0).round() / 10.0) as f32
+}
+
+/// 正文默认字重、可选范围和每次调整的量。微软雅黑最细的字面是 290、最粗的是 700：
+/// 再细画出来都一样，再粗笔画之间会糊在一起，所以是 300 到 700
+pub const BODY_FONT_WEIGHT: u16 = 400;
+pub const BODY_FONT_WEIGHT_MIN: u16 = 300;
+pub const BODY_FONT_WEIGHT_MAX: u16 = 700;
+pub const BODY_FONT_WEIGHT_STEP: u16 = 100;
+
+/// 告诉文字渲染层正文字重的伪字体特性，见 `vendor/gpui_platform_windows` 的 `synthetic_weight`：
+/// 微软雅黑只有 290、400、700 三种字面，中间的字重由它沿字形轮廓把笔画加粗补出来，加粗文字也随之更粗。
+const BODY_WEIGHT_FEATURE: &str = "PLWT";
+
+/// 把存下的字重归到可选的一档上
+pub fn clamp_body_font_weight(stored: u16) -> u16 {
+    let step = BODY_FONT_WEIGHT_STEP;
+    (stored.clamp(BODY_FONT_WEIGHT_MIN, BODY_FONT_WEIGHT_MAX) + step / 2) / step * step
+}
+
+/// 正文用的字重和随它一起设的字体特性。两者要设在同一处，里面的加粗文字才知道该比正文粗多少。
+#[derive(Clone, PartialEq)]
+pub struct BodyWeight {
+    pub weight: FontWeight,
+    pub features: FontFeatures,
+}
+
+impl BodyWeight {
+    pub fn new(stored: u16) -> Self {
+        let weight = clamp_body_font_weight(stored);
+        // 细和常规有现成的字面，不用补；默认的常规和不设一样
+        if weight <= BODY_FONT_WEIGHT {
+            return Self { weight: FontWeight(f32::from(weight)), features: FontFeatures::default() };
+        }
+        Self {
+            // 多出的半个单位表示这是正文自己：正文设到 700 时，里面加粗文字要的也是 700
+            weight: FontWeight(f32::from(weight) + 0.5),
+            features: FontFeatures(Arc::new(vec![(BODY_WEIGHT_FEATURE.to_string(), u32::from(weight))])),
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.weight == FontWeight::NORMAL
+    }
+
+    pub fn apply<E: Styled>(&self, element: E) -> E {
+        element.font_weight(self.weight).font_features(self.features.clone())
+    }
+}
+
+impl Default for BodyWeight {
+    fn default() -> Self {
+        Self::new(BODY_FONT_WEIGHT)
+    }
 }
 
 pub fn heading_font_size_scaled(level: u8, body_size: f32) -> Pixels {
@@ -86,6 +156,8 @@ pub fn wysiwyg_base_text_view_style(
     code_block.text.font_family = Some(crate::ui::theme::MONO_FONT.into());
     // 未着色的标识符用语法色板的正文色，与暖色代码底配套
     code_block.text.color = Some(Hsla::from(rgb(crate::markdown::highlight::palette(dark).text)));
+    // 代码块不跟正文字重走
+    code_block.text.font_features = Some(FontFeatures::default());
     // 浅底上 Regular 偏细发虚，用 Medium；深底上浅色字本来就显粗，Regular 正好
     code_block.text.font_weight = Some(if dark { FontWeight::NORMAL } else { FontWeight::MEDIUM });
     code_block.corner_radii.top_left = Some(px(0.).into());
@@ -633,6 +705,38 @@ pub fn markdown_extensions() -> Arc<MarkdownExtensions> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_line_height_snaps_to_steps_and_keeps_the_default_look() {
+        assert_eq!(body_line_height(BODY_FONT_SIZE, clamp_body_line_height(1.6)), 25.0);
+        assert_eq!(clamp_body_line_height(0.0), BODY_LINE_HEIGHT_MIN);
+        assert_eq!(clamp_body_line_height(5.0), BODY_LINE_HEIGHT_MAX);
+        assert_eq!(clamp_body_line_height(f64::NAN), BODY_LINE_HEIGHT);
+        assert_eq!(clamp_body_line_height(1.849), 1.8);
+        // 从最小按到最大：每按一次都前进一档，每一档在最小字号下也比前一档高
+        let (mut ratio, mut steps) = (BODY_LINE_HEIGHT_MIN, 0);
+        while ratio < BODY_LINE_HEIGHT_MAX {
+            let next = clamp_body_line_height(f64::from(ratio + BODY_LINE_HEIGHT_STEP));
+            assert!(body_line_height(11.0, next) > body_line_height(11.0, ratio), "{ratio} -> {next}");
+            (ratio, steps) = (next, steps + 1);
+        }
+        assert_eq!(steps, 9);
+    }
+
+    #[test]
+    fn body_weight_snaps_to_steps_and_only_marks_what_must_be_made_up() {
+        for (stored, weight) in [(0, 300), (349, 300), (350, 400), (480, 500), (700, 700), (u16::MAX, 700)] {
+            assert_eq!(clamp_body_font_weight(stored), weight, "{stored}");
+        }
+        assert!(BodyWeight::default().is_default());
+        assert_eq!(BodyWeight::new(300).weight, FontWeight::LIGHT);
+        for stored in [300, 400] {
+            assert!(BodyWeight::new(stored).features.tag_value_list().is_empty());
+        }
+        let bold = BodyWeight::new(700);
+        assert_ne!(bold.weight, FontWeight::BOLD);
+        assert_eq!(bold.features.tag_value_list(), [(BODY_WEIGHT_FEATURE.to_string(), 700)]);
+    }
 
     #[test]
     fn alert_blockquote_parser_detects_all_github_types() {

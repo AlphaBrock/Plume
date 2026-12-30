@@ -9,6 +9,7 @@ mod dispatcher;
 mod display;
 mod events;
 mod frame_pacing;
+mod glyph_outline;
 mod graphics;
 mod keyboard;
 mod platform;

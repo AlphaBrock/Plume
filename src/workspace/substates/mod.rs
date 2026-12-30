@@ -34,7 +34,8 @@ pub(in crate::workspace) use memory_lifecycle::{
 pub(in crate::workspace) use overlay::OverlayState;
 pub(in crate::workspace) use release_notes::{NotesRow, NotesStep, ReleaseNotesState};
 pub(in crate::workspace) use source_mode::{
-    ParkedSourceView, SourceModeState, jump_beacon_intensity, resolve_source_outline_heading,
+    ParkedSourceView, SourceModeState, jump_beacon_intensity, rescaled_source_scroll,
+    resolve_source_outline_heading,
     source_beacon_line_decoration_provider,
 };
 pub(in crate::workspace) use zoom::ZoomState;

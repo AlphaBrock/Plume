@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_BLOCK_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_global_block_id() -> u64 {
+pub(crate) fn next_global_block_id() -> u64 {
     NEXT_BLOCK_ID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -118,7 +118,7 @@ mod text_util;
 #[cfg(test)]
 mod tests;
 
-pub use block::{LeafAddr, RichBlock};
+pub use block::{LeafAddr, RichBlock, encode_block_leaf_key, encode_table_cell_key};
 pub use block_ops::WhiteboardUploadFinish;
 pub use link_edit::{LinkChange, LinkDraft};
 pub use rich_text::{RichText, shift_offset};

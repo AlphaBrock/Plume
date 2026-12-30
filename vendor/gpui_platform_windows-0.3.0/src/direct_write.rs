@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui_util::{ResultExt, collections::FxHashMap, maybe};
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
 use windows::{
     Win32::{
@@ -25,6 +25,8 @@ use windows::{
 use windows_numerics::Vector2;
 
 use gpui::*;
+
+use crate::glyph_outline::{GlyphOutlines, WidenedGlyph};
 
 /// Plume patch: set when Windows broadcasts `WM_FONTCHANGE` (a font was installed or removed).
 ///
@@ -85,13 +87,48 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
     })
 }
 
-#[derive(Debug)]
+/// Plume patch: name of the pseudo font feature that carries the document's body weight.
+///
+/// Few fonts have a face for every weight (Microsoft YaHei UI has 290, 400 and 700), so asking
+/// for 500 draws exactly what 400 does. Text that carries this feature gets its weight from the
+/// heaviest face that is not too heavy, and its strokes are widened for the rest. Text without
+/// it, such as all of the interface, is drawn as before. The app sets it
+/// (`markdown::style::BODY_WEIGHT_FEATURE`); it is never passed to DirectWrite.
+const BODY_WEIGHT_FEATURE: &str = "PLWT";
+/// Bold text stays at least this much heavier than the body weight.
+const BOLD_OVER_BODY: f32 = 300.0;
+/// Stroke width, relative to the font size, that 300 units of weight (regular to bold) add.
+const BOLD_STROKE_RATIO: f32 = 1.0 / 24.0;
+
+/// The weight to draw `font` at when it asks for weights its family may lack.
+///
+/// Body text asks for half a unit more than the feature says. That tells it apart from bold text
+/// inside it, which asks for 700 whatever the body is, and from text with a weight of its own.
+fn synthetic_weight(font: &Font) -> Option<f32> {
+    let (_, body) = font
+        .features
+        .tag_value_list()
+        .iter()
+        .find(|(tag, _)| tag == BODY_WEIGHT_FEATURE)?;
+    let (body, weight) = (*body as f32, font.weight.0);
+    if weight == body + 0.5 {
+        Some(body)
+    } else {
+        (weight >= FontWeight::SEMIBOLD.0).then(|| weight.max(body + BOLD_OVER_BODY))
+    }
+}
+
+#[derive(Clone, Debug)]
 struct FontInfo {
     font_family_h: HSTRING,
     font_face: IDWriteFontFace3,
     features: IDWriteTypography,
     fallbacks: Option<IDWriteFontFallback>,
     font_collection: IDWriteFontCollection1,
+    /// Plume patch: the weight text laid out in this font is drawn at, see [`synthetic_weight`].
+    target_weight: Option<f32>,
+    /// Plume patch: how much wider the strokes are drawn, relative to the font size.
+    embolden: f32,
 }
 
 pub(crate) struct DirectWriteTextSystem {
@@ -133,6 +170,13 @@ struct DirectWriteState {
     fonts: Vec<FontInfo>,
     font_to_font_id: FxHashMap<Font, FontId>,
     font_info_cache: FxHashMap<usize, FontId>,
+    /// Plume patch: the faces in `font_info_cache` that belong to no font in `fonts`. A face that
+    /// is released leaves its address, by which it is looked up, to a face of another font.
+    served_faces: Vec<IDWriteFontFace3>,
+    /// Plume patch: fonts with widened strokes, by the font they are made from and the weight
+    /// that is made up.
+    emboldened: FxHashMap<(FontId, u32), FontId>,
+    outlines: Mutex<GlyphOutlines>,
     tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
@@ -204,6 +248,9 @@ impl DirectWriteTextSystem {
                 fonts: Vec::new(),
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
+                served_faces: Vec::new(),
+                emboldened: FxHashMap::default(),
+                outlines: Mutex::default(),
                 tab_intervals: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
@@ -292,6 +339,66 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 }
 
 impl DirectWriteState {
+    /// Plume patch: `font_id`, or a font like it that draws `font_face` if it has another face.
+    ///
+    /// Looking up the family and style of a real italic can find the slanted upright one, whose
+    /// glyphs are numbered differently.
+    fn font_with_face(&mut self, font_id: FontId, font_face: &IDWriteFontFace3) -> FontId {
+        let font = &self.fonts[font_id.0];
+        if is_same_face(&font.font_face, font_face) {
+            return font_id;
+        }
+        let mut font = font.clone();
+        font.font_face = font_face.clone();
+        self.fonts.push(font);
+        FontId(self.fonts.len() - 1)
+    }
+
+    /// Plume patch: the font that draws `font_id` with `lacking` units of weight made up.
+    fn emboldened(&mut self, font_id: FontId, lacking: f32) -> FontId {
+        if lacking <= 0.0 {
+            return font_id;
+        }
+        let next = FontId(self.fonts.len());
+        let id = *self
+            .emboldened
+            .entry((font_id, lacking.to_bits()))
+            .or_insert(next);
+        if id == next {
+            let mut info = self.fonts[font_id.0].clone();
+            info.target_weight = None;
+            info.embolden = lacking / 300.0 * BOLD_STROKE_RATIO;
+            self.fonts.push(info);
+        }
+        id
+    }
+
+    /// Plume patch: the coverage of a glyph whose strokes are widened, with the pixels it is
+    /// for; `None` if DirectWrite draws the glyph as it is.
+    fn widened_glyph(&self, params: &RenderGlyphParams) -> Option<(Bounds<DevicePixels>, Vec<u8>)> {
+        let font = &self.fonts[params.font_id.0];
+        if font.embolden <= 0.0 || params.is_emoji {
+            return None;
+        }
+        let (rendering_mode, grid_fit_mode) = self.rendering_mode(params).ok()?;
+        let size = params.font_size.as_f32() * params.scale_factor;
+        self.outlines.lock().rasterize(
+            &font.font_face,
+            &WidenedGlyph {
+                glyph_id: params.glyph_id.0 as u16,
+                size,
+                widen: font.embolden * size,
+                origin: (
+                    params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32,
+                    params.subpixel_variant.y as f32 / gpui::SUBPIXEL_VARIANTS_Y as f32,
+                ),
+                hinted: grid_fit_mode != DWRITE_GRID_FIT_MODE_DISABLED,
+                symmetric: rendering_mode == DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                subpixel: params.subpixel_rendering,
+            },
+        )
+    }
+
     fn select_and_cache_font(
         &mut self,
         components: &DirectWriteComponents,
@@ -312,8 +419,13 @@ impl DirectWriteState {
 
             let font_id = FontId(this.fonts.len());
             let font_face_key = info.font_face.cast::<IUnknown>().unwrap().as_raw().addr();
+            // Plume patch: a face maps back to the font that draws it unchanged; `DrawGlyphRun`
+            // finds the widened one from there.
+            let plain = info.target_weight.is_none();
             this.fonts.push(info);
-            this.font_info_cache.insert(font_face_key, font_id);
+            if plain {
+                this.font_info_cache.insert(font_face_key, font_id);
+            }
             Some(font_id)
         };
 
@@ -447,14 +559,49 @@ impl DirectWriteState {
         Ok(direct_write_features)
     }
 
+    /// Plume patch: for text drawn at a synthetic weight, picks the heaviest face that is not
+    /// heavier, since strokes can only be widened.
     unsafe fn make_font_from_font_collection(
+        font: &Font,
+        collection: &IDWriteFontCollection1,
+        factory: &IDWriteFactory4,
+        system_font_collection: &IDWriteFontCollection1,
+        system_ui_font_name: &SharedString,
+    ) -> Option<FontInfo> {
+        let make = |weight| unsafe {
+            Self::make_font_with_weight(
+                font,
+                weight,
+                collection,
+                factory,
+                system_font_collection,
+                system_ui_font_name,
+            )
+        };
+        let Some(target) = synthetic_weight(font) else {
+            return make(font.weight);
+        };
+        let mut weight = target.min(FontWeight::BLACK.0);
+        loop {
+            let mut info = make(FontWeight(weight))?;
+            let found = unsafe { info.font_face.GetWeight() }.0 as f32;
+            if found <= target || weight <= FontWeight::NORMAL.0 {
+                info.target_weight = Some(target);
+                return Some(info);
+            }
+            weight -= 100.0;
+        }
+    }
+
+    unsafe fn make_font_with_weight(
         &Font {
             ref family,
             ref features,
             ref fallbacks,
-            weight,
+            weight: _,
             style,
         }: &Font,
+        weight: FontWeight,
         collection: &IDWriteFontCollection1,
         factory: &IDWriteFactory4,
         system_font_collection: &IDWriteFontCollection1,
@@ -496,6 +643,8 @@ impl DirectWriteState {
                     features: direct_write_features,
                     fallbacks,
                     font_collection: collection.clone(),
+                    target_weight: None,
+                    embolden: 0.0,
                 };
                 Some(font_info)
             });
@@ -700,6 +849,20 @@ impl DirectWriteState {
                 break_ligatures = !break_ligatures;
             }
 
+            // Plume patch: where each run ends (UTF-16) and the weight it is drawn at.
+            let mut run_weights = SmallVec::<[(u32, Option<f32>); 4]>::new();
+            if font_runs
+                .iter()
+                .any(|run| self.fonts[run.font_id.0].target_weight.is_some())
+            {
+                let (mut start, mut end) = (0, 0);
+                for run in font_runs {
+                    end += text[start..start + run.len].encode_utf16().count() as u32;
+                    start += run.len;
+                    run_weights.push((end, self.fonts[run.font_id.0].target_weight));
+                }
+            }
+
             self.index_converter.reset(text);
             self.run_order_scratch.clear();
             let mut renderer_context = RendererContext {
@@ -708,6 +871,7 @@ impl DirectWriteState {
                 runs: Vec::new(),
                 runs_in_visual_order: true,
                 layout: &text_layout,
+                run_weights,
                 width: 0.0,
             };
             text_layout.Draw(
@@ -902,6 +1066,9 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<Bounds<DevicePixels>> {
+        if let Some((bounds, _)) = self.widened_glyph(params) {
+            return Ok(bounds);
+        }
         let color_layers = if params.is_emoji {
             self.color_layers(components, params)
                 .context("Failed to measure color glyph layers")
@@ -984,6 +1151,13 @@ impl DirectWriteState {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<Vec<u8>> {
+        if let Some((bounds, mask)) = self.widened_glyph(params) {
+            anyhow::ensure!(bounds == glyph_bounds, "the glyph has other bounds");
+            if !params.subpixel_rendering {
+                return Ok(mask);
+            }
+            return Ok(mask.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 0]).collect());
+        }
         let glyph_analysis = self.glyph_analysis(components, params)?;
         if !params.subpixel_rendering {
             let mut bitmap_data =
@@ -1326,6 +1500,7 @@ struct RendererContext<'t, 'a, 'b> {
     runs: Vec<ShapedRun>,
     runs_in_visual_order: bool,
     layout: &'b IDWriteTextLayout,
+    run_weights: SmallVec<[(u32, Option<f32>); 4]>,
     width: f32,
 }
 
@@ -1463,14 +1638,28 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                             .select_and_cache_font(context.components, &font)
                             .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
                     };
+                    let font_id = context.text_system.font_with_face(font_id, font_face);
                     context
                         .text_system
                         .font_info_cache
                         .insert(font_face_key, font_id);
+                    context.text_system.served_faces.push(font_face.clone());
                     windows::core::Result::Ok(font_id)
                 },
                 Ok,
             )?;
+        // Plume patch: the face may be a fallback of another weight, so what is lacking is
+        // measured from the face that is actually drawn.
+        let run = context
+            .run_weights
+            .partition_point(|(end, _)| *end <= desc.textPosition);
+        let font_id = match context.run_weights.get(run) {
+            Some((_, Some(target))) => {
+                let lacking = target - outline_weight(font_face);
+                context.text_system.emboldened(font_id, lacking)
+            }
+            _ => font_id,
+        };
 
         if let Some(text) = text {
             // Tabs have layout advances but no glyph advances. Keep invisible
@@ -1776,6 +1965,64 @@ fn get_font_names_from_collection(
     }
 }
 
+/// Plume patch: whether two faces have the same outlines and glyph numbers.
+fn is_same_face(a: &IDWriteFontFace3, b: &IDWriteFontFace3) -> bool {
+    let file = |face: &IDWriteFontFace3| unsafe {
+        let mut count = 1;
+        let mut file = None;
+        face.GetFiles(&mut count, Some(&mut file)).ok()?;
+        let file: IDWriteFontFile = file?;
+        let mut key = std::ptr::null_mut();
+        let mut len = 0;
+        file.GetReferenceKey(&mut key, &mut len).ok()?;
+        // The key lives as long as the file object.
+        Some(std::slice::from_raw_parts(key.cast::<u8>(), len as usize).to_vec())
+    };
+    let traits = |face: &IDWriteFontFace3| unsafe {
+        (
+            face.GetIndex(),
+            face.GetSimulations(),
+            face.GetWeight(),
+            face.GetStretch(),
+            face.GetStyle(),
+        )
+    };
+    traits(a) == traits(b) && file(a) == file(b)
+}
+
+/// Plume patch: the weight of the outlines of a face, which is less than its weight if DirectWrite
+/// makes it bold.
+fn outline_weight(font_face: &IDWriteFontFace3) -> f32 {
+    unsafe {
+        let weight = font_face.GetWeight().0 as f32;
+        if !font_face
+            .GetSimulations()
+            .contains(DWRITE_FONT_SIMULATIONS_BOLD)
+        {
+            return weight;
+        }
+        let mut table = std::ptr::null_mut();
+        let mut len = 0;
+        let mut context = std::ptr::null_mut();
+        let mut exists = windows::core::BOOL::default();
+        let read = font_face.TryGetFontTable(
+            u32::from_le_bytes(*b"OS/2"),
+            &mut table,
+            &mut len,
+            &mut context,
+            &mut exists,
+        );
+        if read.is_err() || !exists.as_bool() {
+            return weight;
+        }
+        // usWeightClass
+        let class = (len >= 6).then(|| std::slice::from_raw_parts(table.cast::<u8>().add(4), 2));
+        let class = class.map(|class| f32::from(u16::from_be_bytes([class[0], class[1]])));
+        font_face.ReleaseFontTable(context);
+        class.filter(|&class| class < weight).unwrap_or(weight)
+    }
+}
+
 fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<Font> {
     let localized_family_name = unsafe { font_face.GetFamilyNames().log_err() }?;
     let family_name = get_name(localized_family_name, locale).log_err()?;
@@ -1804,6 +2051,9 @@ fn apply_font_features(
     let mut feature_calt = make_direct_write_feature("calt", 1);
 
     for (tag, value) in tag_values {
+        if tag == BODY_WEIGHT_FEATURE {
+            continue;
+        }
         if tag.as_str() == "liga" && *value == 0 {
             feature_liga.parameter = 0;
             continue;
@@ -1963,14 +2213,97 @@ fn is_line_separator(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::DirectWriteTextSystem;
+    use super::{BODY_WEIGHT_FEATURE, DirectWriteTextSystem};
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::Result;
     use gpui::{
-        Font, FontRun, FontWeight, PlatformTextSystem, TextRun, TextSystem, WindowTextSystem, px,
+        Font, FontFeatures, FontId, FontRun, FontWeight, PlatformTextSystem, RenderGlyphParams,
+        TextRun, TextSystem, WindowTextSystem, point, px,
     };
     use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+
+    /// Text that carries the body weight: every step draws heavier than the one before, bold
+    /// stays heavier than the body, and text without it is not touched.
+    #[test]
+    fn made_up_weights_draw_the_face_that_was_shaped() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let faces = ["Regular", "Italic", "Medium", "MediumItalic"]
+            .map(|face| std::fs::read(folder.join(format!("JetBrainsMonoNL-{face}.ttf"))));
+        fonts.add_fonts(
+            faces
+                .into_iter()
+                .map(|face| Ok(std::borrow::Cow::Owned(face?)))
+                .collect::<Result<_>>()?,
+        )?;
+        for (weight, body) in [(500.5, 500), (600.5, 600), (700.5, 700), (700.0, 700)] {
+            let font_id = fonts.font_id(&Font {
+                family: "JetBrains Mono NL".into(),
+                weight: FontWeight(weight),
+                style: gpui::FontStyle::Italic,
+                features: FontFeatures(Arc::new(vec![(BODY_WEIGHT_FEATURE.into(), body)])),
+                ..Default::default()
+            })?;
+            let layout = fonts.layout_line("a a", px(16.0), &[FontRun { font_id, len: 3 }]);
+            let (shaped, space) = layout
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph)))
+                .find(|(_, glyph)| glyph.index == 1)
+                .unwrap();
+            // Upright and italic faces number spaces differently.
+            assert_eq!(fonts.glyph_for_char(shaped, ' '), Some(space.id), "{weight}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_weights_are_made_up_by_widening_strokes() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let ink = |weight: f32, body: Option<u32>| -> Result<(u64, FontId)> {
+            let features = body.map_or_else(FontFeatures::default, |body| {
+                FontFeatures(Arc::new(vec![(BODY_WEIGHT_FEATURE.into(), body)]))
+            });
+            let font_id = fonts.font_id(&Font {
+                family: "Segoe UI".into(),
+                weight: FontWeight(weight),
+                features,
+                ..Default::default()
+            })?;
+            let layout = fonts.layout_line("n", px(16.0), &[FontRun { font_id, len: 1 }]);
+            let run = &layout.runs[0];
+            let mut ink = [0u64; 2];
+            for (subpixel_rendering, ink) in [false, true].into_iter().zip(&mut ink) {
+                let params = RenderGlyphParams {
+                    font_id: run.font_id,
+                    glyph_id: run.glyphs[0].id,
+                    font_size: px(16.0),
+                    subpixel_variant: point(0, 0),
+                    scale_factor: 1.5,
+                    is_emoji: false,
+                    subpixel_rendering,
+                    dilation: 0,
+                };
+                let bounds = fonts.glyph_raster_bounds(&params)?;
+                let (_, mask) = fonts.rasterize_glyph(&params, bounds)?;
+                *ink = mask.iter().map(|&c| u64::from(c)).sum();
+            }
+            assert!(ink[0] > 0 && ink[1] > 0);
+            Ok((ink[0] + ink[1], run.font_id))
+        };
+        let mut last = ink(400.0, None)?;
+        for body in [500, 600, 700] {
+            let next = ink(body as f32 + 0.5, Some(body))?;
+            assert!(next.0 > last.0, "{body}: {} <= {}", next.0, last.0);
+            assert!(ink(700.0, Some(body))?.0 > next.0, "bold at {body}");
+            last = next;
+        }
+        // The interface, which asks for the same weights without the feature, keeps its fonts.
+        assert_eq!(ink(400.0, None)?.0, ink(400.0, Some(500))?.0);
+        assert_eq!(ink(700.0, None)?.0, ink(700.0, Some(400))?.0);
+        Ok(())
+    }
 
     #[test]
     fn tab_intervals_are_cached_by_font_and_size() -> Result<()> {

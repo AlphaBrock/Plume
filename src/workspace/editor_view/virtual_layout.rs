@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::markdown::richtext::{RichBlock, RichDoc, RichText};
 use crate::workspace::types::{
-    DetailsSpan, MeasureCache, PlanKey, PlanMemo, block_has_async_content, estimate_block_height,
+    DetailsSpan, MeasureCache, PlanKey, PlanMemo, TextKey, block_has_async_content, estimate_block_height,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +142,7 @@ pub(super) fn virtual_overscan_px(view_h: f32) -> f32 {
 pub(super) fn plan_virtual_blocks(
     doc: &RichDoc,
     cache: &mut MeasureCache,
-    env: (u32, u32, u8, u32),
+    env: (u32, TextKey, u8, u32),
     scroll_top: f32,
     view_h: f32,
     virtual_on: bool,
@@ -421,6 +421,42 @@ mod virtual_tests {
     use super::*;
     use crate::workspace::types::{MeasureKey, Measured, quote_edges};
 
+    /// 默认字号、行高、字重
+    const TEXT: TextKey = (15.5f32.to_bits(), 25.0f32.to_bits(), 400.0f32.to_bits());
+
+    /// 行高变了：没测过的块按新行高估，测过的沿用旧高度并记为过期，进视口后重量
+    #[test]
+    fn changing_the_line_height_reestimates_blocks_and_marks_measured_ones_stale() {
+        use crate::markdown::style::{BODY_FONT_SIZE, body_line_height};
+
+        let doc = RichDoc::from_markdown("# T\n\npara\n\n| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\n```rs\nx\n```\n", None);
+        let table = doc.blocks.iter().position(|b| matches!(b, RichBlock::Table { .. })).unwrap();
+        let code = doc.blocks.iter().position(|b| matches!(b, RichBlock::CodeBlock { .. })).unwrap();
+        let est = |ratio: f32| {
+            let lh = body_line_height(BODY_FONT_SIZE, ratio);
+            move |i: usize| estimate_block_height(&doc.blocks[i], lh)
+        };
+        let (low, default, high) = (est.clone()(1.3), est.clone()(1.6), est(2.2));
+        assert_eq!(default(table), 143.0, "默认行高下和以前一样：20 + 3 行 × 41");
+        for i in [1, table] {
+            assert!(low(i) < default(i) && default(i) < high(i), "block {i}");
+        }
+        assert_eq!(low(code), high(code), "代码块不跟着变");
+
+        let doc = RichDoc::from_markdown("one\n\ntwo\n", None);
+        let mut cache = MeasureCache::default();
+        let mut plan = |lh: f32, weight: f32| {
+            let env = (820, (15.5f32.to_bits(), lh.to_bits(), weight.to_bits()), 0, 1.0f32.to_bits());
+            let _ = plan_virtual_blocks(&doc, &mut cache, env, 0.0, 700.0, true, lh, &[], &[], 0);
+            cache.env_gen
+        };
+        let first = plan(25.0, 400.0);
+        assert_eq!(plan(25.0, 400.0), first, "没变就不重量");
+        let taller = plan(34.0, 400.0);
+        assert_ne!(taller, first);
+        assert_ne!(plan(34.0, 300.0), taller, "字重会影响折行，也要重量");
+    }
+
     #[test]
     fn scroll_anchor_ignores_rounding_leftovers_that_would_make_an_idle_page_creep() {
         // 125% 缩放下占位取整后和预计位置差一个设备像素（0.8px）：静止时每次光标闪烁都会走到这里
@@ -471,7 +507,7 @@ mod virtual_tests {
         }
         let doc = RichDoc::from_markdown(&md, None);
         let mut cache = MeasureCache::default();
-        let env = (1000, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
+        let env = (1000, TEXT, 0, 1.0f32.to_bits());
         let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false, false, false];
         let pinned = [Some(0), None, Some(1), None, None];
 
@@ -545,8 +581,8 @@ mod virtual_tests {
         let mut cache = MeasureCache::default();
         let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false, false, false];
         let pinned = [Some(0), None, Some(1), None, None];
-        let env_narrow = (760, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
-        let env_wide = (820, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
+        let env_narrow = (760, TEXT, 0, 1.0f32.to_bits());
+        let env_wide = (820, TEXT, 0, 1.0f32.to_bits());
         let _ = plan_virtual_blocks(&doc, &mut cache, env_narrow, 0.0, 700.0, true, 25.0, &pinned, &[], FIRST_MEASURE_PER_FRAME);
         let far_idx = doc.blocks.len() - 1;
         let far_block = &doc.blocks[far_idx];
@@ -589,7 +625,7 @@ mod virtual_tests {
         let doc = RichDoc::from_markdown(&md, None);
         let total = doc.blocks.len();
         let mut cache = MeasureCache::default();
-        let env = (800, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
+        let env = (800, TEXT, 0, 1.0f32.to_bits());
         let state_fn = |idx: usize, _id: u64| [idx == 0, false, false, false, false, false, false, false, false, false];
         let pinned = [Some(0), None, Some(1)];
         let budget = 48;
@@ -651,7 +687,7 @@ mod virtual_tests {
         }
         let doc = RichDoc::from_markdown(&md, None);
         let total = doc.blocks.len();
-        let env = (800, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
+        let env = (800, TEXT, 0, 1.0f32.to_bits());
         let key_for = |i: usize| MeasureKey {
             block_fp: doc.blocks[i].content_fingerprint(),
             nest: doc.nest_of(i).to_vec(),
@@ -720,7 +756,7 @@ mod virtual_tests {
             }
             RichDoc::from_markdown(&md, None)
         };
-        let env = (1000, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
+        let env = (1000, TEXT, 0, 1.0f32.to_bits());
         let plan = |doc: &RichDoc, cache: &mut MeasureCache, top: f32| {
             let _ = plan_virtual_blocks(doc, cache, env, top, 800.0, true, 25.0, &[], &[], FIRST_MEASURE_PER_FRAME);
         };
@@ -793,7 +829,7 @@ mod virtual_tests {
             .map(|r| matches!(r, DetailsBlockRole::Hidden))
             .collect();
         let mut cache = MeasureCache::default();
-        let env = (820, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
+        let env = (820, TEXT, 0, 1.0f32.to_bits());
         let (flags, tops, _) =
             plan_virtual_blocks(&doc, &mut cache, env, 0.0, 800.0, true, 25.0, &[Some(0)], &hidden, FIRST_MEASURE_PER_FRAME);
         assert!(flags[1], "details header must render");
@@ -848,7 +884,7 @@ mod virtual_tests {
         }
         let doc = RichDoc::from_markdown(&md, None);
         let mut cache = MeasureCache::default();
-        let env = (820, 15.5f32.to_bits(), 0, 1.0f32.to_bits());
+        let env = (820, TEXT, 0, 1.0f32.to_bits());
         let pinned = [Some(0), None, Some(1)];
         let (flags_paused, _, left_paused) =
             plan_virtual_blocks(&doc, &mut cache, env, 0.0, 900.0, true, 25.0, &pinned, &[], 0);

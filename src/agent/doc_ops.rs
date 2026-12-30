@@ -1,4 +1,4 @@
-//! AI 写入的编辑引擎（纯函数，不依赖 GPUI）。设计见 `docs/AGENT_MCP_DESIGN.md` 第 6.1 节。
+//! AI 写入的编辑引擎（纯函数，不依赖 GPUI）。设计见 `docs/design/AGENT_MCP_DESIGN.md` 第 6.1 节。
 //!
 //! 所有写操作都换算成对 Markdown 全文的文本拼接：块引用或 `old_text` 先换算成字节区间，拼接后重新解析，
 //! 再按块指纹做最长公共子序列匹配，得出哪些块变了。

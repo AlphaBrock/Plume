@@ -44,7 +44,7 @@ impl MarkdownWorkspace {
             self.flow_shift_anim = None;
             return;
         }
-        let default_step = (self.font_size() * 1.65 * 0.58).clamp(11.0, 22.0);
+        let default_step = (self.line_px(1.65) * 0.58).clamp(11.0, 22.0);
         let step = step_px
             .map(|h| (h * 0.58).clamp(default_step, 46.0))
             .unwrap_or(default_step);
@@ -79,7 +79,7 @@ impl MarkdownWorkspace {
             self.flow_shift_anim = None;
             return;
         }
-        let default_step = (self.font_size() * 1.65 * 0.58).clamp(11.0, 22.0);
+        let default_step = (self.line_px(1.65) * 0.58).clamp(11.0, 22.0);
         let step = step_px
             .map(|h| (h * 0.58).clamp(default_step, 46.0))
             .unwrap_or(default_step);
@@ -368,7 +368,7 @@ impl MarkdownWorkspace {
                 let from_idx = self.current_block_index() + 1;
                 self.trigger_flow_collapse(
                     from_idx,
-                    Some((removed as f32) * self.font_size() * 1.65),
+                    Some((removed as f32) * self.line_px(1.65)),
                     cx,
                 );
             }
@@ -393,7 +393,7 @@ impl MarkdownWorkspace {
             if removed_lines > 0 {
                 self.trigger_flow_collapse(
                     addr.block_index() + 1,
-                    Some((removed_lines as f32) * self.font_size() * 1.5),
+                    Some((removed_lines as f32) * self.line_px(1.5)),
                     cx,
                 );
             }
@@ -567,7 +567,7 @@ impl MarkdownWorkspace {
             if removed > 0 {
                 self.trigger_flow_collapse(
                     self.current_block_index() + 1,
-                    Some((removed as f32) * self.font_size() * 1.65),
+                    Some((removed as f32) * self.line_px(1.65)),
                     cx,
                 );
             }
@@ -592,7 +592,7 @@ impl MarkdownWorkspace {
             if removed_lines > 0 {
                 self.trigger_flow_collapse(
                     addr.block_index() + 1,
-                    Some((removed_lines as f32) * self.font_size() * 1.5),
+                    Some((removed_lines as f32) * self.line_px(1.5)),
                     cx,
                 );
             }
@@ -981,7 +981,7 @@ impl MarkdownWorkspace {
             if self.mode == EditorViewMode::Wysiwyg && new_len != prev_len {
                 let cur_idx = self.current_block_index();
                 let diff = new_len.abs_diff(prev_len) as f32;
-                let step = Some(diff * self.font_size() * 1.65);
+                let step = Some(diff * self.line_px(1.65));
                 if new_len > prev_len {
                     self.trigger_flow_expand(cur_idx, step, cx);
                 } else {
@@ -1001,7 +1001,7 @@ impl MarkdownWorkspace {
             if self.mode == EditorViewMode::Wysiwyg && new_len != prev_len {
                 let cur_idx = self.current_block_index();
                 let diff = new_len.abs_diff(prev_len) as f32;
-                let step = Some(diff * self.font_size() * 1.65);
+                let step = Some(diff * self.line_px(1.65));
                 if new_len > prev_len {
                     self.trigger_flow_expand(cur_idx, step, cx);
                 } else {
