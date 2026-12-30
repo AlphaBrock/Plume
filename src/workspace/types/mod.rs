@@ -226,6 +226,7 @@ pub(super) enum PaletteAction {
     StartPresentation(bool),
     OpenScratchBoard,
     ToggleVoiceDictation,
+    ToggleMeetingMode,
     ToggleTypewriter,
     SetPageWidth(crate::storage::PageWidth),
     InsertCodeBlock,

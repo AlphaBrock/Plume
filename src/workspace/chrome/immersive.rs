@@ -21,6 +21,8 @@ pub(in crate::workspace) enum ImmersiveKind {
     Focus,
     /// 演示模式：文档分页全屏放映（`workspace::present`）
     Present,
+    /// 会议模式：双轨实时转写 + 左纪要右逐字稿独立页面（`workspace::meeting`）
+    Meeting,
 }
 
 /// 一种沉浸模式的配置
@@ -44,6 +46,11 @@ impl ImmersiveKind {
             Self::Present => ImmersiveSpec {
                 os_fullscreen: true,
                 exit_tip: |locale| locale.text("present_exit_tip"),
+                exit_icon: "icons/x.svg",
+            },
+            Self::Meeting => ImmersiveSpec {
+                os_fullscreen: false,
+                exit_tip: |locale| locale.text("meeting_exit_tip"),
                 exit_icon: "icons/x.svg",
             },
         }
@@ -130,6 +137,8 @@ impl MarkdownWorkspace {
         }
         if state.kind == ImmersiveKind::Present {
             self.end_presentation(window, cx);
+        } else if state.kind == ImmersiveKind::Meeting {
+            self.finish_meeting_mode(window, cx);
         }
         self.sidebar_tween.animate_to(self.sidebar_outer_target());
         self.format_bar_tween.animate_to(self.format_bar_target());

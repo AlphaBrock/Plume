@@ -273,6 +273,11 @@ impl MarkdownWorkspace {
         let shortcuts_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.text("shortcuts_search_placeholder"))
         });
+        let meeting_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.text("meeting_search_placeholder"))
+        });
+        let meeting_edit_input = cx.new(|cx| InputState::new(window, cx));
+        let meeting_rename_input = cx.new(|cx| InputState::new(window, cx));
         let command_state = cx.new(|cx| CommandState::new(window, cx));
 
         let mut subscriptions = Vec::new();
@@ -385,6 +390,48 @@ impl MarkdownWorkspace {
             |_this, _state, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &meeting_search_input,
+            window,
+            |this, state, event: &InputEvent, _window, cx| {
+                if this.suppress_sync {
+                    return;
+                }
+                if matches!(event, InputEvent::Change)
+                    && let Some(m) = &mut this.meeting
+                {
+                    m.search_query = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &meeting_edit_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if this.suppress_sync {
+                    return;
+                }
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.meeting_commit_edit_entry(window, cx);
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &meeting_rename_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if this.suppress_sync {
+                    return;
+                }
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.meeting_commit_rename_speaker(true, window, cx);
                 }
             },
         ));
@@ -1057,6 +1104,13 @@ impl MarkdownWorkspace {
             agent: Default::default(),
             asr: AsrUiState::default(),
             asr_service: crate::asr::service::DictationService::new(),
+            meeting: None,
+            meeting_service: crate::asr::meeting_service::MeetingService::new(),
+            #[cfg(windows)]
+            meeting_audio_player: None,
+            meeting_search_input,
+            meeting_edit_input,
+            meeting_rename_input,
             pending_doc_open: None,
             pending_doc_open_seq: 0,
             pending_doc_cancel_gen: 0,

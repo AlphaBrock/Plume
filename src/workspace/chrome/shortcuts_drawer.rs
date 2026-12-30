@@ -408,6 +408,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     &[&["Alt", "Shift", "V"]],
                     "voice dictation speech mic asr yuyin tingxie",
                 ),
+                ShortcutRow::key(
+                    locale.text("sc_meeting_mode"),
+                    &[&["Alt", "Shift", "M"]],
+                    "meeting mode conference transcript dual track huiyi moshi zhuzigao",
+                ),
                 ShortcutRow::key(locale.text("sc_select_all"), &[&["Ctrl", "A"]], "select all quanxuan"),
                 ShortcutRow::key(
                     locale.text("sc_extend_selection"),

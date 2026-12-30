@@ -37,7 +37,12 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.show_home || self.presenting() || self.whiteboard_editor.is_some() || self.image_viewer.is_some() {
+        if self.show_home
+            || self.presenting()
+            || self.in_meeting_mode()
+            || self.whiteboard_editor.is_some()
+            || self.image_viewer.is_some()
+        {
             self.asr.bar_last = None;
             return None;
         }

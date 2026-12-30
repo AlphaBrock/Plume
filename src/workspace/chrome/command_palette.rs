@@ -247,6 +247,14 @@ impl MarkdownWorkspace {
             ),
             (
                 CommandItem::new()
+                    .label(locale.text("cmd_meeting_mode"))
+                    .icon(lucide_icon("icons/headphones.svg"))
+                    .keywords(["meeting", "conference", "transcript", "huiyi", "hy", "zhuzigao", "会议", "会议模式", "纪要", "逐字稿"])
+                    .checked(self.in_meeting_mode()),
+                PaletteAction::ToggleMeetingMode,
+            ),
+            (
+                CommandItem::new()
                     .label(locale.text("cmd_toggle_typewriter"))
                     .icon(lucide_icon("icons/type.svg"))
                     .checked(self.prefs.typewriter_mode),
@@ -638,6 +646,7 @@ impl MarkdownWorkspace {
             }
             PaletteAction::OpenScratchBoard => self.open_scratch_whiteboard(window, cx),
             PaletteAction::ToggleVoiceDictation => self.toggle_dictation(window, cx),
+            PaletteAction::ToggleMeetingMode => self.toggle_meeting_mode(window, cx),
             // 没有打开的文档时进不了专注模式，也就别从主页切走
             PaletteAction::ToggleFocusMode if !self.tabs.is_empty() => {
                 self.show_editor_area(window, cx);

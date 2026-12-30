@@ -7,9 +7,11 @@
 
 pub mod engine;
 pub mod gzip;
+pub mod meeting_service;
 pub mod models;
 pub mod resample;
 pub mod service;
+pub mod wav;
 
 #[cfg(test)]
 mod tests {

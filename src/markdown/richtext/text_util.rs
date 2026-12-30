@@ -196,26 +196,36 @@ pub(super) fn extract_html_attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
-/// 从 HTML 块中解析 `<video src="...">` 或 `<video><source src="..."></video>` 的视频源地址。
+/// 从 HTML 块中解析 `<video src="...">` / `<audio src="...">` 或 `<video|audio><source src="..."></video|audio>` 的媒体源地址。
 pub fn extract_video_src(html: &str) -> Option<String> {
     let trimmed = html.trim();
     let lower = trimmed.to_ascii_lowercase();
-    let video_at = lower.find("<video")?;
-    let after_video = lower.as_bytes().get(video_at + 6).copied();
-    if !matches!(after_video, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
+    let (tag_at, tag_len) = match (lower.find("<video"), lower.find("<audio")) {
+        (Some(v), Some(a)) => if v <= a { (v, 6) } else { (a, 6) },
+        (Some(v), None) => (v, 6),
+        (None, Some(a)) => (a, 6),
+        (None, None) => return None,
+    };
+    let after_tag = lower.as_bytes().get(tag_at + tag_len).copied();
+    if !matches!(after_tag, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
         return None;
     }
-    let open_end = trimmed[video_at..].find('>')? + video_at + 1;
-    let video_open = &trimmed[video_at..open_end];
-    if let Some(src) = extract_html_attr(video_open, "src") {
+    let open_end = trimmed[tag_at..].find('>')? + tag_at + 1;
+    let media_open = &trimmed[tag_at..open_end];
+    if let Some(src) = extract_html_attr(media_open, "src") {
         return Some(src);
     }
-    // 兼容 `<video controls><source src="..." type="video/mp4"></video>`
+    // 兼容 `<video controls><source src="..." type="video/mp4"></video>` 与 `<audio controls><source ...></audio>`
     let body = &trimmed[open_end..];
     let body_lower = body.to_ascii_lowercase();
     let src_at = body_lower.find("<source")?;
     let src_end = body[src_at..].find('>')? + src_at + 1;
     extract_html_attr(&body[src_at..src_end], "src")
+}
+
+/// 插入音频时写进文档的标准 HTML（供会议可选录音回放卡片使用）
+pub fn audio_html(src: &str) -> String {
+    format!("<audio src=\"{}\" controls></audio>", html_attr_escape(src.trim()))
 }
 
 

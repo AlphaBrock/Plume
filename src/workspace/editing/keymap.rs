@@ -413,6 +413,24 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
+                if self
+                    .meeting
+                    .as_ref()
+                    .is_some_and(|m| m.editing_entry_id.is_some())
+                {
+                    self.meeting_cancel_edit_entry(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if self
+                    .meeting
+                    .as_ref()
+                    .is_some_and(|m| m.renaming_entry_id.is_some())
+                {
+                    self.meeting_cancel_rename_speaker(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(head) = self.head_pos().filter(|_| self.cross_selection().is_some()) {
                     self.place_caret(head.leaf, Caret::new(head.offset), false);
                     cx.notify();
@@ -675,6 +693,13 @@ impl MarkdownWorkspace {
                 }
                 _ => {}
             }
+        }
+
+        // 进入 / 退出会议模式（Alt+Shift+M，主页与编辑页均可用）
+        if alt && shift && !ctrl && key == "m" {
+            self.toggle_meeting_mode(window, cx);
+            cx.stop_propagation();
+            return;
         }
 
         if self.show_home {

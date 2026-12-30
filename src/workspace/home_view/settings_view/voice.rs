@@ -212,6 +212,20 @@ impl MarkdownWorkspace {
                     .into_any_element(),
                 pal,
             ),
+            settings_row(
+                locale.text("settings_meeting_save_audio").to_string(),
+                Some(locale.text("settings_meeting_save_audio_desc").to_string()),
+                Switch::new("set-meeting-save-audio")
+                    .small()
+                    .checked(self.prefs.meeting_save_audio)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.prefs.meeting_save_audio = *checked;
+                        storage::save_prefs(&this.prefs);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                pal,
+            ),
         ];
 
         #[cfg(windows)]

@@ -467,7 +467,12 @@ impl MarkdownWorkspace {
             self.pending_close = None;
         }
         let tab_id = self.tabs[self.active_tab].id;
-        let content = self.current_markdown(cx);
+        let raw_content = self.current_markdown(cx);
+        let content = if self.in_meeting_mode() {
+            self.meeting_merged_markdown(&raw_content, cx)
+        } else {
+            raw_content
+        };
         let saved_hash = content_hash(&content);
         let format = self.doc.file_format;
         let existing = if save_as {

@@ -283,11 +283,20 @@
 | :--- | :--- | :--- | :---: |
 | **阶段 0：原型验证** | `vendor/tinyasr` 接入、WASAPI 双轨（含 Process Loopback）、有状态重采样、真机中英混说 + 热词 + 内存回收验证 | 单元测试全绿；Release 实测 RTF < 0.6、双轨共享权重增量 < 15 MB、卸载回收 > 90% | **✅ 已完成** |
 | **阶段 1：编辑器行内实时听写** | `%LOCALAPPDATA%\Plume\models\asr\` 模型管理器（WinHTTP 流式下载 + SHA-256 + 镜像/手动导入）+ 底部浮动听写条 + WYSIWYG/源码组合态写入 + 文档热词偏置 + 静默内存自动卸载 + 快捷键与设置页 | 听写不掉帧（120fps+）、手动移光标/Undo 零崩溃、闲置卸载后 Private 内存回落至基线 +5 MB 内 | **✅ 已完成** |
-| **阶段 2：会议模式独立页面** | `ImmersiveKind::Meeting` 响应式双栏（左纪要 / 右逐字稿）+ WASAPI 双轨自动监听（含蓝牙 HFP 断流重连与外放回声门控）+ 验证从会议软件读取说话人名字（6.1）+ 原地手工修正与修正词热词回灌 + 说话人改名/合并/拆分 + 纯 `.md` 分区落盘 + 可选录音开关与时间戳回放 | 真实腾讯会议 / Teams / Chrome Google Meet 连续 30 分钟稳定无断流、手工修正不中断识别、退出后生成干净标准 `.md`；给出各会议软件能否读取名字的实测结论，读不到时自动退回「参会者」；外放与小声说话场景完成实测 | ⏳ 下一步 |
-| **阶段 3：扩展能力与跨平台对齐** | `<audio>`/`<video>` 卡片一键转文字（Media Foundation `IMFSourceReader` + `ffmpeg` 回退）+ `tinylid` 语种自动检测 + `tinypar` 自动分段 + 远端多人声纹区分（可选：先做 6.7 的选型测试，达标后再写纯 Rust 推理，首选 CAM++）+ `platform::audio` 对齐 R20/R21 | 1 小时录音转录音频内存稳定 < 5 MB；无 ffmpeg 机器可直转 MP3/M4A/MP4/WAV/FLAC；声纹选型有自测的 DER、人数判断、CPU 与内存对比 | ⏳ 远期 |
+| **阶段 2：会议模式独立页面** | `ImmersiveKind::Meeting` 响应式双栏（左纪要 / 右逐字稿）+ WASAPI 双轨自动监听（含蓝牙 HFP 断流重连与外放回声门控）+ 原地手工修正与修正词热词回灌 + 说话人单条/批量改名/合并/拆分 + 纯 `.md` 分区落盘 + 可选录音开关（默认关闭）与时间戳回放 + `<audio>` 内联卡片支持 | 宽屏/窄屏自适应布局、双轨实模型启动、手工修正/改名/拆分合并/引用/`Ctrl+S` 落盘通过自动化验证；待真实线上会议补充：6.1 各会议软件 UIA 姓名读取矩阵、外放/小声场景 `EchoGate` 阈值与 30 分钟长稳压测 | **✅ 主体已落地** |
+| **阶段 3：扩展能力与跨平台对齐** | `<audio>`/`<video>` 卡片一键转文字（Media Foundation `IMFSourceReader` + `ffmpeg` 回退）+ `tinylid` 语种自动检测 + `tinypar` 自动分段 + 远端多人声纹区分（可选：先做 6.7 的选型测试，达标后再写纯 Rust 推理，首选 CAM++）+ `platform::audio` 对齐 R20/R21 | 1 小时录音转录音频内存稳定 < 5 MB；无 ffmpeg 机器可直转 MP3/M4A/MP4/WAV/FLAC；声纹选型有自测的 DER、人数判断、CPU 与内存对比 | ⏳ 下一步 / 远期 |
 
 > **阶段 1 实测验收记录**（`feat/voice-asr`）：
 > - 全量单元测试 `1170 passed / 0 failed`（含 `asr::models` 魔数/SHA-256/镜像校验、`workspace::substates::asr` 锚点漂移校验、`workspace::ops::asr_ops` 文档上下文热词提取、`ui::i18n` 中英键值对齐及 `shortcuts_drawer` 快捷键全覆盖），集成测试 `mcp_stdio` 通过，`cargo clippy --all-targets` 改动文件零警告。
 > - 通过 `gpui_kit::driver` 在后台隔离环境（独立 `APPDATA`/`LOCALAPPDATA`/`USERNAME`、`foreground off`）完成双链路 UI 验证：
 >   - **无本地模型链路**：编辑器 `Alt+Shift+V` → 弹出底部缺模型胶囊（`立即下载` / `前往设置`）→ 跳转「设置 → 语音输入」验证语种、麦克风、上下文热词开关、三模型下载/导入/打开目录/返回编辑器按钮 → 返回编辑器 `Esc` 关闭胶囊，正常退出（`ExitCode: 0`）。
 >   - **已安装 `zh.tzf` + `silero_vad.onnx` 链路**：编辑器 `Alt+Shift+V` → 后台 `plume-asr-worker` 加载实模型并启动 WASAPI 麦克风进入聆听态（`简体中文` 语种切换、`暂停听写`、`停止听写` 正常渲染，零错误）→ 点击暂停、停止干净收起胶囊 → 进入设置页核验 VAD/中文模型显示「移除」、英文模型显示「一键下载」，正常退出（`ExitCode: 0`）。
+>
+> **阶段 2 实测验收记录**（`feat/voice-asr`）：
+> - 顺带排查并根治 Windows 并发 COM MTA 竞态与 `PROPVARIANT` 重复 `PropVariantClear` 问题（在 `ComGuard::init_mta()` 引入 `CoIncrementMTAUsage()` 保持进程 MTA 稳定常驻），`platform::windows::` 连续 5 轮并发压测全部通过。
+> - 全量单元测试 `1176 passed / 0 failed`（新增 `asr::wav` 流式写入与按秒跳转读取、`workspace::meeting::format` 纯 `.md` 幂等回读/合并与 `<audio>` 识别、修正词热词提取、按句拆分、`workspace::meeting::state` 单条/批量改名与合并拆分等测试），`cargo clippy --all-targets` 新增与改动文件零警告。
+> - 通过 `gpui_kit::driver` 在后台隔离环境完成三套端到端 UI 验证（均 `ExitCode: 0`）：
+>   - **宽屏双栏与手工修正（`1280×800`）**：`Alt+Shift+M` 进入会议页，自动回读已有 `<!-- plume:transcript:start/end -->` 条目，完成原地编辑/说话人改名面板/标星筛选/按句拆分与合并/引用插入左栏纪要/`Ctrl+S` 落盘与结束会议，核验磁盘 `.md` 完整输出 YAML frontmatter、手写纪要、引用块与逐字稿分区；默认「保存录音」开关为 `false`。
+>   - **窄窗半屏响应式（`840×800`）**：`< 960 px` 自动隐藏分割线，顶部切换为 `[ 笔记 | 逐字稿 ]` 分段标签并可自由来回切换。
+>   - **实模型双轨监听（预置 `zh.tzf` + `silero_vad.onnx`）**：进入会议模式后自动加载单份共享权重并识别锁定运行中的 `Google Chrome (Google Meet / Web)` 进程回环 + 本地麦克风进入双轨监听，暂停、停止、退出及设置页「会议模式默认保存录音」开关均验证通过。
+> - **待真实多方会议补测项**：6.1 各会议软件（腾讯会议 / Teams / Zoom / 飞书 / Chrome Google Meet）UI Automation 参会者姓名与说话状态读取实测表（当前安全退回「参会者」+ 一键批量改名）、外放与小声说话场景 `EchoGate` 实测微调及 30 分钟长会稳定性实测。

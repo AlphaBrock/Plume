@@ -15,13 +15,15 @@ use anyhow::{Context as _, anyhow, bail};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     ActivateAudioInterfaceAsync, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
-    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+    IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole,
     eRender,
@@ -29,11 +31,11 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::StructuredStorage::{
-    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0, PropVariantClear,
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Com::{
-    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize, IAgileObject, IAgileObject_Impl, STGM_READ,
+    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject, IAgileObject_Impl, STGM_READ,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -160,6 +162,13 @@ pub fn open_microphone_privacy_settings() {
 struct ComGuard(bool);
 impl ComGuard {
     fn init_mta() -> Self {
+        // 保持进程级 MTA 稳定常驻（Windows 8 / Server 2012+ 原生 API，零额外线程），
+        // 避免后台线程池线程短周期 CoInitializeEx(MTA) + CoUninitialize() 反复将进程 MTA
+        // 从 1 拆回 0，撞毁并发执行中的 Shell (`ILCreateFromPathW`) 或 MMDevApi COM 调用。
+        static MTA_PINNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        MTA_PINNED.get_or_init(|| unsafe {
+            let _ = CoIncrementMTAUsage();
+        });
         let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
         Self(ok)
     }
@@ -177,12 +186,11 @@ fn read_device_friendly_name(dev: &IMMDevice) -> String {
         let Ok(store) = dev.OpenPropertyStore(STGM_READ) else {
             return String::new();
         };
-        let Ok(mut prop) = store.GetValue(&PKEY_Device_FriendlyName) else {
+        let Ok(prop) = store.GetValue(&PKEY_Device_FriendlyName) else {
             return String::new();
         };
-        let name = prop.to_string();
-        let _ = PropVariantClear(&mut prop);
-        name
+        // `windows 0.62` 的 `PROPVARIANT` 已实现 `Drop` 自动调用 `PropVariantClear`，禁止手动二次释放
+        prop.to_string()
     }
 }
 
@@ -536,19 +544,20 @@ fn run_capture_loop(
     ready_tx: mpsc::SyncSender<anyhow::Result<String>>,
 ) -> anyhow::Result<()> {
     let init_res = init_audio_client(source);
-    let (client, capture, event, sample_fmt, channels, sample_rate, summary) = match init_res {
-        Ok(v) => {
-            let _ = ready_tx.send(Ok(v.6.clone()));
-            v
-        }
-        Err(err) => {
-            let _ = ready_tx.send(Err(err));
-            return Ok(());
-        }
-    };
+    let (mut client, mut capture, mut event, mut sample_fmt, mut channels, mut sample_rate, _summary) =
+        match init_res {
+            Ok(v) => {
+                let _ = ready_tx.send(Ok(v.6.clone()));
+                v
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+                return Ok(());
+            }
+        };
 
     let mut resampler = StreamResampler::to_16k(sample_rate).map_err(|e| anyhow!(e))?;
-    let bytes_per_frame = usize::from(channels)
+    let mut bytes_per_frame = usize::from(channels)
         * match sample_fmt {
             SampleFormat::F32 | SampleFormat::I32 => 4,
             SampleFormat::I24 => 3,
@@ -576,13 +585,19 @@ fn run_capture_loop(
         }
 
         let mut got_packet = false;
+        let mut device_invalidated = false;
         loop {
             if stop.load(Ordering::Acquire) {
                 break;
             }
             let packet_frames = match unsafe { capture.GetNextPacketSize() } {
                 Ok(n) => n,
-                Err(_) => break,
+                Err(e) => {
+                    if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                        device_invalidated = true;
+                    }
+                    break;
+                }
             };
             if packet_frames == 0 {
                 break;
@@ -592,11 +607,12 @@ fn run_capture_loop(
             let mut data_ptr = std::ptr::null_mut();
             let mut frames_read = 0u32;
             let mut flags = 0u32;
-            if unsafe {
+            if let Err(e) = unsafe {
                 capture.GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
-            }
-            .is_err()
-            {
+            } {
+                if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                    device_invalidated = true;
+                }
                 break;
             }
 
@@ -630,6 +646,45 @@ fn run_capture_loop(
             }
         }
 
+        // 蓝牙 HFP 切换或默认音频设备热插拔时自动重建 WASAPI 客户端与重采样器，避免会议中途断流
+        if device_invalidated && !stop.load(Ordering::Acquire) {
+            let _ = unsafe { client.Stop() };
+            let mut reconnected = false;
+            for _attempt in 0..6 {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                if let Ok((nc, ncap, nev, nfmt, nch, nrate, _)) = init_audio_client(source)
+                    && let Ok(nresamp) = StreamResampler::to_16k(nrate)
+                {
+                    client = nc;
+                    capture = ncap;
+                    event = nev;
+                    sample_fmt = nfmt;
+                    channels = nch;
+                    sample_rate = nrate;
+                    resampler = nresamp;
+                    bytes_per_frame = usize::from(channels)
+                        * match sample_fmt {
+                            SampleFormat::F32 | SampleFormat::I32 => 4,
+                            SampleFormat::I24 => 3,
+                            SampleFormat::I16 => 2,
+                        };
+                    unsafe {
+                        let _ = client.Start();
+                    }
+                    last_packet_at = std::time::Instant::now();
+                    reconnected = true;
+                    break;
+                }
+            }
+            if !reconnected {
+                return Ok(());
+            }
+            continue;
+        }
+
         // Windows WASAPI Loopback 在没有应用播放音频时不会推送新包；
         // 每 40 ms 合成一帧静音推进 VAD / EOU 停顿计时器，确保对方静音时句子能及时定稿。
         if is_loopback && !got_packet && last_packet_at.elapsed() >= Duration::from_millis(40) {
@@ -650,7 +705,7 @@ fn run_capture_loop(
     }
 
     let _ = unsafe { client.Stop() };
-    let _ = summary;
+    let _ = sample_rate;
     Ok(())
 }
 
@@ -777,6 +832,192 @@ fn init_audio_client(
             }
         }
     }
+}
+
+/// 轻量级原生 WASAPI 单声道 PCM 音频播放句柄（用于会议页点击 `[mm:ss]` 时间戳即时回放）。
+pub struct AudioPlaybackHandle {
+    stop_flag: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioPlaybackHandle {
+    /// 启动后台播放一段单声道 `f32` PCM 音频（自动线性插值到系统混音采样率，零外部编解码器）。
+    pub fn play_mono_f32(sample_rate: u32, samples: Vec<f32>) -> anyhow::Result<Self> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let fin_bg = Arc::clone(&finished);
+
+        let thread = std::thread::Builder::new()
+            .name("plume-audio-playback".into())
+            .spawn(move || {
+                let _com = ComGuard::init_mta();
+                let _ = run_playback_loop(sample_rate, &samples, &stop_bg);
+                fin_bg.store(true, Ordering::Release);
+            })
+            .context("failed to spawn audio playback thread")?;
+
+        Ok(Self {
+            stop_flag,
+            finished,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for AudioPlaybackHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+fn run_playback_loop(
+    src_rate: u32,
+    samples: &[f32],
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    if samples.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device: IMMDevice = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        let mix_ptr = client.GetMixFormat()?;
+        let parsed = parse_wave_format(mix_ptr);
+        let (fmt, channels, dst_rate) = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                CoTaskMemFree(Some(mix_ptr.cast()));
+                return Err(e);
+            }
+        };
+        const BUFFER_100NS: i64 = 1_000_000;
+        let init_r = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_100NS, 0, mix_ptr, None);
+        CoTaskMemFree(Some(mix_ptr.cast()));
+        init_r?;
+
+        let buf_frames = client.GetBufferSize()?;
+        let render: IAudioRenderClient = client.GetService()?;
+        client.Start()?;
+
+        let ratio = f64::from(src_rate.max(8_000)) / f64::from(dst_rate.max(8_000));
+        let mut src_pos = 0.0f64;
+        let max_src = samples.len() as f64;
+        let ch = usize::from(channels.max(1));
+
+        while !stop.load(Ordering::Acquire) && src_pos < max_src {
+            let padding = client.GetCurrentPadding().unwrap_or(0);
+            let avail = buf_frames.saturating_sub(padding);
+            if avail == 0 {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            let remaining_dst = ((max_src - src_pos) / ratio).ceil().max(1.0) as u32;
+            let write_frames = avail.min(remaining_dst);
+            let ptr = render.GetBuffer(write_frames)?;
+            match fmt {
+                SampleFormat::F32 => {
+                    let out = std::slice::from_raw_parts_mut(
+                        ptr.cast::<f32>(),
+                        (write_frames as usize) * ch,
+                    );
+                    for f in 0..write_frames as usize {
+                        let s = sample_linear(samples, src_pos);
+                        src_pos += ratio;
+                        for c in 0..ch {
+                            out[f * ch + c] = s;
+                        }
+                    }
+                }
+                SampleFormat::I16 => {
+                    let out = std::slice::from_raw_parts_mut(
+                        ptr.cast::<i16>(),
+                        (write_frames as usize) * ch,
+                    );
+                    for f in 0..write_frames as usize {
+                        let s = (sample_linear(samples, src_pos).clamp(-1.0, 1.0) * 32767.0) as i16;
+                        src_pos += ratio;
+                        for c in 0..ch {
+                            out[f * ch + c] = s;
+                        }
+                    }
+                }
+                SampleFormat::I32 => {
+                    let out = std::slice::from_raw_parts_mut(
+                        ptr.cast::<i32>(),
+                        (write_frames as usize) * ch,
+                    );
+                    for f in 0..write_frames as usize {
+                        let s = (sample_linear(samples, src_pos).clamp(-1.0, 1.0)
+                            * 2_147_483_647.0) as i32;
+                        src_pos += ratio;
+                        for c in 0..ch {
+                            out[f * ch + c] = s;
+                        }
+                    }
+                }
+                SampleFormat::I24 => {
+                    let out = std::slice::from_raw_parts_mut(ptr, (write_frames as usize) * ch * 3);
+                    for f in 0..write_frames as usize {
+                        let v = (sample_linear(samples, src_pos).clamp(-1.0, 1.0) * 8_388_607.0)
+                            as i32;
+                        let b = v.to_le_bytes();
+                        src_pos += ratio;
+                        for c in 0..ch {
+                            let base = (f * ch + c) * 3;
+                            out[base] = b[0];
+                            out[base + 1] = b[1];
+                            out[base + 2] = b[2];
+                        }
+                    }
+                }
+            }
+            render.ReleaseBuffer(write_frames, 0)?;
+        }
+
+        // 等最后缓冲播放完（不超过 120 ms）
+        if !stop.load(Ordering::Acquire) {
+            for _ in 0..12 {
+                if stop.load(Ordering::Acquire)
+                    || client.GetCurrentPadding().unwrap_or(0) == 0
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let _ = client.Stop();
+    }
+    Ok(())
+}
+
+fn sample_linear(samples: &[f32], pos: f64) -> f32 {
+    let idx = pos as usize;
+    if idx >= samples.len() {
+        return 0.0;
+    }
+    let frac = (pos - idx as f64) as f32;
+    let a = samples[idx];
+    let b = samples.get(idx + 1).copied().unwrap_or(a);
+    a + (b - a) * frac
 }
 
 #[cfg(test)]
