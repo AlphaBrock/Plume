@@ -992,6 +992,9 @@ impl Render for MarkdownWorkspace {
                 }
             });
         }
+        if !self.show_home {
+            self.keep_source_rows_in_place(cx);
+        }
         // 源码模式与 WYSIWYG 双向切换的目标行/块定位信标逐帧淡出，结束后零开销归零
         let now = Instant::now();
         if self.mode == EditorViewMode::SourceCode && !self.show_home {
@@ -1110,12 +1113,15 @@ impl Render for MarkdownWorkspace {
                         .pt(px(14.))
                         .px(px(16.))
                         .child(
-                            text_field::editor(&self.source_editor)
-                                .appearance(false)
-                                .bordered(false)
-                                .font(theme::mono_font())
+                            self.doc_font_weight()
+                                .apply(
+                                    text_field::editor(&self.source_editor)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .font(theme::mono_font()),
+                                )
                                 .text_size(px(self.font_size()))
-                                .line_height(gpui_kit::relative(1.65))
+                                .line_height(gpui_kit::relative(self.source_line_height()))
                                 .gutter_style(
                                     GutterStyle::default()
                                         .with_gap(px(18.))

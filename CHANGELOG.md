@@ -4,6 +4,16 @@
 
 All notable changes to Plume are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Line Height and Font Weight**: Adjust the line height (1.3–2.2) and font weight (300–700) of body text and source in Settings → Editor. Changes apply right away, and one click restores the default.
+
+### Fixed
+
+- Fixed the line being edited shifting up or down in the window after changing the body font size.
+
 ## [0.7.6] - 2026-12-29
 
 ### Fixed

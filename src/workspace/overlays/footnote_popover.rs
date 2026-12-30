@@ -222,7 +222,7 @@ impl MarkdownWorkspace {
             let right_pt = geom.position_for_caret(Caret::upstream(pop.range.end));
             // 按 style.rs 胶囊真实高度计算锚框，让箭头尖端紧贴上标胶囊底部/顶部
             let line_h = f32::from(geom.line_height()).max(18.0);
-            let approx_font = (line_h / 1.6).max(12.0);
+            let approx_font = (line_h / self.body_line_height()).max(12.0);
             let pill_h = ((approx_font * 0.68).max(10.5) + 4.0).min(line_h);
             let pill_l = left_pt.x + px(2.0);
             let pill_r = (right_pt.x - px(1.0)).max(pill_l + px(12.0));

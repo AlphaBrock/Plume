@@ -549,7 +549,7 @@ impl MarkdownWorkspace {
                 .line_height()
                 .map(|h| f64::from(f32::from(h)))
                 .filter(|&h| h > 4.0)
-                .unwrap_or_else(|| f64::from((self.font_size() * 1.65).max(16.0)));
+                .unwrap_or_else(|| f64::from(self.line_px(1.65).max(16.0)));
             let panel_h = f64::from(f32::from(self.editor_panel_bounds.get().size.height)) - 28.0;
             let vh = if panel_h > 80.0 { panel_h } else { 600.0 };
             let top_drow = (-scroll_y).max(0.0) / lh;

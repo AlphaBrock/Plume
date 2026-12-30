@@ -624,7 +624,7 @@ impl MarkdownWorkspace {
                 if removed > 0 {
                     self.trigger_flow_collapse(
                         self.current_block_index() + 1,
-                        Some((removed as f32) * self.font_size() * 1.65),
+                        Some((removed as f32) * self.line_px(1.65)),
                         cx,
                     );
                 }
@@ -985,7 +985,7 @@ impl MarkdownWorkspace {
             if added > 0 {
                 self.trigger_flow_expand(
                     idx + 1,
-                    Some((added as f32) * self.font_size() * 1.65),
+                    Some((added as f32) * self.line_px(1.65)),
                     cx,
                 );
             }
@@ -1019,7 +1019,7 @@ impl MarkdownWorkspace {
         if added_nl > 0 {
             self.trigger_flow_expand(
                 addr.block_index() + 1,
-                Some((added_nl as f32) * self.font_size() * 1.5),
+                Some((added_nl as f32) * self.line_px(1.5)),
                 cx,
             );
         }

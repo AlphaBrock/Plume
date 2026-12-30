@@ -19,6 +19,7 @@ use gpui_kit::{
 };
 
 use crate::markdown::richtext::LeafAddr;
+use crate::markdown::style::BodyWeight;
 use crate::ui::motion;
 use crate::ui::theme::Palette;
 use crate::workspace::chrome::agent_panel::step_text;
@@ -75,14 +76,15 @@ impl DiffView {
 }
 
 /// 一段旧文字：删去的部分淡红底加删除线（和 VS Code 一样红删绿增），其余淡灰；整块删掉的内容整块淡红底
-pub(in crate::workspace) fn render_ghost(g: &Ghost, pal: Palette, dark: bool, font_size: f32, line_height: f32) -> AnyElement {
+pub(in crate::workspace) fn render_ghost(g: &Ghost, pal: Palette, dark: bool, font_size: f32, line_height: f32, weight: &BodyWeight) -> AnyElement {
     let struck = HighlightStyle {
         color: Some(pal.text),
         background_color: (!g.whole).then(|| pal.diff_removed.opacity(if dark { 0.28 } else { 0.18 })),
         strikethrough: Some(StrikethroughStyle { thickness: px(1.), color: Some(pal.diff_removed) }),
         ..Default::default()
     };
-    div()
+    weight
+        .apply(div())
         .relative()
         .w_full()
         .my(px(2.))

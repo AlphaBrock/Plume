@@ -118,7 +118,12 @@ impl MarkdownWorkspace {
             details_seq: 0,
             image_seq: 0,
         };
-        let preview = self.render_html_blocks(&parsed, &mut hctx, cx);
+        let preview = self
+            .doc_font_weight()
+            .apply(div())
+            .w_full()
+            .min_w_0()
+            .child(self.render_html_blocks(&parsed, &mut hctx, cx));
 
         if !is_editing_html {
             rendered = div()

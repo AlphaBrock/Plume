@@ -6,11 +6,14 @@ use std::sync::Arc;
 use crate::markdown::blocks::Ctn;
 use crate::markdown::richtext::{LeafAddr, RichBlock, RichDoc, RichText};
 
-/// 虚拟化的高度缓存：环境（有效排版列宽、字号、宽版、界面缩放）变了递增 `env_gen`，
+/// 决定正文排版的文字参数：字号、行高（均为 px 的 `f32` 位）和字重
+pub(in crate::workspace) type TextKey = (u32, u32, u32);
+
+/// 虚拟化的高度缓存：环境（有效排版列宽、文字参数、宽版、界面缩放）变了递增 `env_gen`，
 /// 保留旧实测高度作离屏回退，避免缩放/最大化瞬间把全篇退回粗估高度导致滚动条剧烈跳动。
 #[derive(Default)]
 pub(in crate::workspace) struct MeasureCache {
-    pub(in crate::workspace) env: (u32, u32, u8, u32),
+    pub(in crate::workspace) env: (u32, TextKey, u8, u32),
     pub(in crate::workspace) env_gen: u64,
     pub(in crate::workspace) blocks: MeasuredBlocks,
     /// 上一帧的虚拟化规划（各块高度与累计位置），纯滚动帧直接复用，见 `plan_virtual_blocks`
@@ -170,12 +173,14 @@ pub(in crate::workspace) struct Measured {
 /// 窗口缩放、最大化/还原、界面缩放或排版宽度变化前捕获的阅读/编辑位置锚点。
 #[derive(Clone, Copy, Debug)]
 pub(in crate::workspace) struct ViewportAnchor {
-    /// `(view_w, view_h, font_bits, page_width, scale_bits)`
-    pub(in crate::workspace) layout_key: (u32, u32, u32, u8, u32),
+    /// `(view_w, view_h, text_key, page_width, scale_bits)`
+    pub(in crate::workspace) layout_key: (u32, u32, TextKey, u8, u32),
     pub(in crate::workspace) doc_rev: u64,
     pub(in crate::workspace) block_idx: usize,
     pub(in crate::workspace) leaf_addr: Option<LeafAddr>,
     pub(in crate::workspace) caret_offset: Option<usize>,
+    /// 光标行离所在块顶部的距离；没锁光标时是 0
+    pub(in crate::workspace) caret_in_block: f32,
     /// 缩放前锚点距离视口顶部的逻辑像素偏移
     pub(in crate::workspace) offset_from_top: f32,
     /// 缩放前锚点在视口中的相对纵向比例（`0.0..=1.0`）
@@ -187,6 +192,8 @@ pub(in crate::workspace) struct ViewportAnchor {
 pub(in crate::workspace) struct ResizeAnchor {
     pub(in crate::workspace) anchor: ViewportAnchor,
     pub(in crate::workspace) remaining_frames: u8,
+    /// 变更后上一帧排出来的锚点块顶部。排版时只拿得到上一帧的光标坐标，减去它才是光标在块里的位置
+    pub(in crate::workspace) painted_block_top: Option<f32>,
 }
 
 /// 块的高度取决于这些：内容指纹、所在容器、交互状态（光标在不在里面、是否在编辑等）、异步内容的出图进度。
@@ -255,9 +262,11 @@ pub(in crate::workspace) fn estimate_block_height(block: &RichBlock, line_height
         RichBlock::CodeBlock { .. } if block.is_whiteboard() => 300.0,
         RichBlock::CodeBlock { code, .. } => 58.0 + code.lines().count().max(1) as f32 * 20.0,
         RichBlock::Table { headers, rows, .. } => {
-            let mut h = 20.0 + if headers.iter().any(has_img) { 200.0 } else { 41.0 };
+            // 单行的一行表格：行高加上下内边距和分割线（默认字号、行高下 41px）
+            let row_h = line_height + 16.0;
+            let mut h = 20.0 + if headers.iter().any(has_img) { 200.0 } else { row_h };
             for row in rows {
-                h += if row.iter().any(has_img) { 220.0 } else { 41.0 };
+                h += if row.iter().any(has_img) { 220.0 } else { row_h };
             }
             h
         }

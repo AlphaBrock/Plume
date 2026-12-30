@@ -40,7 +40,8 @@ impl MarkdownWorkspace {
             // 列表标记：圆点/编号/复选框靠右贴着正文，所有列表的正文左边对齐；
             // 编号位数多时往左伸出去（悬挂编号）
             let text_mark = |s: String| {
-                div()
+                self.doc_font_weight()
+                    .apply(div())
                     .flex_none()
                     .whitespace_nowrap()
                     .text_size(px(font_size))
@@ -277,6 +278,7 @@ impl MarkdownWorkspace {
         font_size: f32,
         marker_col: f32,
         indent_px: f32,
+        handle_top: f32,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> (gpui_kit::SharedString, Option<AnyElement>) {
@@ -303,7 +305,7 @@ impl MarkdownWorkspace {
                     let plus_wrap = div()
                         .absolute()
                         .left(px(12.))
-                        .top(px(1.))
+                        .top(px(handle_top))
                         .when(!always_show_handle, |d| {
                             d.invisible().group_hover(row_group.clone(), |s| s.visible())
                         })
@@ -527,7 +529,7 @@ impl MarkdownWorkspace {
                         div()
                             .absolute()
                             .left(px((2.0 - marker_overhang).max(-10.0) - table_shift))
-                            .top(px(1.))
+                            .top(px(handle_top))
                             .when(!always_show_handle, |d| {
                                 d.invisible().group_hover(row_group.clone(), |s| s.visible())
                             })

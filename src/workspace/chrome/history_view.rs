@@ -55,7 +55,7 @@ fn added_block(text: &str, inserted: &[std::ops::Range<usize>], whole: bool, pal
 
 fn render_row(row: &DiffRow, pal: Palette, dark: bool, locale: Locale) -> AnyElement {
     let ghost = |text: &str, struck: Vec<std::ops::Range<usize>>, whole| {
-        render_ghost(&Ghost { text: text.to_string(), struck, whole }, pal, dark, FONT, LINE)
+        render_ghost(&Ghost { text: text.to_string(), struck, whole }, pal, dark, FONT, LINE, &Default::default())
     };
     let body = match row {
         DiffRow::Same(text) => {

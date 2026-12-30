@@ -3,7 +3,7 @@
 use gpui_kit::{Context, Window};
 
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::substates::ParkedSourceView;
+use crate::workspace::substates::{ParkedSourceView, rescaled_source_scroll};
 use crate::workspace::types::EditorViewMode;
 
 impl MarkdownWorkspace {
@@ -34,19 +34,42 @@ impl MarkdownWorkspace {
         }
         self.source.prev_len.set(md.len());
         let parked = self.source.note_loaded(key);
+        self.source.drawn_line_ratio.set(0.0);
+        let (font_size, line_ratio) = (self.font_size(), self.source_line_height());
         self.with_sync_suppressed(|this| {
             this.source_editor.update(cx, |s, cx| {
                 s.set_value(md, window, cx);
                 // 主页上清空过：光标、选区和滚动放回原处（文档变短了由编辑器自己夹到末尾）
                 if let Some(view) = parked {
                     s.set_selections(view.selections, cx);
-                    s.set_scroll_y_f64(view.scroll_y, cx);
+                    s.set_scroll_y_f64(rescaled_source_scroll(view.scroll_y, font_size, view.line_ratio, line_ratio), cx);
                 }
                 if focus {
                     s.focus(window, cx);
                 }
             });
         });
+    }
+
+    /// 改了行高后第一次画源码编辑器之前，把滚动位置换算到新行高，看着的内容留在原处。
+    /// 软换行只看宽度，行高变了行数不变，按行换算就是准的
+    pub(in crate::workspace) fn keep_source_rows_in_place(&mut self, cx: &mut Context<Self>) {
+        if self.mode == EditorViewMode::Wysiwyg {
+            self.source.drawn_line_ratio.set(0.0);
+            return;
+        }
+        if self.source.parked.is_some() {
+            return;
+        }
+        let ratio = self.source_line_height();
+        let drawn = self.source.drawn_line_ratio.replace(ratio);
+        if drawn > 0.0 && drawn != ratio {
+            let font_size = self.font_size();
+            self.source_editor.update(cx, |ed, cx| {
+                let y = rescaled_source_scroll(ed.scroll_y_f64(), font_size, drawn, ratio);
+                ed.set_scroll_y_f64(y, cx);
+            });
+        }
     }
 
     /// 源码编辑器里现在是不是当前文档的正文。所见即所得下，或主页久置后被清空时都不是，正文以 `doc` 为准。
@@ -114,7 +137,12 @@ impl MarkdownWorkspace {
             self.sync_source_into_doc(cx);
             let view = {
                 let ed = self.source_editor.read(cx);
-                ParkedSourceView { selections: ed.selections(), scroll_y: ed.scroll_y_f64() }
+                // 在设置里改过行高但还没回去画过的，滚动位置对应的仍是上一帧的行高
+                ParkedSourceView {
+                    selections: ed.selections(),
+                    scroll_y: ed.scroll_y_f64(),
+                    line_ratio: self.source.drawn_line_ratio.get(),
+                }
             };
             self.source.park(view);
         } else {

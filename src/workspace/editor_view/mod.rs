@@ -13,7 +13,7 @@ use std::ops::Range;
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Pixels, StatefulInteractiveElement,
-    Styled, Window, deferred, div, point, px, rgba, transparent_black,
+    Styled, TextStyleRefinement, Window, deferred, div, point, px, rgba, transparent_black,
 };
 use gpui_kit::base::text::editor_host::{Caret, FlowPosition, RenderContext};
 use gpui_kit::component::{ElementExt, h_flex, v_flex};
@@ -33,7 +33,7 @@ use crate::ui::wysiwyg::WysiwygSurface;
 use crate::workspace::{MarkdownWorkspace, ops};
 use crate::workspace::present::SlideFrame;
 use crate::workspace::types::{
-    MeasureKey, Measured, ResizeAnchor, RULE_ROW_HEIGHT, ViewportAnchor, block_has_async_content,
+    MeasureKey, Measured, ResizeAnchor, RULE_ROW_HEIGHT, TextKey, ViewportAnchor, block_has_async_content,
     flow_margins, quote_edges, virtualization_disabled,
 };
 
@@ -47,6 +47,25 @@ pub(super) use virtual_layout::multiblock_details_spans;
 
 /// 画出来的块：(块下标, 块 ID, 量高度用的状态, 上外边距, 下外边距, 拖动让位的偏移)；占位为 None
 type MeasureMeta = Option<(usize, u64, MeasureKey, f32, f32, f32)>;
+
+/// 按正文字重画一段内容。表格在渲染时就按当前文字样式量列宽，等不到外层 `div` 的字重生效，所以两处都要给；
+/// 常规字重和不设一样，不多包一层。
+fn with_body_weight(
+    weight: &plugins_md::BodyWeight,
+    window: &mut Window,
+    render: impl FnOnce(&mut Window) -> Option<AnyElement>,
+) -> Option<AnyElement> {
+    if weight.is_default() {
+        return render(window);
+    }
+    let style = TextStyleRefinement {
+        font_weight: Some(weight.weight),
+        font_features: Some(weight.features.clone()),
+        ..Default::default()
+    };
+    let el = window.with_text_style(Some(style), render)?;
+    Some(weight.apply(div().w_full().min_w_0()).child(el).into_any_element())
+}
 
 impl MarkdownWorkspace {
     /// 画所见即所得文档。`slide` 不为空时画的是放映页（见 `workspace::present`）：只画本页的块，
@@ -76,7 +95,13 @@ impl MarkdownWorkspace {
         let zoom = slide.map_or_else(|| self.zoom.factor(), |s| s.zoom);
         let base_font = self.base_font_size();
         let font_size = base_font * zoom;
-        let line_height = plugins_md::body_line_height(base_font) * zoom;
+        // 放映页有自己的排版，不跟行高和字重设置走（字号本来也不跟）
+        let line_ratio = if presenting { plugins_md::BODY_LINE_HEIGHT } else { self.body_line_height() };
+        let line_height = plugins_md::body_line_height(base_font, line_ratio) * zoom;
+        let body_weight = self.doc_font_weight();
+        // 左侧手柄按默认行高摆在第一行中间，行高变了跟着挪
+        let default_line_height = plugins_md::body_line_height(base_font, plugins_md::BODY_LINE_HEIGHT) * zoom;
+        let handle_shift = ((line_height - default_line_height) * 0.5).round();
         let col_max_w_f32 = match slide {
             Some(s) => s.canvas_w,
             None => ops::zoom::proportional_col_max_width(self.prefs.page_width, zoom),
@@ -224,16 +249,17 @@ impl MarkdownWorkspace {
             0
         };
         let scale_bits = window.scale_factor().to_bits();
+        let text_key: TextKey = (font_size.to_bits(), line_height.to_bits(), body_weight.weight.0.to_bits());
         let env = (
             effective_col_w,
-            font_size.to_bits(),
+            text_key,
             self.prefs.page_width as u8,
             scale_bits,
         );
         let layout_key = (
             effective_col_w,
             view_h.round() as u32,
-            font_size.to_bits(),
+            text_key,
             self.prefs.page_width as u8,
             scale_bits,
         );
@@ -272,6 +298,7 @@ impl MarkdownWorkspace {
                         *pending = Some(ResizeAnchor {
                             anchor: *prev,
                             remaining_frames: 4,
+                            painted_block_top: None,
                         });
                     }
                 }
@@ -551,7 +578,8 @@ impl MarkdownWorkspace {
                         scroll_top + effective_view_h + toc_overscan - tops[idx],
                     )
                 });
-                self.render_toc_card(block_id, toc_window, line_height, pal, locale, cx)
+                let card = self.render_toc_card(block_id, toc_window, line_height, pal, locale, cx);
+                body_weight.apply(div().w_full().min_w_0()).child(card).into_any_element()
             } else {
                 let Some(node) = maybe_node else {
                     continue;
@@ -561,7 +589,11 @@ impl MarkdownWorkspace {
                     && !block.is_card_block()
                     && self.collapsed_code_blocks.contains(&block_id);
                 let table_motion = (!presenting && matches!(block, RichBlock::Table { .. }))
-                    .then(|| self.render_table_motion(block_id, &node, &rcx, font_size, pal, dark, window, cx))
+                    .then(|| {
+                        with_body_weight(&body_weight, window, |window| {
+                            self.render_table_motion(block_id, &node, &rcx, font_size, pal, dark, window, cx)
+                        })
+                    })
                     .flatten();
                 if is_folded_code {
                     div().into_any_element()
@@ -572,7 +604,10 @@ impl MarkdownWorkspace {
                     // 分割线按最后一块画（不加下方留白），上下间距统一交给 block_margins
                     let is_rule = matches!(block, RichBlock::ThematicBreak { .. });
                     let flow = FlowPosition::at(&[&node], 0, is_rule || idx + 1 == total);
-                    let el = node.render_with_id(("rich-blk", block_id), flow, &rcx, window, cx);
+                    let el = with_body_weight(&body_weight, window, |window| {
+                        Some(node.render_with_id(("rich-blk", block_id), flow, &rcx, window, cx))
+                    })
+                    .unwrap_or_else(|| div().into_any_element());
                     if is_rule {
                         // 分割线本身只有一两像素高：行撑到和左侧手柄一样高、线居中，
                         // 否则手柄大半悬在行外，鼠标移上去就离开了悬停区，手柄消失点不到（还会压住下一块）
@@ -610,7 +645,8 @@ impl MarkdownWorkspace {
                 && self.overlay.fence_menu.is_none()
                 && self.ime_marked_range.is_none()
             {
-                let hint_el = div()
+                let hint_el = body_weight
+                    .apply(div())
                     .absolute()
                     .top_0()
                     .left(px(2.))
@@ -821,8 +857,18 @@ impl MarkdownWorkspace {
             let (row_group, gutter_handle) = if presenting {
                 (gpui_kit::SharedString::default(), None)
             } else {
+                // 只有第一行就是正文的块才挪，标题和各种卡片的第一行不随行高变
+                let text_line = match block {
+                    RichBlock::Paragraph { content, .. } => content.sole_image().is_none(),
+                    RichBlock::BulletListItem { .. }
+                    | RichBlock::OrderedListItem { .. }
+                    | RichBlock::TaskListItem { .. }
+                    | RichBlock::Blockquote { .. } => true,
+                    _ => false,
+                };
+                let handle_top = if text_line { 1.0 + handle_shift } else { 1.0 };
                 self.render_block_gutter_handle(
-                    idx, block, block_id, is_empty_para, handle_active, &numbering, font_size, marker_col, indent_px, pal, cx,
+                    idx, block, block_id, is_empty_para, handle_active, &numbering, font_size, marker_col, indent_px, handle_top, pal, cx,
                 )
             };
 
@@ -911,7 +957,7 @@ impl MarkdownWorkspace {
                                 v.ghosts(block_id, above)
                                     .into_iter()
                                     .flatten()
-                                    .map(|g| crate::workspace::chrome::agent_review_bar::render_ghost(g, pal, dark, font_size, line_height))
+                                    .map(|g| crate::workspace::chrome::agent_review_bar::render_ghost(g, pal, dark, font_size, line_height, &body_weight))
                                     .collect::<Vec<_>>()
                             };
                             v_flex().w_full().children(ghosts(true)).child(body).children(ghosts(false)).into_any_element()
@@ -1060,7 +1106,6 @@ impl MarkdownWorkspace {
             && self.scroll_anim_target.is_none()
             && self.pending_scroll_leaf.is_none();
         let doc_rev_for_anchor = self.doc.revision;
-        let font_bits_for_anchor = font_size.to_bits();
         let wide_for_anchor = self.prefs.page_width as u8;
         let col_max_w_for_anchor = col_max_w_f32;
         let scale_bits_for_anchor = scale_bits;
@@ -1162,7 +1207,7 @@ impl MarkdownWorkspace {
                 let painted_layout_key = (
                     painted_col_w,
                     new_view_h.round() as u32,
-                    font_bits_for_anchor,
+                    text_key,
                     wide_for_anchor,
                     scale_bits_for_anchor,
                 );
@@ -1179,6 +1224,7 @@ impl MarkdownWorkspace {
                                 *pending = Some(ResizeAnchor {
                                     anchor: *prev,
                                     remaining_frames: 4,
+                                    painted_block_top: None,
                                 });
                             }
                         }
@@ -1195,15 +1241,22 @@ impl MarkdownWorkspace {
                             .iter()
                             .position(|m| m.as_ref().is_some_and(|(bi, ..)| *bi == ra.anchor.block_idx));
                         let target_key = resize_cursor_key.or(saved_cursor_key);
-                        let actual_y = target_key
+                        // 光标坐标是上一帧的，和这一帧差着上次修正的滚动量：只取它在块里的位置，加到这一帧的块顶上，
+                        // 否则每帧都会把同一段偏差再修一遍
+                        let block_top = slot.and_then(|s| bounds.get(s)).map(|b| f32::from(b.top()));
+                        let caret_in_block = ra
+                            .painted_block_top
+                            .zip(target_key)
                             .zip(ra.anchor.caret_offset)
-                            .and_then(|(k, off)| {
-                                geoms_for_anchor
-                                    .borrow()
-                                    .get(&k)
-                                    .map(|g| f32::from(g.position_for_caret(Caret::new(off)).y))
+                            .and_then(|((painted_top, key), off)| {
+                                let geoms = geoms_for_anchor.borrow();
+                                Some(f32::from(geoms.get(&key)?.position_for_caret(Caret::new(off)).y) - painted_top)
                             })
-                            .or_else(|| slot.and_then(|s| bounds.get(s).map(|b| f32::from(b.top()))));
+                            .unwrap_or(ra.anchor.caret_in_block);
+                        let actual_y = block_top.map(|top| top + caret_in_block);
+                        // 第一帧还不知道光标在新排版里的位置，至少再排一帧
+                        let settled = ra.painted_block_top.is_some();
+                        ra.painted_block_top = block_top;
 
                         if let Some(actual_y) = actual_y {
                             let desired = desired_resize_offset(
@@ -1222,11 +1275,12 @@ impl MarkdownWorkspace {
                             let above_resized =
                                 slot.is_some_and(|s| resized.iter().take(s).any(|r| *r));
                             ra.remaining_frames = ra.remaining_frames.saturating_sub(1);
-                            if ra.remaining_frames == 0 || (!moved && !above_resized) {
+                            if ra.remaining_frames == 0 || (settled && !moved && !above_resized) {
                                 *resize_anchor_sink.borrow_mut() = None;
                             } else {
                                 *resize_anchor_sink.borrow_mut() = Some(ra);
-                                window.refresh();
+                                // 正在绘制，`refresh` 不起作用，要排到下一帧
+                                window.request_animation_frame();
                             }
                         } else {
                             ra.remaining_frames = ra.remaining_frames.saturating_sub(1);
@@ -1234,7 +1288,8 @@ impl MarkdownWorkspace {
                                 *resize_anchor_sink.borrow_mut() = None;
                             } else {
                                 *resize_anchor_sink.borrow_mut() = Some(ra);
-                                window.refresh();
+                                // 正在绘制，`refresh` 不起作用，要排到下一帧
+                                window.request_animation_frame();
                             }
                         }
                     }
@@ -1276,12 +1331,18 @@ impl MarkdownWorkspace {
                             (y + lh >= cur_view_top - 4.0 && y <= cur_view_bottom + 4.0).then(
                                 || {
                                     let offset_from_top = (y - cur_view_top).clamp(0.0, cur_view_h);
+                                    let block_top = measure_metas
+                                        .iter()
+                                        .position(|m| m.as_ref().is_some_and(|(bi, ..)| *bi == addr.block_index()))
+                                        .and_then(|i| bounds.get(i))
+                                        .map_or(y, |b| f32::from(b.top()));
                                     ViewportAnchor {
                                         layout_key: painted_layout_key,
                                         doc_rev: doc_rev_for_anchor,
                                         block_idx: addr.block_index(),
                                         leaf_addr: Some(addr),
                                         caret_offset: Some(off),
+                                        caret_in_block: y - block_top,
                                         offset_from_top,
                                         rel_y: (offset_from_top / cur_view_h).clamp(0.0, 0.95),
                                     }
@@ -1304,6 +1365,7 @@ impl MarkdownWorkspace {
                                             block_idx: *bi,
                                             leaf_addr: None,
                                             caret_offset: None,
+                                            caret_in_block: 0.0,
                                             offset_from_top,
                                             rel_y: (offset_from_top.max(0.0) / cur_view_h).clamp(0.0, 0.95),
                                         }

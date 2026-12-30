@@ -133,6 +133,15 @@ pub(in crate::workspace) struct ParkedSourceView {
     /// 与 `EditorState::selections` 相同：字节区间和光标是否在选区开头，第一个是活动选区
     pub(in crate::workspace) selections: Vec<(Range<usize>, bool)>,
     pub(in crate::workspace) scroll_y: f64,
+    /// 记下 `scroll_y` 时的行高设置（字号的倍数），0 为没有记
+    pub(in crate::workspace) line_ratio: f32,
+}
+
+/// 行高从 `from` 改成 `to`（字号的倍数）后，让顶部那一行留在顶部的滚动位置。
+/// 源码编辑器的行高按整像素取整，要用取整后的行高换算，长文档才不会差出很多行
+pub(in crate::workspace) fn rescaled_source_scroll(scroll_y: f64, font_size: f32, from: f32, to: f32) -> f64 {
+    let (old, new) = ((font_size * from).round(), (font_size * to).round());
+    if old < 1.0 { scroll_y } else { scroll_y / f64::from(old) * f64::from(new) }
 }
 
 #[derive(Default)]
@@ -160,6 +169,8 @@ pub(in crate::workspace) struct SourceModeState {
     pub(in crate::workspace) parked: Option<ParkedSourceView>,
     /// 进入源码模式的时间戳：停留超过 6 秒后延迟释放 WYSIWYG 图片 GPU 纹理，既保短时秒切又不常驻显存/系统内存
     pub(in crate::workspace) mode_entered_at: Option<Instant>,
+    /// 源码编辑器上一帧用的行高（字号的倍数）；0 表示还没画过，或刚换了内容、滚动位置另有安排
+    pub(in crate::workspace) drawn_line_ratio: Cell<f32>,
     /// 源码模式跳转定位信标（与 `EditorState` 的 `LineDecorationProvider` 共享）
     pub(in crate::workspace) beacon: Rc<RefCell<Option<SourceJumpBeacon>>>,
     /// 源码编辑器滚动条概览标尺上的定位标记集合（切入源码/跳转后在滚动条上标出目标块位置）
@@ -426,7 +437,7 @@ mod tests {
         s.note_edit(Instant::now());
         s.begin_parse(false, false);
         s.begin_parse(false, false);
-        let view = ParkedSourceView { selections: vec![(3..5, true)], scroll_y: -120.0 };
+        let view = ParkedSourceView { selections: vec![(3..5, true)], scroll_y: -120.0, line_ratio: 1.65 };
         s.park(view.clone());
         assert!(s.parked.is_some() && s.synced_key.is_none() && !s.edited_since_sync);
         assert!(s.heading_lines.is_empty());
@@ -440,11 +451,21 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_line_height_keeps_the_top_source_row() {
+        // 15.5px：1.65 倍取整后每行 26px，2.2 倍行高对应源码 2.26875 倍、35px
+        let to = 1.65 * (2.2 / 1.6);
+        assert_eq!(rescaled_source_scroll(-26.0 * 9000.0, 15.5, 1.65, to), -35.0 * 9000.0);
+        assert_eq!(rescaled_source_scroll(-26.0 * 9000.0, 15.5, 1.65, 1.65), -26.0 * 9000.0);
+        // 没记下行高的（刚载入就停在主页）原样放回
+        assert_eq!(rescaled_source_scroll(-40.0, 15.5, 0.0, to), -40.0);
+    }
+
+    #[test]
     fn switching_document_forgets_view_but_stays_parked() {
         let mut s = SourceModeState::default();
         s.forget_parked_view();
         assert!(s.parked.is_none(), "没清空过不会凭空标记成已清空");
-        s.park(ParkedSourceView { selections: vec![(3..3, false)], scroll_y: -40.0 });
+        s.park(ParkedSourceView { selections: vec![(3..3, false)], scroll_y: -40.0, line_ratio: 1.65 });
         s.forget_parked_view();
         assert_eq!(s.parked, Some(ParkedSourceView::default()));
     }

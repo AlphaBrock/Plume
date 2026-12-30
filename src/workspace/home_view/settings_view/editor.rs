@@ -29,6 +29,72 @@ fn indent_preview(width: usize, align: bool) -> String {
     format!("- List item\n{:sub$}1. sub-item\n{:next$}line2", "", "", next = sub + 3)
 }
 
+/// 步进控件上按了什么：减或加几档，或者恢复默认
+#[derive(Clone, Copy)]
+enum Step {
+    By(f32),
+    Reset,
+}
+
+struct StepperIds {
+    reset: &'static str,
+    dec: &'static str,
+    inc: &'static str,
+}
+
+/// 「− 数值 +」步进控件，不是默认值时左边多一个「重置」（字号、行高、字重共用）
+fn text_size_stepper(
+    ids: StepperIds,
+    value: String,
+    is_default: bool,
+    pal: Palette,
+    locale: Locale,
+    cx: &mut Context<MarkdownWorkspace>,
+    apply: fn(&mut MarkdownWorkspace, Step, &mut Context<MarkdownWorkspace>),
+) -> AnyElement {
+    let step_button = |id: &'static str, icon: &'static str, step: Step, cx: &mut Context<MarkdownWorkspace>| {
+        Button::new(id)
+            .ghost()
+            .compact()
+            .size(px(28.))
+            .icon(lucide_icon(icon))
+            .on_click(cx.listener(move |this, _, _, cx| apply(this, step, cx)))
+    };
+    h_flex()
+        .items_center()
+        .gap(px(8.))
+        .when(!is_default, |d| {
+            d.child(
+                action_button(ids.reset)
+                    .ghost()
+                    .px(px(12.))
+                    .label(locale.text("settings_font_reset"))
+                    .on_click(cx.listener(move |this, _, _, cx| apply(this, Step::Reset, cx))),
+            )
+        })
+        .child(
+            h_flex()
+                .items_center()
+                .h(px(34.))
+                .gap(px(2.))
+                .px(px(3.))
+                .rounded(px(8.))
+                .bg(pal.muted_surface)
+                .child(step_button(ids.dec, "icons/minus.svg", Step::By(-1.0), cx))
+                .child(
+                    div()
+                        .min_w(px(56.))
+                        .text_center()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text)
+                        .child(value),
+                )
+                .child(step_button(ids.inc, "icons/plus.svg", Step::By(1.0), cx)),
+        )
+        .into_any_element()
+}
+
 impl MarkdownWorkspace {
     pub(super) fn render_settings_editor(
         &self,
@@ -38,67 +104,56 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let font_size = self.base_font_size();
-        let is_default_font = (font_size - plugins_md::BODY_FONT_SIZE).abs() < 0.05;
+        let font_control = text_size_stepper(
+            StepperIds { reset: "set-font-reset", dec: "set-font-dec", inc: "set-font-inc" },
+            format!("{font_size:.1} px"),
+            (font_size - plugins_md::BODY_FONT_SIZE).abs() < 0.05,
+            pal,
+            locale,
+            cx,
+            |this, step, cx| {
+                this.prefs.font_size = match step {
+                    Step::Reset => plugins_md::BODY_FONT_SIZE,
+                    Step::By(n) => (this.base_font_size() + 0.5 * n).clamp(11.0, 28.0),
+                };
+                storage::save_prefs(&this.prefs);
+                cx.notify();
+            },
+        );
 
-        let font_control = h_flex()
-            .items_center()
-            .gap(px(8.))
-            .when(!is_default_font, |d| {
-                d.child(
-                    action_button("set-font-reset")
-                        .ghost()
-                        .px(px(12.))
-                        .label(locale.text("settings_font_reset"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.prefs.font_size = plugins_md::BODY_FONT_SIZE;
-                            storage::save_prefs(&this.prefs);
-                            cx.notify();
-                        })),
-                )
-            })
-            .child(
-                h_flex()
-                    .items_center()
-                    .h(px(34.))
-                    .gap(px(2.))
-                    .px(px(3.))
-                    .rounded(px(8.))
-                    .bg(pal.muted_surface)
-                    .child(
-                        Button::new("set-font-dec")
-                            .ghost()
-                            .compact()
-                            .size(px(28.))
-                            .icon(lucide_icon("icons/minus.svg"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.prefs.font_size = (this.base_font_size() - 0.5).clamp(11.0, 28.0);
-                                storage::save_prefs(&this.prefs);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(56.))
-                            .text_center()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.text)
-                            .child(format!("{font_size:.1} px")),
-                    )
-                    .child(
-                        Button::new("set-font-inc")
-                            .ghost()
-                            .compact()
-                            .size(px(28.))
-                            .icon(lucide_icon("icons/plus.svg"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.prefs.font_size = (this.base_font_size() + 0.5).clamp(11.0, 28.0);
-                                storage::save_prefs(&this.prefs);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .into_any_element();
+        let line_height = self.body_line_height();
+        let line_height_control = text_size_stepper(
+            StepperIds { reset: "set-line-height-reset", dec: "set-line-height-dec", inc: "set-line-height-inc" },
+            format!("{line_height:.1}"),
+            line_height == plugins_md::BODY_LINE_HEIGHT,
+            pal,
+            locale,
+            cx,
+            |this, step, cx| {
+                let next = match step {
+                    Step::Reset => plugins_md::BODY_LINE_HEIGHT,
+                    Step::By(n) => this.body_line_height() + plugins_md::BODY_LINE_HEIGHT_STEP * n,
+                };
+                this.set_body_line_height(next, cx);
+            },
+        );
+
+        let font_weight = self.body_font_weight();
+        let weight_control = text_size_stepper(
+            StepperIds { reset: "set-font-weight-reset", dec: "set-font-weight-dec", inc: "set-font-weight-inc" },
+            font_weight.to_string(),
+            font_weight == plugins_md::BODY_FONT_WEIGHT,
+            pal,
+            locale,
+            cx,
+            |this, step, cx| {
+                let next = match step {
+                    Step::Reset => plugins_md::BODY_FONT_WEIGHT,
+                    Step::By(n) => (f32::from(this.body_font_weight()) + f32::from(plugins_md::BODY_FONT_WEIGHT_STEP) * n) as u16,
+                };
+                this.set_body_font_weight(next, cx);
+            },
+        );
 
         let page_width_key = menu_key("settings-dd-page-width", 0);
         let page_width_control = self
@@ -127,7 +182,7 @@ impl MarkdownWorkspace {
             )
             .into_any_element();
 
-        // ---- 显示：字号、页宽、格式工具栏、块源码 ----
+        // ---- 显示：字号、行高、字重、页宽、格式工具栏、块源码 ----
         let display_group = settings_group(
             locale.text("settings_group_display"),
             vec![
@@ -135,6 +190,18 @@ impl MarkdownWorkspace {
                     locale.text("reader_font_size").to_string(),
                     Some(locale.text("settings_font_size_desc").to_string()),
                     font_control,
+                    pal,
+                ),
+                settings_row(
+                    locale.text("settings_line_height").to_string(),
+                    Some(locale.text("settings_line_height_desc").to_string()),
+                    line_height_control,
+                    pal,
+                ),
+                settings_row(
+                    locale.text("settings_font_weight").to_string(),
+                    Some(locale.text("settings_font_weight_desc").to_string()),
+                    weight_control,
                     pal,
                 ),
                 settings_row(
