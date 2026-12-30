@@ -51,6 +51,8 @@
 | R17 | 更多图表类型（Graphviz 等） | 待验证 | 💡 | Yank Note |
 | R18 | AI 来源标注 | 待验证 | 💡 | iA Writer 7 |
 | R19 | 在 Plume 内与 AI 对话（ACP） | 待验证 | 💡 | Zed、JetBrains |
+| R20 | 支持 Debian / Ubuntu | 待验证 | 📝 | VS Code、Typora、Obsidian、Zed |
+| R21 | 支持 macOS | 待验证 | 📝 | Zed、VS Code、Typora、Obsidian |
 
 **批次的含义**：
 
@@ -170,6 +172,8 @@
 | R17 | 更多图表类型 | 已有 Mermaid；Graphviz（DOT）有纯 Rust 实现的可能，PlantUML 依赖 Java，不适合 |
 | R18 | AI 来源标注 | 区分自己写的和粘贴或 AI 生成的文字；标注放在文件末尾，参考 iA Writer 7 的格式 |
 | R19 | 在 Plume 内与 AI 对话（ACP） | R3 的第二期，可以完整显示 AI 的计划和每一步进度；见 [AGENT_MCP_DESIGN.md](design/AGENT_MCP_DESIGN.md) 第 13 节 |
+| R20 | 支持 Debian / Ubuntu | GPUI 自带 Linux 后端，补桩函数后已通过类型检查，但还没有在 Linux 上运行过；见 [LINUX_SUPPORT_DESIGN.md](design/LINUX_SUPPORT_DESIGN.md) |
+| R21 | 支持 macOS | 与 R20 共用平台层，建议排在它之后；需要一台 Mac 和付费的 Apple 开发者账号；见 [MACOS_SUPPORT_DESIGN.md](design/MACOS_SUPPORT_DESIGN.md) |
 
 ---
 
@@ -194,7 +198,6 @@
 | 内置同步、实时协作 | Notion、Obsidian Sync | 违反纯文件、无账号的原则；README 已经说明可以用 Git 或任意文件夹同步工具代替 |
 | 插件系统 | Obsidian、Zed（WASM 扩展） | 长期有价值，但它是架构层面的决定（API 稳定性、沙箱、对性能的影响），需要单独立项，不和功能项一起排期 |
 | 内置 AI 写作（调用模型 API） | MarkFlowy、Yank Note | 和离线、无账号的定位冲突。AI 能力改为通过 R3 和 R19 接入外部工具 |
-| macOS / Linux 版 | — | 不在本次调研范围内 |
 | 增量更新 | — | README 已经列为暂不支持，和本路线图无关 |
 
 ---
