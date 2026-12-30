@@ -379,6 +379,8 @@ impl MarkdownWorkspace {
                 || window.has_active_dialog(cx)
                 || self.editor_menu_open()
                 || self.overlay.slash_menu.is_some()
+                // 查找时选中的是当前命中，不是要改格式；窗口窄时还会盖住查找框
+                || self.find.open
                 || self.selected_image.is_some()
                 || self.image_viewer.is_some()
                 || self.whiteboard_editor.is_some()
