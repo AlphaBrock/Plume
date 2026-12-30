@@ -11,10 +11,137 @@ use crate::asr::engine::{DocContext, MeetingTrack};
 use crate::asr::meeting_service::RemoteAudioTarget;
 use crate::asr::models::AsrLanguage;
 use crate::ui::motion::ViewDirection;
+use crate::workspace::chrome::audio_meter::AudioLevelMeter;
 use crate::workspace::meeting::format::{extract_correction_terms, split_utterance_text};
+use crate::workspace::ops::asr_ops::combine_partial_text;
 
 #[cfg(windows)]
 use crate::platform::audio::MeetingAppProcess;
+
+fn common_prefix_chars(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(ca, cb)| ca == cb).count()
+}
+
+fn byte_index_of_char(s: &str, char_idx: usize) -> usize {
+    if char_idx == 0 {
+        return 0;
+    }
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(idx, _)| idx)
+}
+
+/// 类 LLM 逐字流式输出与尾部柔光淡入状态机（纯数据，不依赖 GPUI，可单测）。
+/// - 新识别出的增量文字以自然阅读节奏（~35–100 字/秒自适应）逐字吐出，避免整段跳变；
+/// - 基于最长公共前缀（LCP）稳定已上屏文字，二遍纠错修订前缀时平滑回退不闪烁；
+/// - 最近刚吐出的 2–4 个字带渐进墨色过渡（`fresh_ttl`），配合尾部强调色光标呈现现代 AI 流式质感。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::workspace) struct StreamReveal {
+    pub target: String,
+    pub shown_chars: usize,
+    pub fresh_from_chars: usize,
+    pub fresh_ttl: u8,
+}
+
+impl StreamReveal {
+    /// 已有历史文本：直接完整定稿展示，不重播逐字动画。
+    pub fn settled(text: String) -> Self {
+        let total = text.chars().count();
+        Self {
+            target: text,
+            shown_chars: total,
+            fresh_from_chars: total,
+            fresh_ttl: 0,
+        }
+    }
+
+    /// 承接上一阶段（如未定稿流）已经逐字上屏的前缀，只对新增尾段继续平滑吐字。
+    pub fn from_prior(prior_visible: &str, text: String, instant: bool) -> Self {
+        if instant {
+            return Self::settled(text);
+        }
+        let total = text.chars().count();
+        let shown = common_prefix_chars(prior_visible, &text).min(total);
+        Self {
+            target: text,
+            shown_chars: shown,
+            fresh_from_chars: shown,
+            fresh_ttl: if shown < total { 4 } else { 0 },
+        }
+    }
+
+    /// 更新目标字符串：保留已展示内容与新目标的最长公共前缀，新增后缀交给 ticker 逐字吐出。
+    pub fn set_target(&mut self, next: String, instant: bool) {
+        let total = next.chars().count();
+        if instant {
+            self.target = next;
+            self.shown_chars = total;
+            self.fresh_from_chars = total;
+            self.fresh_ttl = 0;
+            return;
+        }
+        let shown_end = byte_index_of_char(&self.target, self.shown_chars);
+        let lcp = common_prefix_chars(&self.target[..shown_end], &next);
+        self.target = next;
+        self.shown_chars = self.shown_chars.min(lcp).min(total);
+        self.fresh_from_chars = self.fresh_from_chars.min(self.shown_chars);
+        if self.shown_chars < total && self.fresh_ttl == 0 {
+            self.fresh_ttl = 4;
+        }
+    }
+
+    /// 是否仍有待吐出字符或尾部柔光淡入需要推进。
+    pub fn needs_tick(&self) -> bool {
+        self.shown_chars < self.target.chars().count() || self.fresh_ttl > 0
+    }
+
+    /// 当前是否仍在逐字吐字阶段（尚未追平目标末尾）。
+    pub fn is_streaming(&self) -> bool {
+        self.shown_chars < self.target.chars().count()
+    }
+
+    /// 推进一帧逐字吐字（建议 28ms 节奏）；返回本次是否改变了可见状态。
+    pub fn tick(&mut self) -> bool {
+        let total = self.target.chars().count();
+        if self.shown_chars < total {
+            let backlog = total - self.shown_chars;
+            let step = if backlog <= 6 {
+                1
+            } else if backlog <= 14 {
+                2
+            } else {
+                (backlog / 6).max(3)
+            };
+            let prev = self.shown_chars;
+            self.shown_chars = (self.shown_chars + step).min(total);
+            self.fresh_from_chars = prev.saturating_sub(2);
+            self.fresh_ttl = 4;
+            true
+        } else if self.fresh_ttl > 0 {
+            self.fresh_ttl -= 1;
+            if self.fresh_ttl == 0 {
+                self.fresh_from_chars = self.shown_chars;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 当前已吐出的全部可见文本。
+    pub fn visible_text(&self) -> &str {
+        let end = byte_index_of_char(&self.target, self.shown_chars);
+        &self.target[..end]
+    }
+
+    /// 返回 `(已稳定前缀, 正在渐显的尾部字符)`，切片严格对齐 UTF-8 字符边界。
+    pub fn visible_slices(&self) -> (&str, &str) {
+        let end = byte_index_of_char(&self.target, self.shown_chars);
+        let split = byte_index_of_char(&self.target, self.fresh_from_chars.min(self.shown_chars))
+            .min(end);
+        (&self.target[..split], &self.target[split..end])
+    }
+}
 
 /// 单条已定稿会议发言。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,8 +153,11 @@ pub(in crate::workspace) struct TranscriptEntry {
     pub speaker_locked: bool,
     pub start_secs: u64,
     pub text: String,
+    pub reveal: StreamReveal,
     pub starred: bool,
     pub edited: bool,
+    /// 本次会话新追加的定稿卡片播放一次轻柔入场动画，历史文档加载的不重播
+    pub animate_enter: bool,
 }
 
 /// 实时流式未定稿发言预览。
@@ -36,6 +166,7 @@ pub(in crate::workspace) struct LivePartial {
     pub open: String,
     pub tail: String,
     pub offset_secs: u64,
+    pub reveal: StreamReveal,
 }
 
 impl LivePartial {
@@ -93,14 +224,17 @@ pub(in crate::workspace) struct MeetingSession {
     /// 是否同时保存录音（初始化自 `prefs.meeting_save_audio`，默认 false）
     pub save_audio: bool,
     pub recorded_audio_path: Option<PathBuf>,
-    pub local_level: f32,
-    pub remote_level: f32,
+    pub local_meter: AudioLevelMeter,
+    pub remote_meter: AudioLevelMeter,
     pub speaker_leak_warned: bool,
     pub speaker_leak_dismissed: bool,
     pub entries: Vec<TranscriptEntry>,
     pub next_entry_id: u64,
     pub live_local: Option<LivePartial>,
     pub live_remote: Option<LivePartial>,
+    pub live_local_epoch: u64,
+    pub live_remote_epoch: u64,
+    pub stream_ticker_running: bool,
     pub transcript_scroll: ScrollHandle,
     /// 用户上滑或正在编辑某条发言时锁住自动滚动，底部浮现「回到底部 · N 条新发言」
     pub scroll_locked: bool,
@@ -156,14 +290,17 @@ impl MeetingSession {
             detected_apps: Vec::new(),
             save_audio,
             recorded_audio_path: existing_audio,
-            local_level: 0.0,
-            remote_level: 0.0,
+            local_meter: AudioLevelMeter::default(),
+            remote_meter: AudioLevelMeter::default(),
             speaker_leak_warned: false,
             speaker_leak_dismissed: false,
             entries,
             next_entry_id,
             live_local: None,
             live_remote: None,
+            live_local_epoch: 0,
+            live_remote_epoch: 0,
+            stream_ticker_running: false,
             transcript_scroll: ScrollHandle::new(),
             scroll_locked: false,
             unseen_count: 0,
@@ -204,10 +341,53 @@ impl MeetingSession {
         self.narrow_tab_epoch = self.narrow_tab_epoch.wrapping_add(1);
     }
 
-    pub fn push_commit(&mut self, track: MeetingTrack, text: String, start_secs: u64) -> u64 {
+    /// 更新单轨实时未定稿文本：同句增量复用 LCP 逐字吐字，新起一句递增入场版本号。
+    pub fn update_live_partial(
+        &mut self,
+        track: MeetingTrack,
+        open: String,
+        tail: String,
+        offset_secs: u64,
+        instant: bool,
+    ) {
+        let combined = combine_partial_text(&open, &tail);
+        let (slot, epoch) = match track {
+            MeetingTrack::LocalMic => (&mut self.live_local, &mut self.live_local_epoch),
+            MeetingTrack::RemoteLoopback => (&mut self.live_remote, &mut self.live_remote_epoch),
+        };
+        if combined.trim().is_empty() {
+            *slot = None;
+            return;
+        }
+        if let Some(existing) = slot.as_mut() {
+            existing.open = open;
+            existing.tail = tail;
+            existing.offset_secs = offset_secs;
+            existing.reveal.set_target(combined, instant);
+        } else {
+            *epoch = epoch.wrapping_add(1);
+            *slot = Some(LivePartial {
+                open,
+                tail,
+                offset_secs,
+                reveal: StreamReveal::from_prior("", combined, instant),
+            });
+        }
+    }
+
+    /// 推入一条定稿发言（支持从对应轨的未定稿流无缝承接已吐字前缀，剩余尾段平滑吐完）。
+    pub fn push_commit_with_stream(
+        &mut self,
+        track: MeetingTrack,
+        text: String,
+        start_secs: u64,
+        prior_visible: &str,
+        instant: bool,
+    ) -> u64 {
         let id = self.next_entry_id;
         self.next_entry_id += 1;
         let speaker = self.default_speaker_for(track);
+        let reveal = StreamReveal::from_prior(prior_visible, text.clone(), instant);
         self.entries.push(TranscriptEntry {
             id,
             track,
@@ -215,8 +395,10 @@ impl MeetingSession {
             speaker_locked: false,
             start_secs,
             text,
+            reveal,
             starred: false,
             edited: false,
+            animate_enter: !instant,
         });
         if start_secs > self.elapsed_secs {
             self.elapsed_secs = start_secs;
@@ -227,6 +409,38 @@ impl MeetingSession {
             self.unseen_count = self.unseen_count.saturating_add(1);
         }
         id
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn push_commit(&mut self, track: MeetingTrack, text: String, start_secs: u64) -> u64 {
+        self.push_commit_with_stream(track, text, start_secs, "", true)
+    }
+
+    /// 是否有实时流或新定稿卡片仍在逐字吐字 / 尾部淡入中。
+    pub fn needs_stream_tick(&self) -> bool {
+        self.live_local
+            .as_ref()
+            .is_some_and(|p| p.reveal.needs_tick())
+            || self
+                .live_remote
+                .as_ref()
+                .is_some_and(|p| p.reveal.needs_tick())
+            || self.entries.iter().rev().take(6).any(|e| e.reveal.needs_tick())
+    }
+
+    /// 推进所有活跃流的逐字吐字一帧；返回是否有内容变动。
+    pub fn tick_streams(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(p) = self.live_local.as_mut() {
+            changed |= p.reveal.tick();
+        }
+        if let Some(p) = self.live_remote.as_mut() {
+            changed |= p.reveal.tick();
+        }
+        for e in self.entries.iter_mut().rev().take(6) {
+            changed |= e.reveal.tick();
+        }
+        changed
     }
 
     fn default_speaker_for(&self, track: MeetingTrack) -> String {
@@ -257,7 +471,8 @@ impl MeetingSession {
             return false;
         }
         let learned = extract_correction_terms(&entry.text, &trimmed);
-        entry.text = trimmed;
+        entry.text = trimmed.clone();
+        entry.reveal = StreamReveal::settled(trimmed);
         entry.edited = true;
         self.transcript_dirty = true;
 
@@ -322,6 +537,7 @@ impl MeetingSession {
             prev.text.push(' ');
         }
         prev.text.push_str(&removed.text);
+        prev.reveal = StreamReveal::settled(prev.text.clone());
         prev.starred |= removed.starred;
         prev.edited = true;
         self.transcript_dirty = true;
@@ -337,7 +553,8 @@ impl MeetingSession {
             return false;
         };
         let base = self.entries[idx].clone();
-        self.entries[idx].text = first;
+        self.entries[idx].text = first.clone();
+        self.entries[idx].reveal = StreamReveal::settled(first);
         self.entries[idx].edited = true;
 
         let new_id = self.next_entry_id;
@@ -348,9 +565,11 @@ impl MeetingSession {
             speaker: base.speaker,
             speaker_locked: base.speaker_locked,
             start_secs: base.start_secs,
+            reveal: StreamReveal::settled(second.clone()),
             text: second,
             starred: false,
             edited: true,
+            animate_enter: false,
         };
         self.entries.insert(idx + 1, second_entry);
         self.transcript_dirty = true;
@@ -435,9 +654,13 @@ impl MeetingSession {
             }
             _ => return None,
         };
-        let combined =
-            crate::workspace::ops::asr_ops::combine_partial_text(&pick.1.open, &pick.1.tail);
-        (!combined.trim().is_empty()).then_some((pick.0, combined))
+        let visible = pick.1.reveal.visible_text();
+        let fallback = if visible.trim().is_empty() {
+            combine_partial_text(&pick.1.open, &pick.1.tail)
+        } else {
+            visible.to_string()
+        };
+        (!fallback.trim().is_empty()).then_some((pick.0, fallback))
     }
 }
 
@@ -499,5 +722,32 @@ mod tests {
         assert_eq!(s.entries[1].speaker, "李经理");
         assert_eq!(s.distinct_speakers(), vec!["张工", "李经理", "我"]);
         let _ = id3;
+    }
+
+    #[test]
+    fn stream_reveal_types_progressively_and_preserves_lcp_on_revision() {
+        let mut r = StreamReveal::from_prior("", "我们在测试".into(), false);
+        assert_eq!(r.visible_text(), "");
+        assert!(r.is_streaming());
+        assert!(r.tick());
+        assert_eq!(r.visible_text(), "我");
+        assert!(r.tick());
+        assert_eq!(r.visible_text(), "我们");
+
+        // 新假设延续了前缀：已展示的「我们」不被重置，继续平滑推进
+        r.set_target("我们在测试 CAM++".into(), false);
+        assert_eq!(r.visible_text(), "我们");
+
+        // 二遍纠错修改了第 2 个字：自动回退到公共前缀「我」，不会拼出乱码
+        r.set_target("我刚在测试 CAM++".into(), false);
+        assert_eq!(r.visible_text(), "我");
+
+        // 追平后自动停止，不再消耗 tick
+        for _ in 0..40 {
+            r.tick();
+        }
+        assert_eq!(r.visible_text(), "我刚在测试 CAM++");
+        assert!(!r.is_streaming());
+        assert!(!r.needs_tick());
     }
 }

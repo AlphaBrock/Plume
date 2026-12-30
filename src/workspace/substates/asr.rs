@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 use crate::asr::models::{AsrLanguage, AsrModelId};
 use crate::asr::service::DictationError;
 use crate::markdown::richtext::LeafAddr;
+use crate::workspace::chrome::audio_meter::AudioLevelMeter;
 
 #[cfg(windows)]
 use crate::platform::audio::AudioDeviceInfo;
@@ -24,8 +25,8 @@ pub(in crate::workspace) enum DictationPhase {
     Listening {
         lang: AsrLanguage,
         paused: bool,
-        /// 实时麦克风 RMS 电平（0.0..=1.0）
-        level: f32,
+        /// 实时麦克风对数感知电平包络与 5 格滚动频谱历史
+        meter: AudioLevelMeter,
         /// 源码模式下用于在底部胶囊展示实时未定稿文本预览
         preview_open: String,
         preview_tail: String,

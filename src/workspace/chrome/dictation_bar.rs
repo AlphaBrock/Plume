@@ -18,6 +18,7 @@ use crate::ui::motion;
 use crate::ui::theme::Palette;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::chrome::agent_review_bar;
+use crate::workspace::chrome::audio_meter::{render_audio_meter, render_live_dot};
 use crate::workspace::chrome::menu::{MenuEntry, menu_key};
 use crate::workspace::substates::asr::{
     AsrDownloadTarget, DictationBarSnapshot, DictationPhase,
@@ -25,7 +26,7 @@ use crate::workspace::substates::asr::{
 use crate::workspace::types::{EditorViewMode, lucide_icon};
 
 const BAR_BOTTOM_BASE: f32 = 40.0;
-const BAR_H: f32 = 38.0;
+const BAR_H: f32 = 44.0;
 
 impl MarkdownWorkspace {
     /// 渲染编辑区底部语音听写浮动胶囊；若 AI 审阅条也可见，自动上移 44 px 避让不重叠。
@@ -209,7 +210,8 @@ impl MarkdownWorkspace {
                         {
                             Button::new("dictation-download-now")
                                 .primary()
-                                .small()
+                                .h(px(30.))
+                                .px(px(12.))
                                 .rounded_full()
                                 .label(locale.text("asr_bar_download_btn"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -230,7 +232,8 @@ impl MarkdownWorkspace {
                     .child(
                         Button::new("dictation-open-settings")
                             .ghost()
-                            .small()
+                            .h(px(30.))
+                            .px(px(10.))
                             .rounded_full()
                             .label(locale.text("wb_go_download_font"))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -240,8 +243,9 @@ impl MarkdownWorkspace {
                     .child(
                         Button::new("dictation-close")
                             .ghost()
-                            .small()
-                            .compact()
+                            .w(px(30.))
+                            .h(px(30.))
+                            .p_0()
                             .rounded_full()
                             .icon(lucide_icon("icons/x.svg"))
                             .tooltip(locale.text("global_search_close"))
@@ -255,7 +259,7 @@ impl MarkdownWorkspace {
             DictationPhase::Listening {
                 lang,
                 paused,
-                level,
+                meter,
                 preview_open,
                 preview_tail,
             } => {
@@ -265,9 +269,11 @@ impl MarkdownWorkspace {
                     lang_menu_key,
                     Button::new("dictation-lang-pill")
                         .ghost()
-                        .small()
+                        .h(px(30.))
+                        .px(px(10.))
                         .rounded_full()
-                        .label(lang_val.short_label())
+                        .label(lang_val.compact_label())
+                        .tooltip(lang_val.short_label())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let cur = this.prefs.asr_language;
                             let entries = AsrLanguage::ALL
@@ -283,28 +289,8 @@ impl MarkdownWorkspace {
                         })),
                 );
 
-                // 4 格实时电平指示条（遵循单一强调色，暂停时置灰）
-                let norm = (*level * 5.5).clamp(0.0, 1.0);
-                let meter = h_flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .h(px(16.))
-                    .children([0.35f32, 0.75, 1.0, 0.55].into_iter().map(|weight| {
-                        let h = if *paused {
-                            4.0
-                        } else {
-                            (4.0 + norm * 12.0 * weight).clamp(4.0, 16.0)
-                        };
-                        div()
-                            .w(px(2.5))
-                            .h(px(h))
-                            .rounded_full()
-                            .bg(if *paused {
-                                pal.text_dimmed.opacity(0.45)
-                            } else {
-                                pal.accent
-                            })
-                    }));
+                let meter_el = render_audio_meter("dictation-eq", meter, !*paused, reduce, pal);
+                let live_dot = render_live_dot("dictation-dot", !*paused, *paused, reduce, pal);
 
                 // 源码模式显示当前实时未定稿文本预览；WYSIWYG 模式已直接上屏，此处显示紧凑状态文字
                 let status_text = if *paused {
@@ -318,18 +304,8 @@ impl MarkdownWorkspace {
                 };
 
                 shell
-                    .child(
-                        div()
-                            .size(px(8.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(if *paused {
-                                pal.text_dimmed
-                            } else {
-                                pal.accent
-                            }),
-                    )
-                    .child(meter)
+                    .child(live_dot)
+                    .child(meter_el)
                     .child(
                         div()
                             .min_w_0()
@@ -343,8 +319,9 @@ impl MarkdownWorkspace {
                     .child(
                         Button::new("dictation-pause")
                             .ghost()
-                            .small()
-                            .compact()
+                            .w(px(30.))
+                            .h(px(30.))
+                            .p_0()
                             .rounded_full()
                             .icon(lucide_icon(if *paused {
                                 "icons/play.svg"
@@ -363,8 +340,9 @@ impl MarkdownWorkspace {
                     .child(
                         Button::new("dictation-stop")
                             .primary()
-                            .small()
-                            .compact()
+                            .w(px(30.))
+                            .h(px(30.))
+                            .p_0()
                             .rounded_full()
                             .icon(lucide_icon("icons/square.svg"))
                             .tooltip(locale.text("asr_bar_stop"))

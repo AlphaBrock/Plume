@@ -5,7 +5,7 @@
 //! - 提供人工改错字差异词提取（实时回灌 `tinyasr` 热词）与按句边界拆分工具函数。
 
 use crate::asr::engine::MeetingTrack;
-use crate::workspace::meeting::state::TranscriptEntry;
+use crate::workspace::meeting::state::{StreamReveal, TranscriptEntry};
 
 pub const TRANSCRIPT_START: &str = "<!-- plume:transcript:start -->";
 pub const TRANSCRIPT_END: &str = "<!-- plume:transcript:end -->";
@@ -125,15 +125,18 @@ pub fn parse_meeting_document(
         } else {
             MeetingTrack::RemoteLoopback
         };
+        let text_str = text.to_string();
         entries.push(TranscriptEntry {
             id: next_id,
             track,
             speaker,
             speaker_locked: true,
             start_secs,
-            text: text.to_string(),
+            reveal: StreamReveal::settled(text_str.clone()),
+            text: text_str,
             starred,
             edited: false,
+            animate_enter: false,
         });
         next_id += 1;
     }
@@ -420,9 +423,11 @@ mod tests {
                 speaker: "张工".into(),
                 speaker_locked: true,
                 start_secs: 902,
+                reveal: StreamReveal::settled("我们把 WASAPI 进程回环作为默认方案。".into()),
                 text: "我们把 WASAPI 进程回环作为默认方案。".into(),
                 starred: true,
                 edited: false,
+                animate_enter: false,
             },
             TranscriptEntry {
                 id: 2,
@@ -430,9 +435,11 @@ mod tests {
                 speaker: "我".into(),
                 speaker_locked: false,
                 start_secs: 918,
+                reveal: StreamReveal::settled("好的，我来写进 Plume 设计文档。".into()),
                 text: "好的，我来写进 Plume 设计文档。".into(),
                 starred: false,
                 edited: false,
+                animate_enter: false,
             },
         ]
     }

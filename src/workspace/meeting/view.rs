@@ -10,9 +10,9 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollEvent, Styled, TestSupportExt, Window, div, px, relative,
-    transparent_black,
+    Anchor, AnyElement, Context, FontWeight, HighlightStyle, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, ScrollEvent, Styled, StyledText, TestSupportExt,
+    Window, div, px, relative, transparent_black,
 };
 
 use crate::asr::engine::MeetingTrack;
@@ -23,17 +23,112 @@ use crate::ui::motion;
 use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::chrome::audio_meter::{
+    render_audio_meter, render_live_dot, render_mini_stream_wave,
+};
 use crate::workspace::chrome::menu::{MenuEntry, menu_key};
 use crate::workspace::chrome::top_bar::TOP_BAR_HEIGHT;
 use crate::workspace::meeting::format::format_timestamp;
 use crate::workspace::meeting::state::{
-    LivePartial, MeetingNarrowTab, MeetingPhase, MeetingSession, TranscriptEntry,
+    LivePartial, MeetingNarrowTab, MeetingPhase, MeetingSession, StreamReveal, TranscriptEntry,
 };
-use crate::workspace::ops::asr_ops::combine_partial_text;
 use crate::workspace::types::lucide_icon;
 
 /// 宽屏左右双栏与窄屏分段切换的分界宽度（px）。
 const NARROW_BREAKPOINT: f32 = 960.0;
+
+/// 将进程展示名压缩为底栏胶囊友好的短标签（完整名称保留在 Tooltip 与下拉菜单里）。
+fn compact_process_label(full: &str) -> String {
+    let trimmed = full.trim();
+    if trimmed.contains("Chrome") {
+        return "Chrome".into();
+    }
+    if trimmed.contains("Edge") {
+        return "Edge".into();
+    }
+    if trimmed.contains("腾讯会议") || trimmed.contains("Tencent") {
+        return "腾讯会议".into();
+    }
+    if trimmed.contains("Teams") {
+        return "Teams".into();
+    }
+    if trimmed.contains("Zoom") {
+        return "Zoom".into();
+    }
+    if trimmed.contains("飞书") || trimmed.contains("Feishu") || trimmed.contains("Lark") {
+        return "飞书".into();
+    }
+    if trimmed.contains("钉钉") || trimmed.contains("DingTalk") {
+        return "钉钉".into();
+    }
+    if trimmed.contains("Discord") {
+        return "Discord".into();
+    }
+    if trimmed.contains("WeChat") || trimmed.contains("微信") {
+        return "微信".into();
+    }
+    if trimmed == "System Audio" {
+        return "系统".into();
+    }
+    if trimmed == "Communications" {
+        return "通信".into();
+    }
+    let before_paren = trimmed.split('(').next().unwrap_or(trimmed).trim();
+    if before_paren.chars().count() <= 10 {
+        before_paren.to_string()
+    } else {
+        let mut s: String = before_paren.chars().take(9).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// 类 LLM 流式逐字文本渲染：已定稿前缀全墨色、刚吐出的 2–4 字柔和渐显、尾部内联强调色流式光标。
+fn render_streaming_text(
+    reveal: &StreamReveal,
+    show_caret: bool,
+    base_color: Hsla,
+    accent: Hsla,
+) -> AnyElement {
+    let (settled, fresh) = reveal.visible_slices();
+    if fresh.is_empty() && !show_caret && !reveal.is_streaming() {
+        return div().w_full().child(reveal.target.clone()).into_any_element();
+    }
+    let mut display = String::with_capacity(settled.len() + fresh.len() + 6);
+    display.push_str(settled);
+    let fresh_start = display.len();
+    display.push_str(fresh);
+    let fresh_end = display.len();
+
+    let mut highlights = Vec::new();
+    if fresh_end > fresh_start {
+        let fade = (1.0 - (reveal.fresh_ttl as f32 * 0.14)).clamp(0.42, 1.0);
+        highlights.push((
+            fresh_start..fresh_end,
+            HighlightStyle {
+                color: Some(base_color.opacity(fade)),
+                ..Default::default()
+            },
+        ));
+    }
+    if show_caret {
+        if !display.is_empty() {
+            display.push(' ');
+        }
+        let caret_start = display.len();
+        display.push('▍');
+        highlights.push((
+            caret_start..display.len(),
+            HighlightStyle {
+                color: Some(accent.opacity(0.85)),
+                ..Default::default()
+            },
+        ));
+    }
+    StyledText::new(display)
+        .with_highlights(highlights)
+        .into_any_element()
+}
 
 impl MarkdownWorkspace {
     /// 将原生 `editor_column` 包裹为会议模式响应式页面（左纪要 / 右实时逐字稿 + 底部双轨控制条）。
@@ -56,13 +151,14 @@ impl MarkdownWorkspace {
         let transcript_pane = self.render_meeting_transcript_pane(m, pal, locale, window, cx);
 
         let main_body: AnyElement = if is_narrow {
+            let reduce = cx.reduce_motion();
             let narrow_inner: AnyElement = match m.narrow_tab {
                 MeetingNarrowTab::Notes => {
                     let caption = m.latest_live_caption().map(|(spk, text)| {
                         h_flex()
                             .id("meeting-live-caption")
                             .w_full()
-                            .h(px(32.))
+                            .h(px(36.))
                             .px(px(14.))
                             .gap(px(8.))
                             .items_center()
@@ -77,7 +173,7 @@ impl MarkdownWorkspace {
                                     cx.notify();
                                 }
                             }))
-                            .child(div().size(px(7.)).rounded_full().bg(pal.accent).flex_none())
+                            .child(render_live_dot("meeting-narrow-dot", true, false, reduce, pal))
                             .child(
                                 div()
                                     .flex_none()
@@ -215,57 +311,47 @@ impl MarkdownWorkspace {
     ) -> AnyElement {
         let recording = matches!(m.phase, MeetingPhase::Recording { paused: false, .. });
         let paused = m.phase.is_paused();
+        let reduce = cx.reduce_motion();
         let locked_audio_toggle = m.phase.is_recording();
         let title = self.document_title(locale);
         let elapsed = format_timestamp(m.elapsed_secs);
 
         let left = h_flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(8.))
             .min_w_0()
-            .child(
-                div()
-                    .size(px(8.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(if recording {
-                        pal.accent
-                    } else if paused {
-                        pal.text_dimmed
-                    } else {
-                        pal.border
-                    }),
-            )
+            .child(render_live_dot("meeting-hdr-dot", recording, paused, reduce, pal))
             .child(
                 div()
                     .min_w_0()
                     .max_w(px(260.))
                     .truncate()
-                    .text_size(px(13.5))
+                    .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.text)
                     .child(title),
             )
             .child(
                 div()
-                    .px(px(8.))
-                    .py(px(2.))
+                    .px(px(9.))
+                    .py(px(3.))
                     .rounded_full()
                     .bg(pal.muted_surface)
-                    .text_size(px(11.5))
+                    .text_size(px(12.))
                     .font(theme::mono_font())
                     .text_color(pal.text_muted)
                     .child(elapsed),
             );
 
         let narrow_tabs = is_narrow.then(|| {
-            const TAB_W: f32 = 68.0;
+            const TAB_W: f32 = 74.0;
+            const TAB_H: f32 = 28.0;
             const TAB_GAP: f32 = 2.0;
             let active_ix = match m.narrow_tab {
                 MeetingNarrowTab::Notes => 0usize,
                 MeetingNarrowTab::Transcript => 1usize,
             };
-            // 对齐全站 Traveling Lens 弹簧滑动胶囊（`motion::LENS_SPRING`）
+            // 对齐全站 Traveling Lens 弹簧滑动胶囊（`motion::LENS_SPRING`）与全局 32px 分段控件高度
             let lens_x = motion::spring_px(
                 "meeting-narrow-lens-x",
                 active_ix as f32 * motion::lens_pitch(TAB_W, TAB_GAP, window),
@@ -280,12 +366,12 @@ impl MarkdownWorkspace {
                 h_flex()
                     .id(id)
                     .w(px(TAB_W))
-                    .h(px(26.))
+                    .h(px(TAB_H))
                     .rounded_full()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_size(px(12.))
+                    .text_size(px(12.5))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -315,7 +401,7 @@ impl MarkdownWorkspace {
                             .top_0()
                             .left_0()
                             .w(px(TAB_W))
-                            .h(px(26.))
+                            .h(px(TAB_H))
                             .rounded_full()
                             .bg(pal.paper_bg)
                             .border_1()
@@ -338,7 +424,7 @@ impl MarkdownWorkspace {
 
         let right = h_flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(12.))
             .flex_none()
             .child(
                 h_flex()
@@ -346,7 +432,7 @@ impl MarkdownWorkspace {
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(12.5))
                             .text_color(if locked_audio_toggle {
                                 pal.text_dimmed
                             } else {
@@ -366,7 +452,8 @@ impl MarkdownWorkspace {
             .child(
                 Button::new("meeting-exit-btn")
                     .outline()
-                    .small()
+                    .h(px(32.))
+                    .px(px(12.))
                     .rounded_full()
                     .icon(lucide_icon("icons/x.svg"))
                     .label(locale.text("meeting_exit_btn"))
@@ -379,7 +466,7 @@ impl MarkdownWorkspace {
             .id("meeting-header")
             .flex_none()
             .w_full()
-            .h(px(44.))
+            .h(px(52.))
             .px(px(16.))
             .items_center()
             .justify_between()
@@ -406,12 +493,12 @@ impl MarkdownWorkspace {
         let has_audio = m.recorded_audio_path.as_ref().is_some_and(|p| p.is_file());
         let reduce = cx.reduce_motion();
 
-        // 顶部检索与重点筛选条（重点筛选激活态采用柔和蓝底，避免与主 CTA 实心蓝块抢焦点）
+        // 顶部检索与重点筛选条：对齐全站 32px 搜索框（同主页 `home_search_input`）与 32×32 纯图标星标筛选钮
         let filter_starred_active = m.filter_starred_only;
         let filter_bar = h_flex()
             .flex_none()
             .w_full()
-            .h(px(44.))
+            .h(px(52.))
             .px(px(12.))
             .gap(px(8.))
             .items_center()
@@ -421,23 +508,29 @@ impl MarkdownWorkspace {
             .child(
                 div().flex_1().min_w_0().child(
                     text_field::input(&self.meeting_search_input)
-                        .small()
-                        .cleanable(true),
+                        .text_size(px(13.))
+                        .cleanable(true)
+                        .prefix(
+                            Icon::default()
+                                .path("icons/search.svg")
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(pal.text_dimmed),
+                        ),
                 ),
             )
             .child(
                 h_flex()
                     .id("meeting-filter-starred")
                     .flex_none()
-                    .h(px(28.))
-                    .px(px(10.))
-                    .gap(px(5.))
+                    .size(px(32.))
                     .items_center()
-                    .rounded_full()
+                    .justify_center()
+                    .rounded(px(8.))
                     .cursor_pointer()
                     .border_1()
                     .border_color(if filter_starred_active {
-                        pal.accent.opacity(0.35)
+                        pal.accent.opacity(0.38)
                     } else {
                         pal.border
                     })
@@ -446,18 +539,13 @@ impl MarkdownWorkspace {
                     } else {
                         pal.card_surface
                     })
-                    .text_size(px(12.))
-                    .font_weight(if filter_starred_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if filter_starred_active {
-                        pal.accent
-                    } else {
-                        pal.text_muted
-                    })
                     .hover(move |s| s.border_color(pal.accent.opacity(0.55)))
+                    .tooltip({
+                        let tip = locale.text("meeting_filter_starred");
+                        move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+                        }
+                    })
                     .test_support()
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(m) = &mut this.meeting {
@@ -468,14 +556,13 @@ impl MarkdownWorkspace {
                     .child(
                         Icon::default()
                             .path("icons/star.svg")
-                            .size(px(13.))
+                            .size(px(15.))
                             .text_color(if filter_starred_active {
                                 pal.accent
                             } else {
                                 pal.text_muted
                             }),
-                    )
-                    .child(locale.text("meeting_filter_starred")),
+                    ),
             );
 
         // 外放串音温和提醒条（用 `motion::reveal_vertical` 平滑展开/收起）
@@ -615,7 +702,8 @@ impl MarkdownWorkspace {
                                         {
                                             Button::new("meeting-download-models")
                                                 .primary()
-                                                .small()
+                                                .h(px(32.))
+                                                .px(px(14.))
                                                 .rounded_full()
                                                 .label(locale.text("asr_bar_download_btn"))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -631,7 +719,8 @@ impl MarkdownWorkspace {
                                     .child(
                                         Button::new("meeting-open-voice-settings")
                                             .outline()
-                                            .small()
+                                            .h(px(32.))
+                                            .px(px(14.))
                                             .rounded_full()
                                             .label(locale.text("wb_go_download_font"))
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -731,22 +820,26 @@ impl MarkdownWorkspace {
             }
         }
 
-        // 底部实时未定稿卡片（远端 / 本地）
+        // 底部实时未定稿流式卡片（远端 / 本地，逐字吐字 + 柔和滑入动效）
         if let Some(live) = &m.live_remote {
             cards = cards.child(self.render_live_partial_card(
                 "meeting-live-remote",
+                m.live_remote_epoch,
                 &m.default_remote_label,
                 MeetingTrack::RemoteLoopback,
                 live,
+                reduce,
                 pal,
             ));
         }
         if let Some(live) = &m.live_local {
             cards = cards.child(self.render_live_partial_card(
                 "meeting-live-local",
+                m.live_local_epoch,
                 &m.default_local_label,
                 MeetingTrack::LocalMic,
                 live,
+                reduce,
                 pal,
             ));
         }
@@ -758,7 +851,8 @@ impl MarkdownWorkspace {
         let scroll_pill = pill_presence.visible().then(|| {
             let btn = Button::new("meeting-scroll-bottom")
                 .primary()
-                .small()
+                .h(px(32.))
+                .px(px(14.))
                 .rounded_full()
                 .icon(lucide_icon("icons/arrow-down.svg"))
                 .label(locale.format("meeting_new_entries_pill", "count", &m.unseen_count.max(1).to_string()))
@@ -880,15 +974,17 @@ impl MarkdownWorkspace {
                 .items_center()
                 .gap(px(4.))
                 .child(
-                    div().w(px(110.)).child(
+                    div().w(px(120.)).child(
                         text_field::input(&self.meeting_rename_input)
-                            .xsmall(),
+                            .small(),
                     ),
                 )
                 .child(
                     Button::new(("meeting-rename-one", pos))
                         .outline()
-                        .xsmall()
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded_full()
                         .label(locale.text("meeting_rename_one"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.meeting_commit_rename_speaker(false, window, cx);
@@ -897,7 +993,9 @@ impl MarkdownWorkspace {
                 .child(
                     Button::new(("meeting-rename-all", pos))
                         .primary()
-                        .xsmall()
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded_full()
                         .label(locale.text("meeting_rename_all"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.meeting_commit_rename_speaker(true, window, cx);
@@ -906,8 +1004,10 @@ impl MarkdownWorkspace {
                 .child(
                     Button::new(("meeting-rename-cancel", pos))
                         .ghost()
-                        .xsmall()
-                        .compact()
+                        .w(px(28.))
+                        .h(px(28.))
+                        .p_0()
+                        .rounded_full()
                         .icon(lucide_icon("icons/x.svg"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.meeting_cancel_rename_speaker(window, cx);
@@ -940,7 +1040,7 @@ impl MarkdownWorkspace {
                 .into_any_element()
         };
 
-        // 卡片右上角轻量操作组（星标激活态采用柔和蓝底圆徽章，不抢主 CTA 实心蓝块视觉焦点）
+        // 卡片右上角轻量操作组（26×26 清晰圆钮；星标激活态采用柔和蓝底圆徽章，不抢主 CTA 焦点）
         let starred = entry.starred;
         let actions = h_flex()
             .items_center()
@@ -948,8 +1048,9 @@ impl MarkdownWorkspace {
             .child(
                 Button::new(("meeting-quote", pos))
                     .ghost()
-                    .xsmall()
-                    .compact()
+                    .w(px(26.))
+                    .h(px(26.))
+                    .p_0()
                     .rounded_full()
                     .icon(lucide_icon("icons/quote.svg"))
                     .tooltip(locale.text("meeting_action_quote"))
@@ -960,7 +1061,7 @@ impl MarkdownWorkspace {
             .child(
                 h_flex()
                     .id(("meeting-star", pos))
-                    .size(px(22.))
+                    .size(px(26.))
                     .items_center()
                     .justify_center()
                     .rounded_full()
@@ -990,7 +1091,7 @@ impl MarkdownWorkspace {
                     .child(
                         Icon::default()
                             .path("icons/star.svg")
-                            .size(px(13.))
+                            .size(px(14.))
                             .text_color(if starred { pal.accent } else { pal.text_muted }),
                     ),
             )
@@ -998,8 +1099,9 @@ impl MarkdownWorkspace {
                 row.child(
                     Button::new(("meeting-merge", pos))
                         .ghost()
-                        .xsmall()
-                        .compact()
+                        .w(px(26.))
+                        .h(px(26.))
+                        .p_0()
                         .rounded_full()
                         .icon(lucide_icon("icons/merge.svg"))
                         .tooltip(locale.text("meeting_action_merge"))
@@ -1011,8 +1113,9 @@ impl MarkdownWorkspace {
             .child(
                 Button::new(("meeting-split", pos))
                     .ghost()
-                    .xsmall()
-                    .compact()
+                    .w(px(26.))
+                    .h(px(26.))
+                    .p_0()
                     .rounded_full()
                     .icon(lucide_icon("icons/scissors.svg"))
                     .tooltip(locale.text("meeting_action_split"))
@@ -1021,12 +1124,12 @@ impl MarkdownWorkspace {
                     })),
             );
 
-        // 正文（或点击原地编辑输入框）
+        // 正文（或点击原地编辑输入框；新定稿若仍有未吐完的尾字，继续平滑逐字呈现）
         let body: AnyElement = if is_editing {
             v_flex()
                 .w_full()
-                .gap(px(6.))
-                .child(text_field::input(&self.meeting_edit_input).small())
+                .gap(px(8.))
+                .child(text_field::input(&self.meeting_edit_input).text_size(px(13.)))
                 .child(
                     h_flex()
                         .items_center()
@@ -1035,7 +1138,9 @@ impl MarkdownWorkspace {
                         .child(
                             Button::new(("meeting-edit-cancel", pos))
                                 .ghost()
-                                .xsmall()
+                                .h(px(28.))
+                                .px(px(10.))
+                                .rounded_full()
                                 .label(locale.text("cancel"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.meeting_cancel_edit_entry(window, cx);
@@ -1044,7 +1149,9 @@ impl MarkdownWorkspace {
                         .child(
                             Button::new(("meeting-edit-save", pos))
                                 .primary()
-                                .xsmall()
+                                .h(px(28.))
+                                .px(px(12.))
+                                .rounded_full()
                                 .icon(lucide_icon("icons/check.svg"))
                                 .label(locale.text("meeting_save_edit"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1054,22 +1161,27 @@ impl MarkdownWorkspace {
                 )
                 .into_any_element()
         } else {
+            let text_el = if entry.reveal.needs_tick() {
+                render_streaming_text(&entry.reveal, entry.reveal.is_streaming(), pal.text, pal.accent)
+            } else {
+                div().w_full().child(entry.text.clone()).into_any_element()
+            };
             div()
                 .id(("meeting-entry-text", pos))
                 .w_full()
                 .text_size(px(13.5))
-                .line_height(px(21.))
+                .line_height(px(21.5))
                 .text_color(pal.text)
                 .cursor_text()
                 .test_support()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.meeting_begin_edit_entry(entry_id, window, cx);
                 }))
-                .child(entry.text.clone())
+                .child(text_el)
                 .into_any_element()
         };
 
-        v_flex()
+        let card = v_flex()
             .id(("meeting-entry", pos))
             .w_full()
             .p(px(12.))
@@ -1101,58 +1213,105 @@ impl MarkdownWorkspace {
                     )
                     .child(actions),
             )
-            .child(body)
+            .child(body);
+
+        if entry.animate_enter && !cx.reduce_motion() {
+            motion::animate_popover_dir(
+                card,
+                ("meeting-entry-enter", entry_id),
+                motion::PopoverDirection::Up(10.0),
+            )
             .into_any_element()
+        } else {
+            card.into_any_element()
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_live_partial_card(
         &self,
         id: &'static str,
+        epoch: u64,
         speaker: &str,
         track: MeetingTrack,
         live: &LivePartial,
+        reduce: bool,
         pal: Palette,
     ) -> AnyElement {
         let is_me = track == MeetingTrack::LocalMic;
-        let combined = combine_partial_text(&live.open, &live.tail);
-        v_flex()
+        let (dot_id, wave_id) = match track {
+            MeetingTrack::LocalMic => ("meeting-live-local-dot", "meeting-live-local-wave"),
+            MeetingTrack::RemoteLoopback => ("meeting-live-remote-dot", "meeting-live-remote-wave"),
+        };
+        let card = v_flex()
             .id(id)
             .w_full()
-            .p(px(10.))
-            .gap(px(5.))
-            .rounded(px(9.))
-            .bg(pal.card_surface.opacity(0.85))
+            .p(px(12.))
+            .gap(px(6.))
+            .rounded(px(11.))
+            .bg(pal.card_surface)
             .border_1()
-            .border_color(pal.accent.opacity(0.35))
+            .border_color(pal.accent.opacity(0.38))
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
+                    .justify_between()
                     .gap(px(6.))
-                    .child(div().size(px(6.)).rounded_full().bg(pal.accent))
                     .child(
-                        div()
-                            .text_size(px(11.))
-                            .font(theme::mono_font())
-                            .text_color(pal.text_dimmed)
-                            .child(format_timestamp(live.offset_secs)),
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(render_live_dot(dot_id, true, false, reduce, pal))
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(pal.muted_surface)
+                                    .text_size(px(11.))
+                                    .font(theme::mono_font())
+                                    .text_color(pal.text_dimmed)
+                                    .child(format_timestamp(live.offset_secs)),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(if is_me {
+                                        pal.accent.opacity(0.12)
+                                    } else {
+                                        pal.muted_surface
+                                    })
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_me { pal.accent } else { pal.text })
+                                    .child(speaker.to_string()),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_me { pal.accent } else { pal.text_muted })
-                            .child(speaker.to_string()),
-                    ),
+                    .child(render_mini_stream_wave(wave_id, reduce, pal)),
             )
             .child(
                 div()
                     .w_full()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .text_color(pal.text_muted)
-                    .child(combined),
-            )
-            .into_any_element()
+                    .text_size(px(13.5))
+                    .line_height(px(21.5))
+                    .text_color(pal.text.opacity(0.92))
+                    .child(render_streaming_text(
+                        &live.reveal,
+                        true,
+                        pal.text.opacity(0.92),
+                        pal.accent,
+                    )),
+            );
+
+        if reduce {
+            card.into_any_element()
+        } else {
+            motion::animate_popover_dir(card, (id, epoch), motion::PopoverDirection::Up(8.0))
+                .into_any_element()
+        }
     }
 
     fn render_meeting_control_bar(
@@ -1164,102 +1323,122 @@ impl MarkdownWorkspace {
     ) -> AnyElement {
         let recording = m.phase.is_recording();
         let paused = m.phase.is_paused();
-
-        // 4 格实时电平微条构造器
-        let meter = |level: f32, active: bool| {
-            let norm = (level * 5.5).clamp(0.0, 1.0);
-            h_flex()
-                .items_center()
-                .gap(px(2.))
-                .h(px(14.))
-                .children([0.35f32, 0.75, 1.0, 0.55].into_iter().map(move |w| {
-                    let h = if !active {
-                        3.5
-                    } else {
-                        (3.5 + norm * 10.5 * w).clamp(3.5, 14.0)
-                    };
-                    div()
-                        .w(px(2.5))
-                        .h(px(h))
-                        .rounded_full()
-                        .bg(if active {
-                            pal.accent
-                        } else {
-                            pal.text_dimmed.opacity(0.4)
-                        })
-                }))
-        };
+        let reduce = cx.reduce_motion();
+        let local_active = recording && !paused;
+        let remote_active =
+            recording && !paused && m.remote_target != RemoteAudioTarget::MicOnly;
 
         let meters = h_flex()
             .items_center()
-            .gap(px(14.))
+            .gap(px(16.))
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(6.))
                     .child(
                         Icon::default()
                             .path("icons/mic.svg")
-                            .size(px(13.5))
-                            .text_color(pal.text_muted),
+                            .size(px(15.))
+                            .text_color(if local_active && m.local_meter.is_speaking() {
+                                pal.accent
+                            } else {
+                                pal.text_muted
+                            }),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(pal.text_muted)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if local_active && m.local_meter.is_speaking() {
+                                pal.text
+                            } else {
+                                pal.text_muted
+                            })
                             .child(locale.text("meeting_speaker_me")),
                     )
-                    .child(meter(m.local_level, recording && !paused)),
+                    .child(render_audio_meter(
+                        "meeting-eq-local",
+                        &m.local_meter,
+                        local_active,
+                        reduce,
+                        pal,
+                    )),
             )
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(6.))
                     .child(
                         Icon::default()
                             .path("icons/volume-2.svg")
-                            .size(px(13.5))
-                            .text_color(pal.text_muted),
+                            .size(px(15.))
+                            .text_color(if remote_active && m.remote_meter.is_speaking() {
+                                pal.accent
+                            } else {
+                                pal.text_muted
+                            }),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(pal.text_muted)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if remote_active && m.remote_meter.is_speaking() {
+                                pal.text
+                            } else {
+                                pal.text_muted
+                            })
                             .child(locale.text("meeting_track_remote")),
                     )
-                    .child(meter(
-                        m.remote_level,
-                        recording && !paused && m.remote_target != RemoteAudioTarget::MicOnly,
+                    .child(render_audio_meter(
+                        "meeting-eq-remote",
+                        &m.remote_meter,
+                        remote_active,
+                        reduce,
+                        pal,
                     )),
             );
 
-        // 音频源切换下拉菜单
+        // 音频源切换下拉胶囊：短标签克制展示，完整设备/进程名置于 Tooltip 与下拉菜单
         let src_key = menu_key("meeting-source-menu", 0);
-        let src_label = match &m.remote_target {
+        let (src_short, src_full) = match &m.remote_target {
             RemoteAudioTarget::Auto => {
                 if let MeetingPhase::Recording { remote_label, .. } = &m.phase
                     && !remote_label.is_empty()
                 {
-                    remote_label.clone()
+                    (compact_process_label(remote_label), remote_label.clone())
                 } else {
-                    locale.text("meeting_source_auto").to_string()
+                    (
+                        locale.text("meeting_source_auto_short").to_string(),
+                        locale.text("meeting_source_auto").to_string(),
+                    )
                 }
             }
-            RemoteAudioTarget::Process { label, .. } => label.clone(),
-            RemoteAudioTarget::SystemConsole => locale.text("meeting_source_system").to_string(),
-            RemoteAudioTarget::SystemCommunications => {
-                locale.text("meeting_source_comms").to_string()
+            RemoteAudioTarget::Process { label, .. } => {
+                (compact_process_label(label), label.clone())
             }
-            RemoteAudioTarget::MicOnly => locale.text("meeting_source_mic_only").to_string(),
+            RemoteAudioTarget::SystemConsole => (
+                locale.text("meeting_source_system_short").to_string(),
+                locale.text("meeting_source_system").to_string(),
+            ),
+            RemoteAudioTarget::SystemCommunications => (
+                locale.text("meeting_source_comms_short").to_string(),
+                locale.text("meeting_source_comms").to_string(),
+            ),
+            RemoteAudioTarget::MicOnly => (
+                locale.text("meeting_source_mic_only_short").to_string(),
+                locale.text("meeting_source_mic_only").to_string(),
+            ),
         };
         let source_dropdown = self.menu_trigger(
             src_key,
             Button::new("meeting-source-dropdown")
                 .outline()
-                .small()
+                .h(px(32.))
+                .px(px(11.))
                 .rounded_full()
                 .icon(lucide_icon("icons/headphones.svg"))
-                .label(src_label)
+                .label(src_short)
+                .tooltip(src_full)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let loc = Self::locale(cx);
                     let cur = this
@@ -1344,16 +1523,18 @@ impl MarkdownWorkspace {
                 })),
         );
 
-        // 语种切换胶囊
+        // 语种切换胶囊（极简「中文 / EN」，完整名称见 Tooltip 与菜单）
         let lang_key = menu_key("meeting-lang-menu", 0);
         let cur_lang = self.prefs.asr_language;
         let lang_btn = self.menu_trigger(
             lang_key,
             Button::new("meeting-lang-pill")
                 .ghost()
-                .small()
+                .h(px(32.))
+                .px(px(10.))
                 .rounded_full()
-                .label(cur_lang.short_label())
+                .label(cur_lang.compact_label())
+                .tooltip(cur_lang.short_label())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let cur = this.prefs.asr_language;
                     let entries = AsrLanguage::ALL
@@ -1369,22 +1550,24 @@ impl MarkdownWorkspace {
                 })),
         );
 
-        // 录音控制按钮组（遵循 `DESIGN.md` 主行动按钮使用胶囊圆角）
+        // 录音控制：对齐 `dictation_bar.rs` 与成熟会议工具，右下角暂停/停止/开始采用 32×32 纯图标圆钮 + Tooltip
         let transport = if recording {
             h_flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(8.))
                 .child(
                     Button::new("meeting-pause-btn")
                         .outline()
-                        .small()
+                        .w(px(32.))
+                        .h(px(32.))
+                        .p_0()
                         .rounded_full()
                         .icon(lucide_icon(if paused {
                             "icons/play.svg"
                         } else {
                             "icons/pause.svg"
                         }))
-                        .label(if paused {
+                        .tooltip(if paused {
                             locale.text("asr_bar_resume")
                         } else {
                             locale.text("asr_bar_pause")
@@ -1394,20 +1577,24 @@ impl MarkdownWorkspace {
                 .child(
                     Button::new("meeting-stop-btn")
                         .primary()
-                        .small()
+                        .w(px(32.))
+                        .h(px(32.))
+                        .p_0()
                         .rounded_full()
                         .icon(lucide_icon("icons/square.svg"))
-                        .label(locale.text("meeting_stop_recording"))
+                        .tooltip(locale.text("meeting_stop_recording"))
                         .on_click(cx.listener(|this, _, _, cx| this.meeting_stop_recording(cx))),
                 )
         } else {
-            h_flex().items_center().gap(px(6.)).child(
+            h_flex().items_center().gap(px(8.)).child(
                 Button::new("meeting-record-btn")
                     .primary()
-                    .small()
+                    .w(px(32.))
+                    .h(px(32.))
+                    .p_0()
                     .rounded_full()
                     .icon(lucide_icon("icons/mic.svg"))
-                    .label(locale.text("meeting_start_recording"))
+                    .tooltip(locale.text("meeting_start_recording"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.meeting_start_recording(window, cx);
                     })),
@@ -1418,7 +1605,7 @@ impl MarkdownWorkspace {
             .id("meeting-control-bar")
             .flex_none()
             .w_full()
-            .h(px(48.))
+            .h(px(56.))
             .px(px(16.))
             .items_center()
             .justify_between()

@@ -522,7 +522,7 @@ fn run_meeting_session(
                 let _ = reply.unbounded_send(MeetingEvent::SpeakerLeakWarning);
             }
 
-            if last_level_at.elapsed() >= Duration::from_millis(65) {
+            if last_level_at.elapsed() >= Duration::from_millis(45) {
                 last_level_at = Instant::now();
                 let (l, r) = if paused {
                     (0.0, 0.0)

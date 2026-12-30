@@ -46,12 +46,21 @@ impl AsrLanguage {
         }
     }
 
-    /// 紧凑显示标签（用于浮条和下拉框）。
+    /// 紧凑显示标签（用于设置下拉框与提示文案）。
     pub fn short_label(self) -> &'static str {
         match self {
             Self::ZhHans => "简体中文",
             Self::ZhHant => "繁體中文",
             Self::En => "English",
+        }
+    }
+
+    /// 极简工具条胶囊标签（减少底栏和听写浮条文字占位）。
+    pub fn compact_label(self) -> &'static str {
+        match self {
+            Self::ZhHans => "中文",
+            Self::ZhHant => "繁體",
+            Self::En => "EN",
         }
     }
 }

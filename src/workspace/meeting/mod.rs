@@ -30,7 +30,7 @@ use crate::workspace::ops::asr_ops::extract_doc_context;
 use crate::workspace::substates::asr::AsrDownloadTarget;
 use crate::workspace::types::EditorViewMode;
 
-pub(in crate::workspace) use state::{LivePartial, MeetingNarrowTab, MeetingPhase, MeetingSession};
+pub(in crate::workspace) use state::{MeetingNarrowTab, MeetingPhase, MeetingSession};
 
 /// 左侧手写纪要新增术语同步到右侧双轨热词的最短间隔。
 const NOTES_HOTWORD_SYNC_INTERVAL: Duration = Duration::from_secs(10);
@@ -395,8 +395,8 @@ impl MarkdownWorkspace {
             m.started_at = Some(Instant::now());
             m.live_local = None;
             m.live_remote = None;
-            m.local_level = 0.0;
-            m.remote_level = 0.0;
+            m.local_meter.reset();
+            m.remote_meter.reset();
             let ctx = base_ctx.map(|b| m.enrich_context(b));
             let audio_path = if m.save_audio {
                 m.recorded_audio_path.clone().or_else(|| {
@@ -474,127 +474,190 @@ impl MarkdownWorkspace {
     fn handle_meeting_event(
         &mut self,
         ev: MeetingEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(m) = &mut self.meeting else {
-            return;
-        };
-        match ev {
-            MeetingEvent::LoadingModel(lang) => {
-                m.phase = MeetingPhase::LoadingModel(lang);
-                cx.notify();
-            }
-            MeetingEvent::Started {
-                lang,
-                local_ok,
-                remote_active,
-                remote_label,
-            } => {
-                m.phase = MeetingPhase::Recording {
+        let reduce = cx.reduce_motion();
+        let mut kick_stream = false;
+        {
+            let Some(m) = &mut self.meeting else {
+                return;
+            };
+            match ev {
+                MeetingEvent::LoadingModel(lang) => {
+                    m.phase = MeetingPhase::LoadingModel(lang);
+                    cx.notify();
+                }
+                MeetingEvent::Started {
                     lang,
-                    paused: false,
                     local_ok,
                     remote_active,
                     remote_label,
-                };
-                cx.notify();
-            }
-            MeetingEvent::Levels { local, remote } => {
-                let nl = if local < 0.004 { 0.0 } else { local };
-                let nr = if remote < 0.004 { 0.0 } else { remote };
-                if (m.local_level - nl).abs() > 0.015
-                    || (m.remote_level - nr).abs() > 0.015
-                    || (nl == 0.0 && m.local_level != 0.0)
-                    || (nr == 0.0 && m.remote_level != 0.0)
-                {
-                    m.local_level = nl;
-                    m.remote_level = nr;
+                } => {
+                    m.phase = MeetingPhase::Recording {
+                        lang,
+                        paused: false,
+                        local_ok,
+                        remote_active,
+                        remote_label,
+                    };
                     cx.notify();
                 }
-            }
-            MeetingEvent::Partial {
-                track,
-                open,
-                tail,
-                offset_secs,
-            } => {
-                let slot = match track {
-                    MeetingTrack::LocalMic => &mut m.live_local,
-                    MeetingTrack::RemoteLoopback => &mut m.live_remote,
-                };
-                let p = LivePartial {
+                MeetingEvent::Levels { local, remote } => {
+                    let paused = m.phase.is_paused();
+                    let changed = if paused {
+                        let c = m.local_meter.envelope > 0.0 || m.remote_meter.envelope > 0.0;
+                        m.local_meter.reset();
+                        m.remote_meter.reset();
+                        c
+                    } else {
+                        let cl = m.local_meter.push_rms(local);
+                        let cr = m.remote_meter.push_rms(remote);
+                        cl || cr
+                    };
+                    if changed {
+                        cx.notify();
+                    }
+                }
+                MeetingEvent::Partial {
+                    track,
                     open,
                     tail,
                     offset_secs,
-                };
-                *slot = (!p.is_empty()).then_some(p);
-                if !m.scroll_locked && m.editing_entry_id.is_none() && m.renaming_entry_id.is_none()
-                {
-                    m.transcript_scroll.scroll_to_bottom();
-                }
-                cx.notify();
-            }
-            MeetingEvent::Commit {
-                track,
-                text,
-                start_secs,
-            } => {
-                match track {
-                    MeetingTrack::LocalMic => m.live_local = None,
-                    MeetingTrack::RemoteLoopback => m.live_remote = None,
-                }
-                m.push_commit(track, text, start_secs);
-                if !m.scroll_locked && m.editing_entry_id.is_none() && m.renaming_entry_id.is_none()
-                {
-                    m.transcript_scroll.scroll_to_bottom();
-                }
-                cx.notify();
-            }
-            MeetingEvent::SpeakerLeakWarning => {
-                if !m.speaker_leak_warned {
-                    m.speaker_leak_warned = true;
-                    cx.notify();
-                }
-            }
-            MeetingEvent::Paused(p) => {
-                if let MeetingPhase::Recording { paused, .. } = &mut m.phase {
-                    *paused = p;
-                    if p {
-                        m.local_level = 0.0;
-                        m.remote_level = 0.0;
+                } => {
+                    m.update_live_partial(track, open, tail, offset_secs, reduce);
+                    kick_stream = m.needs_stream_tick();
+                    if !m.scroll_locked
+                        && m.editing_entry_id.is_none()
+                        && m.renaming_entry_id.is_none()
+                    {
+                        m.transcript_scroll.scroll_to_bottom();
                     }
                     cx.notify();
                 }
-            }
-            MeetingEvent::Stopped { audio_path } => {
-                m.live_local = None;
-                m.live_remote = None;
-                m.local_level = 0.0;
-                m.remote_level = 0.0;
-                if let Some(p) = audio_path {
-                    m.recorded_audio_path = Some(p);
-                    m.transcript_dirty = true;
-                }
-                if m.phase.is_recording() {
-                    m.phase = MeetingPhase::Idle;
-                }
-                cx.notify();
-            }
-            MeetingEvent::Error(err) => {
-                m.live_local = None;
-                m.live_remote = None;
-                m.local_level = 0.0;
-                m.remote_level = 0.0;
-                m.phase = match err {
-                    MeetingError::ModelMissing(lang) => MeetingPhase::NeedsModel(lang),
-                    MeetingError::NoAudioSource(msg) | MeetingError::Other(msg) => {
-                        MeetingPhase::Error(msg)
+                MeetingEvent::Commit {
+                    track,
+                    text,
+                    start_secs,
+                } => {
+                    let prior = match track {
+                        MeetingTrack::LocalMic => m
+                            .live_local
+                            .take()
+                            .map(|p| p.reveal.visible_text().to_string())
+                            .unwrap_or_default(),
+                        MeetingTrack::RemoteLoopback => m
+                            .live_remote
+                            .take()
+                            .map(|p| p.reveal.visible_text().to_string())
+                            .unwrap_or_default(),
+                    };
+                    m.push_commit_with_stream(track, text, start_secs, &prior, reduce);
+                    kick_stream = m.needs_stream_tick();
+                    if !m.scroll_locked
+                        && m.editing_entry_id.is_none()
+                        && m.renaming_entry_id.is_none()
+                    {
+                        m.transcript_scroll.scroll_to_bottom();
                     }
-                };
-                cx.notify();
+                    cx.notify();
+                }
+                MeetingEvent::SpeakerLeakWarning => {
+                    if !m.speaker_leak_warned {
+                        m.speaker_leak_warned = true;
+                        cx.notify();
+                    }
+                }
+                MeetingEvent::Paused(p) => {
+                    if let MeetingPhase::Recording { paused, .. } = &mut m.phase {
+                        *paused = p;
+                        if p {
+                            m.local_meter.reset();
+                            m.remote_meter.reset();
+                        }
+                        cx.notify();
+                    }
+                }
+                MeetingEvent::Stopped { audio_path } => {
+                    m.live_local = None;
+                    m.live_remote = None;
+                    m.local_meter.reset();
+                    m.remote_meter.reset();
+                    if let Some(p) = audio_path {
+                        m.recorded_audio_path = Some(p);
+                        m.transcript_dirty = true;
+                    }
+                    if m.phase.is_recording() {
+                        m.phase = MeetingPhase::Idle;
+                    }
+                    cx.notify();
+                }
+                MeetingEvent::Error(err) => {
+                    m.live_local = None;
+                    m.live_remote = None;
+                    m.local_meter.reset();
+                    m.remote_meter.reset();
+                    m.phase = match err {
+                        MeetingError::ModelMissing(lang) => MeetingPhase::NeedsModel(lang),
+                        MeetingError::NoAudioSource(msg) | MeetingError::Other(msg) => {
+                            MeetingPhase::Error(msg)
+                        }
+                    };
+                    cx.notify();
+                }
             }
         }
+        if kick_stream {
+            self.ensure_meeting_stream_ticker(window, cx);
+        }
+    }
+
+    /// 按需启动 28ms 轻量逐字吐字循环；所有活跃流追平目标末尾后自动退出，静止时零 CPU 开销。
+    fn ensure_meeting_stream_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = &mut self.meeting else {
+            return;
+        };
+        if m.stream_ticker_running || !m.needs_stream_tick() {
+            return;
+        }
+        m.stream_ticker_running = true;
+        let tab_id = m.tab_id;
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(28))
+                    .await;
+                let keep = weak
+                    .update(cx, |this, cx| {
+                        let Some(m) = &mut this.meeting else {
+                            return false;
+                        };
+                        if m.tab_id != tab_id {
+                            m.stream_ticker_running = false;
+                            return false;
+                        }
+                        if m.tick_streams() {
+                            if !m.scroll_locked
+                                && m.editing_entry_id.is_none()
+                                && m.renaming_entry_id.is_none()
+                            {
+                                m.transcript_scroll.scroll_to_bottom();
+                            }
+                            cx.notify();
+                        }
+                        let still = m.needs_stream_tick();
+                        if !still {
+                            m.stream_ticker_running = false;
+                        }
+                        still
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub(in crate::workspace) fn meeting_toggle_pause(&mut self, cx: &mut Context<Self>) {
@@ -612,8 +675,8 @@ impl MarkdownWorkspace {
             && m.phase.is_recording()
         {
             m.phase = MeetingPhase::Idle;
-            m.local_level = 0.0;
-            m.remote_level = 0.0;
+            m.local_meter.reset();
+            m.remote_meter.reset();
             m.live_local = None;
             m.live_remote = None;
         }

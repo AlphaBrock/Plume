@@ -235,26 +235,34 @@ impl MarkdownWorkspace {
                 self.asr.phase = DictationPhase::Listening {
                     lang,
                     paused: false,
-                    level: 0.0,
+                    meter: crate::workspace::chrome::audio_meter::AudioLevelMeter::default(),
                     preview_open: String::new(),
                     preview_tail: String::new(),
                 };
                 cx.notify();
             }
             DictationEvent::Level(level) => {
-                if let DictationPhase::Listening { level: cur, .. } = &mut self.asr.phase {
-                    let next = if level < 0.004 { 0.0 } else { level };
-                    if (*cur - next).abs() > 0.015 || (next == 0.0 && *cur != 0.0) {
-                        *cur = next;
+                if let DictationPhase::Listening { meter, paused, .. } = &mut self.asr.phase {
+                    let changed = if *paused {
+                        if meter.envelope > 0.0 {
+                            meter.reset();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        meter.push_rms(level)
+                    };
+                    if changed {
                         cx.notify();
                     }
                 }
             }
             DictationEvent::Paused(p) => {
-                if let DictationPhase::Listening { paused, level, .. } = &mut self.asr.phase {
+                if let DictationPhase::Listening { paused, meter, .. } = &mut self.asr.phase {
                     *paused = p;
                     if p {
-                        *level = 0.0;
+                        meter.reset();
                     }
                     cx.notify();
                 }

@@ -352,7 +352,7 @@ fn run_dictation_session(
                     }
 
                     peak_rms = peak_rms.max(chunk.rms);
-                    if last_level_at.elapsed() >= Duration::from_millis(60) {
+                    if last_level_at.elapsed() >= Duration::from_millis(45) {
                         last_level_at = Instant::now();
                         let _ = reply.unbounded_send(DictationEvent::Level(peak_rms));
                         peak_rms = 0.0;
