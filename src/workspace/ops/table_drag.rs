@@ -37,9 +37,9 @@ const CROSS_LIMIT: f32 = 14.0;
 /// 预览只画视口上下各多出这么多的行
 const OVERSCAN: f32 = 80.0;
 /// 一列至少这么宽（和 gpui-base 的表格一致）
-const TABLE_COL_MIN: f32 = 48.0;
+pub(in crate::workspace) const TABLE_COL_MIN: f32 = 48.0;
 /// 表格文字比正文小一号（和 gpui-base 的表格一致）
-const TABLE_FONT_SCALE: f32 = 14.0 / 15.0;
+pub(in crate::workspace) const TABLE_FONT_SCALE: f32 = 14.0 / 15.0;
 
 /// 把 `v[from]` 整段挪到插入点 `to`（按挪动前的下标）
 fn move_span<T>(v: &mut [T], from: &Range<usize>, to: usize) {

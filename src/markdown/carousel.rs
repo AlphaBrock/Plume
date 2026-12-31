@@ -77,6 +77,15 @@ pub fn sole_picture(doc: &RichDoc) -> Option<SolePicture<'_>> {
     }
 }
 
+/// 整页只有一张表格时，返回它
+pub fn sole_table(doc: &RichDoc) -> Option<&RichBlock> {
+    let mut filled = doc.blocks.iter().filter(|b| !matches!(b, RichBlock::Paragraph { content, .. } if content.is_empty()));
+    match (filled.next(), filled.next()) {
+        (Some(table @ RichBlock::Table { .. }), None) => Some(table),
+        _ => None,
+    }
+}
+
 /// 导出用：把轮播图换成按顺序排开的各页，图注写在图片下面。没有轮播图时原样返回。
 pub fn expand_for_export<'a>(md: &'a str, options: &markdown::ParseOptions) -> Cow<'a, str> {
     const LANG: &[u8] = b"carousel";
@@ -188,6 +197,17 @@ mod tests {
         assert_eq!(sole_image(&doc("")), None);
         assert_eq!(sole_picture(&doc("```mermaid\nflowchart LR\nA-->B\n```")), Some(SolePicture::Mermaid("flowchart LR\nA-->B")));
         assert_eq!(sole_picture(&doc("```rust\nfn a() {}\n```")), None);
+    }
+
+    #[test]
+    fn a_page_with_one_table_and_nothing_else_is_recognised() {
+        let doc = |md: &str| RichDoc::from_markdown(md, None);
+        let table = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+        assert!(sole_table(&doc(table)).is_some());
+        assert!(sole_table(&doc(&format!("{table}\n\n说明"))).is_none());
+        assert!(sole_table(&doc(&format!("{table}\n\n文字\n\n{table}"))).is_none());
+        assert!(sole_table(&doc("文字")).is_none());
+        assert!(sole_table(&doc("")).is_none());
     }
 
     #[test]

@@ -987,6 +987,31 @@ impl RichText {
         image_base_dir: Option<Option<&std::path::Path>>,
         zoom: f32,
     ) -> Paragraph {
+        let zoom = if zoom.is_finite() { zoom.clamp(0.5, 2.0) } else { 1.0 };
+        self.paragraph_at(leaf_key, in_table, strike_all, image_base_dir, zoom, ImageDecode::Column)
+    }
+
+    /// 放大查看时的一个表格单元格：图片跟着 `zoom` 走，不受正文缩放范围和列宽的限制。
+    /// 还在缩放的途中（`settled` 为假）先用手头的图，停下来才按显示的大小重新解码。
+    pub fn to_enlarged_cell(&self, leaf_key: u64, image_base_dir: Option<&std::path::Path>, zoom: f32, settled: bool) -> Paragraph {
+        let decode = if settled { ImageDecode::Shown } else { ImageDecode::Keep };
+        self.paragraph_at(leaf_key, true, false, Some(image_base_dir), zoom, decode)
+    }
+
+    /// 有没有大小不跟着字号走、或者要等加载的内容（图片、公式、上下标、脚注）
+    pub fn has_atoms(&self) -> bool {
+        !self.view().atoms.is_empty()
+    }
+
+    fn paragraph_at(
+        &self,
+        leaf_key: u64,
+        in_table: bool,
+        strike_all: bool,
+        image_base_dir: Option<Option<&std::path::Path>>,
+        zoom: f32,
+        decode: ImageDecode,
+    ) -> Paragraph {
         let v = self.view();
         let mut para = Paragraph::default();
         if v.display.is_empty() {
@@ -1007,6 +1032,7 @@ impl RichText {
                 leaf_key.wrapping_mul(31).wrapping_add(*at as u64),
                 image_base_dir,
                 zoom,
+                decode,
             ));
             last = at + ATOM_LEN;
         }
@@ -1126,19 +1152,26 @@ fn text_node(v: &InlineView, range: Range<usize>, strike_all: bool) -> InlineNod
 }
 
 
+/// 图片按多宽解码
+#[derive(Clone, Copy, PartialEq)]
+enum ImageDecode {
+    /// 按画出来的宽度，最多到正文列宽
+    Column,
+    /// 按画出来的宽度，不管正文列多宽
+    Shown,
+    /// 先不重新解码
+    Keep,
+}
+
 fn atom_node(
     atom: &Atom,
     in_table: bool,
     is_standalone_image: bool,
     id_seed: u64,
     image_base_dir: Option<Option<&std::path::Path>>,
-    zoom: f32,
+    z: f32,
+    decode: ImageDecode,
 ) -> InlineNode {
-    let z = if zoom.is_finite() {
-        zoom.clamp(0.5, 2.0)
-    } else {
-        1.0
-    };
     match atom {
         Atom::Image {
             alt,
@@ -1251,7 +1284,7 @@ fn atom_node(
             // 告诉图片缓存这张图实际画多宽，按这个宽度解码，GPU 才能一比一地画、不再缩小发虚。
             // 没写宽度时图片撑满正文列（原图更小时缓存不会放大重解）；只写了高度的宽度由宽高比决定，先不管
             if let (Some(base_dir), Some(_), None) = (image_base_dir, ready_logical_w, board_width) {
-                let content_w = crate::media::image_cache::content_width();
+                let content_w = crate::media::image_cache::content_width().filter(|_| decode == ImageDecode::Column);
                 let shown_w = match (img_width, img_height) {
                     (Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(w))), _) => {
                         let w = f32::from(w);
@@ -1260,7 +1293,7 @@ fn atom_node(
                     (None, None) => content_w,
                     _ => None,
                 };
-                if let Some(w) = shown_w {
+                if let Some(w) = shown_w.filter(|_| decode != ImageDecode::Keep) {
                     crate::media::image_cache::fit_display_width(url, base_dir, w);
                 }
             }

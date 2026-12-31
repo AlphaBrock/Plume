@@ -138,6 +138,9 @@ impl MarkdownWorkspace {
                 let href = url.to_string();
                 let base = base_dir_for_links.clone();
                 let _ = ws_for_links.update(cx, |this, cx| {
+                    if reading && this.image_viewer.as_ref().is_some_and(|v| v.dragged(cx)) {
+                        return;
+                    }
                     // 要去文档里的别处或另一篇文档：先收起浮层，不然看不到
                     if reading && !is_web_link(&href) {
                         this.close_image_viewer(window, cx);

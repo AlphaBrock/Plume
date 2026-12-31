@@ -160,6 +160,25 @@ fn store_raster(s: &mut EngineState, raster_key: RasterKey, img: MathImage) {
     s.insert_math_raster_with_budget(raster_key, img, MAX_MATH_RASTERS, MAX_MATH_RASTER_BYTES);
 }
 
+/// 同一条公式、同样颜色，按别的字号画过的图里最接近的一张，拉到现在的字号先顶着，
+/// 换字号时不会闪成源码。
+pub(super) fn stand_in(s: &EngineState, (tex, font, color, scale): RasterKey) -> Option<MathStatus> {
+    let font = f32::from_bits(font);
+    let away = |bits: u32| (f32::from_bits(bits) / font).ln().abs();
+    let (key, img) = s
+        .math_rasters
+        .iter()
+        .filter(|((t, _, c, k), _)| (*t, *c, *k) == (tex, color, scale))
+        .min_by(|(a, _), (b, _)| away(a.1).total_cmp(&away(b.1)))?;
+    let k = font / f32::from_bits(key.1);
+    Some(MathStatus::Ready(Arc::new(MathImage {
+        cached: img.cached.clone(),
+        width: img.width * k,
+        height: img.height * k,
+        baseline: img.baseline * k,
+    })))
+}
+
 /// 取一条公式的图：缓存里有就直接给，没有就放到后台线程排版并光栅化。
 /// 渲染热路径只做纯内存哈希查找，绝不在 UI 线程排版或调用 `resvg`。
 pub fn render_math(tex: &str, display: bool, font_px: f32, color: Hsla, scale: f32, cx: &mut App) -> MathStatus {
@@ -180,12 +199,13 @@ pub fn render_math(tex: &str, display: bool, font_px: f32, color: Hsla, scale: f
             Some(Err(err)) => return Err(MathStatus::Failed(err)),
             other => other.and_then(Result::ok),
         };
+        let meanwhile = stand_in(&s, raster_key).unwrap_or(MathStatus::Pending);
         if !s.math_rasterizing.insert(raster_key) {
-            return Err(MathStatus::Pending);
+            return Err(meanwhile);
         }
-        Ok(known)
+        Ok((known, meanwhile))
     });
-    let known = match known {
+    let (known, meanwhile) = match known {
         Ok(known) => known,
         Err(status) => return status,
     };
@@ -217,7 +237,7 @@ pub fn render_math(tex: &str, display: bool, font_px: f32, color: Hsla, scale: f
         image_cache::notify_ui_refresh();
     })
     .detach();
-    MathStatus::Pending
+    meanwhile
 }
 
 fn hex_rgba(color: Hsla) -> [u8; 4] {

@@ -8,6 +8,8 @@ mod emoji_picker;
 mod floating_bars;
 mod footnote_popover;
 mod page_viewer;
+mod pan_zoom;
+pub(in crate::workspace) mod table_viewer;
 pub(in crate::workspace) mod image_lightbox;
 pub(in crate::workspace) mod slash_menu;
 mod upload_layer;

@@ -407,19 +407,33 @@ mod tests {
         );
     }
 
+    fn dummy_math(w: u32, h: u32) -> MathImage {
+        let png = image_cache::encode_rgba_to_png(&vec![0u8; (w * h * 4) as usize], w, h).unwrap();
+        let cached = image_cache::decode_png_with_logical_size(&png, w as f32, h as f32).unwrap();
+        MathImage {
+            cached: Arc::new(cached),
+            width: w as f32,
+            height: h as f32,
+            baseline: h as f32 * 0.8,
+        }
+    }
+
+    #[test]
+    fn a_formula_at_a_new_size_borrows_the_nearest_one_until_it_is_drawn() {
+        let key = |tex: u64, font: f32, color: u32| (tex, font.to_bits(), color, 1f32.to_bits());
+        let mut st = EngineState::default();
+        for (k, size) in [(key(1, 10., 0), 10), (key(1, 20., 0), 20), (key(1, 29., 7), 29), (key(2, 30., 0), 30)] {
+            st.insert_math_raster_with_budget(k, dummy_math(size, size), 100, 1_000_000);
+        }
+        // 同一条公式、同样颜色里字号最近的是 20，拉大到 1.5 倍
+        let Some(MathStatus::Ready(img)) = math::stand_in(&st, key(1, 30., 0)) else { panic!("no stand-in") };
+        assert_eq!((img.cached.width, img.width, img.height), (20, 30., 30.));
+        assert!((img.baseline - 24.).abs() < 0.01);
+        assert!(math::stand_in(&st, key(3, 30., 0)).is_none());
+    }
+
     #[test]
     fn math_raster_cache_evicts_lru_by_count_and_byte_budget() {
-        fn dummy_math(w: u32, h: u32) -> MathImage {
-            let png = image_cache::encode_rgba_to_png(&vec![0u8; (w * h * 4) as usize], w, h).unwrap();
-            let cached = image_cache::decode_png_with_logical_size(&png, w as f32, h as f32).unwrap();
-            MathImage {
-                cached: Arc::new(cached),
-                width: w as f32,
-                height: h as f32,
-                baseline: h as f32 * 0.8,
-            }
-        }
-
         let mut st = EngineState::default();
         // 每个 100×100 = 40KB，限制上限 2 条 / 100KB
         let k1 = (1, 16, 0, 1);

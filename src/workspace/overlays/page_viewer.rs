@@ -1,9 +1,9 @@
-//! 放大查看表格，以及轮播图里不是单张图片的页：只读，和正文里一个样，放得下就居中，放不下上下左右滚动。
+//! 放大查看轮播图：单张图片、Mermaid 图和表格的页用能缩放的画布（见 `image_lightbox`、`table_viewer`），
+//! 其他内容按正文的样子排，放得下就居中，放不下上下滚动。
 //! 外框、开合与全屏动画和看图共用一套，见 `image_lightbox`。
 
 use std::rc::Rc;
 
-use gpui_kit::base::text::editor_host::BlockNode;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::scroll::{ScrollableElement, ScrollbarAxis};
 use gpui_kit::{
@@ -11,6 +11,7 @@ use gpui_kit::{
     Size, StatefulInteractiveElement, Styled, Window, div, point, px,
 };
 use gpui_kit::component::h_flex;
+use gpui_kit::AppContext as _;
 
 use crate::markdown::carousel;
 use crate::markdown::richtext::RichBlock;
@@ -19,18 +20,15 @@ use crate::workspace::MarkdownWorkspace;
 use crate::workspace::editor_view::media_cards::carousel::Page;
 
 use super::image_lightbox::{LbColors, ViewerBody, lb_bar, lb_deck_nav, lb_fullscreen_btn, lb_header, lb_icon_btn, lb_title, request_step};
+use super::table_viewer::TableView;
 
 /// 标题栏的高度，内容从它下面开始
-const HEADER_H: f32 = 56.;
-const PAD_X: f32 = 48.;
-/// 每列至少、最好有多宽（正文 100% 缩放时）
-const COL_MIN: f32 = 130.;
-const COL_WANT: f32 = 360.;
-const TABLE_MIN: f32 = 720.;
+pub(super) const HEADER_H: f32 = 56.;
+pub(super) const PAD_X: f32 = 48.;
 /// 轮播图的一页最宽多少
 const SLIDE_MAX: f32 = 960.;
 /// 方向键滚动一次的距离
-const KEY_SCROLL: f32 = 60.;
+pub(super) const KEY_SCROLL: f32 = 60.;
 
 /// 放大查看的轮播图：各页（打开时的样子），以及看到第几页
 #[derive(Clone)]
@@ -56,49 +54,24 @@ impl Deck {
     }
 }
 
-/// 打开那一刻的表格
-struct TableSnapshot {
-    block: RichBlock,
-    node: BlockNode,
-    columns: usize,
-}
-
-enum PageContent {
-    Table(Box<TableSnapshot>),
-    /// 轮播图现在这一页，内容在 [`Deck`] 里
-    Slide,
-}
-
-/// 浮层里的一页只读内容
+/// 轮播图里图文混排的一页，内容在 [`Deck`] 里
 pub(in crate::workspace) struct PageViewer {
     pub(super) focus: FocusHandle,
     scroll: ScrollHandle,
-    content: PageContent,
     /// 翻页进来的：`(第几次翻, 方向)`，按它滑入
     enter: Option<(u64, motion::ViewDirection)>,
-}
-
-/// 表格放大后的宽度：地方够就铺开，每列保留最小宽度，列太多时横向滚动
-fn table_width(columns: usize, avail: f32, zoom: f32) -> f32 {
-    let n = columns.max(1) as f32;
-    (n * COL_WANT * zoom).max(TABLE_MIN * zoom).min(avail).max(n * COL_MIN * zoom)
 }
 
 impl MarkdownWorkspace {
     /// 放大查看一张表格
     pub(in crate::workspace) fn open_table_viewer(&mut self, block_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(block) = self.block_index_of(block_id).and_then(|i| self.doc.blocks.get(i)).cloned() else { return };
-        let RichBlock::Table { headers, .. } = &block else { return };
-        let columns = headers.len();
-        let base_dir = self.asset_base_dir();
-        let Some(node) = block.to_gpui_block_with_images(Some(base_dir.as_deref()), self.zoom.factor()) else { return };
-        let page = PageViewer {
-            focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
-            content: PageContent::Table(Box::new(TableSnapshot { block, node, columns })),
-            enter: None,
-        };
-        self.show_viewer(ViewerBody::Page(page), None, window, cx);
+        if !matches!(block, RichBlock::Table { .. }) {
+            return;
+        }
+        let workspace = cx.entity().downgrade();
+        let view = cx.new(|cx| TableView::new(workspace, block, None, None, cx));
+        self.show_viewer(ViewerBody::Table(view), None, window, cx);
     }
 
     /// 放大查看轮播图，从正文里正看着的那一页开始
@@ -109,7 +82,7 @@ impl MarkdownWorkspace {
         self.show_viewer(body, Some(deck), window, cx);
     }
 
-    /// 轮播图的一页：单张图片或 Mermaid 图用看图的画布（能缩放、拖动），其他内容按正文的样子排
+    /// 轮播图的一页：单张图片、Mermaid 图或表格用能缩放、拖动的画布，其他内容按正文的样子排
     pub(super) fn deck_body(
         &self,
         deck: &Deck,
@@ -117,15 +90,15 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ViewerBody {
-        match carousel::sole_picture(&deck.pages[deck.current].doc) {
-            Some(picture) => self.deck_image_body(picture, deck.position(), enter, window, cx),
-            None => ViewerBody::Page(PageViewer {
-                focus: cx.focus_handle(),
-                scroll: ScrollHandle::new(),
-                content: PageContent::Slide,
-                enter,
-            }),
+        let doc = &deck.pages[deck.current].doc;
+        if let Some(picture) = carousel::sole_picture(doc) {
+            return self.deck_image_body(picture, deck.position(), enter, window, cx);
         }
+        if let Some(table) = carousel::sole_table(doc).cloned() {
+            let workspace = cx.entity().downgrade();
+            return ViewerBody::Table(cx.new(|cx| TableView::new(workspace, table, Some(deck.position()), enter, cx)));
+        }
+        ViewerBody::Page(PageViewer { focus: cx.focus_handle(), scroll: ScrollHandle::new(), enter })
     }
 
     /// `size` 是浮层这一帧的大小，`settled` 是动画停下来以后的大小
@@ -146,19 +119,10 @@ impl MarkdownWorkspace {
         let zoom = self.zoom.factor();
         let (full_w, full_h) = (f32::from(settled.width), (f32::from(settled.height) - HEADER_H).max(1.));
         let avail = (full_w - PAD_X * 2.).max(120.);
-        let (title, width, content) = match (&page.content, deck) {
-            (PageContent::Table(table), _) => {
-                let width = table_width(table.columns, avail, zoom);
-                (locale.text("ctx_table"), width, self.render_enlarged_table(&table.block, &table.node, window, cx))
-            }
-            (PageContent::Slide, Some(deck)) => {
-                let width = (SLIDE_MAX * zoom).min(avail);
-                let slide = &deck.pages[deck.current];
-                (locale.text("carousel"), width, self.render_enlarged_slide(slide, deck.block_id, deck.current, width, window, cx))
-            }
-            (PageContent::Slide, None) => return div().into_any_element(),
-        };
-        let nav = deck.map(Deck::position).filter(|(_, total)| *total > 1);
+        let Some(deck) = deck else { return div().into_any_element() };
+        let width = (SLIDE_MAX * zoom).min(avail);
+        let content = self.render_enlarged_slide(&deck.pages[deck.current], deck.block_id, deck.current, width, window, cx);
+        let nav = Some(deck.position()).filter(|(_, total)| *total > 1);
         let sheet = div()
             .id("page-viewer-sheet")
             .flex()
@@ -185,19 +149,11 @@ impl MarkdownWorkspace {
             .child(div().id("page-viewer-scroll").size_full().overflow_scroll().track_scroll(&page.scroll).child(sheet))
             .scrollbar(&page.scroll, ScrollbarAxis::Both);
 
-        let copy = matches!(page.content, PageContent::Table(_)).then(|| {
-            lb_icon_btn("img-lb-copy", "icons/copy.svg", locale.text("table_copy_all"), c).on_click(cx.listener(|this, _, window, cx| {
-                if let Some(markdown) = this.enlarged_table_markdown() {
-                    Self::copy_with_notice(markdown, window, cx);
-                }
-            }))
-        });
-        let header = lb_header(c, radius).child(h_flex().min_w_0().flex_1().pl(px(4.)).child(lb_title(title, c))).child(
+        let header = lb_header(c, radius).child(h_flex().min_w_0().flex_1().pl(px(4.)).child(lb_title(locale.text("carousel"), c))).child(
             h_flex()
                 .flex_none()
                 .items_center()
                 .gap(px(4.))
-                .children(copy)
                 .child(
                     lb_fullscreen_btn(fullscreen, locale, c)
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_image_viewer_fullscreen(window, cx))),
@@ -224,13 +180,6 @@ impl MarkdownWorkspace {
             .child(header)
             .children(nav.map(|nav| lb_bar(c, lb_deck_nav(nav, cx.entity().downgrade(), locale, c))))
             .into_any_element()
-    }
-
-    fn enlarged_table_markdown(&self) -> Option<String> {
-        match &self.image_viewer.as_ref()?.page()?.content {
-            PageContent::Table(table) => Some(table.block.to_markdown()),
-            PageContent::Slide => None,
-        }
     }
 
     fn on_page_viewer_key(&mut self, event: &KeyDownEvent, fullscreen: bool, has_deck: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -269,19 +218,6 @@ impl MarkdownWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tables_spread_out_when_there_is_room_and_scroll_when_there_is_not() {
-        // 两三列：不铺满整个大屏
-        assert_eq!(table_width(2, 1800., 1.), 720.);
-        assert_eq!(table_width(3, 1800., 1.), 1080.);
-        // 列多：用满能用的宽度
-        assert_eq!(table_width(8, 1800., 1.), 1800.);
-        // 再多就保住每列的最小宽度，横向滚动
-        assert_eq!(table_width(20, 1800., 1.), 2600.);
-        // 窄窗口：两列不超出窗口
-        assert_eq!(table_width(2, 400., 1.), 400.);
-    }
 
     #[test]
     fn a_deck_stops_at_both_ends() {

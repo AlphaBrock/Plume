@@ -653,9 +653,12 @@ impl MarkdownPlugin for InlineAtomPlugin {
                     cx,
                 );
                 if let MathStatus::Ready(math) = status {
-                    let el = img(ImageSource::Render(math.cached.render_image.clone()))
+                    let image = img(ImageSource::Render(math.cached.render_image.clone()))
                         .w(px(math.width))
                         .h(px(math.height));
+                    // 和 `bottom_baseline` 一样多留一点：没有下伸部分的公式（如 `E=mc^2`）基线就在底边，
+                    // 高度取整后会落到盒子外面，在有些字号下整个公式被丢弃、显示成源码
+                    let el = div().h(px(math.height.max(math.baseline + 1.0))).child(image);
                     return Some(InlineElement::new(el).with_baseline(px(math.baseline)));
                 }
                 let theme = cx.theme();

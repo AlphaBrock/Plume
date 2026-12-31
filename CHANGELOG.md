@@ -4,6 +4,16 @@
 
 All notable changes to Plume are documented in this file.
 
+## [Unreleased]
+
+### Improved & Performance
+
+- **Zoom and Drag Enlarged Tables**: An enlarged table now works like an image. The wheel zooms at the pointer (10%–500%), dragging moves it, and a double click zooms in or back. Buttons at the bottom zoom too, and one of them shows the whole table. Text, formulas and images stay sharp, and lines never re-wrap.
+
+### Fixed
+
+- Formulas such as `$E=mc^2$` no longer show as source at some font sizes.
+
 ## [0.7.7] - 2026-12-31
 
 ### Added

@@ -18,6 +18,7 @@ use crate::markdown::style::{AlertKind, BodyWeight, body_line_height};
 use crate::ui::i18n::Locale;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::overlays::table_viewer::TableEnv;
 
 use super::block_controls::CODE_RADIUS;
 use super::with_body_weight;
@@ -113,20 +114,11 @@ impl MarkdownWorkspace {
         }
     }
 
-    /// 放大查看时的整张表格
-    pub(in crate::workspace) fn render_enlarged_table(
-        &self,
-        block: &RichBlock,
-        node: &BlockNode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (body_weight, base_dir) = (self.doc_font_weight(), self.asset_base_dir());
-        let metrics = self.static_metrics(&body_weight, base_dir.as_deref());
-        let rcx = self.document_render_context(metrics.font_size, true, cx);
-        self.render_static_node(
-            "enlarged-table", block, node, &[], None, &metrics, &rcx, theme::palette(cx), Self::locale(cx), window, cx,
-        )
+    /// 放大查看表格时用的字号、行高等
+    pub(in crate::workspace) fn table_env(&self, cx: &mut Context<Self>) -> TableEnv {
+        let (weight, base_dir) = (self.doc_font_weight(), self.asset_base_dir());
+        let StaticMetrics { font_size, line_height, zoom, .. } = self.static_metrics(&weight, None);
+        TableEnv { rcx: self.document_render_context(font_size, true, cx), font_size, line_height, weight, base_dir, zoom }
     }
 
     /// 文字类的块（段落、标题、列表项、引用、提示块、表格）。`number` 是有序列表项的编号，不给就用它自己记的
