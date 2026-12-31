@@ -214,7 +214,8 @@ See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 - **[mermaid-svg](https://github.com/xmiksay/mermaid)**, **[mathra](https://github.com/matheusmota-dev-br/mathra)**, **[STIX Two](https://github.com/stipub/stixfonts)**, **[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)**, **[Devicon](https://github.com/devicons/devicon)**, **[Material Icon Theme](https://github.com/PKief/vscode-material-icon-theme)**, **[markdown-rs](https://github.com/wooorm/markdown-rs)**, **[resvg](https://github.com/linebender/resvg)** and **[syntect](https://github.com/trishume/syntect)**.
 
 Third-party licenses are listed in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
-
+## Community
+- Thanks to [LinuxDO](https://linux.do/) for the support
 ## Star History
 
 <a href="https://www.star-history.com/#AlphaBrock/Plume&type=date">
