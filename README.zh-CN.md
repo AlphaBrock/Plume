@@ -215,6 +215,10 @@ Plume/
 
 第三方许可证见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
 
+## 社区
+
+- 感谢[LinuxDO](https://linux.do/)的支持
+
 ## Star History
 
 <a href="https://www.star-history.com/#AlphaBrock/Plume&type=date">
