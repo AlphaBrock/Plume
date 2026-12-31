@@ -211,7 +211,7 @@ impl MarkdownWorkspace {
                 },
                 self.editing_mermaid_id == Some(id),
                 self.editing_code_lang_id == Some(id),
-                self.playing_video_id == Some(id) || self.editing_video_id == Some(id),
+                self.playing_video_id == Some(id) || self.editing_video_id == Some(id) || self.transcribing(id).is_some(),
                 selected_image_block == Some(idx),
                 !presenting && self.collapsed_code_blocks.contains(&id),
                 active_link_block == Some(idx),

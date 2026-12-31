@@ -66,6 +66,11 @@ impl Editor {
         self.editing = Some(TextEdit::at(id, 0));
     }
 
+    /// 在画面中间新建一个文字，光标停在里面。
+    pub fn start_text_in_view(&mut self, viewport: Vec2) {
+        self.start_text(self.camera.to_scene(viewport * 0.5));
+    }
+
     /// 双击已有的文字或形状开始编辑：全部选中，接着打字就替换掉。
     pub(super) fn edit_text(&mut self, id: &str) {
         let Some(element) = self.element(id) else {
@@ -131,6 +136,17 @@ impl Editor {
             edit.move_to(start + new_text.len(), false);
             edit.goal = None;
             edit.marked = (mark && !new_text.is_empty()).then(|| start..start + new_text.len());
+        });
+    }
+
+    /// 语音输入：把 `range` 换成 `new_text`，光标停在新文字后面。输入法正在组字时不打断它，只跟着挪位置。
+    pub fn dictate_text(&mut self, range: Range<usize>, new_text: &str) {
+        self.edit(|content, edit| {
+            content.replace_range(range.clone(), new_text);
+            edit.follow_splice(&range, new_text.len());
+            if edit.marked.is_none() {
+                edit.move_to(range.start + new_text.len(), false);
+            }
         });
     }
 

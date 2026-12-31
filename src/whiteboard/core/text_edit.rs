@@ -48,6 +48,23 @@ impl TextEdit {
         }
     }
 
+    /// 正文里 `replaced` 那一段换成了 `new_len` 字节的新文字：光标、选区和输入法的临时文字跟着挪。
+    /// 紧挨在后面的算在后面，光标停在新文字的末尾。
+    pub fn follow_splice(&mut self, replaced: &Range<usize>, new_len: usize) {
+        let follow = |at: usize| {
+            if at >= replaced.end {
+                at - replaced.len() + new_len
+            } else {
+                at.min(replaced.start)
+            }
+        };
+        self.cursor = follow(self.cursor);
+        self.anchor = follow(self.anchor);
+        self.marked = self.marked.take().map(|marked| follow(marked.start)..follow(marked.end));
+        self.goal = None;
+        self.wrap_end = false;
+    }
+
     pub fn select(&mut self, range: Range<usize>) {
         self.anchor = range.start;
         self.cursor = range.end;

@@ -20,7 +20,7 @@ use crate::storage;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::meeting::MeetingPhase;
 use crate::workspace::substates::asr::{
-    AsrDownloadState, AsrDownloadTarget, DictationAnchor, DictationPhase, skip_chars,
+    AsrDownloadState, AsrDownloadTarget, DictationAnchor, DictationPhase, DictationTarget, skip_chars,
 };
 use crate::workspace::types::{EditorViewMode, SettingsPage};
 
@@ -138,36 +138,55 @@ fn common_prefix_bytes(a: &str, b: &str) -> usize {
 }
 
 impl MarkdownWorkspace {
-    /// 切换编辑器内实时语音听写：正在听写时停止，未听写时启动。
+    /// 眼前这个界面上的听写去哪里；主页、会议和看图时没有听写。
+    pub(in crate::workspace) fn dictation_screen(&self) -> Option<DictationTarget> {
+        if self.show_home || self.in_meeting_mode() || self.image_viewer.is_some() {
+            None
+        } else if self.presenting() {
+            Some(DictationTarget::Captions)
+        } else if self.whiteboard_editor.is_some() {
+            Some(DictationTarget::Whiteboard)
+        } else {
+            Some(DictationTarget::Document)
+        }
+    }
+
+    /// 切换实时语音听写：正在听写时停止，未听写时在眼前的界面上启动。
     pub(in crate::workspace) fn toggle_dictation(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.asr.is_dictating() {
+        if self.dictation_screen() == Some(DictationTarget::Captions) {
+            self.toggle_captions(window, cx);
+        } else if self.asr.is_dictating() {
             self.stop_dictation(window, cx);
         } else {
             self.start_dictation(window, cx);
         }
     }
 
-    /// 启动编辑器内实时语音听写。
+    /// 启动实时语音听写，去处由眼前的界面决定：白板打开时写进白板，放映时显示成字幕。
     pub(in crate::workspace) fn start_dictation(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.presenting()
-            || self.in_meeting_mode()
-            || self.whiteboard_editor.is_some()
-            || self.image_viewer.is_some()
-        {
-            return;
-        }
+        // 从设置页回来时还在主页上，`show_editor_area` 会切回编辑区
+        let target = match self.dictation_screen() {
+            Some(target) => target,
+            None if self.show_home && !self.in_meeting_mode() && self.image_viewer.is_none() => {
+                DictationTarget::Document
+            }
+            None => return,
+        };
         // 上一次听写可能还在等末句，先收尾
         self.finish_dictation_in_place(window, cx);
-        self.show_editor_area(window, cx);
-        self.close_transient_overlays();
+        if target == DictationTarget::Document {
+            self.show_editor_area(window, cx);
+            self.close_transient_overlays();
+        }
+        self.asr.target = target;
 
         let lang = self.prefs.asr_language;
         models::refresh_status_cache();
@@ -177,15 +196,39 @@ impl MarkdownWorkspace {
             return;
         }
 
-        // 确保 WYSIWYG 下存在有效文本光标落点
-        if self.mode == EditorViewMode::Wysiwyg && self.cursor_leaf.is_none() {
-            self.ensure_dictation_caret();
+        let mut ctx = self.prefs.asr_context_biasing.then(DocContext::default);
+        let mut anchor = None;
+        match target {
+            DictationTarget::Document => {
+                // 确保 WYSIWYG 下存在有效文本光标落点
+                if self.mode == EditorViewMode::Wysiwyg && self.cursor_leaf.is_none() {
+                    self.ensure_dictation_caret();
+                }
+                anchor = self.make_dictation_anchor();
+                if let Some(ctx) = &mut ctx {
+                    *ctx = extract_doc_context(&self.doc, self.cursor_leaf);
+                }
+            }
+            DictationTarget::Captions => {
+                if let Some(ctx) = &mut ctx {
+                    *ctx = extract_doc_context(&self.doc, self.presented_block().map(LeafAddr::Block));
+                }
+            }
+            DictationTarget::Whiteboard => {
+                let Some(active) = &self.whiteboard_editor else {
+                    return;
+                };
+                let session = active.session.clone();
+                if let Some(ctx) = &mut ctx {
+                    *ctx = extract_doc_context(&self.doc, self.cursor_leaf);
+                    ctx.nearby_text = session.read(cx).voice_context();
+                }
+                if !session.update(cx, |s, cx| s.voice_begin(window, cx)) {
+                    self.asr.phase = DictationPhase::Idle;
+                    return;
+                }
+            }
         }
-        let anchor = self.make_dictation_anchor();
-        let ctx = self
-            .prefs
-            .asr_context_biasing
-            .then(|| extract_doc_context(&self.doc, self.cursor_leaf));
         let device_id = self.prefs.asr_device_id.clone();
 
         let session_gen = self.asr.next_session_gen();
@@ -334,7 +377,11 @@ impl MarkdownWorkspace {
                     preview_open.clear();
                     preview_tail.clear();
                 }
-                self.asr.reveal = crate::workspace::meeting::state::StreamReveal::default();
+                let shown = std::mem::take(&mut self.asr.reveal).shown_chars;
+                if self.asr.target == DictationTarget::Captions {
+                    // 定稿可能只到这句话的前半段：后半段已经露出来的字不重新逐个吐
+                    self.asr.reveal.shown_chars = shown.saturating_sub(text.chars().count());
+                }
                 self.apply_dictation_commit(&text, window, cx);
                 cx.notify();
             }
@@ -410,6 +457,17 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match self.asr.target {
+            DictationTarget::Document => {}
+            // 字幕直接从 `reveal` 里画
+            DictationTarget::Captions => return,
+            DictationTarget::Whiteboard => {
+                if let Some(active) = &self.whiteboard_editor {
+                    active.session.update(cx, |s, cx| s.voice_partial(text, cx));
+                }
+                return;
+            }
+        }
         // 源码模式只在底部胶囊预览未定稿文本，定稿时写入，保持 Rope 撤销历史整洁
         if self.mode != EditorViewMode::Wysiwyg {
             return;
@@ -520,6 +578,22 @@ impl MarkdownWorkspace {
         if text.is_empty() {
             return;
         }
+        match self.asr.target {
+            DictationTarget::Document => {}
+            DictationTarget::Captions => {
+                self.commit_caption(text);
+                return;
+            }
+            DictationTarget::Whiteboard => {
+                let stopping = self.asr.stopping;
+                if let Some(active) = &self.whiteboard_editor {
+                    active
+                        .session
+                        .update(cx, |s, cx| s.voice_commit(text, stopping, window, cx));
+                }
+                return;
+            }
+        }
         if self.mode == EditorViewMode::SourceCode {
             self.ensure_source_loaded(window, cx);
             let s = text.to_string();
@@ -590,8 +664,30 @@ impl MarkdownWorkspace {
             self.asr.stopping = true;
             self.asr.stream_ticker_running = false;
             self.asr.phase = DictationPhase::Idle;
+            self.refocus_whiteboard(window, cx);
         }
         cx.notify();
+    }
+
+    /// 浮条上的按钮带走过焦点：白板听写结束后还回去，接着能打字。
+    fn refocus_whiteboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asr.target == DictationTarget::Whiteboard
+            && let Some(active) = &self.whiteboard_editor
+        {
+            active.session.update(cx, |s, cx| s.voice_focus(window, cx));
+        }
+    }
+
+    /// 未定稿的文字不进正文，只在浮条里预览，定稿时才写入（源码模式、白板的评论框）。
+    pub(in crate::workspace) fn dictation_previews_in_bar(&self, cx: &gpui_kit::App) -> bool {
+        match self.asr.target {
+            DictationTarget::Document => self.mode == EditorViewMode::SourceCode,
+            DictationTarget::Whiteboard => self
+                .whiteboard_editor
+                .as_ref()
+                .is_some_and(|active| active.session.read(cx).voice_in_comment()),
+            DictationTarget::Captions => false,
+        }
     }
 
     /// 马上要离开当前文档：把已识别的文字就地写完并结束听写，不再等末句定稿。
@@ -606,7 +702,7 @@ impl MarkdownWorkspace {
         self.asr_service.stop();
         let pending = self.asr.reveal.target.clone();
         if !pending.is_empty() {
-            if self.mode == EditorViewMode::SourceCode {
+            if self.dictation_previews_in_bar(cx) {
                 self.apply_dictation_commit(&pending, window, cx);
             } else {
                 self.apply_dictation_partial(&pending, window, cx);
@@ -620,15 +716,30 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
-    /// 每帧渲染前核对：听写浮条在主页、放映、会议、白板和看图时不显示，麦克风也不能继续开着。
+    /// 每帧渲染前核对：离开了听写所在的界面，或者字幕关了、白板里没有在输入文字了，麦克风就不能继续开着。
     pub(in crate::workspace) fn sync_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_home
-            || self.presenting()
-            || self.in_meeting_mode()
-            || self.whiteboard_editor.is_some()
-            || self.image_viewer.is_some()
-        {
+        let target = self.asr.target;
+        let here = self.dictation_screen() == Some(target);
+        let writable = match target {
+            DictationTarget::Document => true,
+            DictationTarget::Captions => self.captions_on(),
+            DictationTarget::Whiteboard => self
+                .whiteboard_editor
+                .as_ref()
+                .is_some_and(|active| active.session.read(cx).voice_ready()),
+        };
+        if !here || !writable {
             self.finish_dictation_in_place(window, cx);
+        }
+        // 缺模型、出错的提示留在白板和字幕里，不带回文档
+        if !here && target != DictationTarget::Document {
+            self.asr.target = DictationTarget::Document;
+            self.asr.phase = DictationPhase::Idle;
+        }
+        let bar = self.asr.bar_should_show(DictationTarget::Whiteboard);
+        let listening = self.asr.target == DictationTarget::Whiteboard && self.asr.is_dictating();
+        if let Some(active) = &self.whiteboard_editor {
+            active.session.update(cx, |s, _| s.set_voice_state(bar, listening));
         }
     }
 
@@ -641,6 +752,7 @@ impl MarkdownWorkspace {
             self.stop_dictation(window, cx);
         }
         self.asr.phase = DictationPhase::Idle;
+        self.refocus_whiteboard(window, cx);
         cx.notify();
     }
 
@@ -720,6 +832,7 @@ impl MarkdownWorkspace {
             pct: 0,
             cancel: Arc::clone(&cancel),
             auto_start_lang,
+            auto_target: self.asr.target,
         });
         self.asr.download_error = None;
         cx.notify();
@@ -771,7 +884,15 @@ impl MarkdownWorkspace {
                 .await;
 
             let _ = weak.update_in(cx, |this, window, cx| {
-                let auto_lang = this.asr.download.take().and_then(|d| d.auto_start_lang);
+                // 只在发起下载的那一处接着听写，人已经去了别处就算了
+                let screen = this.dictation_screen();
+                let auto_lang = this
+                    .asr
+                    .download
+                    .take()
+                    .filter(|d| Some(d.auto_target) == screen)
+                    .filter(|_| screen != Some(DictationTarget::Captions) || this.captions_on())
+                    .and_then(|d| d.auto_start_lang);
                 let locale = Self::locale(cx);
                 match res {
                     Ok(()) => {
@@ -789,9 +910,8 @@ impl MarkdownWorkspace {
                         {
                             this.meeting_start_recording(window, cx);
                         }
-                        if let Some(lang) = auto_lang
-                            && !this.show_home
-                        {
+                        this.run_transcribe(window, cx);
+                        if let Some(lang) = auto_lang {
                             this.prefs.asr_language = lang;
                             this.start_dictation(window, cx);
                         }

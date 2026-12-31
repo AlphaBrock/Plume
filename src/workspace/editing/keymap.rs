@@ -14,6 +14,7 @@ use crate::storage;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::chrome::immersive::ImmersiveKind;
 use crate::workspace::ops::zoom::EDITOR_ZOOM_STEP;
+use crate::workspace::substates::asr::DictationTarget;
 use crate::workspace::types::{
     EditorViewMode, SLASH_GRID_COLS, SLASH_GRID_INDICES, SLASH_SPECS, SettingsPage,
 };
@@ -78,6 +79,17 @@ impl MarkdownWorkspace {
             || self.image_viewer.is_some()
             || self.whiteboard_editor.is_some()
         {
+            let m = &event.keystroke.modifiers;
+            if m.alt
+                && (m.shift || window.modifiers().shift)
+                && !m.control
+                && event.keystroke.key == "v"
+                && self.whiteboard_editor.is_some()
+                && !window.has_active_dialog(cx)
+            {
+                self.toggle_dictation(window, cx);
+                cx.stop_propagation();
+            }
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -408,7 +420,7 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
-                if self.asr.bar_should_show() && !self.asr.is_dictating() {
+                if self.asr.bar_should_show(DictationTarget::Document) && !self.asr.is_dictating() {
                     self.dismiss_dictation_bar(window, cx);
                     cx.stop_propagation();
                     return;

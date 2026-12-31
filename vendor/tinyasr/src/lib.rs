@@ -68,7 +68,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub use context::DEFAULT_CONTEXT_SCORE;
-pub use file::Transcription;
+pub use file::{Checkpoint, Transcription};
 pub use session::Session;
 pub use vad::{Vad, VadState};
 

@@ -912,6 +912,7 @@ impl Render for MarkdownWorkspace {
         self.sync_immersive(window, cx);
         self.sync_presentation(window, cx);
         self.sync_meeting(window, cx);
+        self.sync_transcribe(window, cx);
         self.sync_placeholders(window, cx);
         self.drop_stale_wiki_autocomplete();
         self.sync_backlinks(!self.show_home && self.prefs.sidebar_open, cx);

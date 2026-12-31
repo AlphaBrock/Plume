@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow};
-use tinyasr::{DEFAULT_BEAM, DEFAULT_CONTEXT_SCORE, Event, Models, Options, Session, Transcription, Word};
+use tinyasr::{Checkpoint, DEFAULT_BEAM, DEFAULT_CONTEXT_SCORE, Event, Models, Options, Session, Transcription, Word};
 
 /// 建议推理线程数：最多占逻辑核心的一半且封顶 4 线程，把主核心留给 GPUI 高刷渲染。
 pub fn recommended_threads() -> usize {
@@ -162,10 +162,19 @@ impl LoadedAsrModels {
         Session::new(&self.models, lang, opt).map_err(|e| anyhow!("Session::new failed: {e}"))
     }
 
-    /// 创建离线全上下文转录器（滑动窗口恒定 ~2–3 MiB 音频内存）。
-    pub fn start_transcription(&self, lang: &str, beam: usize) -> anyhow::Result<Transcription<'_>> {
-        Transcription::new(&self.models, lang, if beam == 0 { DEFAULT_BEAM } else { beam })
-            .map_err(|e| anyhow!("Transcription::new failed: {e}"))
+    /// 创建离线全上下文转录器（滑动窗口恒定 ~2–3 MiB 音频内存）；给了 `from` 就从那里接着转。
+    pub fn start_transcription(
+        &self,
+        lang: &str,
+        beam: usize,
+        from: Option<&Checkpoint>,
+    ) -> anyhow::Result<Transcription<'_>> {
+        let beam = if beam == 0 { DEFAULT_BEAM } else { beam };
+        match from {
+            Some(at) => Transcription::resume(&self.models, lang, beam, at),
+            None => Transcription::new(&self.models, lang, beam),
+        }
+        .map_err(|e| anyhow!("Transcription::new failed: {e}"))
     }
 }
 

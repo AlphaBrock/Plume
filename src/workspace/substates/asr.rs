@@ -9,9 +9,20 @@ use crate::asr::service::DictationError;
 use crate::markdown::richtext::LeafAddr;
 use crate::workspace::chrome::audio_meter::AudioLevelMeter;
 use crate::workspace::meeting::state::StreamReveal;
+use crate::workspace::ops::transcribe_ops::TranscribeTask;
 
 #[cfg(windows)]
 use crate::platform::audio::AudioDeviceInfo;
+
+/// 听写的文字去哪里。编辑器、白板、放映字幕共用一个听写服务，同一时间只有一处在用。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::workspace) enum DictationTarget {
+    #[default]
+    Document,
+    Whiteboard,
+    /// 只显示在放映页底部，不写进文档
+    Captions,
+}
 
 /// 实时听写当前所处阶段。
 #[derive(Clone, Debug, Default)]
@@ -91,6 +102,8 @@ pub(in crate::workspace) struct AsrDownloadState {
     pub(in crate::workspace) cancel: Arc<AtomicBool>,
     /// 若是从编辑区听写浮条发起的下载，完成后自动回到听写
     pub(in crate::workspace) auto_start_lang: Option<AsrLanguage>,
+    /// 发起下载时听写的去处，完成后回到同一处
+    pub(in crate::workspace) auto_target: DictationTarget,
 }
 
 /// 退场淡出时保留的浮条最后一帧快照。
@@ -104,6 +117,8 @@ pub(in crate::workspace) struct DictationBarSnapshot {
 #[derive(Default)]
 pub(in crate::workspace) struct AsrUiState {
     pub(in crate::workspace) phase: DictationPhase,
+    /// `phase` 说的是哪一处的听写
+    pub(in crate::workspace) target: DictationTarget,
     pub(in crate::workspace) anchor: Option<DictationAnchor>,
     /// 当前这句话已经固化在别处的字数（听写途中移动过光标或改过文档）
     pub(in crate::workspace) solidified_chars: usize,
@@ -121,6 +136,10 @@ pub(in crate::workspace) struct AsrUiState {
     /// 后台模型下载任务状态
     pub(in crate::workspace) download: Option<AsrDownloadState>,
     pub(in crate::workspace) download_error: Option<String>,
+    /// 正在「转成文字」的音视频卡片
+    pub(in crate::workspace) transcribe: Option<TranscribeTask>,
+    /// 每次开始转写递增，丢弃旧任务迟到的事件
+    pub(in crate::workspace) transcribe_gen: u64,
     /// 麦克风设备枚举缓存（打开语音设置页时在后台刷新一次）
     #[cfg(windows)]
     pub(in crate::workspace) mic_devices: Option<Vec<AudioDeviceInfo>>,
@@ -147,12 +166,15 @@ impl AsrUiState {
         self.session_gen
     }
 
-    pub(in crate::workspace) fn bar_should_show(&self) -> bool {
-        self.phase.bar_visible()
-            || self
-                .download
-                .as_ref()
-                .is_some_and(|d| d.auto_start_lang.is_some())
+    /// 在 `target` 那一处发起、下好就开始听写的下载。
+    pub(in crate::workspace) fn download_for(&self, target: DictationTarget) -> Option<&AsrDownloadState> {
+        self.download
+            .as_ref()
+            .filter(|d| d.auto_start_lang.is_some() && d.auto_target == target)
+    }
+
+    pub(in crate::workspace) fn bar_should_show(&self, target: DictationTarget) -> bool {
+        (self.target == target && self.phase.bar_visible()) || self.download_for(target).is_some()
     }
 }
 
@@ -190,6 +212,17 @@ mod tests {
         let g2 = st.next_session_gen();
         assert_ne!(g1, g2);
         assert!(!st.is_dictating());
-        assert!(!st.bar_should_show());
+        assert!(!st.bar_should_show(DictationTarget::Document));
+    }
+
+    #[test]
+    fn bar_shows_only_where_dictation_was_started() {
+        let st = AsrUiState {
+            phase: DictationPhase::NeedsModel(AsrLanguage::ALL[0]),
+            target: DictationTarget::Whiteboard,
+            ..Default::default()
+        };
+        assert!(st.bar_should_show(DictationTarget::Whiteboard));
+        assert!(!st.bar_should_show(DictationTarget::Document));
     }
 }

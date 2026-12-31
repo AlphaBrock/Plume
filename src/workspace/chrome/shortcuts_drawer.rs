@@ -738,6 +738,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "whiteboard import mermaid diagram flowchart daoru liuchengtu",
                 ),
                 ShortcutRow::key(
+                    locale.text("wb_voice"),
+                    &[&["Alt", "Shift", "V"]],
+                    "whiteboard voice typing dictation speech yuyin shuru tingxie",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_wb_save_exit"),
                     &[&["Ctrl", "S"], &["Esc"]],
                     "whiteboard save exit close baocun tuichu",
@@ -782,6 +787,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     locale.text("sc_present_clear_ink"),
                     &[&["Delete"]],
                     "present ppt clear ink qingchu biji",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_present_captions"),
+                    &[&["C"]],
+                    "present ppt live captions subtitles speech voice shishi zimu yuyin",
                 ),
                 ShortcutRow::key(
                     locale.text("sc_present_exit"),

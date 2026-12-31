@@ -21,9 +21,9 @@ use crate::workspace::chrome::agent_review_bar;
 use crate::workspace::chrome::audio_meter::{render_audio_meter, render_live_dot};
 use crate::workspace::chrome::menu::{MenuEntry, menu_key};
 use crate::workspace::substates::asr::{
-    AsrDownloadTarget, DictationBarSnapshot, DictationPhase,
+    AsrDownloadTarget, DictationBarSnapshot, DictationPhase, DictationTarget,
 };
-use crate::workspace::types::{EditorViewMode, lucide_icon};
+use crate::workspace::types::lucide_icon;
 
 const BAR_BOTTOM_BASE: f32 = 40.0;
 const BAR_H: f32 = 44.0;
@@ -38,26 +38,25 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.show_home
-            || self.presenting()
-            || self.in_meeting_mode()
-            || self.whiteboard_editor.is_some()
-            || self.image_viewer.is_some()
-        {
+        // 放映时的字幕区自己显示状态
+        let Some(target) = self
+            .dictation_screen()
+            .filter(|&target| target != DictationTarget::Captions)
+        else {
             self.asr.bar_last = None;
             return None;
-        }
-        let open = self.asr.bar_should_show();
+        };
+        // 白板铺满整个编辑区，盖住两边的侧栏
+        let (left_offset, right_offset) = match target {
+            DictationTarget::Whiteboard => (0.0, 0.0),
+            _ => (left_offset, right_offset),
+        };
+        let open = self.asr.bar_should_show(target);
         let presence = motion::overlay_presence("dictation-bar", open, window, cx);
         if open {
             self.asr.bar_last = Some(DictationBarSnapshot {
                 phase: self.asr.phase.clone(),
-                downloading_pct: self
-                    .asr
-                    .download
-                    .as_ref()
-                    .filter(|d| d.auto_start_lang.is_some())
-                    .map(|d| d.pct),
+                downloading_pct: self.asr.download_for(target).map(|d| d.pct),
             });
         }
         if !presence.visible() {
@@ -229,17 +228,20 @@ impl MarkdownWorkspace {
                             div().into_any_element()
                         }
                     })
-                    .child(
-                        Button::new("dictation-open-settings")
-                            .ghost()
-                            .h(px(30.))
-                            .px(px(10.))
-                            .rounded_full()
-                            .label(locale.text("wb_go_download_font"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_voice_settings_from_editor(window, cx);
-                            })),
-                    )
+                    // 去设置页会关掉白板，白板里只留下载
+                    .when(self.asr.target == DictationTarget::Document, |d| {
+                        d.child(
+                            Button::new("dictation-open-settings")
+                                .ghost()
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded_full()
+                                .label(locale.text("wb_go_download_font"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_voice_settings_from_editor(window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("dictation-close")
                             .ghost()
@@ -295,7 +297,7 @@ impl MarkdownWorkspace {
                 // 源码模式显示当前实时未定稿文本预览；WYSIWYG 模式已直接上屏，此处显示紧凑状态文字
                 let status_text = if *paused {
                     locale.text("asr_bar_paused").to_string()
-                } else if self.mode == EditorViewMode::SourceCode
+                } else if self.dictation_previews_in_bar(cx)
                     && (!preview_open.is_empty() || !preview_tail.is_empty())
                 {
                     crate::workspace::ops::asr_ops::combine_partial_text(preview_open, preview_tail)

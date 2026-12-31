@@ -4,6 +4,7 @@
 pub mod audio;
 mod clipboard;
 mod http;
+pub mod media_decode;
 mod memory;
 mod shell;
 pub mod spell;

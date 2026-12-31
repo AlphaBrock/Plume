@@ -163,9 +163,9 @@ pub fn open_microphone_privacy_settings() {
     }
 }
 
-struct ComGuard(bool);
+pub(super) struct ComGuard(bool);
 impl ComGuard {
-    fn init_mta() -> Self {
+    pub(super) fn init_mta() -> Self {
         // 保持进程级 MTA 稳定常驻（Windows 8 / Server 2012+ 原生 API，零额外线程），
         // 避免后台线程池线程短周期 CoInitializeEx(MTA) + CoUninitialize() 反复将进程 MTA
         // 从 1 拆回 0，撞毁并发执行中的 Shell (`ILCreateFromPathW`) 或 MMDevApi COM 调用。

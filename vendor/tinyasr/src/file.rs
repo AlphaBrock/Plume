@@ -48,7 +48,40 @@ pub struct Transcription<'m> {
     eof: bool,
 }
 
+/// Where a transcription stands between two pieces: enough to go on with it later in a new [`Transcription`], after the
+/// models were unloaded (see [`Transcription::resume`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Checkpoint {
+    open0: usize,
+    ctx: usize,
+    ended: bool,
+    last_end: f64,
+}
+
+impl Checkpoint {
+    /// The first 16 kHz sample still needed: audio before it can be dropped, and [`Transcription::resume`] is fed from it.
+    pub fn first_sample(&self) -> usize {
+        self.open0.saturating_sub(self.ctx) * FR as usize
+    }
+}
+
 impl<'m> Transcription<'m> {
+    /// Go on from `at`, as if there had been no break: push the recording's audio from [`Checkpoint::first_sample`] on.
+    /// Times stay those of the whole recording.
+    pub fn resume(m: &'m Models, lang: &str, beam: usize, at: &Checkpoint) -> Result<Transcription<'m>, String> {
+        let mut t = Transcription::new(m, lang, beam)?;
+        let first = at.first_sample();
+        (t.open0, t.ctx, t.ended, t.last_end) = (at.open0, at.ctx, at.ended, at.last_end);
+        (t.base_frame, t.total_samples, t.vad_done) = (first / FR as usize, first, first);
+        Ok(t)
+    }
+
+    /// Where it stands now, to go on from later with [`Self::resume`] (without paragraphs of `tinypar`, whose lookahead
+    /// isn't kept).
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint { open0: self.open0, ctx: self.ctx, ended: self.ended, last_end: self.last_end }
+    }
+
     /// Start a chunked full-context transcription. Feed 16 kHz mono audio with [`Self::push`], call [`Self::finish`]
     /// at end-of-audio, and pull decoded pieces via [`Iterator::next`].
     /// `lang`: the one language to recognize in, as for [`crate::Session::new`] (a list is an error: choose with

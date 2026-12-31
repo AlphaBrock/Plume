@@ -405,7 +405,7 @@ fn load_or_extract_meta(key: &str, raw_uri: &str, local_path: Option<&Path>) -> 
     }
 }
 
-fn new_hidden_command(program: &str) -> std::process::Command {
+pub(crate) fn new_hidden_command(program: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
     #[cfg(windows)]
     {
@@ -458,6 +458,11 @@ fn probe_with_ffprobe(path: &Path) -> Option<DiskVideoMeta> {
         width,
         height,
     })
+}
+
+/// 用 ffprobe 查时长；没装 ffmpeg 时返回 `None`。
+pub(crate) fn ffprobe_duration(path: &Path) -> Option<f32> {
+    probe_with_ffprobe(path)?.duration_secs
 }
 
 fn extract_poster_with_ffmpeg(path: &Path, duration_secs: Option<f32>) -> Option<Vec<u8>> {

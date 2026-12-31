@@ -29,6 +29,7 @@ use crate::whiteboard::render::measure;
 use crate::whiteboard::session::{SessionOutcome, WhiteboardSession};
 use crate::ui::motion::{SPRING_ENTER, SPRING_LEAVE, Spring};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::substates::asr::DictationTarget;
 use crate::workspace::types::{EditorViewMode, SettingsPage};
 
 use save::{WhiteboardTarget, WhiteboardWrite, apply_write_to_doc};
@@ -556,6 +557,10 @@ impl MarkdownWorkspace {
     }
 
     fn close_active_whiteboard_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 正在口述：先把已识别的文字写完
+        if self.asr.target == DictationTarget::Whiteboard {
+            self.finish_dictation_in_place(window, cx);
+        }
         let Some(mut active) = self.whiteboard_editor.take() else {
             return;
         };
@@ -740,6 +745,12 @@ impl MarkdownWorkspace {
                 window,
                 cx,
             )
+        });
+        let weak = cx.entity().downgrade();
+        session.update(cx, |session, _| {
+            session.set_voice_toggle(move |window, cx| {
+                let _ = weak.update(cx, |this, cx| this.toggle_dictation(window, cx));
+            });
         });
         // 先以透明度 0 挂上去让会话画出第一帧，画好后再起跳（见 render_whiteboard_layers）
         let mut open = Spring::new(0.0, SPRING_ENTER);

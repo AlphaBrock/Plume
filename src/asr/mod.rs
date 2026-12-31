@@ -5,12 +5,14 @@
 //!
 //! 当前处于阶段 0 技术原型验证期，尚未接入主编辑器 UI。
 
+pub mod decode;
 pub mod engine;
 pub mod gzip;
 pub mod meeting_service;
 pub mod models;
 pub mod resample;
 pub mod service;
+pub mod transcribe_service;
 pub mod wav;
 
 #[cfg(test)]
@@ -172,7 +174,7 @@ mod tests {
 
         // 1. 离线全上下文转录（无上下文热词）
         let t1 = Instant::now();
-        let mut tr_plain = loaded.start_transcription("zh-Hans", DEFAULT_BEAM).unwrap();
+        let mut tr_plain = loaded.start_transcription("zh-Hans", DEFAULT_BEAM, None).unwrap();
         tr_plain.push(&pcm);
         tr_plain.finish();
         let plain_words: Vec<_> = tr_plain.flatten().collect();
@@ -193,7 +195,7 @@ mod tests {
             nearby_text: "我们在 Plume 里用 Rust 和 GPUI 实现本地离线语音转写。".into(),
         };
         let t2 = Instant::now();
-        let mut tr_ctx = loaded.start_transcription("zh-Hans", DEFAULT_BEAM).unwrap();
+        let mut tr_ctx = loaded.start_transcription("zh-Hans", DEFAULT_BEAM, None).unwrap();
         ctx.apply_to_transcription(&mut tr_ctx);
         tr_ctx.push(&pcm);
         tr_ctx.finish();

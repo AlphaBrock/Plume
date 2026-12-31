@@ -10,6 +10,7 @@ use gpui_kit::{
 use gpui_kit::component::{
     ActiveTheme, ElementExt, Icon, Sizable, WindowExt, h_flex, v_flex,
 };
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
 
@@ -20,6 +21,8 @@ use crate::ui::motion;
 use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::ops::transcribe_ops::TranscribePhase;
+use crate::workspace::substates::asr::AsrDownloadTarget;
 
 use super::{diagram_card_shell, diagram_icon_btn, estimate_wrapped_editor_rows};
 
@@ -210,6 +213,25 @@ impl MarkdownWorkspace {
             cx.open_url(&open_target);
         });
 
+        let transcribe_btn = Self::can_transcribe(&video_src).then(|| {
+            let free = self.asr.transcribe.is_none();
+            let src = video_src.clone();
+            let tip = if free || self.transcribing(block_id).is_some() {
+                locale.text("asr_tr_start")
+            } else {
+                locale.text("asr_tr_busy")
+            };
+            diagram_icon_btn(("vid-transcribe", block_id), "icons/scroll-text.svg", free, tip, pal)
+                .when(!free, |d| {
+                    d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                })
+                .when(free, |d| {
+                    d.on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_transcribe(block_id, src.clone(), window, cx);
+                    }))
+                })
+        });
+
         let copied_msg = locale.text("copied_notice").to_string();
         let copy_src_btn = diagram_icon_btn(
             ("vid-copy-src", block_id),
@@ -263,6 +285,7 @@ impl MarkdownWorkspace {
             .gap(px(2.))
             .child(play_btn)
             .child(open_ext_btn)
+            .children(transcribe_btn)
             .child(copy_src_btn)
             .child(
                 div()
@@ -705,7 +728,11 @@ impl MarkdownWorkspace {
         let body = div()
             .w_full()
             .p(px(10.))
-            .child(viewport_el)
+            .child(viewport_el);
+        let body = v_flex()
+            .w_full()
+            .child(body)
+            .children(self.render_transcribe_row(block_id, pal, locale, window, cx))
             .into_any_element();
 
         diagram_card_shell(
@@ -724,5 +751,95 @@ impl MarkdownWorkspace {
             extra_top,
             body,
         )
+    }
+
+    /// 卡片下沿的转写进度：细进度线、状态文字、取消；缺模型时在这里下载。
+    fn render_transcribe_row(
+        &self,
+        block_id: u64,
+        pal: Palette,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let task = self.transcribing(block_id).filter(|_| !self.presenting());
+        let id = ("vid-transcribe-row", block_id);
+        let progress = motion::reveal_progress(id, task.is_some(), window, cx)?;
+        let mut fraction = None;
+        let mut download = None;
+        let (text, detail) = match task.map(|t| (&t.phase, t.lang)) {
+            Some((TranscribePhase::Running(p), lang)) => {
+                fraction = p.fraction();
+                let text = if p.held {
+                    locale.text("asr_tr_held").to_string()
+                } else if !p.started() {
+                    locale.text("asr_tr_preparing").to_string()
+                } else {
+                    locale.format("asr_tr_running", "lang", &lang.compact_label())
+                };
+                let left = p.left_secs().filter(|_| !p.held).map(|secs| match secs {
+                    0..60 => locale.format("asr_tr_left_sec", "n", &secs.max(1)),
+                    _ => locale.format("asr_tr_left_min", "n", &secs.div_ceil(60)),
+                });
+                let pct = fraction.map(|f| format!("{:.0}%", (f * 100.0).floor()));
+                (text, [pct, left].into_iter().flatten().collect::<Vec<_>>().join(" · "))
+            }
+            Some((TranscribePhase::NeedsModel, lang)) => match &self.asr.download {
+                Some(dl) => {
+                    fraction = Some(f32::from(dl.pct) / 100.0);
+                    (locale.format("asr_bar_downloading", "pct", &dl.pct), String::new())
+                }
+                None => {
+                    download = Some(lang);
+                    let mib = lang.model_id().approx_download_mib()
+                        + crate::asr::models::AsrModelId::SileroVad.approx_download_mib();
+                    (locale.format("asr_bar_need_model", "size", &format!("{mib:.0}")), String::new())
+                }
+            },
+            Some((TranscribePhase::Writing(_), _)) => (locale.text("asr_tr_writing").to_string(), String::new()),
+            // 正在收起
+            None => (String::new(), String::new()),
+        };
+        let row = v_flex()
+            .w_full()
+            .child(
+                div().w_full().h(px(2.)).bg(pal.subtle_border).children(
+                    fraction.map(|f| div().h_full().w(gpui_kit::relative(f)).bg(pal.accent)),
+                ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(34.))
+                    .pl(px(12.))
+                    .pr(px(6.))
+                    .gap(px(8.))
+                    .text_size(px(12.))
+                    .text_color(pal.text_muted)
+                    .child(div().flex_1().min_w_0().truncate().child(text))
+                    .when(!detail.is_empty(), |d| {
+                        d.child(div().flex_none().text_color(pal.text_dimmed).child(detail))
+                    })
+                    .when_some(download, |d, lang| {
+                        d.child(
+                            Button::new(("vid-transcribe-download", block_id))
+                                .primary()
+                                .small()
+                                .rounded_full()
+                                .label(locale.text("asr_bar_download_btn"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    #[cfg(windows)]
+                                    this.start_download_asr_models(AsrDownloadTarget::Language(lang), None, window, cx);
+                                    #[cfg(not(windows))]
+                                    let _ = (this, lang, window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        diagram_icon_btn(("vid-transcribe-cancel", block_id), "icons/x.svg", true, locale.text("asr_tr_cancel"), pal)
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_transcribe(cx))),
+                    ),
+            );
+        Some(motion::reveal_at(id, progress, row))
     }
 }
