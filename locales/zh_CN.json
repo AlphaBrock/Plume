@@ -1129,5 +1129,9 @@
   "meeting_refresh_apps": "刷新运行中的会议软件",
   "meeting_start_recording": "开始监听",
   "meeting_stop_recording": "停止监听",
+  "meeting_mute_mic": "静音麦克风（仅转录会议/视频）",
+  "meeting_unmute_mic": "取消静音麦克风",
+  "meeting_mute_remote": "静音会议音频",
+  "meeting_unmute_remote": "取消静音会议音频",
   "meeting_playback_failed": "音频回放失败：{detail}"
 }

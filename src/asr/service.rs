@@ -152,9 +152,7 @@ struct CachedModel {
 }
 
 fn worker_main(cmd_rx: std_mpsc::Receiver<WorkerCmd>) {
-    #[cfg(windows)]
-    crate::platform::audio::set_current_thread_below_normal();
-
+    // 线程池已按 `cores/2` 上限 4 核限流，保持常规优先级避免流式识别被系统饿死触发 `skip_stream`。
     let mut cache: Option<CachedModel> = None;
 
     loop {

@@ -8,6 +8,7 @@ use crate::asr::models::{AsrLanguage, AsrModelId};
 use crate::asr::service::DictationError;
 use crate::markdown::richtext::LeafAddr;
 use crate::workspace::chrome::audio_meter::AudioLevelMeter;
+use crate::workspace::meeting::state::StreamReveal;
 
 #[cfg(windows)]
 use crate::platform::audio::AudioDeviceInfo;
@@ -97,6 +98,9 @@ pub(in crate::workspace) struct DictationBarSnapshot {
 pub(in crate::workspace) struct AsrUiState {
     pub(in crate::workspace) phase: DictationPhase,
     pub(in crate::workspace) anchor: Option<DictationAnchor>,
+    /// 行内听写单调逐字流式吐字状态（与会议模式共用同一套严格不回退状态机）
+    pub(in crate::workspace) reveal: StreamReveal,
+    pub(in crate::workspace) stream_ticker_running: bool,
     /// 每次启动或终止会话递增，丢弃迟到的异步事件
     pub(in crate::workspace) session_gen: u64,
     /// 浮条退场淡出期间保留的快照

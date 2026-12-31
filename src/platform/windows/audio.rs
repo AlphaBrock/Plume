@@ -686,9 +686,11 @@ fn run_capture_loop(
         }
 
         // Windows WASAPI Loopback 在没有应用播放音频时不会推送新包；
-        // 每 40 ms 合成一帧静音推进 VAD / EOU 停顿计时器，确保对方静音时句子能及时定稿。
-        if is_loopback && !got_packet && last_packet_at.elapsed() >= Duration::from_millis(40) {
-            last_packet_at = std::time::Instant::now();
+        // 仅在真正超过 120 ms 无包（避开浏览器/WebRTC 正常 10–60 ms 抖动，绝不在人声中插静音洞）后，
+        // 按 40 ms 步长合成静音推进 VAD / EOU 停顿计时器，确保对方静音时句子能及时定稿。
+        if is_loopback && !got_packet && last_packet_at.elapsed() >= Duration::from_millis(120) {
+            // 下一次每 40 ms 继续推进静音帧，直到重新收到真实音频包
+            last_packet_at = std::time::Instant::now() - Duration::from_millis(80);
             if tx
                 .send(AudioChunk {
                     samples_16k: vec![0.0f32; 640],

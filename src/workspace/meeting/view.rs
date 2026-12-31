@@ -83,30 +83,53 @@ fn compact_process_label(full: &str) -> String {
     }
 }
 
-/// 类 LLM 流式逐字文本渲染：已定稿前缀全墨色、刚吐出的 2–4 字柔和渐显、尾部内联强调色流式光标。
+/// 类 LLM 流式逐字文本渲染：
+/// - `settled_prefix_bytes` 之前（`open` 二遍确认句）用实墨色 `base_color`；
+/// - `settled_prefix_bytes` 之后（`tail` 一遍流式最新猜词）用柔和次色 `tail_color`；
+/// - 刚吐出的末尾 2–4 字柔和渐显，尾部内联强调色流式光标 `▍`。
 fn render_streaming_text(
     reveal: &StreamReveal,
+    settled_prefix_bytes: Option<usize>,
     show_caret: bool,
     base_color: Hsla,
+    tail_color: Hsla,
     accent: Hsla,
 ) -> AnyElement {
     let (settled, fresh) = reveal.visible_slices();
-    if fresh.is_empty() && !show_caret && !reveal.is_streaming() {
+    let vis_len = settled.len() + fresh.len();
+    let open_end = settled_prefix_bytes.map_or(vis_len, |b| b.min(vis_len));
+    if fresh.is_empty() && !show_caret && !reveal.is_streaming() && open_end >= vis_len {
         return div().w_full().child(reveal.target.clone()).into_any_element();
     }
-    let mut display = String::with_capacity(settled.len() + fresh.len() + 6);
+    let mut display = String::with_capacity(vis_len + 6);
     display.push_str(settled);
     let fresh_start = display.len();
     display.push_str(fresh);
     let fresh_end = display.len();
 
     let mut highlights = Vec::new();
+    // 1. 流式未确认尾部（`tail`）采用柔和次墨色，直观区分「已二遍确认」与「正在边听边猜」
+    if open_end < fresh_start {
+        highlights.push((
+            open_end..fresh_start,
+            HighlightStyle {
+                color: Some(tail_color),
+                ..Default::default()
+            },
+        ));
+    }
+    // 2. 刚刚吐出的 2–4 个新字柔光渐显
     if fresh_end > fresh_start {
-        let fade = (1.0 - (reveal.fresh_ttl as f32 * 0.14)).clamp(0.42, 1.0);
+        let fade = (1.0 - (reveal.fresh_ttl as f32 * 0.14)).clamp(0.45, 1.0);
+        let tip_base = if fresh_start >= open_end {
+            tail_color
+        } else {
+            base_color
+        };
         highlights.push((
             fresh_start..fresh_end,
             HighlightStyle {
-                color: Some(base_color.opacity(fade)),
+                color: Some(tip_base.opacity(fade)),
                 ..Default::default()
             },
         ));
@@ -1162,7 +1185,14 @@ impl MarkdownWorkspace {
                 .into_any_element()
         } else {
             let text_el = if entry.reveal.needs_tick() {
-                render_streaming_text(&entry.reveal, entry.reveal.is_streaming(), pal.text, pal.accent)
+                render_streaming_text(
+                    &entry.reveal,
+                    None,
+                    entry.reveal.is_streaming(),
+                    pal.text,
+                    pal.text,
+                    pal.accent,
+                )
             } else {
                 div().w_full().child(entry.text.clone()).into_any_element()
             };
@@ -1297,11 +1327,13 @@ impl MarkdownWorkspace {
                     .w_full()
                     .text_size(px(13.5))
                     .line_height(px(21.5))
-                    .text_color(pal.text.opacity(0.92))
+                    .text_color(pal.text)
                     .child(render_streaming_text(
                         &live.reveal,
+                        Some(live.open.len()),
                         true,
-                        pal.text.opacity(0.92),
+                        pal.text,
+                        pal.text_muted,
                         pal.accent,
                     )),
             );
@@ -1324,22 +1356,61 @@ impl MarkdownWorkspace {
         let recording = m.phase.is_recording();
         let paused = m.phase.is_paused();
         let reduce = cx.reduce_motion();
-        let local_active = recording && !paused;
-        let remote_active =
-            recording && !paused && m.remote_target != RemoteAudioTarget::MicOnly;
+        let local_muted = m.local_muted;
+        let remote_muted = m.remote_muted;
+        let local_active = recording && !paused && !local_muted;
+        let remote_active = recording
+            && !paused
+            && !remote_muted
+            && m.remote_target != RemoteAudioTarget::MicOnly;
+
+        let local_tip = if local_muted {
+            locale.text("meeting_unmute_mic")
+        } else {
+            locale.text("meeting_mute_mic")
+        };
+        let remote_tip = if remote_muted {
+            locale.text("meeting_unmute_remote")
+        } else {
+            locale.text("meeting_mute_remote")
+        };
 
         let meters = h_flex()
             .items_center()
-            .gap(px(16.))
+            .gap(px(10.))
             .child(
                 h_flex()
-                    .items_center()
+                    .id("meeting-mute-local")
+                    .h(px(32.))
+                    .px(px(8.))
                     .gap(px(6.))
+                    .items_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(if local_muted {
+                        pal.muted_surface
+                    } else {
+                        transparent_black()
+                    })
+                    .hover(move |s| s.bg(pal.hover_bg))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(local_tip).build(window, cx)
+                    })
+                    .test_support()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.meeting_toggle_track_mute(MeetingTrack::LocalMic, cx);
+                    }))
                     .child(
                         Icon::default()
-                            .path("icons/mic.svg")
+                            .path(if local_muted {
+                                "icons/mic-off.svg"
+                            } else {
+                                "icons/mic.svg"
+                            })
                             .size(px(15.))
-                            .text_color(if local_active && m.local_meter.is_speaking() {
+                            .text_color(if local_muted {
+                                pal.text_dimmed
+                            } else if local_active && m.local_meter.is_speaking() {
                                 pal.accent
                             } else {
                                 pal.text_muted
@@ -1349,7 +1420,9 @@ impl MarkdownWorkspace {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if local_active && m.local_meter.is_speaking() {
+                            .text_color(if local_muted {
+                                pal.text_dimmed
+                            } else if local_active && m.local_meter.is_speaking() {
                                 pal.text
                             } else {
                                 pal.text_muted
@@ -1366,13 +1439,37 @@ impl MarkdownWorkspace {
             )
             .child(
                 h_flex()
-                    .items_center()
+                    .id("meeting-mute-remote")
+                    .h(px(32.))
+                    .px(px(8.))
                     .gap(px(6.))
+                    .items_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(if remote_muted {
+                        pal.muted_surface
+                    } else {
+                        transparent_black()
+                    })
+                    .hover(move |s| s.bg(pal.hover_bg))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(remote_tip).build(window, cx)
+                    })
+                    .test_support()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.meeting_toggle_track_mute(MeetingTrack::RemoteLoopback, cx);
+                    }))
                     .child(
                         Icon::default()
-                            .path("icons/volume-2.svg")
+                            .path(if remote_muted {
+                                "icons/volume-x.svg"
+                            } else {
+                                "icons/volume-2.svg"
+                            })
                             .size(px(15.))
-                            .text_color(if remote_active && m.remote_meter.is_speaking() {
+                            .text_color(if remote_muted {
+                                pal.text_dimmed
+                            } else if remote_active && m.remote_meter.is_speaking() {
                                 pal.accent
                             } else {
                                 pal.text_muted
@@ -1382,7 +1479,9 @@ impl MarkdownWorkspace {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if remote_active && m.remote_meter.is_speaking() {
+                            .text_color(if remote_muted {
+                                pal.text_dimmed
+                            } else if remote_active && m.remote_meter.is_speaking() {
                                 pal.text
                             } else {
                                 pal.text_muted

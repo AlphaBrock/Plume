@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::WindowExt;
@@ -123,6 +124,18 @@ pub(in crate::workspace) fn combine_partial_text(open: &str, tail: &str) -> Stri
     }
 }
 
+/// 计算两个 UTF-8 字符串按字符边界对齐的最长公共字节前缀长度。
+fn common_prefix_bytes(a: &str, b: &str) -> usize {
+    let mut bytes = 0usize;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        bytes += ca.len_utf8();
+    }
+    bytes
+}
+
 impl MarkdownWorkspace {
     /// 切换编辑器内实时语音听写：正在听写时停止，未听写时启动。
     pub(in crate::workspace) fn toggle_dictation(
@@ -170,6 +183,8 @@ impl MarkdownWorkspace {
 
         let session_gen = self.asr.next_session_gen();
         self.asr.anchor = anchor;
+        self.asr.reveal = crate::workspace::meeting::state::StreamReveal::default();
+        self.asr.stream_ticker_running = false;
         self.asr.phase = DictationPhase::LoadingModel(lang);
         let mut rx = self.asr_service.start(lang, device_id, ctx);
         cx.notify();
@@ -278,7 +293,19 @@ impl MarkdownWorkspace {
                     *preview_tail = tail.clone();
                 }
                 let combined = combine_partial_text(&open, &tail);
-                self.apply_dictation_partial(&combined, window, cx);
+                if !combined.trim().is_empty() {
+                    let reduce = cx.reduce_motion();
+                    self.asr.reveal.set_target(combined, reduce);
+                    if !reduce && self.asr.reveal.shown_chars == 0 {
+                        // 首字到达时立即吐出第一拍，消除启动等待空窗
+                        self.asr.reveal.tick();
+                    }
+                    let visible = self.asr.reveal.visible_text().to_string();
+                    self.apply_dictation_partial(&visible, window, cx);
+                    if self.asr.reveal.needs_tick() {
+                        self.ensure_dictation_stream_ticker(window, cx);
+                    }
+                }
                 cx.notify();
             }
             DictationEvent::Commit(text) => {
@@ -291,11 +318,14 @@ impl MarkdownWorkspace {
                     preview_open.clear();
                     preview_tail.clear();
                 }
+                self.asr.reveal = crate::workspace::meeting::state::StreamReveal::default();
                 self.apply_dictation_commit(&text, window, cx);
                 cx.notify();
             }
             DictationEvent::Stopped => {
                 self.asr.anchor = None;
+                self.asr.reveal = crate::workspace::meeting::state::StreamReveal::default();
+                self.asr.stream_ticker_running = false;
                 if matches!(
                     self.asr.phase,
                     DictationPhase::LoadingModel(_) | DictationPhase::Listening { .. }
@@ -307,6 +337,8 @@ impl MarkdownWorkspace {
             DictationEvent::Unloaded => {}
             DictationEvent::Error(err) => {
                 self.asr.anchor = None;
+                self.asr.reveal = crate::workspace::meeting::state::StreamReveal::default();
+                self.asr.stream_ticker_running = false;
                 self.asr.phase = match err {
                     DictationError::ModelMissing(lang) => DictationPhase::NeedsModel(lang),
                     other => DictationPhase::Error(other),
@@ -314,6 +346,46 @@ impl MarkdownWorkspace {
                 cx.notify();
             }
         }
+    }
+
+    /// 行内听写 28 ms 轻量逐字吐字循环：仅在存在未吐完增量字符时运行，追平即自动退出。
+    fn ensure_dictation_stream_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asr.stream_ticker_running || !self.asr.reveal.needs_tick() {
+            return;
+        }
+        self.asr.stream_ticker_running = true;
+        let session_gen = self.asr.session_gen;
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(28))
+                    .await;
+                let keep = weak
+                    .update_in(cx, |this, window, cx| {
+                        if this.asr.session_gen != session_gen || !this.asr.is_dictating() {
+                            this.asr.stream_ticker_running = false;
+                            return false;
+                        }
+                        if this.asr.reveal.tick() {
+                            let visible = this.asr.reveal.visible_text().to_string();
+                            if !visible.is_empty() {
+                                this.apply_dictation_partial(&visible, window, cx);
+                            }
+                            cx.notify();
+                        }
+                        let still = this.asr.reveal.needs_tick();
+                        if !still {
+                            this.asr.stream_ticker_running = false;
+                        }
+                        still
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn apply_dictation_partial(
@@ -365,12 +437,23 @@ impl MarkdownWorkspace {
             return;
         }
 
+        // 最小公共前缀字节差分：未变动前缀完全不动，只局部替换变化的尾段，消除整段重排闪烁
         let raw_end = if first_mark {
             self.doc
                 .type_in_leaf(addr, replace_range, text, false, false)
                 .0
         } else {
-            self.doc.replace_in_leaf_silent(addr, replace_range, text)
+            let rendered_before = self.doc.leaf_rendered_text(addr);
+            let s = clamp_str_boundary(&rendered_before, replace_range.start.min(replace_range.end));
+            let e = clamp_str_boundary(&rendered_before, replace_range.start.max(replace_range.end));
+            let existing = rendered_before.get(s..e).unwrap_or("");
+            if existing == text {
+                e
+            } else {
+                let common = common_prefix_bytes(existing, text);
+                self.doc
+                    .replace_in_leaf_silent(addr, (s + common)..e, &text[common..])
+            }
         };
         let rendered_after = self.doc.leaf_rendered_text(addr);
         let end = clamp_str_boundary(&rendered_after, raw_end);
@@ -392,6 +475,7 @@ impl MarkdownWorkspace {
             marked_range: marked,
             doc_revision: self.doc.revision,
         });
+        // 保持 Plume 原生 `SPRING_CARET` 亚像素光标滑行，不强行 snap，逐字打字丝滑跟手
         self.place_caret(addr, Caret::upstream(end), false);
         self.schedule_caret_reveal(window, cx);
     }
@@ -464,6 +548,8 @@ impl MarkdownWorkspace {
     ) {
         self.asr_service.stop();
         self.asr.anchor = None;
+        self.asr.reveal = crate::workspace::meeting::state::StreamReveal::default();
+        self.asr.stream_ticker_running = false;
         if self.asr.phase.is_active() {
             self.asr.phase = DictationPhase::Idle;
         }

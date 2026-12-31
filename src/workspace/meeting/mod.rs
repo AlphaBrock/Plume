@@ -386,7 +386,7 @@ impl MarkdownWorkspace {
             .asr_context_biasing
             .then(|| extract_doc_context(&self.doc, self.cursor_leaf));
 
-        let (session_gen, remote_target, ctx, save_audio_path, base_offset_secs) = {
+        let (session_gen, remote_target, ctx, save_audio_path, base_offset_secs, local_muted, remote_muted) = {
             let Some(m) = &mut self.meeting else {
                 return;
             };
@@ -407,7 +407,15 @@ impl MarkdownWorkspace {
             } else {
                 None
             };
-            (session_gen, m.remote_target.clone(), ctx, audio_path, m.elapsed_secs)
+            (
+                session_gen,
+                m.remote_target.clone(),
+                ctx,
+                audio_path,
+                m.elapsed_secs,
+                m.local_muted,
+                m.remote_muted,
+            )
         };
 
         let config = MeetingStartConfig {
@@ -417,6 +425,8 @@ impl MarkdownWorkspace {
             context: ctx,
             save_audio_path: save_audio_path.clone(),
             base_offset_secs,
+            local_muted,
+            remote_muted,
         };
         let mut rx = self.meeting_service.start(config);
         cx.notify();
@@ -540,19 +550,17 @@ impl MarkdownWorkspace {
                     text,
                     start_secs,
                 } => {
-                    let prior = match track {
+                    let prior_shown = match track {
                         MeetingTrack::LocalMic => m
                             .live_local
                             .take()
-                            .map(|p| p.reveal.visible_text().to_string())
-                            .unwrap_or_default(),
+                            .map_or(0, |p| p.reveal.shown_chars),
                         MeetingTrack::RemoteLoopback => m
                             .live_remote
                             .take()
-                            .map(|p| p.reveal.visible_text().to_string())
-                            .unwrap_or_default(),
+                            .map_or(0, |p| p.reveal.shown_chars),
                     };
-                    m.push_commit_with_stream(track, text, start_secs, &prior, reduce);
+                    m.push_commit_with_stream(track, text, start_secs, prior_shown, reduce);
                     kick_stream = m.needs_stream_tick();
                     if !m.scroll_locked
                         && m.editing_entry_id.is_none()
@@ -667,6 +675,36 @@ impl MarkdownWorkspace {
             self.meeting_service.set_paused(!paused);
             cx.notify();
         }
+    }
+
+    /// 一键静音/取消静音本地麦克风或远端会议轨（如观看 YouTube / 线上讲座时单独静麦）。
+    pub(in crate::workspace) fn meeting_toggle_track_mute(
+        &mut self,
+        track: MeetingTrack,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(m) = &mut self.meeting else {
+            return;
+        };
+        match track {
+            MeetingTrack::LocalMic => {
+                m.local_muted = !m.local_muted;
+                if m.local_muted {
+                    m.local_meter.reset();
+                    m.live_local = None;
+                }
+            }
+            MeetingTrack::RemoteLoopback => {
+                m.remote_muted = !m.remote_muted;
+                if m.remote_muted {
+                    m.remote_meter.reset();
+                    m.live_remote = None;
+                }
+            }
+        }
+        self.meeting_service
+            .set_track_muted(m.local_muted, m.remote_muted);
+        cx.notify();
     }
 
     pub(in crate::workspace) fn meeting_stop_recording(&mut self, cx: &mut Context<Self>) {

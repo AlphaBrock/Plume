@@ -242,8 +242,12 @@ impl<'m> Session<'m> {
         ws.into_iter().zip(sp).map(|(w, (start, end))| Word { text: show_quotes(w.w, &self.m.asr.langs[self.lang]), start, end, join: w.join }).collect()
     }
 
+    fn to_units(&self, tk: &[Token]) -> Vec<W> {
+        units(words(&self.m.asr.pieces, tk, 0.0), self.m.asr.langs[self.lang].units)
+    }
+
     fn stream_words(&self) -> Vec<W> {
-        words(&self.m.asr.pieces, &self.stoks, 0.0)
+        self.to_units(&self.stoks)
     }
 
     /// Frames [a, b) of the kept buffer, with their voiced flags. Clamped: at a sentence end the current frame's
@@ -270,10 +274,16 @@ impl<'m> Session<'m> {
         self.aud.drain(..k * FR as usize);
         self.vf.drain(..k.min(self.vf.len()));
         self.aud0 += k as i64 * FR;
-        // stream tokens before that too, up to a word start (the words after it come out the same)
+        // stream tokens before that too, up to a word start (the words after it come out the same);
+        // for space-less character-unit languages (Chinese), every token is a valid cut boundary
         let first = |t: &Token| t.frame as i64 * FR >= keep;
-        let word = |t: &Token| self.m.asr.pieces.get(t.id as usize).is_some_and(|p| p.starts_with('▁'));
-        if let Some(j) = self.stoks.iter().position(first).and_then(|i| (1..=i).rev().find(|&j| word(&self.stoks[j]))) {
+        let drain_to = if matches!(self.m.asr.langs[self.lang].units, crate::model::Units::Char) {
+            self.stoks.iter().position(first)
+        } else {
+            let word = |t: &Token| self.m.asr.pieces.get(t.id as usize).is_some_and(|p| p.starts_with('▁'));
+            self.stoks.iter().position(first).and_then(|i| (1..=i).rev().find(|&j| word(&self.stoks[j])))
+        };
+        if let Some(j) = drain_to {
             self.stoks.drain(..j);
             self.ntok = self.ntok.saturating_sub(j);
         }
@@ -379,11 +389,44 @@ impl<'m> Session<'m> {
         self.gap = mult * secs * SR as f64;
         // output frames are 40 ms = one input frame: back to the original timeline
         let tk: Vec<Token> = tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect();
-        let all = words(&self.m.asr.pieces, &tk, 0.0);
+        let all = self.to_units(&tk);
         let prev = core::mem::take(&mut self.open);
-        // the left context's own words are dropped
+        // the left context's own words are dropped: when left context is present after a mid-speech cut,
+        // align right after `self.last_frozen` near `o0` so a 40–120 ms transducer timing shift never
+        // drops or duplicates the first characters of the new segment (critical for space-less CJK).
         let o0 = self.open0 as f64 / SR as f64 - 0.02;
-        let mut open: Vec<W> = all.into_iter().filter(|w| w.t >= o0).collect();
+        let mut open: Vec<W> = if self.ctx_len > 0 && !self.last_frozen.is_empty() {
+            let mut cut_idx = None;
+            let lf = &self.last_frozen;
+            for tail_len in [lf.len().min(3), lf.len().min(2), 1] {
+                if tail_len == 0 || all.len() < tail_len {
+                    continue;
+                }
+                let pat = &lf[lf.len() - tail_len..];
+                let mut best: Option<(usize, f64)> = None;
+                for i in 0..=all.len() - tail_len {
+                    let end_w = &all[i + tail_len - 1];
+                    let dist = (end_w.te - o0).abs();
+                    if dist > 0.50 {
+                        continue;
+                    }
+                    let matches = (0..tail_len).all(|k| norm(&all[i + k].w) == pat[k].1);
+                    if matches && best.is_none_or(|(_, bd)| dist < bd) {
+                        best = Some((i + tail_len, dist));
+                    }
+                }
+                if let Some((idx, _)) = best {
+                    cut_idx = Some(idx);
+                    break;
+                }
+            }
+            match cut_idx {
+                Some(idx) => all.into_iter().skip(idx).collect(),
+                None => all.into_iter().filter(|w| w.t >= o0).collect(),
+            }
+        } else {
+            all.into_iter().filter(|w| w.t >= o0).collect()
+        };
         // a re-decode never takes away words that two in a row wrote: if it wrote fewer words than the last one, those
         // before its first word stay. A word only one of them wrote goes: over the first moments of a sound the model
         // often guesses words nobody said, and the next re-decode, hearing more, writes others. One that writes nothing at
@@ -444,17 +487,33 @@ impl<'m> Session<'m> {
             self.freeze(ws.len(), self.pos, 0);
             return;
         }
-        let at = |j: usize| ((ws[j].te + ws[j + 1].t) / 2.0 * SR as f64).round() as i64;
+        let is_char = matches!(self.m.asr.langs[self.lang].units, crate::model::Units::Char);
+        // For space-less CJK (Units::Char), transducer emission of `ws[j + 1]` arrives ~0.32 s AFTER the word starts,
+        // so midpoint `(ws[j].te + ws[j + 1].t) / 2` can land inside `ws[j + 1]` and drop the next word; anchor the cut
+        // right after `ws[j].te` and keep full left context `CTX` so the `last_frozen` text anchor aligns cleanly.
+        let at = |j: usize| {
+            let sec = if is_char {
+                (ws[j].te - 0.08).max(0.0)
+            } else {
+                (ws[j].te + ws[j + 1].t) / 2.0
+            };
+            (sec * SR as f64).round() as i64
+        };
         // a sentence end that the next sentence has already followed, once the re-decode heard SURE of audio after it
         // and the one before wrote it there too (one over a short stretch can end a sentence at a pause that more
-        // audio shows to go on; the open text is on screen either way)
-        if let Some(j) = (0..ws.len().saturating_sub(1)).rev().find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang])) {
+        // audio shows to go on; the open text is on screen either way). For CJK, let normal turns end cleanly via EOU
+        // and only mid-speech freeze once the open buffer exceeds 12 s (continuous monologues / videos).
+        if (!is_char || self.dec_len >= 12 * SR)
+            && let Some(j) = (0..ws.len().saturating_sub(1))
+                .rev()
+                .find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang]))
+        {
             let heard = (self.full_at as f64 / SR as f64 - ws[j].te) >= SURE;
             if !heard || !self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w)) {
                 return;
             }
             let cut = at(j);
-            self.freeze(j + 1, cut, SR);
+            self.freeze(j + 1, cut, if is_char { CTX } else { SR });
             return;
         }
         // no dot: when the re-decoded audio passes CAP, cut at the longest pause between words

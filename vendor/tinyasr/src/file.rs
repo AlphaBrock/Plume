@@ -344,9 +344,11 @@ impl Transcription<'_> {
             } else {
                 tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect()
             };
-            // the left context's own words are dropped
+            // the left context's own words are dropped (split into language units first so space-less CJK never
+            // glues new characters onto a left-context word and drops them)
             let o0 = (self.open0 as i64 * FR) as f64 / SR as f64 - 0.02;
-            let mut ws: Vec<W> = words(&self.m.asr.pieces, &tk, 0.0).into_iter().filter(|w| w.t >= o0).collect();
+            let all = units(words(&self.m.asr.pieces, &tk, 0.0), self.m.asr.langs[self.lang].units);
+            let mut ws: Vec<W> = all.into_iter().filter(|w| w.t >= o0).collect();
             if let (Some(t), Some(w)) = (heard, ws.last_mut()) {
                 heard_until(w, t);
             }

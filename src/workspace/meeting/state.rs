@@ -18,10 +18,6 @@ use crate::workspace::ops::asr_ops::combine_partial_text;
 #[cfg(windows)]
 use crate::platform::audio::MeetingAppProcess;
 
-fn common_prefix_chars(a: &str, b: &str) -> usize {
-    a.chars().zip(b.chars()).take_while(|(ca, cb)| ca == cb).count()
-}
-
 fn byte_index_of_char(s: &str, char_idx: usize) -> usize {
     if char_idx == 0 {
         return 0;
@@ -31,10 +27,11 @@ fn byte_index_of_char(s: &str, char_idx: usize) -> usize {
         .map_or(s.len(), |(idx, _)| idx)
 }
 
-/// 类 LLM 逐字流式输出与尾部柔光淡入状态机（纯数据，不依赖 GPUI，可单测）。
-/// - 新识别出的增量文字以自然阅读节奏（~35–100 字/秒自适应）逐字吐出，避免整段跳变；
-/// - 基于最长公共前缀（LCP）稳定已上屏文字，二遍纠错修订前缀时平滑回退不闪烁；
-/// - 最近刚吐出的 2–4 个字带渐进墨色过渡（`fresh_ttl`），配合尾部强调色光标呈现现代 AI 流式质感。
+/// 类 LLM 单调逐字流式输出与尾部柔光淡入状态机（纯数据，不依赖 GPUI，可单测）。
+/// - **严格单调不回退**：语音识别二遍纠错常会修订句首同音字或逗号，`shown_chars` 绝不按 LCP 倒回 0 从头重打，
+///   已展示区域原地静默更新，仅对净新增的尾段按自然阅读节奏（~35–110 字/秒自适应）平滑吐出；
+/// - 定稿承接未定稿已吐字数（`from_prior_shown`），消除定稿瞬间的闪退重打；
+/// - 最近刚吐出的 2–4 字带渐进墨色过渡（`fresh_ttl`），配合尾部强调色光标呈现现代 AI 流式质感。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::workspace) struct StreamReveal {
     pub target: String,
@@ -55,13 +52,13 @@ impl StreamReveal {
         }
     }
 
-    /// 承接上一阶段（如未定稿流）已经逐字上屏的前缀，只对新增尾段继续平滑吐字。
-    pub fn from_prior(prior_visible: &str, text: String, instant: bool) -> Self {
+    /// 承接上一阶段（如未定稿流）已经展示的字符数，只对净新增尾段平滑吐字，绝不从第 0 字重打。
+    pub fn from_prior_shown(prior_shown_chars: usize, text: String, instant: bool) -> Self {
         if instant {
             return Self::settled(text);
         }
         let total = text.chars().count();
-        let shown = common_prefix_chars(prior_visible, &text).min(total);
+        let shown = prior_shown_chars.min(total);
         Self {
             target: text,
             shown_chars: shown,
@@ -70,7 +67,7 @@ impl StreamReveal {
         }
     }
 
-    /// 更新目标字符串：保留已展示内容与新目标的最长公共前缀，新增后缀交给 ticker 逐字吐出。
+    /// 更新目标字符串：已展示长度单调不回退（句首/句中纠错原地静默修正），仅新增后缀逐字吐出。
     pub fn set_target(&mut self, next: String, instant: bool) {
         let total = next.chars().count();
         if instant {
@@ -80,10 +77,8 @@ impl StreamReveal {
             self.fresh_ttl = 0;
             return;
         }
-        let shown_end = byte_index_of_char(&self.target, self.shown_chars);
-        let lcp = common_prefix_chars(&self.target[..shown_end], &next);
         self.target = next;
-        self.shown_chars = self.shown_chars.min(lcp).min(total);
+        self.shown_chars = self.shown_chars.min(total);
         self.fresh_from_chars = self.fresh_from_chars.min(self.shown_chars);
         if self.shown_chars < total && self.fresh_ttl == 0 {
             self.fresh_ttl = 4;
@@ -226,6 +221,9 @@ pub(in crate::workspace) struct MeetingSession {
     pub recorded_audio_path: Option<PathBuf>,
     pub local_meter: AudioLevelMeter,
     pub remote_meter: AudioLevelMeter,
+    /// 支持在底栏一键静音本机麦克风（如仅转录 YouTube / 线上讲座）或静音远端轨
+    pub local_muted: bool,
+    pub remote_muted: bool,
     pub speaker_leak_warned: bool,
     pub speaker_leak_dismissed: bool,
     pub entries: Vec<TranscriptEntry>,
@@ -292,6 +290,8 @@ impl MeetingSession {
             recorded_audio_path: existing_audio,
             local_meter: AudioLevelMeter::default(),
             remote_meter: AudioLevelMeter::default(),
+            local_muted: false,
+            remote_muted: false,
             speaker_leak_warned: false,
             speaker_leak_dismissed: false,
             entries,
@@ -341,7 +341,7 @@ impl MeetingSession {
         self.narrow_tab_epoch = self.narrow_tab_epoch.wrapping_add(1);
     }
 
-    /// 更新单轨实时未定稿文本：同句增量复用 LCP 逐字吐字，新起一句递增入场版本号。
+    /// 更新单轨实时未定稿文本：同句增量单调吐字（绝不因纠错从头重打），新起一句递增入场版本号。
     pub fn update_live_partial(
         &mut self,
         track: MeetingTrack,
@@ -362,32 +362,39 @@ impl MeetingSession {
         if let Some(existing) = slot.as_mut() {
             existing.open = open;
             existing.tail = tail;
-            existing.offset_secs = offset_secs;
+            // 保持该句起始时间戳稳定，不随每次刷新跳动
+            if existing.offset_secs == 0 {
+                existing.offset_secs = offset_secs;
+            }
             existing.reveal.set_target(combined, instant);
         } else {
             *epoch = epoch.wrapping_add(1);
+            let mut reveal = StreamReveal::from_prior_shown(0, combined, instant);
+            if !instant && reveal.shown_chars == 0 {
+                reveal.tick();
+            }
             *slot = Some(LivePartial {
                 open,
                 tail,
                 offset_secs,
-                reveal: StreamReveal::from_prior("", combined, instant),
+                reveal,
             });
         }
     }
 
-    /// 推入一条定稿发言（支持从对应轨的未定稿流无缝承接已吐字前缀，剩余尾段平滑吐完）。
+    /// 推入一条定稿发言（无闪烁承接未定稿流已展示字数，仅平滑吐完净新增尾字）。
     pub fn push_commit_with_stream(
         &mut self,
         track: MeetingTrack,
         text: String,
         start_secs: u64,
-        prior_visible: &str,
+        prior_shown_chars: usize,
         instant: bool,
     ) -> u64 {
         let id = self.next_entry_id;
         self.next_entry_id += 1;
         let speaker = self.default_speaker_for(track);
-        let reveal = StreamReveal::from_prior(prior_visible, text.clone(), instant);
+        let reveal = StreamReveal::from_prior_shown(prior_shown_chars, text.clone(), instant);
         self.entries.push(TranscriptEntry {
             id,
             track,
@@ -398,7 +405,8 @@ impl MeetingSession {
             reveal,
             starred: false,
             edited: false,
-            animate_enter: !instant,
+            // 若该句此前已有实时卡片平滑铺垫，转为定稿卡片时静默落位不突兀重弹
+            animate_enter: !instant && prior_shown_chars == 0,
         });
         if start_secs > self.elapsed_secs {
             self.elapsed_secs = start_secs;
@@ -413,7 +421,7 @@ impl MeetingSession {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn push_commit(&mut self, track: MeetingTrack, text: String, start_secs: u64) -> u64 {
-        self.push_commit_with_stream(track, text, start_secs, "", true)
+        self.push_commit_with_stream(track, text, start_secs, 0, true)
     }
 
     /// 是否有实时流或新定稿卡片仍在逐字吐字 / 尾部淡入中。
@@ -725,8 +733,8 @@ mod tests {
     }
 
     #[test]
-    fn stream_reveal_types_progressively_and_preserves_lcp_on_revision() {
-        let mut r = StreamReveal::from_prior("", "我们在测试".into(), false);
+    fn stream_reveal_is_strictly_monotonic_and_never_retypes_from_zero_on_revision() {
+        let mut r = StreamReveal::from_prior_shown(0, "我们在测试".into(), false);
         assert_eq!(r.visible_text(), "");
         assert!(r.is_streaming());
         assert!(r.tick());
@@ -738,16 +746,22 @@ mod tests {
         r.set_target("我们在测试 CAM++".into(), false);
         assert_eq!(r.visible_text(), "我们");
 
-        // 二遍纠错修改了第 2 个字：自动回退到公共前缀「我」，不会拼出乱码
-        r.set_target("我刚在测试 CAM++".into(), false);
-        assert_eq!(r.visible_text(), "我");
+        // 二遍纠错修改了第 1 个字（如「浪番茄」→「烂番茄」）：原地修正，绝不倒退回 0 从头重打！
+        r.set_target("他刚在测试 CAM++".into(), false);
+        assert_eq!(r.shown_chars, 2);
+        assert_eq!(r.visible_text(), "他刚");
 
         // 追平后自动停止，不再消耗 tick
         for _ in 0..40 {
             r.tick();
         }
-        assert_eq!(r.visible_text(), "我刚在测试 CAM++");
+        assert_eq!(r.visible_text(), "他刚在测试 CAM++");
         assert!(!r.is_streaming());
         assert!(!r.needs_tick());
+
+        // 定稿即使修订了句首标点或同音字，也承接已展示字数绝不从 0 重打
+        let committed =
+            StreamReveal::from_prior_shown(r.shown_chars, "他，刚在测试 CAM++。".into(), false);
+        assert_eq!(committed.shown_chars, r.shown_chars);
     }
 }

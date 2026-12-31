@@ -1129,5 +1129,9 @@
   "meeting_refresh_apps": "Refresh Meeting Apps",
   "meeting_start_recording": "Start Listening",
   "meeting_stop_recording": "Stop Listening",
+  "meeting_mute_mic": "Mute microphone (transcribe meeting/video only)",
+  "meeting_unmute_mic": "Unmute microphone",
+  "meeting_mute_remote": "Mute meeting audio",
+  "meeting_unmute_remote": "Unmute meeting audio",
   "meeting_playback_failed": "Audio playback failed: {detail}"
 }
