@@ -3,16 +3,19 @@
 //!   说话人单条/批量改名、合并、拆分与窄屏分段切换。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use gpui_kit::ScrollHandle;
 
 use crate::asr::engine::{DocContext, MeetingTrack};
-use crate::asr::meeting_service::RemoteAudioTarget;
+use crate::asr::meeting_service::{MeetingEvent, RemoteAudioTarget};
 use crate::asr::models::AsrLanguage;
 use crate::ui::motion::ViewDirection;
 use crate::workspace::chrome::audio_meter::AudioLevelMeter;
-use crate::workspace::meeting::format::{extract_correction_terms, split_utterance_text};
+use crate::workspace::meeting::format::{
+    extract_correction_terms, merge_meeting_into_markdown, split_utterance_text,
+};
 use crate::workspace::ops::asr_ops::combine_partial_text;
 
 #[cfg(windows)]
@@ -208,7 +211,10 @@ pub(in crate::workspace) enum MeetingNarrowTab {
 /// 一次活跃的会议模式会话状态（挂在 `MarkdownWorkspace::meeting` 上）。
 pub(in crate::workspace) struct MeetingSession {
     pub tab_id: u64,
+    /// 当前这段录音的编号（全局唯一，不同会议之间也不会撞上）
     pub session_gen: u64,
+    /// 还没收尾的录音编号：停止、切换音源后，末句定稿仍会从旧的那一段发来
+    pub open_gens: Vec<u64>,
     pub date_str: String,
     pub started_at: Option<Instant>,
     pub elapsed_secs: u64,
@@ -219,6 +225,8 @@ pub(in crate::workspace) struct MeetingSession {
     /// 是否同时保存录音（初始化自 `prefs.meeting_save_audio`，默认 false）
     pub save_audio: bool,
     pub recorded_audio_path: Option<PathBuf>,
+    /// 本次会议准备写入的录音文件；录音还没真正开始时不写进文档
+    pub planned_audio_path: Option<PathBuf>,
     pub local_meter: AudioLevelMeter,
     pub remote_meter: AudioLevelMeter,
     /// 支持在底栏一键静音本机麦克风（如仅转录 YouTube / 线上讲座）或静音远端轨
@@ -254,13 +262,20 @@ pub(in crate::workspace) struct MeetingSession {
     /// 左侧文档版本同步热词的防抖记录
     pub last_notes_sync_rev: u64,
     pub last_notes_sync_at: Instant,
-    /// 是否有尚未回写到 `.md` 的逐字稿改动
+    /// 逐字稿有改动、但还没把所属文档标为未保存
     pub transcript_dirty: bool,
+    /// 写进 frontmatter 的时长：只在逐字稿变化时更新，计时器走动不会让已保存的文档变成未保存
+    pub doc_duration_secs: u64,
+    /// 退出会议时已写进文档的发言条数与录音路径，收尾事件到齐后只补写之后的部分
+    pub flushed_entries: usize,
+    pub flushed_audio: Option<PathBuf>,
     /// 正在回放时间戳音频的条目 ID
     pub playing_entry_id: Option<u64>,
-    /// 记录最后一次打开的默认说话人标签（本地/远端）
+    /// 新发言默认署的名字（本地/远端），「同名全改」后跟着变
     pub default_local_label: String,
     pub default_remote_label: String,
+    /// 界面语言自带的「我」「参会者」，用来判断名字是不是用户起的
+    pub builtin_labels: (String, String),
 }
 
 impl MeetingSession {
@@ -273,12 +288,13 @@ impl MeetingSession {
         existing_audio: Option<PathBuf>,
         default_speakers: (String, String),
     ) -> Self {
-        let (default_local_label, default_remote_label) = default_speakers;
+        let (default_local_label, default_remote_label) = default_speakers.clone();
         let next_entry_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
         let elapsed_secs = entries.iter().map(|e| e.start_secs).max().unwrap_or(0);
         Self {
             tab_id,
             session_gen: 0,
+            open_gens: Vec::new(),
             date_str,
             started_at: None,
             elapsed_secs,
@@ -288,6 +304,7 @@ impl MeetingSession {
             detected_apps: Vec::new(),
             save_audio,
             recorded_audio_path: existing_audio,
+            planned_audio_path: None,
             local_meter: AudioLevelMeter::default(),
             remote_meter: AudioLevelMeter::default(),
             local_muted: false,
@@ -317,15 +334,90 @@ impl MeetingSession {
             last_notes_sync_rev: 0,
             last_notes_sync_at: Instant::now(),
             transcript_dirty: false,
+            doc_duration_secs: elapsed_secs,
+            flushed_entries: 0,
+            flushed_audio: None,
             playing_entry_id: None,
             default_local_label,
             default_remote_label,
+            builtin_labels: default_speakers,
         }
     }
 
     pub fn next_gen(&mut self) -> u64 {
-        self.session_gen = self.session_gen.wrapping_add(1);
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.session_gen = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.open_gens.push(self.session_gen);
         self.session_gen
+    }
+
+    /// 是否有说到一半、还没定稿的话。
+    pub fn has_live_partial(&self) -> bool {
+        [&self.live_local, &self.live_remote].into_iter().flatten().any(|p| !p.is_empty())
+    }
+
+    /// 录音中没能打开的音源：`(麦克风, 会议音频)`。选「仅麦克风」时会议音频不算失败。
+    pub fn failed_sources(&self) -> (bool, bool) {
+        match &self.phase {
+            MeetingPhase::Recording { local_ok, remote_active, .. } => (
+                !local_ok,
+                !remote_active && self.remote_target != RemoteAudioTarget::MicOnly,
+            ),
+            _ => (false, false),
+        }
+    }
+
+    /// 旧录音段停止后才到的末句与录音路径：写进条目，不影响当前录音状态。
+    pub fn apply_late_event(&mut self, ev: MeetingEvent) {
+        match ev {
+            MeetingEvent::Commit { track, text, start_secs } => {
+                self.push_commit(track, text, start_secs);
+            }
+            MeetingEvent::Stopped { audio_path: Some(path) } if self.recorded_audio_path.is_none() => {
+                self.recorded_audio_path = Some(path);
+                self.transcript_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// 逐字稿、frontmatter 与录音卡片合并进 `base_md` 后的完整会议 Markdown。
+    pub fn merged_markdown(&self, base_md: &str, heading: &str, duration_secs: u64) -> String {
+        if self.entries.is_empty() && self.recorded_audio_path.is_none() {
+            return base_md.to_string();
+        }
+        let audio_src =
+            self.recorded_audio_path.as_deref().map(crate::storage::markdown_abs_path);
+        merge_meeting_into_markdown(
+            base_md,
+            heading,
+            &self.entries,
+            audio_src.as_deref(),
+            duration_secs,
+            &self.date_str,
+            &self.distinct_speakers(),
+            &self.local_speakers(),
+        )
+    }
+
+    /// 本机说话人用过的名字，默认名在前；没改过名时为空，不写进文档。
+    fn local_speakers(&self) -> Vec<String> {
+        let mut out = vec![self.default_local_label.clone()];
+        for e in &self.entries {
+            if e.track == MeetingTrack::LocalMic
+                && !out.contains(&e.speaker)
+                && !self
+                    .entries
+                    .iter()
+                    .any(|r| r.track == MeetingTrack::RemoteLoopback && r.speaker == e.speaker)
+            {
+                out.push(e.speaker.clone());
+            }
+        }
+        if out == [self.builtin_labels.0.clone()] {
+            out.clear();
+        }
+        out
     }
 
     /// 切换窄屏 `[ 笔记 | 逐字稿 ]` 标签，仅在实际切换时更新方向与视图动效版本号。
@@ -419,7 +511,6 @@ impl MeetingSession {
         id
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn push_commit(&mut self, track: MeetingTrack, text: String, start_secs: u64) -> u64 {
         self.push_commit_with_stream(track, text, start_secs, 0, true)
     }
@@ -454,15 +545,7 @@ impl MeetingSession {
     fn default_speaker_for(&self, track: MeetingTrack) -> String {
         match track {
             MeetingTrack::LocalMic => self.default_local_label.clone(),
-            MeetingTrack::RemoteLoopback => {
-                // 如果用户已经把最近一条远端发言批量改成某个名字，沿用该名字更顺手；否则用默认「参会者」
-                self.entries
-                    .iter()
-                    .rev()
-                    .find(|e| e.track == MeetingTrack::RemoteLoopback)
-                    .map(|e| e.speaker.clone())
-                    .unwrap_or_else(|| self.default_remote_label.clone())
-            }
+            MeetingTrack::RemoteLoopback => self.default_remote_label.clone(),
         }
     }
 
@@ -513,6 +596,14 @@ impl MeetingSession {
                     e.speaker_locked = true;
                 }
             }
+            // 默认名也跟着改，之后这一轨的新发言沿用新名字；「仅改本条」不影响后面
+            let default_label = match target.track {
+                MeetingTrack::LocalMic => &mut self.default_local_label,
+                MeetingTrack::RemoteLoopback => &mut self.default_remote_label,
+            };
+            if *default_label == target.speaker {
+                *default_label = clean.to_string();
+            }
         } else if let Some(e) = self.entries.iter_mut().find(|e| e.id == entry_id) {
             e.speaker = clean.to_string();
             e.speaker_locked = true;
@@ -521,12 +612,23 @@ impl MeetingSession {
         true
     }
 
+    /// 第 `idx` 条能否合并到上一条：必须是同一人连续的两句。筛选时上一条可能没有显示，不提供合并。
+    pub fn can_merge_up(&self, idx: usize) -> bool {
+        if idx == 0 || self.filter_starred_only || !self.search_query.trim().is_empty() {
+            return false;
+        }
+        match (self.entries.get(idx - 1), self.entries.get(idx)) {
+            (Some(prev), Some(cur)) => prev.track == cur.track && prev.speaker == cur.speaker,
+            _ => false,
+        }
+    }
+
     /// 将当前条发言合并到上一条发言（用于把被打断的同一人连续两句合并）。
     pub fn merge_with_previous(&mut self, entry_id: u64) -> bool {
         let Some(idx) = self.entries.iter().position(|e| e.id == entry_id) else {
             return false;
         };
-        if idx == 0 {
+        if !self.can_merge_up(idx) {
             return false;
         }
         let removed = self.entries.remove(idx);
@@ -628,8 +730,8 @@ impl MeetingSession {
     pub fn enrich_context(&self, mut base: DocContext) -> DocContext {
         let mut extras = self.learned_terms.clone();
         for spk in self.distinct_speakers() {
-            if spk != self.default_local_label
-                && spk != self.default_remote_label
+            if spk != self.builtin_labels.0
+                && spk != self.builtin_labels.1
                 && !extras.iter().any(|t| t == &spk)
             {
                 extras.push(spk);
@@ -709,7 +811,11 @@ mod tests {
         assert!(s.toggle_star(id2));
         s.filter_starred_only = true;
         assert_eq!(s.filtered_indices(), vec![1]);
+        // 筛选时上一条可能没有显示，不能合并
+        assert!(!s.merge_with_previous(id2));
         s.filter_starred_only = false;
+        // 说话人不同也不能合并
+        assert!(!s.merge_with_previous(id3));
 
         // 合并第 2 条到第 1 条
         assert!(s.merge_with_previous(id2));
@@ -729,7 +835,30 @@ mod tests {
         assert_eq!(s.entries[0].speaker, "张工");
         assert_eq!(s.entries[1].speaker, "李经理");
         assert_eq!(s.distinct_speakers(), vec!["张工", "李经理", "我"]);
-        let _ = id3;
+
+        // 「仅改本条」不影响之后的远端发言；默认名已随「同名全改」变成张工
+        s.push_commit(MeetingTrack::RemoteLoopback, "下周同步。".into(), 40);
+        assert_eq!(s.entries.last().unwrap().speaker, "张工");
+    }
+
+    #[test]
+    fn late_commit_from_a_stopped_recording_is_kept() {
+        let mut s = test_session();
+        let old = s.next_gen();
+        let new = s.next_gen();
+        assert!(old != new && s.open_gens == [old, new]);
+        s.phase = MeetingPhase::LoadingModel(AsrLanguage::ZhHans);
+        s.apply_late_event(MeetingEvent::Commit {
+            track: MeetingTrack::LocalMic,
+            text: "最后一句".into(),
+            start_secs: 8,
+        });
+        s.apply_late_event(MeetingEvent::Stopped { audio_path: Some("C:/rec/a.wav".into()) });
+        assert_eq!(s.entries.len(), 1);
+        assert!(s.transcript_dirty);
+        assert!(s.phase.is_recording());
+        assert!(s.merged_markdown("# 会\n", "会议逐字稿", 8).contains("a.wav"));
+        assert!(test_session().next_gen() > new);
     }
 
     #[test]

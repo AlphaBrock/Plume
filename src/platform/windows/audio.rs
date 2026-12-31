@@ -15,14 +15,15 @@ use anyhow::{Context as _, anyhow, bail};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    ActivateAudioInterfaceAsync, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
+    ActivateAudioInterfaceAsync, AudioSessionStateActive, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
-    IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    IAudioRenderClient, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator,
     PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole,
@@ -41,7 +42,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    CreateEventW, GetCurrentThread, OpenProcess, PROCESS_SYNCHRONIZE, SetThreadPriority,
+    THREAD_PRIORITY_ABOVE_NORMAL,
     THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -102,6 +104,8 @@ pub struct MeetingAppProcess {
     pub pid: u32,
     pub exe_name: String,
     pub display_name: &'static str,
+    /// 该进程或它的子进程正在播放声音
+    pub audible: bool,
 }
 
 /// 采集源配置。
@@ -235,7 +239,85 @@ pub fn enumerate_audio_devices(kind: AudioEndpointKind) -> anyhow::Result<Vec<Au
     }
 }
 
-/// 扫描当前运行中的常见远程会议软件与浏览器进程（供进程级回环选择）。
+/// 正在播放声音的进程（遍历所有输出设备上处于活动状态的音频会话）。
+fn audible_process_ids() -> Vec<u32> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return out;
+        };
+        let Ok(devices) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return out;
+        };
+        for i in 0..devices.GetCount().unwrap_or(0) {
+            let Ok(sessions) = devices
+                .Item(i)
+                .and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None))
+                .and_then(|m| m.GetSessionEnumerator())
+            else {
+                continue;
+            };
+            for s in 0..sessions.GetCount().unwrap_or(0) {
+                let Ok(session) = sessions.GetSession(s) else { continue };
+                if session.GetState().is_ok_and(|st| st == AudioSessionStateActive)
+                    && let Ok(control) = session.cast::<IAudioSessionControl2>()
+                    && let Ok(pid) = control.GetProcessId()
+                    && pid != 0
+                {
+                    out.push(pid);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 进程快照中的一项。
+struct ProcessEntry {
+    pid: u32,
+    parent: u32,
+    exe: String,
+}
+
+/// `pid` 是否就是 `root` 或在它的进程树里。
+fn in_process_tree(procs: &[ProcessEntry], mut pid: u32, root: u32) -> bool {
+    for _ in 0..16 {
+        if pid == root {
+            return true;
+        }
+        match procs.iter().find(|p| p.pid == pid) {
+            Some(p) if p.parent != 0 && p.parent != pid => pid = p.parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// 按 `known` 的先后顺序挑出每种软件的根进程；同名的有多棵进程树时取正在出声的那棵。
+fn pick_meeting_apps(
+    procs: &[ProcessEntry],
+    known: &[(&str, &'static str)],
+    audible: &[u32],
+) -> Vec<MeetingAppProcess> {
+    known
+        .iter()
+        .filter_map(|&(exe, display_name)| {
+            let same: Vec<&ProcessEntry> =
+                procs.iter().filter(|p| p.exe.eq_ignore_ascii_case(exe)).collect();
+            same.iter()
+                .filter(|p| !same.iter().any(|q| q.pid == p.parent && q.pid != p.pid))
+                .map(|p| MeetingAppProcess {
+                    pid: p.pid,
+                    exe_name: p.exe.clone(),
+                    display_name,
+                    audible: audible.iter().any(|&a| in_process_tree(procs, a, p.pid)),
+                })
+                .reduce(|best, next| if next.audible && !best.audible { next } else { best })
+        })
+        .collect()
+}
+
+/// 扫描当前运行中的常见远程会议软件与浏览器进程（供进程级回环选择），原生会议软件排在浏览器前面。
 pub fn detect_meeting_processes() -> Vec<MeetingAppProcess> {
     const KNOWN: &[(&str, &str)] = &[
         ("wemeetapp.exe", "腾讯会议"),
@@ -254,11 +336,11 @@ pub fn detect_meeting_processes() -> Vec<MeetingAppProcess> {
         ("firefox.exe", "Firefox (Web 会议)"),
     ];
 
-    let mut out = Vec::new();
-    let mut seen_exe = std::collections::HashSet::new();
+    let _com = ComGuard::init_mta();
+    let mut procs = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return out;
+            return Vec::new();
         };
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
@@ -271,18 +353,11 @@ pub fn detect_meeting_processes() -> Vec<MeetingAppProcess> {
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
-                let exe = String::from_utf16_lossy(&entry.szExeFile[..nul]);
-                let lower = exe.to_ascii_lowercase();
-                if let Some(&(_, display)) = KNOWN.iter().find(|&&(k, _)| k == lower) {
-                    // 优先保留根/最早枚举到的进程，避免 Chromium 多子进程刷屏
-                    if seen_exe.insert(lower) {
-                        out.push(MeetingAppProcess {
-                            pid: entry.th32ProcessID,
-                            exe_name: exe,
-                            display_name: display,
-                        });
-                    }
-                }
+                procs.push(ProcessEntry {
+                    pid: entry.th32ProcessID,
+                    parent: entry.th32ParentProcessID,
+                    exe: String::from_utf16_lossy(&entry.szExeFile[..nul]),
+                });
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
                 }
@@ -290,7 +365,7 @@ pub fn detect_meeting_processes() -> Vec<MeetingAppProcess> {
         }
         let _ = CloseHandle(snap);
     }
-    out
+    pick_meeting_apps(&procs, KNOWN, &audible_process_ids())
 }
 
 /// MTA（多线程单元）下激活出的 `IAudioClient` 可安全跨 MTA 线程移交所有权。
@@ -543,30 +618,26 @@ fn run_capture_loop(
     tx: &mpsc::Sender<AudioChunk>,
     ready_tx: mpsc::SyncSender<anyhow::Result<String>>,
 ) -> anyhow::Result<()> {
-    let init_res = init_audio_client(source);
-    let (mut client, mut capture, mut event, mut sample_fmt, mut channels, mut sample_rate, _summary) =
-        match init_res {
-            Ok(v) => {
-                let _ = ready_tx.send(Ok(v.6.clone()));
-                v
-            }
-            Err(err) => {
-                let _ = ready_tx.send(Err(err));
-                return Ok(());
-            }
-        };
-
-    let mut resampler = StreamResampler::to_16k(sample_rate).map_err(|e| anyhow!(e))?;
-    let mut bytes_per_frame = usize::from(channels)
-        * match sample_fmt {
-            SampleFormat::F32 | SampleFormat::I32 => 4,
-            SampleFormat::I24 => 3,
-            SampleFormat::I16 => 2,
-        };
-
-    unsafe {
-        let _ = client.Start();
-    }
+    let mut audio = match open_audio_client(source) {
+        Ok(opened) => {
+            let _ = ready_tx.send(Ok(opened.summary.clone()));
+            opened
+        }
+        Err(err) => {
+            let _ = ready_tx.send(Err(err));
+            return Ok(());
+        }
+    };
+    // 默认设备、目标进程的变化不会让旧客户端报错，要自己查
+    let device_enumerator: Option<IMMDeviceEnumerator> =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
+    let target_process = match source {
+        CaptureSource::ProcessLoopback { pid, .. } => {
+            unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, *pid) }.ok().map(EventHandle)
+        }
+        _ => None,
+    };
+    let mut source_checked_at = std::time::Instant::now();
 
     let mut out_16k = Vec::with_capacity(640);
     let mut silence_scratch = Vec::new();
@@ -577,7 +648,7 @@ fn run_capture_loop(
     let mut last_packet_at = std::time::Instant::now();
 
     while !stop.load(Ordering::Acquire) {
-        if let Some(ref ev) = event {
+        if let Some(ref ev) = audio.event {
             let wait = unsafe { WaitForSingleObject(ev.0, 25) };
             let _ = wait == WAIT_OBJECT_0;
         } else {
@@ -585,17 +656,15 @@ fn run_capture_loop(
         }
 
         let mut got_packet = false;
-        let mut device_invalidated = false;
+        let mut needs_rebuild = false;
         loop {
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            let packet_frames = match unsafe { capture.GetNextPacketSize() } {
+            let packet_frames = match unsafe { audio.capture.GetNextPacketSize() } {
                 Ok(n) => n,
-                Err(e) => {
-                    if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
-                        device_invalidated = true;
-                    }
+                Err(_) => {
+                    needs_rebuild = true;
                     break;
                 }
             };
@@ -607,12 +676,12 @@ fn run_capture_loop(
             let mut data_ptr = std::ptr::null_mut();
             let mut frames_read = 0u32;
             let mut flags = 0u32;
-            if let Err(e) = unsafe {
-                capture.GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
-            } {
-                if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
-                    device_invalidated = true;
-                }
+            if unsafe {
+                audio.capture.GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
+            }
+            .is_err()
+            {
+                needs_rebuild = true;
                 break;
             }
 
@@ -621,15 +690,15 @@ fn run_capture_loop(
             let rms = if silent {
                 silence_scratch.clear();
                 silence_scratch.resize(frames_read as usize, 0.0);
-                resampler.push_mono(&silence_scratch, &mut out_16k);
+                audio.resampler.push_mono(&silence_scratch, &mut out_16k);
                 0.0
             } else {
-                let raw_len = (frames_read as usize).saturating_mul(bytes_per_frame);
+                let raw_len = (frames_read as usize).saturating_mul(audio.bytes_per_frame);
                 let raw = unsafe { std::slice::from_raw_parts(data_ptr, raw_len) };
-                resampler.push_interleaved(raw, sample_fmt, channels, &mut out_16k)
+                audio.resampler.push_interleaved(raw, audio.sample_fmt, audio.channels, &mut out_16k)
             };
 
-            let _ = unsafe { capture.ReleaseBuffer(frames_read) };
+            let _ = unsafe { audio.capture.ReleaseBuffer(frames_read) };
 
             if !out_16k.is_empty()
                 && tx
@@ -641,39 +710,40 @@ fn run_capture_loop(
                     })
                     .is_err()
             {
-                let _ = unsafe { client.Stop() };
+                let _ = unsafe { audio.client.Stop() };
                 return Ok(());
             }
         }
 
-        // 蓝牙 HFP 切换或默认音频设备热插拔时自动重建 WASAPI 客户端与重采样器，避免会议中途断流
-        if device_invalidated && !stop.load(Ordering::Acquire) {
-            let _ = unsafe { client.Stop() };
+        if source_checked_at.elapsed() >= Duration::from_secs(1) {
+            source_checked_at = std::time::Instant::now();
+            // 目标进程已退出：结束采集，由调用方改听系统输出
+            if target_process
+                .as_ref()
+                .is_some_and(|p| unsafe { WaitForSingleObject(p.0, 0) } == WAIT_OBJECT_0)
+            {
+                break;
+            }
+            // 默认设备换了（例如连上蓝牙耳机），或选定的麦克风重新插上：旧端点仍有效但没有声音
+            if let Some(enumerator) = &device_enumerator
+                && let Some(wanted) = resolve_endpoint(enumerator, source)
+                && read_device_id(&wanted) != audio.endpoint_id
+            {
+                needs_rebuild = true;
+            }
+        }
+
+        // 蓝牙 HFP 切换、默认设备变化或采集出错时自动重建 WASAPI 客户端与重采样器，避免会议中途断流
+        if needs_rebuild && !stop.load(Ordering::Acquire) {
+            let _ = unsafe { audio.client.Stop() };
             let mut reconnected = false;
             for _attempt in 0..6 {
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
                 std::thread::sleep(Duration::from_millis(250));
-                if let Ok((nc, ncap, nev, nfmt, nch, nrate, _)) = init_audio_client(source)
-                    && let Ok(nresamp) = StreamResampler::to_16k(nrate)
-                {
-                    client = nc;
-                    capture = ncap;
-                    event = nev;
-                    sample_fmt = nfmt;
-                    channels = nch;
-                    sample_rate = nrate;
-                    resampler = nresamp;
-                    bytes_per_frame = usize::from(channels)
-                        * match sample_fmt {
-                            SampleFormat::F32 | SampleFormat::I32 => 4,
-                            SampleFormat::I24 => 3,
-                            SampleFormat::I16 => 2,
-                        };
-                    unsafe {
-                        let _ = client.Start();
-                    }
+                if let Ok(next) = open_audio_client(source) {
+                    audio = next;
                     last_packet_at = std::time::Instant::now();
                     reconnected = true;
                     break;
@@ -700,15 +770,69 @@ fn run_capture_loop(
                 })
                 .is_err()
             {
-                let _ = unsafe { client.Stop() };
+                let _ = unsafe { audio.client.Stop() };
                 return Ok(());
             }
         }
     }
 
-    let _ = unsafe { client.Stop() };
-    let _ = sample_rate;
+    let _ = unsafe { audio.client.Stop() };
     Ok(())
+}
+
+/// 已启动的 WASAPI 采集客户端。
+struct OpenedAudio {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    event: Option<EventHandle>,
+    sample_fmt: SampleFormat,
+    channels: u16,
+    bytes_per_frame: usize,
+    resampler: StreamResampler,
+    summary: String,
+    /// 实际打开的端点（进程回环没有端点）
+    endpoint_id: Option<String>,
+}
+
+/// 打开并启动采集；`Start()` 失败也算打不开。
+fn open_audio_client(source: &CaptureSource) -> anyhow::Result<OpenedAudio> {
+    let (client, capture, event, sample_fmt, channels, sample_rate, summary, endpoint_id) =
+        init_audio_client(source)?;
+    let resampler = StreamResampler::to_16k(sample_rate).map_err(|e| anyhow!(e))?;
+    let bytes_per_frame = usize::from(channels)
+        * match sample_fmt {
+            SampleFormat::F32 | SampleFormat::I32 => 4,
+            SampleFormat::I24 => 3,
+            SampleFormat::I16 => 2,
+        };
+    unsafe { client.Start() }.context("IAudioClient::Start failed")?;
+    Ok(OpenedAudio {
+        client,
+        capture,
+        event,
+        sample_fmt,
+        channels,
+        bytes_per_frame,
+        resampler,
+        summary,
+        endpoint_id,
+    })
+}
+
+/// 采集源此刻应该使用的端点：指定的设备在用就用它，拔掉或停用时退回系统默认设备。
+fn resolve_endpoint(enumerator: &IMMDeviceEnumerator, source: &CaptureSource) -> Option<IMMDevice> {
+    let (device_id, role, flow) = match source {
+        CaptureSource::Microphone { device_id, role } => (device_id, role, eCapture),
+        CaptureSource::SystemLoopback { device_id, role } => (device_id, role, eRender),
+        CaptureSource::ProcessLoopback { .. } => return None,
+    };
+    unsafe {
+        device_id
+            .as_ref()
+            .and_then(|id| enumerator.GetDevice(&HSTRING::from(id.as_str())).ok())
+            .filter(|d| d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE))
+            .or_else(|| enumerator.GetDefaultAudioEndpoint(flow, role.to_win32()).ok())
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -722,6 +846,7 @@ fn init_audio_client(
     u16,
     u32,
     String,
+    Option<String>,
 )> {
     // 100 ms 缓冲（单位 100 ns）
     const BUFFER_DURATION_100NS: i64 = 1_000_000;
@@ -768,29 +893,27 @@ fn init_audio_client(
             let capture: IAudioCaptureClient = unsafe { client.GetService() }
                 .context("GetService(IAudioCaptureClient) failed")?;
             let summary = format!("ProcessLoopback(pid={pid}, {rate}Hz, {channels}ch, {sample_fmt:?})");
-            Ok((client, capture, Some(ev), sample_fmt, channels, rate, summary))
+            Ok((client, capture, Some(ev), sample_fmt, channels, rate, summary, None))
         }
-        CaptureSource::Microphone { device_id, role }
-        | CaptureSource::SystemLoopback { device_id, role } => {
+        CaptureSource::Microphone { role, .. } | CaptureSource::SystemLoopback { role, .. } => {
             let is_loopback = matches!(source, CaptureSource::SystemLoopback { .. });
             let flow = if is_loopback { eRender } else { eCapture };
             unsafe {
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                         .context("CoCreateInstance(MMDeviceEnumerator) failed")?;
-                let device: IMMDevice = if let Some(id) = device_id {
-                    enumerator
-                        .GetDevice(&HSTRING::from(id.as_str()))
-                        .with_context(|| format!("GetDevice({id}) failed"))?
-                } else {
-                    enumerator
+                let device: IMMDevice = match resolve_endpoint(&enumerator, source) {
+                    Some(device) => device,
+                    // 再取一次默认设备，把系统给出的错误原因带给调用方
+                    None => enumerator
                         .GetDefaultAudioEndpoint(flow, role.to_win32())
                         .with_context(|| {
                             format!(
                                 "GetDefaultAudioEndpoint({flow:?}, {role:?}) failed (no device or permission denied)"
                             )
-                        })?
+                        })?,
                 };
+                let endpoint_id = read_device_id(&device);
                 let dev_name = read_device_friendly_name(&device);
                 let client: IAudioClient = device
                     .Activate(CLSCTX_ALL, None)
@@ -830,7 +953,7 @@ fn init_audio_client(
                 let kind_label = if is_loopback { "SystemLoopback" } else { "Microphone" };
                 let summary =
                     format!("{kind_label}('{dev_name}', {rate}Hz, {channels}ch, {sample_fmt:?})");
-                Ok((client, capture, ev, sample_fmt, channels, rate, summary))
+                Ok((client, capture, ev, sample_fmt, channels, rate, summary, endpoint_id))
             }
         }
     }
@@ -1032,5 +1155,23 @@ mod tests {
         let _ = enumerate_audio_devices(AudioEndpointKind::Capture);
         let _ = enumerate_audio_devices(AudioEndpointKind::Render);
         let _ = detect_meeting_processes();
+    }
+
+    #[test]
+    fn meeting_apps_follow_known_order_and_report_audible_tree() {
+        let proc = |pid, parent, exe: &str| ProcessEntry { pid, parent, exe: exe.into() };
+        let known = [("zoom.exe", "Zoom"), ("chrome.exe", "Chrome")];
+        let procs = [
+            proc(10, 1, "chrome.exe"),
+            proc(11, 10, "chrome.exe"),
+            proc(20, 1, "Zoom.exe"),
+            proc(21, 20, "helper.exe"),
+            proc(30, 1, "chrome.exe"),
+            proc(31, 30, "chrome.exe"),
+        ];
+        let apps = pick_meeting_apps(&procs, &known, &[21, 31]);
+        let got: Vec<_> = apps.iter().map(|a| (a.pid, a.display_name, a.audible)).collect();
+        assert_eq!(got, [(20, "Zoom", true), (30, "Chrome", true)]);
+        assert!(pick_meeting_apps(&procs, &known, &[]).iter().all(|a| !a.audible));
     }
 }

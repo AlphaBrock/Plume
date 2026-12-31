@@ -53,6 +53,8 @@ pub(in crate::workspace) struct DictationAnchor {
     pub(in crate::workspace) leaf: LeafAddr,
     /// 当前未定稿 `Partial` 在渲染文本里的 UTF-8 字节区间（`None` 表示当前没有未定稿文字）
     pub(in crate::workspace) marked_range: Option<Range<usize>>,
+    /// 未定稿区间里的字数：锚点失配后这些字留在原处，之后只写新增部分
+    pub(in crate::workspace) marked_chars: usize,
     /// 上一次听写写入后的 `doc.revision`，用来检测外部编辑冲突
     pub(in crate::workspace) doc_revision: u64,
 }
@@ -67,6 +69,11 @@ impl DictationAnchor {
     ) -> bool {
         self.tab_id == tab_id && cursor_leaf == Some(self.leaf) && self.doc_revision == doc_revision
     }
+}
+
+/// 去掉开头 `n` 个字符后剩下的部分。
+pub(in crate::workspace) fn skip_chars(text: &str, n: usize) -> &str {
+    text.char_indices().nth(n).map_or("", |(ix, _)| &text[ix..])
 }
 
 /// 模型下载任务目标（单个模型文件，或某个语种的完整包）。
@@ -98,6 +105,10 @@ pub(in crate::workspace) struct DictationBarSnapshot {
 pub(in crate::workspace) struct AsrUiState {
     pub(in crate::workspace) phase: DictationPhase,
     pub(in crate::workspace) anchor: Option<DictationAnchor>,
+    /// 当前这句话已经固化在别处的字数（听写途中移动过光标或改过文档）
+    pub(in crate::workspace) solidified_chars: usize,
+    /// 已手动停止、还在等末句定稿：只收 `Commit` 与 `Stopped`
+    pub(in crate::workspace) stopping: bool,
     /// 行内听写单调逐字流式吐字状态（与会议模式共用同一套严格不回退状态机）
     pub(in crate::workspace) reveal: StreamReveal,
     pub(in crate::workspace) stream_ticker_running: bool,
@@ -120,6 +131,15 @@ pub(in crate::workspace) struct AsrUiState {
 impl AsrUiState {
     pub(in crate::workspace) fn is_dictating(&self) -> bool {
         self.phase.is_active()
+    }
+
+    /// 清掉一次听写的写入状态。
+    pub(in crate::workspace) fn reset_writing(&mut self) {
+        self.anchor = None;
+        self.solidified_chars = 0;
+        self.stopping = false;
+        self.reveal = StreamReveal::default();
+        self.stream_ticker_running = false;
     }
 
     pub(in crate::workspace) fn next_session_gen(&mut self) -> u64 {
@@ -146,6 +166,7 @@ mod tests {
             tab_id: 3,
             leaf: LeafAddr::Block(2),
             marked_range: Some(4..12),
+            marked_chars: 8,
             doc_revision: 10,
         };
         assert!(a.matches(3, Some(LeafAddr::Block(2)), 10));
@@ -153,6 +174,13 @@ mod tests {
         assert!(!a.matches(3, Some(LeafAddr::Block(5)), 10));
         assert!(!a.matches(3, Some(LeafAddr::Block(2)), 11));
         assert!(!a.matches(3, None, 10));
+    }
+
+    #[test]
+    fn skip_chars_respects_char_boundaries() {
+        assert_eq!(skip_chars("今天开会", 2), "开会");
+        assert_eq!(skip_chars("今天开会", 0), "今天开会");
+        assert_eq!(skip_chars("今天", 5), "");
     }
 
     #[test]

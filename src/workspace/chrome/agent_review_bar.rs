@@ -240,17 +240,17 @@ impl MarkdownWorkspace {
             }
         }
         self.agent.review_cursor = 0;
-        self.agent_save_after_undo(all_saved);
+        self.agent_save_after_undo(all_saved, cx);
         cx.notify();
     }
 
     /// AI 的修改当时自动存了盘：撤销后也存盘，磁盘上回到改之前（之前就有未保存修改的不动）
-    pub(in crate::workspace) fn agent_save_after_undo(&mut self, all_saved: bool) {
+    pub(in crate::workspace) fn agent_save_after_undo(&mut self, all_saved: bool, cx: &gpui_kit::App) {
         if !all_saved || !self.doc.dirty {
             return;
         }
         if let Some(path) = self.doc.file_path.clone() {
-            let _ = self.agent_save_tab(self.active_tab, &path);
+            let _ = self.agent_save_tab(self.active_tab, &path, cx);
         }
     }
 

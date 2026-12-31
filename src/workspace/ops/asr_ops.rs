@@ -18,8 +18,9 @@ use crate::asr::service::{DictationError, DictationEvent};
 use crate::markdown::richtext::{LeafAddr, RichBlock, RichDoc, clamp_str_boundary};
 use crate::storage;
 use crate::workspace::MarkdownWorkspace;
+use crate::workspace::meeting::MeetingPhase;
 use crate::workspace::substates::asr::{
-    AsrDownloadState, AsrDownloadTarget, DictationAnchor, DictationPhase,
+    AsrDownloadState, AsrDownloadTarget, DictationAnchor, DictationPhase, skip_chars,
 };
 use crate::workspace::types::{EditorViewMode, SettingsPage};
 
@@ -156,9 +157,15 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.presenting() || self.whiteboard_editor.is_some() || self.image_viewer.is_some() {
+        if self.presenting()
+            || self.in_meeting_mode()
+            || self.whiteboard_editor.is_some()
+            || self.image_viewer.is_some()
+        {
             return;
         }
+        // 上一次听写可能还在等末句，先收尾
+        self.finish_dictation_in_place(window, cx);
         self.show_editor_area(window, cx);
         self.close_transient_overlays();
 
@@ -182,9 +189,8 @@ impl MarkdownWorkspace {
         let device_id = self.prefs.asr_device_id.clone();
 
         let session_gen = self.asr.next_session_gen();
+        self.asr.reset_writing();
         self.asr.anchor = anchor;
-        self.asr.reveal = crate::workspace::meeting::state::StreamReveal::default();
-        self.asr.stream_ticker_running = false;
         self.asr.phase = DictationPhase::LoadingModel(lang);
         let mut rx = self.asr_service.start(lang, device_id, ctx);
         cx.notify();
@@ -231,6 +237,7 @@ impl MarkdownWorkspace {
             tab_id,
             leaf,
             marked_range: None,
+            marked_chars: 0,
             doc_revision: self.doc.revision,
         })
     }
@@ -241,6 +248,15 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 手动停止后只等末句定稿，迟到的其他事件不能再打开浮条或改写正文
+        if self.asr.stopping
+            && !matches!(
+                ev,
+                DictationEvent::Commit(_) | DictationEvent::Stopped | DictationEvent::Error(_)
+            )
+        {
+            return;
+        }
         match ev {
             DictationEvent::LoadingModel(lang) => {
                 self.asr.phase = DictationPhase::LoadingModel(lang);
@@ -323,9 +339,7 @@ impl MarkdownWorkspace {
                 cx.notify();
             }
             DictationEvent::Stopped => {
-                self.asr.anchor = None;
-                self.asr.reveal = crate::workspace::meeting::state::StreamReveal::default();
-                self.asr.stream_ticker_running = false;
+                self.asr.reset_writing();
                 if matches!(
                     self.asr.phase,
                     DictationPhase::LoadingModel(_) | DictationPhase::Listening { .. }
@@ -336,9 +350,11 @@ impl MarkdownWorkspace {
             }
             DictationEvent::Unloaded => {}
             DictationEvent::Error(err) => {
-                self.asr.anchor = None;
-                self.asr.reveal = crate::workspace::meeting::state::StreamReveal::default();
-                self.asr.stream_ticker_running = false;
+                let stopping = self.asr.stopping;
+                self.asr.reset_writing();
+                if stopping {
+                    return;
+                }
                 self.asr.phase = match err {
                     DictationError::ModelMissing(lang) => DictationPhase::NeedsModel(lang),
                     other => DictationPhase::Error(other),
@@ -395,7 +411,7 @@ impl MarkdownWorkspace {
         cx: &mut Context<Self>,
     ) {
         // 源码模式只在底部胶囊预览未定稿文本，定稿时写入，保持 Rope 撤销历史整洁
-        if self.show_home || self.mode != EditorViewMode::Wysiwyg {
+        if self.mode != EditorViewMode::Wysiwyg {
             return;
         }
         let Some(tab_id) = self.tabs.get(self.active_tab).map(|t| t.id) else {
@@ -405,20 +421,8 @@ impl MarkdownWorkspace {
             return;
         };
 
-        // 核验锚点是否因用户手工点走光标或修改其他块而漂移；漂移则丢弃旧区间并在新光标重锚
-        let aligned = self
-            .asr
-            .anchor
-            .as_ref()
-            .is_some_and(|a| a.matches(tab_id, Some(addr), self.doc.revision));
-        if !aligned {
-            self.asr.anchor = Some(DictationAnchor {
-                tab_id,
-                leaf: addr,
-                marked_range: None,
-                doc_revision: self.doc.revision,
-            });
-        }
+        self.realign_dictation_anchor(tab_id, addr);
+        let text = skip_chars(text, self.asr.solidified_chars);
 
         let first_mark = self
             .asr
@@ -472,6 +476,7 @@ impl MarkdownWorkspace {
         self.asr.anchor = Some(DictationAnchor {
             tab_id,
             leaf: addr,
+            marked_chars: if marked.is_some() { text.chars().count() } else { 0 },
             marked_range: marked,
             doc_revision: self.doc.revision,
         });
@@ -480,13 +485,39 @@ impl MarkdownWorkspace {
         self.schedule_caret_reveal(window, cx);
     }
 
+    /// 核验锚点是否因用户点走光标、选中文字或修改文档而失配。失配时已写入的未定稿文字留在原处
+    /// 并记下字数，在新光标处重新锚定，之后只写这句话新增的部分。返回是否仍然对齐。
+    fn realign_dictation_anchor(&mut self, tab_id: u64, addr: LeafAddr) -> bool {
+        let caret = self.cursor_head.index;
+        let selecting = self.anchor_leaf.is_some() || self.cursor_anchor != caret;
+        let aligned = self.asr.anchor.as_ref().is_some_and(|a| {
+            a.matches(tab_id, Some(addr), self.doc.revision)
+                && a.marked_range.as_ref().is_none_or(|r| !selecting && r.end == caret)
+        });
+        if !aligned {
+            // 说话途中选中文字多半是要复制，收起选区再写，不能把选中的内容替换掉
+            if selecting && self.asr.anchor.is_some() {
+                self.place_caret(addr, self.cursor_head, false);
+            }
+            self.asr.solidified_chars += self.asr.anchor.as_ref().map_or(0, |a| a.marked_chars);
+            self.asr.anchor = Some(DictationAnchor {
+                tab_id,
+                leaf: addr,
+                marked_range: None,
+                marked_chars: 0,
+                doc_revision: self.doc.revision,
+            });
+        }
+        aligned
+    }
+
     fn apply_dictation_commit(
         &mut self,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.show_home || text.is_empty() {
+        if text.is_empty() {
             return;
         }
         if self.mode == EditorViewMode::SourceCode {
@@ -503,22 +534,24 @@ impl MarkdownWorkspace {
         let Some(addr) = self.cursor_leaf else {
             return;
         };
-        let aligned = self
-            .asr
-            .anchor
-            .as_ref()
-            .is_some_and(|a| a.matches(tab_id, Some(addr), self.doc.revision));
-        let (replace_range, composing) = if aligned
-            && let Some(marked) = self
-                .asr
-                .anchor
-                .as_mut()
-                .and_then(|a| a.marked_range.take())
-        {
-            (marked, true)
-        } else {
-            (self.selected_byte_range(), false)
-        };
+        let aligned = self.realign_dictation_anchor(tab_id, addr);
+        let skip = self.asr.solidified_chars;
+        // 定稿可能只覆盖这句话的前半段，剩下的字数留给后面的定稿去扣
+        self.asr.solidified_chars = skip.saturating_sub(text.chars().count());
+        // 停止时整句已写在原处，之后光标又动过：不再往新位置补标点
+        if self.asr.stopping && !aligned && skip > 0 {
+            return;
+        }
+        let text = skip_chars(text, skip);
+        let marked = self.asr.anchor.as_mut().and_then(|a| {
+            a.marked_chars = 0;
+            a.marked_range.take()
+        });
+        if text.is_empty() && marked.is_none() {
+            return;
+        }
+        let composing = marked.is_some();
+        let replace_range = marked.unwrap_or_else(|| self.selected_byte_range());
 
         let (caret, _) = self
             .doc
@@ -528,6 +561,7 @@ impl MarkdownWorkspace {
             tab_id,
             leaf: addr,
             marked_range: None,
+            marked_chars: 0,
             doc_revision: self.doc.revision,
         });
         self.refresh_search(cx);
@@ -541,19 +575,61 @@ impl MarkdownWorkspace {
         }
     }
 
+    /// 停止听写。已识别的文字先整句写进正文，锚点留到末句定稿到达后再清，定稿会原地替换它。
     pub(in crate::workspace) fn stop_dictation(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.asr_service.stop();
-        self.asr.anchor = None;
-        self.asr.reveal = crate::workspace::meeting::state::StreamReveal::default();
-        self.asr.stream_ticker_running = false;
+        if self.asr.is_dictating() {
+            let pending = self.asr.reveal.target.clone();
+            if !pending.is_empty() {
+                self.apply_dictation_partial(&pending, window, cx);
+            }
+            self.asr.stopping = true;
+            self.asr.stream_ticker_running = false;
+            self.asr.phase = DictationPhase::Idle;
+        }
+        cx.notify();
+    }
+
+    /// 马上要离开当前文档：把已识别的文字就地写完并结束听写，不再等末句定稿。
+    pub(in crate::workspace) fn finish_dictation_in_place(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.asr.is_dictating() && !self.asr.stopping {
+            return;
+        }
+        self.asr_service.stop();
+        let pending = self.asr.reveal.target.clone();
+        if !pending.is_empty() {
+            if self.mode == EditorViewMode::SourceCode {
+                self.apply_dictation_commit(&pending, window, cx);
+            } else {
+                self.apply_dictation_partial(&pending, window, cx);
+            }
+        }
+        self.asr.next_session_gen();
+        self.asr.reset_writing();
         if self.asr.phase.is_active() {
             self.asr.phase = DictationPhase::Idle;
         }
         cx.notify();
+    }
+
+    /// 每帧渲染前核对：听写浮条在主页、放映、会议、白板和看图时不显示，麦克风也不能继续开着。
+    pub(in crate::workspace) fn sync_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_home
+            || self.presenting()
+            || self.in_meeting_mode()
+            || self.whiteboard_editor.is_some()
+            || self.image_viewer.is_some()
+        {
+            self.finish_dictation_in_place(window, cx);
+        }
     }
 
     pub(in crate::workspace) fn dismiss_dictation_bar(
@@ -565,7 +641,6 @@ impl MarkdownWorkspace {
             self.stop_dictation(window, cx);
         }
         self.asr.phase = DictationPhase::Idle;
-        self.asr.anchor = None;
         cx.notify();
     }
 
@@ -584,9 +659,6 @@ impl MarkdownWorkspace {
             storage::save_prefs(&self.prefs);
         }
         if restart_if_listening && (was_active || was_needs) {
-            if was_active {
-                self.stop_dictation(window, cx);
-            }
             self.start_dictation(window, cx);
         } else {
             cx.notify();
@@ -708,6 +780,15 @@ impl MarkdownWorkspace {
                             Notification::success(locale.text("asr_model_installed_notice")),
                             cx,
                         );
+                        // 从会议页发起的下载：模型齐了就接着开始录音
+                        if this
+                            .meeting
+                            .as_ref()
+                            .is_some_and(|m| matches!(m.phase, MeetingPhase::NeedsModel(_)))
+                            && models::is_language_ready(this.prefs.asr_language)
+                        {
+                            this.meeting_start_recording(window, cx);
+                        }
                         if let Some(lang) = auto_lang
                             && !this.show_home
                         {
@@ -719,6 +800,9 @@ impl MarkdownWorkspace {
                         this.asr.download_error = None;
                     }
                     Err(err) => {
+                        // 听写浮条和会议页没有地方显示错误，统一弹通知并指出可以本地导入
+                        let msg = locale.format("asr_download_failed_notice", "reason", &err.to_string());
+                        window.push_notification(Notification::error(msg), cx);
                         this.asr.download_error = Some(err.to_string());
                     }
                 }

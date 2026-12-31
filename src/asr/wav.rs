@@ -3,7 +3,7 @@
 //! - 录制期间每 5 秒刷新一次 WAV 文件头长度，避免异常中断造成不可播文件；
 //! - 支持按 `[mm:ss]` 时间戳秒数直接跳过偏移读取 PCM 供会议页即时回放。
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -14,6 +14,9 @@ pub const WAV_SAMPLE_RATE: u32 = 16_000;
 const WAV_CHANNELS: u16 = 1;
 const WAV_BITS_PER_SAMPLE: u16 = 16;
 const WAV_HEADER_LEN: u64 = 44;
+const WAV_BYTES_PER_SEC: u64 = WAV_SAMPLE_RATE as u64 * 2;
+/// 单文件上限 2 GiB（WAV 32-bit 长度上限之内，约 18 小时 16 kHz 单声道）
+const MAX_DATA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// 写入标准 44 字节 RIFF/WAVE 头（16 kHz / 16-bit / mono PCM）。
 fn build_wav_header(data_bytes: u32) -> [u8; 44] {
@@ -48,22 +51,40 @@ pub struct StreamingWavWriter {
 }
 
 impl StreamingWavWriter {
-    pub fn create(path: PathBuf) -> anyhow::Result<Self> {
+    /// 打开录音文件，返回写入器与本段录音的起始秒数（不早于 `base_secs`）。
+    /// - 路径已存在时只追加，绝不截断；不是本程序写的格式就换一个新文件名；
+    /// - 起始秒数之前没有声音的部分补静音，使时间戳秒数始终等于文件内的位置。
+    pub fn open_at(path: PathBuf, base_secs: u64) -> anyhow::Result<(Self, u64)> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create audio dir {}", parent.display()))?;
         }
-        let file = File::create(&path)
-            .with_context(|| format!("failed to create WAV file {}", path.display()))?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
-        writer.write_all(&build_wav_header(0))?;
-        Ok(Self {
+        let (path, file, existing) = match open_for_append(&path) {
+            Some((file, bytes)) => (path, file, bytes),
+            None => {
+                let (path, file) = create_unused(&path)?;
+                (path, file, 0)
+            }
+        };
+        let start_secs = base_secs.max(existing.div_ceil(WAV_BYTES_PER_SEC));
+        let data_bytes = start_secs * WAV_BYTES_PER_SEC;
+        if data_bytes >= MAX_DATA_BYTES {
+            bail!("recording is too long to continue");
+        }
+        file.set_len(WAV_HEADER_LEN + data_bytes)?;
+        let mut out = Self {
             path,
-            writer,
-            data_bytes: 0,
+            writer: BufWriter::with_capacity(64 * 1024, file),
+            data_bytes,
             last_header_sync: Instant::now(),
             finished: false,
-        })
+        };
+        out.sync_header()?;
+        Ok((out, start_secs))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// 写入 16 kHz 单声道 `f32`（`[-1.0, 1.0]`）样本。
@@ -71,8 +92,7 @@ impl StreamingWavWriter {
         if samples.is_empty() || self.finished {
             return Ok(());
         }
-        // 单文件上限 2 GiB（WAV 32-bit 长度上限之内，约 18 小时 16 kHz 单声道）
-        if self.data_bytes >= 2 * 1024 * 1024 * 1024 {
+        if self.data_bytes >= MAX_DATA_BYTES {
             return Ok(());
         }
         for &s in samples {
@@ -115,6 +135,40 @@ impl Drop for StreamingWavWriter {
             self.finished = true;
         }
     }
+}
+
+/// 打开已有录音准备续写，返回已有的音频字节数；不存在、打不开或格式不同时返回 `None`。
+fn open_for_append(path: &Path) -> Option<(File, u64)> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut header = [0u8; WAV_HEADER_LEN as usize];
+    file.read_exact(&mut header).ok()?;
+    let ours = build_wav_header(0);
+    let same_format =
+        header[..4] == ours[..4] && header[8..40] == ours[8..40];
+    same_format.then_some((file, (len - WAV_HEADER_LEN) & !1))
+}
+
+/// 新建一个录音文件；同名文件已存在时依次加 `-2`、`-3` 后缀。
+fn create_unused(path: &Path) -> anyhow::Result<(PathBuf, File)> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    for n in 1..1000 {
+        let candidate = if n == 1 {
+            path.with_extension("wav")
+        } else {
+            path.with_file_name(format!("{stem}-{n}.wav"))
+        };
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to create WAV file {}", candidate.display())
+                });
+            }
+        }
+    }
+    bail!("no free file name for {}", path.display())
 }
 
 /// 从标准 16-bit PCM WAV 文件的指定秒偏移起读取单声道 `f32` 样本与采样率（供点击时间戳回放）。
@@ -176,7 +230,9 @@ mod tests {
     #[test]
     fn streaming_wav_roundtrip_and_timestamp_seek_are_exact() {
         let path = std::env::temp_dir().join(format!("plume-wav-test-{}.wav", std::process::id()));
-        let mut writer = StreamingWavWriter::create(path.clone()).unwrap();
+        let _ = fs::remove_file(&path);
+        let (mut writer, base) = StreamingWavWriter::open_at(path.clone(), 0).unwrap();
+        assert_eq!(base, 0);
         // 写入 2 秒：第 1 秒 0.25，第 2 秒 -0.5
         let sec1 = vec![0.25f32; WAV_SAMPLE_RATE as usize];
         let sec2 = vec![-0.50f32; WAV_SAMPLE_RATE as usize];
@@ -191,6 +247,30 @@ mod tests {
         assert!((tail[0] - (-0.5)).abs() < 0.001);
         assert!((tail[tail.len() - 1] - (-0.5)).abs() < 0.001);
 
+        // 续录：原有录音保留，从第 4 秒接着写，中间补静音
+        let (mut writer, base) = StreamingWavWriter::open_at(saved.clone(), 4).unwrap();
+        assert_eq!(base, 4);
+        writer.write_f32(&sec1).unwrap();
+        assert_eq!(writer.finish().unwrap(), saved);
+        let (_, all) = read_wav_from_offset(&saved, 0.0, None).unwrap();
+        assert_eq!(all.len(), WAV_SAMPLE_RATE as usize * 5);
+        assert!((all[0] - 0.25).abs() < 0.001);
+        assert_eq!(all[WAV_SAMPLE_RATE as usize * 3], 0.0);
+        assert!((all[WAV_SAMPLE_RATE as usize * 4] - 0.25).abs() < 0.001);
+
+        // 时间戳落后于已有录音时，以录音长度为准
+        let (writer, base) = StreamingWavWriter::open_at(saved.clone(), 1).unwrap();
+        assert_eq!(base, 5);
+        drop(writer);
+
+        // 不是本程序写的文件原样保留，另建新文件
+        fs::write(&saved, b"other audio").unwrap();
+        let (writer, _) = StreamingWavWriter::open_at(saved.clone(), 0).unwrap();
+        let other = writer.finish().unwrap();
+        assert_ne!(other, saved);
+        assert_eq!(fs::read(&saved).unwrap(), b"other audio");
+
         let _ = fs::remove_file(&saved);
+        let _ = fs::remove_file(&other);
     }
 }

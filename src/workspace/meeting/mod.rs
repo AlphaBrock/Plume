@@ -22,7 +22,7 @@ use crate::asr::meeting_service::{
     MeetingError, MeetingEvent, MeetingStartConfig, RemoteAudioTarget,
 };
 use crate::asr::models::{self, AsrLanguage};
-use crate::markdown::richtext::{LeafAddr, RichDoc};
+use crate::markdown::richtext::LeafAddr;
 use crate::storage;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::chrome::immersive::ImmersiveKind;
@@ -91,17 +91,13 @@ impl MarkdownWorkspace {
             return;
         }
         // 先停掉可能运行中的阶段 1 编辑器单轨听写，避免争抢麦克风
-        if self.asr.is_dictating() {
-            self.stop_dictation(window, cx);
-        }
+        self.finish_dictation_in_place(window, cx);
         self.dismiss_dictation_bar(window, cx);
 
+        // 主页上看不到当前标签是哪篇文档，一律新建，免得把逐字稿写进上次编辑的文件
         if self.show_home || self.tabs.is_empty() {
-            if self.tabs.is_empty() {
-                self.new_file_immediate(window, cx);
-            } else {
-                self.show_editor_area(window, cx);
-            }
+            self.new_file_immediate(window, cx);
+            self.show_editor_area(window, cx);
         }
         if self.mode != EditorViewMode::Wysiwyg {
             self.set_mode(EditorViewMode::Wysiwyg, window, cx);
@@ -124,13 +120,7 @@ impl MarkdownWorkspace {
                 locale.text("meeting_default_title"),
                 locale.text("meeting_notes_heading")
             );
-            let path = self.doc.file_path.clone();
-            let fmt = self.doc.file_format;
-            let mut next_doc = RichDoc::from_markdown(&tpl, path);
-            next_doc.file_format = fmt;
-            next_doc.set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
-            next_doc.dirty = true;
-            self.doc = next_doc;
+            self.doc.replace_from_markdown(&tpl);
             self.reset_doc_view_state();
             let last_idx = self.doc.blocks.len().saturating_sub(1);
             let end = self.doc.leaf_rendered_text(LeafAddr::Block(last_idx)).len();
@@ -139,23 +129,22 @@ impl MarkdownWorkspace {
 
         // 回读文档中已有的逐字稿与录音卡片（支持二次打开旧会议继续整理或续录）
         let current_md = self.doc.to_markdown();
-        let (existing_entries, existing_audio) =
-            format::parse_meeting_document(&current_md, &default_local);
+        let format::ParsedMeeting {
+            entries: existing_entries,
+            audio_src: existing_audio,
+            local_label,
+        } = format::parse_meeting_document(&current_md, &default_local);
         let existing_audio_path = existing_audio.map(PathBuf::from).filter(|p| p.is_file());
 
         // 若文档里已有逐字稿分区，编辑区只留手写纪要（退出或保存时再合回完整 .md，避免左右重复展示）
         if !existing_entries.is_empty() {
             let stripped = format::strip_transcript_section(&current_md);
             if stripped.trim() != current_md.trim() {
-                let path = self.doc.file_path.clone();
-                let fmt = self.doc.file_format;
                 let dirty = self.doc.dirty;
-                let mut clean_doc = RichDoc::from_markdown(&stripped, path);
-                clean_doc.file_format = fmt;
-                clean_doc.set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
-                clean_doc.dirty = dirty;
-                self.doc = clean_doc;
+                self.doc.replace_from_markdown(&stripped);
+                self.doc.dirty = dirty;
                 self.reset_doc_view_state();
+                self.clamp_cursor_after_doc_change();
             }
         }
 
@@ -176,6 +165,20 @@ impl MarkdownWorkspace {
             (default_local, default_remote),
         );
         session.last_notes_sync_rev = self.doc.revision;
+        if let Some(label) = local_label {
+            session.default_local_label = label;
+        }
+        // 远端发言都署同一个名字时，续录沿用它；有多个名字就无法判断是谁，用默认名
+        let mut remote_names = session
+            .entries
+            .iter()
+            .filter(|e| e.track == MeetingTrack::RemoteLoopback)
+            .map(|e| &e.speaker);
+        if let Some(first) = remote_names.next().cloned()
+            && remote_names.all(|name| *name == first)
+        {
+            session.default_remote_label = first;
+        }
 
         // 重置会议页三个输入框
         self.with_sync_suppressed(|this| {
@@ -211,13 +214,47 @@ impl MarkdownWorkspace {
         self.meeting_stop_playback();
         self.meeting_service.stop();
         self.flush_meeting_to_document(window, cx);
-        if let Some(m) = self.meeting.take()
-            && (self.prefs.meeting_split_ratio - m.split_ratio).abs() > 0.01
-        {
-            self.prefs.meeting_split_ratio = m.split_ratio;
-            storage::save_prefs(&self.prefs);
+        if let Some(mut m) = self.meeting.take() {
+            if (self.prefs.meeting_split_ratio - m.split_ratio).abs() > 0.01 {
+                self.prefs.meeting_split_ratio = m.split_ratio;
+                storage::save_prefs(&self.prefs);
+            }
+            // 末句定稿和录音路径由工作线程稍后发来：留住会话，到齐后补写进同一篇文档
+            if !m.open_gens.is_empty() {
+                if m.has_live_partial()
+                    && let Some((_, doc)) = self.tab_doc_mut_by_id(m.tab_id)
+                {
+                    doc.dirty = true;
+                }
+                m.flushed_entries = m.entries.len();
+                m.flushed_audio = m.recorded_audio_path.clone();
+                self.meeting_tails.push(m);
+            }
         }
         cx.notify();
+    }
+
+    /// 切换、打开、关闭标签或关窗之前调用：趁会议文档还是当前文档，先结束会议并写入逐字稿。
+    pub(in crate::workspace) fn end_meeting_if_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_meeting_mode() {
+            self.exit_immersive(window, cx);
+        }
+    }
+
+    /// 逐字稿有改动时把会议文档标为未保存，关窗会询问，下次自动保存也会写进恢复数据。
+    pub(in crate::workspace) fn settle_meeting_dirty(&mut self) {
+        let Some(m) = self.meeting.as_mut().filter(|m| m.transcript_dirty) else {
+            return;
+        };
+        m.transcript_dirty = false;
+        m.doc_duration_secs = m.elapsed_secs;
+        let tab_id = m.tab_id;
+        if let Some((active, doc)) = self.tab_doc_mut_by_id(tab_id) {
+            doc.dirty = true;
+            if active {
+                self.last_recovery_rev = None;
+            }
+        }
     }
 
     /// 每帧渲染前核对会议会话一致性：若活动标签变化、定时心跳或左侧纪要更新了术语，自动同步。
@@ -242,6 +279,7 @@ impl MarkdownWorkspace {
             self.exit_immersive(window, cx);
             return;
         }
+        self.settle_meeting_dirty();
 
         // 左侧用户新写的纪要术语每 10 秒自动增量同步给右侧双轨 `Session::set_context`
         let need_hotword_sync = self.meeting.as_ref().is_some_and(|m| {
@@ -261,66 +299,44 @@ impl MarkdownWorkspace {
         }
     }
 
-    /// 将当前会议右侧逐字稿、frontmatter 与可选 `<audio>` 卡片幂等合并回当前文档。
+    /// 将当前会议右侧逐字稿、frontmatter 与可选 `<audio>` 卡片幂等合并回会议所在的文档。
     pub(in crate::workspace) fn flush_meeting_to_document(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(m) = self.meeting.as_ref() else {
+        let Some(mut m) = self.meeting.take() else {
             return;
         };
-        if m.entries.is_empty() && m.recorded_audio_path.is_none() {
-            return;
-        }
-        let heading = Self::locale(cx).text("meeting_transcript_heading").to_string();
-        let entries = m.entries.clone();
-        let speakers = m.distinct_speakers();
-        let duration_secs = m.elapsed_secs;
-        let date_str = m.date_str.clone();
-        let audio_src = m
-            .recorded_audio_path
-            .as_deref()
-            .map(storage::markdown_abs_path);
+        self.write_meeting_into_tab(&m, window, cx);
+        m.transcript_dirty = false;
+        m.doc_duration_secs = m.elapsed_secs;
+        self.meeting = Some(m);
+    }
 
-        let current_md = if self.mode == EditorViewMode::SourceCode && self.source_editor_live() {
-            self.source_editor.read(cx).text().to_string()
-        } else {
-            self.doc.to_markdown()
+    /// 会议所在标签此刻的正文；标签已关闭时为 `None`。
+    fn meeting_tab_markdown(&mut self, tab_id: u64, cx: &mut Context<Self>) -> Option<String> {
+        if self.active_tab_id() == tab_id {
+            return Some(self.current_markdown(cx));
+        }
+        self.tab_doc_mut_by_id(tab_id).map(|(_, doc)| doc.to_markdown())
+    }
+
+    /// 按标签 ID 写入，会议期间切到了别的标签也不会写错文档；记一步撤销。
+    fn write_meeting_into_tab(&mut self, m: &MeetingSession, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.meeting_tab_markdown(m.tab_id, cx) else {
+            return;
         };
-        let merged = format::merge_meeting_into_markdown(
-            &current_md,
-            &heading,
-            &entries,
-            audio_src.as_deref(),
-            duration_secs,
-            &date_str,
-            &speakers,
-        );
-        if merged.trim() == current_md.trim() {
-            if let Some(m) = &mut self.meeting {
-                m.transcript_dirty = false;
-            }
+        let heading = Self::locale(cx).text("meeting_transcript_heading");
+        let merged = m.merged_markdown(&current, heading, m.elapsed_secs);
+        if merged.trim() == current.trim() {
             return;
         }
-
-        let path = self.doc.file_path.clone();
-        let fmt = self.doc.file_format;
-        let mut updated = RichDoc::from_markdown(&merged, path);
-        updated.file_format = fmt;
-        updated.set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
-        updated.dirty = true;
-        self.doc = updated;
-        self.reset_doc_view_state();
-        if self.mode == EditorViewMode::SourceCode {
-            self.with_sync_suppressed(|this| {
-                this.source_editor
-                    .update(cx, |ed, cx| ed.set_value(merged, window, cx));
-            });
-        }
-        if let Some(m) = &mut self.meeting {
-            m.transcript_dirty = false;
-            m.last_notes_sync_rev = self.doc.revision;
+        if self.active_tab_id() == m.tab_id {
+            self.replace_active_markdown(merged, window, cx);
+            self.last_recovery_rev = None;
+        } else if let Some((_, doc)) = self.tab_doc_mut_by_id(m.tab_id) {
+            doc.replace_from_markdown(&merged);
         }
     }
 
@@ -330,27 +346,17 @@ impl MarkdownWorkspace {
         base_md: &str,
         cx: &gpui_kit::App,
     ) -> String {
-        let Some(m) = self.meeting.as_ref() else {
+        let Some(m) = self.meeting.as_ref().filter(|m| m.tab_id == self.active_tab_id()) else {
             return base_md.to_string();
         };
-        if m.entries.is_empty() && m.recorded_audio_path.is_none() {
-            return base_md.to_string();
-        }
         let heading = Self::locale(cx).text("meeting_transcript_heading");
-        let speakers = m.distinct_speakers();
-        let audio_src = m
-            .recorded_audio_path
-            .as_deref()
-            .map(storage::markdown_abs_path);
-        format::merge_meeting_into_markdown(
-            base_md,
-            heading,
-            &m.entries,
-            audio_src.as_deref(),
-            m.elapsed_secs,
-            &m.date_str,
-            &speakers,
-        )
+        m.merged_markdown(base_md, heading, m.doc_duration_secs)
+    }
+
+    /// 当前文档要写到磁盘、恢复数据里的正文：开会时编辑区只有纪要，要合上逐字稿。
+    pub(in crate::workspace) fn current_markdown_for_save(&self, cx: &gpui_kit::App) -> String {
+        let md = self.current_markdown(cx);
+        if self.in_meeting_mode() { self.meeting_merged_markdown(&md, cx) } else { md }
     }
 
     /// 供空闲内存回收调用：未处于会议录音时卸载会议后台服务权重。
@@ -399,7 +405,8 @@ impl MarkdownWorkspace {
             m.remote_meter.reset();
             let ctx = base_ctx.map(|b| m.enrich_context(b));
             let audio_path = if m.save_audio {
-                m.recorded_audio_path.clone().or_else(|| {
+                let existing = m.recorded_audio_path.clone().or_else(|| m.planned_audio_path.clone());
+                existing.or_else(|| {
                     let (_, stamp) = local_datetime_strings();
                     storage::media_library_dated_dir(storage::MediaKind::Video)
                         .map(|d| d.join(format!("meeting-{stamp}.wav")))
@@ -407,6 +414,7 @@ impl MarkdownWorkspace {
             } else {
                 None
             };
+            m.planned_audio_path = audio_path.clone();
             (
                 session_gen,
                 m.remote_target.clone(),
@@ -423,7 +431,7 @@ impl MarkdownWorkspace {
             mic_device_id: self.prefs.asr_device_id.clone(),
             remote_target,
             context: ctx,
-            save_audio_path: save_audio_path.clone(),
+            save_audio_path,
             base_offset_secs,
             local_muted,
             remote_muted,
@@ -462,23 +470,90 @@ impl MarkdownWorkspace {
             while let Some(ev) = rx.next().await {
                 let keep = weak
                     .update_in(cx, |this, window, cx| {
-                        let matches = this
-                            .meeting
-                            .as_ref()
-                            .is_some_and(|m| m.session_gen == session_gen);
-                        if !matches {
-                            return false;
-                        }
-                        this.handle_meeting_event(ev, window, cx);
-                        true
+                        this.route_meeting_event(session_gen, ev, window, cx)
                     })
                     .unwrap_or(false);
                 if !keep {
                     break;
                 }
             }
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.finish_meeting_recording(session_gen, window, cx);
+            });
         })
         .detach();
+    }
+
+    /// 把录音段 `session_gen` 的事件交给所属会议：当前这段正常处理，已停止的只收末句与录音路径。
+    fn route_meeting_event(
+        &mut self,
+        session_gen: u64,
+        ev: MeetingEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.meeting.as_ref().is_some_and(|m| m.session_gen == session_gen) {
+            self.handle_meeting_event(ev, window, cx);
+            self.settle_meeting_dirty();
+            return true;
+        }
+        let owner = self
+            .meeting
+            .iter_mut()
+            .chain(self.meeting_tails.iter_mut())
+            .find(|m| m.open_gens.contains(&session_gen));
+        let Some(owner) = owner else {
+            return false;
+        };
+        owner.apply_late_event(ev);
+        self.settle_meeting_dirty();
+        cx.notify();
+        true
+    }
+
+    /// 录音段的事件全部收完（工作线程已停止并放开通道）。会议早已退出时，把补到的内容写进文档。
+    fn finish_meeting_recording(&mut self, session_gen: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(m) = self.meeting.as_mut().filter(|m| m.open_gens.contains(&session_gen)) {
+            m.open_gens.retain(|g| *g != session_gen);
+            if m.session_gen == session_gen && m.phase.is_recording() {
+                m.phase = MeetingPhase::Idle;
+                cx.notify();
+            }
+            return;
+        }
+        let Some(ix) = self.meeting_tails.iter().position(|m| m.open_gens.contains(&session_gen)) else {
+            return;
+        };
+        self.meeting_tails[ix].open_gens.retain(|g| *g != session_gen);
+        if !self.meeting_tails[ix].open_gens.is_empty() {
+            return;
+        }
+        let mut tail = self.meeting_tails.remove(ix);
+        let added = tail.entries.split_off(tail.flushed_entries.min(tail.entries.len()));
+        if added.is_empty() && tail.recorded_audio_path == tail.flushed_audio {
+            return;
+        }
+        // 同一篇文档又开了会：交给正在进行的会议，由它写入
+        if let Some(m) = self.meeting.as_mut().filter(|m| m.tab_id == tail.tab_id) {
+            for mut entry in added {
+                entry.id = m.next_entry_id;
+                m.next_entry_id += 1;
+                m.entries.push(entry);
+            }
+            m.recorded_audio_path = m.recorded_audio_path.take().or(tail.recorded_audio_path);
+            m.transcript_dirty = true;
+            self.settle_meeting_dirty();
+            cx.notify();
+            return;
+        }
+        // 退出后用户可能又改过逐字稿，以文档现在的内容为准，只追加新到的
+        let Some(current) = self.meeting_tab_markdown(tail.tab_id, cx) else {
+            return;
+        };
+        tail.entries = format::parse_meeting_document(&current, &tail.builtin_labels.0).entries;
+        tail.entries.extend(added);
+        self.write_meeting_into_tab(&tail, window, cx);
+        cx.notify();
     }
 
     fn handle_meeting_event(
@@ -503,7 +578,15 @@ impl MarkdownWorkspace {
                     local_ok,
                     remote_active,
                     remote_label,
+                    base_secs,
+                    audio_path,
                 } => {
+                    // 计时从这段录音的起点接着走，和时间戳、录音位置一致
+                    m.elapsed_secs = base_secs;
+                    if audio_path.is_some() && audio_path != m.recorded_audio_path {
+                        m.recorded_audio_path = audio_path;
+                        m.transcript_dirty = true;
+                    }
                     m.phase = MeetingPhase::Recording {
                         lang,
                         paused: false,
@@ -512,6 +595,18 @@ impl MarkdownWorkspace {
                         remote_label,
                     };
                     cx.notify();
+                }
+                MeetingEvent::SourceStatus {
+                    local_ok: ok,
+                    remote_active: active,
+                    remote_label: label,
+                } => {
+                    if let MeetingPhase::Recording { local_ok, remote_active, remote_label, .. } =
+                        &mut m.phase
+                    {
+                        (*local_ok, *remote_active, *remote_label) = (ok, active, label);
+                        cx.notify();
+                    }
                 }
                 MeetingEvent::Levels { local, remote } => {
                     let paused = m.phase.is_paused();
@@ -591,8 +686,8 @@ impl MarkdownWorkspace {
                     m.live_remote = None;
                     m.local_meter.reset();
                     m.remote_meter.reset();
-                    if let Some(p) = audio_path {
-                        m.recorded_audio_path = Some(p);
+                    if audio_path.is_some() && audio_path != m.recorded_audio_path {
+                        m.recorded_audio_path = audio_path;
                         m.transcript_dirty = true;
                     }
                     if m.phase.is_recording() {

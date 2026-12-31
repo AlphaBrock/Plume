@@ -768,6 +768,8 @@ pub struct MarkdownWorkspace {
     asr_service: crate::asr::service::DictationService,
     /// 会议模式独立页面状态、双轨识别服务、时间戳回放句柄及内联输入框
     meeting: Option<meeting::MeetingSession>,
+    /// 已退出、还在等末句定稿的会议
+    meeting_tails: Vec<meeting::MeetingSession>,
     meeting_service: crate::asr::meeting_service::MeetingService,
     #[cfg(windows)]
     meeting_audio_player: Option<crate::platform::audio::AudioPlaybackHandle>,
@@ -906,6 +908,7 @@ impl Render for MarkdownWorkspace {
         // 查看器先算：收起动画结束时它会把原图纹理排进释放队列，紧接着这里就能放掉
         let image_viewer = self.render_image_viewer(window, cx);
         image_cache::drain_dropped_images(window);
+        self.sync_dictation(window, cx);
         self.sync_immersive(window, cx);
         self.sync_presentation(window, cx);
         self.sync_meeting(window, cx);

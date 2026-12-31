@@ -106,45 +106,31 @@ impl AsrModelId {
         }
     }
 
-    /// 解压后文件的期望 SHA-256（跨 HF / GitHub 镜像恒定一致；`None` 表示尚未固定解压哈希，改验魔数与可加载性）。
-    pub fn expected_unpacked_sha256(self) -> Option<&'static str> {
+    /// 解压后文件的期望 SHA-256（跨 HF / GitHub 镜像恒定一致）。
+    pub fn expected_unpacked_sha256(self) -> &'static str {
         match self {
             Self::SileroVad => {
-                Some("f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31")
+                "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
             }
             Self::Zh => {
-                Some("77e634e6b16298862169df056b9f279dc9d4fd13f982eccc4f690c86a35e1bdd")
+                "77e634e6b16298862169df056b9f279dc9d4fd13f982eccc4f690c86a35e1bdd"
             }
-            Self::EnRuUk => None,
-        }
-    }
-
-    /// 压缩包的已知合法 SHA-256 列表（HF 与 GitHub 因 gzip 头时间戳差异可能哈希不同，任一命中即通过）。
-    pub fn expected_gz_sha256s(self) -> &'static [&'static str] {
-        match self {
-            Self::SileroVad => &[
-                "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
-            ],
-            Self::Zh => &[
-                // HuggingFace TelegramMessenger/TinyASR
-                "533cd1ccf30fc6f4e0308dfa81f80f0323bacc51a927c1850a24e7a8e176bb59",
-                // GitHub dkaraush/tinyasr
-                "5c381dab6ed388ac485c957835e3fe0d67edaebf00c98163b0666dabab478eea",
-            ],
-            Self::EnRuUk => &[
-                // HuggingFace TelegramMessenger/TinyASR
-                "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
-            ],
+            Self::EnRuUk => {
+                "78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69"
+            }
         }
     }
 
     /// 按优先级排列的官方及镜像下载 URL（主源 HF → 国内镜像 hf-mirror → GitHub Raw）。
+    /// 固定到具体提交，与 `expected_unpacked_sha256` 一一对应，上游更新 main 不影响下载。
     pub fn mirror_urls(self) -> [String; 3] {
+        const HF_REV: &str = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239";
+        const GITHUB_REV: &str = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84";
         let name = self.remote_gz_name();
         [
-            format!("https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/{name}"),
-            format!("https://hf-mirror.com/TelegramMessenger/TinyASR/resolve/main/models/{name}"),
-            format!("https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/{name}"),
+            format!("https://huggingface.co/TelegramMessenger/TinyASR/resolve/{HF_REV}/models/{name}"),
+            format!("https://hf-mirror.com/TelegramMessenger/TinyASR/resolve/{HF_REV}/models/{name}"),
+            format!("https://raw.githubusercontent.com/dkaraush/tinyasr/{GITHUB_REV}/models/{name}"),
         ]
     }
 }
@@ -286,15 +272,6 @@ pub fn install_model_bytes_in(
     verify_hash: bool,
 ) -> anyhow::Result<PathBuf> {
     let is_gz = raw.len() >= 18 && raw[0] == 0x1f && raw[1] == 0x8b && raw[2] == 8;
-    let gz_matched = if is_gz && verify_hash {
-        let actual_gz = crate::platform::updater::sha256_hex(raw);
-        id.expected_gz_sha256s()
-            .iter()
-            .any(|expected| actual_gz.eq_ignore_ascii_case(expected))
-    } else {
-        false
-    };
-
     let unpacked = if is_gz {
         gunzip_bytes(raw, MAX_MODEL_DECOMPRESSED_BYTES)
             .with_context(|| format!("failed to decompress {}", id.remote_gz_name()))?
@@ -303,20 +280,15 @@ pub fn install_model_bytes_in(
     };
 
     if verify_hash {
-        if let Some(expected_unpacked) = id.expected_unpacked_sha256() {
-            let actual = crate::platform::updater::sha256_hex(&unpacked);
-            if !actual.eq_ignore_ascii_case(expected_unpacked) {
-                bail!(
-                    "model checksum mismatch for {} (expected {}, got {})",
-                    id.filename(),
-                    &expected_unpacked[..12],
-                    &actual[..12]
-                );
-            }
-        } else if is_gz && !id.expected_gz_sha256s().is_empty() && !gz_matched {
-            // 如果没有固定解压后哈希，且下载的是 .gz（例如来自 GitHub 镜像），至少验证它是合法的 TZF 完整文件
-            // 并用 tinyasr 校验（避免截断或被篡改的非模型内容）
-            validate_unpacked_model(id, &unpacked)?;
+        let expected = id.expected_unpacked_sha256();
+        let actual = crate::platform::updater::sha256_hex(&unpacked);
+        if !actual.eq_ignore_ascii_case(expected) {
+            bail!(
+                "model checksum mismatch for {} (expected {}, got {})",
+                id.filename(),
+                &expected[..12],
+                &actual[..12]
+            );
         }
     }
 
@@ -514,6 +486,7 @@ mod tests {
         assert!(installed.is_file());
         // 开启强哈希校验时应拒绝假载荷
         assert!(install_model_bytes_in(&tmp, AsrModelId::Zh, &fake_tzf, true).is_err());
+        assert!(install_model_bytes_in(&tmp, AsrModelId::EnRuUk, &fake_tzf, true).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

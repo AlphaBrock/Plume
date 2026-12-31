@@ -1105,6 +1105,7 @@ impl MarkdownWorkspace {
             asr: AsrUiState::default(),
             asr_service: crate::asr::service::DictationService::new(),
             meeting: None,
+            meeting_tails: Vec::new(),
             meeting_service: crate::asr::meeting_service::MeetingService::new(),
             #[cfg(windows)]
             meeting_audio_player: None,

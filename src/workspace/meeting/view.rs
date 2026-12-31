@@ -7,7 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnyElement, Context, FontWeight, HighlightStyle, Hsla, InteractiveElement,
@@ -642,6 +642,52 @@ impl MarkdownWorkspace {
             cx,
         );
 
+        // 音源没打开：明确告诉用户哪一方的发言没有被记录
+        let (local_failed, remote_failed) = m.failed_sources();
+        let source_banner = motion::reveal_vertical(
+            "meeting-source-banner",
+            local_failed || remote_failed,
+            v_flex()
+                .w_full()
+                .px(px(12.))
+                .py(px(7.))
+                .gap(px(4.))
+                .bg(cx.theme().danger.opacity(0.08))
+                .border_b_1()
+                .border_color(pal.subtle_border)
+                .children(
+                    [
+                        (local_failed, "icons/mic-off.svg", "meeting_mic_unavailable"),
+                        (remote_failed, "icons/headphones.svg", "meeting_remote_unavailable"),
+                    ]
+                    .into_iter()
+                    .filter(|(failed, ..)| *failed)
+                    .map(|(_, icon, key)| {
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .child(
+                                Icon::default()
+                                    .path(icon)
+                                    .size(px(14.))
+                                    .flex_none()
+                                    .text_color(cx.theme().danger),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(pal.text)
+                                    .child(locale.text(key)),
+                            )
+                    }),
+                ),
+            window,
+            cx,
+        );
+
         let spinner_el = |reduce: bool, pal: Palette| -> AnyElement {
             if reduce {
                 Icon::default()
@@ -829,7 +875,7 @@ impl MarkdownWorkspace {
         } else {
             for (pos, entry_ix) in filtered.iter().enumerate() {
                 let entry = &m.entries[*entry_ix];
-                let can_merge_up = *entry_ix > 0;
+                let can_merge_up = m.can_merge_up(*entry_ix);
                 cards = cards.child(self.render_transcript_card(
                     pos,
                     entry,
@@ -931,6 +977,7 @@ impl MarkdownWorkspace {
             .bg(pal.home_canvas_bg)
             .test_support()
             .child(filter_bar)
+            .child(source_banner)
             .child(leak_banner)
             .when_some(state_banner, |d, b| d.child(b))
             .child(scroll_area)
@@ -1358,18 +1405,25 @@ impl MarkdownWorkspace {
         let reduce = cx.reduce_motion();
         let local_muted = m.local_muted;
         let remote_muted = m.remote_muted;
-        let local_active = recording && !paused && !local_muted;
+        let (local_failed, remote_failed) = m.failed_sources();
+        let danger = cx.theme().danger;
+        let local_active = recording && !paused && !local_muted && !local_failed;
         let remote_active = recording
             && !paused
             && !remote_muted
+            && !remote_failed
             && m.remote_target != RemoteAudioTarget::MicOnly;
 
-        let local_tip = if local_muted {
+        let local_tip = if local_failed {
+            locale.text("meeting_mic_unavailable")
+        } else if local_muted {
             locale.text("meeting_unmute_mic")
         } else {
             locale.text("meeting_mute_mic")
         };
-        let remote_tip = if remote_muted {
+        let remote_tip = if remote_failed {
+            locale.text("meeting_remote_unavailable")
+        } else if remote_muted {
             locale.text("meeting_unmute_remote")
         } else {
             locale.text("meeting_mute_remote")
@@ -1402,13 +1456,15 @@ impl MarkdownWorkspace {
                     }))
                     .child(
                         Icon::default()
-                            .path(if local_muted {
+                            .path(if local_muted || local_failed {
                                 "icons/mic-off.svg"
                             } else {
                                 "icons/mic.svg"
                             })
                             .size(px(15.))
-                            .text_color(if local_muted {
+                            .text_color(if local_failed {
+                                danger
+                            } else if local_muted {
                                 pal.text_dimmed
                             } else if local_active && m.local_meter.is_speaking() {
                                 pal.accent
@@ -1420,7 +1476,9 @@ impl MarkdownWorkspace {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if local_muted {
+                            .text_color(if local_failed {
+                                danger
+                            } else if local_muted {
                                 pal.text_dimmed
                             } else if local_active && m.local_meter.is_speaking() {
                                 pal.text
@@ -1461,13 +1519,15 @@ impl MarkdownWorkspace {
                     }))
                     .child(
                         Icon::default()
-                            .path(if remote_muted {
+                            .path(if remote_muted || remote_failed {
                                 "icons/volume-x.svg"
                             } else {
                                 "icons/volume-2.svg"
                             })
                             .size(px(15.))
-                            .text_color(if remote_muted {
+                            .text_color(if remote_failed {
+                                danger
+                            } else if remote_muted {
                                 pal.text_dimmed
                             } else if remote_active && m.remote_meter.is_speaking() {
                                 pal.accent
@@ -1479,7 +1539,9 @@ impl MarkdownWorkspace {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if remote_muted {
+                            .text_color(if remote_failed {
+                                danger
+                            } else if remote_muted {
                                 pal.text_dimmed
                             } else if remote_active && m.remote_meter.is_speaking() {
                                 pal.text

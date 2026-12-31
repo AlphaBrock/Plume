@@ -790,7 +790,7 @@ impl MarkdownWorkspace {
         }
 
         let failed = match path.as_deref() {
-            Some(p) if !was_dirty => self.agent_save_tab(ix, p).err().map(|e| not_saved_note(&e)),
+            Some(p) if !was_dirty => self.agent_save_tab(ix, p, cx).err().map(|e| not_saved_note(&e)),
             _ => Some(UNSAVED_NOTE.to_string()),
         };
         out["saved"] = json!(failed.is_none());
@@ -865,7 +865,7 @@ impl MarkdownWorkspace {
         let failed = match path.as_deref() {
             Some(p) if !was_dirty => {
                 if tabs::file_disk_stamp(p) == self.active_disk_stamp {
-                    history::write_detached(p, fileio::encode(&new_text, self.doc.file_format)).err().map(|e| not_saved_note(&e))
+                    history::write_detached(p, fileio::encode(&self.meeting_merged_markdown(&new_text, cx), self.doc.file_format)).err().map(|e| not_saved_note(&e))
                 } else {
                     Some(not_saved_note(&"the file was changed on disk by another program"))
                 }
@@ -906,12 +906,16 @@ impl MarkdownWorkspace {
 
     /// 磁盘上的文件被别的程序改过时不写，免得把那边的修改盖掉；标签留在未保存状态，由冲突提示交给用户处理。
     /// 写盘并把标签记成已保存（磁盘快照跟着更新，免得 `disk_sync` 把自己的写入当成外部修改）
-    pub(in crate::workspace) fn agent_save_tab(&mut self, ix: usize, path: &Path) -> std::io::Result<()> {
+    pub(in crate::workspace) fn agent_save_tab(&mut self, ix: usize, path: &Path, cx: &App) -> std::io::Result<()> {
         if tabs::file_disk_stamp(path) != self.tab_disk_stamp(ix) {
             return Err(std::io::Error::other("the file was changed on disk by another program"));
         }
         let doc = self.tab_doc(ix);
-        history::write_detached(path, fileio::encode(&doc.to_markdown(), doc.file_format))?;
+        let mut content = doc.to_markdown();
+        if ix == self.active_tab {
+            content = self.meeting_merged_markdown(&content, cx);
+        }
+        history::write_detached(path, fileio::encode(&content, doc.file_format))?;
         let id = self.tabs[ix].id;
         self.set_tab_disk_stamp(id, tabs::file_disk_stamp(path));
         storage::clear_recovery_for(Some(&path.to_string_lossy()));

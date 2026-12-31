@@ -477,7 +477,7 @@ impl RichBlock {
         self.is_mermaid() || self.is_whiteboard()
     }
 
-    /// 若当前块为 `<video ...>` HTML 块或独立 `<video ...></video>` 段落，返回解析出的视频源地址。
+    /// 若当前块为 `<video ...>` / `<audio ...>` HTML 块或独立的单行标签段落，返回解析出的媒体源地址。
     /// （CommonMark 规范中单行 `<video ...></video>` 会归为段落内联 HTML，多行 `<video>\n<source ...>\n</video>` 归为 HTML 块，两者均完整兼容）
     /// 采用零分配前缀/后缀检查，避免每帧虚拟化遍历对全文档所有段落分配小写副本。
     pub fn video_src(&self) -> Option<String> {
@@ -491,10 +491,13 @@ impl RichBlock {
             Self::Paragraph { content, .. } => {
                 let t = content.src().trim();
                 let bytes = t.as_bytes();
+                let wrapped_in = |open: &[u8; 6], close: &[u8; 8]| {
+                    bytes[..6].eq_ignore_ascii_case(open)
+                        && bytes[bytes.len() - 8..].eq_ignore_ascii_case(close)
+                };
                 if bytes.len() >= 15
                     && bytes[0] == b'<'
-                    && bytes[..6].eq_ignore_ascii_case(b"<video")
-                    && bytes[bytes.len() - 8..].eq_ignore_ascii_case(b"</video>")
+                    && (wrapped_in(b"<video", b"</video>") || wrapped_in(b"<audio", b"</audio>"))
                 {
                     extract_video_src(t)
                 } else {

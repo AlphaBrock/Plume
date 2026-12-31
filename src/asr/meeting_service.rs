@@ -15,12 +15,17 @@ use std::time::{Duration, Instant};
 use futures::channel::mpsc as async_mpsc;
 use tinyasr::Event;
 
-use crate::asr::engine::{DocContext, DualTrackMeeting, LoadedAsrModels, MeetingTrack, join_words};
+use crate::asr::engine::{
+    DocContext, DualTrackMeeting, LoadedAsrModels, MeetingTrack, TrackTranscriptEvent, join_words,
+};
 use crate::asr::models::{AsrLanguage, AsrModelId, resolved_paths_for};
 use crate::asr::wav::StreamingWavWriter;
 
 /// 会议模式停止后模型热保留时长（超时自动卸载归还 ~73 MB 内存）。
 const MEETING_IDLE_UNLOAD: Duration = Duration::from_secs(120);
+/// 音源打不开或中途断开后，隔多久再试一次。
+#[cfg(windows)]
+const SOURCE_RETRY: Duration = Duration::from_secs(3);
 
 /// 会议模式远端音频来源策略。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,6 +49,16 @@ pub enum MeetingEvent {
     LoadingModel(AsrLanguage),
     Started {
         lang: AsrLanguage,
+        local_ok: bool,
+        remote_active: bool,
+        remote_label: String,
+        /// 本段时间戳的起始秒数（续写录音时不早于已有录音的长度）
+        base_secs: u64,
+        /// 正在写入的录音文件（未开启保存或打不开时为 `None`）
+        audio_path: Option<PathBuf>,
+    },
+    /// 会议中途音源断开、恢复或降级到系统输出
+    SourceStatus {
         local_ok: bool,
         remote_active: bool,
         remote_label: String,
@@ -325,95 +340,12 @@ fn run_meeting_session(
 
     #[cfg(windows)]
     {
-        use crate::platform::audio::{
-            AudioCaptureStream, AudioRole, CaptureSource, detect_meeting_processes,
-            supports_process_loopback,
-        };
-
         // 1. 打开本机麦克风（失败时允许仅远端回环继续工作，但若双轨皆失败则报错）
-        let local_stream = AudioCaptureStream::start(CaptureSource::Microphone {
-            device_id: config.mic_device_id.clone(),
-            role: AudioRole::Console,
-        })
-        .ok();
+        let mut local_stream = open_local_source(&config.mic_device_id);
 
         // 2. 按策略打开远端会议回环
-        let (remote_stream, remote_label) = match &config.remote_target {
-            RemoteAudioTarget::MicOnly => (None, String::new()),
-            RemoteAudioTarget::Process { pid, label } => {
-                match AudioCaptureStream::start(CaptureSource::ProcessLoopback {
-                    pid: *pid,
-                    include_tree: true,
-                }) {
-                    Ok(pair) => (Some(pair), label.clone()),
-                    Err(_) => {
-                        // 进程已退出或权限受限时自动回退系统输出回环
-                        match AudioCaptureStream::start(CaptureSource::SystemLoopback {
-                            device_id: None,
-                            role: AudioRole::Console,
-                        }) {
-                            Ok(pair) => (Some(pair), "System Audio".into()),
-                            Err(_) => (None, String::new()),
-                        }
-                    }
-                }
-            }
-            RemoteAudioTarget::SystemConsole => {
-                match AudioCaptureStream::start(CaptureSource::SystemLoopback {
-                    device_id: None,
-                    role: AudioRole::Console,
-                }) {
-                    Ok(pair) => (Some(pair), "System Audio".into()),
-                    Err(_) => (None, String::new()),
-                }
-            }
-            RemoteAudioTarget::SystemCommunications => {
-                match AudioCaptureStream::start(CaptureSource::SystemLoopback {
-                    device_id: None,
-                    role: AudioRole::Communications,
-                }) {
-                    Ok(pair) => (Some(pair), "Communications".into()),
-                    Err(_) => {
-                        match AudioCaptureStream::start(CaptureSource::SystemLoopback {
-                            device_id: None,
-                            role: AudioRole::Console,
-                        }) {
-                            Ok(pair) => (Some(pair), "System Audio".into()),
-                            Err(_) => (None, String::new()),
-                        }
-                    }
-                }
-            }
-            RemoteAudioTarget::Auto => {
-                // 优先尝试原生进程回环（先匹配原生会议软件，再匹配浏览器，最后退回系统默认输出）
-                let mut picked = None;
-                if supports_process_loopback() {
-                    let apps = detect_meeting_processes();
-                    for app in apps {
-                        if let Ok(pair) =
-                            AudioCaptureStream::start(CaptureSource::ProcessLoopback {
-                                pid: app.pid,
-                                include_tree: true,
-                            })
-                        {
-                            picked = Some((pair, app.display_name.to_string()));
-                            break;
-                        }
-                    }
-                }
-                if let Some((pair, label)) = picked {
-                    (Some(pair), label)
-                } else {
-                    match AudioCaptureStream::start(CaptureSource::SystemLoopback {
-                        device_id: None,
-                        role: AudioRole::Console,
-                    }) {
-                        Ok(pair) => (Some(pair), "System Audio".into()),
-                        Err(_) => (None, String::new()),
-                    }
-                }
-            }
-        };
+        let mut remote_target = config.remote_target.clone();
+        let (mut remote_stream, mut remote_label) = open_remote_source(&remote_target);
 
         if local_stream.is_none() && remote_stream.is_none() {
             let _ = reply.unbounded_send(MeetingEvent::Error(MeetingError::NoAudioSource(
@@ -422,20 +354,25 @@ fn run_meeting_session(
             return;
         }
 
-        let mut wav_writer = config
+        let (mut wav_writer, base_secs) = match config
             .save_audio_path
-            .as_ref()
-            .and_then(|p| StreamingWavWriter::create(p.clone()).ok());
+            .clone()
+            .and_then(|p| StreamingWavWriter::open_at(p, config.base_offset_secs).ok())
+        {
+            Some((writer, base)) => (Some(writer), base),
+            None => (None, config.base_offset_secs),
+        };
 
         let _ = reply.unbounded_send(MeetingEvent::Started {
             lang,
             local_ok: local_stream.is_some(),
             remote_active: remote_stream.is_some(),
-            remote_label,
+            remote_label: remote_label.clone(),
+            base_secs,
+            audio_path: wav_writer.as_ref().map(|w| w.path().to_path_buf()),
         });
 
         let session_t0 = Instant::now();
-        let base_secs = config.base_offset_secs;
         let mut paused = false;
         let mut local_muted = config.local_muted;
         let mut remote_muted = config.remote_muted;
@@ -448,15 +385,17 @@ fn run_meeting_session(
         let mut should_unload_after = false;
 
         // 轨级发言起止时间、近期远端文本与本地峰值 RMS（供文本级残余回声/外放英文幻觉兜底过滤）
-        let mut local_utt_start: Option<u64> = None;
+        let mut local_utt = LocalUtterance::default();
         let mut remote_utt_start: Option<u64> = None;
-        let mut local_utt_peak_rms: f32 = 0.0;
         let mut recent_remote_text = String::new();
         let mut last_remote_speech_at: Option<Instant> = None;
 
         // 混音缓冲（仅开启保存录音时使用）：攒满短帧对齐写出
         let mut mix_local_buf: Vec<f32> = Vec::new();
         let mut mix_remote_buf: Vec<f32> = Vec::new();
+        let mut wav_samples = 0u64;
+        let mut local_retry_at = Instant::now() + SOURCE_RETRY;
+        let mut remote_retry_at = Instant::now() + SOURCE_RETRY;
 
         'meeting: loop {
             while let Ok(cmd) = cmd_rx.try_recv() {
@@ -465,24 +404,30 @@ fn run_meeting_session(
                     WorkerCmd::UnloadIfIdle => should_unload_after = true,
                     WorkerCmd::UpdateContext(ctx) => dual.update_context(&ctx),
                     WorkerCmd::SetTrackMuted { local, remote } => {
-                        if local && !local_muted {
-                            local_utt_start = None;
-                            local_utt_peak_rms = 0.0;
-                            let _ = reply.unbounded_send(MeetingEvent::Partial {
-                                track: MeetingTrack::LocalMic,
-                                open: String::new(),
-                                tail: String::new(),
-                                offset_secs: base_secs,
-                            });
-                        }
+                        let extra_pause = pause_started.map_or(Duration::ZERO, |t| t.elapsed());
+                        let sec = base_secs.saturating_add(
+                            session_t0.elapsed().saturating_sub(paused_accum + extra_pause).as_secs(),
+                        );
+                        // 静音后识别会话收不到音频，先补静音让说了一半的话定稿
                         if remote && !remote_muted {
-                            remote_utt_start = None;
-                            let _ = reply.unbounded_send(MeetingEvent::Partial {
-                                track: MeetingTrack::RemoteLoopback,
-                                open: String::new(),
-                                tail: String::new(),
-                                offset_secs: base_secs,
-                            });
+                            settle_remote(
+                                &mut dual,
+                                sec,
+                                &mut remote_utt_start,
+                                &mut recent_remote_text,
+                                reply,
+                            );
+                        }
+                        if local && !local_muted {
+                            settle_local(
+                                &mut dual,
+                                sec,
+                                lang,
+                                &recent_remote_text,
+                                recently(last_remote_speech_at),
+                                &mut local_utt,
+                                reply,
+                            );
                         }
                         local_muted = local;
                         remote_muted = remote;
@@ -499,26 +444,21 @@ fn run_meeting_session(
                                 let sec = base_secs.saturating_add(
                                     session_t0.elapsed().saturating_sub(paused_accum).as_secs(),
                                 );
-                                for tev in dual.push_remote(&gap, 0.0) {
-                                    emit_meeting_event(
-                                        tev.track,
-                                        tev.event,
-                                        sec,
-                                        &mut remote_utt_start,
-                                        &mut recent_remote_text,
-                                        reply,
-                                    );
-                                }
-                                for tev in dual.push_local(gap, 0.0) {
-                                    emit_meeting_event(
-                                        tev.track,
-                                        tev.event,
-                                        sec,
-                                        &mut local_utt_start,
-                                        &mut String::new(),
-                                        reply,
-                                    );
-                                }
+                                emit_remote_events(
+                                    dual.push_remote(&gap),
+                                    sec,
+                                    &mut remote_utt_start,
+                                    &mut recent_remote_text,
+                                    reply,
+                                );
+                                let tevs = dual.push_local(gap, 0.0);
+                                let echo = EchoContext {
+                                    recent_remote: &recent_remote_text,
+                                    remote_just_active: recently(last_remote_speech_at),
+                                    leak: dual.suspect_speaker_leak(),
+                                    suppressed: false,
+                                };
+                                emit_local_events(tevs, sec, lang, &echo, &mut local_utt, reply);
                             }
                             let _ = reply.unbounded_send(MeetingEvent::Paused(p));
                         }
@@ -540,12 +480,34 @@ fn run_meeting_session(
             };
 
             let mut got_any = false;
+            // 取完队列前的时刻：在此之前采到的声音都会在这一轮读到
+            let active_samples = {
+                let extra_pause = pause_started.map_or(Duration::ZERO, |t| t.elapsed());
+                let active = session_t0.elapsed().saturating_sub(paused_accum + extra_pause);
+                active.as_millis() as u64 * 16
+            };
+            let (mut local_lost, mut remote_lost) = (false, false);
 
             // 先读远端回环（让 EchoGate 包络先看到远端能量）
             if let Some((_, ref rx)) = remote_stream {
-                while let Ok(chunk) = rx.try_recv() {
+                loop {
+                    let chunk = match rx.try_recv() {
+                        Ok(chunk) => chunk,
+                        Err(err) => {
+                            remote_lost = err == std_mpsc::TryRecvError::Disconnected;
+                            break;
+                        }
+                    };
                     got_any = true;
-                    if paused || remote_muted {
+                    if paused {
+                        continue;
+                    }
+                    if remote_muted {
+                        // 静音的轨道也按时长写静音，录音位置才和时间戳对得上
+                        if wav_writer.is_some() {
+                            mix_remote_buf
+                                .resize(mix_remote_buf.len() + chunk.samples_16k.len(), 0.0);
+                        }
                         continue;
                     }
                     peak_remote = peak_remote.max(chunk.rms);
@@ -556,24 +518,35 @@ fn run_meeting_session(
                         mix_remote_buf.extend_from_slice(&chunk.samples_16k);
                     }
                     let sec = cur_secs();
-                    for tev in dual.push_remote(&chunk.samples_16k, chunk.rms) {
-                        emit_meeting_event(
-                            tev.track,
-                            tev.event,
-                            sec,
-                            &mut remote_utt_start,
-                            &mut recent_remote_text,
-                            reply,
-                        );
-                    }
+                    emit_remote_events(
+                        dual.push_remote(&chunk.samples_16k),
+                        sec,
+                        &mut remote_utt_start,
+                        &mut recent_remote_text,
+                        reply,
+                    );
                 }
             }
 
             // 再读本地麦克风
             if let Some((_, ref rx)) = local_stream {
-                while let Ok(chunk) = rx.try_recv() {
+                loop {
+                    let chunk = match rx.try_recv() {
+                        Ok(chunk) => chunk,
+                        Err(err) => {
+                            local_lost = err == std_mpsc::TryRecvError::Disconnected;
+                            break;
+                        }
+                    };
                     got_any = true;
-                    if paused || local_muted {
+                    if paused {
+                        continue;
+                    }
+                    if local_muted {
+                        if wav_writer.is_some() {
+                            mix_local_buf
+                                .resize(mix_local_buf.len() + chunk.samples_16k.len(), 0.0);
+                        }
                         continue;
                     }
                     let sec = cur_secs();
@@ -581,7 +554,7 @@ fn run_meeting_session(
                         dual.push_local_checked(chunk.samples_16k.clone(), chunk.rms);
                     if !suppressed {
                         peak_local = peak_local.max(chunk.rms);
-                        local_utt_peak_rms = local_utt_peak_rms.max(chunk.rms);
+                        local_utt.peak_rms = local_utt.peak_rms.max(chunk.rms);
                     }
                     if wav_writer.is_some() {
                         if suppressed {
@@ -591,55 +564,95 @@ fn run_meeting_session(
                             mix_local_buf.extend_from_slice(&chunk.samples_16k);
                         }
                     }
-                    let remote_just_active = last_remote_speech_at
-                        .is_some_and(|t| t.elapsed() < Duration::from_millis(3_500));
-                    let leak = dual.suspect_speaker_leak();
-                    for tev in tevs {
-                        match &tev.event {
-                            Event::Partial { .. } if suppressed || dual.is_local_suppressed() => {
-                                // 外放回声抑制期间不向 UI 刷本地未定稿卡片，彻底消除两边同时乱闪
-                                continue;
-                            }
-                            Event::Commit(ws) => {
-                                let text = join_words(ws);
-                                let peak = local_utt_peak_rms;
-                                local_utt_peak_rms = 0.0;
-                                if should_drop_local_echo_commit(
-                                    &text,
-                                    lang,
-                                    &recent_remote_text,
-                                    remote_just_active,
-                                    leak,
-                                    peak,
-                                ) {
-                                    local_utt_start = None;
-                                    continue;
-                                }
-                            }
-                            _ => {}
-                        }
-                        emit_meeting_event(
-                            tev.track,
-                            tev.event,
-                            sec,
-                            &mut local_utt_start,
-                            &mut String::new(),
-                            reply,
-                        );
-                    }
+                    let echo = EchoContext {
+                        recent_remote: &recent_remote_text,
+                        remote_just_active: recently(last_remote_speech_at),
+                        leak: dual.suspect_speaker_leak(),
+                        suppressed: suppressed || dual.is_local_suppressed(),
+                    };
+                    emit_local_events(tevs, sec, lang, &echo, &mut local_utt, reply);
                 }
+            }
+
+            // 音源断开：远端进程退出后改听系统输出，其余情况隔几秒重试，并把状态告诉界面
+            let mut source_changed = local_lost || remote_lost;
+            if local_lost {
+                // 断开后同样收不到静音，先让说了一半的话定稿，否则会一直停在「正在说」
+                settle_local(
+                    &mut dual,
+                    cur_secs(),
+                    lang,
+                    &recent_remote_text,
+                    recently(last_remote_speech_at),
+                    &mut local_utt,
+                    reply,
+                );
+                local_stream = None;
+                local_retry_at = Instant::now();
+            }
+            if remote_lost {
+                settle_remote(
+                    &mut dual,
+                    cur_secs(),
+                    &mut remote_utt_start,
+                    &mut recent_remote_text,
+                    reply,
+                );
+                remote_stream = None;
+                remote_retry_at = Instant::now();
+                if matches!(
+                    remote_target,
+                    RemoteAudioTarget::Auto | RemoteAudioTarget::Process { .. }
+                ) {
+                    remote_target = RemoteAudioTarget::SystemConsole;
+                }
+            }
+            if local_stream.is_none() && Instant::now() >= local_retry_at {
+                local_stream = open_local_source(&config.mic_device_id);
+                local_retry_at = Instant::now() + SOURCE_RETRY;
+                source_changed |= local_stream.is_some();
+            }
+            if remote_stream.is_none()
+                && remote_target != RemoteAudioTarget::MicOnly
+                && Instant::now() >= remote_retry_at
+            {
+                (remote_stream, remote_label) = open_remote_source(&remote_target);
+                remote_retry_at = Instant::now() + SOURCE_RETRY;
+                source_changed |= remote_stream.is_some();
+            }
+            if source_changed {
+                let _ = reply.unbounded_send(MeetingEvent::SourceStatus {
+                    local_ok: local_stream.is_some(),
+                    remote_active: remote_stream.is_some(),
+                    remote_label: remote_label.clone(),
+                });
             }
 
             // 若开启了可选录音保存，流式混音落盘（不占内存）
             if let Some(writer) = wav_writer.as_mut() {
-                flush_mixed_wav(
+                wav_samples += flush_mixed_wav(
                     writer,
                     &mut mix_local_buf,
                     &mut mix_remote_buf,
-                    local_stream.is_some() && !local_muted,
-                    remote_stream.is_some() && !remote_muted,
+                    local_stream.is_some(),
+                    remote_stream.is_some(),
                     false,
-                );
+                ) as u64;
+                // 音源中断期间没有数据：补上缺的时长，后面的时间戳才不会错位
+                let have = wav_samples + mix_local_buf.len().max(mix_remote_buf.len()) as u64;
+                if active_samples > have + 16_000 {
+                    let missing = (active_samples - have) as usize;
+                    wav_samples += flush_mixed_wav(
+                        writer,
+                        &mut mix_local_buf,
+                        &mut mix_remote_buf,
+                        false,
+                        false,
+                        true,
+                    ) as u64;
+                    let _ = writer.write_f32(&vec![0.0; missing]);
+                    wav_samples += missing as u64;
+                }
             }
 
             if !leak_sent && dual.suspect_speaker_leak() {
@@ -678,44 +691,24 @@ fn run_meeting_session(
                 .saturating_sub(paused_accum + extra_pause);
             base_secs.saturating_add(active.as_secs())
         };
-        let remote_just_active =
-            last_remote_speech_at.is_some_and(|t| t.elapsed() < Duration::from_millis(3_500));
-        let leak = dual.suspect_speaker_leak();
-        for tev in dual.finish() {
-            match tev.track {
-                MeetingTrack::RemoteLoopback => emit_meeting_event(
-                    tev.track,
-                    tev.event,
-                    final_secs,
-                    &mut remote_utt_start,
-                    &mut recent_remote_text,
-                    reply,
-                ),
-                MeetingTrack::LocalMic => {
-                    if let Event::Commit(ref ws) = tev.event {
-                        let text = join_words(ws);
-                        if should_drop_local_echo_commit(
-                            &text,
-                            lang,
-                            &recent_remote_text,
-                            remote_just_active,
-                            leak,
-                            local_utt_peak_rms,
-                        ) {
-                            continue;
-                        }
-                    }
-                    emit_meeting_event(
-                        tev.track,
-                        tev.event,
-                        final_secs,
-                        &mut local_utt_start,
-                        &mut String::new(),
-                        reply,
-                    );
-                }
-            }
-        }
+        let (local_tail, remote_tail): (Vec<_>, Vec<_>) = dual
+            .finish()
+            .into_iter()
+            .partition(|t| t.track == MeetingTrack::LocalMic);
+        let echo = EchoContext {
+            recent_remote: &recent_remote_text,
+            remote_just_active: recently(last_remote_speech_at),
+            leak: dual.suspect_speaker_leak(),
+            suppressed: false,
+        };
+        emit_local_events(local_tail, final_secs, lang, &echo, &mut local_utt, reply);
+        emit_remote_events(
+            remote_tail,
+            final_secs,
+            &mut remote_utt_start,
+            &mut recent_remote_text,
+            reply,
+        );
 
         let saved_audio = if let Some(mut writer) = wav_writer.take() {
             flush_mixed_wav(
@@ -742,7 +735,187 @@ fn run_meeting_session(
     }
 }
 
-/// 将双轨 16 kHz PCM 对齐混音写出到 WAV（或单轨直写），避免无限积压。
+#[cfg(windows)]
+type CaptureSourceStream = (
+    crate::platform::audio::AudioCaptureStream,
+    std_mpsc::Receiver<crate::platform::audio::AudioChunk>,
+);
+
+#[cfg(windows)]
+fn open_local_source(device_id: &Option<String>) -> Option<CaptureSourceStream> {
+    use crate::platform::audio::{AudioCaptureStream, AudioRole, CaptureSource};
+    AudioCaptureStream::start(CaptureSource::Microphone {
+        device_id: device_id.clone(),
+        role: AudioRole::Console,
+    })
+    .ok()
+}
+
+/// 按策略打开远端回环，返回采集流与界面显示的来源名称。
+#[cfg(windows)]
+fn open_remote_source(target: &RemoteAudioTarget) -> (Option<CaptureSourceStream>, String) {
+    use crate::platform::audio::{
+        AudioCaptureStream, AudioRole, CaptureSource, detect_meeting_processes,
+        supports_process_loopback,
+    };
+    let process = |pid: u32| {
+        AudioCaptureStream::start(CaptureSource::ProcessLoopback { pid, include_tree: true }).ok()
+    };
+    let system = |role: AudioRole| {
+        AudioCaptureStream::start(CaptureSource::SystemLoopback { device_id: None, role }).ok()
+    };
+    let picked = match target {
+        RemoteAudioTarget::MicOnly => return (None, String::new()),
+        RemoteAudioTarget::Process { pid, label } => process(*pid).map(|s| (s, label.clone())),
+        RemoteAudioTarget::SystemConsole => None,
+        RemoteAudioTarget::SystemCommunications => {
+            system(AudioRole::Communications).map(|s| (s, "Communications".into()))
+        }
+        // 只锁定正在出声的进程（原生会议软件在前），都没出声时听系统输出，不会漏掉稍后才入会的软件
+        RemoteAudioTarget::Auto if supports_process_loopback() => detect_meeting_processes()
+            .into_iter()
+            .filter(|app| app.audible)
+            .find_map(|app| process(app.pid).map(|s| (s, app.display_name.to_string()))),
+        RemoteAudioTarget::Auto => None,
+    };
+    match picked.or_else(|| system(AudioRole::Console).map(|s| (s, "System Audio".into()))) {
+        Some((stream, label)) => (Some(stream), label),
+        None => (None, String::new()),
+    }
+}
+
+/// 远端是否在最近 3.5 秒内出过声。
+fn recently(at: Option<Instant>) -> bool {
+    at.is_some_and(|t| t.elapsed() < Duration::from_millis(3_500))
+}
+
+/// 本地轨即将没有声音（静音或断开）：让说了一半的话定稿，并清掉界面上的未定稿文字。
+#[cfg(windows)]
+fn settle_local(
+    dual: &mut DualTrackMeeting,
+    sec: u64,
+    lang: AsrLanguage,
+    recent_remote: &str,
+    remote_just_active: bool,
+    utt: &mut LocalUtterance,
+    reply: &async_mpsc::UnboundedSender<MeetingEvent>,
+) {
+    settle_track(utt.start.is_some(), |gap| {
+        let tevs = dual.push_local(gap.to_vec(), 0.0);
+        let echo = EchoContext {
+            recent_remote,
+            remote_just_active,
+            leak: dual.suspect_speaker_leak(),
+            suppressed: dual.is_local_suppressed(),
+        };
+        emit_local_events(tevs, sec, lang, &echo, utt, reply)
+    });
+    clear_partial(MeetingTrack::LocalMic, sec, reply);
+}
+
+/// 远端轨即将没有声音（静音或断开）：同 [`settle_local`]。
+#[cfg(windows)]
+fn settle_remote(
+    dual: &mut DualTrackMeeting,
+    sec: u64,
+    utt_start: &mut Option<u64>,
+    recent_remote: &mut String,
+    reply: &async_mpsc::UnboundedSender<MeetingEvent>,
+) {
+    settle_track(utt_start.is_some(), |gap| {
+        emit_remote_events(dual.push_remote(gap), sec, utt_start, recent_remote, reply)
+    });
+    clear_partial(MeetingTrack::RemoteLoopback, sec, reply);
+}
+
+#[cfg(windows)]
+fn clear_partial(track: MeetingTrack, sec: u64, reply: &async_mpsc::UnboundedSender<MeetingEvent>) {
+    let _ = reply.unbounded_send(MeetingEvent::Partial {
+        track,
+        open: String::new(),
+        tail: String::new(),
+        offset_secs: sec,
+    });
+}
+
+/// 静音某一轨之前补静音，直到说了一半的话定稿；识别会话最迟在 3 秒静音后断句。
+fn settle_track(speaking: bool, mut push: impl FnMut(&[f32]) -> bool) {
+    let gap = [0.0f32; 1_600];
+    for _ in 0..if speaking { 32 } else { 5 } {
+        if push(&gap) {
+            break;
+        }
+    }
+}
+
+/// 本地轨正在说的一句：起始时间与最大音量。
+#[derive(Default)]
+struct LocalUtterance {
+    start: Option<u64>,
+    peak_rms: f32,
+}
+
+/// 判断本地发言是不是外放回声所需的远端情况。
+struct EchoContext<'a> {
+    recent_remote: &'a str,
+    remote_just_active: bool,
+    leak: bool,
+    /// 回声抑制期间不向界面刷未定稿文字，避免两边同时闪动
+    suppressed: bool,
+}
+
+/// 推送本地轨事件并过滤外放回声，返回其中是否有定稿。
+fn emit_local_events(
+    tevs: Vec<TrackTranscriptEvent>,
+    sec: u64,
+    lang: AsrLanguage,
+    echo: &EchoContext<'_>,
+    utt: &mut LocalUtterance,
+    reply: &async_mpsc::UnboundedSender<MeetingEvent>,
+) -> bool {
+    let mut committed = false;
+    for tev in tevs {
+        match &tev.event {
+            Event::Partial { .. } if echo.suppressed => continue,
+            Event::Commit(words) => {
+                committed = true;
+                let peak = std::mem::take(&mut utt.peak_rms);
+                if should_drop_local_echo_commit(
+                    &join_words(words),
+                    lang,
+                    echo.recent_remote,
+                    echo.remote_just_active,
+                    echo.leak,
+                    peak,
+                ) {
+                    utt.start = None;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        emit_meeting_event(tev.track, tev.event, sec, &mut utt.start, &mut String::new(), reply);
+    }
+    committed
+}
+
+/// 推送远端轨事件，返回其中是否有定稿。
+fn emit_remote_events(
+    tevs: Vec<TrackTranscriptEvent>,
+    sec: u64,
+    utt_start: &mut Option<u64>,
+    recent_remote: &mut String,
+    reply: &async_mpsc::UnboundedSender<MeetingEvent>,
+) -> bool {
+    let mut committed = false;
+    for tev in tevs {
+        committed |= matches!(tev.event, Event::Commit(_));
+        emit_meeting_event(tev.track, tev.event, sec, utt_start, recent_remote, reply);
+    }
+    committed
+}
+
+/// 将双轨 16 kHz PCM 对齐混音写出到 WAV（或单轨直写），避免无限积压；返回写出的采样数。
 fn flush_mixed_wav(
     writer: &mut StreamingWavWriter,
     local: &mut Vec<f32>,
@@ -750,7 +923,7 @@ fn flush_mixed_wav(
     has_local: bool,
     has_remote: bool,
     drain_all: bool,
-) {
+) -> usize {
     let n = if drain_all {
         local.len().max(remote.len())
     } else if has_local && has_remote {
@@ -767,7 +940,7 @@ fn flush_mixed_wav(
         local.len().max(remote.len())
     };
     if n == 0 {
-        return;
+        return 0;
     }
     let mut mixed = Vec::with_capacity(n);
     for i in 0..n {
@@ -780,6 +953,7 @@ fn flush_mixed_wav(
     local.drain(..dl);
     remote.drain(..dr);
     let _ = writer.write_f32(&mixed);
+    n
 }
 
 /// 文本级残余外放串音与低信噪比英文幻觉兜底过滤（纯函数，可直接单测）。
@@ -798,8 +972,13 @@ fn should_drop_local_echo_commit(
     if !remote_recently_active {
         return false;
     }
-    // 1. 若本地文本与近期远端文本二元组高度重合，直接判定为漏网回声去重
-    if !recent_remote.is_empty() && bigram_containment(trimmed, recent_remote) >= 0.42 {
+    // 1. 确认外放串音、音量又没有近场说话那么大时，与近期远端文本高度重合的判定为漏网回声；
+    //    戴耳机复述对方的话、或凑近大声重复都要保留
+    if leak_suspected
+        && local_peak_rms < 0.055
+        && !recent_remote.is_empty()
+        && bigram_containment(trimmed, recent_remote) >= 0.42
+    {
         return true;
     }
     // 2. 确认存在外放串音且本地峰值能量未达近场双讲水平时，过滤中文模型在混响噪声上产生的纯英文胡言乱语
@@ -947,5 +1126,33 @@ mod tests {
             true,
             0.08
         ));
+        // 戴耳机（没有串音）时复述对方的话、外放时大声重复，都是用户自己说的
+        for (leak, peak) in [(false, 0.03), (true, 0.09)] {
+            assert!(!should_drop_local_echo_commit(
+                "平台开分直接给我看沉默了",
+                AsrLanguage::ZhHans,
+                remote,
+                true,
+                leak,
+                peak
+            ));
+        }
+    }
+
+    #[test]
+    fn muting_pads_silence_until_the_open_sentence_commits() {
+        let mut pushed = 0;
+        settle_track(true, |gap| {
+            pushed += gap.len();
+            pushed >= 8_000
+        });
+        assert_eq!(pushed, 8_000);
+        // 一直不定稿也要超过识别会话 3 秒的断句上限后停下
+        pushed = 0;
+        settle_track(true, |gap| {
+            pushed += gap.len();
+            false
+        });
+        assert!(pushed > 3 * 16_000 && pushed < 4 * 16_000);
     }
 }

@@ -246,7 +246,7 @@ impl MarkdownWorkspace {
         let mut tabs = Vec::with_capacity(self.tabs.len());
         for (ix, tab) in self.tabs.iter().enumerate() {
             if ix == self.active_tab {
-                let content = self.current_markdown(cx);
+                let content = self.current_markdown_for_save(cx);
                 let cursor_block = self.current_block_index();
                 let cursor_offset = self.cursor_head.index;
                 tabs.push(HandoffTabSnapshot {

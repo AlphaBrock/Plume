@@ -617,6 +617,8 @@ impl MarkdownWorkspace {
             }
             return;
         }
+        self.end_meeting_if_active(window, cx);
+        self.finish_dictation_in_place(window, cx);
         self.memory.note_left_home();
         self.memory.cancel_scroll();
         self.editor_view_anim_epoch = self.editor_view_anim_epoch.wrapping_add(1);
@@ -647,6 +649,8 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.end_meeting_if_active(window, cx);
+        self.finish_dictation_in_place(window, cx);
         doc.set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
         self.memory.note_left_home();
         self.memory.cancel_scroll();

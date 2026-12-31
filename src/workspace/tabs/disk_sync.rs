@@ -213,7 +213,7 @@ impl MarkdownWorkspace {
                     }
                     self.set_tab_disk_stamp(tab_id, stamp);
                     let current_md = if ix == self.active_tab {
-                        self.current_markdown(cx)
+                        self.current_markdown_for_save(cx)
                     } else {
                         self.tab_doc(ix).to_markdown()
                     };

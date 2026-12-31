@@ -65,83 +65,165 @@ pub fn render_transcript_section(heading: &str, entries: &[TranscriptEntry]) -> 
     out
 }
 
+/// 回读会议文档得到的内容。
+pub struct ParsedMeeting {
+    pub entries: Vec<TranscriptEntry>,
+    pub audio_src: Option<String>,
+    /// 本机说话人改过名时的默认名字（来自 frontmatter `local_speakers` 的第一项）
+    pub local_label: Option<String>,
+}
+
 /// 从已有会议 Markdown 文档回读逐字稿条目与可选 `<audio>` 路径（便于再次打开旧会议继续整理或续录）。
-pub fn parse_meeting_document(
-    md: &str,
-    local_default_speaker: &str,
-) -> (Vec<TranscriptEntry>, Option<String>) {
-    let audio_src = extract_audio_src_from_doc(md);
-    let Some(start) = md.find(TRANSCRIPT_START) else {
-        return (Vec::new(), audio_src);
-    };
-    let after_start = &md[start + TRANSCRIPT_START.len()..];
-    let body = match after_start.find(TRANSCRIPT_END) {
-        Some(end) => &after_start[..end],
-        None => after_start,
-    };
-
-    let mut entries = Vec::new();
-    let mut next_id = 1u64;
-    for raw_line in body.lines() {
-        let trimmed = raw_line.trim();
-        let Some(rest) = trimmed.strip_prefix('>') else {
-            continue;
-        };
-        let mut line = rest.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let starred = if let Some(after_star) = line.strip_prefix("⭐") {
-            line = after_star.trim();
-            true
-        } else {
-            false
-        };
-        // 期望格式：**[MM:SS] 说话人**：正文  （兼容中英文冒号）
-        let Some(after_bold) = line.strip_prefix("**[") else {
-            continue;
-        };
-        let Some(close_bracket) = after_bold.find(']') else {
-            continue;
-        };
-        let ts_str = &after_bold[..close_bracket];
-        let Some(start_secs) = parse_timestamp(ts_str) else {
-            continue;
-        };
-        let after_ts = after_bold[close_bracket + 1..].trim_start();
-        let Some(bold_end) = after_ts.find("**") else {
-            continue;
-        };
-        let speaker = after_ts[..bold_end].trim().to_string();
-        let mut text = after_ts[bold_end + 2..].trim_start();
-        if let Some(t) = text.strip_prefix('：').or_else(|| text.strip_prefix(':')) {
-            text = t.trim_start();
-        }
-        if speaker.is_empty() && text.is_empty() {
-            continue;
-        }
-        let track = if speaker == local_default_speaker || speaker == "我" || speaker == "Me" {
-            MeetingTrack::LocalMic
-        } else {
-            MeetingTrack::RemoteLoopback
-        };
-        let text_str = text.to_string();
-        entries.push(TranscriptEntry {
-            id: next_id,
-            track,
-            speaker,
-            speaker_locked: true,
-            start_secs,
-            reveal: StreamReveal::settled(text_str.clone()),
-            text: text_str,
-            starred,
-            edited: false,
-            animate_enter: false,
-        });
-        next_id += 1;
+pub fn parse_meeting_document(md: &str, local_default_speaker: &str) -> ParsedMeeting {
+    let normalized = md.replace("\r\n", "\n");
+    let local_speakers = split_frontmatter(&normalized)
+        .1
+        .map(|yaml| read_local_speakers(&yaml))
+        .unwrap_or_default();
+    let raw = transcript_bounds(md)
+        .map(|b| scan_transcript_body(&md[b.body]).0)
+        .unwrap_or_default();
+    let entries = (1u64..)
+        .zip(raw)
+        .map(|(id, e)| {
+            let is_local = if local_speakers.is_empty() {
+                e.speaker == local_default_speaker || e.speaker == "我" || e.speaker == "Me"
+            } else {
+                local_speakers.contains(&clean_speaker(&e.speaker))
+            };
+            TranscriptEntry {
+                id,
+                track: if is_local { MeetingTrack::LocalMic } else { MeetingTrack::RemoteLoopback },
+                speaker: e.speaker,
+                speaker_locked: true,
+                start_secs: e.start_secs,
+                reveal: StreamReveal::settled(e.text.clone()),
+                text: e.text,
+                starred: e.starred,
+                edited: false,
+                animate_enter: false,
+            }
+        })
+        .collect();
+    ParsedMeeting {
+        entries,
+        audio_src: extract_audio_src_from_doc(md),
+        local_label: local_speakers.into_iter().next(),
     }
+}
 
-    (entries, audio_src)
+struct TranscriptBounds {
+    start: usize,
+    body: std::ops::Range<usize>,
+    end: usize,
+}
+
+/// 逐字稿分区的位置；缺少结束标记时一直算到文末，由 `scan_transcript_body` 分出不属于逐字稿的内容。
+fn transcript_bounds(md: &str) -> Option<TranscriptBounds> {
+    let start = md.find(TRANSCRIPT_START)?;
+    let body_start = start + TRANSCRIPT_START.len();
+    Some(match md[body_start..].find(TRANSCRIPT_END) {
+        Some(rel) => TranscriptBounds {
+            start,
+            body: body_start..body_start + rel,
+            end: body_start + rel + TRANSCRIPT_END.len(),
+        },
+        None => TranscriptBounds { start, body: body_start..md.len(), end: md.len() },
+    })
+}
+
+struct RawEntry {
+    speaker: String,
+    start_secs: u64,
+    text: String,
+    starred: bool,
+}
+
+/// 解析一条发言的首行：`**[MM:SS] 说话人**：正文`（已去掉引用符号，兼容中英文冒号）。
+fn parse_entry_head(mut line: &str) -> Option<RawEntry> {
+    let starred = if let Some(after_star) = line.strip_prefix("⭐") {
+        line = after_star.trim();
+        true
+    } else {
+        false
+    };
+    let after_bold = line.strip_prefix("**[")?;
+    let (ts, after_ts) = after_bold.split_once(']')?;
+    let start_secs = parse_timestamp(ts)?;
+    let (speaker, text) = after_ts.split_once("**")?;
+    let text = text.trim_start();
+    let text = text.strip_prefix(['：', ':']).unwrap_or(text).trim_start();
+    Some(RawEntry {
+        speaker: speaker.trim().to_string(),
+        start_secs,
+        text: text.to_string(),
+        starred,
+    })
+}
+
+/// 把续行接到发言末尾（去掉硬换行留下的反斜杠，两侧都是英文时补空格）。
+fn append_continuation(text: &mut String, line: &str) {
+    let kept = text.trim_end().trim_end_matches('\\').len();
+    text.truncate(kept);
+    if text.ends_with(|c: char| c.is_ascii() && !c.is_whitespace())
+        && line.starts_with(|c: char| c.is_ascii())
+    {
+        text.push(' ');
+    }
+    text.push_str(line);
+}
+
+/// 扫描逐字稿分区，返回发言与不属于发言的其他内容。回读和剥离共用这一份规则，
+/// 保证从文档里剥掉的每一行要么进了发言，要么留在正文。
+fn scan_transcript_body(body: &str) -> (Vec<RawEntry>, String) {
+    let mut entries: Vec<RawEntry> = Vec::new();
+    let mut others: Vec<&str> = Vec::new();
+    let mut heading_seen = false;
+    // 上一段内容是否属于发言；`adjacent` 表示中间没有空行
+    let (mut in_entry, mut adjacent) = (false, false);
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            adjacent = false;
+            if !in_entry {
+                others.push("");
+            }
+            continue;
+        }
+        if let Some(quoted) = line.strip_prefix('>').map(str::trim) {
+            if let Some(entry) = parse_entry_head(quoted) {
+                entries.push(entry);
+                (in_entry, adjacent) = (true, true);
+                continue;
+            }
+            if in_entry && let Some(last) = entries.last_mut() {
+                if !quoted.is_empty() {
+                    append_continuation(&mut last.text, quoted);
+                }
+                adjacent = true;
+                continue;
+            }
+        } else if !heading_seen && entries.is_empty() && line.starts_with("## ") {
+            // 落盘时自动写入的分区标题，每次重新生成
+            heading_seen = true;
+            continue;
+        } else if in_entry
+            && adjacent
+            && !line.starts_with(['#', '-', '*', '+', '`', '~', '<', '|', '$'])
+            && !line.starts_with(|c: char| c.is_ascii_digit())
+            && let Some(last) = entries.last_mut()
+        {
+            // 引用块后紧跟的普通文字在 Markdown 里仍属于该引用
+            append_continuation(&mut last.text, line);
+            continue;
+        }
+        if in_entry && others.last().is_some_and(|l| !l.is_empty()) {
+            others.push("");
+        }
+        (in_entry, adjacent) = (false, false);
+        others.push(raw.trim_end());
+    }
+    (entries, others.join("\n").trim_matches('\n').to_string())
 }
 
 fn extract_audio_src_from_doc(md: &str) -> Option<String> {
@@ -156,28 +238,34 @@ fn extract_audio_src_from_doc(md: &str) -> Option<String> {
     None
 }
 
-/// 剥离文档中原有的 `<!-- plume:transcript:start --> ... <!-- plume:transcript:end -->` 区间，保留纯手写纪要正文。
+/// 剥离文档中原有的 `<!-- plume:transcript:start --> ... <!-- plume:transcript:end -->` 区间，保留手写纪要正文；
+/// 分区里不属于发言的内容（用户补写的备注等）留在原位置。
 pub fn strip_transcript_section(md: &str) -> String {
-    let Some(start) = md.find(TRANSCRIPT_START) else {
+    let Some(bounds) = transcript_bounds(md) else {
         return md.to_string();
     };
-    let after = &md[start + TRANSCRIPT_START.len()..];
-    let end_abs = match after.find(TRANSCRIPT_END) {
-        Some(rel) => start + TRANSCRIPT_START.len() + rel + TRANSCRIPT_END.len(),
-        None => md.len(),
-    };
-    let before = md[..start].trim_end();
-    let tail = md[end_abs..].trim_start_matches(['\r', '\n']);
-    if tail.is_empty() {
-        format!("{before}\n")
-    } else if before.is_empty() {
-        tail.to_string()
-    } else {
-        format!("{before}\n\n{tail}")
+    let (_, others) = scan_transcript_body(&md[bounds.body]);
+    let before = md[..bounds.start].trim_end();
+    let tail = md[bounds.end..].trim_start_matches(['\r', '\n']);
+    let mut out = String::new();
+    for part in [before, others.as_str(), tail] {
+        if part.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(part);
     }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 /// 将右侧逐字稿、会议元信息与可选录音卡片幂等地合并回整篇 Markdown 文档，不破坏左侧手写纪要。
+/// `local_speakers` 是本机说话人用过的名字（默认名在前），改过名时才非空，回读时靠它区分音轨。
+#[allow(clippy::too_many_arguments)]
 pub fn merge_meeting_into_markdown(
     current_md: &str,
     transcript_heading: &str,
@@ -186,13 +274,20 @@ pub fn merge_meeting_into_markdown(
     duration_secs: u64,
     date_str: &str,
     speakers: &[String],
+    local_speakers: &[String],
 ) -> String {
     let normalized = current_md.replace("\r\n", "\n");
     let (mut doc_without_transcript, existing_yaml) = split_frontmatter(&normalized);
     doc_without_transcript = strip_transcript_section(&doc_without_transcript);
 
     // 1. 更新或构建轻量 YAML frontmatter（保留用户自己写的额外字段）
-    let yaml = upsert_meeting_frontmatter(existing_yaml.as_deref(), date_str, duration_secs, speakers);
+    let yaml = upsert_meeting_frontmatter(
+        existing_yaml.as_deref(),
+        date_str,
+        duration_secs,
+        speakers,
+        local_speakers,
+    );
 
     // 2. 若用户启用了「同时保存录音」且尚无对应 `<audio>` 卡片，插入到首个一级标题之后（或正文最前）
     if let Some(src) = audio_src.filter(|s| !s.trim().is_empty()) {
@@ -234,42 +329,81 @@ fn split_frontmatter(md: &str) -> (String, Option<String>) {
     (trimmed.to_string(), None)
 }
 
+/// 写进 frontmatter 列表的说话人名字：去掉会破坏列表的字符。
+fn clean_speaker(name: &str) -> String {
+    name.replace([',', '[', ']'], " ").trim().to_string()
+}
+
+fn speaker_list(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|s| clean_speaker(s))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn read_local_speakers(yaml: &str) -> Vec<String> {
+    yaml.lines()
+        .find_map(|l| l.strip_prefix("local_speakers:"))
+        .map(|v| {
+            v.trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split(',')
+                .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 删除顶层键 `key` 及其下属的缩进行、列表项，返回原来的行号。
+fn remove_yaml_key(lines: &mut Vec<String>, key: &str) -> Option<usize> {
+    let prefix = format!("{key}:");
+    let at = lines.iter().position(|l| l.starts_with(&prefix))?;
+    let nested = lines[at + 1..]
+        .iter()
+        .take_while(|l| l.starts_with([' ', '\t', ']']) || *l == "-" || l.starts_with("- "))
+        .count();
+    lines.drain(at..=at + nested);
+    Some(at)
+}
+
+fn set_yaml_key(lines: &mut Vec<String>, key: &str, val: &str) {
+    let at = remove_yaml_key(lines, key).unwrap_or(lines.len());
+    lines.insert(at, format!("{key}: {val}"));
+}
+
 fn upsert_meeting_frontmatter(
     existing: Option<&str>,
     date_str: &str,
     duration_secs: u64,
     speakers: &[String],
+    local_speakers: &[String],
 ) -> String {
     let dur = format_timestamp(duration_secs);
-    let spk_list = speakers
-        .iter()
-        .map(|s| s.replace([',', '[', ']'], " ").trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let spk_list = speaker_list(speakers);
+    let local_list = speaker_list(local_speakers);
 
     let mut lines: Vec<String> = existing
         .map(|y| y.lines().map(str::to_string).collect())
         .unwrap_or_default();
 
-    fn set_key(lines: &mut Vec<String>, key: &str, val: String) {
-        let prefix = format!("{key}:");
-        if let Some(slot) = lines.iter_mut().find(|l| l.trim_start().starts_with(&prefix)) {
-            *slot = format!("{key}: {val}");
-        } else {
-            lines.push(format!("{key}: {val}"));
-        }
-    }
-
-    set_key(&mut lines, "type", "meeting".into());
-    if !date_str.is_empty() && !lines.iter().any(|l| l.trim_start().starts_with("date:")) {
+    set_yaml_key(&mut lines, "type", "meeting");
+    if !date_str.is_empty() && !lines.iter().any(|l| l.starts_with("date:")) {
         lines.push(format!("date: {date_str}"));
     }
     if duration_secs > 0 {
-        set_key(&mut lines, "duration", dur);
+        set_yaml_key(&mut lines, "duration", &dur);
     }
     if !spk_list.is_empty() {
-        set_key(&mut lines, "speakers", format!("[{spk_list}]"));
+        set_yaml_key(&mut lines, "speakers", &format!("[{spk_list}]"));
+    }
+    if local_list.is_empty() {
+        remove_yaml_key(&mut lines, "local_speakers");
+    } else {
+        set_yaml_key(&mut lines, "local_speakers", &format!("[{local_list}]"));
     }
 
     lines.join("\n")
@@ -455,6 +589,7 @@ mod tests {
             1935,
             "2026-12-31 14:00",
             &["张工".into(), "我".into()],
+            &[],
         );
         assert!(merged.contains("type: meeting"));
         assert!(merged.contains("duration: 32:15"));
@@ -473,18 +608,62 @@ mod tests {
             1935,
             "2026-12-31 14:00",
             &["张工".into(), "我".into()],
+            &[],
         );
         assert_eq!(merged2.matches("<audio ").count(), 1);
         assert_eq!(merged2.matches(TRANSCRIPT_START).count(), 1);
 
-        let (parsed, audio) = parse_meeting_document(&merged2, "我");
-        assert_eq!(audio.as_deref(), Some("C:/Users/demo/Videos/Plume/2026/12/31/meeting.wav"));
+        let ParsedMeeting { entries: parsed, audio_src, .. } = parse_meeting_document(&merged2, "我");
+        assert_eq!(audio_src.as_deref(), Some("C:/Users/demo/Videos/Plume/2026/12/31/meeting.wav"));
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].speaker, "张工");
         assert_eq!(parsed[0].start_secs, 902);
         assert!(parsed[0].starred);
         assert_eq!(parsed[1].track, MeetingTrack::LocalMic);
         assert_eq!(parsed[1].text, "好的，我来写进 Plume 设计文档。");
+    }
+
+    /// 用户在逐字稿区里补写、拆行的内容，不论进入哪一边都不能丢。
+    #[test]
+    fn user_edits_inside_transcript_section_survive() {
+        let md = format!(
+            "# 周会\n\n{TRANSCRIPT_START}\n## 会议逐字稿\n\n> **[00:10] 张工**：前半句，\\\n> 后半句。\n\n这里要追问预算\n\n> **[00:20] 我**：好的\n接着补一句\n{TRANSCRIPT_END}\n\n## 附录\n"
+        );
+        let parsed = parse_meeting_document(&md, "我").entries;
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].text, "前半句，后半句。");
+        assert_eq!(parsed[1].text, "好的接着补一句");
+        assert_eq!(strip_transcript_section(&md), "# 周会\n\n这里要追问预算\n\n## 附录\n");
+
+        // 结束标记被删掉时，后面的正文要留下
+        let open = md.replace(TRANSCRIPT_END, "");
+        assert_eq!(parse_meeting_document(&open, "我").entries.len(), 2);
+        assert_eq!(strip_transcript_section(&open), "# 周会\n\n这里要追问预算\n\n## 附录\n");
+    }
+
+    #[test]
+    fn frontmatter_update_replaces_block_lists_and_keeps_nested_keys() {
+        let md = "---\nspeakers:\n  - 张工\n  - 李工\nproject:\n  type: internal\n  date: x\ntitle: 周会\n---\n\n正文\n";
+        let out = merge_meeting_into_markdown(
+            md, "会议逐字稿", &[], None, 60, "2026-12-31 14:00", &["张工".into()], &[],
+        );
+        assert_eq!(
+            split_frontmatter(&out).1.unwrap(),
+            "speakers: [张工]\nproject:\n  type: internal\n  date: x\ntitle: 周会\ntype: meeting\ndate: 2026-12-31 14:00\nduration: 01:00"
+        );
+    }
+
+    #[test]
+    fn renamed_local_speaker_keeps_its_track() {
+        let mut entries = sample_entries();
+        entries[1].speaker = "小李".into();
+        let out = merge_meeting_into_markdown(
+            "# 周会\n", "会议逐字稿", &entries, None, 0, "", &["张工".into(), "小李".into()], &["小李".into()],
+        );
+        let parsed = parse_meeting_document(&out, "我");
+        assert_eq!(parsed.local_label.as_deref(), Some("小李"));
+        assert_eq!(parsed.entries[0].track, MeetingTrack::RemoteLoopback);
+        assert_eq!(parsed.entries[1].track, MeetingTrack::LocalMic);
     }
 
     #[test]
@@ -511,5 +690,8 @@ mod tests {
             crate::markdown::richtext::extract_video_src(&tag).as_deref(),
             Some("C:/rec/meeting.wav")
         );
+        // 单行标签会被解析成段落，也要显示成播放卡片
+        let doc = crate::markdown::richtext::RichDoc::from_markdown(&format!("# 会议\n\n{tag}\n"), None);
+        assert_eq!(doc.blocks[1].video_src().as_deref(), Some("C:/rec/meeting.wav"));
     }
 }

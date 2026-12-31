@@ -264,7 +264,7 @@ impl EchoGate {
         ring[idx]
     }
 
-    /// 推入远端 16 kHz PCM 样本（自动切分为 20 ms 包络帧写入历史环）。
+    /// 推入远端 16 kHz PCM 样本（自动切分为 20 ms 包络帧写入历史环，短块先攒着）。
     pub fn observe_remote_samples(&mut self, samples: &[f32]) {
         for &s in samples {
             self.remote_acc_sq += f64::from(s) * f64::from(s);
@@ -276,11 +276,6 @@ impl EchoGate {
                 self.push_remote_frame(rms);
             }
         }
-    }
-
-    /// 仅传入整块 RMS（供单测或无样本时的轻量调用）。
-    pub fn observe_remote_rms(&mut self, rms: f32) {
-        self.push_remote_frame(rms.clamp(0.0, 1.0));
     }
 
     fn push_remote_frame(&mut self, rms: f32) {
@@ -510,12 +505,9 @@ impl<'m> DualTrackMeeting<'m> {
         ctx.apply_to_session(&mut self.remote);
     }
 
-    pub fn push_remote(&mut self, pcm_16k: &[f32], rms: f32) -> Vec<TrackTranscriptEvent> {
-        if pcm_16k.len() >= ECHO_FRAME_SAMPLES {
-            self.echo_gate.observe_remote_samples(pcm_16k);
-        } else {
-            self.echo_gate.observe_remote_rms(rms);
-        }
+    pub fn push_remote(&mut self, pcm_16k: &[f32]) -> Vec<TrackTranscriptEvent> {
+        // 进程回环每块只有 10 ms，由回声门自己攒满 20 ms 再记一帧，与本地轨同速
+        self.echo_gate.observe_remote_samples(pcm_16k);
         self.remote
             .push(pcm_16k)
             .into_iter()

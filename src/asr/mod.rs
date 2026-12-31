@@ -261,11 +261,11 @@ mod tests {
         // 前半段放远端，后半段放近端
         let half = pcm.len() / 2;
         for chunk in pcm[..half].chunks(640) {
-            collect(dual.push_remote(chunk, super::resample::rms_level(chunk)), &mut local_words, &mut remote_words);
+            collect(dual.push_remote(chunk), &mut local_words, &mut remote_words);
             collect(dual.push_local(silence.clone(), 0.0), &mut local_words, &mut remote_words);
         }
         for chunk in pcm[half..].chunks(640) {
-            collect(dual.push_remote(&silence, 0.0), &mut local_words, &mut remote_words);
+            collect(dual.push_remote(&silence), &mut local_words, &mut remote_words);
             collect(dual.push_local(chunk.to_vec(), super::resample::rms_level(chunk)), &mut local_words, &mut remote_words);
         }
         collect(dual.finish(), &mut local_words, &mut remote_words);
