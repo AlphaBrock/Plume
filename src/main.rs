@@ -11,6 +11,7 @@ mod platform;
 mod search;
 mod spell;
 mod storage;
+mod sync;
 #[cfg(test)]
 mod tests;
 mod ui;

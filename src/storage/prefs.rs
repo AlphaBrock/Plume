@@ -12,6 +12,7 @@ use super::data_dir;
 use super::fileio;
 use super::home::HomeSort;
 use super::sidebar::{path_within, remap_moved_path, same_path};
+use crate::sync::config::RemoteConfig;
 
 const MAX_RECENT_FILES: usize = 50;
 /// 同一篇文档这么久以内再次打开或保存，不更新打开时间，免得每次保存都写一遍设置文件
@@ -179,6 +180,10 @@ pub struct WorkspacePrefs {
     pub opened_at: BTreeMap<String, u64>,
     /// 主页里置顶的文档，先置顶的在前
     pub pinned_files: Vec<String>,
+    /// 用 Git 同步的工作区。没有打开的工作区不在里面，Plume 不会在那里运行任何 Git 命令
+    pub git_sync_folders: Vec<String>,
+    /// 各个工作区连到哪个云端（对象存储或 WebDAV）；密码在系统的凭据管理器里
+    pub sync_remotes: Vec<RemoteConfig>,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
     /// 大纲页底部的反向链接是否展开
@@ -300,6 +305,8 @@ impl SyncedSnapshot {
 impl Default for WorkspacePrefs {
     fn default() -> Self {
         Self {
+            git_sync_folders: Vec::new(),
+            sync_remotes: Vec::new(),
             theme_mode: ThemePreference::System,
             ui_scale: UiScalePreference::Auto,
             motion: MotionPreference::System,
@@ -415,6 +422,11 @@ impl WorkspacePrefs {
                 *s = p;
             }
         }
+        for folder in self.git_sync_folders.iter_mut().chain(self.sync_remotes.iter_mut().map(|r| &mut r.folder)) {
+            if let Some(p) = moved(folder) {
+                *folder = p;
+            }
+        }
         self.opened_at =
             std::mem::take(&mut self.opened_at).into_iter().map(|(p, t)| (moved(&p).unwrap_or(p), t)).collect();
     }
@@ -448,6 +460,27 @@ impl WorkspacePrefs {
         self.workspaces
             .retain(|existing| !existing.eq_ignore_ascii_case(path));
         self.workspaces.len() != before
+    }
+
+    pub fn uses_git_sync(&self, folder: &Path) -> bool {
+        self.git_sync_folders.iter().any(|f| same_path(Path::new(f), folder))
+    }
+
+    pub fn set_git_sync(&mut self, folder: &Path, on: bool) {
+        self.git_sync_folders.retain(|f| !same_path(Path::new(f), folder));
+        if on {
+            self.git_sync_folders.push(folder.to_string_lossy().into_owned());
+        }
+    }
+
+    pub fn sync_remote(&self, folder: &Path) -> Option<&RemoteConfig> {
+        self.sync_remotes.iter().find(|r| same_path(Path::new(&r.folder), folder))
+    }
+
+    /// 换成 `config`；`None` 是断开
+    pub fn set_sync_remote(&mut self, folder: &Path, config: Option<RemoteConfig>) {
+        self.sync_remotes.retain(|r| !same_path(Path::new(&r.folder), folder));
+        self.sync_remotes.extend(config.map(|c| RemoteConfig { folder: folder.to_string_lossy().into_owned(), ..c }));
     }
 
     pub fn record_emoji(&mut self, glyph: &str) {
@@ -733,6 +766,26 @@ mod tests {
         assert!(prefs.pinned_files.is_empty());
         assert_eq!(prefs.recent_files.len(), 1);
         assert_eq!(at(&prefs, "C:/m/b.md"), None);
+    }
+
+    #[test]
+    fn sync_settings_belong_to_a_folder_and_follow_it() {
+        let mut prefs = WorkspacePrefs::default();
+        let notes = Path::new("C:/notes");
+        prefs.set_git_sync(notes, true);
+        prefs.set_git_sync(Path::new("c:\\Notes"), true);
+        assert_eq!(prefs.git_sync_folders.len(), 1);
+        prefs.set_sync_remote(notes, Some(RemoteConfig { bucket: "a".into(), ..Default::default() }));
+        prefs.set_sync_remote(notes, Some(RemoteConfig { bucket: "b".into(), ..Default::default() }));
+        assert_eq!(prefs.sync_remote(Path::new("C:/NOTES")).map(|r| r.bucket.as_str()), Some("b"));
+        prefs.remap_files(notes, Path::new("D:/moved"));
+        assert!(prefs.uses_git_sync(Path::new("D:/moved")) && !prefs.uses_git_sync(notes));
+        assert!(prefs.sync_remote(Path::new("D:/moved")).is_some());
+        let text = serde_json::to_string(&prefs).unwrap();
+        assert_eq!(serde_json::from_str::<WorkspacePrefs>(&text).unwrap().sync_remotes, prefs.sync_remotes);
+        prefs.set_sync_remote(Path::new("D:/moved"), None);
+        prefs.set_git_sync(Path::new("D:/moved"), false);
+        assert!(prefs.sync_remotes.is_empty() && prefs.git_sync_folders.is_empty());
     }
 
     #[test]

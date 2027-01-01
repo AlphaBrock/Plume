@@ -511,6 +511,27 @@ impl MarkdownWorkspace {
                                 })),
                         )
                     })
+                    .when(self.folder_root.is_some(), |d| {
+                        let copies = self.sync.copies.len();
+                        // 平时不占地方：有冲突副本，或者这个工作区开了同步时才显示
+                        let used = self.folder_root.as_deref().is_some_and(|r| self.prefs.uses_git_sync(r) || self.prefs.sync_remote(r).is_some());
+                        d.when(copies > 0 || used, |d| {
+                            d.child(
+                                Button::new("btn-tree-sync")
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .icon(lucide_icon("icons/folder-sync.svg"))
+                                    .when(copies > 0, |b| b.label(copies.to_string()).text_color(pal.diff_removed))
+                                    .tooltip(if copies > 0 {
+                                        locale.format("sync_conflicts_found", "count", &copies)
+                                    } else {
+                                        locale.text("sync_open").to_string()
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| this.open_sync(None, window, cx))),
+                            )
+                        })
+                    })
                     .child(
                         Button::new("btn-open-folder")
                             .ghost()

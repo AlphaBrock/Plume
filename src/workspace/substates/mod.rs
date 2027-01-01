@@ -8,6 +8,7 @@ mod find;
 mod footnote_hover;
 mod global_search;
 mod history;
+mod sync;
 mod spell;
 mod home_settings;
 mod image_uploads;
@@ -26,6 +27,9 @@ pub(in crate::workspace) use footnote_hover::FootnoteHoverState;
 pub(in crate::workspace) use global_search::{GlobalSearchRow, GlobalSearchState, PendingSearchJump, SearchPreview, SearchQuery};
 pub(in crate::workspace) use home_settings::HomeSettingsState;
 pub(in crate::workspace) use history::{DiffRow, HistoryDiff, HistoryState};
+pub(in crate::workspace) use sync::{
+    Compare, CompareRow, Job, JobKind, SyncState, SyncTab, TextCompare, compare_rows,
+};
 pub(in crate::workspace) use spell::{PageKey, PageWord, SpellState};
 pub(in crate::workspace) use image_uploads::{AutoUpload, BatchResult, ImageUpload, ImageUploads, SHOW_DELAY, UploadOrigin, UploadPhase};
 pub(in crate::workspace) use links::{LinksState, WikiAutocomplete, WikiSuggestion};

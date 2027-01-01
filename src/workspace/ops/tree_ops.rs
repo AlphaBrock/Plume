@@ -330,6 +330,9 @@ impl MarkdownWorkspace {
             })
             .icon("icons/copy.svg", None),
             MenuEntry::separator(),
+            MenuEntry::item(locale.text("sync_open"), |this, window, cx| this.open_sync(None, window, cx))
+                .icon("icons/folder-sync.svg", None),
+            MenuEntry::separator(),
             MenuEntry::item(locale.text("tree_collapse_all"), |this, _, cx| {
                 this.collapse_all_tree_folders(cx);
             })

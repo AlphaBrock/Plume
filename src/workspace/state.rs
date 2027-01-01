@@ -154,7 +154,7 @@ impl MarkdownWorkspace {
     /// 居中的搜索类浮层（命令面板、全局搜索）是否开着。再加同类浮层时只改这里和
     /// `dismiss_centered_overlays`，各处的拦截、让位、收起都跟着生效
     pub(super) fn centered_overlay_open(&self) -> bool {
-        self.overlay.command_palette.is_some() || self.global_search.open || self.history.open
+        self.overlay.command_palette.is_some() || self.global_search.open || self.history.open || self.sync.open
     }
 
     /// 编辑区是否被整屏或居中的浮层盖住：滚轮缩放、文档内查找等不该落到底下文档上的操作统一看它。
@@ -177,7 +177,8 @@ impl MarkdownWorkspace {
             false
         };
         let had_history = self.history.close();
-        self.global_search.close() || had_history || had_cmd
+        let had_sync = self.sync.close();
+        self.global_search.close() || had_history || had_sync || had_cmd
     }
 
     /// 收起全部瞬态浮层（含命令面板和全局搜索），返回是否有浮层被关闭。
@@ -195,6 +196,8 @@ impl MarkdownWorkspace {
         }
         if self.history.open {
             window.focus(&self.history_focus, cx);
+        } else if self.sync.open {
+            window.focus(&self.sync_focus, cx);
         } else if self.global_search.open {
             self.global_search_input.update(cx, |s, cx| s.focus(window, cx));
         } else if self.overlay.command_palette.is_some() {

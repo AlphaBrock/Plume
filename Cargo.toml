@@ -30,6 +30,8 @@ regex = "1"
 rustc-hash = "2"
 # 读写 GBK 编码的旧文件；依赖树里本来就有，直接用不增加体积
 encoding_rs = "0.8"
+# 读 S3 和 WebDAV 的应答；依赖树里本来就有
+roxmltree = "0.21"
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -65,6 +67,7 @@ features = [
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

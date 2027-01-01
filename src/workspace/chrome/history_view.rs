@@ -24,8 +24,8 @@ const PANEL_W: f32 = 860.;
 const PANEL_H: f32 = 560.;
 const LIST_W: f32 = 210.;
 const ROW_H: f32 = 30.;
-const FONT: f32 = 13.;
-const LINE: f32 = 21.;
+pub(in crate::workspace) const FONT: f32 = 13.;
+pub(in crate::workspace) const LINE: f32 = 21.;
 
 fn size_text(bytes: u64) -> String {
     match bytes {
@@ -36,7 +36,7 @@ fn size_text(bytes: u64) -> String {
 }
 
 /// 一行差异：红色是只在所选版本里有的，绿色是只在现在的文档里有的。画法和 AI 改动审阅一样
-fn diff_line(kind: DiffKind, text: &str, changed: &[std::ops::Range<usize>], top: Edge, bottom: Edge, pal: Palette) -> Div {
+pub(in crate::workspace) fn diff_line(kind: DiffKind, text: &str, changed: &[std::ops::Range<usize>], top: Edge, bottom: Edge, pal: Palette) -> Div {
     let word = HighlightStyle { background_color: Some(kind.word(pal)), ..Default::default() };
     div()
         .relative()
@@ -51,7 +51,7 @@ fn diff_line(kind: DiffKind, text: &str, changed: &[std::ops::Range<usize>], top
         )
 }
 
-fn render_row(row: &DiffRow, pal: Palette, locale: Locale) -> AnyElement {
+pub(in crate::workspace) fn render_row(row: &DiffRow, pal: Palette, locale: Locale) -> AnyElement {
     let body = match row {
         DiffRow::Same(text) => {
             div().w_full().text_size(px(FONT)).line_height(px(LINE)).text_color(pal.text_muted).child(text.clone())
@@ -79,7 +79,7 @@ fn render_row(row: &DiffRow, pal: Palette, locale: Locale) -> AnyElement {
     div().w_full().pl(px(20.)).pr(px(18.)).py(px(4.)).child(body).into_any_element()
 }
 
-fn legend(color: Hsla, text: &'static str, pal: Palette) -> Div {
+pub(in crate::workspace) fn legend(color: Hsla, text: &'static str, pal: Palette) -> Div {
     h_flex()
         .items_center()
         .gap(px(6.))
@@ -89,7 +89,7 @@ fn legend(color: Hsla, text: &'static str, pal: Palette) -> Div {
         .child(text)
 }
 
-fn centered_note(text: impl IntoElement, pal: Palette) -> AnyElement {
+pub(in crate::workspace) fn centered_note(text: impl IntoElement, pal: Palette) -> AnyElement {
     div()
         .size_full()
         .flex()

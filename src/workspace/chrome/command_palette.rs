@@ -329,6 +329,15 @@ impl MarkdownWorkspace {
                 PaletteAction::History,
             ));
         }
+        if self.folder_root.is_some() {
+            actions.push((
+                CommandItem::new()
+                    .label(locale.text("sync_open"))
+                    .icon(lucide_icon("icons/folder-sync.svg"))
+                    .keywords(["sync", "git", "webdav", "s3", "conflict", "tongbu", "chongtu"]),
+                PaletteAction::Sync,
+            ));
+        }
         if !self.show_home && self.has_local_images() {
             actions.push((
                 CommandItem::new()
@@ -614,6 +623,7 @@ impl MarkdownWorkspace {
             PaletteAction::Save => self.save_file(false, false, window, cx),
             PaletteAction::SaveAs => self.save_file(true, false, window, cx),
             PaletteAction::History => self.open_history(window, cx),
+            PaletteAction::Sync => self.open_sync(None, window, cx),
             PaletteAction::UploadLocalImages => self.upload_all_local_images(window, cx),
             PaletteAction::ExportHtml => self.export_html(window, cx),
             PaletteAction::ExportPdf => self.export_pdf(window, cx),

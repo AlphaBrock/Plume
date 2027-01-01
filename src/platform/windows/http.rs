@@ -36,7 +36,7 @@ const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 // 原生 WinHTTP 客户端（用于加载远程 HTTP/HTTPS 图片资源，兼容代理与 TLS 1.2/1.3）
 // ============================================================================
 
-struct WinHttpHandle(*mut c_void);
+pub(super) struct WinHttpHandle(pub(super) *mut c_void);
 
 impl Drop for WinHttpHandle {
     fn drop(&mut self) {

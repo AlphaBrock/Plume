@@ -23,9 +23,24 @@ impl MarkdownWorkspace {
         pal: Palette,
         locale: Locale,
         card_shadow: &[BoxShadow],
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut sections = v_flex().w_full().gap(px(20.));
+        let mut sections = v_flex().w_full().gap(px(20.)).child(settings_group(
+            locale.text("sync_title"),
+            vec![settings_row(
+                locale.text("settings_sync").to_string(),
+                Some(locale.text("settings_sync_desc").to_string()),
+                action_button("set-open-sync")
+                    .outline()
+                    .icon(lucide_icon("icons/folder-sync.svg"))
+                    .label(locale.text("settings_sync_open"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_sync(None, window, cx)))
+                    .into_any_element(),
+                pal,
+            )],
+            pal,
+            card_shadow,
+        ));
 
         #[cfg(windows)]
         {

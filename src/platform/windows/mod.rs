@@ -3,12 +3,14 @@
 
 pub mod audio;
 mod clipboard;
+pub mod credentials;
 mod http;
 pub mod media_decode;
 pub mod word_break;
 mod memory;
 mod shell;
 pub mod spell;
+mod sync_http;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -58,6 +60,7 @@ pub use http::{
     download_url_to_file_cancellable, download_url_bytes_with_progress, fetch_url_bytes,
     fetch_url_bytes_with_headers,
 };
+pub use sync_http::SyncTransport;
 pub use memory::{
     collect_allocator_light, compact_process_heap, detect_window_uma_gpu, is_low_memory_or_uma,
     suspend_window_gpu_for_minimize, trim_process_working_set, trim_window_gpu_memory,

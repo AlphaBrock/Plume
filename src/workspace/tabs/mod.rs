@@ -569,6 +569,7 @@ impl MarkdownWorkspace {
         if !focus_editor && !self.file_entries.is_empty() && !window.has_active_dialog(cx) {
             self.file_tree_state.update(cx, |s, cx| s.focus(window, cx));
         }
+        self.note_open_conflict_copy();
         if let Some(path) = self.doc.file_path.clone() {
             if self
                 .folder_root

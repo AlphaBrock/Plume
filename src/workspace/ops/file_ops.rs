@@ -98,6 +98,7 @@ impl MarkdownWorkspace {
         let tree_items = tree_nodes_to_items(&tree_nodes);
         self.file_tree_state
             .update(cx, |state, cx| state.set_items(tree_items, cx));
+        self.scan_conflict_copies(cx);
     }
 
     /// 确保侧边栏文件树与当前活动文档所在目录（或所属工作区）保持一致，并展开高亮当前文件。

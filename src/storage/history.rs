@@ -307,6 +307,23 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// 把另一份内容也记成这篇文档的一个版本，最新的版本仍是文件现在的内容。
+/// 处理冲突副本时用：副本删掉之后还能从版本历史里找回来
+pub fn keep_other(path: &Path, other: &[u8]) {
+    let Some(store) = Store::global() else { return };
+    let (path, other, now) = (path.to_path_buf(), other.to_vec(), now_ms());
+    QUEUE.push(move || record_other(&store, &path, &other, now));
+    flush();
+}
+
+fn record_other(store: &Store, path: &Path, other: &[u8], now: u64) {
+    let _ = store.record(path, other, now.saturating_sub(1));
+    if let Some((bytes, _)) = read_before(path) {
+        let _ = store.record(path, &bytes, now);
+    }
+    Store::prune(&store.dir(path), now);
+}
+
 /// 内容的哈希，和 [`Version::hash`] 比较能知道是不是同一份内容
 pub fn content_hash(bytes: &[u8]) -> u128 {
     fnv128(bytes.iter().copied())
@@ -387,6 +404,17 @@ mod tests {
         assert_eq!(texts(&s, doc), ["old", "one", "two", "outside", "one"]);
         let blobs = fs::read_dir(s.dir(doc)).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "z")).count();
         assert_eq!(blobs, 4, "相同的内容只存一份");
+        let _ = fs::remove_dir_all(&s.root);
+    }
+
+    #[test]
+    fn a_conflict_copy_can_be_found_in_the_history() {
+        let s = store("other");
+        fs::create_dir_all(&s.root).unwrap();
+        let doc = s.root.join("a.md");
+        fs::write(&doc, "mine").unwrap();
+        record_other(&s, &doc, b"theirs", 5_000);
+        assert_eq!(texts(&s, &doc), ["theirs", "mine"], "文件现在的内容排在最后");
         let _ = fs::remove_dir_all(&s.root);
     }
 

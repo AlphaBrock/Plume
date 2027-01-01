@@ -222,7 +222,10 @@ pub fn inspect_doc(path: &Path) -> Option<HomeDocItem> {
         .to_string();
 
     let mut raw_buf = Vec::with_capacity(MAX_SNIPPET_BYTES);
-    if let Ok(file) = fs::File::open(path) {
+    // 内容还在同步盘云端的不读，免得打开主页就触发下载；只显示文件名
+    if !crate::sync::placeholder::is_online_only(&meta)
+        && let Ok(file) = fs::File::open(path)
+    {
         let _ = file.take(MAX_SNIPPET_BYTES as u64).read_to_end(&mut raw_buf);
     }
     let text = decode_snippet(&raw_buf);

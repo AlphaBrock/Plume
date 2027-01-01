@@ -26,7 +26,7 @@ use crate::ui::{motion, theme};
 use crate::workspace::chrome::menu;
 use crate::workspace::{MarkdownWorkspace, recovered_doc};
 use crate::workspace::substates::{
-    AsrUiState, CodeFindState, DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HistoryState, HomeSettingsState,
+    AsrUiState, CodeFindState, DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HistoryState, SyncState, HomeSettingsState,
     LinksState, MemoryLifecycleState,
     OverlayState, ReclaimTier, SourceModeState, ZoomState,
     source_beacon_line_decoration_provider,
@@ -1083,6 +1083,8 @@ impl MarkdownWorkspace {
             global_search_focus: cx.focus_handle(),
             history_focus: cx.focus_handle(),
             history: HistoryState::default(),
+            sync_focus: cx.focus_handle(),
+            sync: SyncState::new(window, cx),
             spell: Default::default(),
             last_video_sync: Rc::new(Cell::new(None)),
             find: FindState::default(),

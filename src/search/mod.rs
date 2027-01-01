@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::storage::{fileio, history};
 use crate::storage::sidebar::{is_ignored_entry_name, is_markdown_file, same_path};
+use crate::sync::placeholder;
 
 mod matcher;
 
@@ -249,10 +250,11 @@ pub fn search_workspace(
     results
 }
 
-/// 读 UTF-8 或 GBK 文本文件；太大、读不了或编码认不出时返回 `None`
+/// 读 UTF-8 或 GBK 文本文件；太大、读不了或编码认不出时返回 `None`。
+/// 内容还在同步盘云端的也不读：一读就会触发下载，搜一次就把整个网盘拉到本机了
 pub(crate) fn read_text(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
-    if meta.len() > MAX_FILE_BYTES {
+    if meta.len() > MAX_FILE_BYTES || placeholder::is_online_only(&meta) {
         return None;
     }
     fileio::decode_text(fs::read(path).ok()?).ok().map(|(text, _)| text)

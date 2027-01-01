@@ -210,6 +210,7 @@ pub(super) enum PaletteAction {
     Save,
     SaveAs,
     History,
+    Sync,
     UploadLocalImages,
     ExportHtml,
     ExportPdf,

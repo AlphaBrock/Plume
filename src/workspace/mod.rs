@@ -27,7 +27,7 @@ mod types;
 use chrome::menu;
 use ops::{block_drag, table_drag, table_ui};
 use substates::{
-    CodeFindState, DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HistoryState,
+    CodeFindState, DocViewCache, FindState, FootnoteHoverState, GlobalSearchState, HistoryState, SyncState,
     HomeSettingsState, LinksState, MemoryLifecycleState, OverlayState, SourceModeState, SpellState,
     ZoomState, jump_beacon_intensity,
 };
@@ -717,6 +717,9 @@ pub struct MarkdownWorkspace {
     history_focus: FocusHandle,
     /// 版本历史浮层
     history: HistoryState,
+    sync_focus: FocusHandle,
+    /// 同步浮层
+    sync: SyncState,
     /// 拼写检查
     spell: RefCell<SpellState>,
     /// 行内视频播放器上次同步的 (block_id, rect, visible)，帧间未变时跳过冗余 HWND 同步。
@@ -1088,6 +1091,10 @@ impl Render for MarkdownWorkspace {
         let command_palette_overlay = self.render_command_palette_overlay(pal, anim_outer_w, window, cx);
         let global_search_overlay = self.render_global_search_overlay(pal, anim_outer_w, window, cx);
         let history_overlay = self.render_history_overlay(pal, window, cx);
+        let sync_overlay = self.render_sync_overlay(pal, window, cx);
+        if let Some(copy) = self.sync.notice.take() {
+            cx.defer_in(window, |this, window, cx| this.push_conflict_copy_notice(copy, window, cx));
+        }
         let app_menu_overlay = self.render_app_menu(pal, window, cx);
         let shortcuts_drawer = self
             .render_shortcuts_drawer(pal, shortcuts_outer_w, window, cx)
@@ -1632,6 +1639,7 @@ impl Render for MarkdownWorkspace {
             .when_some(command_palette_overlay, |d, ov| d.child(ov))
             .when_some(global_search_overlay, |d, ov| d.child(ov))
             .when_some(history_overlay, |d, ov| d.child(ov))
+            .when_some(sync_overlay, |d, ov| d.child(ov))
             .children(app_menu_overlay)
             // 基准模式：最后画的元素，paint 时记下这一帧的耗时
             .when(platform::bench_log::enabled(), |d| {
