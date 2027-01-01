@@ -418,11 +418,20 @@ pub fn fetch_url_bytes(url: &str, method: &str) -> anyhow::Result<(u16, Option<S
 
 pub const DOWNLOAD_CANCELLED_ERR: &str = "download cancelled";
 
+/// 下载多少
+#[derive(Clone, Copy)]
+enum DownloadLimit {
+    /// 下载全部，超过这么多字节就报错
+    Max(usize),
+    /// 只要开头这么多字节
+    Prefix(usize),
+}
+
 fn download_with_winhttp_into(
     url: &str,
     access_type: WINHTTP_ACCESS_TYPE,
     force_legacy_tls12: bool,
-    max_bytes: usize,
+    limit: DownloadLimit,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     writer: &mut dyn std::io::Write,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
@@ -515,6 +524,14 @@ fn download_with_winhttp_into(
         )
     };
 
+    if let DownloadLimit::Prefix(len) = limit {
+        // 服务器不理会 Range 也没关系：读够了就停
+        let range: Vec<u16> = format!("Range: bytes=0-{}\r\n", len.saturating_sub(1)).encode_utf16().collect();
+        let _ = unsafe {
+            WinHttpAddRequestHeaders(req.0, &range, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)
+        };
+    }
+
     unsafe { WinHttpSendRequest(req.0, None, None, 0, 0, 0) }
         .with_context(|| format!("WinHttpSendRequest failed for {url}"))?;
     unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }
@@ -554,6 +571,10 @@ fn download_with_winhttp_into(
             .parse::<u64>()
             .ok()
     });
+    let total_len = match limit {
+        DownloadLimit::Max(_) => total_len,
+        DownloadLimit::Prefix(len) => Some(total_len.map_or(len as u64, |t| t.min(len as u64))),
+    };
 
     let mut buf = vec![0u8; 128 * 1024];
     let mut written: usize = 0;
@@ -568,9 +589,13 @@ fn download_with_winhttp_into(
         if available == 0 {
             break;
         }
-        let chunk_len = (available as usize).min(buf.len());
-        if written.saturating_add(chunk_len) > max_bytes {
-            bail!("download exceeds {} MB limit for {url}", max_bytes / (1024 * 1024));
+        let mut chunk_len = (available as usize).min(buf.len());
+        match limit {
+            DownloadLimit::Max(max_bytes) if written.saturating_add(chunk_len) > max_bytes => {
+                bail!("download exceeds {} MB limit for {url}", max_bytes / (1024 * 1024));
+            }
+            DownloadLimit::Max(_) => {}
+            DownloadLimit::Prefix(len) => chunk_len = chunk_len.min(len - written),
         }
         let mut read: u32 = 0;
         unsafe {
@@ -590,6 +615,9 @@ fn download_with_winhttp_into(
             .with_context(|| format!("failed to write download chunk for {url}"))?;
         written += read as usize;
         on_progress(written as u64, total_len);
+        if matches!(limit, DownloadLimit::Prefix(len) if written >= len) {
+            break;
+        }
     }
 
     writer
@@ -611,7 +639,7 @@ fn download_with_winhttp_once(
         url,
         access_type,
         force_legacy_tls12,
-        max_bytes,
+        DownloadLimit::Max(max_bytes),
         cancel,
         &mut body,
         on_progress,
@@ -624,7 +652,7 @@ fn download_to_file_once(
     dest: &std::path::Path,
     access_type: WINHTTP_ACCESS_TYPE,
     force_legacy_tls12: bool,
-    max_bytes: usize,
+    limit: DownloadLimit,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> anyhow::Result<u16> {
@@ -635,7 +663,7 @@ fn download_to_file_once(
         url,
         access_type,
         force_legacy_tls12,
-        max_bytes,
+        limit,
         cancel,
         &mut writer,
         on_progress,
@@ -653,6 +681,27 @@ pub fn download_url_to_file_cancellable(
     dest: &std::path::Path,
     max_bytes: usize,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> anyhow::Result<u16> {
+    download_url_to_file_limited(url, dest, DownloadLimit::Max(max_bytes), cancel, on_progress)
+}
+
+/// 同上，但只下载开头 `len` 字节（只要归档里的第一个文件时不必下载整包）。
+pub fn download_url_prefix_to_file_cancellable(
+    url: &str,
+    dest: &std::path::Path,
+    len: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> anyhow::Result<u16> {
+    download_url_to_file_limited(url, dest, DownloadLimit::Prefix(len), cancel, on_progress)
+}
+
+fn download_url_to_file_limited(
+    url: &str,
+    dest: &std::path::Path,
+    limit: DownloadLimit,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> anyhow::Result<u16> {
     let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
@@ -661,7 +710,7 @@ pub fn download_url_to_file_cancellable(
         dest,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         false,
-        max_bytes,
+        limit,
         cancel,
         &mut on_progress,
     );
@@ -680,7 +729,7 @@ pub fn download_url_to_file_cancellable(
         dest,
         WINHTTP_ACCESS_TYPE_NO_PROXY,
         false,
-        max_bytes,
+        limit,
         cancel,
         &mut on_progress,
     ) {
@@ -699,7 +748,7 @@ pub fn download_url_to_file_cancellable(
             dest,
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             true,
-            max_bytes,
+            limit,
             cancel,
             &mut on_progress,
         ) {
@@ -713,7 +762,7 @@ pub fn download_url_to_file_cancellable(
             dest,
             WINHTTP_ACCESS_TYPE_NO_PROXY,
             true,
-            max_bytes,
+            limit,
             cancel,
             &mut on_progress,
         ) {

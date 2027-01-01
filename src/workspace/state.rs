@@ -73,6 +73,7 @@ impl MarkdownWorkspace {
             let text = locale.text(key).to_string();
             input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
         }
+        self.chat_input.update(cx, |s, cx| s.set_placeholder(locale.text("chat_placeholder"), window, cx));
     }
 
     pub(super) fn base_font_size(&self) -> f32 {

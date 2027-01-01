@@ -48,7 +48,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::command::CommandState;
 use gpui_kit::component::input::{
-    EditorState, Escape as InputEscape, GutterStyle, InputState, Paste as InputPaste,
+    EditorState, Escape as InputEscape, GutterStyle, InputState, TextareaState, Paste as InputPaste,
     Replace as InputReplace, Search as InputSearch,
 };
 use gpui_kit::component::notification::Notification;
@@ -765,6 +765,9 @@ pub struct MarkdownWorkspace {
     wysiwyg_jump_beacon: Option<WysiwygJumpBeacon>,
     /// AI 工具接入：状态胶囊、修改闪烁、窗口最近获得焦点的时间
     agent: substates::AgentUiState,
+    /// 右侧 AI 面板里和 Claude Code 的对话
+    chat: substates::ChatState,
+    chat_input: Entity<TextareaState>,
     /// 本地离线语音听写状态机与后台推理服务
     asr: substates::AsrUiState,
     asr_service: crate::asr::service::DictationService,

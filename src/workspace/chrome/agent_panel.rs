@@ -1,7 +1,7 @@
 //! 右侧 AI 面板（设计文档 7.3）：和左侧栏对称的可收起浮卡，默认收起，顶栏右侧的图标开合。
 //!
-//! 内容按“段”往下排：进行中（进度）、待审阅的文件、时间线。以后 ACP 对话也作为一段（或面板里的一页）放进来，
-//! 所以面板本身只管外框、标题和开合，每一段各自渲染。
+//! 分两页：「对话」是和 Claude Code 聊天（[`super::chat_view`]）；「活动」按段往下排：进行中（进度）、待审阅的文件、时间线。
+//! 面板本身只管外框、标签和开合，每一段各自渲染。
 
 use std::path::Path;
 
@@ -9,6 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -24,6 +25,7 @@ use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::when;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::substates::agent::{AgentLogItem, ProgressNote};
+use crate::workspace::substates::chat::PanelTab;
 use crate::workspace::types::{PANEL_HEADER_BTN_SIZE, PANEL_HEADER_HEIGHT, SettingsPage, lucide_icon};
 
 /// 面板宽度（不含和编辑区之间的间隙）
@@ -31,7 +33,7 @@ pub(in crate::workspace) const AGENT_PANEL_W: f32 = 320.0;
 /// 左右两个侧栏都开着时，编辑区至少要留这么宽，不够就收起另一边
 const MIN_EDITOR_W: f32 = 520.0;
 
-fn tool_label(tool: &str, locale: Locale) -> &'static str {
+pub(in crate::workspace) fn tool_label(tool: &str, locale: Locale) -> &'static str {
     match tool {
         "read_doc" => locale.text("agent_tool_read"),
         "search" => locale.text("agent_tool_search"),
@@ -108,7 +110,7 @@ fn summary(item: &AgentLogItem, locale: Locale) -> String {
 }
 
 // 面板里的字号层次（`docs/DESIGN.md`：caption 14 / fine-print 12 / micro 10，字重只用 400 / 600）：
-// 面板标题 16/600 → 段落小标题 15/600（卡片外，最醒目）→ 卡片标题 14/600 → 步骤标题 13/600 → 操作行 13/400
+// 段落小标题 15/600（卡片外，最醒目）→ 卡片标题 14/600 → 步骤标题 13/600 → 操作行 13/400
 // → 次要说明 12 → 时间 11
 const T_CARD: f32 = 14.;
 const T_STEP: f32 = 13.;
@@ -116,8 +118,6 @@ const T_ROW: f32 = 13.;
 const T_SECONDARY: f32 = 12.;
 const T_TIME: f32 = 11.;
 const T_SECTION: f32 = 15.;
-/// 面板最上面的“AI”标题：比段落小标题大一级
-const T_PANEL: f32 = 16.;
 /// 步骤第一行的行高：和左侧 22px 的节点对齐
 const STEP_LINE: f32 = 22.;
 
@@ -277,53 +277,102 @@ impl MarkdownWorkspace {
         let full_outer_w = AGENT_PANEL_W + theme::GAP;
         let opacity = (anim_outer_w / full_outer_w).clamp(0.0, 1.0);
 
+        // 和左侧栏一样的分段标签：对话 / 活动
+        let tabs = TabBar::new("agent-panel-tabs")
+            .segmented()
+            .flex_1()
+            .selected_index(self.chat.tab.index())
+            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                this.chat.tab = PanelTab::from_index(*ix);
+                cx.notify();
+            }))
+            .child(Tab::new().flex_1().label(locale.text("chat_tab")))
+            .child(Tab::new().flex_1().label(locale.text("chat_tab_activity")));
+        let header_button = |id: &'static str, icon: &'static str| {
+            Button::new(id)
+                .ghost()
+                .w(px(PANEL_HEADER_BTN_SIZE))
+                .h(px(PANEL_HEADER_BTN_SIZE))
+                .rounded(px(8.))
+                .p_0()
+                .child(Icon::default().path(icon).size(px(15.)).text_color(pal.text_muted))
+        };
+        let chatting = self.chat.tab == PanelTab::Chat;
         let header = h_flex()
             .w_full()
             .flex_none()
             .h(px(PANEL_HEADER_HEIGHT))
-            .items_center()
-            .justify_between()
-            .pl(px(12.))
-            .pr(px(8.))
+            .items_end()
+            .gap(px(4.))
+            .px(px(8.))
             .border_b_1()
             .border_color(pal.subtle_border)
+            .child(tabs)
             .child(
                 h_flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .min_w_0()
-                    .child(Icon::default().path("icons/sparkles.svg").size(px(15.)).flex_shrink_0().text_color(pal.text_muted))
-                    .child(
-                        div()
-                            .text_size(px(T_PANEL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text)
-                            .truncate()
-                            .child(locale.text("agent_panel_title")),
-                    ),
-            )
-            .child(
-                h_flex()
+                    .h_full()
+                    .flex_none()
                     .items_center()
                     .gap(px(2.))
+                    .when(chatting && !self.chat.transcript.entries.is_empty(), |d| {
+                        d.child(
+                            header_button("btn-chat-new", "icons/message-square-plus.svg")
+                                .tooltip(locale.text("chat_new"))
+                                .on_click(cx.listener(|this, _, window, cx| this.chat_reset(window, cx))),
+                        )
+                    })
                     .child(
-                        Button::new("btn-agent-panel-close")
-                            .ghost()
-                            .w(px(PANEL_HEADER_BTN_SIZE))
-                            .h(px(PANEL_HEADER_BTN_SIZE))
-                            .rounded(px(8.))
-                            .p_0()
-                            .child(Icon::default().path("icons/x.svg").size(px(15.)).text_color(pal.text_muted))
+                        header_button("btn-agent-panel-close", "icons/x.svg")
                             .on_click(cx.listener(|this, _, window, cx| this.set_agent_panel_open(false, window, cx))),
                     ),
             );
+        // 等着确认的操作在哪个标签下都显示
+        let confirm = self
+            .render_agent_panel_confirm(pal, locale, cx)
+            .map(|confirm| div().flex_none().px(px(8.)).pt(px(8.)).child(confirm));
+        // 对话里的权限请求：「对话」页显示在输入框上方，「活动」页显示在这里
+        let permission = (!chatting)
+            .then(|| self.render_chat_permission(pal, locale, cx))
+            .flatten()
+            .map(|card| div().flex_none().pt(px(8.)).child(card));
+        let content = match self.chat.tab {
+            PanelTab::Chat => self.render_chat(pal, locale, window, cx),
+            PanelTab::Activity => self.render_agent_activity(pal, locale, window, cx),
+        };
 
+        let card = v_flex()
+            .flex_none()
+            .w(px(AGENT_PANEL_W.max(anim_outer_w - theme::GAP)))
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .rounded(px(theme::PANEL_RADIUS))
+            .bg(pal.sidebar_bg)
+            .border_1()
+            .border_color(pal.panel_border)
+            .child(header)
+            .children(confirm)
+            .children(permission)
+            .child(content);
+
+        Some(
+            h_flex()
+                .id("agent-panel-slot")
+                .flex_none()
+                .w(px(anim_outer_w))
+                .h_full()
+                .overflow_hidden()
+                .opacity(opacity)
+                .child(div().flex_none().w(px(theme::GAP)))
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// 活动：进行中、待审阅的文件、时间线
+    fn render_agent_activity(&self, pal: Palette, locale: Locale, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut body = v_flex().w_full().px(px(8.)).pb(px(12.));
         let mut empty = true;
-        if let Some(confirm) = self.render_agent_panel_confirm(pal, locale, cx) {
-            body = body.child(section_title(locale.text("agent_section_confirm"), pal)).child(confirm);
-            empty = false;
-        }
         if let Some(now) = self.render_agent_now(pal, locale, cx) {
             body = body.child(section_title(locale.text("agent_section_now"), pal)).child(now);
             empty = false;
@@ -339,32 +388,7 @@ impl MarkdownWorkspace {
         if empty {
             body = body.child(Self::render_agent_empty(pal, locale, cx));
         }
-
-        let card = v_flex()
-            .flex_none()
-            .w(px(AGENT_PANEL_W.max(anim_outer_w - theme::GAP)))
-            .h_full()
-            .min_h_0()
-            .overflow_hidden()
-            .rounded(px(theme::PANEL_RADIUS))
-            .bg(pal.sidebar_bg)
-            .border_1()
-            .border_color(pal.panel_border)
-            .child(header)
-            .child(div().id("agent-panel-scroll").flex_1().min_h_0().overflow_y_scrollbar().child(body));
-
-        Some(
-            h_flex()
-                .id("agent-panel-slot")
-                .flex_none()
-                .w(px(anim_outer_w))
-                .h_full()
-                .overflow_hidden()
-                .opacity(opacity)
-                .child(div().flex_none().w(px(theme::GAP)))
-                .child(card)
-                .into_any_element(),
-        )
+        div().id("agent-panel-scroll").flex_1().min_h_0().overflow_y_scrollbar().child(body).into_any_element()
     }
 
     /// 还没有任何活动：告诉用户对话在 AI 工具里进行，三步怎么用起来

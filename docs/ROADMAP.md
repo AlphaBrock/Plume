@@ -50,7 +50,7 @@
 | R16 | Vim 键位 | 待验证 | 💡 | Obsidian、Zettlr |
 | R17 | 更多图表类型（Graphviz 等） | 待验证 | 💡 | Yank Note |
 | R18 | AI 来源标注 | 待验证 | 💡 | iA Writer 7 |
-| R19 | 在 Plume 内与 AI 对话（ACP） | 待验证 | 💡 | Zed、JetBrains |
+| R19 | 在 Plume 内与 AI 对话（ACP） | 待验证 | 🚧 | Zed、JetBrains |
 | R20 | 支持 Debian / Ubuntu | 待验证 | 📝 | VS Code、Typora、Obsidian、Zed |
 | R21 | 支持 macOS | 待验证 | 📝 | Zed、VS Code、Typora、Obsidian |
 

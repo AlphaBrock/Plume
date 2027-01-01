@@ -76,6 +76,7 @@
 ### Working with AI (preview)
 
 - **Connect AI tools.** Plume has a built-in MCP server. Connect Claude Code, Codex, Claude Desktop or Antigravity in one click under Settings → AI Tools, and they can search, read and edit the documents in your workspaces. It is off by default.
+- **Chat with Claude Code.** Chat in the panel on the right using the Claude Code installed and signed in on your computer. No API key needed.
 - **Review every edit.** AI changes are marked in red and green in the text. Step through them, then keep or undo each one.
 - **AI panel.** A panel on the right shows progress, the files to review and a timeline of every step. Deleting and other operations you choose wait for your approval.
 

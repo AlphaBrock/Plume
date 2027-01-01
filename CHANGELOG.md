@@ -6,10 +6,14 @@ All notable changes to Plume are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Chat with Claude Code in Plume**: The AI panel on the right now has a Chat tab. It uses the Claude Code installed and signed in on your computer, so no API key is needed. Ask it to search, read or edit your documents; every edit is still marked in the text for you to keep or undo. The first use downloads a component of about 84 MB from GitHub.
+
 ### Improved & Performance
 
 - **Zoom and Drag Enlarged Tables**: An enlarged table now works like an image. The wheel zooms at the pointer (10%–500%), dragging moves it, and a double click zooms in or back. Buttons at the bottom zoom too, and one of them shows the whole table. Text, formulas and images stay sharp, and lines never re-wrap.
-- **Easier Start with AI Tools**: The message after connecting and Settings → AI Tools now explain that you chat in your AI tool, with an example prompt to copy. The AI panel icon stays in the top bar while AI tools are allowed to connect, and the empty panel lists the steps to get started.
+- **Easier Start with AI Tools**: The message after connecting and Settings → AI Tools now explain where to chat. The AI panel icon stays in the top bar while AI tools are allowed to connect, and the empty Activity tab lists the steps to get started, with an example prompt to copy.
 
 ### Fixed
 

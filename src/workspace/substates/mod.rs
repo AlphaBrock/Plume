@@ -3,6 +3,7 @@
 
 pub(in crate::workspace) mod agent;
 pub(in crate::workspace) mod asr;
+pub(in crate::workspace) mod chat;
 mod doc_view_cache;
 mod find;
 mod footnote_hover;
@@ -20,6 +21,7 @@ mod zoom;
 
 pub(in crate::workspace) use agent::AgentUiState;
 pub(in crate::workspace) use asr::AsrUiState;
+pub(in crate::workspace) use chat::ChatState;
 pub(in crate::workspace) use doc_view_cache::{BlockCounts, DocViewCache, memo};
 pub(in crate::workspace) use find::{CodeFindState, FindState};
 pub(in crate::workspace) use footnote_hover::FootnoteHoverState;

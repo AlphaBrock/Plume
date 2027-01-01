@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::base::text::editor_host::Caret;
 use gpui_kit::component::command::CommandState;
-use gpui_kit::component::input::{EditorState, InputEvent, InputState};
+use gpui_kit::component::input::{EditorState, InputEvent, InputState, TextareaState};
 use gpui_kit::component::tree::TreeState;
 use gpui_kit::{Context, ScrollHandle, UniformListScrollHandle, Window, WindowVisibility};
 use gpui_kit::prelude::*;
@@ -277,6 +277,12 @@ impl MarkdownWorkspace {
             InputState::new(window, cx).placeholder(locale.text("meeting_search_placeholder"))
         });
         let meeting_edit_input = cx.new(|cx| InputState::new(window, cx));
+        let chat_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+                .placeholder(locale.text("chat_placeholder"))
+        });
         let meeting_rename_input = cx.new(|cx| InputState::new(window, cx));
         let command_state = cx.new(|cx| CommandState::new(window, cx));
 
@@ -391,6 +397,17 @@ impl MarkdownWorkspace {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &chat_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| match event {
+                // 发送按钮跟着有没有内容变
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { shift: false, .. } => this.chat_send(window, cx),
+                _ => {}
             },
         ));
 
@@ -1113,6 +1130,8 @@ impl MarkdownWorkspace {
             page_width_anim: None,
             wysiwyg_jump_beacon: None,
             agent: Default::default(),
+            chat: Default::default(),
+            chat_input,
             asr: AsrUiState::default(),
             asr_service: crate::asr::service::DictationService::new(),
             meeting: None,

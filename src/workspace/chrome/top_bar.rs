@@ -197,7 +197,7 @@ impl MarkdownWorkspace {
                                 if self.agent_panel_open() { pal.accent } else { pal.text },
                             ))
                             // 有操作等着确认、面板又没开着：图标右上角一个小圆点
-                            .when(self.agent.confirm.is_some() && !self.agent_panel_open(), |b| {
+                            .when((self.agent.confirm.is_some() || !self.chat.permissions.is_empty()) && !self.agent_panel_open(), |b| {
                                 b.child(div().absolute().top(px(5.)).right(px(6.)).size(px(7.)).rounded_full().bg(pal.accent))
                             })
                             .when(presence.open, |b| {

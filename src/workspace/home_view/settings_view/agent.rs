@@ -54,7 +54,7 @@ impl MarkdownWorkspace {
         .detach();
     }
 
-    /// 复制示例指令，给用户粘贴到 AI 工具的对话里（设置页和空的 AI 面板共用）
+    /// 复制示例指令，给用户粘贴到 AI 工具的对话里
     pub(in crate::workspace) fn copy_agent_example(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);
         cx.write_to_clipboard(ClipboardItem::new_string(locale.text("agent_example_prompt").to_string()));
@@ -81,10 +81,7 @@ impl MarkdownWorkspace {
                 let note = match result {
                     Ok(_) => {
                         // 接入了就该能用：顺手打开总开关
-                        if !this.prefs.agent_enabled {
-                            this.prefs.agent_enabled = true;
-                            storage::save_prefs(&this.prefs);
-                        }
+                        this.set_agent_enabled(true, cx);
                         Notification::success(locale.format("settings_agent_setup_done", "client", &client.name()))
                     }
                     Err(err) => Notification::error(locale.format("settings_agent_setup_failed", "error", &err)),
@@ -112,15 +109,15 @@ impl MarkdownWorkspace {
                 let _ = weak.update(cx, |this, cx| this.refresh_agent_setup_status(cx));
             });
         }
-        // ---- 用法：对话在 AI 工具里进行，Plume 没有聊天窗口 ----
+        // ---- 用法：在右侧面板和 Claude Code 对话，或到别的 AI 工具的对话里用 ----
         let usage = standalone_card(
             settings_row(
                 locale.text("settings_agent_usage").to_string(),
                 Some(locale.format("settings_agent_usage_desc", "example", &locale.text("agent_example_prompt"))),
-                action_button("set-agent-copy-example")
+                action_button("set-agent-open-chat")
                     .outline()
-                    .label(locale.text("agent_copy_example"))
-                    .on_click(cx.listener(|this, _, window, cx| this.copy_agent_example(window, cx)))
+                    .label(locale.text("settings_agent_open_chat"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_chat(window, cx)))
                     .into_any_element(),
                 pal,
             ),
@@ -170,11 +167,7 @@ impl MarkdownWorkspace {
                     Switch::new("set-agent-enabled")
                         .small()
                         .checked(enabled)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            this.prefs.agent_enabled = *checked;
-                            storage::save_prefs(&this.prefs);
-                            cx.notify();
-                        }))
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| this.set_agent_enabled(*checked, cx)))
                         .into_any_element(),
                     pal,
                 ),
