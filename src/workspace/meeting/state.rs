@@ -234,6 +234,8 @@ pub(in crate::workspace) struct MeetingSession {
     pub remote_muted: bool,
     pub speaker_leak_warned: bool,
     pub speaker_leak_dismissed: bool,
+    /// 现场会议声音太小的提醒正在显示
+    pub mic_too_quiet: bool,
     pub entries: Vec<TranscriptEntry>,
     pub next_entry_id: u64,
     pub live_local: Option<LivePartial>,
@@ -274,8 +276,8 @@ pub(in crate::workspace) struct MeetingSession {
     /// 新发言默认署的名字（本地/远端），「同名全改」后跟着变
     pub default_local_label: String,
     pub default_remote_label: String,
-    /// 界面语言自带的「我」「参会者」，用来判断名字是不是用户起的
-    pub builtin_labels: (String, String),
+    /// 界面语言自带的「我」「参会者」「现场」，用来判断名字是不是用户起的
+    pub builtin_labels: [String; 3],
 }
 
 impl MeetingSession {
@@ -286,9 +288,9 @@ impl MeetingSession {
         split_ratio: f32,
         entries: Vec<TranscriptEntry>,
         existing_audio: Option<PathBuf>,
-        default_speakers: (String, String),
+        default_speakers: [String; 3],
     ) -> Self {
-        let (default_local_label, default_remote_label) = default_speakers.clone();
+        let [default_local_label, default_remote_label, _] = default_speakers.clone();
         let next_entry_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
         let elapsed_secs = entries.iter().map(|e| e.start_secs).max().unwrap_or(0);
         Self {
@@ -311,6 +313,7 @@ impl MeetingSession {
             remote_muted: false,
             speaker_leak_warned: false,
             speaker_leak_dismissed: false,
+            mic_too_quiet: false,
             entries,
             next_entry_id,
             live_local: None,
@@ -344,6 +347,11 @@ impl MeetingSession {
         }
     }
 
+    /// 现场会议：只有麦克风，录到的可能是屋里任何人。
+    pub fn in_room(&self) -> bool {
+        self.remote_target == RemoteAudioTarget::MicOnly
+    }
+
     pub fn next_gen(&mut self) -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.session_gen = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -356,12 +364,12 @@ impl MeetingSession {
         [&self.live_local, &self.live_remote].into_iter().flatten().any(|p| !p.is_empty())
     }
 
-    /// 录音中没能打开的音源：`(麦克风, 会议音频)`。选「仅麦克风」时会议音频不算失败。
+    /// 录音中没能打开的音源：`(麦克风, 会议音频)`。现场会议没有会议音频，不算失败。
     pub fn failed_sources(&self) -> (bool, bool) {
         match &self.phase {
             MeetingPhase::Recording { local_ok, remote_active, .. } => (
                 !local_ok,
-                !remote_active && self.remote_target != RemoteAudioTarget::MicOnly,
+                !remote_active && !self.in_room(),
             ),
             _ => (false, false),
         }
@@ -402,7 +410,7 @@ impl MeetingSession {
 
     /// 本机说话人用过的名字，默认名在前；没改过名时为空，不写进文档。
     fn local_speakers(&self) -> Vec<String> {
-        let mut out = vec![self.default_local_label.clone()];
+        let mut out = vec![self.default_speaker_for(MeetingTrack::LocalMic)];
         for e in &self.entries {
             if e.track == MeetingTrack::LocalMic
                 && !out.contains(&e.speaker)
@@ -414,7 +422,7 @@ impl MeetingSession {
                 out.push(e.speaker.clone());
             }
         }
-        if out == [self.builtin_labels.0.clone()] {
+        if out == [self.builtin_labels[0].clone()] {
             out.clear();
         }
         out
@@ -542,8 +550,10 @@ impl MeetingSession {
         changed
     }
 
-    fn default_speaker_for(&self, track: MeetingTrack) -> String {
+    /// 新发言署的名字。现场会议一律署「现场」，改过名也不沿用，下一个说话的可能是别人。
+    pub fn default_speaker_for(&self, track: MeetingTrack) -> String {
         match track {
+            MeetingTrack::LocalMic if self.in_room() => self.builtin_labels[2].clone(),
             MeetingTrack::LocalMic => self.default_local_label.clone(),
             MeetingTrack::RemoteLoopback => self.default_remote_label.clone(),
         }
@@ -730,8 +740,7 @@ impl MeetingSession {
     pub fn enrich_context(&self, mut base: DocContext) -> DocContext {
         let mut extras = self.learned_terms.clone();
         for spk in self.distinct_speakers() {
-            if spk != self.builtin_labels.0
-                && spk != self.builtin_labels.1
+            if !self.builtin_labels.contains(&spk)
                 && !extras.iter().any(|t| t == &spk)
             {
                 extras.push(spk);
@@ -786,7 +795,7 @@ mod tests {
             0.55,
             Vec::new(),
             None,
-            ("我".into(), "参会者".into()),
+            ["我".into(), "参会者".into(), "现场".into()],
         )
     }
 
@@ -839,6 +848,38 @@ mod tests {
         // 「仅改本条」不影响之后的远端发言；默认名已随「同名全改」变成张工
         s.push_commit(MeetingTrack::RemoteLoopback, "下周同步。".into(), 40);
         assert_eq!(s.entries.last().unwrap().speaker, "张工");
+    }
+
+    #[test]
+    fn everyone_in_the_room_is_labelled_the_same_until_renamed() {
+        let mut s = test_session();
+        s.push_commit(MeetingTrack::LocalMic, "先等人到齐。".into(), 1);
+        s.remote_target = RemoteAudioTarget::MicOnly;
+        s.phase = MeetingPhase::Recording {
+            lang: AsrLanguage::ZhHans,
+            paused: false,
+            local_ok: true,
+            remote_active: false,
+            remote_label: String::new(),
+        };
+        assert_eq!(s.failed_sources(), (false, false));
+        let id = s.push_commit(MeetingTrack::LocalMic, "开始吧。".into(), 5);
+        assert!(s.rename_speaker(id, "张工", true));
+        s.push_commit(MeetingTrack::LocalMic, "我先说。".into(), 9);
+        let names: Vec<_> = s.entries.iter().map(|e| e.speaker.as_str()).collect();
+        assert_eq!(names, ["我", "张工", "现场"]);
+        assert!(s.enrich_context(DocContext::default()).headings_and_terms == "张工");
+
+        // 存盘再打开：都还是麦克风这一路，名字列表以「现场」开头，据此认出是现场会议
+        let md = s.merged_markdown("# 会\n", "会议逐字稿", 9);
+        let parsed = super::super::format::parse_meeting_document(&md, "我");
+        assert!(parsed.entries.iter().all(|e| e.track == MeetingTrack::LocalMic));
+        assert_eq!(parsed.local_label.as_deref(), Some("现场"));
+
+        // 回到线上会议，麦克风又是自己
+        s.remote_target = RemoteAudioTarget::Auto;
+        s.push_commit(MeetingTrack::LocalMic, "散会。".into(), 12);
+        assert_eq!(s.entries.last().unwrap().speaker, "我");
     }
 
     #[test]

@@ -106,6 +106,7 @@ impl MarkdownWorkspace {
         let locale = Self::locale(cx);
         let default_local = locale.text("meeting_speaker_me").to_string();
         let default_remote = locale.text("meeting_speaker_remote").to_string();
+        let room_label = locale.text("meeting_speaker_room").to_string();
 
         // 若文档完全空白，预填简洁的会议纪要骨架（左栏可直接写要点和待办）
         let is_blank = self.doc.blocks.len() <= 1
@@ -162,11 +163,16 @@ impl MarkdownWorkspace {
             self.prefs.meeting_split_ratio,
             existing_entries,
             existing_audio_path,
-            (default_local, default_remote),
+            [default_local, default_remote, room_label],
         );
         session.last_notes_sync_rev = self.doc.revision;
-        if let Some(label) = local_label {
-            session.default_local_label = label;
+        match local_label {
+            // 上次是现场会议，接着录也按现场会议
+            Some(label) if label == session.builtin_labels[2] => {
+                session.remote_target = RemoteAudioTarget::MicOnly;
+            }
+            Some(label) => session.default_local_label = label,
+            None => {}
         }
         // 远端发言都署同一个名字时，续录沿用它；有多个名字就无法判断是谁，用默认名
         let mut remote_names = session
@@ -550,7 +556,7 @@ impl MarkdownWorkspace {
         let Some(current) = self.meeting_tab_markdown(tail.tab_id, cx) else {
             return;
         };
-        tail.entries = format::parse_meeting_document(&current, &tail.builtin_labels.0).entries;
+        tail.entries = format::parse_meeting_document(&current, &tail.builtin_labels[0]).entries;
         tail.entries.extend(added);
         self.write_meeting_into_tab(&tail, window, cx);
         cx.notify();
@@ -670,6 +676,10 @@ impl MarkdownWorkspace {
                         m.speaker_leak_warned = true;
                         cx.notify();
                     }
+                }
+                MeetingEvent::MicTooQuiet => {
+                    m.mic_too_quiet = true;
+                    cx.notify();
                 }
                 MeetingEvent::Paused(p) => {
                     if let MeetingPhase::Recording { paused, .. } = &mut m.phase {
@@ -831,6 +841,7 @@ impl MarkdownWorkspace {
                 return;
             }
             m.remote_target = target;
+            m.mic_too_quiet = false;
         }
         if was_recording {
             self.meeting_service.stop();

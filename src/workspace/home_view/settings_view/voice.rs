@@ -1,4 +1,4 @@
-//! 设置页「语音输入」：离线识别语种、麦克风选择、文档上下文热词偏置，以及 `%LOCALAPPDATA%\Plume\models\asr\` 模型管理。
+//! 设置页「语音」：识别语言、麦克风、参考文档内容、会议录音，以及 `%LOCALAPPDATA%\Plume\models\asr\` 模型管理。
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::switch::Switch;
@@ -54,7 +54,7 @@ impl MarkdownWorkspace {
             });
         }
 
-        // ---- 分组 1：识别偏好 ----
+        // ---- 分组 1：识别 ----
         let lang_key = menu_key("settings-dd-asr-lang", 0);
         let cur_lang = self.prefs.asr_language;
         let lang_control = self
@@ -194,7 +194,7 @@ impl MarkdownWorkspace {
             ),
             settings_row(
                 locale.text("settings_asr_mic").to_string(),
-                Some(locale.text("settings_asr_mic_desc").to_string()),
+                None,
                 mic_control,
                 pal,
             ),
@@ -234,7 +234,7 @@ impl MarkdownWorkspace {
             Some(locale.text("settings_asr_privacy_desc").to_string()),
             action_button("set-asr-open-privacy")
                 .outline()
-                .label(locale.text("asr_open_mic_privacy"))
+                .label(locale.text("settings_open_system_settings"))
                 .on_click(cx.listener(|_, _, _, _| {
                     crate::platform::audio::open_microphone_privacy_settings();
                 }))
@@ -249,7 +249,7 @@ impl MarkdownWorkspace {
             card_shadow,
         );
 
-        // ---- 分组 2：离线语音模型 ----
+        // ---- 分组 2：模型 ----
         let dl_state = self.asr.download.as_ref();
         let any_downloading = dl_state.is_some();
 
@@ -269,31 +269,17 @@ impl MarkdownWorkspace {
                 let desc = if st.installed {
                     locale.format("settings_asr_model_installed", "size", &format_bytes(st.bytes))
                 } else {
-                    locale.format("settings_asr_model_missing", "size", &format!("{:.1} MiB", id.approx_download_mib()))
+                    locale.format("settings_asr_model_missing", "size", &format!("{:.0} MB", id.approx_download_mib()))
                 };
 
                 let controls = if st.installed {
-                    h_flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            action_button(("set-asr-import", ix))
-                                .outline()
-                                .label(locale.text("settings_asr_import"))
-                                .disabled(any_downloading)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.import_local_asr_model(id, window, cx);
-                                })),
-                        )
-                        .child(
-                            action_button(("set-asr-remove", ix))
-                                .ghost()
-                                .label(locale.text("settings_wb_hand_font_remove"))
-                                .disabled(any_downloading)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.remove_asr_model(id, window, cx);
-                                })),
-                        )
+                    action_button(("set-asr-remove", ix))
+                        .ghost()
+                        .label(locale.text("settings_wb_hand_font_remove"))
+                        .disabled(any_downloading)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.remove_asr_model(id, window, cx);
+                        }))
                         .into_any_element()
                 } else {
                     let dl_label = if this_downloading {

@@ -18,6 +18,7 @@ use tinyasr::Event;
 use crate::asr::engine::{
     DocContext, DualTrackMeeting, LoadedAsrModels, MeetingTrack, TrackTranscriptEvent, join_words,
 };
+use crate::asr::gain::AutoGain;
 use crate::asr::models::{AsrLanguage, AsrModelId, resolved_paths_for};
 use crate::asr::wav::StreamingWavWriter;
 
@@ -39,7 +40,7 @@ pub enum RemoteAudioTarget {
     SystemConsole,
     /// 系统默认通信设备回环（`eCommunications`，适配 Teams/Zoom 独立通信通道）
     SystemCommunications,
-    /// 仅麦克风（线下会议室或个人口述，不开启系统回环）
+    /// 现场会议：大家在同一间屋子里，只录麦克风
     MicOnly,
 }
 
@@ -83,6 +84,8 @@ pub enum MeetingEvent {
     },
     /// 检测到多次疑似外放串音，提醒用户佩戴耳机效果更佳
     SpeakerLeakWarning,
+    /// 现场会议的说话声一直太小，提醒把电脑移近
+    MicTooQuiet,
     Paused(bool),
     Stopped {
         audio_path: Option<PathBuf>,
@@ -382,6 +385,9 @@ fn run_meeting_session(
         let mut peak_local = 0.0f32;
         let mut peak_remote = 0.0f32;
         let mut leak_sent = false;
+        // 现场会议离麦克风远，识别前放大；录音文件保持原样
+        let mut auto_gain = (remote_target == RemoteAudioTarget::MicOnly).then(AutoGain::new);
+        let mut quiet_sent = false;
         let mut should_unload_after = false;
 
         // 轨级发言起止时间、近期远端文本与本地峰值 RMS（供文本级残余回声/外放英文幻觉兜底过滤）
@@ -550,8 +556,11 @@ fn run_meeting_session(
                         continue;
                     }
                     let sec = cur_secs();
-                    let (tevs, suppressed) =
-                        dual.push_local_checked(chunk.samples_16k.clone(), chunk.rms);
+                    let mut pcm = chunk.samples_16k.clone();
+                    if let Some(gain) = &mut auto_gain {
+                        gain.process(&mut pcm);
+                    }
+                    let (tevs, suppressed) = dual.push_local_checked(pcm, chunk.rms);
                     if !suppressed {
                         peak_local = peak_local.max(chunk.rms);
                         local_utt.peak_rms = local_utt.peak_rms.max(chunk.rms);
@@ -658,6 +667,11 @@ fn run_meeting_session(
             if !leak_sent && dual.suspect_speaker_leak() {
                 leak_sent = true;
                 let _ = reply.unbounded_send(MeetingEvent::SpeakerLeakWarning);
+            }
+
+            if !quiet_sent && auto_gain.as_ref().is_some_and(AutoGain::too_quiet) {
+                quiet_sent = true;
+                let _ = reply.unbounded_send(MeetingEvent::MicTooQuiet);
             }
 
             if last_level_at.elapsed() >= Duration::from_millis(45) {

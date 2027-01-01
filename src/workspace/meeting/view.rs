@@ -588,11 +588,29 @@ impl MarkdownWorkspace {
                     ),
             );
 
-        // 外放串音温和提醒条（用 `motion::reveal_vertical` 平滑展开/收起）
-        let show_leak = m.speaker_leak_warned && !m.speaker_leak_dismissed;
-        let leak_banner = motion::reveal_vertical(
-            "meeting-echo-banner",
-            show_leak,
+        // 外放串音、声音太小的温和提醒条（用 `motion::reveal_vertical` 平滑展开/收起）
+        type Dismiss = fn(&mut MeetingSession);
+        let notices: [(&'static str, bool, &'static str, &'static str, &'static str, Dismiss); 2] = [
+            (
+                "meeting-echo-banner",
+                m.speaker_leak_warned && !m.speaker_leak_dismissed,
+                "icons/headphones.svg",
+                locale.text("meeting_echo_warning"),
+                "meeting-echo-dismiss",
+                |m| m.speaker_leak_dismissed = true,
+            ),
+            (
+                "meeting-quiet-banner",
+                m.mic_too_quiet,
+                "icons/mic.svg",
+                locale.text("meeting_mic_too_quiet"),
+                "meeting-quiet-dismiss",
+                |m| m.mic_too_quiet = false,
+            ),
+        ];
+        let notice_banners = notices.map(|(id, show, icon, text, dismiss_id, dismiss)| motion::reveal_vertical(
+            id,
+            show,
             h_flex()
                 .w_full()
                 .px(px(12.))
@@ -610,7 +628,7 @@ impl MarkdownWorkspace {
                         .min_w_0()
                         .child(
                             Icon::default()
-                                .path("icons/headphones.svg")
+                                .path(icon)
                                 .size(px(14.))
                                 .flex_none()
                                 .text_color(pal.accent),
@@ -621,26 +639,26 @@ impl MarkdownWorkspace {
                                 .truncate()
                                 .text_size(px(12.))
                                 .text_color(pal.text)
-                                .child(locale.text("meeting_echo_warning")),
+                                .child(text),
                         ),
                 )
                 .child(
-                    Button::new("meeting-echo-dismiss")
+                    Button::new(dismiss_id)
                         .ghost()
                         .xsmall()
                         .compact()
                         .rounded_full()
                         .icon(lucide_icon("icons/x.svg"))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(m) = &mut this.meeting {
-                                m.speaker_leak_dismissed = true;
+                                dismiss(m);
                                 cx.notify();
                             }
                         })),
                 ),
             window,
             cx,
-        );
+        ));
 
         // 音源没打开：明确告诉用户哪一方的发言没有被记录
         let (local_failed, remote_failed) = m.failed_sources();
@@ -894,7 +912,8 @@ impl MarkdownWorkspace {
             cards = cards.child(self.render_live_partial_card(
                 "meeting-live-remote",
                 m.live_remote_epoch,
-                &m.default_remote_label,
+                &m.default_speaker_for(MeetingTrack::RemoteLoopback),
+                false,
                 MeetingTrack::RemoteLoopback,
                 live,
                 reduce,
@@ -905,7 +924,8 @@ impl MarkdownWorkspace {
             cards = cards.child(self.render_live_partial_card(
                 "meeting-live-local",
                 m.live_local_epoch,
-                &m.default_local_label,
+                &m.default_speaker_for(MeetingTrack::LocalMic),
+                !m.in_room(),
                 MeetingTrack::LocalMic,
                 live,
                 reduce,
@@ -978,7 +998,7 @@ impl MarkdownWorkspace {
             .test_support()
             .child(filter_bar)
             .child(source_banner)
-            .child(leak_banner)
+            .children(notice_banners)
             .when_some(state_banner, |d, b| d.child(b))
             .child(scroll_area)
             .into_any_element()
@@ -1000,7 +1020,7 @@ impl MarkdownWorkspace {
         let is_editing = m.editing_entry_id == Some(entry_id);
         let is_renaming = m.renaming_entry_id == Some(entry_id);
         let is_playing = m.playing_entry_id == Some(entry_id);
-        let is_me = entry.track == MeetingTrack::LocalMic;
+        let is_me = entry.track == MeetingTrack::LocalMic && !m.in_room();
         let ts = format_timestamp(entry.start_secs);
 
         // 时间戳胶囊：有保存录音时可点击跳转播放
@@ -1310,12 +1330,12 @@ impl MarkdownWorkspace {
         id: &'static str,
         epoch: u64,
         speaker: &str,
+        is_me: bool,
         track: MeetingTrack,
         live: &LivePartial,
         reduce: bool,
         pal: Palette,
     ) -> AnyElement {
-        let is_me = track == MeetingTrack::LocalMic;
         let (dot_id, wave_id) = match track {
             MeetingTrack::LocalMic => ("meeting-live-local-dot", "meeting-live-local-wave"),
             MeetingTrack::RemoteLoopback => ("meeting-live-remote-dot", "meeting-live-remote-wave"),
@@ -1411,8 +1431,7 @@ impl MarkdownWorkspace {
         let remote_active = recording
             && !paused
             && !remote_muted
-            && !remote_failed
-            && m.remote_target != RemoteAudioTarget::MicOnly;
+            && !remote_failed;
 
         let local_tip = if local_failed {
             locale.text("meeting_mic_unavailable")
@@ -1485,7 +1504,7 @@ impl MarkdownWorkspace {
                             } else {
                                 pal.text_muted
                             })
-                            .child(locale.text("meeting_speaker_me")),
+                            .child(locale.text(if m.in_room() { "meeting_speaker_room" } else { "meeting_speaker_me" })),
                     )
                     .child(render_audio_meter(
                         "meeting-eq-local",
@@ -1495,7 +1514,7 @@ impl MarkdownWorkspace {
                         pal,
                     )),
             )
-            .child(
+            .children((!m.in_room()).then(||
                 h_flex()
                     .id("meeting-mute-remote")
                     .h(px(32.))
@@ -1557,7 +1576,7 @@ impl MarkdownWorkspace {
                         reduce,
                         pal,
                     )),
-            );
+            ));
 
         // 音频源切换下拉胶囊：短标签克制展示，完整设备/进程名置于 Tooltip 与下拉菜单
         let src_key = menu_key("meeting-source-menu", 0);
@@ -1586,8 +1605,8 @@ impl MarkdownWorkspace {
                 locale.text("meeting_source_comms").to_string(),
             ),
             RemoteAudioTarget::MicOnly => (
-                locale.text("meeting_source_mic_only_short").to_string(),
-                locale.text("meeting_source_mic_only").to_string(),
+                locale.text("meeting_source_room_short").to_string(),
+                locale.text("meeting_source_room").to_string(),
             ),
         };
         let source_dropdown = self.menu_trigger(
@@ -1597,7 +1616,7 @@ impl MarkdownWorkspace {
                 .h(px(32.))
                 .px(px(11.))
                 .rounded_full()
-                .icon(lucide_icon("icons/headphones.svg"))
+                .icon(lucide_icon(if m.in_room() { "icons/users.svg" } else { "icons/headphones.svg" }))
                 .label(src_short)
                 .tooltip(src_full)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1612,6 +1631,10 @@ impl MarkdownWorkspace {
                             this.meeting_set_remote_target(RemoteAudioTarget::Auto, window, cx);
                         })
                         .checked(cur == RemoteAudioTarget::Auto),
+                        MenuEntry::item(loc.text("meeting_source_room"), |this, window, cx| {
+                            this.meeting_set_remote_target(RemoteAudioTarget::MicOnly, window, cx);
+                        })
+                        .checked(cur == RemoteAudioTarget::MicOnly),
                     ];
                     #[cfg(windows)]
                     if crate::platform::audio::supports_process_loopback()
@@ -1665,12 +1688,6 @@ impl MarkdownWorkspace {
                             );
                         })
                         .checked(cur == RemoteAudioTarget::SystemCommunications),
-                    );
-                    entries.push(
-                        MenuEntry::item(loc.text("meeting_source_mic_only"), |this, window, cx| {
-                            this.meeting_set_remote_target(RemoteAudioTarget::MicOnly, window, cx);
-                        })
-                        .checked(cur == RemoteAudioTarget::MicOnly),
                     );
                     #[cfg(windows)]
                     {

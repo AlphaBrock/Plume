@@ -7,7 +7,10 @@
 
 pub mod decode;
 pub mod engine;
+#[cfg(test)]
+mod eval;
 pub mod gzip;
+mod gain;
 mod hotwords;
 pub mod meeting_service;
 pub mod models;
