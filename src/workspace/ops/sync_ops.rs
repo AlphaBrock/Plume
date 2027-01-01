@@ -12,10 +12,15 @@ use std::time::Duration;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, ScrollStrategy, Window};
+use gpui_kit::{ClipboardItem, Context, ScrollStrategy, Window};
 
+use crate::links::media::{self, Gather, Gathered, Strays};
+use crate::links;
+use crate::markdown::richtext::is_image_extension;
+use crate::media::picgo;
 use crate::platform;
 use crate::platform::credentials;
+use crate::search;
 use crate::storage::{self, fileio, history, sidebar};
 use crate::sync::config::{ConfigError, RemoteConfig, RemoteKind};
 use crate::sync::conflicts::ConflictCopy;
@@ -144,6 +149,42 @@ fn without_blank_sides(rows: Vec<DiffRow>) -> Vec<DiffRow> {
     if tidied.is_empty() { rows } else { tidied }
 }
 
+/// 笔记旁边放图片的文件夹：按“图像”设置里选的来，选的位置同步不到时用 `assets`
+fn media_dir_for(action: storage::ImageInsertAction, custom: &str, root: &Path, doc: &Path) -> PathBuf {
+    let synced = |dir: &PathBuf| {
+        let inside = sidebar::path_within(dir, root).then(|| links::relative_path(root, dir)).flatten();
+        inside.is_some_and(|path| !scan::is_ignored_path(&format!("{path}/a.png")))
+    };
+    picgo::resolve_copy_target_dir(action, custom, Some(doc))
+        .map(|dir| links::normalize(&dir))
+        .filter(synced)
+        .unwrap_or_else(|| doc.parent().unwrap_or(root).join("assets"))
+}
+
+fn copy_media(locale: Locale, file: &Path, dir: &Path) -> Result<PathBuf, String> {
+    if file.metadata().is_ok_and(|m| m.len() > scan::MAX_FILE_BYTES) {
+        return Err(locale.text("sync_skip_too_large").into());
+    }
+    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let kind = if is_image_extension(ext) { storage::MediaKind::Image } else { storage::MediaKind::Video };
+    storage::copy_media_file_to(dir, kind, file).map_err(|e| e.to_string())
+}
+
+fn gathered_note(locale: Locale, result: &Gathered, waiting: usize) -> Notification {
+    let mut lines = vec![
+        locale.text("sync_gathered").replace("{files}", &result.files.to_string()).replace("{notes}", &result.documents.to_string()),
+    ];
+    if waiting > 0 {
+        lines.push(locale.format("sync_gather_unsaved", "count", &waiting));
+    }
+    lines.extend(result.failed.iter().take(5).map(|(path, why)| format!("{}: {why}", file_label(path))));
+    if result.failed.len() > 5 {
+        lines.push(format!("… {}", result.failed.len()));
+    }
+    let text = lines.join("\n");
+    if waiting == 0 && result.failed.is_empty() { Notification::success(text) } else { Notification::warning(text) }
+}
+
 impl MarkdownWorkspace {
     // ---- 浮层 ----
 
@@ -175,6 +216,7 @@ impl MarkdownWorkspace {
             })
             .detach();
         }
+        self.find_strays(cx);
         self.show_sync_tab(tab, window, cx);
     }
 
@@ -282,6 +324,93 @@ impl MarkdownWorkspace {
     fn after_sync_wrote_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_workspace_tree(None, cx);
         self.sync_open_tabs_from_disk(window, cx);
+    }
+
+    // ---- 工作区外的图片、视频和音频 ----
+
+    /// 这个文件夹用 Git 或云端同步
+    fn is_synced(&self, root: &Path) -> bool {
+        self.prefs.uses_git_sync(root) || self.prefs.sync_remote(root).is_some()
+    }
+
+    /// 正在编辑的文档在开了同步的文件夹里时，新插入的图片和视频该放在哪里：放在外面就同步不到别的电脑
+    pub(in crate::workspace) fn synced_media_dir(&self) -> Option<PathBuf> {
+        let (root, doc) = (self.folder_root.as_deref()?, self.doc.file_path.as_deref()?);
+        (sidebar::path_within(doc, root) && self.is_synced(root))
+            .then(|| media_dir_for(self.prefs.image_insert_action, &self.prefs.image_custom_path, root, doc))
+    }
+
+    /// 后台看看有没有换台电脑就打不开的图片
+    fn find_strays(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.sync.root.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn({
+                    let root = root.clone();
+                    async move {
+                        let documents = search::collect_markdown_files(&root, &|| false);
+                        media::find(&documents, &root, &|doc| search::read_text(doc), &|| false)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sync.root.as_deref() == Some(&root) {
+                    this.sync.strays = Some(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 浮层里要不要提醒有图片同步不过去
+    pub(in crate::workspace) fn stray_warning(&self) -> Option<&Strays> {
+        let used = self.sync.drive.is_some() || self.sync.root.as_deref().is_some_and(|r| self.is_synced(r));
+        self.sync.strays.as_ref().filter(|s| used && !s.is_empty())
+    }
+
+    /// 把这些文件复制到笔记旁边，并改好笔记里的地址。有没保存修改的笔记先不动
+    pub(in crate::workspace) fn gather_strays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(root), Some(strays)) = (self.sync.root.clone(), self.sync.strays.clone()) else { return };
+        let (action, custom) = (self.prefs.image_insert_action, self.prefs.image_custom_path.clone());
+        let unsaved = self.unsaved_in(&root);
+        let (waiting, documents): (Vec<_>, Vec<_>) =
+            strays.documents.into_iter().partition(|doc| unsaved.iter().any(|u| sidebar::same_path(u, doc)));
+        let locale = Self::locale(cx);
+        self.run_sync_job(
+            JobKind::GatherMedia,
+            window,
+            cx,
+            move |job| {
+                let dir_for = |doc: &Path| media_dir_for(action, &custom, &job.root, doc);
+                let copy = |file: &Path, dir: &Path| copy_media(locale, file, dir);
+                let mut gather = Gather::new(&job.root, &dir_for, &copy);
+                job.progress.1.store(documents.len(), Ordering::Relaxed);
+                for (ix, doc) in documents.iter().enumerate() {
+                    if job.cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match search::edit_file(doc, |text| gather.rewrite(text, doc)) {
+                        Ok(0) => {}
+                        Ok(_) => gather.result.documents += 1,
+                        Err(err) => gather.result.failed.push((doc.clone(), err.to_string())),
+                    }
+                    job.progress.0.store(ix + 1, Ordering::Relaxed);
+                }
+                gather.result
+            },
+            move |this, current, result: Gathered, window, cx| {
+                this.after_sync_wrote_files(window, cx);
+                window.push_notification(gathered_note(locale, &result, waiting.len()), cx);
+                if current {
+                    this.sync.strays = None;
+                    this.find_strays(cx);
+                    this.sync.cloud.report = None;
+                    this.sync.cloud.preview = None;
+                    this.show_sync_tab(this.sync.tab, window, cx);
+                }
+            },
+        );
     }
 
     // ---- 冲突副本 ----
@@ -767,6 +896,16 @@ impl MarkdownWorkspace {
             _ => None,
         };
         self.sync.cloud.error = problem.map(str::to_string);
+        // 局域网里的明文地址：第一次点只提醒，再点才连。已经在用的地址不再问
+        if problem.is_none() && config.check().is_ok_and(|e| e.exposes_password()) {
+            let known = self.prefs.sync_remote(&root).is_some_and(|old| old.endpoint == config.endpoint)
+                || self.sync.cloud.plain_http.as_ref() == Some(&config.endpoint);
+            if !known {
+                self.sync.cloud.plain_http = Some(config.endpoint);
+                cx.notify();
+                return;
+            }
+        }
         cx.notify();
         let (None, Some(secret)) = (problem, secret) else { return };
         self.run_sync_job(
@@ -797,6 +936,14 @@ impl MarkdownWorkspace {
                 }
             },
         );
+    }
+
+    /// 复制一份只够同步用的权限策略，桶名和文件夹用填好的
+    pub(in crate::workspace) fn copy_s3_policy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let read = |input: &gpui_kit::Entity<gpui_kit::component::input::InputState>| input.read(cx).value().to_string();
+        let config = RemoteConfig { bucket: read(&self.sync.inputs.bucket), prefix: read(&self.sync.inputs.prefix), ..RemoteConfig::default() };
+        cx.write_to_clipboard(ClipboardItem::new_string(config.least_privilege_policy()));
+        window.push_notification(Notification::success(Self::locale(cx).text("sync_s3_policy_copied")), cx);
     }
 
     /// 换上新的设置，不再有人用的旧密码一起删掉

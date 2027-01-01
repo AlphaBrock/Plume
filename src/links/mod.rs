@@ -7,6 +7,8 @@
 //! 双链只写文件名时可能有几个同名文件，按这个顺序取：和写链接的文档同一个文件夹的 →
 //! 离工作区根目录最近的 → 路径按字母排在前面的。
 
+pub mod media;
+
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;

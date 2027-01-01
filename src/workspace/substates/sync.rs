@@ -10,6 +10,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Entity, ListAlignment, ListState, UniformListScrollHandle, Window, px};
 
+use crate::links::media::Strays;
 use crate::storage::sidebar::same_path;
 use crate::sync::config::RemoteKind;
 use crate::sync::conflicts::ConflictCopy;
@@ -95,6 +96,7 @@ pub(in crate::workspace) enum JobKind {
     CloudTest,
     CloudPreview,
     CloudSync,
+    GatherMedia,
 }
 
 /// 正在后台跑的操作；同一时间只有一个
@@ -157,6 +159,8 @@ pub(in crate::workspace) struct CloudPanel {
     pub(in crate::workspace) error: Option<String>,
     /// 要删的文件很多，等用户再点一次
     pub(in crate::workspace) confirm_deletes: bool,
+    /// 提醒过“密码会明文经过局域网”的地址，再点一次才连
+    pub(in crate::workspace) plain_http: Option<String>,
 }
 
 pub(in crate::workspace) struct SyncState {
@@ -166,6 +170,8 @@ pub(in crate::workspace) struct SyncState {
     pub(in crate::workspace) root: Option<PathBuf>,
     /// 放在哪个同步盘里
     pub(in crate::workspace) drive: Option<CloudDrive>,
+    /// 换台电脑就打不开的图片、视频和音频
+    pub(in crate::workspace) strays: Option<Strays>,
 
     pub(in crate::workspace) copies: Rc<Vec<ConflictCopy>>,
     pub(in crate::workspace) scanning: bool,
@@ -198,6 +204,7 @@ impl SyncState {
             tab: SyncTab::Conflicts,
             root: None,
             drive: None,
+            strays: None,
             copies: Rc::default(),
             scanning: false,
             scan_again: false,
@@ -234,6 +241,7 @@ impl SyncState {
         }
         self.root = root.map(Path::to_path_buf);
         self.drive = None;
+        self.strays = None;
         self.copies = Rc::default();
         self.selected_copy = None;
         self.git = GitPanel { git: self.git.git.take(), ..GitPanel::default() };

@@ -6,8 +6,8 @@ use crate::sync::crypto::md5_hex;
 use crate::sync::test_util::temp_dir;
 
 #[derive(Default)]
-struct Cloud {
-    files: Mutex<BTreeMap<String, (Vec<u8>, RemoteVersion)>>,
+pub(super) struct Cloud {
+    pub(super) files: Mutex<BTreeMap<String, (Vec<u8>, RemoteVersion)>>,
     counter: AtomicUsize,
     reads: AtomicUsize,
     /// 再过几次写入就断网
@@ -24,9 +24,13 @@ impl Cloud {
     }
 
     fn store(&self, path: &str, bytes: &[u8]) -> RemoteVersion {
+        self.insert(&mut guard(&self.files), path, bytes)
+    }
+
+    fn insert(&self, files: &mut BTreeMap<String, (Vec<u8>, RemoteVersion)>, path: &str, bytes: &[u8]) -> RemoteVersion {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         let v = RemoteVersion::new(Some(&format!("v{n}-{}", md5_hex(bytes))), None, bytes.len() as u64);
-        guard(&self.files).insert(path.into(), (bytes.to_vec(), v.clone()));
+        files.insert(path.into(), (bytes.to_vec(), v.clone()));
         v
     }
 
@@ -53,7 +57,9 @@ impl Remote for Cloud {
     }
 
     fn write(&self, path: &str, bytes: &[u8], expect: Expect<'_>) -> Result<RemoteVersion, RemoteError> {
-        let now = guard(&self.files).get(path).map(|(_, v)| v.clone());
+        // 检查版本和写入之间一直占着锁：真的服务器也是一步完成的
+        let mut files = guard(&self.files);
+        let now = files.get(path).map(|(_, v)| v.clone());
         let fits = match (expect, &now) {
             (Expect::Absent, None) => true,
             (Expect::Version(v), Some(now)) => now.same_as(v),
@@ -65,13 +71,13 @@ impl Remote for Cloud {
         if let Some(left) = guard(&self.fail_after).as_mut() {
             if *left == 0 {
                 if self.lost_answer.load(Ordering::Relaxed) {
-                    self.store(path, bytes);
+                    self.insert(&mut files, path, bytes);
                 }
                 return Err(RemoteError::Network("down".into()));
             }
             *left -= 1;
         }
-        Ok(self.store(path, bytes))
+        Ok(self.insert(&mut files, path, bytes))
     }
 
     fn delete(&self, path: &str, version: &RemoteVersion) -> Result<(), RemoteError> {
@@ -84,14 +90,14 @@ impl Remote for Cloud {
     }
 }
 
-struct Computer {
-    dir: PathBuf,
+pub(super) struct Computer {
+    pub(super) dir: PathBuf,
     trashed: Mutex<Vec<PathBuf>>,
     unsaved: Vec<PathBuf>,
 }
 
 impl Computer {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let dir = temp_dir(name);
         std::fs::create_dir_all(dir.join("notes")).unwrap();
         Self { dir, trashed: Mutex::default(), unsaved: Vec::new() }
@@ -101,7 +107,7 @@ impl Computer {
         scan::local_path(&self.dir.join("notes"), rel)
     }
 
-    fn write(&self, rel: &str, text: &str) {
+    pub(super) fn write(&self, rel: &str, text: &str) {
         let p = self.path(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, text).unwrap();
@@ -347,4 +353,26 @@ fn touched_files_are_not_sent_again() {
     a.sync(&cloud);
     assert_eq!(cloud.counter.load(Ordering::Relaxed), before);
     assert_eq!(cloud.reads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn big_and_deep_folders_sync_completely() {
+    let (cloud, a, b) = (Cloud::default(), Computer::new("big-a"), Computer::new("big-b"));
+    // 目录树最多显示 5000 个文件、8 层，同步不能受它限制
+    let deep = (1..=15).map(|n| format!("{n}/")).collect::<String>() + "最深.md";
+    a.write(&deep, "deep");
+    for n in 0..5200 {
+        let p = a.path(&format!("{}/{n}.md", n % 50));
+        if n < 50 {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(p, n.to_string()).unwrap();
+    }
+    assert_eq!(a.sync(&cloud).uploaded, 5201);
+    assert_eq!(b.sync(&cloud).downloaded, 5201);
+    assert_eq!((b.content(&deep).as_deref(), b.content("49/5199.md").as_deref()), (Some("deep"), Some("5199")));
+    // 再看一遍时什么都不用做，也不用再读云端
+    let reads = cloud.reads.load(Ordering::Relaxed);
+    assert!(a.actions(&cloud).is_empty() && b.actions(&cloud).is_empty());
+    assert_eq!(cloud.reads.load(Ordering::Relaxed), reads);
 }

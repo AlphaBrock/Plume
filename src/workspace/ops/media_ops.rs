@@ -95,22 +95,43 @@ impl MarkdownWorkspace {
         if lower.starts_with("http://") || lower.starts_with("https://") {
             return Some((src.to_string(), None));
         }
-        let target_dir = crate::media::picgo::resolve_copy_target_dir(
-            self.prefs.image_insert_action,
-            &self.prefs.image_custom_path,
-            self.doc.file_path.as_deref(),
-        )
-        .or_else(|| storage::media_library_dated_dir(storage::MediaKind::Image))?;
+        let target_dir = self.image_target_dir().or_else(|| storage::media_library_dated_dir(storage::MediaKind::Image))?;
         let library = storage::media_library_root(storage::MediaKind::Image);
         let (path, owns_copy) = store_html_image(src, &target_dir, library.as_deref())?;
-        let url = crate::media::picgo::format_local_image_markdown_path(
-            &path,
+        let url = self.image_address(&path);
+        Some((url.clone(), Some(PastedImage { url, path, owns_copy })))
+    }
+
+    /// 新图片存到哪个文件夹；`None` 表示按「图像」偏好不复制，或者放进图片库
+    fn image_target_dir(&self) -> Option<PathBuf> {
+        let action = self.prefs.image_insert_action;
+        // 要传到图床的不留在本地；其余的在开了同步的文件夹里都得跟着文档走
+        let synced = (action != storage::ImageInsertAction::Upload).then(|| self.synced_media_dir()).flatten();
+        synced.or_else(|| {
+            crate::media::picgo::resolve_copy_target_dir(action, &self.prefs.image_custom_path, self.doc.file_path.as_deref())
+        })
+    }
+
+    /// 文件和正在编辑的文档在同一个开了同步的文件夹里，会一起传到别的电脑
+    fn syncs_with_document(&self, path: &Path) -> bool {
+        self.synced_media_dir().is_some() && self.folder_root.as_deref().is_some_and(|root| sidebar::path_within(path, root))
+    }
+
+    /// 写进 Markdown 的图片地址。会一起同步的写相对路径，别的电脑上才找得到
+    fn image_address(&self, path: &Path) -> String {
+        crate::media::picgo::format_local_image_markdown_path(
+            path,
             self.doc.file_path.as_deref(),
-            self.prefs.image_prefer_relative,
+            self.prefs.image_prefer_relative || self.syncs_with_document(path),
             self.prefs.image_prepend_dot_slash,
             self.prefs.image_escape_url,
-        );
-        Some((url.clone(), Some(PastedImage { url, path, owns_copy })))
+        )
+    }
+
+    /// 视频和音频的地址，写法同上；放在 HTML 里，不用转义空格
+    fn video_address(&self, path: &Path) -> String {
+        let relative = self.syncs_with_document(path);
+        crate::media::picgo::format_local_image_markdown_path(path, self.doc.file_path.as_deref(), relative, false, false)
     }
 
     /// 粘贴的内容已经进了文档：里面存到本地的图按「插入后上传」的设置排队上传
@@ -137,13 +158,7 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let display_path = crate::media::picgo::format_local_image_markdown_path(
-            stored_path,
-            self.doc.file_path.as_deref(),
-            self.prefs.image_prefer_relative,
-            self.prefs.image_prepend_dot_slash,
-            self.prefs.image_escape_url,
-        );
+        let display_path = self.image_address(stored_path);
         let base_dir = self.asset_base_dir();
         if let Some(cached) = pre_decoded {
             image_cache::seed_cached_image(&display_path, base_dir.as_deref(), cached);
@@ -199,12 +214,7 @@ impl MarkdownWorkspace {
             return;
         }
 
-        let target_dir = crate::media::picgo::resolve_copy_target_dir(
-            action,
-            &self.prefs.image_custom_path,
-            self.doc.file_path.as_deref(),
-        );
-        let saved = match target_dir {
+        let saved = match self.image_target_dir() {
             Some(dir) => storage::write_media_bytes_to(
                 &dir,
                 storage::MediaKind::Image,
@@ -258,25 +268,20 @@ impl MarkdownWorkspace {
             self.upload_inserted_image(placeholder_url, path, false, window, cx);
             return;
         }
-        let stored_path = match action {
-            storage::ImageInsertAction::NoAction => path,
-            _ => match crate::media::picgo::resolve_copy_target_dir(
-                action,
-                &self.prefs.image_custom_path,
-                self.doc.file_path.as_deref(),
-            ) {
-                Some(target_dir) => {
-                    if path.parent().is_some_and(|p| sidebar::same_path(p, &target_dir)) {
-                        path
-                    } else {
-                        storage::copy_media_file_to(&target_dir, storage::MediaKind::Image, &path)
-                            .unwrap_or(path)
-                    }
+        let stored_path = match self.image_target_dir() {
+            _ if self.syncs_with_document(&path) => path,
+            Some(target_dir) => {
+                if path.parent().is_some_and(|p| sidebar::same_path(p, &target_dir)) {
+                    path
+                } else {
+                    storage::copy_media_file_to(&target_dir, storage::MediaKind::Image, &path)
+                        .unwrap_or(path)
                 }
-                None => self
-                    .cache_and_format_media_path(storage::MediaKind::Image, &path)
-                    .0,
-            },
+            }
+            None if action == storage::ImageInsertAction::NoAction => path,
+            None => self
+                .cache_and_format_media_path(storage::MediaKind::Image, &path)
+                .0,
         };
         self.insert_local_image_formatted(alt, &stored_path, None, window, cx);
     }
@@ -304,18 +309,31 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn insert_video_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.syncs_with_document(&path) {
+            self.insert_video_raw(self.video_address(&path), window, cx);
+            return;
+        }
+        let size = fs::metadata(&path).map(|meta| meta.len());
+        let small = size.as_ref().is_ok_and(|size| *size <= VIDEO_COPY_INLINE_BYTES);
+        // 大到同步不了的，复制进工作区也没用，照旧放进视频库
+        let synced = self.synced_media_dir().filter(|_| size.is_ok_and(|size| size <= crate::sync::scan::MAX_FILE_BYTES));
+        if let (true, Some(dir)) = (small, &synced) {
+            let stored = storage::copy_media_file_to(dir, storage::MediaKind::Video, &path).unwrap_or(path);
+            self.insert_video_raw(self.video_address(&stored), window, cx);
+            return;
+        }
         let in_library = storage::media_library_root(storage::MediaKind::Video).is_some_and(|root| path.starts_with(root));
-        let small = fs::metadata(&path).is_ok_and(|meta| meta.len() <= VIDEO_COPY_INLINE_BYTES);
-        if in_library || small {
+        if synced.is_none() && (in_library || small) {
             let (_, display_path) = self.cache_and_format_media_path(storage::MediaKind::Video, &path);
             self.insert_video_raw(display_path, window, cx);
             return;
         }
-        // 大文件要复制好几秒：先指向原文件插进去，后台复制好了再换成媒体库里的那份。
+        // 大文件要复制好几秒：先指向原文件插进去，后台复制好了再换成复制出来的那份。
         // 中途退出、撤销、标签关掉或者复制失败，文档里都还是能放的原文件
         let original = storage::markdown_abs_path(&path);
         self.insert_video_raw(original.clone(), window, cx);
-        let Some(dir) = storage::media_library_dated_dir(storage::MediaKind::Video) else {
+        let relative_to = synced.as_ref().and(self.doc.file_path.clone());
+        let Some(dir) = synced.or_else(|| storage::media_library_dated_dir(storage::MediaKind::Video)) else {
             return;
         };
         let tab_id = self.tabs.get(self.active_tab).map_or(0, |tab| tab.id);
@@ -324,7 +342,10 @@ impl MarkdownWorkspace {
                 .background_spawn(async move { storage::copy_media_file_to(&dir, storage::MediaKind::Video, &path) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match copied {
-                Ok(stored) => this.replace_video_src(tab_id, &original, &storage::markdown_abs_path(&stored), window, cx),
+                Ok(stored) => {
+                    let new = crate::media::picgo::format_local_image_markdown_path(&stored, relative_to.as_deref(), true, false, false);
+                    this.replace_video_src(tab_id, &original, &new, window, cx);
+                }
                 Err(error) => {
                     let msg = Self::locale(cx).format("video_copy_failed_notice", "error", &error);
                     window.push_notification(Notification::warning(msg), cx);

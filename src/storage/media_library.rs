@@ -271,6 +271,8 @@ pub fn copy_media_file_to(dir: &Path, kind: MediaKind, source: &Path) -> io::Res
     // 同一份媒体反复拖进来只存一份；文件名里的哈希只用来找候选，复用前还要核对内容
     let meta_len = fs::metadata(source)?.len();
     let hash = file_content_hash(source, meta_len)?;
+    // 从图片库里复制时名字已经带着哈希，不再加一遍
+    let stem = stem.strip_suffix(&format!("-{hash:016x}")).unwrap_or(stem);
     let clean_stem = sanitize_media_stem(
         stem,
         match kind {

@@ -90,6 +90,33 @@ impl RemoteConfig {
         format!("Plume sync: {}@{host}", self.user.trim())
     }
 
+    /// 只够同步用的 S3 权限策略（AWS 的写法，MinIO 等自建服务也认）：列出这个文件夹，读、写、删除里面的文件
+    pub fn least_privilege_policy(&self) -> String {
+        let bucket = match self.bucket.trim() {
+            "" => "YOUR-BUCKET",
+            name => name,
+        };
+        let prefix = match self.clean_prefix() {
+            p if p.is_empty() => p,
+            p => p + "/",
+        };
+        let mut list = serde_json::json!({
+            "Effect": "Allow",
+            "Action": "s3:ListBucket",
+            "Resource": format!("arn:aws:s3:::{bucket}"),
+        });
+        if !prefix.is_empty() {
+            list["Condition"] = serde_json::json!({ "StringLike": { "s3:prefix": format!("{prefix}*") } });
+        }
+        let files = serde_json::json!({
+            "Effect": "Allow",
+            "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+            "Resource": format!("arn:aws:s3:::{bucket}/{prefix}*"),
+        });
+        let policy = serde_json::json!({ "Version": "2012-10-17", "Statement": [list, files] });
+        serde_json::to_string_pretty(&policy).unwrap_or_default()
+    }
+
     /// 签名用的区域：没填就从常见的地址写法里取
     pub fn effective_region(&self) -> String {
         let set = self.region.trim();
@@ -142,6 +169,14 @@ mod tests {
             assert_eq!(c.effective_region(), region, "{endpoint}");
             assert_eq!(c.bucket_in_host(&c.check().unwrap()), in_host, "{endpoint}");
         }
+    }
+
+    #[test]
+    fn the_policy_covers_only_this_folder() {
+        let whole = RemoteConfig { bucket: "b".into(), ..Default::default() }.least_privilege_policy();
+        assert!(whole.contains("arn:aws:s3:::b/*") && !whole.contains("Condition"), "{whole}");
+        let folder = RemoteConfig { bucket: "b".into(), prefix: "/a/n/".into(), ..Default::default() }.least_privilege_policy();
+        assert!(folder.contains("arn:aws:s3:::b/a/n/*") && folder.contains("\"s3:prefix\": \"a/n/*\""), "{folder}");
     }
 
     #[test]

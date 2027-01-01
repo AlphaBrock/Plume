@@ -20,6 +20,7 @@ use crate::sync::config::RemoteKind;
 use crate::sync::engine::Report;
 use crate::sync::git::{self, Change, ChangeKind, GitError};
 use crate::sync::merge::Choice;
+use crate::sync::placeholder::CloudDrive;
 use crate::sync::plan::{Action, Item};
 use crate::sync::scan::{SkipReason, Skipped};
 use crate::ui::i18n::Locale;
@@ -322,7 +323,33 @@ impl MarkdownWorkspace {
         let drive = self.drive_warning().map(|drive| {
             notice_bar("icons/triangle-alert.svg", pal.accent, locale.format("sync_drive_warning", "name", &drive.name()), pal)
         });
-        v_flex().size_full().child(header).children(drive).child(body).into_any_element()
+        let icloud = (self.sync.drive == Some(CloudDrive::ICloud))
+            .then(|| notice_bar("icons/triangle-alert.svg", pal.accent, locale.text("sync_icloud_warning"), pal));
+        let strays = self.render_stray_notice(pal, cx);
+        v_flex().size_full().child(header).children(drive).children(icloud).children(strays).child(body).into_any_element()
+    }
+
+    /// 有图片在别的电脑上会打不开时的提醒，旁边的按钮把它们放进工作区
+    fn render_stray_notice(&self, pal: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let locale = Self::locale(cx);
+        let strays = self.stray_warning()?;
+        let mut text = Vec::new();
+        if strays.files > 0 {
+            let size = format!("{:.1} MB", (strays.bytes as f64 / 1_048_576.).max(0.1));
+            text.push(locale.text("sync_strays").replace("{count}", &strays.files.to_string()).replace("{size}", &size));
+        }
+        if strays.absolute > 0 {
+            text.push(locale.format("sync_absolute", "count", &strays.absolute));
+        }
+        text.push(locale.text("sync_strays_fix").into());
+        let bar = notice_bar("icons/image.svg", pal.accent, text.join(" "), pal).child(
+            action_button("sync-gather")
+                .outline()
+                .label(locale.text("sync_gather"))
+                .disabled(self.sync.job.is_some())
+                .on_click(cx.listener(|this, _, window, cx| this.gather_strays(window, cx))),
+        );
+        Some(bar)
     }
 
     /// 左边列表、右边内容的两栏
@@ -527,6 +554,7 @@ impl MarkdownWorkspace {
             .into(),
             JobKind::CloudPreview => locale.text("sync_comparing").into(),
             JobKind::CloudSync => format!("{} {done} / {total}", locale.text("sync_transferring")),
+            JobKind::GatherMedia => format!("{} {done} / {total}", locale.text("sync_gathering")),
         };
         Some(
             h_flex()
@@ -772,6 +800,9 @@ impl MarkdownWorkspace {
         };
         let first = panel.preview.as_ref().is_some_and(|p| p.known == 0 && p.visible().next().is_some());
         let first = first.then(|| notice_bar("icons/info.svg", pal.accent, locale.text("sync_first_time"), pal));
+        // 服务器不拦着旧内容盖新内容：如实告诉用户还剩多大的风险
+        let unguarded = (!config.abilities.match_on_write)
+            .then(|| notice_bar("icons/info.svg", pal.text_muted, locale.text("sync_unguarded"), pal));
         let confirm = panel.confirm_deletes.then(|| {
             notice_bar("icons/triangle-alert.svg", pal.diff_removed, locale.text("sync_confirm_deletes"), pal)
         });
@@ -818,6 +849,7 @@ impl MarkdownWorkspace {
             .min_h_0()
             .w_full()
             .children(error)
+            .children(unguarded)
             .children(first)
             .children(confirm)
             .child(div().flex_1().min_h_0().w_full().child(content))
@@ -842,6 +874,9 @@ impl MarkdownWorkspace {
             .child(Tab::new().label("WebDAV"));
         let secret = text_field::input(&inputs.secret).mask_toggle().h(px(34.)).into_any_element();
         let secret_hint = connected.then(|| locale.text("sync_secret_unchanged")).or(Some(locale.text("sync_secret_hint")));
+        let plain_http = self.sync.cloud.plain_http.as_ref().is_some_and(|url| *url == inputs.endpoint.read(cx).value().trim());
+        let plain_http_note =
+            plain_http.then(|| notice_bar("icons/triangle-alert.svg", pal.accent, locale.text("sync_plain_http"), pal));
         let form = v_flex()
             .w_full()
             .max_w(px(620.))
@@ -870,7 +905,19 @@ impl MarkdownWorkspace {
             })
             .child(field(locale.text("sync_prefix"), Some(locale.text("sync_prefix_hint")), text_input(&inputs.prefix), pal))
             .child(field(if s3 { "Access Key ID" } else { locale.text("sync_user") }, None, text_input(&inputs.user), pal))
-            .child(field(if s3 { "Secret Access Key" } else { locale.text("sync_password") }, secret_hint, secret, pal));
+            .child(field(if s3 { "Secret Access Key" } else { locale.text("sync_password") }, secret_hint, secret, pal))
+            .when(s3, |d| {
+                d.child(field(
+                    locale.text("sync_s3_policy"),
+                    Some(locale.text("sync_s3_policy_hint")),
+                    h_flex()
+                        .child(action_button("sync-s3-policy").outline().label(locale.text("sync_s3_policy_copy")).on_click(cx.listener(
+                            |this, _, window, cx| this.copy_s3_policy(window, cx),
+                        )))
+                        .into_any_element(),
+                    pal,
+                ))
+            });
         let footer = footer(pal)
             .when(connected, |d| {
                 d.child(
@@ -896,7 +943,7 @@ impl MarkdownWorkspace {
             .child(
                 action_button("sync-cloud-test")
                     .primary()
-                    .label(locale.text("sync_test_and_save"))
+                    .label(if plain_http { locale.text("sync_connect_anyway") } else { locale.text("sync_test_and_save") })
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| this.test_cloud(window, cx))),
             );
@@ -905,6 +952,7 @@ impl MarkdownWorkspace {
             .min_h_0()
             .w_full()
             .children(error)
+            .children(plain_http_note)
             .child(
                 div()
                     .id("sync-cloud-form")

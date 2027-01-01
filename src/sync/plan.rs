@@ -3,9 +3,10 @@
 //! 原则：只有一边变了就跟着变的那边；两边都变了就是冲突，两份都留；
 //! 一边删了、一边改了，留改过的；没有记录（第一次同步）时从不删除。
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::baseline::BaseEntry;
+use super::conflicts;
 use super::remote::{RemoteFile, RemoteVersion};
 use super::scan::{LocalFile, Stamp};
 
@@ -70,6 +71,34 @@ pub struct Sides<'a> {
 }
 
 pub fn plan(sides: &Sides<'_>) -> Vec<Item> {
+    let mut items = plan_each(sides);
+    keep_resolved(&mut items);
+    items
+}
+
+/// 冲突副本是哪个文件的（都是 `scan::key` 的写法）；不是冲突副本返回 `None`
+pub fn original_key(key: &str) -> Option<String> {
+    let at = key.rfind('/').map_or(0, |i| i + 1);
+    conflicts::parse_copy_name(&key[at..]).map(|(name, _)| format!("{}{name}", &key[..at]))
+}
+
+/// 处理完冲突后副本会被删掉，因为内容已经并进原文件，所以原文件要当成刚改过的：
+/// 哪怕它正好和上次同步时一样，也不能跟着别的电脑删掉或换掉，不然两份都没了
+fn keep_resolved(items: &mut [Item]) {
+    let copies: HashMap<String, Action> = items.iter().filter_map(|i| Some((original_key(&i.key)?, i.action))).collect();
+    for item in items {
+        item.action = match (copies.get(&item.key), item.action) {
+            // 副本在这边处理，原文件在别处删了或改了
+            (Some(Action::DeleteRemote), Action::DeleteLocal) => Action::Upload,
+            (Some(Action::DeleteRemote), Action::Download) if item.local.is_some() => Action::Conflict,
+            // 副本在别处处理，原文件在这边删的
+            (Some(Action::DeleteLocal), Action::DeleteRemote) => Action::Download,
+            _ => continue,
+        };
+    }
+}
+
+fn plan_each(sides: &Sides<'_>) -> Vec<Item> {
     let keys: BTreeSet<&String> = sides.local.keys().chain(sides.remote.keys()).chain(sides.base.keys()).collect();
     keys.into_iter()
         .filter(|key| !sides.skip.contains(*key))
@@ -191,6 +220,27 @@ mod tests {
         assert_eq!(items[1].action, Action::Forget);
         let skip = HashSet::from(["a".to_string(), "b".to_string()]);
         assert!(plan(&Sides { skip: &skip, ..sides }).is_empty());
+    }
+
+    #[test]
+    fn a_resolved_conflict_keeps_the_original() {
+        let (note, copy) = ("夹/a.md", "夹/a (conflict copy 2026-01-01 093012).md");
+        let none = HashSet::new();
+        // 返回（副本，原文件）怎么办；`there` 里的版本号不是 1 就是别的电脑改过
+        let actions = |here: &[&str], there: &[(&str, u64)]| {
+            let file = |p: &&str| (p.to_string(), Local { file: LocalFile { path: p.to_string(), stamp: stamp(1) }, hash: None });
+            let local = here.iter().map(file).collect();
+            let remote = there.iter().map(|(p, v)| (p.to_string(), RemoteFile { path: p.to_string(), version: version(*v) })).collect();
+            let known = [note, copy].map(|p| (p.to_string(), base(1))).into();
+            let items = plan(&Sides { local: &local, remote: &remote, base: &known, skip: &none, identical: &none });
+            items.into_iter().map(|i| i.action).collect::<Vec<_>>()
+        };
+        assert_eq!(actions(&[note], &[(copy, 1)]), [Action::DeleteRemote, Action::Upload]);
+        assert_eq!(actions(&[copy], &[(note, 1)]), [Action::DeleteLocal, Action::Download]);
+        assert_eq!(actions(&[note], &[(copy, 1), (note, 2)]), [Action::DeleteRemote, Action::Conflict]);
+        // 两份是同一边删的，那就是真的不要了
+        assert_eq!(actions(&[], &[(note, 1), (copy, 1)]), [Action::DeleteRemote, Action::DeleteRemote]);
+        assert_eq!(actions(&[note, copy], &[]), [Action::DeleteLocal, Action::DeleteLocal]);
     }
 
     #[test]

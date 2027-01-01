@@ -71,6 +71,15 @@ fn attr_range(tag: &str, name: &str) -> Option<(Range<usize>, bool)> {
 /// `html` 里图片的地址，按出现顺序：`<img src>`，和 `<picture>` 里 `<source srcset>` 的第一个。
 /// 注释、代码、脚本里写的不算
 pub fn image_srcs(html: &str) -> Vec<ImageSrc> {
+    find_srcs(html, false)
+}
+
+/// 同 [`image_srcs`]，另外也找视频和音频：`<video>`、`<audio>` 和里面 `<source>` 的 `src`
+pub fn media_srcs(html: &str) -> Vec<ImageSrc> {
+    find_srcs(html, true)
+}
+
+fn find_srcs(html: &str, av: bool) -> Vec<ImageSrc> {
     let mut out = Vec::new();
     let mut from = 0;
     let mut in_picture = false;
@@ -100,7 +109,7 @@ pub fn image_srcs(html: &str) -> Vec<ImageSrc> {
                 from = end + close;
             }
             "picture" => in_picture = true,
-            "img" => {
+            "img" | "video" | "audio" | "source" if name == "img" || (av && !(name == "source" && in_picture)) => {
                 if let Some((range, quoted)) = attr_range(tag, "src") {
                     let url = decode_entities(&tag[range.clone()]);
                     if !url.is_empty() {
@@ -130,6 +139,15 @@ mod tests {
 
     fn urls(html: &str) -> Vec<String> {
         image_srcs(html).into_iter().map(|s| s.url).collect()
+    }
+
+    #[test]
+    fn videos_and_audio_are_found_only_when_asked() {
+        let html = "<video src=\"a.mp4\" controls></video><video><source src='b.webm'></video><audio src=c.mp3></audio>\
+            <picture><source src=\"no.png\" srcset=\"d.png\"></picture>";
+        let all: Vec<String> = media_srcs(html).into_iter().map(|s| s.url).collect();
+        assert_eq!(all, ["a.mp4", "b.webm", "c.mp3", "d.png"]);
+        assert_eq!(urls(html), ["d.png"]);
     }
 
     /// 把 `old` 都换成 `new`

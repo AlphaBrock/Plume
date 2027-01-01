@@ -20,8 +20,12 @@ use crate::storage::fileio;
 
 /// 同时传几个文件
 const WORKERS: usize = 4;
-/// 传完这么多个文件就存一次记录，程序被强制结束也不用从头再来
-const SAVE_EVERY: usize = 50;
+/// 至少传完这么多个文件才存一次记录，程序被强制结束也不用从头再来。
+/// 记录每次都整份重写，所以文件越多存得越疏（见 `SAVE_SHARE`），不然几万个文件时大半时间花在存记录上
+const SAVE_EVERY: usize = if cfg!(test) { 3 } else { 50 };
+
+/// 另外要传完已有记录的几分之一
+const SAVE_SHARE: usize = 20;
 
 /// 改动本机文件的两个动作，由调用方提供（写之前记版本历史，删除进回收站）
 pub struct LocalActions<'a> {
@@ -221,7 +225,10 @@ impl Engine<'_> {
         // 先传完内容再删：中途停下时宁可多出文件，不少
         let (deletes, transfers): (Vec<Item>, Vec<Item>) =
             preview.items.into_iter().partition(|i| matches!(i.action, Action::DeleteLocal | Action::DeleteRemote));
-        for batch in [transfers, deletes] {
+        for mut batch in [transfers, deletes] {
+            // 原文件没同步成，就先不删处理过的冲突副本：下次还要靠它知道原文件处理过
+            let failed: HashSet<String> = guard(&report).failed.iter().map(|(path, _)| key(path)).collect();
+            batch.retain(|i| plan::original_key(&i.key).is_none_or(|original| !failed.contains(&original)));
             let queue = Mutex::new(batch.into_iter());
             let work = || {
                 while !stop.load(Ordering::Relaxed) {
@@ -244,8 +251,13 @@ impl Engine<'_> {
                     if item.action.is_visible() {
                         progress(finished.fetch_add(1, Ordering::Relaxed) + 1, total);
                     }
-                    if succeeded && (unsaved_changes.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(SAVE_EVERY) {
-                        let _ = guard(&base).save(&self.state_file);
+                    if succeeded {
+                        let mut base = guard(&base);
+                        let waiting = unsaved_changes.fetch_add(1, Ordering::Relaxed) + 1;
+                        if waiting >= SAVE_EVERY.max(base.files.len() / SAVE_SHARE) {
+                            unsaved_changes.store(0, Ordering::Relaxed);
+                            let _ = base.save(&self.state_file);
+                        }
                     }
                 }
             };
@@ -385,5 +397,7 @@ impl Engine<'_> {
     }
 }
 
+#[cfg(test)]
+mod chaos;
 #[cfg(test)]
 mod tests;

@@ -144,6 +144,13 @@ impl Endpoint {
         format!("{}://{}", if self.https { "https" } else { "http" }, self.host)
     }
 
+    /// 密码会不会明文经过网络：没用 https，又不是连本机
+    pub fn exposes_password(&self) -> bool {
+        let name = self.host_name();
+        let this_computer = name == "localhost" || name.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        !self.https && !this_computer
+    }
+
     /// 主机名，不带端口
     pub fn host_name(&self) -> &str {
         match self.host.rsplit_once(':') {
@@ -168,6 +175,9 @@ mod tests {
         }
         for public in ["http://example.com", "http://8.8.8.8", "http://172.32.0.1"] {
             assert_eq!(parse_endpoint(public), Err(EndpointError::Insecure), "{public}");
+        }
+        for (url, exposed) in [("http://localhost:9000", false), ("http://[::1]:80", false), ("http://nas:5005", true), ("http://192.168.1.2", true), ("nas", false)] {
+            assert_eq!(parse_endpoint(url).unwrap().exposes_password(), exposed, "{url}");
         }
         for bad in ["", "ftp://x.com", "https://me:pw@x.com", "https://x.com/?a=b", "https://", "https://x.com:port", "x y.com"] {
             assert_eq!(parse_endpoint(bad), Err(EndpointError::Invalid), "{bad}");
