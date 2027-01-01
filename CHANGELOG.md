@@ -9,6 +9,7 @@ All notable changes to Plume are documented in this file.
 ### Improved & Performance
 
 - **Zoom and Drag Enlarged Tables**: An enlarged table now works like an image. The wheel zooms at the pointer (10%–500%), dragging moves it, and a double click zooms in or back. Buttons at the bottom zoom too, and one of them shows the whole table. Text, formulas and images stay sharp, and lines never re-wrap.
+- **Easier Start with AI Tools**: The message after connecting and Settings → AI Tools now explain that you chat in your AI tool, with an example prompt to copy. The AI panel icon stays in the top bar while AI tools are allowed to connect, and the empty panel lists the steps to get started.
 
 ### Fixed
 

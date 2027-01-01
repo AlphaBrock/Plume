@@ -171,14 +171,9 @@ impl MarkdownWorkspace {
         let exit_button = self.render_immersive_exit_button(pal, cx);
 
         // 顶部右侧极简图标按钮：主页只有白板和 `…`（搜索、排序在页头），文档页为 `+` / `🔍` / `…`
-        // 右侧 AI 面板的开关：面板开着，或者本次运行里 AI 真的用过（有记录、待审阅、待确认）才出现，
-        // 没用 AI 时不占顶栏位置；出现和消失按宽度展开收起
-        let agent_icon_wanted = self.prefs.agent_enabled
-            && !self.chrome_hidden()
-            && (self.agent_panel_open()
-                || self.agent.used_this_run
-                || self.agent.confirm.is_some()
-                || !self.agent.reviews.is_empty());
+        // 右侧 AI 面板的开关：允许 AI 工具连接就出现，刚接入、还没用过时也能从这里找到用法；
+        // 出现和消失按宽度展开收起
+        let agent_icon_wanted = self.prefs.agent_enabled && !self.chrome_hidden();
         let agent_icon = {
             let presence = motion::overlay_presence("top-agent-icon", agent_icon_wanted, window, cx);
             presence.visible().then(|| {

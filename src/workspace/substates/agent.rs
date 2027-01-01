@@ -39,8 +39,6 @@ pub(in crate::workspace) struct AgentUiState {
     pub(in crate::workspace) review_cursor: usize,
     /// 等用户在审阅条上确认的操作
     pub(in crate::workspace) confirm: Option<PendingConfirm>,
-    /// 本次运行里有 AI 工具连上来操作过（顶栏的 AI 面板图标从这时起才出现）
-    pub(in crate::workspace) used_this_run: bool,
     /// 审阅时在正文里显示前后对比（审阅条上的开关，默认开）
     pub(in crate::workspace) hide_diff: bool,
     /// 这一帧审阅条显示着（正文底部据此多留空白）

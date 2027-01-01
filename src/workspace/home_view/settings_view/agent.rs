@@ -13,7 +13,7 @@ use crate::storage::{self, AgentConfirmLevel};
 use crate::ui::i18n::Locale;
 use crate::ui::theme::Palette;
 use crate::workspace::chrome::menu::{MenuEntry, menu_key};
-use crate::workspace::home_view::settings_view::{settings_dropdown_trigger, settings_group, settings_row};
+use crate::workspace::home_view::settings_view::{settings_dropdown_trigger, settings_group, settings_row, standalone_card};
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::action_button;
 
@@ -52,6 +52,13 @@ impl MarkdownWorkspace {
             });
         })
         .detach();
+    }
+
+    /// 复制示例指令，给用户粘贴到 AI 工具的对话里（设置页和空的 AI 面板共用）
+    pub(in crate::workspace) fn copy_agent_example(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = Self::locale(cx);
+        cx.write_to_clipboard(ClipboardItem::new_string(locale.text("agent_example_prompt").to_string()));
+        window.push_notification(Notification::success(locale.text("copied_notice")), cx);
     }
 
     fn run_agent_setup(&mut self, client: Client, window: &mut Window, cx: &mut Context<Self>) {
@@ -105,6 +112,22 @@ impl MarkdownWorkspace {
                 let _ = weak.update(cx, |this, cx| this.refresh_agent_setup_status(cx));
             });
         }
+        // ---- 用法：对话在 AI 工具里进行，Plume 没有聊天窗口 ----
+        let usage = standalone_card(
+            settings_row(
+                locale.text("settings_agent_usage").to_string(),
+                Some(locale.format("settings_agent_usage_desc", "example", &locale.text("agent_example_prompt"))),
+                action_button("set-agent-copy-example")
+                    .outline()
+                    .label(locale.text("agent_copy_example"))
+                    .on_click(cx.listener(|this, _, window, cx| this.copy_agent_example(window, cx)))
+                    .into_any_element(),
+                pal,
+            ),
+            pal,
+            card_shadow,
+        );
+
         // ---- 连接 ----
         let enabled = self.prefs.agent_enabled;
         let level = self.prefs.agent_confirm;
@@ -222,6 +245,6 @@ impl MarkdownWorkspace {
         ));
         let clients = settings_group(locale.text("settings_agent_group_setup"), client_rows, pal, card_shadow);
 
-        v_flex().w_full().gap(px(20.)).child(connection).child(clients).into_any_element()
+        v_flex().w_full().gap(px(20.)).child(usage).child(connection).child(clients).into_any_element()
     }
 }

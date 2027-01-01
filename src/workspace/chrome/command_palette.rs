@@ -338,7 +338,7 @@ impl MarkdownWorkspace {
                 PaletteAction::UploadLocalImages,
             ));
         }
-        // 右侧 AI 面板：允许 AI 工具连接时才有（顶栏图标只在用到 AI 时出现，这里随时能开）
+        // 右侧 AI 面板：允许 AI 工具连接时才有（和顶栏图标一样）
         if self.prefs.agent_enabled {
             actions.push((
                 CommandItem::new()

@@ -24,7 +24,7 @@ use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::when;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::substates::agent::{AgentLogItem, ProgressNote};
-use crate::workspace::types::{PANEL_HEADER_BTN_SIZE, PANEL_HEADER_HEIGHT, lucide_icon};
+use crate::workspace::types::{PANEL_HEADER_BTN_SIZE, PANEL_HEADER_HEIGHT, SettingsPage, lucide_icon};
 
 /// 面板宽度（不含和编辑区之间的间隙）
 pub(in crate::workspace) const AGENT_PANEL_W: f32 = 320.0;
@@ -337,14 +337,7 @@ impl MarkdownWorkspace {
             empty = false;
         }
         if empty {
-            body = body.child(
-                div()
-                    .px(px(6.))
-                    .py(px(20.))
-                    .text_size(px(12.5))
-                    .text_color(pal.text_dimmed)
-                    .child(locale.text("agent_empty")),
-            );
+            body = body.child(Self::render_agent_empty(pal, locale, cx));
         }
 
         let card = v_flex()
@@ -372,6 +365,53 @@ impl MarkdownWorkspace {
                 .child(card)
                 .into_any_element(),
         )
+    }
+
+    /// 还没有任何活动：告诉用户对话在 AI 工具里进行，三步怎么用起来
+    fn render_agent_empty(pal: Palette, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
+        let steps = [
+            locale.text("agent_empty_step_connect").to_string(),
+            locale.text("agent_empty_step_folder").to_string(),
+            locale.format("agent_empty_step_chat", "example", &locale.text("agent_example_prompt")),
+        ];
+        v_flex()
+            .w_full()
+            .px(px(6.))
+            .pt(px(20.))
+            .gap(px(10.))
+            .child(div().text_size(px(T_CARD)).font_weight(FontWeight::SEMIBOLD).text_color(pal.text).child(locale.text("agent_empty")))
+            .children(steps.into_iter().enumerate().map(|(ix, step)| {
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap(px(6.))
+                    .text_size(px(T_ROW))
+                    .line_height(px(20.))
+                    .text_color(pal.text_muted)
+                    .child(div().flex_none().font_features(tabular()).child(format!("{}.", ix + 1)))
+                    .child(div().flex_1().min_w_0().child(step))
+            }))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .pt(px(4.))
+                    .child(
+                        Button::new("btn-agent-empty-settings")
+                            .outline()
+                            .small()
+                            .label(locale.text("agent_empty_open_settings"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_settings_page(Some(SettingsPage::Agent), window, cx))),
+                    )
+                    .child(
+                        Button::new("btn-agent-empty-copy")
+                            .outline()
+                            .small()
+                            .label(locale.text("agent_copy_example"))
+                            .on_click(cx.listener(|this, _, window, cx| this.copy_agent_example(window, cx))),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// 待确认：AI 等着用户点头的操作（编辑区的审阅条上也有同一个请求）
