@@ -260,6 +260,8 @@ impl MarkdownWorkspace {
                             }
                         }
                         let prev_scroll = self.scroll_handle.offset();
+                        // 版本号接着数：放映等按它判断内容变了没有
+                        reloaded.revision = self.doc.revision.wrapping_add(1);
                         self.doc = reloaded;
                         // 块 ID 沿用了，按 ID 存的实测高度和折叠状态仍然有效，不清
                         self.reset_doc_view_state();
@@ -391,7 +393,7 @@ impl MarkdownWorkspace {
                     Ok::<_, (PathBuf, String)>((path, stamp, doc))
                 })
                 .await;
-            let (path, stamp, reloaded) = match loaded {
+            let (path, stamp, mut reloaded) = match loaded {
                 Ok(ok) => ok,
                 Err((_, err)) => {
                     let _ = this.update_in(cx, |_, window, cx| {
@@ -417,6 +419,7 @@ impl MarkdownWorkspace {
                 if ix == this.active_tab {
                     let prev_scroll = this.scroll_handle.offset();
                     this.discard_recovery();
+                    reloaded.revision = this.doc.revision.wrapping_add(1);
                     this.doc = reloaded;
                     this.view_cache.measured.borrow_mut().blocks.clear();
                     this.collapsed_code_blocks.clear();
