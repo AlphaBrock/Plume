@@ -24,7 +24,7 @@
 ### 1.2 非目标（第一期不做）
 
 - Plume 内置 AI 对话界面、模型调用和 API Key 管理（这些属于第 13 节的 ACP）。
-- 编辑白板内容。白板块只读，对 AI 显示为占位描述。
+- 编辑白板内容。白板块只读，对 AI 显示为占位描述。（后来已支持，见 5.6）
 - 远程访问。只服务本机、当前 Windows 用户。
 - 执行命令、访问网络、读写工作区之外的文件。
 
@@ -111,7 +111,7 @@ src/agent/
 ├── mod.rs
 ├── protocol.rs      MCP JSON-RPC 消息类型、协议版本协商（只实现用到的子集）
 ├── tools.rs         工具定义（名称、描述、JSON Schema）与参数校验，桥接端和 Plume 端共用
-├── board_ops.rs     白板读写：`read_board`、`draw_board`（画图本身在 `whiteboard/figure/`）
+├── board_ops.rs     白板读写：`read_board`、`draw_board`、`edit_board`（画图和局部修改本身在 `whiteboard/figure/`）
 ├── doc_ops.rs       纯函数编辑引擎：引用定位、文本拼接、重新解析、块 ID 复用、差异计算（不依赖 GPUI，可单测）
 ├── paths.rs         路径沙箱：规范化、限定在工作区内、拒绝 junction/符号链接逃逸、限制扩展名
 ├── discovery.rs     实例发现文件的读写与清理
@@ -161,12 +161,12 @@ src/workspace/home_view/settings_view/agent.rs  设置 → AI 工具接入（开
 
 | 工具 | 参数 | 返回 |
 | :--- | :--- | :--- |
-| `get_context` | — | Plume 版本；运行模式（`live` 或 `headless`）；工作区根目录；已打开的标签（路径、是否未保存、是否当前标签、是否处于源码模式）；当前选区（文本与块引用） |
+| `get_context` | — | Plume 版本；运行模式（`live` 或 `headless`）；工作区根目录；已打开的标签（路径、是否未保存、是否当前标签、是否处于源码模式）；当前选区（文本与块引用）；打开着的白板 `open_whiteboard`（路径、`ref: "open"`、对应的块引用） |
 | `list_files` | `glob?`、`limit?` | 工作区内的 Markdown 文件列表（路径、大小、修改时间），忽略规则与 `fs_watch` 一致（`.git`、`node_modules`、`target` 等） |
 | `search` | `query`、`regex?`、`case_sensitive?`、`glob?`、`limit?` | 按文件分组的命中结果：路径、块引用、行号、上下文片段。**和功能清单里的"全局搜索"共用同一套搜索引擎** |
 | `read_doc` | `path`、`view: "markdown" \| "blocks" \| "outline"`、`start_block?`、`max_blocks?` | `markdown` 返回原文；`blocks` 返回 `[{ref, kind, level?, markdown}]`；`outline` 只返回标题树和块引用。大文档默认先返回 outline 并提示分页 |
 
-| `read_board` | `path`、`ref?`、`column_mm?`、`image?`（默认 `true`） | 白板的图片，以及方框、连线、评论、问题清单和印刷字号，见 5.6。有多块白板又没给 `ref` 时只列清单 |
+| `read_board` | `path`、`ref?`、`column_mm?`、`image?`（默认 `true`） | 白板的图片，以及方框、连线、评论、问题清单和印刷字号，见 5.6。有白板打开着时默认读画布上的那块；有多块白板又没给 `ref` 时只列清单 |
 
 文档来源：如果文档在某个标签里打开着，读的是**内存中的当前内容，包括未保存的修改**，并在结果里标出 `unsaved: true`；否则读磁盘。
 
@@ -178,7 +178,8 @@ src/workspace/home_view/settings_view/agent.rs  设置 → AI 工具接入（开
 | `edit_doc` | `path`、`edits: [{op, ref, markdown?}]` | `op` 可以是 `replace`、`insert_before`、`insert_after`、`delete`。一批修改原子执行：任何一个引用失效，整批都不生效 |
 | `replace_text` | `path`、`old_text`、`new_text`、`expected_count?`（默认 1） | 语义和常见的 `str_replace` 一样：`old_text` 在全文 Markdown 中必须恰好出现 `expected_count` 次。模型对这种用法训练得最充分，适合小改动 |
 | `append_doc` | `path`、`markdown`、`after_heading?` | 追加到文末，或追加到指定标题下那一节的末尾 |
-| `draw_board` | `path`、`mermaid`、`ref?`、`position?`（`after` 默认、`before`、`replace`）、`after_heading?`、`palette?`、`look?`、`column_mm?`、`image?` | 把 Mermaid 画成可编辑的白板，插入或整张重画，见 5.6 |
+| `draw_board` | `path`、`mermaid` 或 `figure`、`ref?`、`position?`（`after` 默认、`before`、`replace`、`add`）、`after_heading?`、`palette?`、`look?`、`column_mm?`、`image?` | 把 Mermaid 或科研图描述画成可编辑的白板：插入、整张重画，或加到已有白板的空地上，见 5.6 |
+| `edit_board` | `path`、`changes`、`ref?`、`palette?`、`look?`、`column_mm?`、`image?` | 按元素 id 局部修改白板，用户手画的也能改，见 5.6 |
 | `rename_doc` | `path`、`new_path` | 同时更新已打开的标签；**不改其他文档里指向它的链接**（双链功能落地后再做） |
 | `delete_doc` | `path` | 移入回收站（`IFileOperation` + `FOF_ALLOWUNDO`），并按确认策略处理（见 7.4）；已打开的标签按"被外部删除"处理，保留内存里的正文 |
 | `open_doc` | `path`、`ref?` | live 模式下打开文档并滚动到指定块，复用现有的源码定位闪烁效果；不抢焦点，窗口在后台时只让任务栏按钮闪烁（用户可能正在 AI 客户端里打字）；headless 模式下启动 Plume 打开该文件 |
@@ -206,20 +207,27 @@ src/workspace/home_view/settings_view/agent.rs  设置 → AI 工具接入（开
 | `stale_ref` | 块已经变了，附上当前内容，建议重新 `read_doc` |
 | `not_found` / `ambiguous` | `replace_text` 匹配了 0 次或多次，附上匹配次数 |
 | `outside_workspace` | 路径越界 |
-| `busy` | 目标块正在白板编辑器里编辑，或者用户正在该块里输入法组字，建议稍后重试 |
+| `busy` | 用户正在白板上拖动、打字或开着对话框；白板打开着时要改正文；用户正在该块里输入法组字。建议稍后重试 |
 | `denied` | 用户在 Plume 里拒绝了这次操作，或 AI 接入已关闭 |
 | `unsaved_conflict` | 只在用户选择"严格模式"时出现，见 6.4 |
-| `edited_by_user` | 要重画的白板被用户动过，不覆盖；建议画在旁边，或请用户自己改 |
+| `edited_by_user` | 要重画的白板被用户动过，不覆盖；建议用 `edit_board` 局部修改，或画在旁边 |
 
 ### 5.6 白板与科研图
 
-第一批只做模型架构图和实验流程图。AI 写 Mermaid，Plume 负责排版、配色和样式，画出来的是普通白板，用户可以接着改。
+AI 写 Mermaid（模型架构图、实验流程图）或科研图描述（通路图、机制图、多面板图），Plume 负责排版、配色和样式，画出来的是普通白板，用户可以接着改。数据图不在范围内。
 
 - **为什么不让 AI 直接写场景 JSON**：一张图几十 KB，坐标要靠猜，文字常常溢出或重叠。Mermaid 短得多，布局由 Plume 计算。
+- **科研图描述**：位置有含义的图（在细胞核里、在膜上）Mermaid 排不出来，改用 `figure`。节点写在 `[列, 行]` 网格上，可以是小数；列宽行高按内容算。`regions` 画在节点后面，有 `area`、`cell`、`nucleus`、`organelle`、`membrane`（磷脂双层）；`edges` 的 `kind` 有 `activate`、`inhibit`（⊣）、`line`、`both`；`panels` 是多面板，自动编号 a、b、c。写错时指出是哪个节点、区域或连线。代码在 `figure/spec.rs`。
+- **公式**：节点写 `tex`，或者 Mermaid 里整个标签写成 `$…$`，排成矢量公式；很简单的直接转成 Unicode 文字。用户双击公式可以再编辑。
+- **印刷尺寸**：`width_mm` 给图加一个毫米画框，导出的 PDF、SVG、PNG 按这个宽度出图，画框上显示印出来的字号。
 - **角色配色**：节点写 `:::input`、`:::process`、`:::emphasis`、`:::output`，颜色由 `palette` 决定：`soft`（默认）、`colorblind`（色盲友好）、`gray`（灰度印刷）。源码里自己定义了同名 `classDef` 时以源码为准。
 - **样式**：`look` 为 `paper`（默认：线条工整、常规字体、实心三角箭头）或 `hand`（手绘）。用户在白板顶栏也能一键互换，一步撤销；重画时不写 `look` 就沿用图现在的样式。
-- **来历**：源码、配色、样式和画面指纹记在场景的 `appState.plumeFigure` 里。`read_board` 把源码还给 AI，改一处再用 `position: "replace"` 整张重画；用户写的评论会带到新图上。
-- **不覆盖用户的手工修改**：指纹对不上（移动、改字、增删过元素，或只换了其中几个元素的样式）就返回 `edited_by_user`；不是 `draw_board` 画的白板也不能替换。只加评论、整张切换论文和手绘样式不算改过：存盘时照着切换一遍，结果完全一样就更新来历里的样式和指纹。
+- **来历**：源码、配色、样式和画面指纹记在场景的 `appState.plumeFigure` 里。`read_board` 把源码还给 AI，结构要大改时用 `position: "replace"` 整张重画，小改用 `edit_board`；用户写的评论会带到新图上。
+- **局部修改**：`edit_board` 的 `changes` 按顺序执行，有 `set`、`add`、`connect`、`move`、`delete`，一条做不了就整批不生效，并说明是第几条、哪个元素。新节点用 `next_to` 和 `side` 说明放在谁旁边，由 Plume 找空地，不让 AI 猜坐标；字变长时先加宽，挤到旁边就折行；画框装不下时撑大。锁定的元素和评论不能改。返回新增、删除的 id。代码在 `figure/edit.rs`。
+- **加到已有白板**：`position: "add"` 把新图放进那块白板的空地。元素 id 没重名就保留，重名的换新，并在 `renamed` 里返回对应关系。
+- **画布打开时**：白板工具读写的是画布，不是文档里的旧内容（`mode: "canvas"`，`ref` 是 `"open"`）。一次调用一步撤销，底部提示是谁改的；用户正在拖动、打字时返回 `busy`。关闭白板时和用户自己画的一起写回文档，所以这部分不进正文审阅；这期间 AI 不能改这篇文档的正文。代码在 `whiteboard/session/agent.rs`。
+- **谁改的**：AI 用 `edit_board` 改的不算用户改过，来历里记 `adjusted: true`，之后仍可整张重画；用户在画布上撤销、重做时，来历跟着画面走。
+- **不覆盖用户的手工修改**：指纹对不上（移动、改字、增删过元素，或只换了其中几个元素的样式）就返回 `edited_by_user`；不是 `draw_board` 画的白板也不能替换。这两种白板都可以用 `edit_board` 改，文档里的改动照常经过审阅。只加评论、整张切换论文和手绘样式不算改过：存盘时照着切换一遍，结果完全一样就更新来历里的样式和指纹。
 - **自动检查**：返回值的 `checks` 列出重叠、文字装不下、连线穿过形状、跨画框的连线等问题；`print` 按 `column_mm`（默认单栏 89 mm，双栏 183 mm）估算印刷尺寸和最小字号，小于 5 pt 时提示改方向或改用双栏。
 - **图片**：结果里带一张 PNG（长边不超过 1568 像素、不超过 2 MB）。带图的结果不附 `structuredContent`，因为有的客户端见到结构化内容就会丢掉图片；同样的内容都在文本里。
 - **线程**：live 模式下排版和出图放在后台线程，写入文档前在 UI 线程重新核对块引用，画图期间用户照常打字。
@@ -308,7 +316,7 @@ AI 很可能接下来会用自己的文件读取工具，或者跑 `git diff` �
 - 改的是已打开（已加载）的标签时，按 VS Code 的红删绿增显示前后对比，**一直保留到用户点"保留"或"撤销"**：新加或改过的块整行淡绿底，改写过的块上方是旧版本、整行淡红底，两边真正变了的字再深一档；整块删掉的内容在原位置整行淡红底显示。左缘各有一道同色细条，相邻的改动底色连成一片。旧内容按原来的块样式（标题、列表、加粗…）显示，不加删除线；代码、图表这类块显示原文（带语法高亮），最多 12 行；白板直接画出改前那张图，字数按画面里的文字算；表格逐格标出变了的字。大半行都变了时只铺行底色，不再逐字加深。旧内容只是显示，不能编辑、不会保存。红绿是 `docs/DESIGN.md` 单一强调色的唯一例外（主题里的 `diff_added` / `diff_removed`）。刚改完或跳到某处时，那处的底色加深约 1.2 秒（复用“定位到源码”的节奏，遵循 `reduce_motion`）。
 - 改动已经按 6.4 的保存策略生效："保留"只清除标记；"撤销"复用一次修改一步的撤销，从最近的一次往回撤，某次之后用户又改过就停下并提示。AI 的修改当时自动存了盘的，撤销后也存盘，磁盘回到改之前。
 - 编辑区底部居中浮出审阅条，参照 VS Code 的编辑区浮条和 Zed 的 agent diff 工具栏，只放图标，文字都在提示里：`[转圈] ↑ 2/3 ↓ [对比开关] [✓ 保留] [↩ 撤销] [下一个文件]`。相邻的被改块算一处，↑ ↓ 逐处滚动并闪一下；"下一个文件"只是图标（提示里写文字），只在别的标签也有待审阅改动时出现。谁改的、改了几处放在右侧面板。编辑区窄于 360px 时先去掉"2/3"计数。审阅条用 `motion::overlay_presence` 进退场，退场时按最后一帧的内容淡出。
-- 审阅条只在编辑区显示，切到主页或设置页时立刻撤下（不播退场）。
+- 审阅条只在编辑区显示，切到主页、设置页或打开白板时立刻撤下（不播退场）。
 - 有待审阅改动的标签，标签上显示一个强调色小圆点。
 - 不标记的情况：源码模式（改动交给源码编辑器自己的撤销栈）、没打开或休眠的文件（直接改磁盘）。纯删除的块没有可标的位置，只在时间线里记录。
 - **默认不抢焦点、不自动切换标签**。
@@ -473,7 +481,7 @@ AI 客户端会让 MCP 服务端进程常驻整个会话，可能长达数小时
    - **未修改区域按字节完全一致**（包括 BOM、CRLF）；
    - 块 ID 复用率：只改一块时，其余块的 ID 全部保留。
 2. **协议测试**：在 `cargo test` 里启动 `Plume.exe mcp`（headless），用脚本跑一遍完整的 JSON-RPC 会话：`initialize` → `tools/list` → 读 → 写 → 错误路径。
-   白板另测：画图 → 读回 → 重画，用户改过的拒绝覆盖，评论带到新图，其余内容逐字节不变。
+   白板另测：画图 → 读回 → 重画，用户改过的拒绝覆盖但可以局部修改，加图到已有白板，评论带到新图，其余内容逐字节不变。
 3. **桥接测试**：模拟 GUI 端的管道服务，覆盖 token 错误、协议版本不兼容、断线重连、超大消息。
 4. **手工矩阵**：Claude Code、Codex、Antigravity 各跑一遍"新建 → 读取 → 改写一节 → 撤销"；另外测：Plume 中途启动或退出、热更新期间调用、标签有未保存修改、源码模式、休眠标签、`--new-window` 多实例。可以用 MCP Inspector 辅助调试。
 5. **性能**：1 MB 和 5 MB 文档的 `edit_doc` 端到端耗时、UI 线程阻塞时长，纳入 `scripts/benchmark.ps1`。

@@ -8,7 +8,12 @@ All notable changes to Plume are documented in this file.
 
 ### Added
 
-- **AI-Drawn Figures**: Connected AI tools can draw model architecture and experiment flow diagrams as whiteboards in your documents, and you can keep editing them by hand. The AI sees the result and is told about overlaps, text that does not fit, lines crossing shapes, and text too small to print in a paper. Figures you have edited are never overwritten, and your comments stay when a figure is redrawn.
+- **AI-Drawn Figures**: Connected AI tools can draw model architecture and experiment flow diagrams as whiteboards in your documents, and you can keep editing them by hand. The AI sees the result and is told about overlaps, text that does not fit, lines crossing shapes, and text too small to print in a paper. Figures you have edited are never redrawn from scratch, and your comments stay when a figure is redrawn.
+- **Pathways and Multi-Panel Figures**: AI tools can also draw signaling pathways, mechanisms and figures with several panels, with cells, nuclei, membranes, activation and inhibition arrows, and formulas.
+- **Ask AI to Change Part of a Whiteboard**: AI tools can change texts, colors and connections, or add, move and delete single shapes, and leave the rest as it is. This also works on whiteboards you drew yourself. With the whiteboard open, you see each change at once and take it back with one `Ctrl+Z`; the AI waits while you are drawing.
+- **Formulas on the Whiteboard**: Write LaTeX with a live preview and place it as a sharp formula. Double-click it to edit it again.
+- **Figures at Print Size**: Give a frame a width in millimetres to see how large its text will be in print. Export it as a vector PDF with searchable text, as SVG, or as PNG at 300 or 600 dpi.
+- **New Whiteboard Shapes**: Cylinders, hexagons, parallelograms, double borders and lipid membranes.
 - **Paper Style**: A new button at the top of the whiteboard switches lines and fonts between clean and hand-drawn. With a selection, only the selected elements change. AI tools can still redraw a figure after you switch its whole style, and they keep the style you chose.
 
 ### Improved & Performance

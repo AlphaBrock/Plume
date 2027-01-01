@@ -62,7 +62,7 @@
 
 ### Whiteboard and slides
 
-- **Whiteboard.** Insert a hand-drawn whiteboard into any document (`Ctrl+Shift+D`), or open the Scratch Whiteboard (`Ctrl+Shift+B`), which saves itself. It has shapes, elbow arrows, freehand, text, images, sticky notes, comments and search. Boards are stored as standard `.excalidraw.svg` files and export to SVG, PNG and `.excalidraw`.
+- **Whiteboard.** Insert a hand-drawn whiteboard into any document (`Ctrl+Shift+D`), or open the Scratch Whiteboard (`Ctrl+Shift+B`), which saves itself. It has shapes, elbow arrows, freehand, text, images, sticky notes, comments, LaTeX formulas and search. Boards are stored as standard `.excalidraw.svg` files and export to PDF, SVG, PNG and `.excalidraw`, at an exact print width if you need one.
 - **Slides.** Press `F5` to present the current document. Headings and `---` split the slides, layouts fit common screen ratios without black bars, and you can draw with a pen (`P`), laser pointer (`K`) or eraser (`E`).
 
 <p align="center">
@@ -75,7 +75,7 @@
 
 ### Working with AI (preview)
 
-- **Connect AI tools.** Plume has a built-in MCP server. Connect Claude Code, Codex, Claude Desktop or Antigravity in one click under Settings → AI Tools, and they can search, read and edit the documents in your workspaces, and draw diagrams as editable whiteboards. It is off by default.
+- **Connect AI tools.** Plume has a built-in MCP server. Connect Claude Code, Codex, Claude Desktop or Antigravity in one click under Settings → AI Tools, and they can search, read and edit the documents in your workspaces, and draw or change scientific figures on editable whiteboards. It is off by default.
 - **Review every edit.** AI changes are marked in red and green in the text. Step through them, then keep or undo each one.
 - **AI panel.** A panel on the right shows progress, the files to review and a timeline of every step. Deleting and other operations you choose wait for your approval.
 
