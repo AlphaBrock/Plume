@@ -67,6 +67,7 @@ impl MarkdownWorkspace {
             (&self.global_replace_input, "replace_placeholder"),
             (&self.emoji_search_input, "emoji_search_placeholder"),
             (&self.shortcuts_filter_input, "shortcuts_search_placeholder"),
+            (&self.meeting_search_input, "meeting_search_placeholder"),
             (&self.picgo_path_input, "settings_picgo_path_placeholder"),
         ] {
             let text = locale.text(key).to_string();

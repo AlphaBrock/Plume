@@ -5559,9 +5559,11 @@ dependencies = [
  "serde_json",
  "syntect",
  "tiny-skia 0.11.4",
+ "tinyasr",
  "two-face",
  "webview2-com",
  "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -7371,6 +7373,10 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

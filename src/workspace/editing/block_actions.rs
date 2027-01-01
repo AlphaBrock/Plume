@@ -658,6 +658,10 @@ impl MarkdownWorkspace {
                 self.insert_html_block(window, cx);
                 return;
             }
+            SlashKind::VoiceDictation => {
+                self.toggle_dictation(window, cx);
+                return;
+            }
         }
         window.focus(&self.focus_handle, cx);
         self.schedule_caret_reveal(window, cx);

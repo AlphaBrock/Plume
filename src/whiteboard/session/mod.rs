@@ -16,6 +16,7 @@ mod palette;
 pub mod previews;
 mod style_panel;
 mod ui;
+mod voice;
 
 use std::collections::hash_map::DefaultHasher;
 
@@ -183,6 +184,7 @@ pub struct WhiteboardSession {
     find_input: Entity<InputState>,
     comments: comments::Comments,
     comment_input: Entity<TextareaState>,
+    voice: voice::Voice,
     props_scroll: ScrollHandle,
     /// 打开着的色板（改哪个颜色）；点画布、按 Esc 收起
     picker: Option<palette::ColorTarget>,
@@ -340,6 +342,7 @@ impl WhiteboardSession {
             find_input,
             comments: comments::Comments::default(),
             comment_input,
+            voice: voice::Voice::default(),
             props_scroll: ScrollHandle::new(),
             picker: None,
             heads_picker: None,
@@ -746,8 +749,10 @@ impl Render for WhiteboardSession {
         };
         let pill = || div().px(px(14.)).py(px(7.)).border_1().border_color(pal.border);
         let presence = motion::overlay_presence("wb-empty-presence", self.editor.elements.is_empty(), window, cx);
+        // 语音浮条开着时占着底部中间
+        let lift = if self.voice.bar_open { 52. } else { 0. };
         let empty_hint = bottom_hint(
-            56.,
+            56. + lift,
             pill()
                 .rounded(px(999.))
                 .bg(pal.card_surface.opacity(0.92))
@@ -759,7 +764,7 @@ impl Render for WhiteboardSession {
         let presence =
             motion::overlay_presence_epoch("wb-notice-presence", self.notice_open, self.notice_serial, window, cx);
         let notice_banner = bottom_hint(
-            16.,
+            16. + lift * 1.5,
             pill()
                 .rounded(px(8.))
                 .bg(pal.card_surface)

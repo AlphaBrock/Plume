@@ -251,6 +251,16 @@ pub struct WorkspacePrefs {
     pub agent_seen_ms: u64,
     /// 右侧 AI 面板展开着（默认收起）
     pub agent_panel_open: bool,
+    /// 离线语音听写：默认识别语种（简中 / 繁中 / 英文）
+    pub asr_language: crate::asr::models::AsrLanguage,
+    /// 离线语音听写：指定麦克风设备 ID（`None` 为系统默认输入设备）
+    pub asr_device_id: Option<String>,
+    /// 离线语音听写：是否结合当前文档标题与邻近段落做热词上下文偏置
+    pub asr_context_biasing: bool,
+    /// 会议模式：是否默认同时保存录音以支持点击时间戳回放（默认关闭，只实时转写不存音频）
+    pub meeting_save_audio: bool,
+    /// 会议模式：宽屏左右分栏比例（左侧纪要占比，默认 0.55）
+    pub meeting_split_ratio: f32,
     /// 这份设置上次与磁盘同步（读入或写出）时的内容，保存时据此只写自己改过的项，见 [`save_prefs`]
     #[serde(skip)]
     synced: SyncedSnapshot,
@@ -339,6 +349,11 @@ impl Default for WorkspacePrefs {
             agent_strict_unsaved: false,
             agent_seen_ms: 0,
             agent_panel_open: false,
+            asr_language: crate::asr::models::AsrLanguage::ZhHans,
+            asr_device_id: None,
+            asr_context_biasing: true,
+            meeting_save_audio: false,
+            meeting_split_ratio: 0.55,
             synced: SyncedSnapshot::default(),
         }
     }

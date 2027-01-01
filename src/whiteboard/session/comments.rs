@@ -88,6 +88,13 @@ enum Card {
     Draft(Vec2),
 }
 
+/// 输入框里的字会写到哪儿：新评论指着的位置，或者打开的评论和正在改写的第几条。
+#[derive(Clone, PartialEq)]
+pub(super) enum InputPlace {
+    Draft(Vec2),
+    Thread(String, Option<usize>),
+}
+
 #[derive(Default)]
 pub(super) struct Comments {
     /// 打开着卡片的评论
@@ -124,6 +131,13 @@ impl Comments {
     /// 有卡片开着：打开的评论或者新评论的输入框。
     pub(super) fn busy(&self) -> bool {
         self.open.is_some() || self.draft.is_some()
+    }
+
+    pub(super) fn input_place(&self) -> Option<InputPlace> {
+        match self.draft {
+            Some(point) => Some(InputPlace::Draft(point)),
+            None => self.open.clone().map(|id| InputPlace::Thread(id, self.editing)),
+        }
     }
 
     fn dragging(&self) -> bool {
@@ -312,7 +326,13 @@ impl WhiteboardSession {
 
     /// 把输入框里的内容存下：新评论、补充，或者改写的结果。返回有没有存下东西。
     fn send_comment(&mut self, cx: &mut Context<Self>) -> bool {
-        let text = self.comment_input.read(cx).value().to_string();
+        let mut text = self.comment_input.read(cx).value().to_string();
+        let spoken = self.take_unsent_voice();
+        if !spoken.is_empty() {
+            let at = self.comment_input.read(cx).cursor().min(text.len());
+            let at = if text.is_char_boundary(at) { at } else { text.len() };
+            text.insert_str(at, &spoken);
+        }
         let now = platform::now();
         let comments = &mut self.comments;
         match (comments.draft, comments.open.clone(), comments.editing.take()) {

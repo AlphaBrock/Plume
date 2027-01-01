@@ -25,10 +25,10 @@ use super::{ViewportLayout, color_hex};
 const TOOL_BTN_SIZE: f32 = 32.0;
 const TOOL_GAP: f32 = 2.0;
 const TOOL_INSET: f32 = 4.0;
-/// 7 个按钮 (224) + 2 条分隔线 (18) + 8 个间距 (16) + 左右内边距 (8) + 左右边框 (2) = 268
-const BAR_EXPANDED_W: f32 = 268.0;
+/// 8 个按钮 (256) + 2 条分隔线 (18) + 9 个间距 (18) + 左右内边距 (8) + 左右边框 (2) = 302
+pub(super) const BAR_EXPANDED_W: f32 = 302.0;
 /// 折回后的紧凑胶囊宽度（图标 + 展开箭头）
-const BAR_COLLAPSED_W: f32 = 56.0;
+pub(super) const BAR_COLLAPSED_W: f32 = 56.0;
 /// 浮动工具栏高度（32 按钮 + 8 内边距 + 2 边框），右下角页码与滚动提示胶囊共用同一基线高度
 pub(super) const BAR_H: f32 = 42.0;
 
@@ -152,6 +152,8 @@ impl MarkdownWorkspace {
         let focus_prev = focus.clone();
         let focus_next = focus.clone();
         let focus_clear = focus.clone();
+        let focus_captions = focus.clone();
+        let captions_on = self.captions_on();
         let tool_idx: usize = match tool {
             PresentTool::Pointer => 0,
             PresentTool::Pen => 1,
@@ -283,10 +285,28 @@ impl MarkdownWorkspace {
                         this.clear_slide_ink(cx);
                     })),
             )
+            .child(
+                Button::new("present-captions")
+                    .ghost()
+                    .w(px(TOOL_BTN_SIZE))
+                    .h(px(TOOL_BTN_SIZE))
+                    .p_0()
+                    .icon(
+                        Icon::default()
+                            .path("icons/captions.svg")
+                            .text_color(if captions_on { pal.accent } else { pal.text }),
+                    )
+                    .when(captions_on, |button| button.bg(pal.active_bg))
+                    .tooltip(locale.text("present_captions"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&focus_captions, cx);
+                        this.toggle_captions(window, cx);
+                    })),
+            )
             .into_any_element()
     }
 
-    /// 左下角折叠胶囊浮动工具栏（单个物理胶囊平滑伸缩：折叠态 56px ↔ 展开态 268px，高度恒定 42px）
+    /// 左下角折叠胶囊浮动工具栏（单个物理胶囊平滑伸缩：折叠态 56px ↔ 展开态 302px，高度恒定 42px）
     pub(super) fn render_floating_toolbar(
         &self,
         pal: Palette,
@@ -304,6 +324,7 @@ impl MarkdownWorkspace {
         let reveal_raw = p.toolbar.reveal.value();
         let reveal = reveal_raw.clamp(0.0, 1.0);
         let intro_active = p.toolbar.intro_active(now);
+        let captions_on = p.captions.is_some();
 
         let w_t = reveal_raw.clamp(0.0, 1.015);
         let bar_w = (BAR_COLLAPSED_W + (BAR_EXPANDED_W - BAR_COLLAPSED_W) * w_t).round();
@@ -390,7 +411,8 @@ impl MarkdownWorkspace {
                 ))
             });
 
-        let show_intro_hint = intro_active && !scroll_hint_active && layout.canvas_w >= 860.0 && reveal > 0.35;
+        // 提示正好盖在字幕上，开着字幕时不显示
+        let show_intro_hint = intro_active && !captions_on && !scroll_hint_active && layout.canvas_w >= 860.0 && reveal > 0.35;
         let intro_hint_presence =
             motion::overlay_presence("present-tools-hint-presence", show_intro_hint, window, cx);
         let intro_hint = intro_hint_presence.visible().then(|| {

@@ -172,6 +172,7 @@ impl MarkdownWorkspace {
                     typewriter,
                     format_bar,
                     focus_mode,
+                    meeting_mode,
                     stray_breaks,
                 ) = weak_more
                     .read_with(cx, |ws, _| {
@@ -188,6 +189,7 @@ impl MarkdownWorkspace {
                             ws.prefs.typewriter_mode,
                             ws.prefs.format_bar_open,
                             ws.immersive_kind() == Some(ImmersiveKind::Focus),
+                            ws.in_meeting_mode(),
                             ws.stray_breaks,
                         )
                     })
@@ -200,6 +202,7 @@ impl MarkdownWorkspace {
                         None,
                         None,
                         0,
+                        false,
                         false,
                         false,
                         false,
@@ -428,6 +431,19 @@ impl MarkdownWorkspace {
                             None,
                             MoreSubmenu::Present,
                         ))
+                        .child(
+                            main_row(
+                                "more-meeting-mode",
+                                "icons/headphones.svg",
+                                if meeting_mode {
+                                    locale.text("meeting_mode_exit")
+                                } else {
+                                    locale.text("meeting_mode")
+                                },
+                                Some(shortcut_hint("alt-shift-m")),
+                            )
+                            .on_click(close_and_run(PaletteAction::ToggleMeetingMode)),
+                        )
                         .child(Separator::horizontal().my(px(4.)))
                         // 组 2：文档与工具（文件、导出、查找替换、命令面板）
                         .child(section_label(locale.text("more_group_doc")))

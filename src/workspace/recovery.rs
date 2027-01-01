@@ -26,7 +26,7 @@ impl MarkdownWorkspace {
     }
 
     pub(super) fn recovery_data(&self, cx: &App) -> RecoveryData {
-        self.recovery_data_with(self.current_markdown(cx))
+        self.recovery_data_with(self.current_markdown_for_save(cx))
     }
 
     /// 当前标签的恢复数据，正文用给出的这份
@@ -52,6 +52,7 @@ impl MarkdownWorkspace {
 
     /// 每 2 秒一次：当前标签、正在画的白板、后台标签里没保存的修改都写进恢复数据
     pub(super) fn autosave_recovery(&mut self, cx: &mut Context<Self>) {
+        self.settle_meeting_dirty();
         if !self.autosave_whiteboard(cx) {
             self.autosave_active_doc(cx);
         }
@@ -103,11 +104,12 @@ impl MarkdownWorkspace {
         }
         // 正文在文档里（WYSIWYG，或源码编辑器已清空）且未变化时直接 O(1) 跳过，避免每 2 秒全量序列化文档
         let in_doc = !self.source_editor_live();
-        if !in_doc {
+        // 会议中用源码模式记纪要时，正文要和逐字稿合并，不能只写编辑器里的文本
+        if !in_doc && !self.in_meeting_mode() {
             self.autosave_source_text(cx);
             return;
         }
-        if self.last_recovery_rev == Some(self.doc.revision) {
+        if in_doc && self.last_recovery_rev == Some(self.doc.revision) {
             return;
         }
         let rev = Some(self.doc.revision);

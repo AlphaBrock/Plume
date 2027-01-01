@@ -30,6 +30,7 @@ pub(in crate::workspace) enum SlashKind {
     Toc,
     Footnote,
     HtmlBlock,
+    VoiceDictation,
 }
 
 pub(in crate::workspace) struct SlashSpec {
@@ -267,13 +268,20 @@ pub(in crate::workspace) const SLASH_SPECS: &[SlashSpec] = &[
         color: 0x006cca,
         keywords: &["whiteboard", "excalidraw", "draw", "sketch", "canvas", "baiban", "bb", "huaban", "白板", "画板", "手绘"],
     },
+    // 33：离线语音听写（tinyasr）
+    SlashSpec {
+        kind: SlashKind::VoiceDictation,
+        icon: "icons/mic.svg",
+        color: 0x006cca,
+        keywords: &["voice", "dictate", "dictation", "mic", "asr", "speech", "yuyin", "yy", "tingxie", "tx", "语音", "听写", "语音输入"],
+    },
 ];
 
 /// 空查询时顶部 6 列「基础」图标网格（2 行 × 6 列 = 12 项，整齐紧凑）
 pub(in crate::workspace) const SLASH_GRID_INDICES: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 pub(in crate::workspace) const SLASH_GRID_COLS: usize = 6;
 /// 空查询时下方「常用」彩色列表（表格、提示块子菜单、表情符号、图片、视频等常用 Markdown 元素）
-pub(in crate::workspace) const SLASH_COMMON_INDICES: &[usize] = &[12, 13, 14, 15, 16, 31, 10, 32, 17, 18, 19, 20, 21, 22, 23, 24];
+pub(in crate::workspace) const SLASH_COMMON_INDICES: &[usize] = &[12, 13, 14, 15, 16, 31, 10, 32, 33, 17, 18, 19, 20, 21, 22, 23, 24];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::workspace) enum SlashSub {

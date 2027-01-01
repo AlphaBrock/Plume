@@ -406,16 +406,18 @@ impl MarkdownWorkspace {
 
     fn hibernate_idle_background_tabs(&mut self) -> usize {
         let (boards, images) = (&self.whiteboard_upload_tabs, &self.image_uploads);
+        let transcribing = self.transcribe_tab();
         hibernate_tabs(&mut self.tabs, self.active_tab, MAX_LOADED_BG_TABS, Path::is_file, |id| {
-            boards.contains_key(&id) || images.active_in(id) > 0
+            boards.contains_key(&id) || images.active_in(id) > 0 || transcribing == Some(id)
         })
     }
 
     /// 将所有干净的后台磁盘标签（不限数量）全部休眠回延迟加载态（用于主页久置、失焦与最小化深度回收）。
     pub(in crate::workspace) fn hibernate_all_clean_bg_tabs(&mut self) -> usize {
         let (boards, images) = (&self.whiteboard_upload_tabs, &self.image_uploads);
+        let transcribing = self.transcribe_tab();
         hibernate_tabs(&mut self.tabs, self.active_tab, 0, Path::is_file, |id| {
-            boards.contains_key(&id) || images.active_in(id) > 0
+            boards.contains_key(&id) || images.active_in(id) > 0 || transcribing == Some(id)
         })
     }
 
@@ -618,6 +620,8 @@ impl MarkdownWorkspace {
             }
             return;
         }
+        self.end_meeting_if_active(window, cx);
+        self.finish_dictation_in_place(window, cx);
         self.memory.note_left_home();
         self.memory.cancel_scroll();
         self.editor_view_anim_epoch = self.editor_view_anim_epoch.wrapping_add(1);
@@ -648,6 +652,8 @@ impl MarkdownWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.end_meeting_if_active(window, cx);
+        self.finish_dictation_in_place(window, cx);
         doc.set_indent_prefs(self.prefs.default_indent, self.prefs.align_indent);
         self.memory.note_left_home();
         self.memory.cancel_scroll();

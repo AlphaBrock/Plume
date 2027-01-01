@@ -12,6 +12,7 @@ mod editing;
 mod editor_view;
 mod home_view;
 mod init;
+mod meeting;
 mod memory;
 mod ops;
 mod overlays;
@@ -764,6 +765,19 @@ pub struct MarkdownWorkspace {
     wysiwyg_jump_beacon: Option<WysiwygJumpBeacon>,
     /// AI 工具接入：状态胶囊、修改闪烁、窗口最近获得焦点的时间
     agent: substates::AgentUiState,
+    /// 本地离线语音听写状态机与后台推理服务
+    asr: substates::AsrUiState,
+    asr_service: crate::asr::service::DictationService,
+    /// 会议模式独立页面状态、双轨识别服务、时间戳回放句柄及内联输入框
+    meeting: Option<meeting::MeetingSession>,
+    /// 已退出、还在等末句定稿的会议
+    meeting_tails: Vec<meeting::MeetingSession>,
+    meeting_service: crate::asr::meeting_service::MeetingService,
+    #[cfg(windows)]
+    meeting_audio_player: Option<crate::platform::audio::AudioPlaybackHandle>,
+    meeting_search_input: Entity<InputState>,
+    meeting_edit_input: Entity<InputState>,
+    meeting_rename_input: Entity<InputState>,
     /// 后台异步读取与解析文档时的过渡态（防大文档冷启动卡在主页后硬切）
     pending_doc_open: Option<PendingDocOpen>,
     /// 每次发起异步文档打开递增（区分多次请求的 UI 元素键与最新骨架）
@@ -862,6 +876,7 @@ impl MarkdownWorkspace {
             || self.pending_doc_open.is_some()
             || self.block_drag.is_some()
             || self.sidebar_resizing
+            || self.meeting.as_ref().is_some_and(|m| m.resizing_split)
             || self.dragging
             || self.memory.in_transition_grace(now)
     }
@@ -895,8 +910,11 @@ impl Render for MarkdownWorkspace {
         // 查看器先算：收起动画结束时它会把原图纹理排进释放队列，紧接着这里就能放掉
         let image_viewer = self.render_image_viewer(window, cx);
         image_cache::drain_dropped_images(window);
+        self.sync_dictation(window, cx);
         self.sync_immersive(window, cx);
         self.sync_presentation(window, cx);
+        self.sync_meeting(window, cx);
+        self.sync_transcribe(window, cx);
         self.sync_placeholders(window, cx);
         self.drop_stale_wiki_autocomplete();
         self.sync_backlinks(!self.show_home && self.prefs.sidebar_open, cx);
@@ -1081,6 +1099,8 @@ impl Render for MarkdownWorkspace {
         let review_left = if self.show_home { 0.0 } else { anim_outer_w };
         let agent_review_bar =
             self.render_agent_review_bar(pal, review_left, agent_panel_outer_w + shortcuts_outer_w, window, cx);
+        let dictation_bar =
+            self.render_dictation_bar(pal, review_left, agent_panel_outer_w + shortcuts_outer_w, window, cx);
 
         let workspace_body: AnyElement = if self.show_home {
             self.render_home_page(pal, window, cx)
@@ -1321,8 +1341,11 @@ impl Render for MarkdownWorkspace {
                     .when(!chrome_hidden, |d| {
                         d.rounded(px(theme::PANEL_RADIUS)).border_1().border_color(pal.panel_border)
                     })
-                    // 沉浸模式下顶栏浮在最上面：留出同样高的空白纸面，顶栏浮现时不压住正文，拖动区也不挡点击
-                    .when(chrome_hidden, |d| d.pt(px(chrome::top_bar::TOP_BAR_HEIGHT)))
+                    // 沉浸模式下顶栏浮在最上面：留出同样高的空白纸面，顶栏浮现时不压住正文，拖动区也不挡点击；
+                    // 会议模式由外层 `meeting-workspace-root` 统一留白，避免左侧重复下推
+                    .when(chrome_hidden && !self.in_meeting_mode(), |d| {
+                        d.pt(px(chrome::top_bar::TOP_BAR_HEIGHT))
+                    })
                     .drag_over::<ExternalPaths>(move |style, _, _, _| {
                         style.border_2().border_color(pal.accent)
                     })
@@ -1407,6 +1430,12 @@ impl Render for MarkdownWorkspace {
                     )
                 });
 
+            let editor_column: AnyElement = if self.in_meeting_mode() {
+                self.render_meeting_layout(editor_column.into_any_element(), pal, window, cx)
+            } else {
+                editor_column.into_any_element()
+            };
+
             h_flex()
                 .relative()
                 .size_full()
@@ -1474,7 +1503,11 @@ impl Render for MarkdownWorkspace {
             .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
                 // 居中浮层开着时 Esc 归它，不能先关掉底下的查找条；
                 // 代码块语言下拉等其他输入框的 Esc 放行给各自组件，不误关块内查找条。
-                if this.code_find_focused(window, cx) && !this.centered_overlay_open() {
+                if this.meeting.as_ref().is_some_and(|m| m.editing_entry_id.is_some()) {
+                    this.meeting_cancel_edit_entry(window, cx);
+                } else if this.meeting.as_ref().is_some_and(|m| m.renaming_entry_id.is_some()) {
+                    this.meeting_cancel_rename_speaker(window, cx);
+                } else if this.code_find_focused(window, cx) && !this.centered_overlay_open() {
                     this.close_code_find(true, window, cx);
                 } else if this.find.open && !this.centered_overlay_open() {
                     this.close_find_panel(true, window, cx);
@@ -1500,6 +1533,14 @@ impl Render for MarkdownWorkspace {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 this.track_immersive_pointer(ev.position.y, cx);
+                if this.meeting.as_ref().is_some_and(|m| m.resizing_split) {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.handle_meeting_split_mouse_move(f32::from(ev.position.x), cx);
+                    } else {
+                        this.end_meeting_split_resize(cx);
+                    }
+                    return;
+                }
                 if this.sidebar_resizing {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         let raw_w = f32::from(ev.position.x) - theme::GAP;
@@ -1531,6 +1572,7 @@ impl Render for MarkdownWorkspace {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.end_meeting_split_resize(cx);
                     if this.sidebar_resizing {
                         this.sidebar_resizing = false;
                         this.sidebar_tween.animate_to(this.sidebar_outer_target());
@@ -1586,6 +1628,7 @@ impl Render for MarkdownWorkspace {
             .children(image_viewer)
             .children(whiteboard_overlay)
             .children(agent_review_bar)
+            .children(dictation_bar)
             .when_some(command_palette_overlay, |d, ov| d.child(ov))
             .when_some(global_search_overlay, |d, ov| d.child(ov))
             .when_some(history_overlay, |d, ov| d.child(ov))

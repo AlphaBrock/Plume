@@ -14,6 +14,7 @@
 - [AI 工具接入（MCP）](design/AGENT_MCP_DESIGN.md)
 - [双链、拼写检查与版本历史](design/LINKS_SPELLING_HISTORY_DESIGN.md)
 - [演示模式](design/SLIDES_MODE_DESIGN.md)
+- [端侧语音听写与会议模式](design/VOICE_ASR_AND_MEETING_MODE_DESIGN.md)（阶段 0 原型完成）
 - [主页重构与全局动效](design/HOME_REDESIGN_AND_MOTION.md)
 - [交互动效重构](design/MOTION_REFACTOR_DESIGN.md)
 - [热更新](design/HOT_UPDATE_DESIGN.md)

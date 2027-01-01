@@ -314,6 +314,28 @@ impl WhiteboardSession {
                 })
                 .disabled(!can_redo),
             );
+        let listening = self.voice.listening;
+        let voice = theme::floating_panel(cx)
+            .occlude()
+            .flex()
+            .items_center()
+            .p(px(TOOL_INSET))
+            .child(
+                Button::new("wb-voice")
+                    .ghost()
+                    .icon(Icon::default().path("icons/mic.svg"))
+                    .tooltip(format!("{} (Alt+Shift+V)", t("wb_voice")))
+                    .w(px(TOOL_SIZE))
+                    .h(px(TOOL_SIZE))
+                    .when(listening, |button| button.bg(theme::palette(cx).popover_active_bg))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        // 焦点留给正在写的地方：可能是评论框
+                        this.voice_focus(window, cx);
+                        this.close_popovers();
+                        this.toggle_voice(window, cx);
+                        cx.notify();
+                    })),
+            );
         h_flex()
             .absolute()
             .bottom(px(12.))
@@ -322,6 +344,7 @@ impl WhiteboardSession {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(zoom)
             .child(history)
+            .child(voice)
             .into_any_element()
     }
 }

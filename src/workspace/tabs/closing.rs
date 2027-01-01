@@ -25,6 +25,8 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix == self.active_tab {
             self.close_whiteboard_editor_if_open(window, cx);
+            self.end_meeting_if_active(window, cx);
+            self.finish_dictation_in_place(window, cx);
         }
         if ix >= self.tabs.len() {
             return;
@@ -72,6 +74,8 @@ impl MarkdownWorkspace {
     pub(super) fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix == self.active_tab {
             self.close_whiteboard_editor_if_open(window, cx);
+            self.end_meeting_if_active(window, cx);
+            self.finish_dictation_in_place(window, cx);
         }
         if let Some(path) = self.tab_doc(ix).file_path.clone() {
             self.record_closed_tab(path);
@@ -259,6 +263,8 @@ impl MarkdownWorkspace {
         }
         // 关窗前先将未关闭的白板会话写回文档，使后续未保存确认框能完整接住修改
         self.close_whiteboard_editor_if_open(window, cx);
+        self.end_meeting_if_active(window, cx);
+        self.finish_dictation_in_place(window, cx);
         let Some(ix) = (0..self.tabs.len()).find(|&ix| self.tab_doc(ix).dirty) else {
             self.flush_upload_cleanup(true, cx);
             self.save_session();

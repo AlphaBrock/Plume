@@ -583,9 +583,10 @@ impl MarkdownWorkspace {
             SettingsPage::Editor => 1usize,
             SettingsPage::Image => 2usize,
             SettingsPage::Agent => 3usize,
-            SettingsPage::Shortcuts => 4usize,
-            SettingsPage::Storage => 5usize,
-            SettingsPage::About => 6usize,
+            SettingsPage::Voice => 4usize,
+            SettingsPage::Shortcuts => 5usize,
+            SettingsPage::Storage => 6usize,
+            SettingsPage::About => 7usize,
         };
         // 设置分类左侧导航 Traveling Lens 滑动选区胶囊
         let settings_lens_y = motion::spring_px(
@@ -699,6 +700,13 @@ impl MarkdownWorkspace {
                             "icons/sparkles.svg",
                             locale.text("settings_nav_agent"),
                             SettingsPage::Agent,
+                            cx,
+                        ))
+                        .child(nav_row(
+                            "settings-nav-voice",
+                            "icons/mic.svg",
+                            locale.text("settings_nav_voice"),
+                            SettingsPage::Voice,
                             cx,
                         ))
                         .child(nav_row(

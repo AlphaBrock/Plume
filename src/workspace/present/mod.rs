@@ -7,8 +7,9 @@
 //! - 盖在整个窗口上，鼠标事件由最上面一层透明输入层统一处理（单击翻页、滚轮翻页）。
 //!
 //! 外框收起、系统全屏、顶栏浮现和退出按钮复用沉浸模式套件（[`ImmersiveKind::Present`]）。
-//! 画笔、激光笔、橡皮擦复用白板的画法，见 [`ink`]；左下角折叠胶囊浮动工具栏见 [`toolbar`]。
+//! 画笔、激光笔、橡皮擦复用白板的画法，见 [`ink`]；左下角折叠胶囊浮动工具栏见 [`toolbar`]，底部实时字幕见 [`captions`]。
 
+pub(in crate::workspace) mod captions;
 pub(in crate::workspace) mod ink;
 pub(in crate::workspace) mod split;
 pub(in crate::workspace) mod toolbar;
@@ -36,6 +37,7 @@ use crate::workspace::MarkdownWorkspace;
 use crate::workspace::chrome::immersive::ImmersiveKind;
 use crate::workspace::types::{EditorViewMode, MeasureCache};
 
+use captions::Captions;
 use ink::{Ink, PEN_COLOR, PEN_LINE, PresentTool};
 use split::{SlideUnit, SplitRule};
 use toolbar::{BAR_H, INTRO_REVEAL, TIMER_SLOP, ToolbarState, corner_edges};
@@ -116,6 +118,8 @@ pub(in crate::workspace) struct Presentation {
     started: Instant,
     /// 底部浮动工具栏的状态机与弹簧
     toolbar: ToolbarState,
+    /// 开着的实时字幕，`None` 是关着
+    captions: Option<Captions>,
     /// 进场、换页动画的进度（0 → 1 的弹簧）
     turn: Spring,
     /// 1 往后翻（新页从右边滑进来），-1 往前翻，0 刚进放映（整页从黑场淡入、内容升上来）
@@ -132,6 +136,9 @@ struct Canvas {
     y: f32,
     /// 一个设计单位多少逻辑像素
     scale: f32,
+    /// 内容坐标的原点离画布顶端多远（逻辑像素）：放得下的页内容上下居中，笔迹跟着中线走，
+    /// 开关字幕时画布变高变矮，圈出来的字还在圈里
+    mid: f32,
 }
 
 /// 滚轮 / 触控板翻页手势的状态
@@ -151,6 +158,8 @@ struct FitState {
     fit: f32,
     /// 缩放比已经定下来（首次进入某页时，定下来之前先不显示，免得看到先溢出再缩小的一跳）
     settled: bool,
+    /// 同一页只是画布变矮（开了字幕）：定下来之前也照常显示，不闪一下
+    keep: bool,
 }
 
 /// 编辑区渲染放映页时需要的参数，见 `render_wysiwyg_document`
@@ -257,7 +266,7 @@ impl MarkdownWorkspace {
             focus,
             scroll: ScrollHandle::new(),
             measured: Rc::new(RefCell::new(MeasureCache::default())),
-            fit: FitState { key: (usize::MAX, 0, 0), fit: 1.0, settled: false },
+            fit: FitState { key: (usize::MAX, 0, 0), fit: 1.0, settled: false, keep: false },
             fits: HashMap::new(),
             content_h: Rc::new(Cell::new((u32::MAX, 0.0))),
             wheel: WheelGesture::default(),
@@ -265,6 +274,7 @@ impl MarkdownWorkspace {
             ink: Ink::default(),
             started: now,
             toolbar: ToolbarState::new(now),
+            captions: None,
             turn: Spring::new(0.0, motion::SPRING_ENTER),
             turn_dir: 0.0,
             turn_pending: true,
@@ -274,9 +284,15 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
+    /// 正在放映的这一页的第一块。
+    pub(in crate::workspace) fn presented_block(&self) -> Option<usize> {
+        self.presentation.as_ref().and_then(|p| p.slides.get(p.current)).map(|slide| slide.start)
+    }
+
     /// 丢掉放映状态，还原视图模式，焦点回到编辑区（`exit_immersive` 退出放映时调用；可重复调用）
     pub(in crate::workspace) fn end_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.presentation.take() else { return };
+        self.stop_captions(window, cx);
         // 工具光标还给系统
         crate::whiteboard::platform::set_tool_cursor(window, None);
         // 只还原放映自己切的模式；放映中从菜单切到源码模式的，按用户选的来
@@ -396,6 +412,7 @@ impl MarkdownWorkspace {
             "e" => self.set_present_tool(toggle(PresentTool::Eraser), cx),
             "v" => self.set_present_tool(PresentTool::Pointer, cx),
             "delete" => self.clear_slide_ink(cx),
+            "c" if !ks.modifiers.control && !ks.modifiers.alt => self.toggle_captions(window, cx),
             "right" | "down" | "pagedown" | "enter" | "n" => self.step_slide(true, cx),
             "space" => self.step_slide(!shift, cx),
             "left" | "up" | "pageup" | "backspace" => self.step_slide(false, cx),
@@ -428,7 +445,7 @@ impl MarkdownWorkspace {
             return None;
         }
         let canvas = vec2((f32::from(pos.x) - c.x) / c.scale, (f32::from(pos.y) - c.y) / c.scale);
-        let content = vec2(canvas.x, canvas.y - f32::from(p.scroll.offset().y) / c.scale);
+        let content = vec2(canvas.x, canvas.y - (f32::from(p.scroll.offset().y) + c.mid) / c.scale);
         Some((canvas, content))
     }
 
@@ -547,15 +564,14 @@ impl MarkdownWorkspace {
         // 画布直接铺满当前视口（消除 4:3 / 3:2 / 16:10 等屏幕的黑边），字号与边距按短边等比缩放
         let vs = window.viewport_size();
         let layout = compute_viewport_layout(f32::from(vs.width), f32::from(vs.height));
-        let area_h = layout.canvas_h;
-        p.canvas = Canvas {
-            x: 0.0,
-            y: 0.0,
-            scale: layout.scale,
+        // 开着字幕时底部让出一条，幻灯片在剩下的高度里排
+        let area_h = match p.captions {
+            Some(_) => layout.canvas_h - captions::strip_height(layout),
+            None => layout.canvas_h,
         };
 
         // 缩放比：进新页（或视口尺寸变了）时从 1 开始；排出来放不下就按比例缩小再排，直到放得下或到下限
-        let key = (p.current, layout.canvas_w.round() as u32, layout.canvas_h.round() as u32);
+        let key = (p.current, layout.canvas_w.round() as u32, area_h.round() as u32);
         if p.fit.key != key {
             // 刚进放映窗口才切到全屏：画布尺寸变了，进场动画在新尺寸上重新来
             if p.fit.key.0 == key.0 && p.turn_dir == 0.0 && p.started.elapsed() < ENTER_SETTLE {
@@ -563,7 +579,14 @@ impl MarkdownWorkspace {
                 p.turn_pending = true;
             }
             let cached = p.fits.get(&key).copied();
-            p.fit = FitState { key, fit: cached.unwrap_or(1.0), settled: cached.is_some() };
+            // 同一页变矮了，缩放比只会更小：从现在的接着往下缩，画面不用先藏起来
+            let shorter = p.fit.settled && p.fit.key.0 == key.0 && p.fit.key.1 == key.1 && key.2 < p.fit.key.2;
+            p.fit = FitState {
+                key,
+                fit: cached.unwrap_or(if shorter { p.fit.fit } else { 1.0 }),
+                settled: cached.is_some(),
+                keep: shorter,
+            };
             p.content_h.set((u32::MAX, 0.0));
         }
         let (measured_bits, measured_h) = p.content_h.get();
@@ -580,6 +603,13 @@ impl MarkdownWorkspace {
             }
         }
         let fits = if measured_now { measured_h <= area_h + 0.5 } else { p.fit.fit > MIN_FIT + 0.001 };
+
+        p.canvas = Canvas {
+            x: 0.0,
+            y: 0.0,
+            scale: layout.scale,
+            mid: if fits { area_h / 2.0 } else { 0.0 },
+        };
 
         let range = p.slides[p.current].clone();
         let mut mask = vec![true; total_blocks];
@@ -602,7 +632,7 @@ impl MarkdownWorkspace {
             fit_bits: p.fit.fit.to_bits(),
             fits,
         };
-        Some((frame, layout, p.current, p.slides.len(), p.fit.settled))
+        Some((frame, layout, p.current, p.slides.len(), p.fit.settled || p.fit.keep))
     }
 
     /// 盖住整个窗口的放映层；没在放映时返回 None
@@ -616,6 +646,9 @@ impl MarkdownWorkspace {
         let focus = self.presentation.as_ref()?.focus.clone();
         let scale = layout.scale;
         let doc = self.render_wysiwyg_document(pal, Some(&frame), window, cx);
+        let caption_strip = self.render_captions(pal, layout, window, cx);
+        let caption_notice = self.render_caption_notice(pal, layout, &focus, cx);
+        let strip_h = layout.canvas_h - frame.canvas_h;
         let locale = Self::locale(cx);
 
         let progress = (current + 1) as f32 / count.max(1) as f32;
@@ -671,7 +704,7 @@ impl MarkdownWorkspace {
 
         // 笔迹和激光轨迹：交给 GPUI 直接画矢量，画在页面上、输入层下面（它们不接鼠标）
         let tool = p.ink.tool;
-        let scroll_y = f32::from(p.scroll.offset().y);
+        let scroll_y = f32::from(p.scroll.offset().y) + p.canvas.mid;
         let pens = p.ink.pen_paths(current);
         let lasers = p.ink.laser_trails(Instant::now());
         crate::whiteboard::platform::set_tool_cursor(window, tool.cursor());
@@ -714,7 +747,8 @@ impl MarkdownWorkspace {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .bottom(px(edge_y))
+                    // 开着字幕时移到字幕上面
+                    .bottom(px(if strip_h > 0.0 { strip_h } else { edge_y }))
                     .h(px(BAR_H))
                     .items_center()
                     .justify_center()
@@ -761,6 +795,7 @@ impl MarkdownWorkspace {
             .flex_col()
             .opacity(page_opacity)
             .child(content)
+            .children(caption_strip)
             .child(page_counter)
             .children(scroll_hint_pill)
             .child(progress_bar);
@@ -808,6 +843,7 @@ impl MarkdownWorkspace {
                 .bg(gpui_kit::black())
                 .child(slide)
                 .child(input_layer)
+                .children(caption_notice)
                 .children(floating_toolbar)
                 .into_any_element(),
         )

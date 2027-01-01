@@ -62,6 +62,8 @@ pub(super) enum SettingsPage {
     Image,
     /// AI 工具接入（MCP）
     Agent,
+    /// 本地离线语音听写与模型管理
+    Voice,
     Shortcuts,
     Storage,
     About,
@@ -223,6 +225,8 @@ pub(super) enum PaletteAction {
     /// 开始放映：`true` 从光标所在页开始
     StartPresentation(bool),
     OpenScratchBoard,
+    ToggleVoiceDictation,
+    ToggleMeetingMode,
     ToggleTypewriter,
     SetPageWidth(crate::storage::PageWidth),
     InsertCodeBlock,

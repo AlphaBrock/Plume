@@ -241,7 +241,7 @@ impl MarkdownWorkspace {
         self.agent.log[pos].undone = true;
         let saved = self.agent.log[pos].saved == Some(true);
         self.agent.reviews.retain(|r| r.item_id != item_id);
-        self.agent_save_after_undo(saved);
+        self.agent_save_after_undo(saved, cx);
         cx.notify();
     }
 

@@ -844,12 +844,21 @@ impl MarkdownWorkspace {
             let path = video_player::resolve_local_video_path(&src, self.asset_base_dir().as_deref());
             reveal_entry(locale.text("ctx_reveal_video"), path)
         });
+        let transcribe = Self::can_transcribe(&src).then(|| {
+            let (src, busy) = (src.clone(), self.asr.transcribe.is_some());
+            MenuEntry::item(locale.text("asr_tr_start"), move |this, window, cx| {
+                this.start_transcribe(id, src.clone(), window, cx);
+            })
+            .icon("icons/scroll-text.svg", None)
+            .disabled(busy)
+        });
         let mut out = vec![
             MenuEntry::item(label, move |this, _, cx| this.toggle_inline_video(id, src.clone(), cx)).icon(icon, None),
             MenuEntry::item(locale.text("video_open_external"), move |_, _, cx| cx.open_url(&open_target))
                 .icon("icons/external-link.svg", None),
         ];
         out.extend(place);
+        out.extend(transcribe);
         out.extend([
             MenuEntry::separator(),
             edit_source_entry(locale, editing, move |this, window, cx| this.toggle_video_edit(id, window, cx)),

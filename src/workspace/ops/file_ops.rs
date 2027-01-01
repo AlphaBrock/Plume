@@ -467,7 +467,8 @@ impl MarkdownWorkspace {
             self.pending_close = None;
         }
         let tab_id = self.tabs[self.active_tab].id;
-        let content = self.current_markdown(cx);
+        self.settle_meeting_dirty();
+        let content = self.current_markdown_for_save(cx);
         let saved_hash = content_hash(&content);
         let format = self.doc.file_format;
         let existing = if save_as {
@@ -552,7 +553,7 @@ impl MarkdownWorkspace {
                         Some(md) => {
                             // 仅当保存期间用户未继续修改正文时才用搬迁后的 Markdown 同步回文档，避免覆盖并发输入
                             if this.tabs[this.active_tab].id == tab_id {
-                                if content_hash(&this.current_markdown(cx)) == saved_hash {
+                                if content_hash(&this.current_markdown_for_save(cx)) == saved_hash {
                                     this.adopt_saved_markdown(&md, window, cx);
                                 }
                             } else if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
@@ -576,6 +577,11 @@ impl MarkdownWorkspace {
 
     /// 保存时改写了内容（媒体路径换成 assets/ 相对路径），让编辑区和源码区跟写进文件的一致。
     fn adopt_saved_markdown(&mut self, md: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // 会议中编辑区只放纪要，逐字稿仍留在右侧
+        let stripped = self
+            .in_meeting_mode()
+            .then(|| crate::workspace::meeting::format::strip_transcript_section(md));
+        let md = stripped.as_deref().unwrap_or(md);
         self.doc.replace_from_markdown(md);
         self.clamp_cursor_after_doc_change();
         // 主页上源码编辑器已清空时只改文档，回到编辑区再载入
@@ -669,7 +675,7 @@ impl MarkdownWorkspace {
                 self.active_disk_stamp = disk_stamp;
                 self.discard_recovery();
                 // 保存期间又输入了内容，仍然算未保存
-                self.doc.dirty = content_hash(&self.current_markdown(cx)) != saved_hash;
+                self.doc.dirty = content_hash(&self.current_markdown_for_save(cx)) != saved_hash;
                 self.status_notice = None;
                 self.prefs.record_recent(&path.to_string_lossy());
                 if let Some((root, entries, nodes)) = scanned {

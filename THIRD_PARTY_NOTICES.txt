@@ -58,3 +58,8 @@ This application includes components from the following open-source projects:
 15. skrifa / zeno (glyph outlines and their rasterizer)
     License: MIT OR Apache-2.0
     Source: https://github.com/googlefonts/fontations, https://github.com/dfrg/zeno
+
+16. tinyasr (on-device quantized INT4 multilingual speech recognition library, vendored pure-Rust source in vendor/tinyasr/)
+    License: Apache-2.0 (full text: vendor/tinyasr/LICENSE)
+    Source: https://github.com/dkaraush/tinyasr
+    Note: Optional downloaded runtime models include tinyasr models (Apache-2.0, trained primarily on ESPnet YODAS v3 CC BY 3.0) and Silero VAD (MIT, https://github.com/snakers4/silero-vad).

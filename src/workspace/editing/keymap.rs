@@ -14,6 +14,7 @@ use crate::storage;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::chrome::immersive::ImmersiveKind;
 use crate::workspace::ops::zoom::EDITOR_ZOOM_STEP;
+use crate::workspace::substates::asr::DictationTarget;
 use crate::workspace::types::{
     EditorViewMode, SLASH_GRID_COLS, SLASH_GRID_INDICES, SLASH_SPECS, SettingsPage,
 };
@@ -78,6 +79,17 @@ impl MarkdownWorkspace {
             || self.image_viewer.is_some()
             || self.whiteboard_editor.is_some()
         {
+            let m = &event.keystroke.modifiers;
+            if m.alt
+                && (m.shift || window.modifiers().shift)
+                && !m.control
+                && event.keystroke.key == "v"
+                && self.whiteboard_editor.is_some()
+                && !window.has_active_dialog(cx)
+            {
+                self.toggle_dictation(window, cx);
+                cx.stop_propagation();
+            }
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -408,6 +420,29 @@ impl MarkdownWorkspace {
                     cx.stop_propagation();
                     return;
                 }
+                if self.asr.bar_should_show(DictationTarget::Document) && !self.asr.is_dictating() {
+                    self.dismiss_dictation_bar(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if self
+                    .meeting
+                    .as_ref()
+                    .is_some_and(|m| m.editing_entry_id.is_some())
+                {
+                    self.meeting_cancel_edit_entry(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if self
+                    .meeting
+                    .as_ref()
+                    .is_some_and(|m| m.renaming_entry_id.is_some())
+                {
+                    self.meeting_cancel_rename_speaker(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(head) = self.head_pos().filter(|_| self.cross_selection().is_some()) {
                     self.place_caret(head.leaf, Caret::new(head.offset), false);
                     cx.notify();
@@ -672,6 +707,13 @@ impl MarkdownWorkspace {
             }
         }
 
+        // 进入 / 退出会议模式（Alt+Shift+M，主页与编辑页均可用）
+        if alt && shift && !ctrl && key == "m" {
+            self.toggle_meeting_mode(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if self.show_home {
             return;
         }
@@ -709,6 +751,12 @@ impl MarkdownWorkspace {
                 }
                 // 格式化当前代码块（支持 LogEase SPL / Splunk SPL）
                 "f" if self.format_current_code_block(window, cx) => {
+                    cx.stop_propagation();
+                    return;
+                }
+                // 开始 / 停止实时语音听写（本地离线 tinyasr）
+                "v" => {
+                    self.toggle_dictation(window, cx);
                     cx.stop_propagation();
                     return;
                 }

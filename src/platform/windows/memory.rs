@@ -6,8 +6,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui_kit::Window;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Memory::{GetProcessHeap, GetProcessHeaps, HeapCompact};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+
+/// 当前进程的 `(PrivateUsage MB, WorkingSetSize MB)`，供内存回落验收与诊断使用。
+#[allow(dead_code)]
+pub fn process_memory_mb() -> (f64, f64) {
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            pmc.cb,
+        )
+        .is_ok()
+        {
+            const MB: f64 = 1024.0 * 1024.0;
+            (pmc.PrivateUsage as f64 / MB, pmc.WorkingSetSize as f64 / MB)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+}
 
 use super::hwnd;
 

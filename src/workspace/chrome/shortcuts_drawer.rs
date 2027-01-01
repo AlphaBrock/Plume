@@ -403,6 +403,16 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     &[&["Ctrl", "Shift", "V"]],
                     "paste plain text zhantie chun wenben",
                 ),
+                ShortcutRow::key(
+                    locale.text("sc_voice_dictation"),
+                    &[&["Alt", "Shift", "V"]],
+                    "voice dictation speech mic asr yuyin tingxie",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_meeting_mode"),
+                    &[&["Alt", "Shift", "M"]],
+                    "meeting mode conference transcript dual track huiyi moshi zhuzigao",
+                ),
                 ShortcutRow::key(locale.text("sc_select_all"), &[&["Ctrl", "A"]], "select all quanxuan"),
                 ShortcutRow::key(
                     locale.text("sc_extend_selection"),
@@ -728,6 +738,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "whiteboard import mermaid diagram flowchart daoru liuchengtu",
                 ),
                 ShortcutRow::key(
+                    locale.text("wb_voice"),
+                    &[&["Alt", "Shift", "V"]],
+                    "whiteboard voice typing dictation speech yuyin shuru tingxie",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_wb_save_exit"),
                     &[&["Ctrl", "S"], &["Esc"]],
                     "whiteboard save exit close baocun tuichu",
@@ -772,6 +787,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     locale.text("sc_present_clear_ink"),
                     &[&["Delete"]],
                     "present ppt clear ink qingchu biji",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_present_captions"),
+                    &[&["C"]],
+                    "present ppt live captions subtitles speech voice shishi zimu yuyin",
                 ),
                 ShortcutRow::key(
                     locale.text("sc_present_exit"),

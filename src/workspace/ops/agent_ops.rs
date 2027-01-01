@@ -731,7 +731,7 @@ impl MarkdownWorkspace {
             return self.agent_edit_source(tool, a, window, cx);
         }
         let path = self.tab_doc(ix).file_path.clone();
-        let (rebuilt, mut out, pairs, diff, changed, new_len) = {
+        let (rebuilt, mut out, pairs, diff, changed) = {
             let doc = self.tab_doc(ix);
             let (layout, norm) = Layout::from_doc_ref(doc);
             let plan = Self::agent_plan(tool, a, layout, norm)?;
@@ -751,46 +751,15 @@ impl MarkdownWorkspace {
             let kept: HashSet<usize> = pairs.iter().map(|&(_, n)| n).collect();
             let changed: HashSet<u64> =
                 (0..rebuilt.blocks.len()).filter(|n| !kept.contains(n)).map(|n| rebuilt.blocks[n].id()).collect();
-            let new_len = rebuilt.blocks.len();
-            (rebuilt, out, pairs, diff, changed, new_len)
+            (rebuilt, out, pairs, diff, changed)
         };
         let tab_id = self.tabs[ix].id;
 
-        if active {
-            // 撤销时光标回到用户原来的位置
-            self.sync_doc_cursor();
-        }
-        let doc = if active { &mut self.doc } else { &mut self.tabs[ix].doc };
-        let was_dirty = doc.dirty;
-        doc.push_undo();
-        let old = doc.adopt_content(rebuilt);
-        doc.dirty = true;
-        cx.background_executor().spawn(async move { drop(old) }).detach();
-        self.tabs[ix].preview = false;
-
-        // 光标跟着块走：所在块没变就原地不动，被改掉了就落到改动处开头
-        if active {
-            if let Some(leaf) = self.cursor_leaf {
-                let (new_leaf, exact) = remap_leaf(leaf, &pairs, new_len);
-                let anchor = self.anchor_leaf.map(|l| remap_leaf(l, &pairs, new_len));
-                self.cursor_leaf = Some(new_leaf);
-                if exact && anchor.is_none_or(|(_, e)| e) {
-                    self.anchor_leaf = anchor.map(|(l, _)| l);
-                } else {
-                    self.anchor_leaf = None;
-                    self.cursor_anchor = 0;
-                    self.cursor_head = Caret::new(0);
-                }
-            }
-            self.clamp_cursor_after_doc_change();
-            self.sync_doc_cursor();
-            self.refresh_search(cx);
-        } else {
-            self.tabs[ix].remap_cursor(&|leaf| remap_leaf(leaf, &pairs, new_len));
-        }
+        let was_dirty = self.tab_doc(ix).dirty;
+        self.adopt_rebuilt_doc(ix, rebuilt, &pairs, cx);
 
         let failed = match path.as_deref() {
-            Some(p) if !was_dirty => self.agent_save_tab(ix, p).err().map(|e| not_saved_note(&e)),
+            Some(p) if !was_dirty => self.agent_save_tab(ix, p, cx).err().map(|e| not_saved_note(&e)),
             _ => Some(UNSAVED_NOTE.to_string()),
         };
         out["saved"] = json!(failed.is_none());
@@ -813,9 +782,44 @@ impl MarkdownWorkspace {
         Ok(out)
     }
 
-    /// 源码模式的当前标签：在源码文本上拼接，合成一次替换交给编辑器（一步撤销），用户的选区按偏移挪回去
-    fn agent_edit_source(&mut self, tool: &str, a: &Args, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, ToolError> {
-        // 停在主页且源码编辑器已清空：先载入，下面算出的偏移才和编辑器里的文本对得上；改完再排一次主页回收
+    /// 用 [`doc_ops::rebuild`] 得到的新文档换掉一个已加载标签的正文，记一步撤销。
+    /// 光标跟着块走：所在块没变就原地不动，被改掉了就落到改动处开头
+    pub(in crate::workspace) fn adopt_rebuilt_doc(&mut self, ix: usize, rebuilt: RichDoc, pairs: &[(usize, usize)], cx: &mut Context<Self>) {
+        let active = ix == self.active_tab;
+        let new_len = rebuilt.blocks.len();
+        if active {
+            // 撤销时光标回到用户原来的位置
+            self.sync_doc_cursor();
+        }
+        let doc = if active { &mut self.doc } else { &mut self.tabs[ix].doc };
+        doc.push_undo();
+        let old = doc.adopt_content(rebuilt);
+        doc.dirty = true;
+        cx.background_executor().spawn(async move { drop(old) }).detach();
+        self.tabs[ix].preview = false;
+        if active {
+            if let Some(leaf) = self.cursor_leaf {
+                let (new_leaf, exact) = remap_leaf(leaf, pairs, new_len);
+                let anchor = self.anchor_leaf.map(|l| remap_leaf(l, pairs, new_len));
+                self.cursor_leaf = Some(new_leaf);
+                if exact && anchor.is_none_or(|(_, e)| e) {
+                    self.anchor_leaf = anchor.map(|(l, _)| l);
+                } else {
+                    self.anchor_leaf = None;
+                    self.cursor_anchor = 0;
+                    self.cursor_head = Caret::new(0);
+                }
+            }
+            self.clamp_cursor_after_doc_change();
+            self.sync_doc_cursor();
+            self.refresh_search(cx);
+        } else {
+            self.tabs[ix].remap_cursor(&|leaf| remap_leaf(leaf, pairs, new_len));
+        }
+    }
+
+    /// 停在主页且源码编辑器已清空：先载入，算出的偏移才和编辑器里的文本对得上；改完再排一次主页回收
+    pub(in crate::workspace) fn load_parked_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.source.parked.is_some() {
             self.ensure_source_loaded(window, cx);
             if self.show_home {
@@ -823,6 +827,38 @@ impl MarkdownWorkspace {
                 self.schedule_memory_reclaim(ReclaimTier::HomeIdle, window, cx);
             }
         }
+    }
+
+    /// 把一批拼接合成一次替换交给源码编辑器（一步撤销），用户的选区按偏移挪回去。返回新文本
+    pub(in crate::workspace) fn splice_source_editor(&mut self, norm: &str, splices: &[Splice], window: &mut Window, cx: &mut Context<Self>) -> String {
+        let (_, new_text) = doc_ops::Source::from_text(norm.to_string()).apply(splices);
+        // [start, end) 换成新文本里对应的那段
+        let start = splices.first().map_or(0, |s| s.range.start);
+        let end = splices.last().map_or(0, |s| s.range.end);
+        let delta = new_text.len() as isize - norm.len() as isize;
+        let new_end = (end as isize + delta) as usize;
+        let replacement = new_text[start..new_end].to_string();
+        self.source_editor.update(cx, |ed, cx| {
+            let user = ed.selections();
+            ed.set_selected_range(start..end, cx);
+            ed.replace(replacement, window, cx);
+            let shift = |pos: usize| {
+                if pos <= start {
+                    pos
+                } else if pos >= end {
+                    (pos as isize + delta) as usize
+                } else {
+                    new_end
+                }
+            };
+            ed.set_selections(user.into_iter().map(|(r, rev)| (shift(r.start)..shift(r.end), rev)).collect(), cx);
+        });
+        new_text
+    }
+
+    /// 源码模式的当前标签：在源码文本上拼接
+    fn agent_edit_source(&mut self, tool: &str, a: &Args, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, ToolError> {
+        self.load_parked_source(window, cx);
         let text = self.current_markdown(cx);
         let layout = match Layout::parse(&text) {
             Some(l) => l,
@@ -840,32 +876,12 @@ impl MarkdownWorkspace {
             out["note"] = json!("The document already had this content; nothing changed.");
             return Ok(out);
         }
-        // 所有拼接合成一段：[start, end) 换成新文本里对应的那段
-        let start = plan.splices.first().map_or(0, |s| s.range.start);
-        let end = plan.splices.last().map_or(0, |s| s.range.end);
-        let delta = new_text.len() as isize - plan.norm.len() as isize;
-        let new_end = (end as isize + delta) as usize;
-        let replacement = new_text[start..new_end].to_string();
         let was_dirty = self.doc.dirty;
-        self.source_editor.update(cx, |ed, cx| {
-            let user = ed.selections();
-            ed.set_selected_range(start..end, cx);
-            ed.replace(replacement, window, cx);
-            let shift = |pos: usize| {
-                if pos <= start {
-                    pos
-                } else if pos >= end {
-                    (pos as isize + delta) as usize
-                } else {
-                    new_end
-                }
-            };
-            ed.set_selections(user.into_iter().map(|(r, rev)| (shift(r.start)..shift(r.end), rev)).collect(), cx);
-        });
+        let new_text = self.splice_source_editor(&plan.norm, &plan.splices, window, cx);
         let failed = match path.as_deref() {
             Some(p) if !was_dirty => {
                 if tabs::file_disk_stamp(p) == self.active_disk_stamp {
-                    history::write_detached(p, fileio::encode(&new_text, self.doc.file_format)).err().map(|e| not_saved_note(&e))
+                    history::write_detached(p, fileio::encode(&self.meeting_merged_markdown(&new_text, cx), self.doc.file_format)).err().map(|e| not_saved_note(&e))
                 } else {
                     Some(not_saved_note(&"the file was changed on disk by another program"))
                 }
@@ -906,12 +922,16 @@ impl MarkdownWorkspace {
 
     /// 磁盘上的文件被别的程序改过时不写，免得把那边的修改盖掉；标签留在未保存状态，由冲突提示交给用户处理。
     /// 写盘并把标签记成已保存（磁盘快照跟着更新，免得 `disk_sync` 把自己的写入当成外部修改）
-    pub(in crate::workspace) fn agent_save_tab(&mut self, ix: usize, path: &Path) -> std::io::Result<()> {
+    pub(in crate::workspace) fn agent_save_tab(&mut self, ix: usize, path: &Path, cx: &App) -> std::io::Result<()> {
         if tabs::file_disk_stamp(path) != self.tab_disk_stamp(ix) {
             return Err(std::io::Error::other("the file was changed on disk by another program"));
         }
         let doc = self.tab_doc(ix);
-        history::write_detached(path, fileio::encode(&doc.to_markdown(), doc.file_format))?;
+        let mut content = doc.to_markdown();
+        if ix == self.active_tab {
+            content = self.meeting_merged_markdown(&content, cx);
+        }
+        history::write_detached(path, fileio::encode(&content, doc.file_format))?;
         let id = self.tabs[ix].id;
         self.set_tab_disk_stamp(id, tabs::file_disk_stamp(path));
         storage::clear_recovery_for(Some(&path.to_string_lossy()));

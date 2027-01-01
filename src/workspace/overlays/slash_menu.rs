@@ -88,6 +88,7 @@ impl MarkdownWorkspace {
             SlashKind::Toc => locale.text("slash_toc"),
             SlashKind::Footnote => locale.text("slash_footnote"),
             SlashKind::HtmlBlock => locale.text("slash_html_block"),
+            SlashKind::VoiceDictation => locale.text("slash_voice_dictation"),
         }
     }
 

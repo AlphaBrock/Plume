@@ -269,7 +269,7 @@ impl MarkdownWorkspace {
                 },
                 self.editing_mermaid_id == Some(id),
                 self.editing_code_lang_id == Some(id),
-                self.playing_video_id == Some(id) || self.editing_video_id == Some(id),
+                self.playing_video_id == Some(id) || self.editing_video_id == Some(id) || self.transcribing(id).is_some(),
                 selected_image_block == Some(idx),
                 !presenting && self.collapsed_code_blocks.contains(&id),
                 active_link_block == Some(idx),
@@ -1122,6 +1122,18 @@ impl MarkdownWorkspace {
                     .entry(key)
                     .or_default()
                     .push((marked.clone(), ime_color));
+            } else if self.asr.is_dictating()
+                && let Some(anchor) = &self.asr.anchor
+                && anchor.matches(self.active_tab_id(), Some(addr), self.doc.revision)
+                && let Some(marked) = &anchor.marked_range
+                && !marked.is_empty()
+            {
+                // 行内语音听写未定稿区间：轻柔强调色底纹（定稿自动消退），不与中文 IME 黄色冲突
+                let asr_color: Hsla = pal.accent.opacity(if dark { 0.22 } else { 0.11 });
+                decorations
+                    .entry(key)
+                    .or_default()
+                    .push((marked.clone(), asr_color));
             }
             caret_for_paint = Some((key, self.cursor_head));
         }
