@@ -96,6 +96,7 @@
 - **Workspace search and replace.** `Ctrl+Shift+F` searches every Markdown file in the workspace, with match case, whole word and regex.
 - **Wiki links.** Link documents with `[[file]]` or `[[file#heading]]`. Backlinks are listed under the outline, and links can be updated when you rename a file.
 - **Version history.** Every save keeps a version you can compare and restore.
+- **Sync.** Sync a workspace with your own Git repository, S3 object storage or WebDAV when you click. Conflict copies left by Syncthing, Dropbox, Nextcloud and others can be merged change by change.
 - **Safe editing.** Files changed on disk reload at once, and every document has crash-recovery snapshots in `%APPDATA%/Plume/`.
 
 ### Export
@@ -115,7 +116,7 @@
 - macOS and Linux (Windows 10 / 11 and Windows Server 2016+ only)
 - Custom CSS themes and typography presets
 - Plugins
-- Built-in sync or real-time collaboration (use Git or any folder-sync tool)
+- Real-time collaboration and automatic background sync (syncing takes a click)
 - Delta updates (each update downloads the whole `Plume.exe`)
 
 ## Download

@@ -6,8 +6,15 @@ All notable changes to Plume are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Merge Conflict Copies**: When two computers change the same file, Syncthing, Dropbox and Nextcloud leave a conflict copy. Plume finds them and lets you choose what to keep, change by change, under “Sync and Conflict Copies” in the command palette. Resolved copies go to the Recycle Bin and stay in version history.
+- **Sync a Workspace with Git**: See the changes on both sides, then commit, fetch, merge and push in one step. Edits to different paragraphs merge on their own, and edits to the same place become a conflict copy. Plume uses the Git on your computer and links to the download if it is missing.
+- **Sync a Workspace with S3 or WebDAV**: Works with Cloudflare R2, Alibaba Cloud OSS, MinIO, Nextcloud, Synology and more. You see what will be uploaded, downloaded and deleted first. Overwritten content goes to version history, files deleted on this computer go to the Recycle Bin, and passwords are kept in Windows Credential Manager.
+
 ### Improved & Performance
 
+- Search, backlinks and the home page no longer read online-only files from cloud drives, so they never trigger downloads.
 - **Zoom and Drag Enlarged Tables**: An enlarged table now works like an image. The wheel zooms at the pointer (10%–500%), dragging moves it, and a double click zooms in or back. Buttons at the bottom zoom too, and one of them shows the whole table. Text, formulas and images stay sharp, and lines never re-wrap.
 
 ### Fixed
