@@ -227,9 +227,10 @@ pub(crate) fn render(d: &SequenceDiagram, theme: &Theme) -> String {
 
     // Headers (top + bottom). A created participant's top box is drawn inline
     // at its create point instead; a destroyed one gets no footer box.
-    for p in &d.participants {
+    for (i, p) in d.participants.iter().enumerate() {
         let x = x_of[&p.id];
         let w = w_of[&p.id];
+        open_group(&mut svg, theme, "actor", i);
         match created.get(&p.id) {
             Some(&by) => draw_actor(&mut svg, x, by, w, actor_h, &p.display, p.kind, theme),
             None => draw_actor(&mut svg, x, top_y, w, actor_h, &p.display, p.kind, theme),
@@ -239,6 +240,7 @@ pub(crate) fn render(d: &SequenceDiagram, theme: &Theme) -> String {
                 &mut svg, x, footer_top, w, actor_h, &p.display, p.kind, theme,
             );
         }
+        close_group(&mut svg, theme);
     }
 
     // Destruction crosses at each destroyed participant's terminating point.
@@ -274,9 +276,12 @@ pub(crate) fn render(d: &SequenceDiagram, theme: &Theme) -> String {
     let label_positions = super::label_layout::layout_edge_labels(&label_slots);
 
     // Events
+    let mut step = 0;
     for (i, ev) in events.iter().enumerate() {
         match &ev.kind {
             EventKind::Message { msg, number } => {
+                open_group(&mut svg, theme, "step", step);
+                step += 1;
                 let x1 = x_of.get(&msg.from);
                 let x2 = x_of.get(&msg.to);
                 if let (Some(&x1), Some(&x2)) = (x1, x2) {
@@ -301,15 +306,32 @@ pub(crate) fn render(d: &SequenceDiagram, theme: &Theme) -> String {
                         draw_seq_number(&mut svg, x1, ev.y, *n, theme);
                     }
                 }
+                close_group(&mut svg, theme);
             }
             EventKind::Note(note) => {
+                open_group(&mut svg, theme, "step", step);
+                step += 1;
                 draw_note(&mut svg, note, ev.y, &x_of, theme);
+                close_group(&mut svg, theme);
             }
             _ => {}
         }
     }
 
     svg.finish()
+}
+
+/// See [`Theme::step_ids`].
+fn open_group(svg: &mut SvgBuilder, theme: &Theme, kind: &str, n: usize) {
+    if theme.step_ids {
+        svg.raw(&format!("<g id=\"plume-{kind}-{n}\">"));
+    }
+}
+
+fn close_group(svg: &mut SvgBuilder, theme: &Theme) {
+    if theme.step_ids {
+        svg.raw("</g>");
+    }
 }
 
 #[derive(Debug, Clone)]

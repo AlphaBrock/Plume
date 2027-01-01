@@ -111,6 +111,10 @@ pub struct Theme {
     /// default). `config.useMaxWidth: false` clears this so the SVG builder
     /// emits a fixed pixel `width`/`height` instead.
     pub responsive: bool,
+    /// Plume patch: wrap every sequence-diagram participant, message and note in
+    /// `<g id="plume-actor-N">` / `<g id="plume-step-N">`, numbered from 0 in
+    /// source order, so the diagram can be played back step by step.
+    pub step_ids: bool,
 }
 
 impl Theme {
@@ -156,6 +160,7 @@ impl Theme {
             font_family: Cow::Borrowed("sans-serif"),
             font_size: 14.0,
             responsive: true,
+            step_ids: false,
         }
     }
 
@@ -213,6 +218,7 @@ impl Theme {
             font_family: Cow::Borrowed("sans-serif"),
             font_size: 14.0,
             responsive: true,
+            step_ids: false,
         }
     }
 
@@ -253,6 +259,7 @@ impl Theme {
             font_family: Cow::Borrowed("sans-serif"),
             font_size: 14.0,
             responsive: true,
+            step_ids: false,
         }
     }
 
@@ -293,6 +300,7 @@ impl Theme {
             font_family: Cow::Borrowed("sans-serif"),
             font_size: 14.0,
             responsive: true,
+            step_ids: false,
         }
     }
 

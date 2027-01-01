@@ -9,6 +9,7 @@ All notable changes to Plume are documented in this file.
 ### Added
 
 - **Chat with Claude Code in Plume**: The AI panel on the right now has a Chat tab. It uses the Claude Code installed and signed in on your computer, so no API key is needed. Ask it to search, read or edit your documents; every edit is still marked in the text for you to keep or undo. The first use downloads a component of about 84 MB from GitHub.
+- **Play sequence diagrams step by step**: in exported HTML, Mermaid sequence diagrams get a “Play step by step” button that walks through the flow and switches between the cases in `alt / else` and other branches. Notes written as “stock 5 → 4” update a live value. A button on the diagram card exports a single diagram as its own playback page to share.
 
 ### Improved & Performance
 

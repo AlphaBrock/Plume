@@ -125,7 +125,9 @@ markdown = { path = "vendor/markdown-1.0.0" }
 #   基数文字避开连线与箭头（class/relations.rs），标题避开穿过的连线，穿过其他类框的连线绕行（class/detour.rs）；
 # - 流程图子图里的节点有线连到框外时，忽略子图自己写的 direction、跟着外层排，和 Mermaid 官方一致（src/svg/flowchart/clusters.rs 的 flows）；
 #   和外层同轴反向的子图（TB 里写 BT、LR 里写 RL）也照写的方向排（src/sugiyama/blocks.rs 的 mirror）；
-# - 分层布局模块对外公开（src/lib.rs 的 pub mod sugiyama），白板导入流程图时直接用它排版
+# - 分层布局模块对外公开（src/lib.rs 的 pub mod sugiyama），白板导入流程图时直接用它排版；
+# - 时序图的参与者、消息、注释可以包一层带编号的 <g>（Theme::step_ids，默认关，src/svg/sequence/mod.rs），逐步播放用；
+#   plain_label（src/svg/markup）取标签的纯文字
 mermaid-svg = { path = "vendor/mermaid-svg-0.8.0" }
 
 [dev-dependencies]

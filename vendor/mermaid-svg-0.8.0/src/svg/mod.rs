@@ -11,6 +11,7 @@ use thiserror::Error;
 use crate::parse::{parse_with_meta, Diagram, ParseError};
 
 pub use self::theme::Theme;
+pub use self::markup::plain_label;
 
 mod architecture;
 mod block;
@@ -81,6 +82,8 @@ fn theme_from_meta(caller: &Theme, meta: &crate::parse::DiagramMeta) -> Theme {
         .as_deref()
         .and_then(Theme::by_name)
         .unwrap_or_else(|| caller.clone());
+    // A theme named in the source swaps the whole base; this is the caller's call.
+    effective.step_ids = caller.step_ids;
     if !meta.theme_variables.is_empty() {
         effective.apply_theme_variables(&meta.theme_variables);
     }

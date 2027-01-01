@@ -27,6 +27,8 @@ use super::{diagram_card_shell, diagram_icon_btn};
 pub(super) struct MermaidFigure {
     pub(super) el: AnyElement,
     drawn: bool,
+    /// 能逐步播放的时序图
+    playable: bool,
     rendering: bool,
 }
 
@@ -165,7 +167,7 @@ impl MarkdownWorkspace {
         let code_for_copy = code.to_string();
         let code_for_img_copy = code.to_string();
         let code_for_zoom = code.to_string();
-        let MermaidFigure { el: diagram_el, drawn: has_diagram, rendering: is_rendering } =
+        let MermaidFigure { el: diagram_el, drawn: has_diagram, playable, rendering: is_rendering } =
             self.mermaid_figure(block_id, code, pal, dark, locale, scale, avail_w, grow, cx);
 
         let tpl_key = menu_key("mmd-tpl", block_id);
@@ -206,6 +208,13 @@ impl MarkdownWorkspace {
             btn.on_click(cx.listener(move |this, _, window, cx| {
                 this.open_mermaid_in_viewer(code_for_zoom.clone(), dark, window, cx);
             }))
+        });
+
+        // 时序图：单独导出成能逐步播放的网页
+        let playback_btn = playable.then(|| {
+            let source = code.to_string();
+            diagram_icon_btn(("mmd-playback", block_id), "icons/monitor-play.svg", true, locale.text("playback_export"), pal)
+                .on_click(cx.listener(move |this, _, window, cx| this.export_playback(source.clone(), window, cx)))
         });
 
         let copy_img_enabled = has_diagram;
@@ -252,6 +261,7 @@ impl MarkdownWorkspace {
             .items_center()
             .gap(px(2.))
             .child(zoom_btn)
+            .children(playback_btn)
             .child(template_btn)
             .child(copy_img_btn)
             .child(copy_src_btn)
@@ -354,6 +364,7 @@ impl MarkdownWorkspace {
             _ => {}
         }
         let has_diagram = matches!(mermaid_status, MermaidStatus::Ready(_));
+        let playable = matches!(&mermaid_status, MermaidStatus::Ready(d) if d.playable);
         let el: AnyElement = match mermaid_status {
             MermaidStatus::Ready(diagram) => {
                 let (dw, dh) = (diagram.width, diagram.height);
@@ -402,7 +413,7 @@ impl MarkdownWorkspace {
                 .child(format!("Mermaid: {err}"))
                 .into_any_element(),
         };
-        MermaidFigure { el, drawn: has_diagram, rendering: is_rendering }
+        MermaidFigure { el, drawn: has_diagram, playable, rendering: is_rendering }
     }
 
     /// 把 `code` 放进卡片的源码编辑区并聚焦。Mermaid 和轮播图共用一个编辑器，按块的语言高亮

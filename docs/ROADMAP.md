@@ -53,7 +53,7 @@
 | R19 | 在 Plume 内与 AI 对话（ACP） | 待验证 | 🚧 | Zed、JetBrains |
 | R20 | 支持 Debian / Ubuntu | 待验证 | 📝 | VS Code、Typora、Obsidian、Zed |
 | R21 | 支持 macOS | 待验证 | 📝 | Zed、VS Code、Typora、Obsidian |
-| R22 | 时序图逐步播放 | 待验证 | 📝 | 用户反馈 |
+| R22 | 时序图逐步播放 | 待验证 | 🚧 | 用户反馈 |
 
 **批次的含义**：
 
@@ -175,7 +175,7 @@
 | R19 | 在 Plume 内与 AI 对话（ACP） | R3 的第二期，可以完整显示 AI 的计划和每一步进度；见 [AGENT_MCP_DESIGN.md](design/AGENT_MCP_DESIGN.md) 第 13 节 |
 | R20 | 支持 Debian / Ubuntu | GPUI 自带 Linux 后端，补桩函数后已通过类型检查，但还没有在 Linux 上运行过；见 [LINUX_SUPPORT_DESIGN.md](design/LINUX_SUPPORT_DESIGN.md) |
 | R21 | 支持 macOS | 与 R20 共用平台层，建议排在它之后；需要一台 Mac 和付费的 Apple 开发者账号；见 [MACOS_SUPPORT_DESIGN.md](design/MACOS_SUPPORT_DESIGN.md) |
-| R22 | 时序图逐步播放 | Mermaid 时序图在 F5 放映和导出的 HTML 里一步步播放，按分支切换不同情况；已用网页小样确认效果，见 [SEQUENCE_PLAYBACK_DESIGN.md](design/SEQUENCE_PLAYBACK_DESIGN.md) |
+| R22 | 时序图逐步播放 | Mermaid 时序图在 F5 放映和导出的 HTML 里一步步播放，按分支切换不同情况；导出 HTML 已实现，未发布，F5 放映还没做，见 [SEQUENCE_PLAYBACK_DESIGN.md](design/SEQUENCE_PLAYBACK_DESIGN.md) |
 
 ---
 

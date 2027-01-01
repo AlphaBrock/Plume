@@ -163,6 +163,20 @@ fn parse_markdown_line(inner: &str, cur: &mut Style) -> Vec<Span> {
     spans
 }
 
+/// Plume patch: the text a reader sees in a label — line breaks become spaces,
+/// inline tags are dropped and entity codes decoded.
+pub fn plain_label(s: &str) -> String {
+    let lines = match fenced_markdown(s) {
+        Some(inner) => parse_markdown_lines(&super::builder::split_label_lines(inner)),
+        None => parse_lines(&super::builder::split_label_lines(s)),
+    };
+    let lines: Vec<String> = lines
+        .iter()
+        .map(|spans| spans.iter().map(|s| s.text.as_str()).collect())
+        .collect();
+    lines.join(" ").trim().to_string()
+}
+
 /// Concatenate a label's visible text with every HTML tag removed, leaving
 /// entity codes untouched. Used for width estimation, so a tag-free label
 /// measures byte-identically to before this feature existed.

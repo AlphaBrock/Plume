@@ -18,7 +18,7 @@ use crate::media::image_cache::{self, fnv1a_64, rasterize_svg_bytes};
 use crate::platform;
 use crate::media::mermaid_engine::labels::split_labels;
 use crate::media::mermaid_engine::{
-    DiagramLabel, MAX_DIAGRAM_WIDTH, MERMAID_ENGINE_VERSION, MermaidDiagram, MermaidStatus,
+    DiagramLabel, MAX_DIAGRAM_WIDTH, MERMAID_ENGINE_VERSION, MermaidDiagram, MermaidStatus, Playback,
 };
 use crate::media::vector_view::VectorView;
 
@@ -353,6 +353,11 @@ pub(super) fn diagram_cache() -> &'static Mutex<DiagramCache> {
 
 /// `mermaid-svg` 出的 SVG 文本（解析器遇到不支持的写法会 panic，这里兜住）。
 fn native_svg_text(source: &str, dark: bool) -> Result<String, String> {
+    svg_text(source, dark, false)
+}
+
+/// `step_ids`：时序图的每一步、每个参与者包一层带编号的 `<g>`，逐步播放用
+fn svg_text(source: &str, dark: bool, step_ids: bool) -> Result<String, String> {
     let src_owned = source.to_string();
     catch_unwind(AssertUnwindSafe(move || {
         let mut theme = if dark {
@@ -362,6 +367,7 @@ fn native_svg_text(source: &str, dark: bool) -> Result<String, String> {
         };
         theme.font_family = Cow::Borrowed(platform::UI_FONT);
         theme.responsive = false;
+        theme.step_ids = step_ids;
         mermaid_svg::render_with(&src_owned, &theme).map_err(|e| e.to_string())
     }))
     .unwrap_or_else(|_| Err("Mermaid parser encountered unsupported syntax".to_string()))
@@ -381,6 +387,7 @@ fn rasterize(svg_text: &str, max_width: f32, scale: f32) -> Result<MermaidDiagra
         height,
         natural_width: svg_root_width(svg_text).unwrap_or(logical_w),
         labels: Arc::from(Vec::new()),
+        playable: false,
     })
 }
 
@@ -425,6 +432,12 @@ pub fn mermaid_svg_for_export(source: &str, dark: bool) -> Option<String> {
     native_svg_text(trimmed, dark).ok()
 }
 
+/// 导出的网页里能逐步播放的时序图：图，和它的播放步骤
+pub fn mermaid_svg_with_steps(source: &str, dark: bool) -> Option<(String, Playback)> {
+    let playback = Playback::from_source(source)?;
+    Some((svg_text(source.trim(), dark, true).ok()?, playback))
+}
+
 /// 编辑区渲染入口：`avail_width` 是卡片里图表可用的逻辑宽度。内存命中直接返回；未命中登记 `Pending`，
 /// 在后台线程解析 + 光栅化，完成后唤醒重绘。渲染热路径只做哈希查找，绝不在 UI 线程解析 Mermaid 或调用 `resvg`。
 pub fn render_mermaid(source: &str, dark: bool, scale: f32, avail_width: f32, cx: &mut App) -> MermaidStatus {
@@ -459,11 +472,13 @@ pub fn render_mermaid(source: &str, dark: bool, scale: f32, avail_width: f32, cx
     cx.background_executor()
         .spawn(async move {
             let svg = native_svg_text(&src_owned, dark);
+            let playable = Playback::from_source(&src_owned).is_some();
+            let ready = |d| Entry::Ready(MermaidDiagram { playable, ..d });
             let inserted = match raster_job {
                 // 已知原始宽度、只差这个宽度的光栅图（窗口宽度或屏幕缩放变了）
                 Some((key, width)) => {
                     let entry = match svg.and_then(|svg| rasterize_with_labels(&svg, width, scale)) {
-                        Ok(d) => Entry::Ready(d),
+                        Ok(d) => ready(d),
                         Err(e) => Entry::Failed(e),
                     };
                     diagram_cache().lock().map(|mut c| c.complete(key, entry)).unwrap_or(false)
@@ -476,7 +491,7 @@ pub fn render_mermaid(source: &str, dark: bool, scale: f32, avail_width: f32, cx
                             let nw = svg_root_width(&svg).unwrap_or(f32::MAX);
                             let width = diagram_width(nw, avail_width);
                             let entry = match rasterize_with_labels(&svg, width, scale) {
-                                Ok(d) => Entry::Ready(d),
+                                Ok(d) => ready(d),
                                 Err(e) => Entry::Failed(e),
                             };
                             (Natural::Ready(nw), Some((raster_key(src_key, scale, width), entry)))

@@ -166,6 +166,45 @@ impl MarkdownWorkspace {
         .detach();
     }
 
+    /// 把一张时序图单独存成演示网页，打开就能逐步播放
+    pub(in crate::workspace) fn export_playback(&mut self, source: String, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = Self::locale(cx);
+        let document = self.document_title(locale);
+        let name = document.trim_end_matches(".md").trim_end_matches(".markdown");
+        let title = locale.format("playback_export_name", "name", &name);
+        let start_dir = self.asset_base_dir().filter(|p| p.is_dir()).unwrap_or_default();
+        let dark = cx.global::<Shell>().dark;
+
+        let dialog = cx.prompt_for_new_path(&start_dir, Some(&format!("{title}.html")));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(raw_path))) = dialog.await else {
+                return;
+            };
+            let path = with_export_extension(raw_path.clone(), "html");
+            if !may_write_to(&path, &raw_path, cx).await {
+                return;
+            }
+            let written = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move {
+                        let html = export::render_playback_html(&title, &source, dark, locale)
+                            .ok_or_else(|| locale.text("playback_export_failed").to_string())?;
+                        fileio::write_atomic(&path, html.as_bytes()).map_err(|e| e.to_string())
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |_, window, cx| match written {
+                Ok(()) => push_exported_notification(path, window, cx),
+                Err(error) => {
+                    let msg = Self::locale(cx).format("error_notice", "error", &error);
+                    window.push_notification(Notification::error(msg), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 导出 PDF：始终以浅色纸面生成同源独立 HTML，交由离屏 WebView2 按 A4 版式静默打印为 PDF。
     pub(in crate::workspace) fn export_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = Self::locale(cx);

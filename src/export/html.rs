@@ -783,6 +783,10 @@ fn render_body_and_headings(
     // Mermaid：内嵌矢量图；每张图的 id 换成唯一的，免得样式串到别的图上
     let mut diagram = 0;
     body = replace_code_blocks(&body, &["mermaid"], |src| {
+        if !for_pdf && let Some(figure) = playable_figure(src, dark, diagram + 1, scope.locale) {
+            diagram += 1;
+            return Some(figure);
+        }
         let svg = mermaid_engine::mermaid_svg_for_export(src, dark)?;
         diagram += 1;
         Some(format!("<figure class=\"mermaid\">{}</figure>", unique_svg_ids(&svg, diagram)))
@@ -1248,6 +1252,9 @@ fn unique_svg_ids(svg: &str, n: usize) -> String {
 }
 
 const PAGE_CSS: &str = include_str!("page.css");
+/// 时序图逐步播放，文档里有这种图才写进网页
+const PLAYBACK_CSS: &str = include_str!("playback.css");
+const PLAYBACK_JS: &str = include_str!("playback.js");
 
 fn build_html_sidebar(headings: &[ExportHeading], locale: Locale) -> (String, String) {
     if headings.is_empty() {
@@ -1358,6 +1365,61 @@ fn build_pdf_anchor_strip(headings: &[ExportHeading]) -> String {
     }
     out.push_str("</div>\n");
     out
+}
+
+/// 能逐步播放的时序图：图里每一步带编号，播放步骤写在 `data-play` 里
+fn playable_figure(src: &str, dark: bool, n: usize, locale: Locale) -> Option<String> {
+    let (svg, playback) = mermaid_engine::mermaid_svg_with_steps(src, dark)?;
+    let data = escape_html(&playback.to_json(locale).to_string());
+    Some(format!("<figure class=\"mermaid\" data-play=\"{data}\">{}</figure>", unique_svg_ids(&svg, n)))
+}
+
+/// 播放界面。`solo`：整个网页就是这一张图，打开就播放，不能关
+fn build_html_player(locale: Locale, solo: bool) -> String {
+    let t = |key| escape_html(locale.text(key));
+    let words: String = [
+        ("play", t("playback_play")),
+        ("pause", t("playback_pause")),
+        ("replay", t("playback_replay")),
+        ("speed", t("playback_speed")),
+        ("slow", t("playback_slow")),
+        ("normal", t("playback_speed_normal")),
+        ("fast", t("playback_fast")),
+        ("count", t("playback_count")),
+        ("go-to", t("playback_go_to")),
+        ("cases", t("playback_cases")),
+        ("open", t("playback_open")),
+    ]
+    .map(|(name, text)| format!(" data-{name}=\"{text}\""))
+    .concat();
+    let (solo, close) = if solo {
+        (" data-solo", String::new())
+    } else {
+        ("", format!("\n    <button class=\"plume-play-close\" type=\"button\">{}</button>", t("playback_close")))
+    };
+    let (cases, controls, prev, next) =
+        (t("playback_cases"), t("playback_controls"), t("playback_prev"), t("playback_next"));
+    format!(
+        r#"<dialog class="plume-play" id="plume-play" tabindex="-1" aria-labelledby="plume-play-title"{words}{solo}>
+  <header>
+    <h2 class="plume-play-title" id="plume-play-title"></h2>
+    <div class="plume-play-cases" role="group" aria-label="{cases}"></div>{close}
+  </header>
+  <div class="plume-play-stage" tabindex="0"><div class="plume-play-heads" aria-hidden="true"></div></div>
+  <footer>
+    <div class="plume-play-say"><div aria-live="polite"><p class="plume-play-who"></p><p class="plume-play-what"></p></div><div class="plume-play-data"></div></div>
+    <div class="plume-play-bar"></div>
+    <div class="plume-play-controls" role="group" aria-label="{controls}">
+      <button class="plume-play-prev" type="button">{prev}</button>
+      <button class="plume-play-toggle" type="button"></button>
+      <button class="plume-play-next" type="button">{next}</button>
+      <button class="plume-play-speed" type="button"></button>
+      <span class="plume-play-count"></span>
+    </div>
+  </footer>
+</dialog>
+"#
+    )
 }
 
 fn body_has_zoomable_media(body: &str) -> bool {
@@ -1846,14 +1908,25 @@ fn build_html_lightbox(locale: Locale) -> (String, &'static str) {
     (html, js)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PageKind {
+    /// 导出的整篇文档
+    Document,
+    /// 交给 WebView2 打印的
+    Pdf,
+    /// 只有一张图的演示网页
+    Playback,
+}
+
 fn render_html_document(
     title: &str,
     body: &str,
     headings: &[ExportHeading],
     dark: bool,
-    for_pdf: bool,
+    kind: PageKind,
     locale: Locale,
 ) -> String {
+    let for_pdf = kind == PageKind::Pdf;
     let escaped_title = escape_html(title);
     let lang = match locale {
         Locale::Chinese => "zh-CN",
@@ -1867,9 +1940,15 @@ fn render_html_document(
     } else {
         build_html_sidebar(headings, locale)
     };
-    let has_lightbox = !for_pdf && body_has_zoomable_media(body);
+    let has_lightbox = kind == PageKind::Document && body_has_zoomable_media(body);
     let (lightbox_html, lightbox_js) = if has_lightbox {
         build_html_lightbox(locale)
+    } else {
+        (String::new(), "")
+    };
+    let has_player = !for_pdf && body.contains("<figure class=\"mermaid\" data-play=\"");
+    let (player_html, player_css) = if has_player {
+        (build_html_player(locale, kind == PageKind::Playback), PLAYBACK_CSS)
     } else {
         (String::new(), "")
     };
@@ -1902,10 +1981,14 @@ fn render_html_document(
     if !lightbox_js.is_empty() {
         script_parts.push(lightbox_js);
     }
+    if has_player {
+        script_parts.push(PLAYBACK_JS);
+    }
     let (page_js, script_src) = if script_parts.is_empty() {
         (String::new(), "'none'".to_string())
     } else {
-        let inner = format!("\n{}\n", script_parts.join("\n"));
+        // 浏览器读网页时把 CRLF 换成 LF 再算哈希；Windows 上检出的 .js 可能带 CRLF
+        let inner = format!("\n{}\n", script_parts.join("\n")).replace("\r\n", "\n");
         let hash = crate::platform::updater::sha256_bytes(inner.as_bytes());
         (
             format!("<script>{inner}</script>"),
@@ -1925,7 +2008,7 @@ fn render_html_document(
 <title>{escaped_title}</title>
 <style>
 :root {{ --code: #{code:06x}; }}
-{PAGE_CSS}</style>
+{PAGE_CSS}{player_css}</style>
 </head>
 <body{body_class}>
 {sidebar_html}{pdf_anchors}<div class="plume-page">
@@ -1933,7 +2016,7 @@ fn render_html_document(
 {body}
 </main>
 </div>
-{lightbox_html}{page_js}
+{lightbox_html}{player_html}{page_js}
 </body>
 </html>
 "#
@@ -1942,13 +2025,19 @@ fn render_html_document(
 
 pub fn render_standalone_html(title: &str, markdown: &str, dark: bool, scope: &ExportScope) -> String {
     let (body, headings) = render_body_and_headings(markdown, dark, scope, false);
-    render_html_document(title, &body, &headings, dark, false, scope.locale)
+    render_html_document(title, &body, &headings, dark, PageKind::Document, scope.locale)
+}
+
+/// 只含一张时序图的演示网页，打开就是播放界面；不能逐步播放的图返回 `None`
+pub fn render_playback_html(title: &str, source: &str, dark: bool, locale: Locale) -> Option<String> {
+    let body = playable_figure(source, dark, 1, locale)?;
+    Some(render_html_document(title, &body, &[], dark, PageKind::Playback, locale))
 }
 
 /// 生成供离屏 WebView2 打印 A4 PDF 使用的浅色 HTML，同时返回完整 H1–H6 标题列表以注入原生 PDF `/Outlines` 书签。
 pub fn render_pdf_html(title: &str, markdown: &str, scope: &ExportScope) -> (String, Vec<ExportHeading>) {
     let (body, headings) = render_body_and_headings(markdown, false, scope, true);
-    let html = render_html_document(title, &body, &headings, false, true, scope.locale);
+    let html = render_html_document(title, &body, &headings, false, PageKind::Pdf, scope.locale);
     (html, headings)
 }
 
@@ -2176,6 +2265,46 @@ classDiagram
         let s2 = unique_svg_ids(wb_svg, 2);
         assert!(s1.contains("id=\"plume-svg-1-label-edge-0\"") && s1.contains("url(#plume-svg-1-label-edge-0)"));
         assert!(s2.contains("id=\"plume-svg-2-label-edge-0\"") && s2.contains("url(#plume-svg-2-label-edge-0)"));
+    }
+
+    const ORDER: &str = "```mermaid\nsequenceDiagram\nA->>B: <i>下单</i> \"x\" & y\nalt 有货\nB-->>A: 好\nelse 缺货\nB--xA: 没有\nend\n```\n";
+
+    #[test]
+    fn sequence_diagrams_can_be_played_in_the_exported_page() {
+        let html = render_standalone_html("T", &format!("# 一\n\n{ORDER}"), false, &ExportScope::new(None));
+        let at = html.find("data-play=\"").expect("play data") + "data-play=\"".len();
+        let raw = &html[at..at + html[at..].find('"').unwrap()];
+        let data: serde_json::Value = serde_json::from_str(&unescape_html(raw)).unwrap();
+        assert_eq!(data["steps"][0]["text"], "下单 \"x\" & y");
+        assert_eq!(data["cases"][1]["route"], serde_json::json!([0, 2]));
+        assert!(html.contains("id=\"plume-svg-1-plume-step-2\"") && html.contains("id=\"plume-svg-1-plume-actor-1\""));
+        assert!(html.contains("<dialog class=\"plume-play\"") && html.contains(".plume-play-stage"));
+        // 脚本仍然只有一段，哈希和内容对得上
+        let open = html.find("<script>").unwrap() + "<script>".len();
+        let script = &html[open..html.find("</script>").unwrap()];
+        assert_eq!(html.matches("<script").count(), 1);
+        assert!(!script.contains('\r') && script.contains("plume-play") && script.contains("plume-lb"));
+        let hash = base64_encode(&crate::platform::updater::sha256_bytes(script.as_bytes()));
+        assert!(html.contains(&format!("script-src 'sha256-{hash}'")));
+    }
+
+    #[test]
+    fn only_pages_with_a_playable_diagram_get_the_player() {
+        let flow = "```mermaid\nflowchart LR\nA-->B\n```\n\n```mermaid\nsequenceDiagram\nA->>B: 只有一步\n```\n";
+        let html = render_standalone_html("T", flow, false, &ExportScope::new(None));
+        assert!(!html.contains("plume-play") && !html.contains("plume-step"));
+        // PDF 是静态的整张图
+        let (pdf, _) = render_pdf_html("T", ORDER, &ExportScope::new(None));
+        assert!(pdf.contains("<figure class=\"mermaid\"><svg") && !pdf.contains("plume-play") && !pdf.contains("plume-step"));
+    }
+
+    #[test]
+    fn one_diagram_can_be_exported_as_its_own_playback_page() {
+        let source = ORDER.trim().trim_start_matches("```mermaid").trim_end_matches("```");
+        let html = render_playback_html("下单 <演示>", source, true, Locale::English).unwrap();
+        assert!(html.contains("<title>下单 &lt;演示&gt;</title>") && html.contains("<html lang=\"en\" class=\"dark\">"));
+        assert!(html.contains(" data-solo>") && !html.contains("class=\"plume-play-close\"") && !html.contains("plume-lb-stage\""));
+        assert!(render_playback_html("x", "flowchart LR\nA-->B", false, Locale::Chinese).is_none());
     }
 
     fn pdf_body(md: &str) -> String {

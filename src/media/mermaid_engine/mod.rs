@@ -33,6 +33,8 @@ pub struct MermaidDiagram {
     pub natural_width: f32,
     /// 编辑区原生绘制的文字（坐标已换算成显示尺寸）；空则文字已画在位图里（复制、导出或不支持的图）
     pub labels: Arc<[DiagramLabel]>,
+    /// 能逐步播放（见 [`Playback`]）
+    pub playable: bool,
 }
 
 pub enum MermaidStatus {
@@ -45,6 +47,7 @@ pub enum MermaidStatus {
 mod labels;
 mod math;
 mod mermaid;
+mod playback;
 mod worker;
 
 pub use labels::{DiagramLabel, LabelAnchor};
@@ -52,12 +55,13 @@ pub use labels::{DiagramLabel, LabelAnchor};
 pub use math::{math_cache_key, math_mathml_for_export, math_svg_for_export, render_math};
 pub use mermaid::{
     diagram_width, mermaid_for_viewer, mermaid_source_key, mermaid_svg_for_export,
-    render_mermaid, render_mermaid_for_copy,
+    mermaid_svg_with_steps, render_mermaid, render_mermaid_for_copy,
 };
 #[cfg(test)]
 pub use mermaid::render_mermaid_sync;
 #[cfg(test)]
 mod layout_tests;
+pub use playback::Playback;
 pub use worker::drain_svg_raster_queue;
 
 /// 清空 Mermaid 与公式光栅内存缓存并登记释放 GPU 纹理（关闭所有文档回主页时调用）。
