@@ -12,6 +12,9 @@
 ## 功能设计说明
 
 - [AI 工具接入（MCP）](design/AGENT_MCP_DESIGN.md)
+- [AI 对话（ACP 客户端）完善方案](design/ACP_CLIENT_DESIGN.md)（未开工）
+- [写作与排版增强](design/WRITING_AND_EXPORT_DESIGN.md)（未开工）
+- [Mermaid 图表补全](design/MERMAID_DIAGRAMS_DESIGN.md)（未开工）
 - [双链、拼写检查与版本历史](design/LINKS_SPELLING_HISTORY_DESIGN.md)
 - [演示模式](design/SLIDES_MODE_DESIGN.md)
 - [多端同步](design/SYNC_DESIGN.md)

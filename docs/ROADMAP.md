@@ -48,12 +48,21 @@
 | R14 | `#标签` 浏览 | 待验证 | 💡 | Bear、Obsidian |
 | R15 | 源码模式多光标与列选择 | 待验证 | 🚧 | VS Code、Zettlr |
 | R16 | Vim 键位 | 待验证 | 💡 | Obsidian、Zettlr |
-| R17 | 更多图表类型（Graphviz 等） | 待验证 | 💡 | Yank Note |
+| R17 | 更多图表类型（Mermaid 新图种、Graphviz 等） | 待验证 | 📝 | Yank Note |
 | R18 | AI 来源标注 | 待验证 | 💡 | iA Writer 7 |
 | R19 | 在 Plume 内与 AI 对话（ACP） | 待验证 | 💡 | Zed、JetBrains |
 | R20 | 支持 Debian / Ubuntu | 待验证 | 📝 | VS Code、Typora、Obsidian、Zed |
 | R21 | 支持 macOS | 待验证 | 📝 | Zed、VS Code、Typora、Obsidian |
 | R22 | 多端同步（Git、S3、WebDAV、同步盘冲突处理） | 待验证 | 🚧 | Obsidian Git、Remotely Save、Joplin |
+| R23 | 导出排版设置（页码、页眉、纸张、分页、目录页码） | 第二批 | 📝 | Word、Typora |
+| R24 | 标题编号、图表题注、交叉引用 | 第二批 | 📝 | Word、LaTeX |
+| R25 | 拼音搜索 | 第一批 | 📝 | 同类开源编辑器 |
+| R26 | 外部修改逐处选择 | 第一批 | 📝 | 同类开源编辑器 |
+| R27 | 中文排版（中英文留白、段首缩进） | 第三批 | 📝 | 同类开源编辑器 |
+| R28 | 图片裁剪、旋转、标注 | 第三批 | 📝 | 同类开源编辑器 |
+| R29 | 附件拖入、`![[ ]]` 嵌入、CSV 表格 | 第三批 | 📝 | Obsidian |
+| R30 | 只读锁 | 第三批 | 📝 | 同类开源编辑器 |
+| R31 | 小改进合集（阅读位置、代码块标题、公式宏等） | 第三批 | 📝 | 同类开源编辑器 |
 
 **批次的含义**：
 
@@ -170,12 +179,28 @@
 | R14 | `#标签` 浏览 | 识别正文里的 `#标签` 和 frontmatter 的 tags 字段，侧栏按标签筛选；依赖 R1 的扫描 |
 | R15 | 源码模式多光标与列选择 | 只做源码模式；所见即所得模式下多光标的成本很高。已实现，未发布：用 gpui-kit 1.2 源码编辑器自带的动作，按键绑在 `editing/keymap.rs`，清单见设置页「快捷键」的编辑标签 |
 | R16 | Vim 键位 | 只做源码模式；需求小众 |
-| R17 | 更多图表类型 | 已有 Mermaid；Graphviz（DOT）有纯 Rust 实现的可能，PlantUML 依赖 Java，不适合 |
+| R17 | 更多图表类型 | 已有 Mermaid；Graphviz（DOT）有纯 Rust 实现的可能，PlantUML 依赖 Java，不适合。Mermaid 还缺的图种和要修的问题见 [MERMAID_DIAGRAMS_DESIGN.md](design/MERMAID_DIAGRAMS_DESIGN.md) |
 | R18 | AI 来源标注 | 区分自己写的和粘贴或 AI 生成的文字；标注放在文件末尾，参考 iA Writer 7 的格式 |
-| R19 | 在 Plume 内与 AI 对话（ACP） | R3 的第二期，可以完整显示 AI 的计划和每一步进度；见 [AGENT_MCP_DESIGN.md](design/AGENT_MCP_DESIGN.md) 第 13 节 |
+| R19 | 在 Plume 内与 AI 对话（ACP） | R3 的第二期，可以完整显示 AI 的计划和每一步进度；见 [AGENT_MCP_DESIGN.md](design/AGENT_MCP_DESIGN.md) 第 13 节，完善方案见 [ACP_CLIENT_DESIGN.md](design/ACP_CLIENT_DESIGN.md) |
 | R20 | 支持 Debian / Ubuntu | GPUI 自带 Linux 后端，补桩函数后已通过类型检查，但还没有在 Linux 上运行过；见 [LINUX_SUPPORT_DESIGN.md](design/LINUX_SUPPORT_DESIGN.md) |
 | R21 | 支持 macOS | 与 R20 共用平台层，建议排在它之后；需要一台 Mac 和付费的 Apple 开发者账号；见 [MACOS_SUPPORT_DESIGN.md](design/MACOS_SUPPORT_DESIGN.md) |
 | R22 | 多端同步 | 用户自备存储，没有 Plume 账号和服务器；手动触发，不在后台联网。冲突时两份都留。已实现，未发布；见 [SYNC_DESIGN.md](design/SYNC_DESIGN.md) |
+
+### 写作与排版增强（R23–R31）
+
+2027-01-01 调研同类开源项目后追加，完整方案见 [WRITING_AND_EXPORT_DESIGN.md](design/WRITING_AND_EXPORT_DESIGN.md)。
+
+| 编号 | 功能 | 说明 |
+| :--- | :--- | :--- |
+| R23 | 导出排版设置（页码、页眉、纸张、分页、目录页码） | PDF 现在固定 A4、没有页码。用页面样式生成页码和页眉，目录页码分两遍导出；同时修正长表格前面留白 |
+| R24 | 标题编号、图表题注、交叉引用 | 编号只在显示和导出时计算，不写进正文；引用存成普通链接 |
+| R25 | 拼音搜索 | 文件名、标题、命令支持首字母和全拼，不用于正文全文搜索 |
+| R26 | 外部修改逐处选择 | 复用同步的合并界面，没选中的那一份存进版本历史 |
+| R27 | 中文排版（中英文留白、段首缩进） | 不改原文。导出可以直接做，编辑区先试做 |
+| R28 | 图片裁剪、旋转、标注 | 默认保存副本；画图部分复用白板 |
+| R29 | 附件拖入、`![[ ]]` 嵌入、CSV 表格 | 附件复制到 `assets/`；嵌入和 CSV 只读显示 |
+| R30 | 只读锁 | 状态存在本机，不改文件；AI 工具也不能改 |
+| R31 | 小改进合集（阅读位置、代码块标题、公式宏等） | 每项独立，可以穿插着做 |
 
 ---
 
