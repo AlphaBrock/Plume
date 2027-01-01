@@ -54,7 +54,7 @@ fn bad_or_uneditable_diagrams_are_refused() {
 fn a_drawn_figure_is_replaceable_until_the_user_edits_it() {
     for source in [ARCH, EXPERIMENT] {
         let recipe = recipe(source);
-        let json = scene(&recipe, &compile(&recipe).unwrap(), None);
+        let json = scene(&recipe, &compile(&recipe).unwrap());
         let board = Board::read(&json).unwrap();
         assert_eq!(board.recipe.as_ref(), Some(&recipe));
         assert!(!board.edited && board.replaceable());
@@ -95,7 +95,7 @@ fn boards_drawn_by_hand_are_never_replaceable() {
 fn comments_do_not_count_as_edits_and_move_to_the_new_figure() {
     let recipe = recipe(EXPERIMENT);
     let first = compile(&recipe).unwrap();
-    let board = Board::read(&scene(&recipe, &first, None)).unwrap();
+    let board = Board::read(&scene(&recipe, &first)).unwrap();
     let mut elements = board.elements.clone();
     let on = |id: &str| Some(crate::whiteboard::core::model::Bind { id: id.into(), ratio: vec2(1., 0.) });
     for (id, target) in [("c1", node(&first, "训练模型").id.clone()), ("c2", node(&first, "选出").id.clone())] {
@@ -109,8 +109,8 @@ fn comments_do_not_count_as_edits_and_move_to_the_new_figure() {
     assert!(!commented.edited && commented.replaceable());
 
     let next = Recipe { source: Source::Mermaid(EXPERIMENT.replace("M --> C[\"选出最佳权重\"]\n C --> R", "M --> R")), ..recipe };
-    let redrawn = Board::read(&scene(&next, &compile(&next).unwrap(), Some(&commented))).unwrap();
-    let comments: Vec<_> = redrawn.comments().collect();
+    let (redrawn, _) = commented.revise(&Revision::Replace { recipe: next.clone(), elements: compile(&next).unwrap() }).unwrap();
+    let comments: Vec<_> = redrawn.elements.iter().filter(|element| element.kind == Kind::Comment).collect();
     assert_eq!(comments.len(), 2);
     assert!(comments[0].on.is_some() && comments[1].on.is_none());
     assert!(!redrawn.edited);
@@ -214,7 +214,7 @@ fn switching_the_whole_look_is_not_an_edit() {
     for source in [ARCH, EXPERIMENT] {
         for (from, to) in [(Look::Paper, Look::Hand), (Look::Hand, Look::Paper)] {
             let recipe = Recipe { look: from, ..recipe(source) };
-            let opened = Board::read(&scene(&recipe, &compile(&recipe).unwrap(), None)).unwrap();
+            let opened = Board::read(&scene(&recipe, &compile(&recipe).unwrap())).unwrap();
             // 打开画布、动手、存盘再读回来
             let after = |act: &dyn Fn(&mut Editor)| {
                 let untouched = Untouched::of(&opened.elements, &opened.extras).unwrap();
@@ -318,7 +318,7 @@ fn a_pathway_is_drawn_with_regions_formulas_and_inhibition() {
     let print = check::print(&refs(&elements), 89.).unwrap();
     assert!((print.width_mm - 183.).abs() < 0.1 && print.smallest_text_pt.unwrap() > 5.);
 
-    let board = Board::read(&scene(&recipe, &elements, None)).unwrap();
+    let board = Board::read(&scene(&recipe, &elements)).unwrap();
     assert_eq!(board.recipe.as_ref(), Some(&recipe));
     assert!(!board.edited && board.replaceable());
     let list = serde_json::Value::Object(describe::outline(&board.elements));
@@ -350,4 +350,174 @@ fn mistakes_in_a_figure_name_the_item() {
         let error = compile(&figure(spec)).unwrap_err();
         assert!(error.contains(wanted), "{error}");
     }
+}
+
+// ---- 局部修改 ----
+
+fn changed(board: &Board, changes: serde_json::Value) -> Result<(Board, Revised), String> {
+    let edit = edit::Edit { changes: changes.as_array().unwrap().clone(), ..edit::Edit::default() };
+    let (board, done) = board.revise(&Revision::Edit(edit))?;
+    // 存盘再读回来还是一样，来历也对得上
+    let saved = Board::read(&board.to_json()).unwrap();
+    assert_eq!((saved.edited, saved.adjusted, saved.elements.len()), (board.edited, board.adjusted, board.elements.len()));
+    Ok((saved, done))
+}
+
+fn drawn(source: &str) -> Board {
+    let recipe = recipe(source);
+    Board::read(&scene(&recipe, &compile(&recipe).unwrap())).unwrap()
+}
+
+fn get<'a>(board: &'a Board, id: &str) -> &'a Element {
+    board.elements.iter().find(|element| element.id == id).unwrap_or_else(|| panic!("no {id}"))
+}
+
+#[test]
+fn edits_change_only_the_named_elements() {
+    let board = drawn("flowchart LR\n A[输入]:::input --> B[编码器]:::process\n B --> C[输出]:::output");
+    let ids: Vec<String> = board.elements.iter().filter(|element| !element.kind.is_linear()).map(|element| element.id.clone()).collect();
+    let id = |text: &str| board.elements.iter().find(|element| element.text == text).unwrap().id.clone();
+    let (a, b, c) = (id("输入"), id("编码器"), id("输出"));
+    assert_eq!(ids.len(), 3);
+    let (next, done) = changed(&board, json!([
+        { "op": "set", "id": b, "label": "多头自注意力编码器<br/>（12 层）", "role": "emphasis", "shape": "hexagon" },
+        { "op": "add", "id": "loss", "tex": "\\mathcal{L} = \\lambda \\|x\\|^2", "shape": "box", "next_to": b, "side": "bottom" },
+        { "op": "connect", "from": b, "to": "loss", "dashed": true },
+        { "op": "connect", "from": "loss", "to": c, "kind": "inhibit", "label": "抑制" }
+    ])).unwrap();
+    assert_eq!(check::issues(&next.drawn()), Vec::<String>::new());
+    let wide = get(&next, &b);
+    assert!(wide.text.contains('\n') && wide.width > get(&board, &b).width && wide.form() == Some(Form::Hexagon));
+    assert_eq!(wide.style.background, Color::parse("#fdebd3"));
+    // 没点名的一点不动
+    assert_eq!((get(&next, &a), get(&next, &c)), (get(&board, &a), get(&board, &c)));
+    assert!(get(&next, "loss").y > wide.y + wide.height);
+    assert!(crate::whiteboard::render::formula::inside(get(&next, "loss"), &next.elements).is_some());
+    assert_eq!(done.edited.added, ["loss", &format!("{b}->loss"), &format!("loss->{c}")]);
+    assert_eq!(get(&next, &format!("loss->{c}")).end_head, Some(Head::Bar));
+    // AI 自己改的不算用户改过，还能照源码重画
+    assert!(next.adjusted && !next.edited && next.replaceable());
+
+    // 改接、断开、删掉
+    let line = format!("loss->{c}");
+    let (next, _) = changed(&next, json!([{ "op": "set", "id": line, "to": a, "kind": "activate", "label": "" }])).unwrap();
+    let moved = get(&next, &line);
+    assert_eq!((moved.end_bind.as_ref().unwrap().id.as_str(), moved.end_head, moved.text.as_str()), (a.as_str(), Some(Head::Triangle), ""));
+    let (next, done) = changed(&next, json!([{ "op": "delete", "id": "loss" }])).unwrap();
+    assert_eq!(done.edited.removed.len(), 4, "{:?}", done.edited.removed);
+    assert_eq!(next.elements.len(), board.elements.len());
+}
+
+#[test]
+fn labels_switch_between_text_and_formula() {
+    let board = drawn("flowchart LR\n A[输入] --> B[$x^2$]");
+    let b = board.elements.iter().find(|element| element.kind.is_shape() && element.text.is_empty()).unwrap().id.clone();
+    let tex = |board: &Board| {
+        let shape = get(board, &b);
+        crate::whiteboard::render::formula::inside(shape, &board.elements).and_then(crate::whiteboard::render::formula::source).map(str::to_string)
+    };
+    assert_eq!(tex(&board).as_deref(), Some("x^2"));
+    let (next, _) = changed(&board, json!([{ "op": "set", "id": b, "tex": "\\sum_{i=1}^{n} \\frac{x_i^2}{\\sigma_i^2}" }])).unwrap();
+    assert!(tex(&next).unwrap().contains("sigma") && get(&next, &b).height > get(&board, &b).height);
+    assert_eq!(check::issues(&next.drawn()), Vec::<String>::new());
+    let (next, _) = changed(&next, json!([{ "op": "set", "id": b, "label": "损失" }])).unwrap();
+    assert_eq!((tex(&next), get(&next, &b).text.as_str(), next.elements.len()), (None, "损失", 3));
+    let (next, _) = changed(&next, json!([{ "op": "set", "id": b, "label": "$y$" }])).unwrap();
+    assert_eq!(tex(&next).as_deref(), Some("y"));
+}
+
+#[test]
+fn hand_drawn_boards_can_be_edited_and_stay_the_users() {
+    use crate::whiteboard::core::model::tests::element;
+    let mut shapes = vec![element(Kind::Rectangle, 0., 0., 120., 60.), element(Kind::Ellipse, 300., 0., 120., 60.), element(Kind::Text, 0., 200., 50., 20.)];
+    for (shape, id) in shapes.iter_mut().zip(["k3Xa", "p9Qz", "note"]) {
+        shape.id = id.into();
+        shape.text = id.into();
+    }
+    shapes[2].locked = true;
+    let board = Board::of(shapes, SceneExtras::default());
+    let (next, _) = changed(&board, json!([
+        { "op": "connect", "from": "k3Xa", "to": "p9Qz" }, { "op": "connect", "from": "p9Qz", "to": "k3Xa" },
+        { "op": "move", "id": "p9Qz", "by": [0, 150] }, { "op": "set", "id": "k3Xa", "fill": "#e3eefb", "size": [200, 80] }
+    ])).unwrap();
+    assert!(next.recipe.is_none() && !next.replaceable());
+    assert_eq!((get(&next, "p9Qz").y, get(&next, "k3Xa").width), (150., 200.));
+    let (one, two) = (get(&next, "k3Xa->p9Qz"), get(&next, "p9Qz->k3Xa"));
+    let end = *one.absolute_points().last().unwrap();
+    // 线跟着形状走，来回两条不叠在一起
+    assert!(get(&next, "p9Qz").bounds().expanded(1.).contains(end));
+    assert!((end - two.absolute_points()[0]).length() > 5.);
+    for (change, wanted) in [
+        (json!({ "op": "set", "id": "note", "label": "x" }), "`note` is locked"),
+        (json!({ "op": "set", "id": "nope", "label": "x" }), "no element `nope`"),
+        (json!({ "op": "set", "id": "k3Xa" }), "say what to set"),
+        (json!({ "op": "set", "id": "k3Xa", "kind": "inhibit" }), "`kind` only applies to connections"),
+        (json!({ "op": "set", "id": "k3Xa", "colour": "red" }), "unknown field `colour`"),
+        (json!({ "op": "set", "id": "k3Xa", "tex": "\\frac{1}{" }), "could not be typeset"),
+        (json!({ "op": "add", "label": "x", "next_to": "gone" }), "no element `gone`"),
+        (json!({ "op": "add", "id": "k3Xa", "label": "x" }), "the id `k3Xa` is used twice"),
+        (json!({ "op": "connect", "from": "k3Xa", "to": "k3Xa" }), "two different"),
+        (json!({ "op": "move", "id": "k3Xa" }), "give either `by`"),
+        (json!({ "op": "explode" }), "`op` must be one of"),
+    ] {
+        // 前面的修改做得了，后面的做不了：一个都不做
+        let error = changed(&board, json!([{ "op": "move", "id": "k3Xa", "by": [5, 5] }, change])).map(|(_, done)| done).unwrap_err();
+        assert!(error.contains(wanted) && error.contains("change 2"), "{error}");
+    }
+}
+
+#[test]
+fn recoloring_keeps_the_users_own_colors_and_frames_grow() {
+    let spec = json!({ "width_mm": 89, "nodes": [
+        { "id": "A", "label": "甲", "at": [0, 0], "role": "input" }, { "id": "W", "label": "白", "at": [0, 1] }, { "id": "B", "label": "乙", "at": [1, 0], "fill": "#abcdef", "stroke": "#123456" } ] });
+    let recipe = figure(spec);
+    let board = Board::read(&scene(&recipe, &compile(&recipe).unwrap())).unwrap();
+    let edit = edit::Edit {
+        changes: vec![json!({ "op": "add", "label": "丙", "next_to": "B" })],
+        palette: Some(Palette::Colorblind),
+        look: Some(Look::Hand),
+    };
+    let (next, done) = board.revise(&Revision::Edit(edit)).unwrap();
+    assert_eq!((get(&next, "A").style.background, get(&next, "B").style.background), (Color::parse("#d6ebf7"), Color::parse("#abcdef")));
+    // 没有角色的白底形状不换；换了边框色，字还是黑的
+    assert_eq!((get(&next, "W").style.background, get(&next, "W").style.stroke), (Some(Color::WHITE), Color::BLACK));
+    assert_eq!(get(&next, "A").text_color, Some(Color::BLACK));
+    let back = |palette| Revision::Edit(edit::Edit { palette: Some(palette), ..edit::Edit::default() });
+    let (gray, _) = next.revise(&back(Palette::Gray)).unwrap();
+    let (again, _) = gray.revise(&back(Palette::Colorblind)).unwrap();
+    for id in ["A", "W"] {
+        let look = |board: &Board| (get(board, id).style, get(board, id).text_color.unwrap_or(get(board, id).style.stroke));
+        assert_eq!(look(&again), look(&next), "{id}");
+    }
+    assert_eq!(done.edited.added, ["node-1"]);
+    let recipe = next.recipe.as_ref().unwrap();
+    assert_eq!((recipe.palette, recipe.look, next.edited), (Palette::Colorblind, Look::Hand, false));
+    // 定了印刷宽度的画框把新节点包进来，还是 89 毫米
+    assert!(get(&next, "page").bounds().contains_rect(get(&next, "node-1").bounds()));
+    assert_eq!(paper::width(get(&next, "page")), Some(89.));
+    // 再加一张图：重名的换成新的 id，报告出来
+    let (both, done) = next.revise(&Revision::Add { recipe: recipe.clone(), elements: compile(recipe).unwrap() }).unwrap();
+    assert_eq!(done.renamed.iter().map(|(old, _)| old.as_str()).collect::<Vec<_>>(), ["page", "A", "W", "B"]);
+    assert_eq!(both.elements.len(), next.elements.len() + 4);
+}
+
+#[test]
+fn undoing_an_ai_edit_on_the_canvas_brings_the_origin_back() {
+    let board = drawn("flowchart LR\n A --> B");
+    let mut editor = Editor::new(render::measure, 1);
+    editor.restore(board.elements.clone());
+    let first = Untouched::of(&editor.elements, &board.extras).unwrap();
+    let revision = Revision::Edit(edit::Edit { changes: vec![json!({ "op": "add", "label": "C" })], ..edit::Edit::default() });
+    revise(&mut editor, &revision, Palette::Soft, vec2(800., 600.)).unwrap();
+    let mut extras = board.extras.clone();
+    assert!(restamp(&mut extras, &revision, &board, &editor.elements));
+    let second = Untouched::stamped(&editor.elements, &extras).unwrap();
+    assert!(second.keep_stamp(&editor.elements, &mut extras.clone()) && editor.can_undo());
+    let saved = Board::read(&file::save_compact_with_extras(&editor.elements, &extras, render::measure)).unwrap();
+    assert!(saved.adjusted && !saved.edited);
+    editor.undo();
+    assert!(!editor.can_undo() && !second.keep_stamp(&editor.elements, &mut extras.clone()));
+    assert!(first.keep_stamp(&editor.elements, &mut extras));
+    let back = Board::of(editor.elements.clone(), extras);
+    assert!(!back.edited && !back.adjusted && back.elements.len() == board.elements.len());
 }

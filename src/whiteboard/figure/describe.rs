@@ -12,7 +12,7 @@ const MAX_ITEMS: usize = 300;
 /// 线头没有连着形状时，离形状多近算是指着它
 const NEAR: f32 = 8.;
 
-fn kind_name(kind: Kind) -> &'static str {
+pub(super) fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::Rectangle => "rectangle",
         Kind::Ellipse => "ellipse",

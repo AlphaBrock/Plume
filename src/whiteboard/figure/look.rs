@@ -87,6 +87,8 @@ pub enum Palette {
 type Role = (&'static str, &'static str, &'static str);
 
 impl Palette {
+    pub const ALL: [Self; 3] = [Self::Soft, Self::Colorblind, Self::Gray];
+
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "soft" => Some(Self::Soft),
@@ -138,9 +140,9 @@ impl Palette {
                 ("emphasis", "#fbe0cc", "#d55e00"),
                 ("output", "#d0efe4", "#009e73"),
             ],
-            // 只靠深浅和边框分：重点最深
+            // 只靠深浅和边框分：重点最深。输入差一点不是纯白，换配色时才分得出它和没有角色的白底形状
             Self::Gray => [
-                ("input", "#ffffff", "#1e1e1e"),
+                ("input", "#fefefe", "#1e1e1e"),
                 ("process", "#eeeeee", "#1e1e1e"),
                 ("emphasis", "#bdbdbd", "#1e1e1e"),
                 ("output", "#dadada", "#1e1e1e"),

@@ -1,10 +1,12 @@
 //! 对元素的整体操作：删除、复制粘贴、插入、挪动、调整层级、整份替换。
 
+use std::collections::HashSet;
+
 use crate::whiteboard::codec::file;
 use crate::whiteboard::core::model::{Bind, Element, Kind, Rect, Style, Picture, Vec2, vec2};
 use crate::whiteboard::render::{extent, footprint, formula};
 
-use super::{DUPLICATE_OFFSET, Editor, INSERT_GAP, Order, PICTURE_FIT, Tool};
+use super::{DUPLICATE_OFFSET, Drag, Editor, INSERT_GAP, Order, PICTURE_FIT, Tool};
 
 impl Editor {
     /// 把一张图片放到窗口中间的空地上（见 [`Editor::free_spot`]），太大就缩小到合适的大小。
@@ -87,16 +89,20 @@ impl Editor {
         });
     }
 
-    /// 放进新元素并选中。id 都换成新的，它们之间的连接和画框关系保留，指向外面的断开。
-    fn insert_copies(&mut self, copies: Vec<Element>, offset: Vec2) {
+    /// 放进新元素并选中。和画布上的重名时 id 换成新的，没重名的照旧；它们之间的连接和画框关系保留，
+    /// 指向外面的断开。返回换过的 id：（原来的，新的）。
+    fn insert_copies(&mut self, copies: Vec<Element>, offset: Vec2) -> Vec<(String, String)> {
         self.selected.clear();
-        let renamed: Vec<(String, String)> = copies.iter().map(|copy| (copy.id.clone(), self.new_id())).collect();
+        let taken: HashSet<String> = self.elements.iter().map(|element| element.id.clone()).collect();
+        let fresh = |editor: &mut Self, id: &String, used: bool| (id.clone(), if used { editor.new_id() } else { id.clone() });
+        let renamed: Vec<(String, String)> = copies.iter().map(|copy| fresh(self, &copy.id, taken.contains(&copy.id))).collect();
         let rename = |id: &str| renamed.iter().find(|(old, _)| old == id).map(|(_, new)| new.clone());
-        // 编组也换成新的，复制出来的是另一组，不会和原来的连在一起
+        // 编组重名时也换成新的：复制出来的是另一组，不会和原来的连在一起
+        let grouped: HashSet<String> = self.elements.iter().flat_map(|element| element.groups.iter().cloned()).collect();
         let mut regrouped: Vec<(String, String)> = Vec::new();
         for group in copies.iter().flat_map(|copy| copy.groups.iter()) {
             if !regrouped.iter().any(|(old, _)| old == group) {
-                regrouped.push((group.clone(), self.new_id()));
+                regrouped.push(fresh(self, group, grouped.contains(group)));
             }
         }
         for mut copy in copies {
@@ -122,6 +128,7 @@ impl Editor {
             }
             self.elements.push(copy);
         }
+        renamed.into_iter().filter(|(old, new)| old != new).collect()
     }
 
     fn grouped_elements(&self) -> Vec<Element> {
@@ -139,16 +146,40 @@ impl Editor {
     }
 
     /// 把一组新元素（导入的图表、文件）放到窗口中间的空地上（见 [`Editor::free_spot`]），
-    /// 不在视野里就把视图移过去。viewport 是画布区域的大小（屏幕像素）。
-    pub fn insert_in_view(&mut self, elements: Vec<Element>, viewport: Vec2) {
+    /// 不在视野里就把视图移过去。viewport 是画布区域的大小（屏幕像素）。返回和画布上重名、换过的 id。
+    pub fn insert_in_view(&mut self, elements: Vec<Element>, viewport: Vec2) -> Vec<(String, String)> {
         let Some(area) = extent(elements.iter()) else {
-            return;
+            return Vec::new();
         };
         let target = self.free_spot(vec2(area.w, area.h), self.camera.to_scene(viewport * 0.5));
         let offset = target - area.center();
         self.reveal(Rect { x: area.x + offset.x, y: area.y + offset.y, ..area }, viewport);
-        self.change(|editor| editor.insert_copies(elements, offset));
+        let mut renamed = Vec::new();
+        self.change(|editor| renamed = editor.insert_copies(elements, offset));
         self.tool = Tool::Select;
+        renamed
+    }
+
+    // ---- AI 的修改 ----
+
+    /// 用户正拖着东西、画着线、写着字，这时不能从外面改画布。平移画布不算。
+    pub fn is_busy(&self) -> bool {
+        !matches!(self.drag, Drag::None | Drag::Pan { .. }) || self.editing.is_some() || self.adjusting
+    }
+
+    /// 从外面改画布，整个算一步撤销；出错时画布不变。
+    pub fn revise<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        self.settle();
+        self.begin();
+        let done = action(self);
+        if done.is_err()
+            && let Some(before) = self.before.take()
+        {
+            self.elements = before;
+        }
+        self.drop_missing_selection();
+        self.finish();
+        done
     }
 
     /// 放一块 size 大小的新内容的中心：wanted（一般是视口中心）放得下、不压着已有的东西就放那里；
@@ -264,7 +295,9 @@ impl Editor {
             let Some(area) = extent(copies.iter()) else {
                 return;
             };
-            self.change(|editor| editor.insert_copies(copies, target - area.center()));
+            self.change(|editor| {
+                editor.insert_copies(copies, target - area.center());
+            });
         } else if !content.trim().is_empty() {
             let content = content.replace("\r\n", "\n");
             self.change(|editor| {

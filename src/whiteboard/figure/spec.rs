@@ -23,10 +23,10 @@ const GAP: (f32, f32) = (56., 34.);
 /// 错开不到这么多格的当作同一列、同一行
 const SAME: f32 = 0.3;
 /// 连线上的字比节点里的小一点，两边至少留多长的线
-const LABEL_RATIO: f32 = 0.85;
+pub(super) const LABEL_RATIO: f32 = 0.85;
 const LABEL_LINE: f32 = 56.;
 /// 同样两个节点之间有几条线时，接点往边的两头错开多少
-const PARALLEL: f32 = 0.22;
+pub(super) const PARALLEL: f32 = 0.22;
 /// 面板的字母、标题多大，离内容多远，面板之间多远
 const LETTER_SIZE: f32 = 22.;
 const TITLE_SIZE: f32 = 16.;
@@ -39,24 +39,24 @@ const PAGE_POINTS: f32 = 8.;
 const MAX_ITEMS: usize = 400;
 const MAX_GRID: f32 = 60.;
 
-const NODE_SHAPES: [&str; 11] =
+pub(super) const NODE_SHAPES: [&str; 11] =
     ["box", "round", "ellipse", "circle", "diamond", "cylinder", "hexagon", "slanted", "double", "text", "formula"];
-const REGION_KINDS: [&str; 5] = ["area", "cell", "nucleus", "organelle", "membrane"];
-const EDGE_KINDS: [&str; 4] = ["activate", "inhibit", "line", "both"];
+pub(super) const REGION_KINDS: [&str; 5] = ["area", "cell", "nucleus", "organelle", "membrane"];
+pub(super) const EDGE_KINDS: [&str; 4] = ["activate", "inhibit", "line", "both"];
 const ROUTES: [&str; 3] = ["elbow", "straight", "curve"];
-const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+pub(super) const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 const ROLES: [&str; 4] = ["input", "process", "emphasis", "output"];
 
-type Outcome<T> = Result<T, String>;
+pub(super) type Outcome<T> = Result<T, String>;
 
 /// 一个 JSON 对象和它在报错里的称呼
-struct Fields<'a> {
-    what: String,
+pub(super) struct Fields<'a> {
+    pub what: String,
     map: &'a Map<String, Value>,
 }
 
 impl<'a> Fields<'a> {
-    fn of(value: &'a Value, what: String, known: &[&str]) -> Outcome<Self> {
+    pub fn of(value: &'a Value, what: String, known: &[&str]) -> Outcome<Self> {
         let map = value.as_object().ok_or_else(|| format!("{what} must be an object"))?;
         if let Some(key) = map.keys().find(|key| !known.contains(&key.as_str())) {
             if ["data", "axes", "axis", "values", "points", "series", "chart"].contains(&key.as_str()) {
@@ -67,19 +67,19 @@ impl<'a> Fields<'a> {
         Ok(Self { what, map })
     }
 
-    fn get(&self, key: &str) -> Option<&'a Value> {
+    pub fn get(&self, key: &str) -> Option<&'a Value> {
         self.map.get(key).filter(|value| !value.is_null())
     }
 
-    fn string(&self, key: &str) -> Outcome<Option<&'a str>> {
+    pub fn string(&self, key: &str) -> Outcome<Option<&'a str>> {
         self.get(key).map(|value| value.as_str().ok_or_else(|| format!("{}: `{key}` must be a string", self.what))).transpose()
     }
 
-    fn flag(&self, key: &str) -> Outcome<bool> {
+    pub fn flag(&self, key: &str) -> Outcome<bool> {
         self.get(key).map_or(Ok(false), |value| value.as_bool().ok_or_else(|| format!("{}: `{key}` must be true or false", self.what)))
     }
 
-    fn pick(&self, key: &str, allowed: &[&'static str]) -> Outcome<Option<&'static str>> {
+    pub fn pick(&self, key: &str, allowed: &[&'static str]) -> Outcome<Option<&'static str>> {
         let Some(name) = self.string(key)? else { return Ok(None) };
         let found = allowed.iter().copied().find(|other| *other == name);
         found.map(Some).ok_or_else(|| format!("{}: unknown {key} `{name}`. Use one of {}", self.what, allowed.join(", ")))
@@ -120,37 +120,99 @@ fn called(kind: &str, value: &Value, index: usize) -> String {
     }
 }
 
-struct Node {
+pub(super) struct Node {
     at: Vec2,
     /// 第一个是连线连的那个；左上角在原点
-    parts: Vec<Element>,
+    pub parts: Vec<Element>,
 }
 
 impl Node {
-    fn size(&self) -> Vec2 {
+    pub fn size(&self) -> Vec2 {
         vec2(self.parts[0].width, self.parts[0].height)
     }
 }
 
-struct Edge<'a> {
+pub(super) struct Edge<'a> {
     fields: Fields<'a>,
     id: Option<&'a str>,
-    from: &'a str,
-    to: &'a str,
+    pub from: &'a str,
+    pub to: &'a str,
     label: String,
 }
 
+impl<'a> Edge<'a> {
+    pub fn read(value: &'a Value, index: usize) -> Outcome<Self> {
+        let what = match (value.get("from").and_then(Value::as_str), value.get("to").and_then(Value::as_str)) {
+            (Some(from), Some(to)) => format!("Edge `{from}` → `{to}`"),
+            _ => called("Edge", value, index),
+        };
+        let known = ["id", "from", "to", "kind", "label", "dashed", "route", "from_side", "to_side", "stroke"];
+        let fields = Fields::of(value, what.clone(), &known)?;
+        let end = |key: &str| fields.string(key)?.ok_or_else(|| format!("{what}: `{key}` is required"));
+        let (from, to) = (end("from")?, end("to")?);
+        if from == to {
+            return Err(format!("{what}: an edge must connect two different nodes"));
+        }
+        Ok(Self { id: fields.string("id")?, from, to, label: plain(fields.string("label")?.unwrap_or_default()), fields })
+    }
+}
+
+/// 连线的 id：没写时用两头的 id，同样两头的第几条接在后面
+pub(super) fn edge_id(edge: &Edge, index: usize) -> String {
+    let nth = if index == 0 { String::new() } else { format!("-{}", index + 1) };
+    edge.id.map_or_else(|| format!("{}->{}{nth}", edge.from, edge.to), str::to_string)
+}
+
+/// 不排公式的地方写的字：换行和简单的公式写成普通字符
+pub(super) fn plain(text: &str) -> String {
+    tex::readable(&breaks(text))
+}
+
+pub(super) fn breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace("<br/>", "\n").replace("<br>", "\n")
+}
+
+/// 这种连线两头的样子
+pub(super) fn heads(kind: &str, usual: Head) -> (Option<Head>, Option<Head>) {
+    match kind {
+        "inhibit" => (None, Some(Head::Bar)),
+        "line" => (None, None),
+        "both" => (Some(usual), Some(usual)),
+        _ => (None, Some(usual)),
+    }
+}
+
+/// 节点的形状名对应画布上的哪种
+pub(super) fn shape_of(name: &str) -> (Kind, Option<Form>) {
+    match name {
+        "ellipse" | "circle" => (Kind::Ellipse, None),
+        "diamond" => (Kind::Diamond, None),
+        "cylinder" => (Kind::Rectangle, Some(Form::Cylinder)),
+        "hexagon" => (Kind::Rectangle, Some(Form::Hexagon)),
+        "slanted" => (Kind::Rectangle, Some(Form::Slanted)),
+        "double" => (Kind::Rectangle, Some(Form::Walled)),
+        _ => (Kind::Rectangle, None),
+    }
+}
+
 /// 画的时候一直要用的东西
-struct Pen {
-    look: Look,
+pub(super) struct Pen {
     palette: Palette,
     style: Style,
+    /// 平常的箭头
+    head: Head,
     seed: u32,
     /// 用过的 id
     used: HashSet<String>,
+    /// 还能再画多少个
+    left: usize,
 }
 
 impl Pen {
+    pub fn new(palette: Palette, style: Style, head: Head, used: HashSet<String>) -> Self {
+        Self { palette, style: Style { background: None, ..style }, head, seed: used.len() as u32, used, left: MAX_ITEMS }
+    }
+
     fn element(&mut self, kind: Kind, id: &str, what: &str) -> Outcome<Element> {
         if id.trim().is_empty() || id.len() > 64 {
             return Err(format!("{what}: `id` must have 1 to 64 characters"));
@@ -158,9 +220,7 @@ impl Pen {
         if !self.used.insert(id.to_string()) {
             return Err(format!("{what}: the id `{id}` is used twice"));
         }
-        if self.used.len() > MAX_ITEMS {
-            return Err(format!("the figure has more than {MAX_ITEMS} items; split it"));
-        }
+        self.left = self.left.checked_sub(1).ok_or_else(|| format!("the figure has more than {MAX_ITEMS} items; split it"))?;
         self.seed += 1;
         Ok(Element::new(kind, id.to_string(), self.seed, self.style, Vec2::default()))
     }
@@ -173,7 +233,7 @@ impl Pen {
         Ok(element)
     }
 
-    fn paint(&self, element: &mut Element, fields: &Fields, fallback: Option<(&str, &str)>) -> Outcome<()> {
+    pub fn paint(&self, element: &mut Element, fields: &Fields, fallback: Option<(&str, &str)>) -> Outcome<()> {
         let role = fields.pick("role", &ROLES)?;
         let named = role.and_then(|role| self.palette.roles().into_iter().find(|(name, ..)| *name == role)).map(|(_, fill, stroke)| (fill, stroke));
         if let Some((fill, stroke)) = named.or(fallback) {
@@ -193,7 +253,7 @@ impl Pen {
         Ok(())
     }
 
-    fn node(&mut self, value: &Value, index: usize) -> Outcome<Node> {
+    pub fn node(&mut self, value: &Value, index: usize) -> Outcome<Node> {
         let what = called("Node", value, index);
         let fields = Fields::of(value, what.clone(), &["id", "label", "tex", "at", "shape", "role", "fill", "stroke"])?;
         let id = fields.string("id")?.ok_or_else(|| format!("{what}: `id` is required"))?;
@@ -203,7 +263,7 @@ impl Pen {
             return Err(format!("{what}: use either `label` or `tex`, not both"));
         }
         let shape = fields.pick("shape", &NODE_SHAPES)?.unwrap_or(if tex.is_some() { "formula" } else { "box" });
-        let label = label.unwrap_or_default().replace("<br/>", "\n").replace("<br>", "\n");
+        let label = breaks(label.unwrap_or_default());
         let bad = |error: String| format!("{what}: the formula could not be typeset: {error}");
         if shape == "formula" {
             let source = tex.map(str::to_string).or_else(|| tex::whole(&label)).ok_or_else(|| format!("{what}: a formula needs `tex`"))?;
@@ -222,15 +282,7 @@ impl Pen {
             element.style.background = None;
             return Ok(Node { at, parts: vec![element] });
         }
-        let (kind, form) = match shape {
-            "ellipse" | "circle" => (Kind::Ellipse, None),
-            "diamond" => (Kind::Diamond, None),
-            "cylinder" => (Kind::Rectangle, Some(Form::Cylinder)),
-            "hexagon" => (Kind::Rectangle, Some(Form::Hexagon)),
-            "slanted" => (Kind::Rectangle, Some(Form::Slanted)),
-            "double" => (Kind::Rectangle, Some(Form::Walled)),
-            _ => (Kind::Rectangle, None),
-        };
+        let (kind, form) = shape_of(shape);
         let mut element = self.element(kind, id, &what)?;
         element.style.round = shape == "round";
         element.set_form(form);
@@ -267,7 +319,7 @@ impl Pen {
         if fields.flag("dashed")? {
             element.style.stroke_style = StrokeStyle::Dashed;
         }
-        let label = tex::readable(&fields.string("label")?.unwrap_or_default().replace("<br/>", "\n"));
+        let label = plain(fields.string("label")?.unwrap_or_default());
         if label.trim().is_empty() {
             return Ok(vec![element]);
         }
@@ -289,19 +341,13 @@ impl Pen {
         Ok(vec![element])
     }
 
-    fn edge(&mut self, edge: &Edge, index: usize, ends: (&Element, &Element), shift: f32) -> Outcome<Element> {
+    pub fn edge(&mut self, edge: &Edge, index: usize, ends: (&Element, &Element), shift: f32) -> Outcome<Element> {
         let what = &edge.fields.what;
-        let id = edge.id.map_or_else(|| format!("{}->{}{}", edge.from, edge.to, if index == 0 { String::new() } else { format!("-{}", index + 1) }), str::to_string);
+        let id = edge_id(edge, index);
         let mut line = self.element(Kind::Arrow, &id, what)?;
         let kind = edge.fields.pick("kind", &EDGE_KINDS)?.unwrap_or("activate");
         let route = edge.fields.pick("route", &ROUTES)?.unwrap_or("elbow");
-        let head = Some(if self.look == Look::Paper { Head::Triangle } else { Head::Arrow });
-        (line.start_head, line.end_head) = match kind {
-            "inhibit" => (None, Some(Head::Bar)),
-            "line" => (None, None),
-            "both" => (head, head),
-            _ => (None, head),
-        };
+        (line.start_head, line.end_head) = heads(kind, self.head);
         line.style.arrow = match route {
             "straight" => ArrowKind::Straight,
             "curve" => ArrowKind::Curve,
@@ -320,18 +366,7 @@ impl Pen {
         line.text = edge.label.clone();
         let (from, to) = ends;
         let sides = (edge.fields.pick("from_side", &SIDES)?, edge.fields.pick("to_side", &SIDES)?);
-        let (start, end) = if route == "elbow" || sides.0.is_some() || sides.1.is_some() {
-            let facing = facing(from.aabb(), to.aabb());
-            let side = |name: Option<&str>, usual: usize| name.and_then(|name| SIDES.iter().position(|side| *side == name)).unwrap_or(usual);
-            let (start, end) = (side(sides.0, facing.0), side(sides.1, facing.1));
-            (on_side(from, start, shift), on_side(to, end, shift))
-        } else {
-            // 中心连中心，落在两头的边上；平行的几条往旁边错开
-            let (a, b) = (from.center(), to.center());
-            let along = b - a;
-            let aside = vec2(-along.y, along.x) * (shift * from.height.min(to.height) / along.length().max(1.));
-            (edge_point(from, a + aside, b + aside), edge_point(to, b + aside, a + aside))
-        };
+        let (start, end) = contacts(from, to, line.style.arrow, sides, shift);
         line.start_bind = Some(Bind { id: from.id.clone(), ratio: from.ratio_of(start) });
         line.end_bind = Some(Bind { id: to.id.clone(), ratio: to.ratio_of(end) });
         line.set_absolute_points(&[start, end]);
@@ -344,15 +379,7 @@ impl Pen {
             fields.list("nodes")?.iter().enumerate().map(|(index, value)| self.node(value, index)).collect::<Outcome<_>>()?;
         let mut edges = Vec::new();
         for (index, value) in fields.list("edges")?.iter().enumerate() {
-            let what = match (value.get("from").and_then(Value::as_str), value.get("to").and_then(Value::as_str)) {
-                (Some(from), Some(to)) => format!("Edge `{from}` → `{to}`"),
-                _ => called("Edge", value, index),
-            };
-            let known = ["id", "from", "to", "kind", "label", "dashed", "route", "from_side", "to_side", "stroke"];
-            let fields = Fields::of(value, what.clone(), &known)?;
-            let end = |key: &str| fields.string(key)?.ok_or_else(|| format!("{what}: `{key}` is required"));
-            let label = tex::readable(&fields.string("label")?.unwrap_or_default().replace("<br/>", "\n"));
-            edges.push(Edge { id: fields.string("id")?, from: end("from")?, to: end("to")?, label, fields });
+            edges.push(Edge::read(value, index)?);
         }
         let unit = cell_size(&nodes, &edges, &self.style);
 
@@ -386,9 +413,6 @@ impl Pen {
                 })
             };
             let ends = (find(edge.from)?, find(edge.to)?);
-            if edge.from == edge.to {
-                return Err(format!("{}: an edge must connect two different nodes", edge.fields.what));
-            }
             let (done, total) = pairs.get_mut(&pair(edge)).expect("every pair was counted");
             // 来回的两条按同一个方向错开，不会又叠到一起
             let shift = (*done as f32 - (*total as f32 - 1.) / 2.) * PARALLEL * 2. / (*total as f32 - 1.).max(1.);
@@ -428,12 +452,13 @@ impl Pen {
     }
 }
 
-/// 区域的名称默认写在左上角；那里有东西时换一个空着的角，都占着就还是左上角。
+/// 区域的名称写在上边或下边，挑一个空着的地方，都占着就还是原来的样子。双层边框的圆角大，优先写在中间。
 fn place_region_labels(elements: &mut [Element], regions: &[Value]) {
     for id in regions.iter().filter_map(|region| region.get("id")?.as_str()) {
         let Some(index) = elements.iter().position(|element| element.id == id && !element.text.is_empty()) else { continue };
         let region = elements[index].clone();
-        let sides: &[Align] = if region.kind == Kind::Rectangle { &[Align::Start, Align::End, Align::Center] } else { &[Align::Center] };
+        let plain = region.kind == Kind::Rectangle && region.form().is_none();
+        let sides: &[Align] = if plain { &[Align::Start, Align::End, Align::Center] } else { &[Align::Center, Align::Start, Align::End] };
         let spots = [Align::Start, Align::End].into_iter().flat_map(|vertical| sides.iter().map(move |side| (vertical, *side)));
         let free = spots.into_iter().find_map(|(vertical, side)| {
             let mut moved = region.clone();
@@ -494,6 +519,20 @@ fn cell_size(nodes: &[Node], edges: &[Edge], style: &Style) -> Vec2 {
     vec2(x.min(MAX_CELL.0), y.min(MAX_CELL.1))
 }
 
+/// 连线接在两个形状的哪里。折线、写明了哪一边的接在边上，其余的中心连中心；`shift` 是往旁边错开多少。
+pub(super) fn contacts(from: &Element, to: &Element, arrow: ArrowKind, sides: (Option<&str>, Option<&str>), shift: f32) -> (Vec2, Vec2) {
+    if arrow == ArrowKind::Elbow || sides.0.is_some() || sides.1.is_some() {
+        let facing = facing(from.aabb(), to.aabb());
+        let side = |name: Option<&str>, usual: usize| name.and_then(|name| SIDES.iter().position(|side| *side == name)).unwrap_or(usual);
+        return (on_side(from, side(sides.0, facing.0), shift), on_side(to, side(sides.1, facing.1), shift));
+    }
+    // 中心连中心，落在两头的边上；平行的几条往旁边错开
+    let (a, b) = (from.center(), to.center());
+    let along = b - a;
+    let aside = vec2(-along.y, along.x) * (shift * from.height.min(to.height) / along.length().max(1.));
+    (edge_point(from, a + aside, b + aside), edge_point(to, b + aside, a + aside))
+}
+
 /// 两个形状相对的两条边，是 [`SIDES`] 里的第几个：左右离得远就用左右两边，否则用上下两边。
 fn facing(from: Rect, to: Rect) -> (usize, usize) {
     let (a, b) = (from.center(), to.center());
@@ -536,8 +575,8 @@ fn edge_point(shape: &Element, inside: Vec2, toward: Vec2) -> Vec2 {
 pub fn compile(spec: &Value, palette: Palette, look: Look) -> Outcome<Vec<Element>> {
     let content = ["regions", "nodes", "edges"];
     let whole = Fields::of(spec, "The figure".into(), &["title", "width_mm", "panels", "panel_columns", content[0], content[1], content[2]])?;
-    let style = Style { background: None, ..look.style() };
-    let mut pen = Pen { look, palette, style, seed: 0, used: HashSet::new() };
+    let head = if look == Look::Paper { Head::Triangle } else { Head::Arrow };
+    let mut pen = Pen::new(palette, look.style(), head, HashSet::new());
     let panels = whole.list("panels")?;
     let mut drawn = Vec::new();
     if panels.is_empty() {

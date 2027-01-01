@@ -1228,7 +1228,7 @@ fn a_slider_drag_is_one_undo_step() {
 }
 
 #[test]
-fn inserted_groups_land_in_the_middle_with_fresh_ids() {
+fn inserted_groups_land_in_the_middle_and_rename_only_taken_ids() {
     let mut editor = editor();
     let mut first = Element::new(Kind::Rectangle, "a".into(), 1, Style::default(), vec2(0., 0.));
     (first.width, first.height) = (100., 50.);
@@ -1236,13 +1236,20 @@ fn inserted_groups_land_in_the_middle_with_fresh_ids() {
     second.points.push(vec2(0., 50.));
     second.refresh_size();
     second.start_bind = Some(Bind { id: "a".into(), ratio: vec2(0.5, 1.) });
-    editor.insert_in_view(vec![first, second], vec2(800., 600.));
+    let group = vec![first, second];
+    assert!(editor.insert_in_view(group.clone(), vec2(800., 600.)).is_empty());
     assert_eq!(editor.elements.len(), 2);
     let rect = &editor.elements[0];
-    assert_ne!(rect.id, "a");
+    assert_eq!(rect.id, "a");
     assert_eq!((rect.x, rect.y), (350., 250.));
     assert_eq!(editor.elements[1].start_bind.as_ref().unwrap().id, rect.id);
     assert_eq!(editor.selected.len(), 2);
+    // 再放一次就重名了：换成新的 id，连线也跟着换，对应关系报出来
+    let renamed = editor.insert_in_view(group, vec2(800., 600.));
+    assert_eq!(renamed.iter().map(|(old, _)| old.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    assert_eq!((&editor.elements[2].id, &editor.elements[3].start_bind.as_ref().unwrap().id), (&renamed[0].1, &renamed[0].1));
+    assert_eq!(editor.elements[1].start_bind.as_ref().unwrap().id, "a");
+    editor.undo();
     editor.undo();
     assert!(editor.elements.is_empty());
 }

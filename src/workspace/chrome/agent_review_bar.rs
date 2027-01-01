@@ -296,6 +296,10 @@ impl MarkdownWorkspace {
         if let Some(c) = &self.agent.confirm {
             return Some(BarModel::Confirm { key: c.key, client: c.client.clone(), what: c.what.clone() });
         }
+        // 白板盖着正文：AI 改的是画布，画布自己有提示；正文里的改动等回到正文再审阅
+        if self.whiteboard_editor.is_some() {
+            return None;
+        }
         let busy = self.agent_busy_text(cx);
         let hunks = if self.mode == EditorViewMode::Wysiwyg { self.agent_review_hunks(self.active_tab).len() } else { 0 };
         if busy.is_none() && hunks == 0 {

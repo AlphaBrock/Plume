@@ -3,6 +3,7 @@
 //! - 打开着（已加载）的标签改内存文档：一次调用一个撤销步骤，没变的块沿用块 ID（界面不闪、光标跟着块走），
 //!   原本没有未保存修改的立即保存，有未保存修改的只改内存不保存（用户的决定，见设计文档 6.4 / 14）；
 //! - 源码模式的当前标签改源码编辑器里的文本，交给编辑器自己的撤销栈；
+//! - 文档里的白板正打开着时，白板工具读写的是画布：一次调用是画布上的一步撤销，关闭白板时一起写回文档；
 //! - 没打开的文件（含延迟加载、已休眠的标签）走和无界面模式相同的磁盘实现。
 
 use std::collections::HashSet;
@@ -15,10 +16,10 @@ use std::rc::Rc;
 use futures::channel::oneshot;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::{App, Context, Window};
+use gpui_kit::{App, Context, Entity, Window};
 use serde_json::{Map, Value, json};
 
-use crate::agent::board_ops::{self, BoardDone, BoardJob, Drawn};
+use crate::agent::board_ops::{self, BoardDone, BoardJob, Content, Drawn, Found, OPEN_BOARD};
 use crate::agent::doc_ops::{self, Layout, Splice};
 use crate::agent::headless::{self, Ctx, HeadlessEnv};
 use crate::agent::pipe::{SESSION_END_TOOL, STATUS_TOOL};
@@ -34,6 +35,11 @@ use crate::workspace::substates::agent::{
 };
 use crate::workspace::substates::ReclaimTier;
 use crate::workspace::{EditorViewMode, MarkdownWorkspace, tabs};
+use crate::whiteboard::session::WhiteboardSession;
+
+fn closed_meanwhile() -> ToolError {
+    ToolError::new("busy", "The document or whiteboard was closed in Plume while the figure was being drawn. Read it again and retry.")
+}
 
 /// 按块序号把旧文档里的位置映射到新文档：块没变就是它的新序号（`true`），
 /// 块被改掉了就落到前一个没变的块后面（`false`，光标回到块开头）
@@ -396,7 +402,7 @@ impl MarkdownWorkspace {
                 Ok(None) => return AgentCallOutcome::Disk(make_job(self, env, log_dir)),
                 Err(err) => Err(err),
             },
-            "read_board" | "draw_board" => match a.str("path").and_then(|p| self.agent_target(p, &env)) {
+            "read_board" | "draw_board" | "edit_board" => match a.str("path").and_then(|p| self.agent_target(p, &env)) {
                 Ok(Some(ix)) => match self.agent_board_job(tool, ix, &a, cx) {
                     Ok(job) => {
                         let meta = AgentDiskMeta { tool: tool.to_string(), args: args.clone(), client: client.map(str::to_string), session };
@@ -487,21 +493,91 @@ impl MarkdownWorkspace {
 
     /// 白板工具要放到后台做的部分。写入前后都在界面线程上，这里先挡掉明显写不进去的
     fn agent_board_job(&self, tool: &str, ix: usize, a: &Args, cx: &App) -> Result<BoardJob, ToolError> {
-        if tool == "draw_board" {
-            self.agent_check_writable(ix)?;
-            let mut args = board_ops::draw_args(a)?;
-            if args.needs_old_look() {
-                let (layout, norm) = self.agent_layout(ix, cx);
-                args.keep_old_look(&layout, &norm);
+        if tool != "read_board" {
+            let mut args = if tool == "draw_board" { board_ops::draw_args(a)? } else { board_ops::edit_args(a)? };
+            if let Some(r) = args.board_ref()
+                && let Some(canvas) = self.agent_canvas(ix, r, cx)?
+            {
+                self.agent_check_canvas(ix, &canvas, cx)?;
+                args.use_canvas(canvas.read(cx).agent_board());
+                return Ok(BoardJob::Write(args));
             }
-            return Ok(BoardJob::Draw(args));
+            self.agent_check_writable(ix)?;
+            if args.board_ref().is_some() {
+                let (layout, norm) = self.agent_layout(ix, cx);
+                args.look_up(&layout, &norm)?;
+            }
+            return Ok(BoardJob::Write(args));
         }
         let args = board_ops::read_board_args(a)?;
         let doc = self.tab_doc(ix);
+        let r = a.opt_str("ref")?;
+        if let Some(canvas) = self.agent_canvas(ix, r, cx)? {
+            let found = Found::One { r: r.unwrap_or(OPEN_BOARD).to_string(), content: Content::Live(Box::new(canvas.read(cx).agent_board())) };
+            return Ok(BoardJob::Read { found, args, meta: self.agent_canvas_meta(ix, &canvas, cx) });
+        }
         let (layout, norm) = self.agent_layout(ix, cx);
-        let found = board_ops::find(&layout, &norm, a.opt_str("ref")?)?;
+        let found = board_ops::find(&layout, &norm, r)?;
         let path = doc.file_path.as_deref().map(|p| paths::display(&canonical_display(p)));
         Ok(BoardJob::Read { found, args, meta: json!({ "path": path, "mode": "live", "unsaved": doc.dirty }) })
+    }
+
+    /// `r` 指的白板正在这个标签上打开着时，是哪个画布。没写 `r` 就是打开着的这块
+    fn agent_canvas(&self, ix: usize, r: Option<&str>, cx: &App) -> Result<Option<Entity<WhiteboardSession>>, ToolError> {
+        let Some((canvas, block)) = (ix == self.active_tab).then(|| self.open_whiteboard()).flatten() else {
+            if r == Some(OPEN_BOARD) {
+                return Err(ToolError::invalid("No whiteboard of this document is open in Plume; pass the `ref` of its block"));
+            }
+            return Ok(None);
+        };
+        if let Some(r) = r.filter(|r| *r != OPEN_BOARD) {
+            let (layout, norm) = self.agent_layout(ix, cx);
+            let index = layout.resolve_ref(&norm, r)?;
+            // 源码模式下白板编辑器开不起来，块 ID 和内存文档是同一份
+            if block.is_none_or(|block| layout.doc.blocks[index].id() != block) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(canvas))
+    }
+
+    fn agent_canvas_meta(&self, ix: usize, canvas: &Entity<WhiteboardSession>, cx: &App) -> Value {
+        let path = self.tab_doc(ix).file_path.as_deref().map(|p| paths::display(&canonical_display(p)));
+        json!({ "path": path, "mode": "canvas", "unsaved": self.tab_doc(ix).dirty || canvas.read(cx).unsaved() })
+    }
+
+    /// 现在能不能往打开着的画布上写
+    fn agent_check_canvas(&self, ix: usize, canvas: &Entity<WhiteboardSession>, cx: &App) -> Result<(), ToolError> {
+        if let Some(p) = self.tab_doc(ix).file_path.as_deref() {
+            paths::ensure_writable(p)?;
+        }
+        let canvas = canvas.read(cx);
+        if canvas.agent_busy() {
+            return Err(ToolError::new("busy", "The user is drawing or typing on this whiteboard. Retry in a few seconds."));
+        }
+        if self.prefs.agent_strict_unsaved && (self.tab_doc(ix).dirty || canvas.user_changed()) {
+            return Err(ToolError::new(
+                "unsaved_conflict",
+                "The user has unsaved changes on this whiteboard, and Plume is set to refuse AI edits in that case. Ask the user to finish the whiteboard, then retry.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 把画好、改好的写到打开着的画布上。后台画图期间画布可能又变了，所以在现在的内容上重新做一遍
+    fn agent_edit_canvas(&mut self, ix: usize, a: &Args, client: Option<&str>, drawn: Box<Drawn>, cx: &mut Context<Self>) -> Result<Value, ToolError> {
+        let canvas = self.agent_canvas(ix, a.opt_str("ref")?, cx)?.ok_or_else(closed_meanwhile)?;
+        self.agent_check_canvas(ix, &canvas, cx)?;
+        if drawn.replaces() && !canvas.read(cx).agent_board().replaceable() {
+            return Err(board_ops::edited_by_user());
+        }
+        let notice = Self::locale(cx).format("wb_agent_changed", "client", &friendly_client_name(client));
+        let done = canvas.update(cx, |canvas, cx| canvas.agent_revise(drawn.revision(), notice, cx)).map_err(board_ops::not_changed)?;
+        let mut out = self.agent_canvas_meta(ix, &canvas, cx);
+        out["changed_count"] = json!(1);
+        out["saved"] = json!(false);
+        out["note"] = json!("Changed on the whiteboard the user has open; it goes into the document together with their own changes when they close the whiteboard. They can undo it with one Ctrl+Z.");
+        Ok(drawn.finish_live(done, out))
     }
 
     /// 后台画好（读好）之后回到界面线程：画好的图写进文档。期间标签可能关了或切走了，重新找一遍
@@ -517,11 +593,12 @@ impl MarkdownWorkspace {
         let result = match done {
             Ok(BoardDone::Read(value)) => Ok(value),
             Ok(BoardDone::Drawn(drawn)) => match a.str("path").and_then(|p| self.agent_target(p, &self.agent_env())) {
+                Ok(Some(ix)) if drawn.live() => self.agent_edit_canvas(ix, &a, meta.client.as_deref(), drawn, cx),
                 Ok(Some(ix)) => self.agent_edit_open(&meta.tool, ix, &a, Some(&drawn), window, cx).map(|mut out| {
                     drawn.finish(&mut out);
                     out
                 }),
-                Ok(None) => Err(ToolError::new("busy", "The document was closed in Plume while the figure was being drawn. Retry.")),
+                Ok(None) => Err(closed_meanwhile()),
                 Err(err) => Err(err),
             },
             Err(err) => Err(err),
@@ -770,7 +847,16 @@ impl MarkdownWorkspace {
                 let i = leaf.block_index();
                 self.doc.blocks.get(i).map(|b| json!({ "path": self.doc.file_path.as_deref().map(|p| paths::display(&canonical_display(p))), "block_ref": block_ref(i, b) }))
             });
+        let canvas = (!self.show_home).then(|| self.open_whiteboard()).flatten().map(|(_, block)| {
+            let at = block.and_then(|block| self.doc.blocks.iter().position(|b| b.id() == block));
+            json!({
+                "path": self.doc.file_path.as_deref().map(|p| paths::display(&canonical_display(p))),
+                "ref": OPEN_BOARD,
+                "block_ref": at.map(|i| block_ref(i, &self.doc.blocks[i])),
+            })
+        });
         json!({
+            "open_whiteboard": canvas,
             "plume_version": env!("CARGO_PKG_VERSION"),
             "mode": "live",
             "workspaces": env.roots.iter().map(|r| paths::display(r)).collect::<Vec<_>>(),
@@ -823,10 +909,14 @@ impl MarkdownWorkspace {
         if let Some(p) = self.tab_doc(ix).file_path.as_deref() {
             paths::ensure_writable(p)?;
         }
-        if active && (self.ime_marked_range.is_some() || self.whiteboard_editor.is_some()) {
+        if active && self.ime_marked_range.is_some() {
+            return Err(ToolError::new("busy", "The user is typing with an input method in this document. Retry in a few seconds."));
+        }
+        if active && self.whiteboard_editor.is_some() {
             return Err(ToolError::new(
                 "busy",
-                "The user is typing with an input method or editing a whiteboard in this document. Retry in a few seconds.",
+                "The user has a whiteboard open in this document, so its text cannot be changed until they close it. To change the \
+                 open whiteboard itself, use `edit_board`, or `draw_board` with `position: \"add\"`, both with `ref: \"open\"`.",
             ));
         }
         if self.prefs.agent_strict_unsaved && self.tab_doc(ix).dirty {
@@ -1254,7 +1344,7 @@ mod tests {
         use crate::whiteboard::figure::{self, Look, Palette, Recipe, Source};
         let doc = |flow: &str| {
             let recipe = Recipe { source: Source::Mermaid(flow.into()), palette: Palette::Soft, look: Look::Paper };
-            let json = figure::scene(&recipe, &figure::compile(&recipe).unwrap(), None);
+            let json = figure::scene(&recipe, &figure::compile(&recipe).unwrap());
             format!("# T\n\n```excalidraw\n{json}\n```\n")
         };
         let old = doc("flowchart LR\n A[load data] --> B[train model] --> C[report]");

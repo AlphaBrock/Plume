@@ -204,3 +204,69 @@ fn a_described_figure_is_drawn_read_back_and_redrawn() {
     assert!(err.message.contains("no node or region `MEKK`"), "{}", err.message);
     assert_eq!(ws.text(), before);
 }
+
+#[test]
+fn parts_of_a_board_are_edited_even_after_the_user_changed_it() {
+    let ws = Ws::new("edit", "正文\r\n");
+    ws.call("draw_board", json!({"path": "a.md", "mermaid": FLOW, "image": false})).unwrap();
+    let mut board = ws.board();
+    let moved = board.elements.iter().position(|element| element.text == "评估").unwrap();
+    board.elements[moved].y += 30.;
+    let json = file::save_compact_with_extras(&board.elements, &board.extras, render::measure);
+    fs::write(ws.base.join("a.md"), format!("正文\r\n\r\n{}\r\n", fence(&json).replace('\n', "\r\n"))).unwrap();
+
+    let read = ws.call("read_board", json!({"path": "a.md", "image": false})).unwrap();
+    let id = |text: &str| read["nodes"].as_array().unwrap().iter().find(|node| node["text"] == text).unwrap()["id"].clone();
+    // 文档里只有一块白板，不写 ref 也行
+    let out = ws
+        .call("edit_board", json!({"path": "a.md", "changes": [
+            {"op": "set", "id": id("模型"), "label": "新模型"},
+            {"op": "add", "id": "ablation", "label": "消融实验", "next_to": id("模型"), "side": "right"},
+            {"op": "connect", "from": id("模型"), "to": "ablation", "dashed": true}
+        ]}))
+        .unwrap();
+    assert_eq!(out["checks"], json!([]));
+    assert_eq!((&out["added"][0], out["added"].as_array().unwrap().len(), &out["changed_count"]), (&json!("ablation"), 2, &json!(1)));
+    assert!(out[IMAGE_KEY]["data"].is_string() && out.get("changed_blocks").is_none());
+    let text = ws.text();
+    assert!(text.starts_with("正文\r\n\r\n```excalidraw\r\n") && text.matches("```").count() == 2);
+    let after = ws.board();
+    // 用户挪过的还在原处，仍算用户改过
+    assert!(after.edited && after.elements.iter().any(|element| element.text == "评估" && element.y == board.elements[moved].y));
+    assert!(after.elements.iter().any(|element| element.text == "新模型"));
+    let next = ws.call("read_board", json!({"path": "a.md", "image": false})).unwrap();
+    assert_eq!(next["ref"], out["ref"]);
+
+    // 一条做不了就都不做；换配色、改样式不用写 changes
+    let err = ws.call("edit_board", json!({"path": "a.md", "changes": [{"op": "delete", "id": "ablation"}, {"op": "delete", "id": "gone"}]})).unwrap_err();
+    assert!(err.code == "invalid_arguments" && err.message.contains("change 2 (delete `gone`)"), "{}", err.message);
+    assert_eq!(ws.text(), text);
+    for args in [json!({}), json!({"changes": {}}), json!({"palette": "neon"}), json!({"ref": "open", "palette": "gray"})] {
+        let mut args = args;
+        args["path"] = json!("a.md");
+        assert!(ws.call("edit_board", args.clone()).is_err(), "{args}");
+    }
+    assert_eq!(ws.call("edit_board", json!({"path": "a.md", "ref": read["ref"], "palette": "gray"})).unwrap_err().code, "stale_ref");
+    ws.call("edit_board", json!({"path": "a.md", "ref": out["ref"], "palette": "gray", "look": "hand", "image": false})).unwrap();
+    assert!(Look::Hand.is_on(&ws.board().elements));
+}
+
+#[test]
+fn a_figure_can_be_added_to_an_existing_board() {
+    let ws = Ws::new("add", "正文\n");
+    ws.call("draw_board", json!({"path": "a.md", "mermaid": FLOW, "image": false})).unwrap();
+    let before = ws.board();
+    let read = ws.call("read_board", json!({"path": "a.md", "image": false})).unwrap();
+    let out = ws
+        .call("draw_board", json!({"path": "a.md", "mermaid": "flowchart LR\n A[重名] --> Z[新的]", "ref": read["ref"], "position": "add", "image": false}))
+        .unwrap();
+    assert_eq!(out["checks"], json!([]));
+    let after = ws.board();
+    assert_eq!(after.elements.len(), before.elements.len() + 3);
+    assert!(before.elements.iter().all(|old| after.elements.iter().any(|new| new.id == old.id && new.text == old.text)));
+    let renamed = out["renamed"].as_object().unwrap();
+    assert!(!renamed.is_empty() && renamed.values().all(|id| after.elements.iter().any(|element| element.id == id.as_str().unwrap())));
+    // 照源码重画会丢掉后加的，读的时候说明
+    let read = ws.call("read_board", json!({"path": "a.md", "image": false})).unwrap();
+    assert!(read["edited_since_drawn"].is_string() && read["replaceable"] == true);
+}

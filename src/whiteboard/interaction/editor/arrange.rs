@@ -142,27 +142,32 @@ impl Editor {
                 .filter(|element| element.kind.is_shape() && !element.locked && (element.kind, element.form()) != (kind, form))
                 .map(|element| element.id.clone())
                 .collect();
-            for id in &changed {
-                if let Some(element) = editor.element_mut(id) {
-                    element.kind = kind;
-                    element.set_form(form);
-                }
-                editor.remeasure(id);
-            }
-            // 连接点原来在旧轮廓上，挪到新轮廓上最近的地方；连在边的中点上的不用动
-            let shapes: Vec<Element> = changed.iter().filter_map(|id| editor.element(id)).cloned().collect();
-            for line in editor.elements.iter_mut().filter(|element| element.kind.is_linear()) {
-                for bind in [&mut line.start_bind, &mut line.end_bind].into_iter().flatten() {
-                    let Some(shape) = shapes.iter().find(|shape| shape.id == bind.id) else {
-                        continue;
-                    };
-                    let point = shape.point_at(bind.ratio);
-                    if shape.anchors().iter().all(|anchor| (*anchor - point).length() > ANCHORED) {
-                        bind.ratio = shape.ratio_of(shape.nearest_on_outline(point));
-                    }
-                }
-            }
+            editor.reshape(&changed, kind, form);
         });
+    }
+
+    /// 把这几个形状换成另一种。
+    pub(crate) fn reshape(&mut self, ids: &[String], kind: Kind, form: Option<Form>) {
+        for id in ids {
+            if let Some(element) = self.element_mut(id) {
+                element.kind = kind;
+                element.set_form(form);
+            }
+            self.remeasure(id);
+        }
+        // 连接点原来在旧轮廓上，挪到新轮廓上最近的地方；连在边的中点上的不用动
+        let shapes: Vec<Element> = ids.iter().filter_map(|id| self.element(id)).cloned().collect();
+        for line in self.elements.iter_mut().filter(|element| element.kind.is_linear()) {
+            for bind in [&mut line.start_bind, &mut line.end_bind].into_iter().flatten() {
+                let Some(shape) = shapes.iter().find(|shape| shape.id == bind.id) else {
+                    continue;
+                };
+                let point = shape.point_at(bind.ratio);
+                if shape.anchors().iter().all(|anchor| (*anchor - point).length() > ANCHORED) {
+                    bind.ratio = shape.ratio_of(shape.nearest_on_outline(point));
+                }
+            }
+        }
     }
 
     // ---- 复制样式 ----

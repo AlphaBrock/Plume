@@ -134,14 +134,19 @@ impl Editor {
         self.change(|editor| {
             look.apply(&mut editor.style);
             let targets: Vec<String> = editor.look_targets().map(|element| element.id.clone()).collect();
-            for id in &targets {
-                if let Some(element) = editor.element_mut(id) {
-                    look.apply(&mut element.style);
-                }
-                // 两种字体宽窄不一样，装不下的形状撑高一点
-                editor.remeasure(id);
-            }
+            editor.restyle(&targets, look);
         });
+    }
+
+    /// 把这几个元素换成论文样式或手绘样式。
+    pub(crate) fn restyle(&mut self, ids: &[String], look: Look) {
+        for id in ids {
+            if let Some(element) = self.element_mut(id) {
+                look.apply(&mut element.style);
+            }
+            // 两种字体宽窄不一样，装不下的形状撑高一点
+            self.remeasure(id);
+        }
     }
 
     /// 文字横着靠哪边。和平时一样就不记。

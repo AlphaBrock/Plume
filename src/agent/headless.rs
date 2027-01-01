@@ -11,7 +11,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::activity;
-use super::board_ops;
+use super::board_ops::{self, WriteArgs};
 use super::doc_ops::{self, BlockEdit, Layout, Source};
 use super::paths;
 use super::tools::{self, Args, MAX_BLOCKS, MAX_LIST_FILES, MAX_SEARCH_LINES, ToolError, block_kind, block_ref};
@@ -104,7 +104,8 @@ pub(crate) fn call(name: &str, args: &Value, ctx: &Ctx) -> Result<Value, ToolErr
         "search" => search(&args, env, ctx.overlay),
         "read_doc" => read_doc(&args, env),
         "read_board" => read_board(&args, env),
-        "draw_board" => draw_board(&args, env),
+        "draw_board" => write_board(&args, board_ops::draw_args, env),
+        "edit_board" => write_board(&args, board_ops::edit_args, env),
         "create_doc" => create_doc(&args, env),
         "edit_doc" => edit_doc(&args, env),
         "replace_text" => replace_text(&args, env),
@@ -672,12 +673,13 @@ fn append_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     Ok(write_result(&path, &layout.doc, &norm, written))
 }
 
-fn draw_board(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+/// `draw_board` 和 `edit_board`：只有读参数不一样
+fn write_board(args: &Args, parse: fn(&Args) -> Result<WriteArgs, ToolError>, env: &HeadlessEnv) -> Result<Value, ToolError> {
     let path = paths::resolve_writable_markdown(args.str("path")?, &env.roots)?;
-    let mut options = board_ops::draw_args(args)?;
+    let mut options = parse(args)?;
     let (orig, src) = load(&path)?;
     let layout = Layout::parse(&src.norm).ok_or_else(unmappable)?;
-    options.keep_old_look(&layout, &src.norm);
+    options.look_up(&layout, &src.norm)?;
     let drawn = board_ops::draw(options)?;
     let splices = drawn.splices(&layout, &src.norm)?;
     let (bytes, norm) = src.apply(&splices);

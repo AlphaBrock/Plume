@@ -522,7 +522,7 @@ impl WhiteboardSession {
         match imported {
             Imported::Scene(loaded) => self.load_scene(loaded, cx),
             Imported::Elements(elements) => {
-                self.glide_change(cx, |editor, viewport| editor.insert_in_view(elements, viewport));
+                self.glide_change(cx, |editor, viewport| _ = editor.insert_in_view(elements, viewport));
             }
             Imported::Picture(picture, size) => {
                 self.glide_change(cx, |editor, viewport| editor.insert_picture(picture, size, viewport));
@@ -574,7 +574,7 @@ impl WhiteboardSession {
             self.stop_glide();
             self.editor.fit(self.size);
         } else {
-            self.glide_change(cx, |editor, viewport| editor.insert_in_view(loaded.elements, viewport));
+            self.glide_change(cx, |editor, viewport| _ = editor.insert_in_view(loaded.elements, viewport));
         }
         self.after(cx);
         if skipped > 0 {

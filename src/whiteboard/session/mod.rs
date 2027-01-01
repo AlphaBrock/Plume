@@ -5,6 +5,7 @@
 //! - 每次替换图层与 `Drop` 时均通过 `image_cache::queue_drop_image` 释放 GPU 纹理；
 //! - `Drop` 时关闭 `WHITEBOARD_ACTIVE` 门控，退出后普通 Markdown 编辑零拦截开销。
 
+mod agent;
 mod base;
 mod comments;
 mod export_ui;
@@ -161,9 +162,11 @@ pub struct WhiteboardSession {
     /// 活动/浮层（拖拽元素、选框、手柄、套索、吸附、查找高亮、文字选区/光标、激光笔），仅覆盖紧贴脏矩形
     overlay_layer: Option<(u64, Bounds<Pixels>, Arc<RenderImage>)>,
     extras: SceneExtras,
-    /// AI 画的、打开时还没被用户改过的图，见 [`Untouched`]
-    untouched: Option<Untouched>,
+    /// AI 画的、还没被用户改过的图，见 [`Untouched`]：打开时的，和打开以后 AI 每次改完的
+    untouched: Vec<Untouched>,
     initial_save_hash: u64,
+    /// 最近一次 AI 改完（没改过就是打开时）的内容，用来看用户自己有没有动过
+    agent_hash: u64,
     /// 最近一次交给崩溃恢复的画布内容
     autosaved: Vec<Element>,
     outcome_taken: bool,
@@ -261,7 +264,7 @@ impl WhiteboardSession {
         cx: &mut Context<Self>,
     ) -> Self {
         platform::set_whiteboard_active(true);
-        let untouched = Untouched::of(&initial_elements, &extras);
+        let untouched = Vec::from_iter(Untouched::of(&initial_elements, &extras));
         let mut editor = Editor::new(measure, random_seed());
         editor.today = platform::today();
         if !initial_elements.is_empty() {
@@ -341,6 +344,7 @@ impl WhiteboardSession {
             extras,
             untouched,
             initial_save_hash,
+            agent_hash: initial_save_hash,
             autosaved,
             outcome_taken: false,
             open_font_settings: false,
@@ -477,9 +481,7 @@ impl WhiteboardSession {
         }
         self.autosaved.clone_from(&self.editor.elements);
         let mut extras = self.extras.clone();
-        if let Some(untouched) = &self.untouched {
-            untouched.keep_stamp(&self.autosaved, &mut extras);
-        }
+        self.keep_stamp(&self.autosaved, &mut extras);
         Some((self.autosaved.clone(), extras))
     }
 
@@ -502,12 +504,13 @@ impl WhiteboardSession {
             let current_hash = save_output_hash(&self.editor.elements, &self.extras);
             (current_hash != self.initial_save_hash).then(|| self.editor.elements.clone())
         };
-        if let (Some(elements), Some(untouched)) = (&saved_elements, &self.untouched) {
-            untouched.keep_stamp(elements, &mut self.extras);
+        let mut extras = std::mem::take(&mut self.extras);
+        if let Some(elements) = &saved_elements {
+            self.keep_stamp(elements, &mut extras);
         }
         Some(SessionOutcome {
             saved_elements,
-            extras: std::mem::take(&mut self.extras),
+            extras,
             open_font_settings: self.open_font_settings,
         })
     }

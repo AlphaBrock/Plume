@@ -44,6 +44,7 @@ fn tool_label(tool: &str, locale: Locale) -> &'static str {
         "append_doc" => locale.text("agent_tool_append"),
         "read_board" => locale.text("agent_tool_read_board"),
         "draw_board" => locale.text("agent_tool_draw_board"),
+        "edit_board" => locale.text("agent_tool_edit_board"),
         "rename_doc" => locale.text("agent_tool_rename"),
         "delete_doc" => locale.text("agent_tool_delete"),
         "report_progress" => locale.text("agent_tool_progress"),
@@ -821,7 +822,7 @@ impl MarkdownWorkspace {
             match item.tool.as_str() {
                 "edit_doc" | "replace_text" => "icons/pen-line.svg",
                 "append_doc" | "create_doc" => "icons/file-plus.svg",
-                "draw_board" => "icons/shapes.svg",
+                "draw_board" | "edit_board" => "icons/shapes.svg",
                 "rename_doc" => "icons/text-cursor-input.svg",
                 "delete_doc" => "icons/trash.svg",
                 "external" => "icons/refresh-cw.svg",

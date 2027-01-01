@@ -115,6 +115,16 @@ Edge: {from, to, kind: activate|inhibit|line|both, label, dashed, route: elbow|s
 \"edges\": [{\"from\": \"RAF\", \"to\": \"MEK\"}, {\"from\": \"drug\", \"to\": \"MEK\", \"kind\": \"inhibit\"}]}";
 const PATH_DESC: &str = "Absolute path, or a path relative to a workspace folder";
 
+/// `edit_board` 里每条修改的写法（见 `whiteboard/figure/edit.rs`）
+const CHANGES_DESC: &str = "List of changes, applied in order; if one fails, nothing is changed. Ids come from `read_board`. \
+{op: \"set\", id, label or tex, role, fill (a color or \"none\"), stroke, dashed, shape, size: [width, height]} changes a shape or text; \
+{op: \"set\", id, label, kind: activate|inhibit|line|both, route: elbow|straight|curve, from, to, dashed, stroke} changes a connection; \
+{op: \"add\", id, label or tex, shape, role, next_to: id, side: right|left|top|bottom} adds a node in the free space on that side; \
+{op: \"connect\", from, to, kind, label, dashed, route} adds a connection; \
+{op: \"move\", id, next_to, side} or {op: \"move\", id, by: [dx, dy]} moves an element, its connections follow; \
+{op: \"delete\", id} deletes an element and its connections. \
+Shapes and roles are the same as in `draw_board`.";
+
 /// 工具名是否存在
 pub(crate) fn is_known(name: &str) -> bool {
     definitions()
@@ -126,7 +136,7 @@ pub(crate) fn is_known(name: &str) -> bool {
 pub(crate) fn is_write(name: &str) -> bool {
     matches!(
         name,
-        "create_doc" | "edit_doc" | "replace_text" | "append_doc" | "rename_doc" | "delete_doc" | "draw_board"
+        "create_doc" | "edit_doc" | "replace_text" | "append_doc" | "rename_doc" | "delete_doc" | "draw_board" | "edit_board"
     )
 }
 
@@ -322,7 +332,7 @@ pub(crate) fn definitions() -> Value {
             object(
                 json!({
                     "path": { "type": "string", "description": PATH_DESC },
-                    "ref": { "type": "string", "description": "Block ref of the whiteboard" },
+                    "ref": { "type": "string", "description": "Block ref of the whiteboard, or \"open\" for the one open in Plume, with changes not saved yet" },
                     "column_mm": { "type": "integer", "minimum": 30, "maximum": 1000, "description": COLUMN_DESC },
                     "image": { "type": "boolean", "description": "Include a PNG of the whiteboard (default true)" }
                 }),
@@ -345,7 +355,7 @@ pub(crate) fn definitions() -> Value {
              data plots or make up numbers, and tell the user which relations you were unsure about. Returns \
              an image, `checks` to fix, and the block's `ref`: to improve the figure, call again with that \
              `ref` and `position: \"replace\"`. A whiteboard the user has edited by hand is never replaced \
-             (`edited_by_user`).",
+             (`edited_by_user`): change it with `edit_board`.",
             object(
                 json!({
                     "path": { "type": "string", "description": PATH_DESC },
@@ -354,14 +364,38 @@ pub(crate) fn definitions() -> Value {
                     "ref": { "type": "string", "description": "Block ref to place the figure at (default: end of the document)" },
                     "position": {
                         "type": "string",
-                        "enum": ["after", "before", "replace"],
-                        "description": "Where to put it relative to `ref` (default after); `replace` redraws a whiteboard"
+                        "enum": ["after", "before", "replace", "add"],
+                        "description": "Where to put it relative to `ref` (default after); `replace` redraws a whiteboard, `add` draws in the free space of that whiteboard"
                     },
                     "after_heading": { "type": "string", "description": "Instead of `ref`: heading text (without `#`) whose section to append to" },
                     "palette": { "type": "string", "enum": ["soft", "colorblind", "gray"], "description": "Role colors (default soft)" },
                     "look": { "type": "string", "enum": ["paper", "hand"], "description": "Clean lines for papers, or hand-drawn (default paper). With `replace`, omit it to keep the look the user chose" },
                     "column_mm": { "type": "integer", "minimum": 30, "maximum": 1000, "description": COLUMN_DESC },
                     "image": { "type": "boolean", "description": "Include a PNG of the figure (default true)" }
+                }),
+                &["path"],
+            ),
+            false,
+            true,
+        ),
+        tool(
+            "edit_board",
+            "Edit a whiteboard",
+            "Change parts of a whiteboard and leave the rest as it is, including whiteboards and elements the user \
+             drew by hand: texts, colors, connections, positions, new nodes. Call `read_board` first for the element ids. \
+             Use it for small changes and for whiteboards the user has edited; to restructure a figure you drew, \
+             redraw it with `draw_board`. Change only what the user asked for. If the user has the whiteboard open, \
+             the change appears there as one undo step (`busy` means they are drawing: retry). Returns an image, \
+             `checks`, the new `ref`, and the ids that were added or removed.",
+            object(
+                json!({
+                    "path": { "type": "string", "description": PATH_DESC },
+                    "ref": { "type": "string", "description": "Block ref of the whiteboard, or \"open\" for the one open in Plume (default: the open one, or the only one)" },
+                    "changes": { "type": "array", "items": { "type": "object" }, "description": CHANGES_DESC },
+                    "palette": { "type": "string", "enum": ["soft", "colorblind", "gray"], "description": "Recolor everything that uses role colors" },
+                    "look": { "type": "string", "enum": ["paper", "hand"], "description": "Restyle the whole whiteboard" },
+                    "column_mm": { "type": "integer", "minimum": 30, "maximum": 1000, "description": COLUMN_DESC },
+                    "image": { "type": "boolean", "description": "Include a PNG of the whiteboard (default true)" }
                 }),
                 &["path"],
             ),

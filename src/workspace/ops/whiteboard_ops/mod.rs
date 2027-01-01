@@ -779,6 +779,17 @@ impl MarkdownWorkspace {
         cx.notify();
     }
 
+    /// 当前标签的文档里正打开着的白板，和它是哪一块（还没写进文档的新白板没有）
+    pub(in crate::workspace) fn open_whiteboard(&self) -> Option<(Entity<WhiteboardSession>, Option<u64>)> {
+        let active = self.whiteboard_editor.as_ref()?;
+        let target = active.target.as_ref().filter(|target| target.tab_id() == self.active_tab_id())?;
+        let block = match target {
+            WhiteboardTarget::Block { block_id, .. } => Some(*block_id),
+            WhiteboardTarget::NewAfter { .. } | WhiteboardTarget::Image { .. } => None,
+        };
+        Some((active.session.clone(), block))
+    }
+
     fn set_whiteboard_target(&mut self, target: WhiteboardTarget) {
         if let Some(active) = &mut self.whiteboard_editor {
             active.target = Some(target);

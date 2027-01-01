@@ -29,7 +29,7 @@ keep their exact bytes. Before work that spans several files or steps, call `rep
 your plan, and again after each step, so the user can follow along in Plume. To draw a figure \
 (model architecture, workflow, pathway, mechanism), use `draw_board`: you describe it and Plume \
 lays it out as shapes the user can edit; look at the returned image and `checks`, fix what is \
-wrong and redraw. `read_board` shows an existing whiteboard; do not edit its JSON yourself.";
+wrong and redraw. `read_board` shows an existing whiteboard and `edit_board` changes parts of it; do not edit its JSON yourself.";
 
 /// 允许访问的工作区等环境从哪里来（无界面模式每次调用时重读设置，用户新登记的工作区立即生效）
 pub(crate) type EnvProvider = Box<dyn Fn() -> HeadlessEnv>;

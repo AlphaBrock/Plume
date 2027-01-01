@@ -224,7 +224,7 @@ impl WhiteboardSession {
             return;
         }
         self.close_mermaid();
-        self.glide_change(cx, |editor, viewport| editor.insert_in_view(elements, viewport));
+        self.glide_change(cx, |editor, viewport| _ = editor.insert_in_view(elements, viewport));
         window.focus(&self.focus, cx);
         self.after(cx);
     }

@@ -108,7 +108,7 @@ fn tools_list_describes_every_tool() {
         names,
         [
             "get_context", "list_files", "search", "read_doc", "create_doc", "edit_doc", "replace_text",
-            "append_doc", "read_board", "draw_board", "rename_doc", "delete_doc", "report_progress", "open_doc"
+            "append_doc", "read_board", "draw_board", "edit_board", "rename_doc", "delete_doc", "report_progress", "open_doc"
         ]
     );
     let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();

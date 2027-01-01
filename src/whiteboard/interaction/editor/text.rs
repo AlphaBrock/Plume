@@ -18,7 +18,7 @@ impl Editor {
     }
 
     /// 文字元素的大小跟着内容走；形状和便签放不下里面的文字时长高。
-    pub(super) fn remeasure(&mut self, id: &str) {
+    pub(crate) fn remeasure(&mut self, id: &str) {
         let measure = self.measure;
         if let Some(element) = self.element_mut(id) {
             if element.kind == Kind::Text {

@@ -72,7 +72,7 @@ fn same_group(a: &Element, b: &Element) -> bool {
     a.groups.iter().any(|group| b.groups.contains(group))
 }
 
-fn is_membrane(element: &Element) -> bool {
+pub(super) fn is_membrane(element: &Element) -> bool {
     element.form() == Some(Form::Membrane)
 }
 
@@ -136,6 +136,14 @@ pub fn issues(elements: &[&Element]) -> Vec<String> {
             // 线头就在里面的是连着的、或者是垫在下面的底板
             if !bound(element) && !is_membrane(element) && !area.contains(first) && !area.contains(last) && route::blocked(&trace, &[*area]) {
                 out.push(format!("The line {} passes through {}.", title(), name(element)));
+            }
+            // 在区域里面走的、连到里面的线，别从区域的名称上穿过去
+            if !bound(element)
+                && (area.contains(first) || area.contains(last))
+                && let Some(words) = text_area(element)
+                && route::blocked(&trace, &[words])
+            {
+                out.push(format!("The line {} passes through the name of {}.", title(), name(element)));
             }
             // 从区域外面连到里面的线，字压着区域的边很平常，不盖住区域的名称就行
             let enters = area.contains(first) != area.contains(last);
