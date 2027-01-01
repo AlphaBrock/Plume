@@ -14,8 +14,7 @@ impl WhiteboardSession {
 
     /// 画布上现在的内容
     pub fn agent_board(&self) -> Board {
-        let mut extras = self.extras.clone();
-        let untouched = self.keep_stamp(&self.editor.elements, &mut extras);
+        let (extras, untouched) = self.extras_now();
         let mut board = Board::of(self.editor.elements.clone(), extras);
         // 指纹照存盘再读回来的样子算，画布上的可能差一点零头；上面已经核对过了
         board.edited &= !untouched;
@@ -24,12 +23,12 @@ impl WhiteboardSession {
 
     /// 画布和打开时不一样了，还没写回文档
     pub fn unsaved(&self) -> bool {
-        save_output_hash(&self.editor.elements, &self.extras) != self.initial_save_hash
+        self.output_hash() != self.initial_save_hash
     }
 
-    /// 打开以后用户自己改过画布（AI 改的不算）
+    /// 打开以后用户自己改过画布（AI 改的不算，撤销回打开时的样子也不算）
     pub fn user_changed(&self) -> bool {
-        save_output_hash(&self.editor.elements, &self.extras) != self.agent_hash
+        ![self.agent_hash, self.initial_save_hash].contains(&self.output_hash())
     }
 
     /// 写到画布上。做不了时说明为什么，画布不变。`notice` 是底部的提示。
@@ -50,11 +49,23 @@ impl WhiteboardSession {
             self.untouched.extend(Untouched::stamped(&self.editor.elements, &self.extras));
         }
         if quiet {
-            self.agent_hash = save_output_hash(&self.editor.elements, &self.extras);
+            self.agent_hash = self.output_hash();
         }
         self.after(cx);
         self.notify_user(notice, cx);
         Ok(done)
+    }
+
+    /// 现在存盘会写出的内容的哈希
+    pub(super) fn output_hash(&self) -> u64 {
+        save_output_hash(&self.editor.elements, &self.extras_now().0)
+    }
+
+    /// 现在存盘会写出的附加数据：撤销、重做以后，来历跟着画面走。画面还是 AI 画的那张时第二项为真
+    fn extras_now(&self) -> (super::SceneExtras, bool) {
+        let mut extras = self.extras.clone();
+        let untouched = self.keep_stamp(&self.editor.elements, &mut extras);
+        (extras, untouched)
     }
 
     /// 还是 AI 画的某一张图（只整张切换过样式也算）时，把来历换成那张的，返回真。最近的先看

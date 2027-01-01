@@ -392,7 +392,7 @@ impl WhiteboardSession {
     /// 是否有相对打开时的未保存修改（基于实际序列化输出哈希判断）。
     pub fn has_changes(&mut self) -> bool {
         self.editor.commit_text();
-        save_output_hash(&self.editor.elements, &self.extras) != self.initial_save_hash
+        self.unsaved()
     }
 
     /// 右上角 X 按钮「放弃修改」：无修改直接关闭；有修改时弹确认弹窗，确认后置 `discarded = true` 丢弃改动关闭。
@@ -501,8 +501,7 @@ impl WhiteboardSession {
         let saved_elements = if self.discarded {
             None
         } else {
-            let current_hash = save_output_hash(&self.editor.elements, &self.extras);
-            (current_hash != self.initial_save_hash).then(|| self.editor.elements.clone())
+            self.unsaved().then(|| self.editor.elements.clone())
         };
         let mut extras = std::mem::take(&mut self.extras);
         if let Some(elements) = &saved_elements {
