@@ -3,7 +3,7 @@
 mod block_chrome;
 mod block_controls;
 mod html_card;
-pub(super) mod media_cards;
+pub(in crate::workspace) mod media_cards;
 mod review_rows;
 mod static_block;
 mod virtual_layout;

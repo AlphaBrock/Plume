@@ -357,7 +357,7 @@ fn native_svg_text(source: &str, dark: bool) -> Result<String, String> {
 }
 
 /// `step_ids`：时序图的每一步、每个参与者包一层带编号的 `<g>`，逐步播放用
-fn svg_text(source: &str, dark: bool, step_ids: bool) -> Result<String, String> {
+pub(super) fn svg_text(source: &str, dark: bool, step_ids: bool) -> Result<String, String> {
     let src_owned = source.to_string();
     catch_unwind(AssertUnwindSafe(move || {
         let mut theme = if dark {

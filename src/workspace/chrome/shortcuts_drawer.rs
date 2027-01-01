@@ -794,6 +794,16 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "present ppt live captions subtitles speech voice shishi zimu yuyin",
                 ),
                 ShortcutRow::key(
+                    locale.text("sc_present_playback"),
+                    &[&["R"]],
+                    "present ppt sequence diagram play step autoplay shixutu zhubu bofang",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_present_cases"),
+                    &[&["1"], &["…"], &["9"]],
+                    "present ppt sequence diagram case branch qingkuang fenzhi",
+                ),
+                ShortcutRow::key(
                     locale.text("sc_present_exit"),
                     &[&["Esc"]],
                     "present ppt exit stop tuichu yanshi",

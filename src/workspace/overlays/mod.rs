@@ -2,6 +2,7 @@
 
 mod anchor;
 mod block_menu;
+pub(in crate::workspace) mod diagram_player;
 mod emoji_autocomplete;
 mod wiki_autocomplete;
 mod emoji_picker;

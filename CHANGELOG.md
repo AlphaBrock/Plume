@@ -9,7 +9,7 @@ All notable changes to Plume are documented in this file.
 ### Added
 
 - **Chat with Claude Code in Plume**: The AI panel on the right now has a Chat tab. It uses the Claude Code installed and signed in on your computer, so no API key is needed. Ask it to search, read or edit your documents; every edit is still marked in the text for you to keep or undo. The first use downloads a component of about 84 MB from GitHub.
-- **Play sequence diagrams step by step**: in exported HTML, Mermaid sequence diagrams get a “Play step by step” button that walks through the flow and switches between the cases in `alt / else` and other branches. Notes written as “stock 5 → 4” update a live value. A button on the diagram card exports a single diagram as its own playback page to share.
+- **Play sequence diagrams step by step**: Walk through a Mermaid sequence diagram one step at a time and switch between the cases in `alt / else` and other branches. Notes written as “stock 5 → 4” update a live value. When presenting with F5, press `R` to play; turn on “Play step by step when presenting” on the diagram card and the next-slide key goes straight into it, so a clicker is enough from start to finish. Exported HTML has a “Play step by step” button, and the card can also export a single diagram as its own playback page to share.
 
 ### Improved & Performance
 
@@ -19,6 +19,7 @@ All notable changes to Plume are documented in this file.
 ### Fixed
 
 - Formulas such as `$E=mc^2$` no longer show as source at some font sizes.
+- Slides are split again when another program changes the file while you are presenting.
 
 ## [0.7.7] - 2026-12-31
 

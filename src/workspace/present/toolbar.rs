@@ -26,7 +26,11 @@ const TOOL_BTN_SIZE: f32 = 32.0;
 const TOOL_GAP: f32 = 2.0;
 const TOOL_INSET: f32 = 4.0;
 /// 8 个按钮 (256) + 2 条分隔线 (18) + 9 个间距 (18) + 左右内边距 (8) + 左右边框 (2) = 302
-pub(super) const BAR_EXPANDED_W: f32 = 302.0;
+const BAR_EXPANDED_W: f32 = 302.0;
+/// 完整工具栏的宽度：本页有能逐步播放的图时多一个按钮
+pub(super) fn bar_expanded_w(playback: bool) -> f32 {
+    BAR_EXPANDED_W + if playback { TOOL_BTN_SIZE + TOOL_GAP } else { 0.0 }
+}
 /// 折回后的紧凑胶囊宽度（图标 + 展开箭头）
 pub(super) const BAR_COLLAPSED_W: f32 = 56.0;
 /// 浮动工具栏高度（32 按钮 + 8 内边距 + 2 边框），右下角页码与滚动提示胶囊共用同一基线高度
@@ -153,7 +157,9 @@ impl MarkdownWorkspace {
         let focus_next = focus.clone();
         let focus_clear = focus.clone();
         let focus_captions = focus.clone();
+        let focus_playback = focus.clone();
         let captions_on = self.captions_on();
+        let playback = self.presentation.as_ref().filter(|p| p.playback.available()).map(|p| p.playback.is_open(cx));
         let tool_idx: usize = match tool {
             PresentTool::Pointer => 0,
             PresentTool::Pen => 1,
@@ -303,6 +309,24 @@ impl MarkdownWorkspace {
                         this.toggle_captions(window, cx);
                     })),
             )
+            .children(playback.map(|open| {
+                Button::new("present-playback")
+                    .ghost()
+                    .w(px(TOOL_BTN_SIZE))
+                    .h(px(TOOL_BTN_SIZE))
+                    .p_0()
+                    .icon(Icon::default().path("icons/square-play.svg").text_color(if open { pal.accent } else { pal.text }))
+                    .when(open, |button| button.bg(pal.active_bg))
+                    .tooltip(locale.text("present_playback"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&focus_playback, cx);
+                        if open {
+                            this.leave_player(cx);
+                        } else {
+                            this.with_player_or_open(cx, |_, _| {});
+                        }
+                    }))
+            }))
             .into_any_element()
     }
 
@@ -327,7 +351,8 @@ impl MarkdownWorkspace {
         let captions_on = p.captions.is_some();
 
         let w_t = reveal_raw.clamp(0.0, 1.015);
-        let bar_w = (BAR_COLLAPSED_W + (BAR_EXPANDED_W - BAR_COLLAPSED_W) * w_t).round();
+        let expanded_w = bar_expanded_w(p.playback.available());
+        let bar_w = (BAR_COLLAPSED_W + (expanded_w - BAR_COLLAPSED_W) * w_t).round();
         let idle_alpha = if tool == PresentTool::Pointer { 0.42 } else { 0.90 };
         let capsule_opacity = idle_alpha + (1.0 - idle_alpha) * reveal;
 
@@ -412,7 +437,10 @@ impl MarkdownWorkspace {
             });
 
         // 提示正好盖在字幕上，开着字幕时不显示
-        let show_intro_hint = intro_active && !captions_on && !scroll_hint_active && layout.canvas_w >= 860.0 && reveal > 0.35;
+        // 播放器的控制条在底部中间，说明会挡住它
+        let playing = p.playback.is_open(cx);
+        let show_intro_hint =
+            intro_active && !captions_on && !scroll_hint_active && !playing && layout.canvas_w >= 860.0 && reveal > 0.35;
         let intro_hint_presence =
             motion::overlay_presence("present-tools-hint-presence", show_intro_hint, window, cx);
         let intro_hint = intro_hint_presence.visible().then(|| {

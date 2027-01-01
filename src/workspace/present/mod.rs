@@ -7,10 +7,11 @@
 //! - 盖在整个窗口上，鼠标事件由最上面一层透明输入层统一处理（单击翻页、滚轮翻页）。
 //!
 //! 外框收起、系统全屏、顶栏浮现和退出按钮复用沉浸模式套件（[`ImmersiveKind::Present`]）。
-//! 画笔、激光笔、橡皮擦复用白板的画法，见 [`ink`]；左下角折叠胶囊浮动工具栏见 [`toolbar`]，底部实时字幕见 [`captions`]。
+//! 时序图逐步播放见 [`playback`]。画笔、激光笔、橡皮擦复用白板的画法，见 [`ink`]；左下角折叠胶囊浮动工具栏见 [`toolbar`]，底部实时字幕见 [`captions`]。
 
 pub(in crate::workspace) mod captions;
 pub(in crate::workspace) mod ink;
+mod playback;
 pub(in crate::workspace) mod split;
 pub(in crate::workspace) mod toolbar;
 
@@ -39,6 +40,7 @@ use crate::workspace::types::{EditorViewMode, MeasureCache};
 
 use captions::Captions;
 use ink::{Ink, PEN_COLOR, PEN_LINE, PresentTool};
+use playback::{PLAYER_INK, SlidePlayback};
 use split::{SlideUnit, SplitRule};
 use toolbar::{BAR_H, INTRO_REVEAL, TIMER_SLOP, ToolbarState, corner_edges};
 
@@ -67,7 +69,7 @@ const ENTER_RISE: f32 = 28.0;
 const ENTER_SETTLE: Duration = Duration::from_millis(800);
 
 /// 视口自适应排版参数：画布始终铺满窗口无黑边，字号按短边相对 1280×720 等比缩放
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct ViewportLayout {
     pub(super) canvas_w: f32,
     pub(super) canvas_h: f32,
@@ -112,8 +114,12 @@ pub(in crate::workspace) struct Presentation {
     wheel: WheelGesture,
     /// 画布在窗口里的位置（逻辑像素）和缩放，鼠标坐标换算用；每帧渲染时更新
     canvas: Canvas,
+    /// 上一帧的排版参数
+    layout: ViewportLayout,
     /// 画笔、激光笔、橡皮擦
     ink: Ink,
+    /// 时序图逐步播放
+    playback: SlidePlayback,
     /// 放映开始的时间：刚切全屏导致尺寸变化时重播进场动画
     started: Instant,
     /// 底部浮动工具栏的状态机与弹簧
@@ -271,7 +277,9 @@ impl MarkdownWorkspace {
             content_h: Rc::new(Cell::new((u32::MAX, 0.0))),
             wheel: WheelGesture::default(),
             canvas: Canvas::default(),
+            layout: ViewportLayout::default(),
             ink: Ink::default(),
+            playback: SlidePlayback::default(),
             started: now,
             toolbar: ToolbarState::new(now),
             captions: None,
@@ -280,6 +288,7 @@ impl MarkdownWorkspace {
             turn_pending: true,
             progress: Spring::new(0.0, motion::SPRING_ENTER),
         });
+        self.refresh_playable();
         self.schedule_toolbar_refresh(INTRO_REVEAL + TIMER_SLOP, cx);
         cx.notify();
     }
@@ -342,10 +351,13 @@ impl MarkdownWorkspace {
                 p.current = p.current.min(p.slides.len() - 1);
                 p.fits.clear();
                 p.fit.key = (usize::MAX, 0, 0);
-                // 页码对不上了，笔迹全清
+                // 页码对不上了，笔迹全清；正在播放的图可能已经改了
                 p.ink.clear_all();
+                p.playback = SlidePlayback::default();
             }
+            self.refresh_playable();
         }
+        self.sync_player(cx);
         // 指针移出窗口外时清掉悬停状态，避免工具栏一直卡在展开态
         let reduce = cx.reduce_motion();
         if let Some(p) = self.presentation.as_mut() {
@@ -362,6 +374,7 @@ impl MarkdownWorkspace {
     }
 
     fn go_to_slide(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.close_player(cx);
         let Some(p) = self.presentation.as_mut() else { return };
         let index = index.min(p.slides.len().saturating_sub(1));
         if index != p.current {
@@ -372,15 +385,14 @@ impl MarkdownWorkspace {
             p.turn_pending = true;
             p.current = index;
             p.scroll.set_offset(point(px(0.), px(0.)));
+            self.refresh_playable();
             cx.notify();
         }
     }
 
     pub(super) fn step_slide(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let Some(p) = self.presentation.as_ref() else { return };
-        // 本页有轮播图时先把它翻完，再换放映页
-        let blocks = p.slides.get(p.current).cloned().unwrap_or_default();
-        if self.step_carousel(blocks, forward, cx) {
+        // 本页的轮播图、要逐步播放的图先走完，再换放映页
+        if self.step_inside_slide(forward, cx) {
             return;
         }
         let Some(p) = self.presentation.as_ref() else { return };
@@ -402,6 +414,7 @@ impl MarkdownWorkspace {
         match ks.key.as_str() {
             // 拿着画笔等工具时 Esc 先放下工具，再按一次才退出放映
             "escape" if tool != PresentTool::Pointer => self.set_present_tool(PresentTool::Pointer, cx),
+            "escape" if self.escape_closes_player(cx) => self.leave_player(cx),
             "escape" => {
                 self.exit_immersive(window, cx);
                 self.end_presentation(window, cx);
@@ -416,9 +429,16 @@ impl MarkdownWorkspace {
             "right" | "down" | "pagedown" | "enter" | "n" => self.step_slide(true, cx),
             "space" => self.step_slide(!shift, cx),
             "left" | "up" | "pageup" | "backspace" => self.step_slide(false, cx),
+            "r" if !ks.modifiers.control && !ks.modifiers.alt => self.with_player_or_open(cx, |player, cx| player.toggle(cx)),
+            "home" if self.with_player(cx, |player, cx| player.go_to(0, cx)) => {}
+            "end" if self.with_player(cx, |player, cx| player.go_to_end(cx)) => {}
             "home" | "f5" => self.go_to_slide(0, cx),
             "end" => self.go_to_slide(last, cx),
-            _ => {}
+            key => {
+                if let Ok(n @ 1..=9) = key.parse::<usize>() {
+                    self.with_player(cx, |player, cx| player.press_case(n - 1, cx));
+                }
+            }
         }
     }
 
@@ -430,27 +450,31 @@ impl MarkdownWorkspace {
     }
 
     pub(super) fn clear_slide_ink(&mut self, cx: &mut Context<Self>) {
-        if let Some(p) = self.presentation.as_mut()
-            && p.ink.clear_slide(p.current)
-        {
-            cx.notify();
+        if let Some(p) = self.presentation.as_mut() {
+            let page = p.ink_page(cx);
+            if p.ink.clear_slide(page) {
+                cx.notify();
+            }
         }
     }
 
     /// 窗口坐标换成设计画布坐标：`(画布坐标, 内容坐标)`，内容坐标加上了长页的页内滚动
-    fn present_point(&self, pos: Point<Pixels>) -> Option<(Vec2, Vec2)> {
+    fn present_point(&self, pos: Point<Pixels>, cx: &gpui_kit::App) -> Option<(Vec2, Vec2)> {
         let p = self.presentation.as_ref()?;
         let c = p.canvas;
         if c.scale <= 0.0 {
             return None;
         }
         let canvas = vec2((f32::from(pos.x) - c.x) / c.scale, (f32::from(pos.y) - c.y) / c.scale);
+        if p.playback.is_open(cx) {
+            return Some((canvas, canvas));
+        }
         let content = vec2(canvas.x, canvas.y - (f32::from(p.scroll.offset().y) + c.mid) / c.scale);
         Some((canvas, content))
     }
 
     fn on_present_mouse_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
-        let Some((canvas, content)) = self.present_point(ev.position) else { return };
+        let Some((canvas, content)) = self.present_point(ev.position, cx) else { return };
         let reduce = cx.reduce_motion();
         let Some(p) = self.presentation.as_mut() else { return };
         // 点击页面任意处时取消触屏对折叠胶囊的临时固定
@@ -458,7 +482,7 @@ impl MarkdownWorkspace {
             p.toolbar.pinned_open = false;
             p.toolbar.sync_target(Instant::now(), p.ink.busy(), reduce);
         }
-        let (slide, scale) = (p.current, p.canvas.scale);
+        let (slide, scale) = (p.ink_page(cx), p.canvas.scale);
         match p.ink.tool {
             PresentTool::Pointer => {
                 self.step_slide(true, cx);
@@ -483,9 +507,9 @@ impl MarkdownWorkspace {
         if ev.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        let Some((canvas, content)) = self.present_point(ev.position) else { return };
+        let Some((canvas, content)) = self.present_point(ev.position, cx) else { return };
         let Some(p) = self.presentation.as_mut() else { return };
-        let (slide, scale) = (p.current, p.canvas.scale);
+        let (slide, scale) = (p.ink_page(cx), p.canvas.scale);
         // 加了点、擦掉了东西才重画
         let changed = match p.ink.tool {
             PresentTool::Pen => p.ink.pen_move(content, scale),
@@ -516,6 +540,7 @@ impl MarkdownWorkspace {
         };
         let now = Instant::now();
         let Some(p) = self.presentation.as_mut() else { return };
+        let playing = p.playback.is_open(cx);
         let new_gesture = p.wheel.last.is_none_or(|t| now.duration_since(t) >= WHEEL_GESTURE_GAP);
         p.wheel.last = Some(now);
         if new_gesture {
@@ -524,7 +549,8 @@ impl MarkdownWorkspace {
         }
 
         let overflow = f32::from(p.scroll.max_offset().y.abs());
-        if overflow > 0.5 {
+        // 播放器盖着页面时滚轮是上一步、下一步
+        if overflow > 0.5 && !playing {
             // 缩到最小仍放不下的长页：滚轮只在页内滚，滚到头也不翻页（滚过头一下就跳页太容易误触），
             // 翻页交给单击和方向键，页底有浮动提示
             let cur = f32::from(p.scroll.offset().y);
@@ -564,6 +590,7 @@ impl MarkdownWorkspace {
         // 画布直接铺满当前视口（消除 4:3 / 3:2 / 16:10 等屏幕的黑边），字号与边距按短边等比缩放
         let vs = window.viewport_size();
         let layout = compute_viewport_layout(f32::from(vs.width), f32::from(vs.height));
+        p.layout = layout;
         // 开着字幕时底部让出一条，幻灯片在剩下的高度里排
         let area_h = match p.captions {
             Some(_) => layout.canvas_h - captions::strip_height(layout),
@@ -657,8 +684,10 @@ impl MarkdownWorkspace {
 
         // 长页（页内可滚动）的提示改为底部居中轻量浮动胶囊，不占用普通页高度
         let p = self.presentation.as_ref()?;
+        let playing = p.playback.is_open(cx);
+        let player = p.playback.player().cloned();
         let overflow = f32::from(p.scroll.max_offset().y.abs());
-        let scroll_hint = (overflow > 0.5).then(|| {
+        let scroll_hint = (overflow > 0.5 && !playing).then(|| {
             let at_end = f32::from(p.scroll.offset().y) <= -overflow + 1.0;
             if at_end {
                 locale.text("present_scroll_end_hint")
@@ -708,7 +737,16 @@ impl MarkdownWorkspace {
         let pens = p.ink.pen_paths(current);
         let lasers = p.ink.laser_trails(Instant::now());
         crate::whiteboard::platform::set_tool_cursor(window, tool.cursor());
+        // 播放器盖在页面上：激光画在它上面，页上的笔迹留在下面
+        let player_pens = if playing { p.ink.pen_paths(PLAYER_INK) } else { Vec::new() };
+        let (lasers, top_lasers) = if playing { (Vec::new(), lasers) } else { (lasers, Vec::new()) };
         let ink = (!pens.is_empty() || !lasers.is_empty()).then(|| ink_canvas(pens, lasers, scale, scroll_y));
+        let player_ink =
+            (!player_pens.is_empty() || !top_lasers.is_empty()).then(|| ink_canvas(player_pens, top_lasers, scale, 0.0));
+        let player = player.map(|player| {
+            player.update(cx, |player, _| player.set_layout(playback::player_layout(layout)));
+            div().absolute().top_0().left_0().w_full().h(px(frame.canvas_h)).child(player)
+        });
 
         // 底部极细进度条 + 右下角低干扰悬浮页码（不占内容高度）
         let progress_bar = div()
@@ -786,6 +824,9 @@ impl MarkdownWorkspace {
                 .child(doc)
                 .children(ink),
         );
+        // 播放器要盖住页面、又不能盖住页码和进度条
+        let corner = [page_counter.into_any_element(), progress_bar.into_any_element()];
+        let (slide_corner, top_corner) = if player.is_some() { (None, Some(corner)) } else { (Some(corner), None) };
         let slide = div()
             .relative()
             .size_full()
@@ -796,9 +837,8 @@ impl MarkdownWorkspace {
             .opacity(page_opacity)
             .child(content)
             .children(caption_strip)
-            .child(page_counter)
-            .children(scroll_hint_pill)
-            .child(progress_bar);
+            .children(slide_corner.into_iter().flatten())
+            .children(scroll_hint_pill);
 
         // 最上面一层透明输入层：吞掉所有鼠标事件，卡片上的按钮、链接、勾选框在放映时都点不到
         let input_layer = div()
@@ -843,6 +883,10 @@ impl MarkdownWorkspace {
                 .bg(gpui_kit::black())
                 .child(slide)
                 .child(input_layer)
+                // 播放器的按钮要点得到，所以在输入层上面；空白处不接鼠标，还是落到输入层
+                .children(player)
+                .children(player_ink)
+                .children(top_corner.into_iter().flatten())
                 .children(caption_notice)
                 .children(floating_toolbar)
                 .into_any_element(),

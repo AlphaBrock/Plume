@@ -48,6 +48,7 @@ mod labels;
 mod math;
 mod mermaid;
 mod playback;
+mod step_layers;
 mod worker;
 
 pub use labels::{DiagramLabel, LabelAnchor};
@@ -61,7 +62,8 @@ pub use mermaid::{
 pub use mermaid::render_mermaid_sync;
 #[cfg(test)]
 mod layout_tests;
-pub use playback::Playback;
+pub use playback::{Playback, Selection, data_at, plays_in_slides, set_plays_in_slides};
+pub use step_layers::{Area, HotColors, StepLayers, Tint};
 pub use worker::drain_svg_raster_queue;
 
 /// 清空 Mermaid 与公式光栅内存缓存并登记释放 GPU 纹理（关闭所有文档回主页时调用）。

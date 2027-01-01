@@ -2,7 +2,7 @@
 //! 这里是各种卡片共用的骨架、标题栏按钮和源码框行数估算，每种卡片在各自的子模块里。
 
 pub(in crate::workspace) mod carousel;
-mod diagram;
+pub(in crate::workspace) mod diagram;
 mod toc;
 mod video;
 

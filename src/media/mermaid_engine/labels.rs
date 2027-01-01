@@ -53,6 +53,21 @@ fn in_resource(node: roxmltree::Node) -> bool {
 
 /// 拆出文字：返回去掉 `<text>` 的 SVG 与原生绘制用的文字行。任何一处文字不能原生画就返回 `None`（整张图用位图文字）。
 pub(super) fn split_labels(svg: &str) -> Option<(String, Vec<DiagramLabel>)> {
+    let split = split_text(svg)?;
+    let mut labels = Vec::new();
+    collect(split.tree.root(), &mut labels)?;
+    Some((split.stripped, labels))
+}
+
+/// [`split_labels`] 的前半步：只打编号、解析，不取文字
+pub(super) struct SplitText {
+    /// 带着文字的整张图，每个 `<text>` 都有编号
+    pub(super) tree: usvg::Tree,
+    /// 去掉文字的 SVG
+    pub(super) stripped: String,
+}
+
+pub(super) fn split_text(svg: &str) -> Option<SplitText> {
     let doc = roxmltree::Document::parse(svg).ok()?;
     let texts: Vec<Range<usize>> = doc
         .descendants()
@@ -77,14 +92,7 @@ pub(super) fn split_labels(svg: &str) -> Option<(String, Vec<DiagramLabel>)> {
         return None;
     }
 
-    let options = usvg::Options {
-        fontdb: system_fontdb().clone(),
-        font_family: platform::UI_FONT.to_string(),
-        ..Default::default()
-    };
-    let tree = usvg::Tree::from_str(&tagged, &options).ok()?;
-    let mut labels = Vec::new();
-    collect(tree.root(), &mut labels)?;
+    let tree = usvg::Tree::from_str(&tagged, &text_options()).ok()?;
 
     let mut stripped = String::with_capacity(svg.len());
     let mut last = 0;
@@ -93,10 +101,19 @@ pub(super) fn split_labels(svg: &str) -> Option<(String, Vec<DiagramLabel>)> {
         last = range.end;
     }
     stripped.push_str(&svg[last..]);
-    Some((stripped, labels))
+    Some(SplitText { tree, stripped })
 }
 
-fn collect(group: &usvg::Group, out: &mut Vec<DiagramLabel>) -> Option<()> {
+pub(super) fn text_options() -> usvg::Options<'static> {
+    usvg::Options {
+        fontdb: system_fontdb().clone(),
+        font_family: platform::UI_FONT.to_string(),
+        ..Default::default()
+    }
+}
+
+/// 一组里的文字行；有不能原生画的返回 `None`
+pub(super) fn collect(group: &usvg::Group, out: &mut Vec<DiagramLabel>) -> Option<()> {
     for node in group.children() {
         match node {
             Node::Group(g) => {
@@ -118,6 +135,11 @@ fn collect(group: &usvg::Group, out: &mut Vec<DiagramLabel>) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// 单独一处文字；不能原生画的跳过（调用前已经整张检查过）
+pub(super) fn push_text(text: &usvg::Text, out: &mut Vec<DiagramLabel>) {
+    let _ = text_labels(text, out);
 }
 
 fn has_text(group: &usvg::Group) -> bool {

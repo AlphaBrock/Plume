@@ -18,7 +18,7 @@ use crate::workspace::MarkdownWorkspace;
 use crate::workspace::ops::asr_ops::combine_partial_text;
 use crate::workspace::substates::asr::{AsrDownloadTarget, DictationPhase, DictationTarget};
 
-use super::toolbar::{BAR_COLLAPSED_W, BAR_EXPANDED_W, corner_edges};
+use super::toolbar::{BAR_COLLAPSED_W, bar_expanded_w, corner_edges};
 use super::ViewportLayout;
 
 /// 同时看得见的行数
@@ -47,8 +47,8 @@ impl StripLayout {
         let font = (FONT * layout.scale).clamp(15.0, 48.0).round();
         let (edge_x, _) = corner_edges(layout.scale);
         let clear = |bar: f32| edge_x + bar + 20.0;
-        let side = if layout.canvas_w - clear(BAR_EXPANDED_W) * 2.0 >= MIN_TEXT_W {
-            clear(BAR_EXPANDED_W)
+        let side = if layout.canvas_w - clear(bar_expanded_w(true)) * 2.0 >= MIN_TEXT_W {
+            clear(bar_expanded_w(true))
         } else {
             clear(BAR_COLLAPSED_W)
         };

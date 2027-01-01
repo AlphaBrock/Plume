@@ -100,7 +100,7 @@ impl Pick {
 }
 
 /// 一种情况：经过的分支，以及依次走哪些步骤
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Case {
     picks: Vec<Pick>,
     route: Vec<usize>,
@@ -228,6 +228,163 @@ impl Playback {
     }
 }
 
+/// 一个可以点的选择：情况不多时是一种情况，太多时是一个分支框（点一下换下一种走法）
+#[derive(Debug, PartialEq)]
+pub struct CaseButton {
+    pub label: String,
+    /// 正在放的情况
+    pub on: bool,
+    /// 分支框的全部走法，悬停时提示；一种情况没有
+    pub options: Option<String>,
+}
+
+/// 应用内播放时选了哪种情况，以及依次走哪些步骤。网页里同样的规则在 `export/playback.js`
+pub struct Selection {
+    /// 情况不多时全部列出来
+    cases: Option<Vec<Case>>,
+    picked: usize,
+    /// 情况太多时，每个分支框选了第几种走法
+    choice: Vec<usize>,
+    route: Vec<usize>,
+}
+
+impl Selection {
+    pub fn new(playback: &Playback) -> Self {
+        let mut this =
+            Self { cases: playback.cases(), picked: 0, choice: vec![0; playback.forks.len()], route: Vec::new() };
+        this.route = this.walk(playback).1;
+        this
+    }
+
+    /// 依次走的步骤，至少有一步
+    pub fn route(&self) -> &[usize] {
+        &self.route
+    }
+
+    /// 走得到的分支框，以及走哪些步骤
+    fn walk(&self, playback: &Playback) -> (Vec<usize>, Vec<usize>) {
+        if let Some(case) = self.cases.as_ref().and_then(|c| c.get(self.picked)) {
+            return (Vec::new(), case.route.clone());
+        }
+        let (mut stop, mut open) = (playback.steps.len(), Vec::new());
+        let mut chosen: Vec<Option<usize>> = Vec::with_capacity(playback.forks.len());
+        for (i, fork) in playback.forks.iter().enumerate() {
+            if fork.start >= stop || !passes(&fork.within, &chosen) {
+                chosen.push(None);
+                continue;
+            }
+            let branch = fork.options[self.choice[i]].branch();
+            open.push(i);
+            chosen.push(branch);
+            if let (Some(s), Some(_)) = (fork.stop, branch) {
+                stop = s;
+            }
+        }
+        (open, (0..stop).filter(|&s| passes(&playback.steps[s].within, &chosen)).collect())
+    }
+
+    /// 只有一种情况时是空的
+    pub fn buttons(&self, playback: &Playback, locale: Locale) -> Vec<CaseButton> {
+        match &self.cases {
+            Some(cases) if cases.len() < 2 => Vec::new(),
+            Some(cases) => cases
+                .iter()
+                .enumerate()
+                .map(|(i, c)| CaseButton { label: case_name(&c.picks, locale), on: i == self.picked, options: None })
+                .collect(),
+            None => self
+                .walk(playback)
+                .0
+                .into_iter()
+                .map(|i| {
+                    let names: Vec<String> = playback.forks[i].options.iter().map(|o| o.name(locale)).collect();
+                    CaseButton { label: names[self.choice[i]].clone(), on: false, options: Some(names.join(" / ")) }
+                })
+                .collect(),
+        }
+    }
+
+    /// 点第 `n` 个按钮。返回换了以后停在第几步：和刚才不一样的第一步，还没走到那里时不动；没有这个按钮返回 `None`
+    pub fn press(&mut self, playback: &Playback, n: usize, at: usize) -> Option<usize> {
+        match &self.cases {
+            Some(cases) if cases.len() > 1 && n < cases.len() => self.picked = n,
+            Some(_) => return None,
+            None => {
+                let fork = *self.walk(playback).0.get(n)?;
+                self.choice[fork] = (self.choice[fork] + 1) % playback.forks[fork].options.len();
+            }
+        }
+        let route = self.walk(playback).1;
+        let before = std::mem::replace(&mut self.route, route);
+        let same = self.route.iter().zip(&before).take_while(|(a, b)| a == b).count();
+        Some(at.min(same).min(self.route.len() - 1))
+    }
+}
+
+/// 一项数据现在的值
+#[derive(Debug, PartialEq)]
+pub struct DataValue {
+    pub name: String,
+    pub value: String,
+    /// 正是这一步改的
+    pub changed: bool,
+}
+
+/// 走到 `route` 的第 `at` 步时各项数据的值：还没变过的显示旧值
+pub fn data_at(playback: &Playback, route: &[usize], at: usize) -> Vec<DataValue> {
+    let mut out: Vec<DataValue> = Vec::new();
+    for (i, &s) in route.iter().enumerate() {
+        let Some(c) = &playback.steps[s].change else { continue };
+        let slot = match out.iter().position(|v| v.name == c.name) {
+            Some(slot) => slot,
+            None => {
+                out.push(DataValue { name: c.name.clone(), value: c.old.clone(), changed: false });
+                out.len() - 1
+            }
+        };
+        if i <= at {
+            out[slot].value = c.new.clone();
+            out[slot].changed = i == at;
+        }
+    }
+    out
+}
+
+/// 源码里独占一行的 `%% play`：放映到这张图时逐步播放
+fn is_play_mark(line: &str) -> bool {
+    line.trim().strip_prefix("%%").is_some_and(|rest| rest.trim().eq_ignore_ascii_case("play"))
+}
+
+pub fn plays_in_slides(source: &str) -> bool {
+    source.lines().any(is_play_mark)
+}
+
+/// 加上或去掉 `%% play`，其余内容不动。加在图表类型那一行下面，缩进跟着下一行
+pub fn set_plays_in_slides(source: &str, on: bool) -> String {
+    if !on {
+        return source.split_inclusive('\n').filter(|line| !is_play_mark(line)).collect();
+    }
+    if plays_in_slides(source) {
+        return source.to_string();
+    }
+    let mut out = String::with_capacity(source.len() + 12);
+    let mut lines = source.split_inclusive('\n').peekable();
+    let mut added = false;
+    while let Some(line) = lines.next() {
+        out.push_str(line);
+        if !added && line.trim_start().starts_with("sequenceDiagram") {
+            added = true;
+            let next = lines.peek().copied().unwrap_or_default();
+            if !line.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&next[..next.len() - next.trim_start_matches([' ', '\t']).len()]);
+            out.push_str("%% play\n");
+        }
+    }
+    out
+}
+
 /// 外层分支是不是都选中了
 fn passes(within: &[(usize, usize)], chosen: &[Option<usize>]) -> bool {
     within.iter().all(|&(fork, branch)| chosen.get(fork).copied().flatten() == Some(branch))
@@ -243,7 +400,7 @@ fn case_name(picks: &[Pick], locale: Locale) -> String {
 }
 
 impl Hint {
-    fn text(&self, locale: Locale) -> String {
+    pub fn text(&self, locale: Locale) -> String {
         match self {
             Self::Loop(label) if label.is_empty() => locale.text("playback_loop").to_string(),
             Self::Loop(label) => locale.format("playback_loop_named", "name", label),
@@ -387,6 +544,71 @@ fn name_data_by_owner(steps: &mut [Step], actors: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_cases_stays_until_the_routes_differ() {
+        let src = "sequenceDiagram\nA->>B: 1\nA->>B: 2\nalt x\nA->>B: 3\nelse y\nA->>B: 4\nA->>B: 5\nend";
+        let p = Playback::from_source(src).unwrap();
+        let mut s = Selection::new(&p);
+        assert_eq!(s.route(), [0, 1, 2]);
+        // 走到分叉之后：停在不一样的第一步；还没走到：不动
+        assert_eq!(s.press(&p, 1, 2), Some(2));
+        assert_eq!(s.route(), [0, 1, 3, 4]);
+        assert_eq!(s.press(&p, 0, 3), Some(2));
+        assert_eq!(s.press(&p, 1, 0), Some(0));
+        assert_eq!(s.press(&p, 2, 0), None);
+        let on: Vec<(String, bool)> = s.buttons(&p, Locale::Chinese).into_iter().map(|b| (b.label, b.on)).collect();
+        assert_eq!(on, [("x".to_string(), false), ("y".to_string(), true)]);
+
+        let plain = Playback::from_source("sequenceDiagram\nA->>B: 1\nA->>B: 2").unwrap();
+        let mut s = Selection::new(&plain);
+        assert!(s.buttons(&plain, Locale::Chinese).is_empty() && s.press(&plain, 0, 1).is_none());
+    }
+
+    #[test]
+    fn too_many_cases_are_switched_fork_by_fork() {
+        let fork = |n: usize| format!("alt 甲{n}\nA->>B: a{n}\nelse 乙{n}\nA->>B: b{n}\nbreak 停{n}\nB--xA: 停\nend\nend\n");
+        let p = Playback::from_source(&format!("sequenceDiagram\n{}{}{}", fork(0), fork(1), fork(2))).unwrap();
+        let mut s = Selection::new(&p);
+        let labels = |s: &Selection| s.buttons(&p, Locale::Chinese).into_iter().map(|b| b.label).collect::<Vec<_>>();
+        assert_eq!(labels(&s), ["甲0", "甲1", "甲2"]);
+        assert_eq!(s.route(), [0, 3, 6]);
+        assert_eq!(s.press(&p, 0, 1), Some(0));
+        assert_eq!(labels(&s), ["乙0", "正常", "甲1", "甲2"]);
+        // break 触发后，后面的步骤和分支框都没了
+        s.press(&p, 1, 0);
+        assert_eq!((labels(&s), s.route()), (vec!["乙0".to_string(), "停0".to_string()], &[1, 2][..]));
+        assert_eq!(s.buttons(&p, Locale::Chinese)[0].options.as_deref(), Some("甲0 / 乙0"));
+        // 转一圈回到第一种
+        s.press(&p, 0, 0);
+        assert_eq!(s.route(), [0, 3, 6]);
+    }
+
+    #[test]
+    fn data_follows_the_current_step_both_ways() {
+        let src = "sequenceDiagram\nA->>B: 开始\nNote over B: 库存 5 → 4\nNote over A: 状态 新 → 旧\nNote over B: 库存 4 → 3";
+        let p = Playback::from_source(src).unwrap();
+        let at = |n| {
+            let list = data_at(&p, &[0, 1, 2, 3], n).into_iter();
+            list.map(|v| format!("{}{}{}", v.name, v.value, if v.changed { "*" } else { "" })).collect::<Vec<_>>()
+        };
+        assert_eq!(at(0), ["库存5", "状态新"]);
+        assert_eq!(at(1), ["库存4*", "状态新"]);
+        assert_eq!(at(3), ["库存3*", "状态旧"]);
+        assert_eq!(at(2), ["库存4", "状态旧*"]);
+    }
+
+    #[test]
+    fn the_slides_mark_is_one_comment_line() {
+        let src = "%%{init: {}}%%\nsequenceDiagram\n    A->>B: play\n    B->>A: 好";
+        let on = set_plays_in_slides(src, true);
+        assert_eq!(on, "%%{init: {}}%%\nsequenceDiagram\n    %% play\n    A->>B: play\n    B->>A: 好");
+        assert!(plays_in_slides(&on) && !plays_in_slides(src));
+        assert_eq!(set_plays_in_slides(&on, true), on);
+        assert_eq!(set_plays_in_slides(&on, false), src);
+        assert!(Playback::from_source(&on) == Playback::from_source(src));
+        assert!(plays_in_slides("sequenceDiagram\n%%PLAY\nA->>B: 1") && !plays_in_slides("sequenceDiagram\n%% play this"));
+    }
 
     fn play(body: &str) -> Playback {
         Playback::from_source(&format!("sequenceDiagram\n{body}")).expect("playable")

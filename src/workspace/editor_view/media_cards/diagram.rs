@@ -210,7 +210,17 @@ impl MarkdownWorkspace {
             }))
         });
 
-        // 时序图：单独导出成能逐步播放的网页
+        // 时序图：放映到这里时要不要逐步播放，记在源码的 `%% play` 里
+        let in_slides = playable && mermaid_engine::plays_in_slides(code);
+        let slides_btn = playable.then(|| {
+            let tip = if in_slides { locale.text("playback_in_slides_on") } else { locale.text("playback_in_slides") };
+            // 开着时用强调色，鼠标移上去也看得出来
+            let pal = if in_slides { Palette { text: pal.accent, text_muted: pal.accent, hover_bg: pal.active_bg, ..pal } } else { pal };
+            diagram_icon_btn(("mmd-slides", block_id), "icons/presentation.svg", true, tip, pal)
+                .when(in_slides, |btn| btn.bg(pal.active_bg))
+                .on_click(cx.listener(move |this, _, window, cx| this.toggle_plays_in_slides(block_id, window, cx)))
+        });
+        // 单独导出成能逐步播放的网页
         let playback_btn = playable.then(|| {
             let source = code.to_string();
             diagram_icon_btn(("mmd-playback", block_id), "icons/monitor-play.svg", true, locale.text("playback_export"), pal)
@@ -261,6 +271,7 @@ impl MarkdownWorkspace {
             .items_center()
             .gap(px(2.))
             .child(zoom_btn)
+            .children(slides_btn)
             .children(playback_btn)
             .child(template_btn)
             .child(copy_img_btn)
@@ -435,6 +446,26 @@ impl MarkdownWorkspace {
         });
     }
 
+    /// 开关「放映时逐步播放」：只在源码里加上或去掉 `%% play` 一行，可以撤销
+    fn toggle_plays_in_slides(&mut self, block_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(old) = self.doc.blocks.iter().find(|b| b.id() == block_id).and_then(|b| match b {
+            RichBlock::CodeBlock { code, .. } => Some(code.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let new = mermaid_engine::set_plays_in_slides(&old, !mermaid_engine::plays_in_slides(&old));
+        self.doc.push_undo();
+        if let Some(RichBlock::CodeBlock { code, .. }) = self.doc.blocks.iter_mut().find(|b| b.id() == block_id) {
+            code.clone_from(&new);
+            self.doc.dirty = true;
+        }
+        if self.editing_mermaid_id == Some(block_id) {
+            self.with_sync_suppressed(|this| this.mermaid_input.update(cx, |s, cx| s.set_value(new, window, cx)));
+        }
+        cx.notify();
+    }
+
     /// 打开或收起 Mermaid、轮播图卡片的源码编辑区
     pub(in crate::workspace) fn toggle_mermaid_edit(&mut self, block_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let found = self.doc.blocks.iter().enumerate().find_map(|(i, b)| match b {
@@ -583,30 +614,49 @@ fn paint_diagram_labels(
     let image_rect = Bounds::new(point(px(ox), px(oy)), gpui_kit::size(px(w * k), px(h * k)));
     window.with_content_mask(Some(ContentMask { bounds: image_rect }), |window| {
         for label in labels {
-            let mut font = gpui_kit::font(label.family.clone());
-            font.weight = FontWeight(f32::from(label.weight));
-            if label.italic {
-                font.style = FontStyle::Italic;
-            }
-            let run = TextRun {
-                len: label.text.len(),
-                font,
-                color: rgba(label.rgba).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
             let size = if transitional { ((label.size * k) * 2.0).round().max(1.0) / 2.0 } else { label.size };
-            let shaped = window.text_system().shape_line(label.text.clone(), px(size), &[run], None);
-            let line_w = f32::from(shaped.width);
-            let shift = match label.anchor {
-                LabelAnchor::Start => 0.0,
-                LabelAnchor::Middle => line_w / 2.0,
-                LabelAnchor::End => line_w,
-            };
-            let top = px(oy + label.baseline * k) - shaped.ascent;
-            let line_h = shaped.ascent + shaped.descent;
-            let _ = shaped.paint(point(px(ox + label.x * k - shift), top), line_h, TextAlign::Left, None, window, cx);
+            paint_label(label, (ox, oy), k, LabelStyle { size, opacity: 1.0, bold: false }, window, cx);
         }
     });
+}
+
+pub(in crate::workspace) struct LabelStyle {
+    /// 显示的字号
+    pub(in crate::workspace) size: f32,
+    pub(in crate::workspace) opacity: f32,
+    pub(in crate::workspace) bold: bool,
+}
+
+/// 画图里的一行文字：`origin` 是图的左上角，`k` 是图的显示倍率
+pub(in crate::workspace) fn paint_label(
+    label: &DiagramLabel,
+    origin: (f32, f32),
+    k: f32,
+    style: LabelStyle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut font = gpui_kit::font(label.family.clone());
+    font.weight = if style.bold { FontWeight::BOLD } else { FontWeight(f32::from(label.weight)) };
+    if label.italic {
+        font.style = FontStyle::Italic;
+    }
+    let run = TextRun {
+        len: label.text.len(),
+        font,
+        color: Hsla::from(rgba(label.rgba)).opacity(style.opacity),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window.text_system().shape_line(label.text.clone(), px(style.size), &[run], None);
+    let line_w = f32::from(shaped.width);
+    let shift = match label.anchor {
+        LabelAnchor::Start => 0.0,
+        LabelAnchor::Middle => line_w / 2.0,
+        LabelAnchor::End => line_w,
+    };
+    let top = px(origin.1 + label.baseline * k) - shaped.ascent;
+    let line_h = shaped.ascent + shaped.descent;
+    let _ = shaped.paint(point(px(origin.0 + label.x * k - shift), top), line_h, TextAlign::Left, None, window, cx);
 }
