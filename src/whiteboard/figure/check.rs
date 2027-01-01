@@ -2,8 +2,8 @@
 
 use crate::whiteboard::core::layout;
 use crate::whiteboard::core::model::{Element, Kind, Rect, Vec2, vec2};
-use crate::whiteboard::core::route;
-use crate::whiteboard::render;
+use crate::whiteboard::core::{route, tex};
+use crate::whiteboard::render::{self, formula};
 
 /// 期刊单栏、双栏的宽度（Nature；IEEE 的 88.9、182 mm 也差不多），和图最高能排多高
 pub const SINGLE_COLUMN: f32 = 89.;
@@ -31,9 +31,10 @@ pub struct Print {
     pub smallest_text_pt: Option<f32>,
 }
 
-/// 元素在提示里怎么称呼：有字的用字，没字的用 id
+/// 元素在提示里怎么称呼：有字的用字，公式用源码，没字的用 id
 pub(super) fn name(element: &Element) -> String {
-    let text = element.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = formula::source(element).unwrap_or(&element.text);
+    let text = words.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         return format!("`{}`", element.id);
     }
@@ -132,8 +133,12 @@ pub fn issues(elements: &[&Element]) -> Vec<String> {
             }
         }
     }
-    if let Some(element) = elements.iter().find(|element| element.text.contains("$$") || element.text.contains("\\frac") || element.text.contains("\\mathcal")) {
-        out.push(format!("{} contains LaTeX, which is shown as plain text; write the formula with Unicode characters instead (e.g. λ‖x‖²).", name(element)));
+    let raw = |element: &&&Element| tex::has_math(&element.text) || ["\\frac", "\\mathcal", "\\sqrt", "\\sum"].iter().any(|name| element.text.contains(name));
+    if let Some(element) = elements.iter().find(raw) {
+        out.push(format!(
+            "{} shows LaTeX source as plain text. Formulas are typeset only in node labels written as `$…$` and must be valid LaTeX; elsewhere use Unicode characters (e.g. λ‖x‖²).",
+            name(element)
+        ));
     }
     if out.len() > MAX_ISSUES {
         let more = out.len() - MAX_ISSUES;
@@ -162,8 +167,8 @@ pub fn print(elements: &[&Element], column_mm: f32) -> Option<Print> {
     let area = render::extent(elements.iter().copied())?;
     let smallest = elements
         .iter()
-        .filter(|element| !element.text.trim().is_empty() && element.kind != Kind::Comment)
-        .map(|element| element.style.font_size)
+        .filter(|element| element.kind != Kind::Comment)
+        .filter_map(|element| formula::font_size(element).or((!element.text.trim().is_empty()).then_some(element.style.font_size)))
         .reduce(f32::min);
     let mut scale = (column_mm / area.w.max(1.)).min(PAGE_HEIGHT / area.h.max(1.));
     if let Some(size) = smallest {

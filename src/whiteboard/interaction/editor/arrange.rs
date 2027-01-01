@@ -1,6 +1,6 @@
 //! 选中几个元素时的排列（对齐、等距分布），以及锁定、换形状、复制粘贴样式。
 
-use crate::whiteboard::core::model::{Element, Head, Kind, Rect, Style, Vec2, vec2};
+use crate::whiteboard::core::model::{Element, Form, Head, Kind, Rect, Style, Vec2, vec2};
 
 use super::{Editor, id_set};
 
@@ -135,16 +135,17 @@ impl Editor {
     // ---- 换形状 ----
 
     /// 把选中的形状换成另一种，大小、文字和连线都留着。
-    pub fn set_shape(&mut self, kind: Kind) {
+    pub fn set_shape(&mut self, (kind, form): (Kind, Option<Form>)) {
         self.change(|editor| {
             let changed: Vec<String> = editor
                 .selected_elements()
-                .filter(|element| element.kind.is_shape() && !element.locked && element.kind != kind)
+                .filter(|element| element.kind.is_shape() && !element.locked && (element.kind, element.form()) != (kind, form))
                 .map(|element| element.id.clone())
                 .collect();
             for id in &changed {
                 if let Some(element) = editor.element_mut(id) {
                     element.kind = kind;
+                    element.set_form(form);
                 }
                 editor.remeasure(id);
             }

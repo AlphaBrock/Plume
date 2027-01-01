@@ -2,6 +2,7 @@
 
 pub mod canvas;
 pub mod cursor;
+pub mod formula;
 pub mod picture;
 pub mod rough;
 

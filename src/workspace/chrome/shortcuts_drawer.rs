@@ -738,6 +738,11 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                     "whiteboard import mermaid diagram flowchart daoru liuchengtu",
                 ),
                 ShortcutRow::key(
+                    locale.text("wb_formula"),
+                    &[&["Ctrl", "Shift", "M"]],
+                    "whiteboard formula latex math equation gongshi shuxue",
+                ),
+                ShortcutRow::key(
                     locale.text("wb_voice"),
                     &[&["Alt", "Shift", "V"]],
                     "whiteboard voice typing dictation speech yuyin shuru tingxie",

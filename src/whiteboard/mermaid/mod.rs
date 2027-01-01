@@ -22,7 +22,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use crate::whiteboard::core::layout::Measure;
-use crate::whiteboard::core::model::{Element, Head, Kind, Picture, Style, vec2};
+use crate::whiteboard::core::model::{Element, Form, Head, Kind, Picture, Style, vec2};
 use crate::whiteboard::render::picture::SVG_MIME;
 
 use draw::elements;
@@ -50,6 +50,8 @@ enum Shape {
     Round,
     Diamond,
     Circle,
+    /// 基本形状之外的：数据库圆柱、六边形、平行四边形、双边框
+    Special(Form),
     /// 状态图的分叉、汇合
     ForkJoin,
     /// 状态图的起点、终点、选择
@@ -62,7 +64,7 @@ enum Shape {
 struct Node {
     id: String,
     shape: Shape,
-    /// 写的字，换行已经换成 \n
+    /// 写的字，换行已经换成 \n；公式还是 `$…$` 的样子
     label: String,
     /// 分了栏的框：标题几行、下面每栏几行（类图的类）
     sections: Option<(Vec<String>, Vec<Vec<String>>)>,

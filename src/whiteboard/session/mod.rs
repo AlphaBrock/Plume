@@ -9,6 +9,7 @@ mod base;
 mod comments;
 mod export_ui;
 mod find_ui;
+mod formula_ui;
 mod frame;
 mod input;
 mod mermaid_ui;
@@ -201,6 +202,10 @@ pub struct WhiteboardSession {
     /// 打开着的导入 Mermaid 对话框和它的输入框
     mermaid: Option<mermaid_ui::MermaidDialog>,
     mermaid_input: Entity<TextareaState>,
+    /// 打开着的公式对话框、它的输入框，和窗口的缩放倍率（预览按它画）
+    formula: Option<formula_ui::FormulaDialog>,
+    formula_input: Entity<TextareaState>,
+    formula_scale: f32,
     default_dir: PathBuf,
     /// 从画布上按下、还没松开的鼠标键
     pressed: Option<MouseButton>,
@@ -229,6 +234,9 @@ impl Drop for WhiteboardSession {
             dialog.release();
         }
         if let Some(mut dialog) = self.mermaid.take() {
+            dialog.release();
+        }
+        if let Some(mut dialog) = self.formula.take() {
             dialog.release();
         }
     }
@@ -277,12 +285,14 @@ impl WhiteboardSession {
                 .default_value(editor.shown_style().opacity as f32)
         });
         let mermaid_input = cx.new(|cx| TextareaState::new(window, cx));
+        let formula_input = cx.new(|cx| TextareaState::new(window, cx));
         let opacity_input = cx.new(|cx| InputState::new(window, cx).placeholder("–"));
         let hex_input = cx.new(|cx| InputState::new(window, cx));
         let mut subs = vec![
             cx.subscribe(&find_input, Self::find_typed),
             cx.subscribe(&comment_input, Self::comment_typed),
             cx.subscribe(&mermaid_input, Self::mermaid_typed),
+            cx.subscribe(&formula_input, Self::formula_typed),
             cx.subscribe(&opacity_slider, Self::opacity_dragged),
             cx.subscribe(&opacity_input, Self::opacity_typed),
             cx.subscribe(&hex_input, Self::hex_typed),
@@ -357,6 +367,9 @@ impl WhiteboardSession {
             export: None,
             mermaid: None,
             mermaid_input,
+            formula: None,
+            formula_input,
+            formula_scale: window.scale_factor(),
             default_dir,
             pressed: None,
             importing: Vec::new(),
@@ -789,11 +802,13 @@ impl Render for WhiteboardSession {
         self.sync_inputs(window, cx);
         self.sync_comments(window, cx);
         self.sync_mermaid(window, cx);
+        self.sync_formula(window, cx);
         let comment_layer = self.render_comment_layer(pal, locale, window, cx);
         let props = self.render_style_panel(pal, locale, dark, window, cx);
         let popover = self.render_style_popover(pal, locale, dark, window, cx);
         let export = self.render_export_dialog(pal, locale, window, cx);
         let mermaid = self.render_mermaid_dialog(pal, locale, window, cx);
+        let formula = self.render_formula_dialog(pal, locale, window, cx);
 
         div()
             .id("whiteboard-session-overlay")
@@ -827,6 +842,7 @@ impl Render for WhiteboardSession {
             .child(self.render_view_bar(locale, cx))
             .children(export)
             .children(mermaid)
+            .children(formula)
             .children(notice_banner)
     }
 }

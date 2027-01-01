@@ -240,6 +240,10 @@ fn fingerprint(elements: &[Element]) -> String {
                 (&e.frame, &e.groups, e.locked, e.flip, e.picture.as_ref().map(|picture| &picture.id)),
             )
         );
+        // 只有特别的形状才写，以前画的图指纹不变
+        if let Some(form) = e.form() {
+            let _ = writeln!(text, "{}", form.name());
+        }
     }
     let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
     format!("{hash:016x}")

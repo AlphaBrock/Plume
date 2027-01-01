@@ -57,7 +57,7 @@ impl WhiteboardSession {
             }))
     }
 
-    /// 左上的文件栏：完成并保存、导入、导入 Mermaid、论文样式、导出、查找、清空。
+    /// 左上的文件栏：完成并保存、导入、导入 Mermaid、公式、论文样式、导出、查找、清空。
     pub(super) fn render_file_bar(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
         let t = |key| locale.text(key);
         // 已经是论文样式时再点一下换回手绘
@@ -93,6 +93,16 @@ impl WhiteboardSession {
                     |this, window, cx| this.open_mermaid(window, cx),
                 )
                 .selected(self.mermaid_open()),
+            )
+            .child(
+                Self::icon_button(
+                    "wb-formula",
+                    "icons/sigma.svg",
+                    format!("{} (Ctrl+Shift+M)", t("wb_formula")),
+                    cx,
+                    |this, window, cx| this.open_formula(None, window, cx),
+                )
+                .selected(self.formula_open()),
             )
             .child(
                 Self::icon_button(

@@ -6,7 +6,7 @@ use std::f32::consts::{PI, TAU};
 use tiny_skia::{Path, PathBuilder};
 
 use crate::whiteboard::core::model::{
-    Color, Corner, Element, FillStyle, Head, Kind, STICKY_COLOR, StrokeStyle, Vec2, curve_segment, rounded_corners, vec2,
+    Color, Corner, Element, FillStyle, Form, Head, Kind, STICKY_COLOR, StrokeStyle, Vec2, curve_segment, rounded_corners, vec2,
 };
 use crate::whiteboard::render::CANVAS_BACKGROUND;
 
@@ -215,6 +215,19 @@ impl Pen {
         }
         for (index, vertex) in vertices.iter().enumerate() {
             self.line(builder, *vertex, vertices[(index + 1) % vertices.len()]);
+        }
+    }
+
+    /// 一段扁扁的半圆弧：从 `from` 到 `to`（两头一样高），鼓出去 `rise`（负的往上鼓）。
+    fn bow(&mut self, builder: &mut PathBuilder, from: Vec2, to: Vec2, rise: f32) {
+        let amount = self.jitter((to - from).length().min(VERTEX_JITTER_LENGTH));
+        for _ in 0..self.passes {
+            let offset = self.rng.offset(amount);
+            // 两个控制点抬高 4/3，中间正好到 rise
+            let lift = vec2(0., rise * 4. / 3.) + offset;
+            let (first, second) = (from + lift, to + lift);
+            builder.move_to(from.x, from.y);
+            builder.cubic_to(first.x, first.y, second.x, second.y, to.x, to.y);
         }
     }
 
@@ -538,6 +551,81 @@ fn draw_path(points: &[Vec2]) -> Option<Path> {
     builder.finish()
 }
 
+/// 有膜的区室里外两层边线隔多远，小形状按短边的比例
+const WALL: (f32, f32) = (6., 0.15);
+/// 磷脂双分子层：头的半径占高度的比例和上限，相邻两个头的间隔，一段膜最多画多少个头
+const LIPID_HEAD: (f32, f32) = (0.17, 8.);
+const LIPID_GAP: f32 = 1.5;
+const LIPID_LIMIT: f32 = 400.;
+/// 两条尾离头的中心线多远（占头半径的比例），上下两层的尾之间留多大的缝
+const LIPID_TAIL: f32 = 0.4;
+const LIPID_SPLIT: f32 = 2.;
+
+/// 圆柱：两条边、底下一道弧、顶上一圈。
+fn cylinder(builder: &mut PathBuilder, element: &Element, pen: &mut Pen) {
+    let (w, h, cap) = (element.width, element.height, element.form_inset());
+    pen.line(builder, vec2(0., cap), vec2(0., h - cap));
+    pen.line(builder, vec2(w, cap), vec2(w, h - cap));
+    pen.bow(builder, vec2(0., h - cap), vec2(w, h - cap), cap);
+    pen.bow(builder, vec2(0., cap), vec2(w, cap), cap);
+    pen.bow(builder, vec2(0., cap), vec2(w, cap), -cap);
+}
+
+/// 有膜的区室里面那层边线：形状往里收一圈。
+fn inner_wall(element: &Element, pen: &mut Pen) -> Option<Path> {
+    let gap = WALL.0.min(element.width.min(element.height) * WALL.1);
+    let mut inner = element.clone();
+    (inner.width, inner.height) = (element.width - gap * 2., element.height - gap * 2.);
+    let mut builder = PathBuilder::new();
+    if inner.kind == Kind::Ellipse {
+        ellipse_outline(&mut builder, &inner, pen);
+    } else {
+        // 外面的圆角减掉间距，两层边线平行
+        let radius = (element.corner_radius() - gap).max(0.);
+        pen.polygon(&mut builder, &inner.vertices(), radius, false);
+    }
+    builder.finish()?.transform(tiny_skia::Transform::from_translate(gap, gap))
+}
+
+/// 一段磷脂双分子层：上下两排头，每个头带两条尾，尾朝中间。头用背景色，没有背景色时是画布的底色。
+fn membrane_ops(element: &Element, pen: &mut Pen, ops: &mut Vec<Op>) {
+    let (w, h, style) = (element.width, element.height, &element.style);
+    let radius = (h * LIPID_HEAD.0).clamp(0.5, LIPID_HEAD.1);
+    let pitch = (radius * 2. + LIPID_GAP).max(w / LIPID_LIMIT);
+    let count = (w / pitch).floor().max(1.);
+    let step = w / count;
+    let (mut heads, mut tails) = (PathBuilder::new(), PathBuilder::new());
+    for index in 0..count as usize {
+        let x = (index as f32 + 0.5) * step;
+        for (middle, toward) in [(radius, 1.), (h - radius, -1.)] {
+            heads.push_circle(x, middle, radius);
+            let (start, end) = (middle + toward * radius, h / 2. - toward * LIPID_SPLIT / 2.);
+            for side in [-LIPID_TAIL, LIPID_TAIL] {
+                pen.stroke(&mut tails, vec2(x + side * radius, start), vec2(x + side * radius, end));
+            }
+        }
+    }
+    let (color, width) = (style.stroke, (style.stroke_width * 0.75).max(0.5));
+    if let Some(path) = tails.finish() {
+        ops.push(Op::Stroke { path, color, width, dash: None });
+    }
+    if let Some(path) = heads.finish() {
+        ops.push(Op::Fill { path: path.clone(), color: style.background.unwrap_or(CANVAS_BACKGROUND), alpha: 1. });
+        ops.push(Op::Stroke { path, color, width, dash: None });
+    }
+}
+
+fn ellipse_outline(builder: &mut PathBuilder, element: &Element, pen: &mut Pen) {
+    if element.style.roughness == 0 {
+        builder.push_oval(
+            tiny_skia::Rect::from_xywh(0., 0., element.width, element.height)
+                .unwrap_or_else(|| tiny_skia::Rect::from_xywh(0., 0., 1., 1.).expect("unit rectangle is valid")),
+        );
+    } else {
+        pen.ellipse(builder, element.width, element.height);
+    }
+}
+
 /// 便签是贴在墙上的一张纸：上边的胶条贴得紧，下边微微翘起，底边因此是一条弧线，
 /// 影子从翘起来的两个角下面露出来。不加手绘抖动。
 fn sticky_ops(element: &Element, ops: &mut Vec<Op>) {
@@ -608,6 +696,15 @@ pub fn ops(element: &Element) -> Vec<Op> {
             }
             return ops;
         }
+        Kind::Rectangle if element.form() == Some(Form::Membrane) => {
+            membrane_ops(element, &mut pen, &mut ops);
+            return ops;
+        }
+        Kind::Rectangle if element.form() == Some(Form::Cylinder) => {
+            fill_ops(element, &mut pen, &mut ops);
+            cylinder(&mut builder, element, &mut pen);
+            builder.finish()
+        }
         Kind::Rectangle | Kind::Diamond => {
             fill_ops(element, &mut pen, &mut ops);
             pen.polygon(&mut builder, &element.vertices(), element.corner_radius(), element.kind == Kind::Diamond);
@@ -615,13 +712,7 @@ pub fn ops(element: &Element) -> Vec<Op> {
         }
         Kind::Ellipse => {
             fill_ops(element, &mut pen, &mut ops);
-            if style.roughness == 0 {
-                builder.push_oval(tiny_skia::Rect::from_xywh(0., 0., element.width, element.height).unwrap_or_else(
-                    || tiny_skia::Rect::from_xywh(0., 0., 1., 1.).expect("unit rectangle is valid"),
-                ));
-            } else {
-                pen.ellipse(&mut builder, element.width, element.height);
-            }
+            ellipse_outline(&mut builder, element, &mut pen);
             builder.finish()
         }
         Kind::Line | Kind::Arrow => {
@@ -642,7 +733,8 @@ pub fn ops(element: &Element) -> Vec<Op> {
         StrokeStyle::Dashed => Some((DASH.0, DASH.1 + width)),
         StrokeStyle::Dotted => Some((DOT.0, DOT.1 + width)),
     };
-    if let Some(path) = outline {
+    let wall = if element.form() == Some(Form::Walled) { inner_wall(element, &mut pen) } else { None };
+    for path in outline.into_iter().chain(wall) {
         ops.push(Op::Stroke {
             path,
             color: style.stroke,

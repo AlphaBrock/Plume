@@ -49,7 +49,7 @@ mod worker;
 
 pub use labels::{DiagramLabel, LabelAnchor};
 
-pub use math::{math_cache_key, math_mathml_for_export, math_svg_for_export, render_math};
+pub use math::{math_cache_key, math_mathml_for_export, math_svg_for_board, math_svg_for_export, render_math};
 pub use mermaid::{
     diagram_width, mermaid_for_viewer, mermaid_source_key, mermaid_svg_for_export,
     render_mermaid, render_mermaid_for_copy,

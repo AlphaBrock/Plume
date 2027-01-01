@@ -54,6 +54,15 @@ impl WhiteboardSession {
             return;
         }
         self.settle_comments(cx);
+        // 双击公式是改源码
+        if event.click_count >= 2
+            && button == PointerButton::Left
+            && let Some(id) = self.editor.formula_at(position).map(|formula| formula.id.clone())
+        {
+            self.pressed = None;
+            self.open_formula(Some(id), window, cx);
+            return;
+        }
         if self.editor.tool == Tool::Laser && button == PointerButton::Left && !self.editor.space {
             self.laser_down = true;
             self.laser_point(position, true, cx);
@@ -240,6 +249,17 @@ impl WhiteboardSession {
             }
             return;
         }
+        // 公式对话框同样：Esc 关掉，Ctrl+Enter 插入或保存
+        if self.formula_open() {
+            if key == "escape" {
+                self.dismiss_formula(window, cx);
+                cx.stop_propagation();
+            } else if ctrl && key == "enter" {
+                self.accept_formula(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         // 导出对话框、色板、端点弹层先收起
         if key == "escape" && (self.export_open() || self.picker.is_some() || self.heads_picker.is_some()) {
             self.close_export();
@@ -335,6 +355,7 @@ impl WhiteboardSession {
             (true, "v") => self.paste_from_clipboard(cx),
             (true, "o") => self.import_excalidraw_file(window, cx),
             (true, "e") if shift => self.open_export(window, cx),
+            (true, "m") if shift => self.open_formula(None, window, cx),
             (true, "m") => self.open_mermaid(window, cx),
             (true, "g") if shift => editor.ungroup_selected(),
             (true, "g") => editor.group_selected(),
@@ -356,6 +377,12 @@ impl WhiteboardSession {
                 }
             }
             (false, "enter") if editor.placing_line() => editor.finish_line(),
+            (false, "enter") => {
+                let Some(id) = editor.selected_formula().map(|formula| formula.id.clone()) else {
+                    return;
+                };
+                self.open_formula(Some(id), window, cx);
+            }
             (false, "left") => editor.nudge(vec2(-step, 0.)),
             (false, "right") => editor.nudge(vec2(step, 0.)),
             (false, "up") => editor.nudge(vec2(0., -step)),

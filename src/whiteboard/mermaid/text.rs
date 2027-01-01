@@ -1,5 +1,7 @@
 //! Mermaid 的配置头和文字：换行、实体、泛型写法、标注。
 
+use crate::whiteboard::core::tex::{Piece, pieces, readable};
+
 // ---- 配置与文字 ----
 
 /// 配置里某一项的值：'key': 'value'、"key": value、key: value 都认。
@@ -72,15 +74,34 @@ fn line_breaks(text: &str) -> String {
 }
 
 /// 图里写的字变成画布上的字：`\n` 和 <br> 是换行，Markdown 字符串（"`**粗体**`"）去掉记号，
-/// Mermaid 的实体（#quot;、#35;）还原成字符。
+/// Mermaid 的实体（#quot;、#35;）还原成字符，简单的公式（`$H \times W$`）换成普通字符。
 pub(super) fn plain(text: &str) -> String {
+    readable(&with_math(text))
+}
+
+/// 同 [`plain`]，公式照原样留着，由画节点的地方排版。
+pub(super) fn with_math(text: &str) -> String {
     let text = text.trim();
-    let text = match text.strip_prefix('`').and_then(|inner| inner.strip_suffix('`')) {
-        Some(inner) => inner.replace("**", "").replace("__", ""),
-        None => text.to_string(),
+    let (text, markdown) = match text.strip_prefix('`').and_then(|inner| inner.strip_suffix('`')) {
+        Some(inner) => (inner, true),
+        None => (text, false),
     };
-    let text = entities(&text.replace("\\n", "\n"));
-    line_breaks(&text).lines().map(str::trim).collect::<Vec<_>>().join("\n")
+    let mut out = String::with_capacity(text.len());
+    for piece in pieces(text) {
+        match piece {
+            Piece::Words(words) => {
+                let words = if markdown { words.replace("**", "").replace("__", "") } else { words.to_string() };
+                out.push_str(&line_breaks(&entities(&words.replace("\\n", "\n"))));
+            }
+            // 公式里的 \nabla、\nu 不是换行
+            Piece::Math(math) => {
+                out.push('$');
+                out.push_str(&math.replace('\n', " "));
+                out.push('$');
+            }
+        }
+    }
+    out.lines().map(str::trim).collect::<Vec<_>>().join("\n")
 }
 
 /// Mermaid 的实体写法还原成字符：#quot; #amp; #lt; #gt; #35; #x2665; 这些。认不出的原样留着。

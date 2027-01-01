@@ -4,10 +4,11 @@ use std::collections::HashMap;
 
 use crate::whiteboard::core::layout::{self, Measure};
 use crate::whiteboard::core::model::{
-    ArrowKind, Bind, Color, Element, FRAME_LABEL_HEIGHT, FRAME_LABEL_SIZE, FillStyle, Font, Kind, Rect,
+    ArrowKind, Bind, Color, Element, FRAME_LABEL_HEIGHT, FRAME_LABEL_SIZE, FillStyle, Font, Form, Kind, Rect,
     StrokeStyle, Style, Vec2, vec2,
 };
-use crate::whiteboard::core::route;
+use crate::whiteboard::core::{route, tex};
+use crate::whiteboard::render::formula;
 
 use crate::whiteboard::mermaid::flow::End;
 
@@ -85,7 +86,7 @@ fn facing_sides(start: Rect, end: Rect) -> (Vec2, Vec2) {
 fn onto_outline(shape: &Element, tip: Vec2, before: Vec2) -> Vec2 {
     let toward = tip - before;
     let length = toward.length();
-    if !matches!(shape.kind, Kind::Diamond | Kind::Ellipse) || length <= 0. {
+    if !(matches!(shape.kind, Kind::Diamond | Kind::Ellipse) || shape.form().is_some()) || length <= 0. {
         return tip;
     }
     let (toward, origin) = (toward * (1. / length), vec2(shape.x, shape.y));
@@ -165,8 +166,33 @@ fn node_parts(
     };
     let mut element = next(kind, id);
     element.style.round = node.shape == Shape::Round;
-    element.text = node.label.clone();
+    if let Shape::Special(form) = node.shape {
+        element.set_form(Some(form));
+    }
     apply_style(&mut element, &node.style);
+    // 写了公式的节点：空的形状中间放一条排好的公式，编成一组。公式写错了就还是显示源码
+    if let Some(tex) = tex::whole(&node.label) {
+        let Element { id, seed, .. } = next(Kind::Image, format!("{}-formula", element.id));
+        let ink = Style { stroke: element.text_color.unwrap_or(element.style.stroke), ..style };
+        if let Ok(mut inner) = formula::element(id, seed, &tex, ink) {
+            let room = formula::room(kind, vec2(inner.width, inner.height));
+            (element.width, element.height) = (room.x, room.y.max(NODE_MIN_HEIGHT));
+            if node.shape == Shape::Special(Form::Cylinder) {
+                element.height += element.form_inset() * 2.;
+            }
+            if node.shape == Shape::Circle {
+                let side = element.width.max(element.height);
+                (element.width, element.height) = (side, side);
+            }
+            let lid = if node.shape == Shape::Special(Form::Cylinder) { element.form_inset() } else { 0. };
+            (inner.x, inner.y) = ((element.width - inner.width) / 2., (element.height - inner.height) / 2. + lid);
+            element.text_color = None;
+            element.groups = vec![format!("{}-group", element.id)];
+            inner.groups = element.groups.clone();
+            return vec![element, inner];
+        }
+    }
+    element.text = tex::readable(&node.label);
     let lines: Vec<&str> = element.text.lines().collect();
     let widest = lines.iter().map(|line| measure(line, style.font_size, style.font).0).fold(0., f32::max);
     let content = widest.min(NODE_TEXT_WIDTH);
@@ -182,6 +208,9 @@ fn node_parts(
         _ => {
             element.width = content + NODE_PADDING * 2.;
             element.height = layout::needed_height(&element, measure).max(NODE_MIN_HEIGHT);
+            if matches!(node.shape, Shape::Special(Form::Hexagon | Form::Slanted)) {
+                element.width += element.form_inset() * 2.;
+            }
         }
     }
     vec![element]

@@ -266,6 +266,21 @@ pub fn math_svg_for_export(tex: &str, display: bool) -> Option<String> {
     Some(format!("{head}{style}>{body}"))
 }
 
+/// 放进白板的公式：颜色写在 SVG 里，宽高是 `font_px` 字号下的像素值。返回 SVG 和宽高。
+/// 现排，任意线程可调；TeX 写错时返回出错说明。
+pub fn math_svg_for_board(tex: &str, font_px: f32, color: &str) -> Result<(String, f32, f32), String> {
+    let svg = render_math_svg(tex.trim(), true)?;
+    let broken = || "formula has no size".to_string();
+    let body = &svg.svg[svg.svg.find('>').ok_or_else(broken)? + 1..];
+    let view = root_attr(&svg.svg, "viewBox").ok_or_else(broken)?;
+    let (width, height) = (svg.width_em * MATH_SCALE * font_px, svg.height_em * MATH_SCALE * font_px);
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{view}\" width=\"{width:.3}\" height=\"{height:.3}\">{}",
+        body.replace("currentColor", color)
+    );
+    Ok((svg, width, height))
+}
+
 /// 导出 Word 用的 MathML（Presentation MathML，供编译成原生 OMML）。TeX 写错，或 mathra 没有对应 MathML
 /// 写法（`\boxed`、`\cancel` 等给出 `<semantics>` 源码注解）时返回 None，交给内置 LaTeX → MathML 回退。
 pub fn math_mathml_for_export(tex: &str, display: bool) -> Option<String> {

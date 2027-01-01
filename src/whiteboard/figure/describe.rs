@@ -3,6 +3,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::whiteboard::core::model::{Element, Kind, StrokeStyle, Vec2};
+use crate::whiteboard::render::formula;
 
 /// 每一类最多列多少个
 const MAX_ITEMS: usize = 300;
@@ -91,9 +92,19 @@ pub fn outline(elements: &[Element]) -> Map<String, Value> {
                 }
                 links.push(item);
             }
+            // 节点里的公式写在节点上，不另列一项
+            Kind::Image if formula::source(element).is_some() && formula::host(element, elements).is_some() => {}
             _ => {
                 let area = element.aabb();
-                let mut item = json!({ "id": element.id, "kind": kind_name(element.kind) });
+                let tex = formula::source(element);
+                let kind = if tex.is_some() { "formula" } else { kind_name(element.kind) };
+                let mut item = json!({ "id": element.id, "kind": kind });
+                if let Some(form) = element.form() {
+                    item["shape"] = json!(form.name());
+                }
+                if let Some(tex) = tex.or_else(|| formula::source(formula::inside(element, elements)?)) {
+                    item["tex"] = json!(tex);
+                }
                 if !element.text.is_empty() {
                     item["text"] = json!(element.text);
                 }

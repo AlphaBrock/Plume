@@ -1877,7 +1877,7 @@ fn changing_the_shape_keeps_its_lines_on_the_outline() {
     let line = draw(&mut editor, Kind::Line, (400., 300.), (420., 320.));
     editor.element_mut(&line).unwrap().end_bind = Some(Bind { id: id.clone(), ratio: vec2(0.95, 1.) });
     editor.selected = vec![id.clone()];
-    editor.set_shape(Kind::Diamond);
+    editor.set_shape((Kind::Diamond, None));
     let (shape, line) = (editor.element(&id).unwrap(), editor.element(&line).unwrap());
     assert_eq!(shape.kind, Kind::Diamond);
     let end = *line.absolute_points().last().unwrap();
@@ -1928,4 +1928,52 @@ fn right_aligned_text_grows_to_the_left() {
     editor.edit_text(&id);
     editor.insert_text("abcdef");
     assert_eq!(editor.elements[0].bounds().right(), right);
+}
+
+#[test]
+fn formulas_are_inserted_edited_and_recolored_one_undo_step_each() {
+    use crate::whiteboard::render::formula;
+    let mut editor = Editor::new(measure, 1);
+    let viewport = vec2(800., 600.);
+    assert!(editor.insert_formula("\\frac{1}{", viewport).is_err());
+    assert!(editor.elements.is_empty() && !editor.can_undo());
+    editor.insert_formula("$x^2$", viewport).unwrap();
+    let id = editor.selected[0].clone();
+    assert_eq!(editor.selected_formula().and_then(formula::source), Some("x^2"));
+    let before = editor.elements.clone();
+    // 双击的位置对应到这条公式
+    let center = editor.camera.to_screen(editor.elements[0].center());
+    assert_eq!(editor.formula_at(center).map(|formula| formula.id.clone()), Some(id.clone()));
+    editor.set_formula(&id, "\\frac{a}{b}").unwrap();
+    assert_eq!(formula::source(&editor.elements[0]), Some("\\frac{a}{b}"));
+    let picture = editor.elements[0].picture.clone();
+    editor.set_style(|style| style.stroke = Color(0xe0, 0x31, 0x31));
+    assert_ne!(editor.elements[0].picture, picture);
+    editor.set_style(|style| style.font_size = 36.);
+    assert!((formula::font_size(&editor.elements[0]).unwrap() - 36.).abs() < 0.01);
+    assert_eq!(editor.shown_style().font_size, formula::font_size(&editor.elements[0]).unwrap());
+    for _ in 0..3 {
+        editor.undo();
+    }
+    assert_eq!(editor.elements, before);
+}
+
+#[test]
+fn a_longer_formula_makes_its_shape_grow_around_the_same_center() {
+    use crate::whiteboard::core::model::tests::element;
+    use crate::whiteboard::render::formula;
+    let mut shape = element(Kind::Rectangle, 100., 100., 80., 50.);
+    (shape.id, shape.groups) = ("box".into(), vec!["g".into()]);
+    let mut inner = formula::element("f".into(), 1, "x", Style::default()).unwrap();
+    inner.groups = shape.groups.clone();
+    (inner.x, inner.y) = (140. - inner.width / 2., 125. - inner.height / 2.);
+    let mut editor = Editor::new(measure, 1);
+    editor.restore(vec![shape, inner]);
+    // 双击形状的空白处也是改里面的公式
+    let corner = editor.camera.to_screen(vec2(110., 110.));
+    assert_eq!(editor.formula_at(corner).map(|formula| formula.id.as_str()), Some("f"));
+    editor.set_formula("f", "\\sum_{i=1}^{N} x_i y_i z_i w_i").unwrap();
+    let (shape, inner) = (editor.element("box").unwrap(), editor.element("f").unwrap());
+    assert!(shape.width > 80. && shape.bounds().contains_rect(inner.bounds()));
+    assert!((shape.center() - vec2(140., 125.)).length() < 0.01 && (inner.center() - vec2(140., 125.)).length() < 0.01);
 }

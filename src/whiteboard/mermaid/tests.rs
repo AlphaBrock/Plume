@@ -731,3 +731,37 @@ fn subgraph_directions_hold_until_a_node_inside_links_out() {
     let into = elements.iter().find(|element| element.kind == Kind::Arrow && element.end_bind.is_none()).unwrap();
     assert!((into.absolute_points().last().unwrap().x - frame.x).abs() < 0.1);
 }
+
+#[test]
+fn formulas_in_nodes_are_typeset_and_simple_ones_stay_text() {
+    use crate::whiteboard::render::formula;
+    let source = "flowchart LR\n A[\"$\\mathcal{L} = \\frac{1}{N}\\sum_i \\nabla l_i$\"] -->|\"$\\times N$\"| B[\"特征 $H \\times W$\"]\n B --> C{\"$\\frac{a}{b}$\"}\n C --> D[\"$\\frac{1}{$\"]";
+    let elements = lay_out(&render(source).unwrap(), Style::default()).unwrap();
+    let find = |id: &str| elements.iter().find(|element| element.id == id).unwrap();
+    let (shape, loss) = (find("node-A"), find("node-A-formula"));
+    assert_eq!(formula::source(loss), Some("\\mathcal{L} = \\frac{1}{N}\\sum_i \\nabla l_i"));
+    assert!(shape.text.is_empty() && shape.groups == loss.groups && !shape.groups.is_empty());
+    for (shape, inner) in [("node-A", "node-A-formula"), ("node-C", "node-C-formula")] {
+        let (shape, inner) = (find(shape), find(inner));
+        assert!(inner.bounds().corners().iter().all(|corner| shape.encloses(*corner)), "{}", shape.id);
+        assert!((shape.center() - inner.center()).length() < 0.1);
+    }
+    // 简单的公式还是能改的字，线上的字也是；写错的公式显示源码
+    assert_eq!(find("node-B").text, "特征 H × W");
+    assert_eq!(elements.iter().find(|element| element.id == "edge-0").unwrap().text, "× N");
+    assert!(find("node-D").text.contains("\\frac"));
+}
+
+#[test]
+fn special_flowchart_shapes_keep_their_look() {
+    use crate::whiteboard::core::model::Form;
+    let source = "flowchart TD\n A[(数据库)] --> B{{准备}}\n B --> C[/输入数据/]\n C --> D[[子程序]]\n D --> A";
+    let elements = lay_out(&render(source).unwrap(), Style::default()).unwrap();
+    for (id, form) in [("A", Form::Cylinder), ("B", Form::Hexagon), ("C", Form::Slanted), ("D", Form::Walled)] {
+        let shape = elements.iter().find(|element| element.id == format!("node-{id}")).unwrap();
+        assert_eq!((shape.kind, shape.form()), (Kind::Rectangle, Some(form)));
+        let layout = crate::whiteboard::core::layout::layout(shape, crate::whiteboard::render::measure);
+        assert_eq!(layout.lines.len(), 1, "{id}");
+        assert!(layout.lines[0].origin.y >= shape.form_inset() * if form == Form::Cylinder { 2. } else { 0. }, "{id}");
+    }
+}

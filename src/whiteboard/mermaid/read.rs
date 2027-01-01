@@ -7,11 +7,12 @@ use mermaid_svg::ast::{
     NodeShape, NotePosition, StateDiagram, StateKind, Visibility,
 };
 
-use crate::whiteboard::core::model::Head;
+use crate::whiteboard::core::model::{Form, Head};
+use crate::whiteboard::core::tex::readable;
 
 use super::{Edge, Graph, GraphKind, Group, Node, Shape, flow};
 use super::style::{NodeStyle, resolve_style};
-use super::text::{generics, plain};
+use super::text::{generics, plain, with_math};
 
 fn direction(direction: FlowDirection) -> flow::Direction {
     match direction {
@@ -34,9 +35,13 @@ pub(super) fn from_flowchart(d: &FlowchartDiagram) -> Graph {
                 NodeShape::Round | NodeShape::Stadium => Shape::Round,
                 NodeShape::Rhombus => Shape::Diamond,
                 NodeShape::Circle | NodeShape::DoubleCircle | NodeShape::FilledCircle | NodeShape::CrossedCircle => Shape::Circle,
+                NodeShape::Cylinder => Shape::Special(Form::Cylinder),
+                NodeShape::Hexagon => Shape::Special(Form::Hexagon),
+                NodeShape::Parallelogram => Shape::Special(Form::Slanted),
+                NodeShape::Subroutine => Shape::Special(Form::Walled),
                 _ => Shape::Rect,
             },
-            label: plain(&node.text),
+            label: with_math(&node.text),
             sections: None,
             style: resolve_style(&d.class_defs, &node.classes, &node.style),
         })
@@ -120,7 +125,7 @@ pub(super) fn from_state(d: &StateDiagram) -> Graph {
         d.states
             .iter()
             .find(|state| state.id == id)
-            .map(|state| plain(if state.label.is_empty() { &state.id } else { &state.label }))
+            .map(|state| with_math(if state.label.is_empty() { &state.id } else { &state.label }))
             .unwrap_or_else(|| id.to_string())
     };
     let nodes = d
@@ -165,7 +170,7 @@ pub(super) fn from_state(d: &StateDiagram) -> Graph {
             .find(|state| state.id == comp.id)
             .map(|state| resolve_style(&d.class_defs, &state.classes, &state.style))
             .unwrap_or_default();
-        groups.push(Group { id: comp.id.clone(), label: label_of(&comp.id), nodes, direction: None, style, frame: true });
+        groups.push(Group { id: comp.id.clone(), label: readable(&label_of(&comp.id)), nodes, direction: None, style, frame: true });
         // 并行的几块各自聚在一起，不画框
         if comp.regions.len() > 1 {
             for (region, ids) in comp.regions.iter().enumerate() {

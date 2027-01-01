@@ -529,7 +529,103 @@ pub struct Element {
     pub kept: Option<Arc<Kept>>,
 }
 
+/// customData 里记形状样子用的键
+const FORM: &str = "plumeShape";
+/// 圆柱顶上那个椭圆的半高：占宽度的比例，最多占高度的比例
+const CYLINDER_CAP: (f32, f32) = (0.1, 0.16);
+/// 六边形、平行四边形的斜边往里收多少：占高度的比例，最多占宽度的比例
+const SLANT: (f32, f32) = (0.3, 0.2);
+/// 圆柱顶上、底下的弧线用折线近似时分几段
+const CAP_STEPS: usize = 24;
+
+/// 基本形状之外的样子。记在 customData 里：别的程序打开时看到的是基本形状，不会丢东西。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Form {
+    /// 数据库圆柱（矩形）
+    Cylinder,
+    /// 六边形（矩形）
+    Hexagon,
+    /// 平行四边形，表示输入输出（矩形）
+    Slanted,
+    /// 两层边线：细胞、细胞核、线粒体这类有膜的区室（矩形、椭圆）
+    Walled,
+    /// 横着的一段磷脂双分子层：上下两排头、中间是尾（矩形）
+    Membrane,
+}
+
+impl Form {
+    pub const ALL: [Self; 5] = [Self::Cylinder, Self::Hexagon, Self::Slanted, Self::Walled, Self::Membrane];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cylinder => "cylinder",
+            Self::Hexagon => "hexagon",
+            Self::Slanted => "slanted",
+            Self::Walled => "walled",
+            Self::Membrane => "membrane",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|form| form.name() == name)
+    }
+}
+
 impl Element {
+    /// customData 里别的工具或 Plume 自己记的一项
+    pub fn custom(&self, key: &str) -> Option<&Value> {
+        self.kept.as_ref()?.own.get("customData")?.get(key)
+    }
+
+    /// 改 customData 里的一项，None 是去掉
+    pub fn set_custom(&mut self, key: &str, value: Option<Value>) {
+        if value.is_none() && self.custom(key).is_none() {
+            return;
+        }
+        let own = &mut Arc::make_mut(self.kept.get_or_insert_default()).own;
+        let data = own.entry("customData").or_insert_with(|| Value::Object(Map::new()));
+        if !data.is_object() {
+            *data = Value::Object(Map::new());
+        }
+        if let Some(data) = data.as_object_mut() {
+            match value {
+                Some(value) => data.insert(key.into(), value),
+                None => data.remove(key),
+            };
+            if data.is_empty() {
+                own.remove("customData");
+            }
+        }
+        // 没剩下东西就和从来没有过一样，不然撤销时会多出一步
+        if self.kept.as_deref() == Some(&Kept::default()) {
+            self.kept = None;
+        }
+    }
+
+    /// 基本形状之外的样子，没有时是 None
+    pub fn form(&self) -> Option<Form> {
+        let form = Form::parse(self.custom(FORM)?.as_str()?)?;
+        match self.kind {
+            Kind::Rectangle => Some(form),
+            Kind::Ellipse if form == Form::Walled => Some(form),
+            _ => None,
+        }
+    }
+
+    /// 圆柱顶上椭圆的半高；六边形、平行四边形斜边收进去的宽度。别的形状是 0
+    pub fn form_inset(&self) -> f32 {
+        let part = |(ratio, limit): (f32, f32), size: f32, other: f32| (size * ratio).min(other * limit);
+        match self.form() {
+            Some(Form::Cylinder) => part(CYLINDER_CAP, self.width, self.height),
+            Some(Form::Hexagon | Form::Slanted) => part(SLANT, self.height, self.width),
+            _ => 0.,
+        }
+    }
+
+    pub fn set_form(&mut self, form: Option<Form>) {
+        self.set_custom(FORM, form.map(|form| form.name().into()));
+    }
+
     /// 画框边线的颜色。描边还是默认的黑色时用不抢眼的灰色。
     pub fn frame_color(&self) -> Color {
         if self.style.stroke == Color::BLACK { FRAME_COLOR } else { self.style.stroke }
@@ -629,6 +725,9 @@ impl Element {
     }
 
     pub fn corner_radius(&self) -> f32 {
+        if matches!(self.form(), Some(Form::Cylinder | Form::Hexagon | Form::Slanted | Form::Membrane)) {
+            return 0.;
+        }
         match self.kind {
             Kind::Rectangle if self.style.round => (self.width.min(self.height) * ROUND_RATIO).min(ROUND_LIMIT),
             // 菱形按边长算：从顶点沿着边往回退这么远
@@ -658,7 +757,9 @@ impl Element {
 
     /// 连线优先吸附的四个点：各边的中点。
     pub fn anchors(&self) -> [Vec2; 4] {
-        [vec2(0.5, 0.), vec2(1., 0.5), vec2(0.5, 1.), vec2(0., 0.5)].map(|ratio| self.point_at(ratio))
+        // 平行四边形左右两边的中点在外接框里面
+        let side = if self.form() == Some(Form::Slanted) { self.form_inset() / 2. / self.width.max(MIN_SIZE) } else { 0. };
+        [vec2(0.5, 0.), vec2(1. - side, 0.5), vec2(0.5, 1.), vec2(side, 0.5)].map(|ratio| self.point_at(ratio))
     }
 
     /// 轮廓上离 point 最近的点（画布坐标）。
@@ -680,7 +781,12 @@ impl Element {
     /// 矩形和菱形的顶点，相对元素左上角。
     pub fn vertices(&self) -> Vec<Vec2> {
         let (w, h) = (self.width, self.height);
+        let inset = self.form_inset();
         match self.kind {
+            _ if self.form() == Some(Form::Hexagon) => {
+                vec![vec2(inset, 0.), vec2(w - inset, 0.), vec2(w, h / 2.), vec2(w - inset, h), vec2(inset, h), vec2(0., h / 2.)]
+            }
+            _ if self.form() == Some(Form::Slanted) => vec![vec2(inset, 0.), vec2(w, 0.), vec2(w - inset, h), vec2(0., h)],
             Kind::Diamond => vec![vec2(w / 2., 0.), vec2(w, h / 2.), vec2(w / 2., h), vec2(0., h / 2.)],
             _ => vec![vec2(0., 0.), vec2(w, 0.), vec2(w, h), vec2(0., h)],
         }
@@ -712,6 +818,17 @@ impl Element {
                     vec2(radius.x + radius.x * angle.cos(), radius.y + radius.y * angle.sin())
                 })
                 .collect();
+        }
+        if self.form() == Some(Form::Cylinder) {
+            // 顶上的半个椭圆从左到右，底下的从右到左
+            let (w, h, cap) = (self.width, self.height, self.form_inset());
+            let arc = |start: f32, middle: f32| {
+                (0..=CAP_STEPS).map(move |step| {
+                    let angle = start + step as f32 / CAP_STEPS as f32 * PI;
+                    vec2(w / 2. + w / 2. * angle.cos(), middle + cap * angle.sin())
+                })
+            };
+            return arc(PI, cap).chain(arc(0., h - cap)).collect();
         }
         let vertices = self.vertices();
         let radius = self.corner_radius();
@@ -989,7 +1106,7 @@ impl Element {
         for side in self.bars_at_shapes() {
             side.map(|side| (side.x.to_bits(), side.y.to_bits())).hash(state);
         }
-        (style.font, style.arrow, self.text_color, &self.date).hash(state);
+        (style.font, style.arrow, self.text_color, &self.date, self.form()).hash(state);
         (style.align, style.vertical_align, self.flip).hash(state);
         for value in self.crop.iter().flat_map(|crop| [crop.x, crop.y, crop.w, crop.h]) {
             value.to_bits().hash(state);
@@ -1396,6 +1513,27 @@ pub mod tests {
     fn text_is_hit_anywhere_in_its_box() {
         let text = element(Kind::Text, 0., 0., 80., 25.);
         assert!(text.hit(vec2(40., 12.), 0.));
+    }
+
+    #[test]
+    fn special_shapes_survive_as_custom_data_and_keep_their_outline_in_the_box() {
+        for form in Form::ALL {
+            assert_eq!(Form::parse(form.name()), Some(form));
+            let mut shape = element(Kind::Rectangle, 10., 20., 200., 100.);
+            shape.set_form(Some(form));
+            assert_eq!(shape.form(), Some(form));
+            let bounds = Rect { x: 0., y: 0., w: 200., h: 100. }.expanded(0.01);
+            assert!(shape.outline().iter().all(|point| bounds.contains(*point)), "{form:?}");
+            for anchor in shape.anchors() {
+                assert!((shape.nearest_on_outline(anchor) - anchor).length() < 0.6, "{form:?}");
+            }
+            // 换回普通形状时不留东西；别的工具写的不动
+            shape.set_custom("other", Some(1.into()));
+            shape.set_form(None);
+            assert_eq!((shape.form(), shape.custom("other")), (None, Some(&1.into())));
+            shape.set_custom("other", None);
+            assert!(shape.kept.is_none());
+        }
     }
 
     #[test]

@@ -169,7 +169,7 @@ impl WhiteboardSession {
 
     /// 开始听写：没有在输入文字时在画面中间新建一个。对话框开着、没地方写时返回 `false`。
     pub fn voice_begin(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.mermaid_open() || self.export_open() {
+        if self.mermaid_open() || self.formula_open() || self.export_open() {
             return false;
         }
         self.voice.writer = Writer::default();

@@ -2,7 +2,7 @@
 
 use crate::whiteboard::codec::file;
 use crate::whiteboard::core::model::{Bind, Element, Kind, Rect, Style, Picture, Vec2, vec2};
-use crate::whiteboard::render::{extent, footprint};
+use crate::whiteboard::render::{extent, footprint, formula};
 
 use super::{DUPLICATE_OFFSET, Editor, INSERT_GAP, Order, PICTURE_FIT, Tool};
 
@@ -25,6 +25,56 @@ impl Editor {
             editor.selected = vec![id];
         });
         self.tool = Tool::Select;
+    }
+
+    // ---- 公式 ----
+
+    /// 把一条公式放到窗口中间的空地上。写错了返回出错说明，画布不变。
+    pub fn insert_formula(&mut self, tex: &str, viewport: Vec2) -> Result<(), String> {
+        let style = Style { opacity: 100, ..self.style };
+        let formula = formula::element("formula".into(), 1, tex, style)?;
+        self.insert_in_view(vec![formula], viewport);
+        Ok(())
+    }
+
+    /// 换掉一条公式的源码，字号、颜色、中心不变；围着它的形状装不下时撑大，中心也不变。
+    pub fn set_formula(&mut self, id: &str, tex: &str) -> Result<(), String> {
+        let Some(mut changed) = self.element(id).filter(|element| !element.locked).cloned() else {
+            return Ok(());
+        };
+        let size = formula::font_size(&changed).unwrap_or(changed.style.font_size);
+        let host = formula::host(&changed, &self.elements).map(|host| host.id.clone());
+        formula::set(&mut changed, tex, size)?;
+        self.change(|editor| {
+            if let Some(host) = host.and_then(|host| editor.element_mut(&host)) {
+                let (center, room) = (host.center(), formula::room(host.kind, vec2(changed.width, changed.height)));
+                (host.width, host.height) = (host.width.max(room.x), host.height.max(room.y));
+                (host.x, host.y) = (center.x - host.width / 2., center.y - host.height / 2.);
+            }
+            if let Some(element) = editor.element_mut(&changed.id) {
+                *element = changed;
+            }
+        });
+        Ok(())
+    }
+
+    /// 双击 `screen` 这个位置要改的公式：点在公式上，或者点在放着公式的形状里。
+    pub fn formula_at(&self, screen: Vec2) -> Option<&Element> {
+        let point = self.camera.to_scene(screen);
+        if !self.selects() {
+            return None;
+        }
+        let hit = self.hit(point).or_else(|| {
+            self.elements.iter().rev().find(|element| element.kind.is_shape() && !element.locked && element.encloses(point))
+        })?;
+        let found = if formula::source(hit).is_some() { Some(hit) } else { formula::inside(hit, &self.elements) };
+        found.filter(|element| !element.locked)
+    }
+
+    /// 选中的东西里只有一条公式时是它：按 Enter 改。
+    pub fn selected_formula(&self) -> Option<&Element> {
+        let mut formulas = self.selected_elements().filter(|element| formula::source(element).is_some() && !element.locked);
+        formulas.next().filter(|_| formulas.next().is_none())
     }
 
     // ---- 对选中元素的操作 ----

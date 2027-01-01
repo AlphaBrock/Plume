@@ -74,6 +74,7 @@ impl WhiteboardSession {
         self.editor.commit_text();
         self.close_popovers();
         self.close_export();
+        self.close_formula();
         if let Some(mut old) = self.mermaid.take() {
             old.release();
         }

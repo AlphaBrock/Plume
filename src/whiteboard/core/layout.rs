@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::whiteboard::core::model::{Align, Color, Element, FRAME_LABEL_HEIGHT, FRAME_LABEL_SIZE, Font, Kind, Rect, Vec2, vec2};
+use crate::whiteboard::core::model::{Align, Color, Element, FRAME_LABEL_HEIGHT, FRAME_LABEL_SIZE, Font, Form, Kind, Rect, Vec2, vec2};
 
 /// 返回文字在给定字号和字体下的宽和高（画布单位）。
 pub type Measure = fn(&str, f32, Font) -> (f32, f32);
@@ -98,6 +98,8 @@ pub fn wrap(text: &str, limit: f32, width: impl Fn(&str) -> f32) -> Vec<Range<us
 fn inner_width(element: &Element) -> f32 {
     let width = match element.kind {
         Kind::Diamond | Kind::Ellipse => element.width * INSCRIBED_RATIO,
+        // 斜边占掉一些
+        _ if matches!(element.form(), Some(Form::Hexagon | Form::Slanted)) => element.width - PADDING * 2. - element.form_inset(),
         _ => element.width - PADDING * 2.,
     };
     width.max(1.)
@@ -106,7 +108,12 @@ fn inner_width(element: &Element) -> f32 {
 /// 形状里文字最高能有多高，上下已经留了边。
 fn inner_height(element: &Element) -> f32 {
     let ratio = if matches!(element.kind, Kind::Diamond | Kind::Ellipse) { INSCRIBED_RATIO } else { 1. };
-    element.height * ratio - PADDING * 2.
+    element.height * ratio - PADDING * 2. - cap_height(element)
+}
+
+/// 圆柱顶上的盖子占的高度，字写在盖子下面
+fn cap_height(element: &Element) -> f32 {
+    if element.form() == Some(Form::Cylinder) { element.form_inset() * 2. } else { 0. }
 }
 
 pub fn layout(element: &Element, measure: Measure) -> TextLayout {
@@ -155,7 +162,7 @@ pub fn layout(element: &Element, measure: Measure) -> TextLayout {
             let align = element.style.align_in(kind);
             let vertical = element.style.vertical_align.unwrap_or(Align::Center);
             // 放不下时不管靠哪边都居中，不往外冒
-            let top = (element.height - height) / 2. + vertical.shift((inner_height(element) - height).max(0.));
+            let top = (element.height + cap_height(element) - height) / 2. + vertical.shift((inner_height(element) - height).max(0.));
             ranges
                 .into_iter()
                 .enumerate()
@@ -299,7 +306,9 @@ pub fn needed_height(element: &Element, measure: Measure) -> f32 {
         Kind::Diamond | Kind::Ellipse => 1. / INSCRIBED_RATIO,
         _ => 1.,
     };
-    (layout.height() + PADDING * 2.) * ratio
+    // 圆柱的盖子随高度变，按它最高占多少留
+    let lid = if element.form() == Some(Form::Cylinder) { (element.width * 0.1).min(layout.height() * 0.3) * 2. } else { 0. };
+    (layout.height() + PADDING * 2.) * ratio + lid
 }
 
 #[cfg(test)]

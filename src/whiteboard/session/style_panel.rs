@@ -13,7 +13,7 @@ use crate::ui::motion::{self, PopoverDirection};
 use crate::ui::text_field;
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{
-    Align, ArrowKind, Color, FillStyle, Font, Head, Kind, StrokeStyle,
+    Align, ArrowKind, Color, FillStyle, Font, Form, Head, Kind, StrokeStyle,
 };
 use crate::whiteboard::interaction::editor::{Arrange, Editor, Order, Subject, Tool, shared_of, shared_style};
 use crate::whiteboard::platform;
@@ -110,7 +110,7 @@ pub(super) struct StyleState {
     font_size: Option<Option<f32>>,
     align: Option<Option<Align>>,
     /// 选中的全是形状时可以换成另一种
-    shape: Option<Option<Kind>>,
+    shape: Option<Option<(Kind, Option<Form>)>>,
     /// 有没有能调的东西；选中的全锁着时没有
     adjustable: bool,
     /// 选中了元素时有最下面的操作按钮
@@ -665,7 +665,7 @@ impl WhiteboardSession {
         let drawn = |subject: &Subject| subject.kind.is_shape() || subject.kind.is_linear();
         let lettered = |subject: &Subject| subject.lettered;
         Some(PanelState::Style(Box::new(StyleState {
-            stroke: shared_style(&subjects, |subject| subject.kind != Kind::Image, |style| style.stroke),
+            stroke: shared_style(&subjects, |subject| subject.kind != Kind::Image || subject.formula, |style| style.stroke),
             background: shared_style(&subjects, |subject| subject.fillable, |style| style.background),
             // 透明的背景上看不出填充方式
             fill: shared_style(
@@ -689,13 +689,13 @@ impl WhiteboardSession {
             arrow: shared_style(&subjects, |subject| subject.kind.is_linear(), |style| style.arrow),
             heads: [false, true].map(|end| editor.shown_head(end)),
             font: shared_style(&subjects, lettered, |style| style.font),
-            font_size: shared_style(&subjects, lettered, |style| style.font_size),
+            font_size: shared_style(&subjects, |subject| subject.lettered || subject.formula, |style| style.font_size),
             align: shared_of(
                 &subjects,
                 |subject| subject.lettered && !subject.kind.is_linear(),
                 |subject| subject.style.align_in(subject.kind),
             ),
-            shape: if shapes { shared_of(&subjects, |_| true, |subject| subject.kind) } else { None },
+            shape: if shapes { shared_of(&subjects, |_| true, |subject| (subject.kind, subject.form)) } else { None },
             adjustable: !subjects.is_empty(),
             actions: selecting.then(|| {
                 let (can_group, can_ungroup) = editor.grouping();
@@ -749,11 +749,21 @@ impl WhiteboardSession {
 
         if let Some(shape) = state.shape {
             let options = [
-                (Kind::Rectangle, Face::Icon("icons/square.svg"), look.text("wb_rectangle")),
-                (Kind::Diamond, Face::Icon("icons/diamond.svg"), look.text("wb_diamond")),
-                (Kind::Ellipse, Face::Icon("icons/circle.svg"), look.text("wb_ellipse")),
+                ((Kind::Rectangle, None), Face::Icon("icons/square.svg"), look.text("wb_rectangle")),
+                ((Kind::Diamond, None), Face::Icon("icons/diamond.svg"), look.text("wb_diamond")),
+                ((Kind::Ellipse, None), Face::Icon("icons/circle.svg"), look.text("wb_ellipse")),
+                ((Kind::Rectangle, Some(Form::Cylinder)), Face::Icon("icons/cylinder.svg"), look.text("wb_cylinder")),
+                ((Kind::Rectangle, Some(Form::Hexagon)), Face::Icon("icons/hexagon.svg"), look.text("wb_hexagon")),
             ];
             rows.push(Self::options("wb-shape", look.text("wb_shape"), shape, options, look, Editor::set_shape, window, cx));
+            // 生物示意图常用的区域，和流程图里表示输入输出的平行四边形
+            let regions = [
+                ((Kind::Rectangle, Some(Form::Walled)), Face::Icon("icons/square-square.svg"), look.text("wb_walled")),
+                ((Kind::Ellipse, Some(Form::Walled)), Face::Icon("icons/circle-dot.svg"), look.text("wb_walled_round")),
+                ((Kind::Rectangle, Some(Form::Membrane)), Face::Icon("icons/grip-horizontal.svg"), look.text("wb_membrane")),
+                ((Kind::Rectangle, Some(Form::Slanted)), Face::Icon("icons/italic.svg"), look.text("wb_slanted")),
+            ];
+            rows.push(Self::options("wb-region", look.text("wb_region"), shape, regions, look, Editor::set_shape, window, cx));
         }
         if let Some(fill) = state.fill {
             let set = |editor: &mut Editor, value| editor.set_style(|style| style.fill = value);
