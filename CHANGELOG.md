@@ -11,6 +11,7 @@ All notable changes to Plume are documented in this file.
 - **Merge Conflict Copies**: When two computers change the same file, Syncthing, Dropbox and Nextcloud leave a conflict copy. Plume finds them and lets you choose what to keep, change by change, under “Sync and Conflict Copies” in the command palette. Resolved copies go to the Recycle Bin and stay in version history.
 - **Sync a Workspace with Git**: See the changes on both sides, then commit, fetch, merge and push in one step. Edits to different paragraphs merge on their own, and edits to the same place become a conflict copy. Plume uses the Git on your computer and links to the download if it is missing.
 - **Sync a Workspace with S3 or WebDAV**: Works with Cloudflare R2, Alibaba Cloud OSS, MinIO, Nextcloud, Synology and more. You see what will be uploaded, downloaded and deleted first. Overwritten content goes to version history, files deleted on this computer go to the Recycle Bin, and passwords are kept in Windows Credential Manager.
+- **Pictures Sync with Your Notes**: In a synced workspace, new images and videos are saved next to the note. Older images stored elsewhere can be copied in from the sync panel with one click, and the addresses in your notes are updated.
 
 ### Improved & Performance
 
