@@ -1,6 +1,7 @@
 //! 科研图（模型架构图、实验流程图）：AI 写 Mermaid，这里排版成画布上能继续编辑的元素。
 //! - `look.rs`：论文样式和手绘样式，按输入、处理、重点、输出上色的几套配色
 //! - `check.rs`：自动检查重叠、文字溢出、连线穿过形状、印刷字号
+//! - `paper.rs`：画框的毫米宽度、印出来的字号，和导出时的一页
 //! - `describe.rs`：把画布列成精简清单（元素、连接关系、文字）给 AI 读
 //!
 //! 画好的图在 `appState` 里记着 Mermaid 源码和画完时的指纹：指纹对得上就是用户没动过，可以整张重画；
@@ -9,6 +10,7 @@
 pub mod check;
 pub mod describe;
 pub mod look;
+pub mod paper;
 
 use std::fmt::Write as _;
 
@@ -243,6 +245,9 @@ fn fingerprint(elements: &[Element]) -> String {
         // 只有特别的形状才写，以前画的图指纹不变
         if let Some(form) = e.form() {
             let _ = writeln!(text, "{}", form.name());
+        }
+        if let Some(mm) = paper::width(e) {
+            let _ = writeln!(text, "{mm:.1} mm");
         }
     }
     let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));

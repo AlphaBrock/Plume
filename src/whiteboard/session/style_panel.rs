@@ -15,7 +15,8 @@ use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::{
     Align, ArrowKind, Color, FillStyle, Font, Form, Head, Kind, StrokeStyle,
 };
-use crate::whiteboard::interaction::editor::{Arrange, Editor, Order, Subject, Tool, shared_of, shared_style};
+use crate::whiteboard::figure::check::{DOUBLE_COLUMN, IEEE_DOUBLE, MIN_POINTS, SINGLE_COLUMN};
+use crate::whiteboard::interaction::editor::{Arrange, Editor, Order, Printed, Subject, Tool, shared_of, shared_style};
 use crate::whiteboard::platform;
 use crate::whiteboard::render::View;
 
@@ -108,6 +109,10 @@ pub(super) struct StyleState {
     heads: [Option<Option<Head>>; 2],
     font: Option<Option<Font>>,
     font_size: Option<Option<f32>>,
+    /// 选中的全是画框时，它们的印刷宽度
+    printed: Option<Printed>,
+    /// 选中的字都在定了印刷宽度的画框里时，印出来多少磅
+    points: Option<Option<f32>>,
     align: Option<Option<Align>>,
     /// 选中的全是形状时可以换成另一种
     shape: Option<Option<(Kind, Option<Form>)>>,
@@ -232,7 +237,7 @@ fn head_side(end: bool, look: Look) -> &'static str {
     if end { look.text("wb_head_end") } else { look.text("wb_head_start") }
 }
 
-fn label(title: &'static str, look: Look) -> Div {
+fn label(title: impl Into<SharedString>, look: Look) -> Div {
     div()
         .h(px(LABEL_HEIGHT))
         .flex()
@@ -240,11 +245,11 @@ fn label(title: &'static str, look: Look) -> Div {
         .whitespace_nowrap()
         .text_size(px(12.))
         .text_color(look.pick(LABEL_INK))
-        .child(title)
+        .child(title.into())
 }
 
 /// 面板里的一项：标题在上，选项在下。
-fn labelled(title: &'static str, options: impl IntoElement, look: Look) -> AnyElement {
+fn labelled(title: impl Into<SharedString>, options: impl IntoElement, look: Look) -> AnyElement {
     v_flex().flex_none().gap(px(LABEL_GAP)).child(label(title, look)).child(options).into_any_element()
 }
 
@@ -332,7 +337,7 @@ impl WhiteboardSession {
     #[allow(clippy::too_many_arguments)]
     fn options<T: Copy + PartialEq + 'static, const N: usize>(
         name: &'static str,
-        title: &'static str,
+        title: impl Into<SharedString>,
         current: Option<T>,
         options: [(T, Face, &'static str); N],
         look: Look,
@@ -690,6 +695,8 @@ impl WhiteboardSession {
             heads: [false, true].map(|end| editor.shown_head(end)),
             font: shared_style(&subjects, lettered, |style| style.font),
             font_size: shared_style(&subjects, |subject| subject.lettered || subject.formula, |style| style.font_size),
+            printed: editor.printed(),
+            points: editor.printed_points(),
             align: shared_of(
                 &subjects,
                 |subject| subject.lettered && !subject.kind.is_linear(),
@@ -831,6 +838,25 @@ impl WhiteboardSession {
                 rows.push(self.hand_font_hint(look, cx));
             }
         }
+        if let Some(printed) = state.printed {
+            rows.push(self.print_row(printed, look, window, cx));
+        }
+        if let Some(points) = state.points {
+            // 在定了印刷宽度的画框里：直接按印出来的磅数选
+            let options = [
+                (50, Face::Letters("5"), "5 pt"),
+                (60, Face::Letters("6"), "6 pt"),
+                (70, Face::Letters("7"), "7 pt"),
+                (80, Face::Letters("8"), "8 pt"),
+            ];
+            let set = |editor: &mut Editor, tenths: i32| editor.set_printed_points(tenths as f32 / 10.);
+            let title = match points {
+                Some(points) => format!("{} · {points:.1} pt", look.text("wb_print_size")),
+                None => look.text("wb_print_size").to_string(),
+            };
+            let tenths = points.map(|points| (points * 10.).round() as i32);
+            rows.push(Self::options("wb-print-size", title, tenths, options, look, set, window, cx));
+        }
         if let Some(size) = state.font_size {
             let options = [
                 (16., Face::Letters("S"), look.text("wb_small")),
@@ -894,6 +920,31 @@ impl WhiteboardSession {
     }
 
     /// 透明度：标题右边写着数字，可以点进去改；下面是滑块。
+    /// 画框的印刷宽度：常用的栏宽，或者自己填；下面写着印出来多高、最小的字多大。
+    fn print_row(&self, printed: Printed, look: Look, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let options = [
+            (None, Face::Icon("icons/ban.svg"), look.text("wb_print_none")),
+            (Some(SINGLE_COLUMN), Face::Letters("89"), look.text("wb_print_single")),
+            (Some(IEEE_DOUBLE), Face::Letters("182"), look.text("wb_print_ieee")),
+            (Some(DOUBLE_COLUMN), Face::Letters("183"), look.text("wb_print_double")),
+        ];
+        let tiles = Self::options("wb-print", look.text("wb_print_width"), printed.width, options, look, Editor::set_print_width, window, cx);
+        let input = text_field::input(&self.print_input).small().focus_bordered(false).suffix(div().child("mm"));
+        let note = match (printed.height, printed.smallest) {
+            (Some(height), Some(points)) => {
+                format!("{} · {}", look.locale.format("wb_print_height", "size", &format_args!("{height:.0}")), look.locale.format("wb_print_smallest", "size", &format_args!("{points:.1}")))
+            }
+            (Some(height), None) => look.locale.format("wb_print_height", "size", &format_args!("{height:.0}")),
+            _ => look.text("wb_print_hint").to_string(),
+        };
+        let small = printed.smallest.is_some_and(|points| points < MIN_POINTS);
+        let note = div()
+            .text_size(px(11.))
+            .text_color(if small { look.pal.diff_removed } else { look.pick(LABEL_INK) })
+            .child(note);
+        v_flex().flex_none().w(px(OPTIONS_WIDTH)).gap(px(LABEL_GAP)).child(tiles).child(input).child(note).into_any_element()
+    }
+
     fn opacity_row(&self, look: Look, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let number = div().w(px(OPACITY_NUMBER_WIDTH)).flex_none().text_color(look.ink(false)).child(
             text_field::input(&self.opacity_input)

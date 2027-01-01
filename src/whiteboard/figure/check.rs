@@ -5,15 +5,17 @@ use crate::whiteboard::core::model::{Element, Kind, Rect, Vec2, vec2};
 use crate::whiteboard::core::{route, tex};
 use crate::whiteboard::render::{self, formula};
 
-/// 期刊单栏、双栏的宽度（Nature；IEEE 的 88.9、182 mm 也差不多），和图最高能排多高
+use super::paper::{POINTS_PER_MM, smallest_text};
+
+/// 期刊单栏、双栏的宽度（Nature；IEEE 单栏 88.9 差不多、双栏 182），和图最高能排多高
 pub const SINGLE_COLUMN: f32 = 89.;
 pub const DOUBLE_COLUMN: f32 = 183.;
+pub const IEEE_DOUBLE: f32 = 182.;
 const PAGE_HEIGHT: f32 = 240.;
 /// 印出来最小的字至少多少磅
-const MIN_POINTS: f32 = 5.;
+pub const MIN_POINTS: f32 = 5.;
 /// 图小的时候字不用再放大
 const MAX_POINTS: f32 = 8.;
-const POINTS_PER_MM: f32 = 72. / 25.4;
 /// 挨着、压着一点点不算
 const TOLERANCE: f32 = 1.;
 /// 菱形、椭圆的外接框四角是空的，往里收外接框的这么多再比
@@ -165,11 +167,7 @@ fn connection(line: &Element, elements: &[&Element]) -> String {
 /// 最小的字有 [`MAX_POINTS`] 就够了。空画布是 None。
 pub fn print(elements: &[&Element], column_mm: f32) -> Option<Print> {
     let area = render::extent(elements.iter().copied())?;
-    let smallest = elements
-        .iter()
-        .filter(|element| element.kind != Kind::Comment)
-        .filter_map(|element| formula::font_size(element).or((!element.text.trim().is_empty()).then_some(element.style.font_size)))
-        .reduce(f32::min);
+    let smallest = smallest_text(elements.iter().copied());
     let mut scale = (column_mm / area.w.max(1.)).min(PAGE_HEIGHT / area.h.max(1.));
     if let Some(size) = smallest {
         scale = scale.min(MAX_POINTS / POINTS_PER_MM / size.max(1.));

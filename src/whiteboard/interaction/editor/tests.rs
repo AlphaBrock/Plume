@@ -1977,3 +1977,30 @@ fn a_longer_formula_makes_its_shape_grow_around_the_same_center() {
     assert!(shape.width > 80. && shape.bounds().contains_rect(inner.bounds()));
     assert!((shape.center() - vec2(140., 125.)).length() < 0.01 && (inner.center() - vec2(140., 125.)).length() < 0.01);
 }
+
+#[test]
+fn a_print_width_on_a_frame_drives_the_font_size_inside_it() {
+    use crate::whiteboard::core::model::tests::element;
+    let mut frame = element(Kind::Frame, 0., 0., 890., 445.);
+    frame.id = "page".into();
+    let mut node = element(Kind::Rectangle, 100., 100., 200., 80.);
+    (node.id, node.text, node.style.font_size) = ("node".into(), "编码器".into(), 10.);
+    let mut editor = Editor::new(measure, 1);
+    editor.restore(vec![frame, node]);
+    editor.selected = vec!["page".into()];
+    editor.set_print_width(Some(89.));
+    let printed = editor.printed().unwrap();
+    assert_eq!((printed.width, printed.height.map(f32::round)), (Some(Some(89.)), Some(45.)));
+    assert!((printed.smallest.unwrap() - 2.83).abs() < 0.01);
+    // 导出画框时带上里面的东西
+    assert_eq!(editor.export_set().len(), 2);
+    editor.selected = vec!["node".into()];
+    assert!((editor.printed_points().unwrap().unwrap() - 2.83).abs() < 0.01 && editor.printed().is_none());
+    editor.set_printed_points(7.);
+    assert!((editor.printed_points().unwrap().unwrap() - 7.).abs() < 0.01);
+    // 各是一步撤销
+    editor.undo();
+    editor.undo();
+    editor.selected = vec!["page".into()];
+    assert_eq!(editor.printed().unwrap().width, Some(None));
+}

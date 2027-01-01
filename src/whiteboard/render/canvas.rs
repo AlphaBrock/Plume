@@ -1249,6 +1249,11 @@ pub fn export_size(area: Rect, scale: f32) -> (u32, u32) {
     (pixels(area.w), pixels(area.h))
 }
 
+/// 同 `export`，只画 `area` 这一块。
+pub fn export_page(renderer: &mut Renderer, elements: &[&Element], area: Rect, scale: f32, background: bool) -> Option<Pixmap> {
+    export_area_with_format(renderer, elements, area, scale, background, false, false)
+}
+
 fn export_with_format(
     renderer: &mut Renderer,
     elements: &[&Element],
@@ -1257,7 +1262,18 @@ fn export_with_format(
     dark: bool,
     bgra: bool,
 ) -> Option<Pixmap> {
-    let area = export_area(elements)?;
+    export_area_with_format(renderer, elements, export_area(elements)?, scale, background, dark, bgra)
+}
+
+fn export_area_with_format(
+    renderer: &mut Renderer,
+    elements: &[&Element],
+    area: Rect,
+    scale: f32,
+    background: bool,
+    dark: bool,
+    bgra: bool,
+) -> Option<Pixmap> {
     let (width, height) = export_size(area, scale);
     let scale = export_scale(area, scale);
     let mut pixmap = Pixmap::new(width, height)?;

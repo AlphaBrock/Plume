@@ -29,7 +29,7 @@ This application includes components from the following open-source projects:
 7. markdown-rs / pulldown-cmark
    License: MIT
 
-8. image / resvg / tiny-skia
+8. image / resvg / svg2pdf / tiny-skia
    License: MIT OR Apache-2.0 / MPL-2.0 / BSD-3-Clause
 
 9. serde / serde_json / futures / raw-window-handle / windows / anyhow / bytes

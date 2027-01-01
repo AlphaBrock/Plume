@@ -13,15 +13,17 @@ use gpui_kit::{
 use crate::Shell;
 use crate::ui::overwrite::may_write_to;
 use crate::whiteboard::WbError;
-use crate::whiteboard::codec::{export, file, svg_embed};
+use crate::whiteboard::codec::{export, file, pdf, svg_embed};
 use crate::whiteboard::core::model::{Element, Kind, Picture, Style, Vec2, vec2};
 use crate::whiteboard::core::text_edit;
+use crate::whiteboard::figure::paper::Page;
 use crate::whiteboard::interaction::editor::{Arrange, Button as PointerButton, Editor, MAX_ZOOM, MIN_ZOOM, Order, Tool};
 use crate::whiteboard::interaction::touch::TouchGesture;
 use crate::whiteboard::mermaid;
 use crate::whiteboard::platform;
 use crate::whiteboard::render::{Renderer, measure, picture};
 
+use super::export_ui::ExportOptions;
 use super::{
     BUTTON_ZOOM, LASER_LIFE, LASER_SPACING, LaserPoint, NUDGE, NUDGE_FAST,
     WHEEL_LINE, WHEEL_ZOOM, WhiteboardSession, to_modifiers,
@@ -603,11 +605,12 @@ impl WhiteboardSession {
         .detach();
     }
 
-    pub(super) fn copy_board_image(&mut self, scale: f32, background: bool, cx: &mut Context<Self>) {
+    pub(super) fn copy_board_image(&mut self, options: ExportOptions, cx: &mut Context<Self>) {
         let locale = cx.global::<Shell>().locale;
         self.editor.commit_text();
         // 选中了东西时只导出选中的（连同整组），否则导出全部；评论不在图里
         let elements: Vec<Element> = self.editor.export_set().into_iter().cloned().collect();
+        let all = self.editor.elements.clone();
         if elements.is_empty() {
             self.notify_user(locale.text("wb_empty_card"), cx);
             return;
@@ -617,9 +620,8 @@ impl WhiteboardSession {
             let res: Result<(), WbError> = cx
                 .background_spawn(async move {
                     let refs: Vec<&Element> = elements.iter().collect();
-                    let mut renderer = Renderer::default();
-                    let pixmap = crate::whiteboard::render::export(&mut renderer, &refs, scale, background)
-                        .ok_or(WbError::EmptyCanvas)?;
+                    let page = Page::of(&refs, &all).ok_or(WbError::EmptyCanvas)?.with_width(options.print);
+                    let pixmap = draw_page(&page, options)?;
                     platform::copy_png(&pixmap)
                 })
                 .await;
@@ -637,8 +639,7 @@ impl WhiteboardSession {
     pub(super) fn export_board_file(
         &mut self,
         ext: &'static str,
-        scale: f32,
-        background: bool,
+        options: ExportOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -657,6 +658,7 @@ impl WhiteboardSession {
             extras.passthrough.clear();
             extras.passthrough_files.clear();
         }
+        let all = self.editor.elements.clone();
         let dialog = cx.prompt_for_new_path(&start_dir, Some(&suggested));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(raw_path))) = dialog.await else {
@@ -666,19 +668,42 @@ impl WhiteboardSession {
             if !may_write_to(&path, &raw_path, cx).await {
                 return;
             }
+            // 一般一眨眼就好；大图要等一会儿，先说一声正在导出
+            let slow = cx.spawn({
+                let this = this.clone();
+                async move |cx| {
+                    cx.background_executor().timer(EXPORT_PATIENCE).await;
+                    let _ = this.update(cx, |this, cx| {
+                        let locale = cx.global::<Shell>().locale;
+                        this.notify_user(locale.text("wb_exporting"), cx);
+                    });
+                }
+            });
             let res: Result<(), WbError> = cx
                 .background_spawn(async move {
+                    let refs: Vec<&Element> = elements.iter().collect();
+                    let page = || Page::of(&refs, &all).ok_or(WbError::EmptyCanvas).map(|page| page.with_width(options.print));
                     match ext {
                         "png" => {
-                            let refs: Vec<&Element> = elements.iter().collect();
-                            let mut renderer = Renderer::default();
-                            let pixmap = crate::whiteboard::render::export(&mut renderer, &refs, scale, background)
-                                .ok_or(WbError::EmptyCanvas)?;
-                            export::write_png(&path, &pixmap).map_err(WbError::Io)
+                            let page = page()?;
+                            let pixmap = draw_page(&page, options)?;
+                            let png = match options.print {
+                                // 太大的图像素会压低，写实际达到的分辨率
+                                Some(mm) => export::encode_png_at(&pixmap, pixmap.width() as f32 / mm * 25.4),
+                                None => export::encode_png(&pixmap),
+                            };
+                            let png = png.map_err(|error| WbError::Io(error.to_string()))?;
+                            crate::storage::fileio::write_atomic(&path, &png)?;
+                            Ok(())
+                        }
+                        "pdf" => {
+                            let pdf = pdf::export(&page()?, measure, options.background).map_err(WbError::Io)?;
+                            crate::storage::fileio::write_atomic(&path, &pdf)?;
+                            Ok(())
                         }
                         "excalidraw.svg" => {
                             let outline = platform::is_hand_font_installed();
-                            let svg_str = svg_embed::export_excalidraw_svg_with_extras(&elements, &extras, measure, background, outline)
+                            let svg_str = svg_embed::export_page_svg(&page()?, &elements, &extras, measure, options.background, outline)
                                 .ok_or(WbError::EmptyCanvas)?;
                             crate::storage::fileio::write_atomic(&path, svg_str.as_bytes())?;
                             Ok(())
@@ -691,6 +716,7 @@ impl WhiteboardSession {
                     }
                 })
                 .await;
+            drop(slow);
             let _ = this.update(cx, |this, cx| {
                 let locale = cx.global::<Shell>().locale;
                 match res {
@@ -702,6 +728,15 @@ impl WhiteboardSession {
         .detach();
     }
 
+}
+
+/// 导出超过这么久才说正在导出
+const EXPORT_PATIENCE: Duration = Duration::from_millis(400);
+
+fn draw_page(page: &Page, options: ExportOptions) -> Result<tiny_skia::Pixmap, WbError> {
+    let scale = options.pixels_per_unit(page);
+    crate::whiteboard::render::export_page(&mut Renderer::default(), &page.elements, page.area, scale, options.background)
+        .ok_or(WbError::EmptyCanvas)
 }
 
 /// 收尾时最多等这么久：一张图不到一秒，等更久的多半是网络盘没有响应

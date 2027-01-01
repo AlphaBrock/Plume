@@ -5,6 +5,8 @@ use serde_json::{Map, Value, json};
 use crate::whiteboard::core::model::{Element, Kind, StrokeStyle, Vec2};
 use crate::whiteboard::render::formula;
 
+use super::paper;
+
 /// 每一类最多列多少个
 const MAX_ITEMS: usize = 300;
 /// 线头没有连着形状时，离形状多近算是指着它
@@ -109,6 +111,9 @@ pub fn outline(elements: &[Element]) -> Map<String, Value> {
                     item["text"] = json!(element.text);
                 }
                 item["box"] = json!([area.x.round() as i64, area.y.round() as i64, area.w.round() as i64, area.h.round() as i64]);
+                if let Some(mm) = paper::width(element) {
+                    item["print_width_mm"] = json!((f64::from(mm) * 10.).round() / 10.);
+                }
                 if let Some(frame) = &element.frame {
                     item["group"] = json!(frame);
                 }

@@ -11,6 +11,7 @@ use super::file::{self, SceneExtras};
 use super::svg;
 use crate::whiteboard::core::layout::Measure;
 use crate::whiteboard::core::model::Element;
+use crate::whiteboard::figure::paper::Page;
 use crate::whiteboard::render::picture;
 
 const SVG_SOURCE_COMMENT: &str = "<!-- svg-source:excalidraw -->";
@@ -51,7 +52,23 @@ pub fn export_excalidraw_svg_with_extras(
     } else {
         drawn
     };
-    let raw_svg = svg::export(&refs, measure, background)?;
+    embed_scene(svg::export(&refs, measure, background)?, elements, extras, measure, outline_text)
+}
+
+/// 同上，只画 `page` 这一页；定了毫米宽度时 SVG 的宽高也写成毫米。场景数据仍是 `elements` 全部。
+pub fn export_page_svg(
+    page: &Page,
+    elements: &[Element],
+    extras: &SceneExtras,
+    measure: Measure,
+    background: bool,
+    outline_text: bool,
+) -> Option<String> {
+    let svg = embed_scene(svg::draw(&page.elements, page.area, measure, background), elements, extras, measure, outline_text)?;
+    Some(if page.width_mm.is_some() { svg::sized(&svg, page.size_mm()) } else { svg })
+}
+
+fn embed_scene(raw_svg: String, elements: &[Element], extras: &SceneExtras, measure: Measure, outline_text: bool) -> Option<String> {
     let visual_svg = if outline_text {
         svg::outlined(&raw_svg)
     } else {

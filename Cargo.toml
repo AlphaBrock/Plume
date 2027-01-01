@@ -31,6 +31,8 @@ rustc-hash = "2"
 # 读写 GBK 编码的旧文件；依赖树里本来就有，直接用不增加体积
 encoding_rs = "0.8"
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+# 白板导出矢量 PDF；与 resvg 用同一版 usvg，字体按用到的字裁剪后嵌进文件
+svg2pdf = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy", "dump-load"] }

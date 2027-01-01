@@ -93,7 +93,9 @@ impl Editor {
         let drawn = || self.elements.iter().filter(|element| element.kind != Kind::Comment);
         let ids = self.grouped_ids();
         let ids = id_set(&ids);
-        let chosen: Vec<&Element> = drawn().filter(|element| ids.contains(element.id.as_str())).collect();
+        // 选中画框就是要里面的东西
+        let framed = |element: &Element| element.frame.as_ref().is_some_and(|frame| ids.contains(frame.as_str()));
+        let chosen: Vec<&Element> = drawn().filter(|element| ids.contains(element.id.as_str()) || framed(element)).collect();
         if chosen.is_empty() { drawn().collect() } else { chosen }
     }
 

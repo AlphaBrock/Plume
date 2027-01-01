@@ -47,6 +47,7 @@ use crate::whiteboard::codec::file::{self, SceneExtras};
 use crate::whiteboard::core::model::{Color, Element, Rect, Vec2, vec2};
 use crate::whiteboard::core::text_edit;
 use crate::whiteboard::figure::Untouched;
+use crate::whiteboard::figure::paper;
 use crate::whiteboard::interaction::editor::{Editor, Hover, Modifiers, shared_style};
 use crate::whiteboard::render::{Renderer, measure};
 use crate::whiteboard::platform;
@@ -197,6 +198,8 @@ pub struct WhiteboardSession {
     opacity_slider: Entity<SliderState>,
     opacity_input: Entity<InputState>,
     hex_input: Entity<InputState>,
+    /// 画框的印刷宽度
+    print_input: Entity<InputState>,
     /// 打开着的导出对话框
     export: Option<export_ui::ExportDialog>,
     /// 打开着的导入 Mermaid 对话框和它的输入框
@@ -288,6 +291,7 @@ impl WhiteboardSession {
         let formula_input = cx.new(|cx| TextareaState::new(window, cx));
         let opacity_input = cx.new(|cx| InputState::new(window, cx).placeholder("–"));
         let hex_input = cx.new(|cx| InputState::new(window, cx));
+        let print_input = cx.new(|cx| InputState::new(window, cx).placeholder("–"));
         let mut subs = vec![
             cx.subscribe(&find_input, Self::find_typed),
             cx.subscribe(&comment_input, Self::comment_typed),
@@ -296,6 +300,7 @@ impl WhiteboardSession {
             cx.subscribe(&opacity_slider, Self::opacity_dragged),
             cx.subscribe(&opacity_input, Self::opacity_typed),
             cx.subscribe(&hex_input, Self::hex_typed),
+            cx.subscribe(&print_input, Self::print_typed),
         ];
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -364,6 +369,7 @@ impl WhiteboardSession {
             opacity_slider,
             opacity_input,
             hex_input,
+            print_input,
             export: None,
             mermaid: None,
             mermaid_input,
@@ -630,6 +636,26 @@ impl WhiteboardSession {
         }
     }
 
+    fn print_typed(&mut self, input: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>) {
+        match event {
+            InputEvent::Change => {
+                let typed = input.read(cx).value();
+                let width = paper::parse_width(&typed);
+                // 删空了是不定宽度；打到一半的数字先不管
+                if self.editor.printed().is_some() && (width.is_some() || typed.trim().is_empty()) {
+                    self.editor.begin_adjusting();
+                    self.editor.set_print_width(width);
+                    cx.notify();
+                }
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                self.editor.end_adjusting();
+                self.after(cx);
+            }
+            InputEvent::Focus => {}
+        }
+    }
+
     /// 选中的元素变了，面板上的滑块和输入框跟着显示它的值。正在输入的框不动。
     fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let style = self.editor.shown_style();
@@ -650,6 +676,10 @@ impl WhiteboardSession {
             _ => style.opacity.to_string(),
         };
         show(&self.opacity_input, opacity, window, cx);
+        if let Some(printed) = self.editor.printed() {
+            let width = printed.width.flatten().map_or(String::new(), |mm| mm.to_string());
+            show(&self.print_input, width, window, cx);
+        }
         if let Some(target) = self.picker {
             let hex = target
                 .get(&self.editor)

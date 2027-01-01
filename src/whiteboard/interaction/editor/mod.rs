@@ -8,6 +8,7 @@ mod elements;
 mod pointer;
 mod selection;
 mod snapping;
+mod print;
 mod style;
 mod text;
 
@@ -17,6 +18,7 @@ use crate::whiteboard::core::elbow;
 use crate::whiteboard::core::layout;
 pub use crate::whiteboard::core::layout::Measure;
 pub use arrange::Arrange;
+pub use print::Printed;
 pub use style::{Subject, shared_of, shared_style};
 use crate::whiteboard::core::model::{
     Head, Color, Element, FillStyle, Handle, Kind, Rect, Style, Vec2, handles_beside, vec2,

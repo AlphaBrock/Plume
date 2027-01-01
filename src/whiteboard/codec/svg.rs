@@ -6,7 +6,7 @@ use std::fmt::Write;
 use tiny_skia::{Path, PathSegment};
 
 use crate::whiteboard::core::layout::{self, Measure};
-use crate::whiteboard::core::model::{Color, Element, Font, Kind, vec2};
+use crate::whiteboard::core::model::{Color, Element, Font, Kind, Rect, vec2};
 use crate::whiteboard::render::picture;
 use crate::whiteboard::platform;
 use crate::whiteboard::render::{CANVAS_BACKGROUND, export_area};
@@ -227,9 +227,37 @@ pub fn outlined(svg: &str) -> String {
     }
 }
 
+/// 把整张图的宽高改写成毫米，画面内容不变。没写 viewBox 的补上，否则内容不会跟着缩放。
+pub fn sized(svg: &str, (width, height): (f32, f32)) -> String {
+    let Some(start) = svg.find("<svg") else { return svg.to_string() };
+    let Some(end) = svg[start..].find('>').map(|end| start + end) else { return svg.to_string() };
+    let tag = &svg[start..end];
+    let read = |name: &str| {
+        let from = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+        Some((from, from + tag[from..].find('"')?))
+    };
+    let (Some(wide), Some(tall)) = (read("width"), read("height")) else { return svg.to_string() };
+    let mut edits = vec![(wide, format!("{}mm", number(width))), (tall, format!("{}mm", number(height)))];
+    edits.sort_by_key(|edit| edit.0.0);
+    let view_box = match read("viewBox") {
+        Some(_) => String::new(),
+        None => format!(r#" viewBox="0 0 {} {}""#, &tag[wide.0..wide.1], &tag[tall.0..tall.1]),
+    };
+    let mut changed = tag.to_string();
+    for ((from, to), text) in edits.into_iter().rev() {
+        changed.replace_range(from..to, &text);
+    }
+    changed.insert_str("<svg".len(), &view_box);
+    format!("{}{changed}{}", &svg[..start], &svg[end..])
+}
+
 /// 画布为空时返回 None。background 为 false 时没有底色。
 pub fn export(elements: &[&Element], measure: Measure, background: bool) -> Option<String> {
-    let area = export_area(elements)?;
+    Some(draw(elements, export_area(elements)?, measure, background))
+}
+
+/// 只画 `area` 这一块，伸出去的部分看不见。
+pub fn draw(elements: &[&Element], area: Rect, measure: Measure, background: bool) -> String {
     let mut output = String::new();
     let _ = write!(
         output,
@@ -257,7 +285,7 @@ pub fn export(elements: &[&Element], measure: Measure, background: bool) -> Opti
         element_markup(element, measure, &mut output);
     }
     output.push_str("</svg>");
-    Some(output)
+    output
 }
 
 #[cfg(test)]
@@ -265,7 +293,7 @@ mod tests {
     use super::*;
     use crate::whiteboard::core::layout::tests::measure;
     use crate::whiteboard::core::model::tests::element;
-    use crate::whiteboard::core::model::{FillStyle, Rect, StrokeStyle};
+    use crate::whiteboard::core::model::{FillStyle, StrokeStyle};
 
     #[test]
     fn numbers_are_short() {
@@ -298,6 +326,18 @@ mod tests {
         // 结果是合法的 SVG，能重新读回来
         assert_eq!(picture::svg_size(svg.as_bytes()), Some((76., 116.)));
         assert!(!export(&[&rect], measure, false).unwrap().contains("<rect"));
+    }
+
+    #[test]
+    fn a_printed_size_is_written_in_millimetres_without_moving_anything() {
+        let svg = r#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="400" height="200"><rect width="5" height="5"/></svg>"#;
+        let printed = sized(svg, (89., 44.5));
+        assert!(printed.contains(r#"<svg viewBox="0 0 400 200" xmlns="http://www.w3.org/2000/svg" width="89mm" height="44.5mm">"#), "{printed}");
+        assert!(printed.contains(r#"<rect width="5" height="5"/>"#));
+        let (width, height) = picture::svg_size(printed.as_bytes()).unwrap();
+        assert!((width / height - 2.).abs() < 0.01 && (width - 89. / 25.4 * 96.).abs() < 0.5);
+        // 已经有 viewBox 的不再加
+        assert_eq!(sized(&draw(&[], Rect { x: 1., y: 2., w: 30., h: 20. }, measure, true), (30., 20.)).matches("viewBox").count(), 1);
     }
 
     #[test]
