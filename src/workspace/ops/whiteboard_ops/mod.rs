@@ -720,6 +720,11 @@ impl MarkdownWorkspace {
     ) where
         F: FnOnce(&mut Self, SessionOutcome, &mut Window, &mut Context<Self>) + 'static,
     {
+        let hidden = extras.passthrough.len();
+        if hidden > 0 {
+            let message = Self::locale(cx).format("wb_elements_hidden", "count", &hidden);
+            window.push_notification(Notification::info(message), cx);
+        }
         // 打开新会话前确保前一个会话已同步落盘收尾，还在淡出的旧画面直接撤掉
         self.close_active_whiteboard_only(window, cx);
         self.drop_leaving_whiteboard(window);

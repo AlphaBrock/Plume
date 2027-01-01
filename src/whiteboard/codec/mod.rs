@@ -2,5 +2,6 @@
 
 pub mod export;
 pub mod file;
+mod shorthand;
 pub mod svg;
 pub mod svg_embed;

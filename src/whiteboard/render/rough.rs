@@ -35,6 +35,10 @@ const HEAD_HALF_WIDTH: f32 = 9.;
 const HEAD_RADIUS: f32 = 6.;
 const HEAD_BAR_OFFSET: f32 = 10.;
 const HEAD_BAR_GAP: f32 = 5.;
+/// 顶着形状的横杠（⊣）和边框之间空出多少，另外再加上线的粗细
+const BAR_CLEARANCE: f32 = 4.;
+/// 线几乎贴着边框过来时，最多按这个角度（余弦）来退，不会退得太远
+const BAR_MIN_FACING: f32 = 0.35;
 const TRIANGLE_ANGLE: f32 = PI * 25. / 180.;
 /// 笔迹比同样设置的线条粗
 pub const DRAW_WIDTH_RATIO: f32 = 2.;
@@ -434,8 +438,39 @@ const ELBOW_RADIUS: f32 = 12.;
 /// 曲线的控制点按这么长的线来抖
 const CURVE_JITTER_LENGTH: f32 = 120.;
 
+/// 横杠顶着形状时，线短一截，横杠和边框之间留一条缝。只影响画出来的样子，端点还是贴着边的。
+fn short_of_shapes(element: &Element) -> Option<Element> {
+    let [start, end] = element.bars_at_shapes();
+    let last = element.points.len().checked_sub(1).filter(|last| *last > 0 && (start.is_some() || end.is_some()))?;
+    let trace = element.trace();
+    let mut short = element.clone();
+    let mut pull = |tip: usize, next: usize, back: Vec2, side: Vec2| {
+        let (points, length) = (&element.points, back.length());
+        if length <= 0. {
+            return;
+        }
+        let back = back * (1. / length);
+        // 线斜着过来时横杠也是斜的，要多退一些，靠边框近的那一头才不会戳进去
+        let facing = (back.x * side.x + back.y * side.y).clamp(BAR_MIN_FACING, 1.);
+        let slant = (1. - facing * facing).sqrt();
+        let gap = (BAR_CLEARANCE + element.style.stroke_width + HEAD_HALF_WIDTH * slant) / facing;
+        // 最后一段很短时少退一点，不会退过头
+        let room = (points[next] - points[tip]).length() / 3.;
+        short.points[tip] = points[tip] + back * gap.min(room);
+    };
+    if let Some(side) = start {
+        pull(0, 1, trace[1] - trace[0], side);
+    }
+    if let Some(side) = end {
+        pull(last, last - 1, trace[trace.len() - 2] - trace[trace.len() - 1], side);
+    }
+    Some(short)
+}
+
 /// 线和两头的标记分开给：线是虚线时标记还是实的，不然会断成几截。标记要画在线上面（空心的要盖住线）。
 fn linear_path(element: &Element, pen: &mut Pen) -> (Option<Path>, Vec<Op>) {
+    let short = short_of_shapes(element);
+    let element = short.as_ref().unwrap_or(element);
     let points = &element.points;
     let mut builder = PathBuilder::new();
     // 箭头顺着线的末尾指过去，曲线要看最后那一小段的方向
@@ -756,6 +791,59 @@ mod tests {
         let short = head_marks(Head::Diamond, vec2(10., 0.), vec2(1., 0.), 5.);
         let Mark::Polygon(points, _) = &short[0] else { panic!() };
         assert!(points.iter().all(|point| point.x >= 4.9), "{points:?}");
+    }
+
+    #[test]
+    fn a_bar_against_a_shape_leaves_a_gap() {
+        use crate::whiteboard::core::model::{ArrowKind, Bind};
+        let right = |element: &Element| {
+            ops(element).iter().map(|op| match op {
+                Op::Stroke { path, .. } => path.bounds().right(),
+                _ => f32::MIN,
+            }).fold(f32::MIN, f32::max)
+        };
+        let mut line = element(Kind::Arrow, 0., 0., 100., 0.);
+        line.style.roughness = 0;
+        line.style.stroke_width = 2.;
+        line.end_head = Some(Head::Bar);
+        // 没连着东西时画在端点上
+        assert_eq!(right(&line), 100.);
+        let free = line.clone();
+        line.end_bind = Some(Bind { id: "box".into(), ratio: vec2(0., 0.5) });
+        // 线和横杠一起退开，端点本身不动
+        assert_eq!(right(&line), 94.);
+        assert_eq!(line.points[1], vec2(100., 0.));
+        // 连上以后画面要重画
+        let hash = |element: &Element| {
+            let mut state = std::hash::DefaultHasher::new();
+            element.hash_shape(&mut state);
+            std::hash::Hasher::finish(&state)
+        };
+        assert_ne!(hash(&free), hash(&line));
+
+        line.end_head = Some(Head::Arrow);
+        assert_eq!(right(&line), 100.);
+
+        // 斜着过来时整条横杠都在边框外面
+        line.end_head = Some(Head::Bar);
+        for rise in [40., -90., 150.] {
+            line.points = vec![vec2(0., -rise), vec2(100., 0.)];
+            let end = right(&line);
+            assert!((90. ..96.).contains(&end), "{rise} {end}");
+        }
+
+        // 折线和曲线也一样，只动最后一段
+        line.points = vec![vec2(0., 0.), vec2(50., 0.), vec2(50., 40.), vec2(100., 40.)];
+        for arrow in [ArrowKind::Elbow, ArrowKind::Curve] {
+            line.style.arrow = arrow;
+            let end = right(&line);
+            assert!((90. ..96.).contains(&end), "{arrow:?} {end}");
+        }
+
+        // 很短的线不会退过头
+        line.style.arrow = ArrowKind::Straight;
+        line.points = vec![vec2(0., 0.), vec2(6., 0.)];
+        assert_eq!(right(&line), 4.);
     }
 
     #[test]

@@ -13,6 +13,9 @@ All notable changes to Plume are documented in this file.
 ### Fixed
 
 - Formulas such as `$E=mc^2$` no longer show as source at some font sizes.
+- Fixed missing text in whiteboard data written by AI or by hand: text written directly inside shapes and lines, text without a width and height, and elements without an id are now read. If a board has elements that cannot be shown, you are told when it opens and they are kept when you save.
+- Fixed the bar end (⊣) of whiteboard lines merging with the border of the shape it points at; there is now a gap.
+- Fixed heatmaps and other SVG charts with an embedded bitmap showing only their axes in saved or exported whiteboards, and in document previews.
 
 ## [0.7.7] - 2026-12-31
 

@@ -5,6 +5,8 @@
 //! - 形状里的文字在文件里是一个单独的文字元素，用 containerId 指向形状，读入时合并回去。
 //! - 便签在文件里是一个实心矩形加里面的文字，customData 里做了标记，读入时认回来。
 //! - 评论在文件里是一个实心的小圆，内容和日期都在 customData 里。
+//!
+//! 也读得懂 Excalidraw 的简写格式（见 shorthand.rs），保存时写成标准格式。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,8 +18,10 @@ use crate::whiteboard::core::layout::{self, Measure};
 use crate::whiteboard::core::model::{
     Align, ArrowKind, Bind, COMMENT_COLOR, Color, Element, FillStyle, Font, Head, Kept, Kind, Picture, Rect, Reply, STICKY_COLOR, StrokeStyle, Style, Vec2, vec2,
 };
-use crate::whiteboard::render::picture;
+use crate::whiteboard::render::{self, picture};
 use crate::whiteboard::core::route;
+
+use super::shorthand;
 
 const FILE_TYPE: &str = "excalidraw";
 const CLIPBOARD_TYPE: &str = "excalidraw/clipboard";
@@ -467,6 +471,7 @@ fn point(value: &Value) -> Option<Vec2> {
 }
 
 /// 读入时一个条目的内容。
+#[derive(Clone)]
 struct Parsed {
     element: Element,
     /// 文字元素绑在哪个形状上
@@ -501,6 +506,30 @@ fn crop_from(fields: &Map<String, Value>) -> Option<Rect> {
     let crop = Rect { x: get("x")? / width, y: get("y")? / height, w: get("width")? / width, h: get("height")? / height };
     let whole = Rect { x: 0., y: 0., w: 1., h: 1. };
     (crop.w > 0. && crop.h > 0. && whole.expanded(0.01).contains_rect(crop)).then_some(crop)
+}
+
+/// 文字元素的大小。没写宽高的按内容量出来，和在编辑器里打字时一样算；
+/// 这时 x、y 是对齐的那个点（居中的是中心），和 Excalidraw 一样，第一项是要往左上挪多少。
+fn text_box(fields: &Map<String, Value>, content: &str, style: &Style) -> (Vec2, (f32, f32)) {
+    let given = |name: &str| number(fields, name).filter(|size| *size != 0. || content.is_empty());
+    let (width, height) = (given("width"), given("height"));
+    if let (Some(width), Some(height)) = (width, height) {
+        return (Vec2::default(), (width, height));
+    }
+    let measure: Measure = render::measure;
+    let mut shift = Vec2::default();
+    let width = width.unwrap_or_else(|| {
+        let width = measure(content, style.font_size, style.font).0;
+        shift.x = width / 2. + style.align_in(Kind::Text).shift(width);
+        width
+    });
+    let height = height.unwrap_or_else(|| {
+        let height = content.split('\n').count() as f32 * measure("Ag", style.font_size, style.font).1;
+        let vertical = align_from(VERTICAL_ALIGNS, text(fields, "verticalAlign"), Align::Start).unwrap_or(Align::Start);
+        shift.y = height / 2. + vertical.shift(height);
+        height
+    });
+    (shift, (width, height))
 }
 
 /// 缺少的字段用默认值，这样旧版本和其他工具写的文件也能读。类型不认识时返回 None。
@@ -555,7 +584,10 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
         style.stroke = color.unwrap_or(defaults.stroke);
     }
     let seed = fields.get("seed").and_then(Value::as_u64).map_or(1, |value| value as u32);
-    let origin = vec2(number(fields, "x")?, number(fields, "y")?);
+    // 写在形状里的字位置由形状定，没写坐标也行
+    let bound = kind == Kind::Text && text(fields, "containerId").is_some();
+    let place = |name: &str| number(fields, name).or(bound.then_some(0.));
+    let origin = vec2(place("x")?, place("y")?);
     let mut element = Element::new(kind, text(fields, "id")?.to_string(), seed, style, origin);
     element.angle = number(fields, "angle").unwrap_or(0.);
     element.locked = fields.get("locked").and_then(Value::as_bool).unwrap_or(false);
@@ -605,17 +637,22 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
             }
         }
     } else {
+        let (width, height) = if kind == Kind::Text {
+            let content = text(fields, "originalText").or_else(|| text(fields, "text"))?;
+            element.text = content.replace("\r\n", "\n");
+            let (shift, size) = text_box(fields, &element.text, &element.style);
+            element.x -= shift.x;
+            element.y -= shift.y;
+            size
+        } else {
+            (number(fields, "width")?, number(fields, "height")?)
+        };
         // 旧文件里宽高可以是负数
-        let (width, height) = (number(fields, "width")?, number(fields, "height")?);
         element.x += width.min(0.);
         element.y += height.min(0.);
         (element.width, element.height) = (width.abs(), height.abs());
     }
     match kind {
-        Kind::Text => {
-            let content = text(fields, "originalText").or_else(|| text(fields, "text"))?;
-            element.text = content.replace("\r\n", "\n");
-        }
         Kind::Frame => element.text = text(fields, "name").unwrap_or_default().to_string(),
         Kind::Comment => {
             element.text = custom.and_then(|data| text(data, COMMENT_TEXT)).unwrap_or_default().to_string();
@@ -666,6 +703,30 @@ fn element_from(value: &Value, files: &HashMap<String, Picture>) -> Option<Parse
         label_at: number(fields, "labelPosition").map(|at| at.clamp(0., 1.)),
         exact,
     })
+}
+
+/// 把绑在形状或连线上的文字合并进去。
+fn absorb(target: &mut Element, label: Parsed) {
+    let Parsed { element, label_at, aligns, .. } = label;
+    if let Some(kept) = element.kept {
+        Arc::make_mut(target.kept.get_or_insert_default()).label = kept.own.clone();
+    }
+    target.text = element.text;
+    target.style.font_size = element.style.font_size;
+    target.style.font = element.style.font;
+    if target.kind.is_container() {
+        (target.style.align, target.style.vertical_align) = aligns;
+    }
+    // 便签的文字颜色本来就单独存；其他形状只在文字和边框不同色时记下来
+    let color = element.style.stroke;
+    target.text_color = (target.kind != Kind::Sticky && color != target.style.stroke).then_some(color);
+    if let Some(at) = label_at.filter(|_| target.kind.is_linear()) {
+        target.label_at = at;
+    }
+}
+
+fn takes_label(element: &Element) -> bool {
+    element.kind.is_container() || element.kind.is_linear()
 }
 
 fn pictures_from(value: &Value) -> HashMap<String, Picture> {
@@ -765,20 +826,28 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
     let raw_files = value.get("files").and_then(Value::as_object);
     let live = items
         .iter()
-        .filter(|item| item.get("isDeleted").and_then(Value::as_bool) != Some(true))
+        .filter(|item| item.get("isDeleted").and_then(Value::as_bool) != Some(true) && !shorthand::is_camera(item))
         .count();
     let files = pictures_from(&value);
     let mut parsed: Vec<Parsed> = Vec::new();
     let mut passthrough: Vec<Value> = Vec::new();
     let mut passthrough_files: Map<String, Value> = Map::new();
-    for item in items {
-        if item.get("isDeleted").and_then(Value::as_bool) == Some(true) {
+    let ids = shorthand::Ids::of(items);
+    for (index, item) in items.iter().enumerate() {
+        if item.get("isDeleted").and_then(Value::as_bool) == Some(true) || shorthand::is_camera(item) {
             continue;
         }
-        if let Some(mut p) = element_from(item, &files) {
+        let full = shorthand::complete(item, index, &ids);
+        if let Some(mut p) = element_from(&full, &files) {
             let own = item.as_object().map(kept_fields).unwrap_or_default();
             if !own.is_empty() {
                 p.element.kept = Some(Arc::new(Kept { own, ..Kept::default() }));
+            }
+            // 另外还有绑在它上面的文字元素时，下面合并时以那个为准
+            if takes_label(&p.element)
+                && let Some(label) = shorthand::label(&full).and_then(|label| element_from(&label, &files))
+            {
+                absorb(&mut p.element, label);
             }
             parsed.push(p);
         } else if let Some(obj) = item.as_object() {
@@ -804,35 +873,13 @@ fn load_as(kind: &str, content: &str) -> Option<Loaded> {
         .collect();
     let mut absorbed = Vec::new();
     for (index, container) in labels {
-        let (content, font_size) = (parsed[index].element.text.clone(), parsed[index].element.style.font_size);
-        let font = parsed[index].element.style.font;
-        let color = parsed[index].element.style.stroke;
-        let label_at = parsed[index].label_at;
-        let aligns = parsed[index].aligns;
-        let kept = parsed[index].element.kept.clone();
-        let target = parsed
-            .iter_mut()
-            .find(|item| item.element.id == container && (item.element.kind.is_container() || item.element.kind.is_linear()));
-        if let Some(target) = target {
-            if let Some(kept) = kept {
-                Arc::make_mut(target.element.kept.get_or_insert_default()).label = kept.own.clone();
-            }
-            target.element.text = content;
-            target.element.style.font_size = font_size;
-            target.element.style.font = font;
-            if target.element.kind.is_container() {
-                (target.element.style.align, target.element.style.vertical_align) = aligns;
-            }
-            // 便签的文字颜色本来就单独存；其他形状只在文字和边框不同色时记下来
-            if target.element.kind != Kind::Sticky && color != target.element.style.stroke {
-                target.element.text_color = Some(color);
-            }
-            if let Some(at) = label_at.filter(|_| target.element.kind.is_linear()) {
-                target.element.label_at = at;
-            }
-            absorbed.push(index);
-            merged += 1;
-        }
+        let Some(target) = parsed.iter().position(|item| item.element.id == container && takes_label(&item.element)) else {
+            continue;
+        };
+        let label = parsed[index].clone();
+        absorb(&mut parsed[target].element, label);
+        absorbed.push(index);
+        merged += 1;
     }
     for index in absorbed.into_iter().rev() {
         parsed.remove(index);
@@ -1158,6 +1205,88 @@ mod tests {
         assert_eq!(rect.style.background, None);
         assert_eq!(rect.style.opacity, 100);
         assert!(!rect.style.round);
+    }
+
+    fn scene(elements: &str) -> Loaded {
+        load(&format!(r#"{{"type":"excalidraw","elements":[{elements}]}}"#)).unwrap()
+    }
+
+    #[test]
+    fn labels_written_inside_shapes_and_lines_are_read() {
+        let loaded = scene(
+            r##"{"id":"a","type":"rectangle","x":0,"y":0,"width":160,"height":60,"strokeColor":"#e03131","fontFamily":2,
+                 "label":{"text":"编码器","fontSize":16,"textAlign":"left","verticalAlign":"top"}},
+                {"id":"b","type":"ellipse","x":300,"y":0,"width":160,"height":60,"label":"解码器"},
+                {"id":"c","type":"arrow","x":160,"y":30,"points":[[0,0],[140,0]],"label":{"text":"z","strokeColor":"#1971c2"}},
+                {"id":"d","type":"diamond","x":0,"y":200,"width":90,"height":90,"label":{"text":" "}}"##,
+        );
+        assert_eq!((loaded.elements.len(), loaded.skipped), (4, 0));
+        let [a, b, c, d] = &loaded.elements[..] else { panic!() };
+        assert_eq!((a.text.as_str(), a.style.font_size, a.style.font), ("编码器", 16., Font::Normal));
+        assert_eq!((a.style.align, a.style.vertical_align), (Some(Align::Start), Some(Align::Start)));
+        // 没写颜色时跟着边框
+        assert_eq!(a.text_color, None);
+        assert_eq!((b.text.as_str(), b.style.font_size), ("解码器", Style::default().font_size));
+        assert_eq!((c.text.as_str(), c.text_color), ("z", Some(Color(0x19, 0x71, 0xc2))));
+        assert_eq!(d.text, "");
+        // 保存成标准格式，再打开还是一样
+        let saved = save(&loaded.elements, measure);
+        assert!(!saved.contains(r#""label""#));
+        assert_eq!(load(&saved).unwrap().elements, loaded.elements);
+    }
+
+    #[test]
+    fn a_bound_text_element_wins_over_the_label_written_inside() {
+        let shape = r##"{"id":"a","type":"rectangle","x":0,"y":0,"width":160,"height":60,"label":{"text":"旧","strokeColor":"#e03131"}}"##;
+        // 绑定的文字没写坐标和宽高也认得
+        let bound = r#"{"id":"t","type":"text","text":"新","containerId":"a"}"#;
+        for elements in [format!("{shape},{bound}"), format!("{bound},{shape}")] {
+            let loaded = scene(&elements);
+            assert_eq!((loaded.elements.len(), loaded.skipped), (1, 0));
+            assert_eq!((loaded.elements[0].text.as_str(), loaded.elements[0].text_color), ("新", None));
+        }
+    }
+
+    #[test]
+    fn text_without_a_size_is_measured() {
+        let loaded = scene(
+            r#"{"id":"a","type":"text","x":100,"y":50,"text":"EGFR\n信号","fontSize":18},
+               {"id":"b","type":"text","x":100,"y":50,"text":"EGFR\n信号","fontSize":18,"textAlign":"center","verticalAlign":"middle"},
+               {"id":"c","type":"text","x":100,"y":50,"width":0,"height":0,"text":"EGFR\n信号","fontSize":18,"textAlign":"right"},
+               {"id":"d","type":"text","x":100,"y":50,"width":70,"height":30,"text":"EGFR","textAlign":"center"}"#,
+        );
+        assert_eq!(loaded.skipped, 0);
+        let [a, b, c, d] = &loaded.elements[..] else { panic!() };
+        let font = a.style.font;
+        let (width, height) = (render::measure("EGFR\n信号", 18., font).0, 2. * render::measure("Ag", 18., font).1);
+        assert!(width > 0. && height > 0.);
+        for text in [a, b, c] {
+            assert_eq!((text.width, text.height), (width, height));
+        }
+        assert_eq!((a.x, a.y), (100., 50.));
+        // 居中、靠右时写的坐标是对齐的那个点
+        assert_eq!((b.x, b.y), (100. - width / 2., 50. - height / 2.));
+        assert_eq!((c.x, c.y), (100. - width, 50.));
+        // 写了宽高的照旧
+        assert_eq!((d.x, d.y, d.width, d.height), (100., 50., 70., 30.));
+    }
+
+    #[test]
+    fn missing_ids_points_and_short_bindings_are_filled_in() {
+        let content = r#"{"type":"rectangle","x":0,"y":0,"width":80,"height":40},
+            {"type":"cameraUpdate","x":0,"y":0,"width":800,"height":600},
+            {"id":"element-0","type":"rectangle","x":200,"y":0,"width":80,"height":40},
+            {"type":"arrow","x":80,"y":20,"width":120,"height":0,"start":{"id":"element-0-"},"end":{"id":"element-0"}}"#;
+        let loaded = scene(content);
+        assert_eq!(loaded.skipped, 0);
+        let ids: Vec<&str> = loaded.elements.iter().map(|element| element.id.as_str()).collect();
+        assert_eq!(ids, ["element-0-", "element-0", "element-3"]);
+        let arrow = &loaded.elements[2];
+        assert_eq!(arrow.points, [vec2(0., 0.), vec2(120., 0.)]);
+        assert_eq!(arrow.start_bind, Some(Bind { id: "element-0-".into(), ratio: vec2(1., 0.5) }));
+        assert_eq!(arrow.end_bind, Some(Bind { id: "element-0".into(), ratio: vec2(0., 0.5) }));
+        // 每次读出来都一样
+        assert_eq!(scene(content).elements, loaded.elements);
     }
 
     #[test]

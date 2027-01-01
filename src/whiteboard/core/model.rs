@@ -959,6 +959,24 @@ impl Element {
     }
 
     /// 决定画出来的形状的全部内容，不含位置和角度：移动和旋转时不用重新生成路径。
+    /// 起点、终点是一条顶着形状的横杠（⊣）时，那里的边框朝哪边（长度为 1，指向形状外面）。
+    /// 横杠挨着边框就看不出来了，画的时候要离开一点。
+    pub fn bars_at_shapes(&self) -> [Option<Vec2>; 2] {
+        // 连在外接框的边上时就是那条边的朝向，连在椭圆、菱形的斜边上时取从中心往外的方向
+        const ON_SIDE: f32 = 0.49;
+        [(self.start_head, &self.start_bind), (self.end_head, &self.end_bind)].map(|(head, bind)| {
+            let from_center = bind.as_ref().filter(|_| head == Some(Head::Bar))?.ratio - vec2(0.5, 0.5);
+            let side = if from_center.x.abs() > ON_SIDE {
+                vec2(from_center.x, 0.)
+            } else if from_center.y.abs() > ON_SIDE {
+                vec2(0., from_center.y)
+            } else {
+                from_center
+            };
+            Some(side * (1. / side.length().max(f32::EPSILON)))
+        })
+    }
+
     pub fn hash_shape(&self, state: &mut impl Hasher) {
         self.kind.hash(state);
         self.seed.hash(state);
@@ -968,6 +986,9 @@ impl Element {
         let style = &self.style;
         (style.stroke, style.background, style.fill, style.stroke_style).hash(state);
         (style.roughness, style.round, self.start_head, self.end_head).hash(state);
+        for side in self.bars_at_shapes() {
+            side.map(|side| (side.x.to_bits(), side.y.to_bits())).hash(state);
+        }
         (style.font, style.arrow, self.text_color, &self.date).hash(state);
         (style.align, style.vertical_align, self.flip).hash(state);
         for value in self.crop.iter().flat_map(|crop| [crop.x, crop.y, crop.w, crop.h]) {

@@ -1056,6 +1056,7 @@
   "wb_transparent": "透明",
   "wb_export_scale": "倍率",
   "wb_elements_skipped": "有 {count} 个不支持的元素没有读入",
+  "wb_elements_hidden": "有 {count} 个元素无法显示，保存时会原样保留",
   "doc_opening": "正在打开文档…",
   "wb_loading": "正在载入白板画布…",
   "settings_nav_voice": "语音",

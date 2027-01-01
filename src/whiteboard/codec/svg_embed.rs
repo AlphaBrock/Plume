@@ -236,6 +236,33 @@ mod tests {
     }
 
     #[test]
+    fn heatmaps_stay_visible_in_the_saved_picture() {
+        use crate::media::image_cache;
+        use crate::whiteboard::render::picture;
+        // 画图工具导出的热图：SVG 里放一张位图
+        let png = image_cache::encode_rgba_to_png(&[250, 0, 0, 255].repeat(16), 4, 4).unwrap();
+        let chart = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100"><image width="100" height="100" xlink:href="data:image/png;base64,{}"/></svg>"#,
+            picture::encode_base64(&png)
+        );
+        let (content, size) = picture::from_bytes(chart.into_bytes()).unwrap();
+        let mut board = element(Kind::Image, 0., 0., size.0, size.1);
+        board.picture = Some(content);
+        for outline_text in [false, true] {
+            let saved = export_excalidraw_svg(std::slice::from_ref(&board), measure, true, outline_text).unwrap();
+            // 白板自己读，和在文档里预览，都看得到
+            let tree = image_cache::parse_svg(saved.as_bytes()).unwrap();
+            let (w, h) = (tree.size().width() as u32, tree.size().height() as u32);
+            let mut preview = tiny_skia::Pixmap::new(w, h).unwrap();
+            resvg::render(&tree, tiny_skia::Transform::identity(), &mut preview.as_mut());
+            for pixmap in [preview, picture::render_svg(saved.as_bytes(), w, h).unwrap()] {
+                let middle = pixmap.pixel(w / 2, h / 2).unwrap();
+                assert!(middle.red() > 200 && middle.green() < 60, "{outline_text} {middle:?}");
+            }
+        }
+    }
+
+    #[test]
     fn browser_btoa_latin1_payload_is_decoded() {
         let rect = element(Kind::Ellipse, 0., 0., 50., 50.);
         let json = file::save_compact(std::slice::from_ref(&rect), measure);

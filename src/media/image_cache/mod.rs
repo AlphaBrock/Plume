@@ -9,6 +9,7 @@ mod css_vars;
 mod decode;
 mod disk;
 mod fetch;
+mod nested;
 mod resample;
 mod uri;
 
@@ -24,6 +25,7 @@ use resvg::usvg;
 use crate::platform;
 
 pub(crate) use css_vars::resolve_css_vars;
+pub(crate) use nested::image_resolver;
 
 pub use decode::{
     bgra_pixmap_to_render_image, decode_base64_str, decode_image_bytes, demultiply_rgba_pixmap,

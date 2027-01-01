@@ -145,18 +145,24 @@ pub(super) fn svg_needs_fonts(svg_bytes: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(NEEDLE))
 }
 
-/// 解析 SVG；没有文字的不碰系统字体库。
-pub fn parse_svg(svg_bytes: &[u8]) -> Result<usvg::Tree, String> {
-    let options = if svg_needs_fonts(svg_bytes) {
-        usvg::Options {
-            fontdb: system_fontdb().clone(),
-            font_family: platform::UI_FONT.to_string(),
-            ..Default::default()
-        }
-    } else {
-        usvg::Options::default()
+/// 解析 SVG 的选项；没有文字的不碰系统字体库，嵌在里面的图片见 [`super::image_resolver`]。
+fn svg_options(svg_bytes: &[u8]) -> usvg::Options<'static> {
+    let images = usvg::Options {
+        image_href_resolver: super::image_resolver(svg_options),
+        ..Default::default()
     };
-    parse_svg_with(svg_bytes, &options)
+    if !svg_needs_fonts(svg_bytes) {
+        return images;
+    }
+    usvg::Options {
+        fontdb: system_fontdb().clone(),
+        font_family: platform::UI_FONT.to_string(),
+        ..images
+    }
+}
+
+pub fn parse_svg(svg_bytes: &[u8]) -> Result<usvg::Tree, String> {
+    parse_svg_with(svg_bytes, &svg_options(svg_bytes))
 }
 
 fn parse_svg_with(svg_bytes: &[u8], options: &usvg::Options<'_>) -> Result<usvg::Tree, String> {
@@ -279,26 +285,11 @@ fn rasterize_svg_bytes_inner(
     scale: f32,
     apply_dark_scene_invert: bool,
 ) -> Result<(CachedImage, f32, f32), String> {
-    if !svg_needs_fonts(svg_bytes) {
-        let options = usvg::Options::default();
-        return rasterize_svg_with_options(
-            svg_bytes,
-            max_width,
-            scale,
-            &options,
-            apply_dark_scene_invert,
-        );
-    }
-    let options = usvg::Options {
-        fontdb: system_fontdb().clone(),
-        font_family: platform::UI_FONT.to_string(),
-        ..Default::default()
-    };
     rasterize_svg_with_options(
         svg_bytes,
         max_width,
         scale,
-        &options,
+        &svg_options(svg_bytes),
         apply_dark_scene_invert,
     )
 }

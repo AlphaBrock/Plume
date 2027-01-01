@@ -1056,6 +1056,7 @@
   "wb_transparent": "Transparent",
   "wb_export_scale": "Scale",
   "wb_elements_skipped": "{count} unsupported elements were left out",
+  "wb_elements_hidden": "{count} element(s) cannot be shown; they are kept when you save",
   "doc_opening": "Opening document…",
   "wb_loading": "Loading whiteboard canvas…",
   "settings_nav_voice": "Voice",

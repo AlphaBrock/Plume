@@ -156,8 +156,12 @@ pub fn is_vector(picture: &Picture) -> bool {
 /// 则按需用轻量临时 fontdb（仅包含共享系统字体 + 手写体文件 mmap），绝不常驻 22MB 私有内存。
 fn svg_options(data: &[u8]) -> usvg::Options<'static> {
     let needs_text = data.windows(5).any(|w| w.eq_ignore_ascii_case(b"<text"));
+    let images = usvg::Options {
+        image_href_resolver: crate::media::image_cache::image_resolver(svg_options),
+        ..Default::default()
+    };
     if !needs_text {
-        return usvg::Options::default();
+        return images;
     }
     let needs_hand = data.windows(platform::HAND_FONT.len()).any(|w| w == platform::HAND_FONT.as_bytes());
     let fontdb = if needs_hand
@@ -179,7 +183,7 @@ fn svg_options(data: &[u8]) -> usvg::Options<'static> {
     usvg::Options {
         fontdb,
         font_family: platform::UI_FONT.to_string(),
-        ..Default::default()
+        ..images
     }
 }
 
