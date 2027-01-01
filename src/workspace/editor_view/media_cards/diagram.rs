@@ -207,10 +207,16 @@ impl MarkdownWorkspace {
         .when(has_diagram, |btn| {
             btn.on_click(cx.listener(move |this, _, window, cx| {
                 this.open_mermaid_in_viewer(code_for_zoom.clone(), dark, window, cx);
+                this.viewer_opened_from(block_id);
             }))
         });
 
-        // 时序图：放映到这里时要不要逐步播放，记在源码的 `%% play` 里
+        // 时序图：在放大查看的浮层里逐步播放
+        let play_btn = playable.then(|| {
+            diagram_icon_btn(("mmd-play", block_id), "icons/play.svg", true, locale.text("playback_open"), pal)
+                .on_click(cx.listener(move |this, _, window, cx| this.open_diagram_player(block_id, window, cx)))
+        });
+        // 放映到这里时要不要逐步播放，记在源码的 `%% play` 里
         let in_slides = playable && mermaid_engine::plays_in_slides(code);
         let slides_btn = playable.then(|| {
             let tip = if in_slides { locale.text("playback_in_slides_on") } else { locale.text("playback_in_slides") };
@@ -271,6 +277,7 @@ impl MarkdownWorkspace {
             .items_center()
             .gap(px(2.))
             .child(zoom_btn)
+            .children(play_btn)
             .children(slides_btn)
             .children(playback_btn)
             .child(template_btn)

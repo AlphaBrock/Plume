@@ -832,7 +832,12 @@ pub(in crate::workspace) fn shortcut_sections(locale: Locale) -> Vec<ShortcutSec
                 ShortcutRow::key(
                     locale.text("sc_lightbox_play"),
                     &[&["Space"]],
-                    "image lightbox gif apng webp animation play pause donghua dongtu bofang zanting",
+                    "image lightbox gif apng webp animation sequence diagram play pause donghua dongtu shixutu bofang zanting",
+                ),
+                ShortcutRow::key(
+                    locale.text("sc_lightbox_steps"),
+                    &[&["←"], &["→"]],
+                    "sequence diagram play step next previous shixutu zhubu bofang shangyibu xiayibu",
                 ),
                 ShortcutRow::key(
                     locale.text("copy_image"),

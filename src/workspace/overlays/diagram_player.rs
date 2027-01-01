@@ -15,7 +15,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, FocusHandle, FontWeight, Hsla, ImageSource, IntoElement, MouseButton, ParentElement, Render, RenderImage,
-    Rgba, SharedString, Styled, Window, canvas, div, img, px,
+    Rgba, ScrollDelta, SharedString, Styled, Window, canvas, div, img, px,
 };
 
 use crate::media::image_cache;
@@ -32,6 +32,10 @@ const MAX_ZOOM: f32 = 1.8;
 /// 还没播到的、这种情况不走的步骤有多淡
 const AHEAD: f32 = 0.22;
 const SKIPPED: f32 = 0.07;
+/// 标题一行的高度
+const TITLE_H: f32 = 42.0;
+/// 滚轮一行滚多远
+const LINE: f32 = 30.0;
 /// 左右留白
 const SIDE: f32 = 48.0;
 /// 底图一条多高（像素）；看得见的部分上下再多画这么多屏
@@ -85,9 +89,14 @@ impl Pics {
 pub(in crate::workspace) struct PlayerLayout {
     /// 一个设计单位多少逻辑像素
     pub(in crate::workspace) scale: f32,
+    /// 标题这一行的中线离顶边多远，右边要给别的按钮让出多宽
+    pub(in crate::workspace) title_mid: f32,
+    pub(in crate::workspace) title_right: f32,
     /// 控制条一行的高度，和离底边多远
     pub(in crate::workspace) bar_h: f32,
     pub(in crate::workspace) bottom: f32,
+    /// 正在放映：要盖住下面的页面，控制条给左下角的工具栏、右下角的页码让位
+    pub(in crate::workspace) presenting: bool,
 }
 
 pub(in crate::workspace) struct DiagramPlayer {
@@ -116,6 +125,8 @@ pub(in crate::workspace) struct DiagramPlayer {
     /// 上次滚动位置对应的区域大小和倍率；变了就直接跳过去
     placed: (f32, f32, f32),
     scroll: [Spring; 2],
+    /// 用滚轮看别处时停在哪，换步骤就回到跟着步骤走
+    looking: Option<(f32, f32)>,
     /// 各步骤的不透明度从 `faded` 变到现在该有的样子
     faded: Vec<f32>,
     fade: Spring,
@@ -166,6 +177,7 @@ impl DiagramPlayer {
             stage: Rc::default(),
             placed: (0.0, 0.0, 0.0),
             scroll: [Spring::new(0.0, motion::SPRING_SCROLL).with_rest(motion::PIXEL_REST); 2],
+            looking: None,
             faded: vec![AHEAD; playback.steps.len()],
             fade: Spring::new(1.0, motion::SPRING_POPOVER),
             dot_since: None,
@@ -182,6 +194,10 @@ impl DiagramPlayer {
 
     pub(in crate::workspace) fn set_layout(&mut self, layout: PlayerLayout) {
         self.layout = layout;
+    }
+
+    pub(in crate::workspace) fn focus(&self) -> &FocusHandle {
+        &self.focus
     }
 
     pub(in crate::workspace) fn turns(&self) -> u64 {
@@ -253,6 +269,51 @@ impl DiagramPlayer {
         self.turned(cx);
     }
 
+    /// 查看器里的按键；没用上的返回 `false`。放映时翻页键还要管换页，由放映自己处理
+    pub(in crate::workspace) fn on_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        match key {
+            "space" | "r" => self.toggle(cx),
+            "right" | "down" | "pagedown" => {
+                self.step(true, cx);
+            }
+            "left" | "up" | "pageup" => {
+                self.step(false, cx);
+            }
+            "home" => self.go_to(0, cx),
+            "end" => self.go_to_end(cx),
+            key => match key.parse::<usize>() {
+                Ok(n @ 1..=9) => self.press_case(n - 1, cx),
+                _ => return false,
+            },
+        }
+        true
+    }
+
+    /// 滚轮、触控板：暂时离开当前步骤，看看图的别处
+    pub(in crate::workspace) fn scroll_by(&mut self, delta: ScrollDelta, cx: &mut Context<Self>) {
+        let Some(layers) = self.layers.clone() else { return };
+        let (stage_w, stage_h, zoom) = self.placed;
+        let from = self.looking.unwrap_or_else(|| self.scroll_target(&layers, (stage_w, stage_h), zoom));
+        // 触控板跟手，滚轮一格一格地平滑过去
+        let (dx, dy, smooth) = match delta {
+            ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y), false),
+            ScrollDelta::Lines(l) => (l.x * LINE, l.y * LINE, true),
+        };
+        let along = |from: f32, by: f32, content: f32, stage: f32| {
+            if content <= stage { from } else { (from - by).clamp(0.0, content - stage) }
+        };
+        let to = (
+            along(from.0, dx, layers.size.0 * zoom, stage_w),
+            along(from.1, dy, layers.size.1 * zoom, stage_h),
+        );
+        self.looking = Some(to);
+        if !smooth {
+            self.scroll[0].jump(to.0);
+            self.scroll[1].jump(to.1);
+        }
+        cx.notify();
+    }
+
     fn route_len(&self) -> usize {
         self.selection.route().len()
     }
@@ -275,6 +336,7 @@ impl DiagramPlayer {
 
     fn turned(&mut self, cx: &mut Context<Self>) {
         self.turns += 1;
+        self.looking = None;
         self.fade.jump(0.0);
         if cx.reduce_motion() {
             self.fade.jump(1.0);
@@ -450,8 +512,11 @@ impl DiagramPlayer {
         let zoom = self.zoom(&layers, stage);
 
         // 滚动：换步骤时平滑过去；刚打开、区域大小变了、或者要跨过两屏时直接到位
-        let (tx, ty) = self.scroll_target(&layers, stage, zoom);
         let place = (stage.0, stage.1, zoom);
+        if self.placed != place {
+            self.looking = None;
+        }
+        let (tx, ty) = self.looking.unwrap_or_else(|| self.scroll_target(&layers, stage, zoom));
         let far = (ty - self.scroll[1].value()).abs() > stage.1 * 2.0;
         let jump = self.placed != place || far || cx.reduce_motion();
         self.placed = place;
@@ -870,8 +935,8 @@ impl DiagramPlayer {
             .text("playback_count")
             .replace("{n}", &(self.at + 1).to_string())
             .replace("{total}", &self.route_len().to_string());
-        // 屏幕窄时靠右放，给左下角展开的工具栏让位；右边留出页码
-        let narrow = self.stage.get().0 + 2.0 * SIDE * self.layout.scale < 1100.0;
+        // 放映的屏幕窄时靠右放，给左下角展开的工具栏让位；右边留出页码
+        let narrow = self.layout.presenting && self.stage.get().0 + 2.0 * SIDE * self.layout.scale < 1100.0;
         h_flex()
             .w_full()
             .flex_none()
@@ -890,7 +955,7 @@ impl DiagramPlayer {
                             this.step(false, cx);
                         }),
                     ))
-                    .child(button("player-toggle", icon, format!("{tip} (R)")).primary().on_click(cx.listener(|this, _, window, cx| {
+                    .child(button("player-toggle", icon, format!("{tip} ({})", if self.layout.presenting { "R" } else { "Space" })).primary().on_click(cx.listener(|this, _, window, cx| {
                         window.focus(&this.focus, cx);
                         this.toggle(cx);
                     })))
@@ -939,19 +1004,20 @@ impl Render for DiagramPlayer {
         let scale = self.layout.scale;
         v_flex()
             .size_full()
-            .bg(pal.paper_bg)
+            .when(self.layout.presenting, |d| d.bg(pal.paper_bg))
             .text_color(pal.text)
             .font(theme::ui_font())
             .opacity(self.shown.value().clamp(0.0, 1.0))
             .px(px(SIDE * scale))
-            .pt(px(24.0 * scale))
+            .pt(px((self.layout.title_mid - TITLE_H / 2.0 * scale).max(0.0)))
             .pb(px(self.layout.bottom))
             .child(
                 h_flex()
                     .w_full()
                     .flex_none()
-                    .min_h(px(44.0 * scale))
-                    .pb(px(12.0 * scale))
+                    .min_h(px(TITLE_H * scale))
+                    .mb(px(12.0 * scale))
+                    .pr(px((self.layout.title_right - SIDE * scale).max(0.0)))
                     .gap(px(20.0 * scale))
                     .child(
                         div()

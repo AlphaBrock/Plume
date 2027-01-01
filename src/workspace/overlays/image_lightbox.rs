@@ -4,7 +4,7 @@
 //! Ctrl+滚轮 / 鼠标滚轮 / 触控板捏合以指针为中心缩放，触控板双指滑动或按住拖动平移，双击在适应窗口与 100% 间切换，
 //! 点击图片外的空白处关闭。高清原图后台加载，弹窗关闭即释放。
 //! 矢量图（SVG、Mermaid、白板）放大停稳后，把看得见的那一块按屏幕像素重画一遍盖在上面，多大都清楚。
-//! 表格、轮播图也在这个浮层里看，内容见 `table_viewer`、`page_viewer`；轮播图放大后可以接着翻页。
+//! 表格、轮播图、时序图的逐步播放也在这个浮层里，内容见 `table_viewer`、`page_viewer`、`player_viewer`；轮播图放大后可以接着翻页。
 //! 缩放和拖动的手感在 `pan_zoom`，图片和表格共用。
 
 use std::path::PathBuf;
@@ -28,6 +28,7 @@ use crate::ui::i18n::Locale;
 use crate::ui::{motion, theme};
 use crate::workspace::MarkdownWorkspace;
 
+use super::diagram_player::DiagramPlayer;
 use super::page_viewer::{Deck, PageViewer};
 use super::table_viewer::TableView;
 use super::pan_zoom::{
@@ -1035,6 +1036,8 @@ pub(super) enum ViewerBody {
     Table(gpui_kit::Entity<TableView>),
     /// 轮播图里图文混排的一页
     Page(PageViewer),
+    /// 逐步播放时序图
+    Player(gpui_kit::Entity<DiagramPlayer>),
 }
 
 impl ViewerBody {
@@ -1043,6 +1046,7 @@ impl ViewerBody {
             Self::Image(view) => view.read(cx).focus_handle.clone(),
             Self::Table(view) => view.read(cx).focus.clone(),
             Self::Page(page) => page.focus.clone(),
+            Self::Player(player) => player.read(cx).focus().clone(),
         }
     }
 
@@ -1066,6 +1070,8 @@ pub(in crate::workspace) struct ImageViewer {
     /// 等待系统窗口切完 OS 全屏（最多 90ms）后再起跳 `full` 弹簧，避免窗口重排吃掉前半段过渡
     full_pending: Option<(bool, std::time::Instant)>,
     closing: bool,
+    /// 从哪张图的卡片打开的：关掉时还在写它的源码，光标就回到源码框
+    card: Option<u64>,
     /// 打开时所在的标签：切到别的标签或回到主页就直接收掉
     tab: usize,
     /// 窗口全屏是查看器打开的：退出全屏或关闭查看器时还原
@@ -1081,7 +1087,7 @@ impl ImageViewer {
     pub(super) fn page(&self) -> Option<&PageViewer> {
         match &self.body {
             ViewerBody::Page(page) => Some(page),
-            ViewerBody::Image(_) | ViewerBody::Table(_) => None,
+            ViewerBody::Image(_) | ViewerBody::Table(_) | ViewerBody::Player(_) => None,
         }
     }
 
@@ -1231,10 +1237,18 @@ impl MarkdownWorkspace {
             full: motion::Spring::new(0.0, motion::SPRING_FULLSCREEN),
             full_pending: None,
             closing: false,
+            card: None,
             tab: self.active_tab,
             entered_os_fullscreen: false,
         });
         cx.notify();
+    }
+
+    /// 查看器是从这张图的卡片打开的
+    pub(in crate::workspace) fn viewer_opened_from(&mut self, block_id: u64) {
+        if let Some(v) = self.image_viewer.as_mut() {
+            v.card = Some(block_id);
+        }
     }
 
     /// 轮播图放大后翻一页。正文里的卡片跟着翻，关掉后停在同一页
@@ -1278,7 +1292,11 @@ impl MarkdownWorkspace {
             window.toggle_fullscreen();
         }
         v.full.animate_to_with(0.0, motion::SPRING_LEAVE);
-        window.focus(&self.focus_handle, cx);
+        if v.card.is_some() && v.card == self.editing_mermaid_id {
+            self.mermaid_input.update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
         cx.notify();
     }
 
@@ -1348,6 +1366,12 @@ impl MarkdownWorkspace {
         let chrome_hidden = self.chrome_hidden();
         let base_radius = if chrome_hidden { 0.0 } else { theme::PANEL_RADIUS };
         let left_doc = self.show_home || self.image_viewer.as_ref().is_some_and(|v| v.tab != self.active_tab);
+        // 图画不出来时播放器会自己关掉
+        if let Some(ViewerBody::Player(player)) = self.image_viewer.as_ref().map(|v| &v.body)
+            && player.read(cx).closing()
+        {
+            self.close_image_viewer(window, cx);
+        }
         let v = self.image_viewer.as_mut()?;
         if left_doc && v.entered_os_fullscreen {
             v.entered_os_fullscreen = false;
@@ -1424,6 +1448,11 @@ impl MarkdownWorkspace {
                 let fullscreen = v.is_fullscreen();
                 let settled = if fullscreen { screen.size } else { area.size };
                 self.render_page_viewer(page, v.deck.as_ref(), rect.size, settled, fullscreen, radius, window, cx)
+            }
+            ViewerBody::Player(player) => {
+                let fullscreen = v.is_fullscreen();
+                let settled = if fullscreen { screen.size } else { area.size };
+                self.render_player_viewer(player, rect.size, settled, fullscreen, radius, cx)
             }
         };
         Some(

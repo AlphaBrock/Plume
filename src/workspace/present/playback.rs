@@ -57,7 +57,14 @@ impl SlidePlayback {
 }
 
 pub(super) fn player_layout(layout: ViewportLayout) -> PlayerLayout {
-    PlayerLayout { scale: layout.scale, bar_h: BAR_H, bottom: corner_edges(layout.scale).1 }
+    PlayerLayout {
+        scale: layout.scale,
+        title_mid: 45.0 * layout.scale,
+        title_right: 0.0,
+        bar_h: BAR_H,
+        bottom: corner_edges(layout.scale).1,
+        presenting: true,
+    }
 }
 
 impl Presentation {
@@ -115,10 +122,7 @@ impl MarkdownWorkspace {
         let Some(playback) = Playback::from_source(code) else { return };
         let source = code.clone();
         // 图自己没写标题时用它上面最近的标题
-        let heading = self.doc.blocks[..block].iter().rev().find_map(|b| match b {
-            RichBlock::Heading { content, .. } => Some(content.plain_text()),
-            _ => None,
-        });
+        let heading = self.heading_above(block);
         let Some(p) = self.presentation.as_mut() else { return };
         p.ink.finish();
         p.ink.clear_slide(PLAYER_INK);

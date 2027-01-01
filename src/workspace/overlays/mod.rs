@@ -9,6 +9,7 @@ mod emoji_picker;
 mod floating_bars;
 mod footnote_popover;
 mod page_viewer;
+mod player_viewer;
 mod pan_zoom;
 pub(in crate::workspace) mod table_viewer;
 pub(in crate::workspace) mod image_lightbox;
