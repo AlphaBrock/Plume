@@ -130,3 +130,39 @@ fn bad_arguments_change_nothing() {
     assert_eq!(ws.call("read_board", json!({"path": "a.md"})).unwrap()["boards"], json!([]));
     assert_eq!(ws.text(), "正文\n");
 }
+
+#[test]
+fn redrawing_keeps_the_look_the_user_switched_to() {
+    use crate::whiteboard::figure::Untouched;
+    use crate::whiteboard::interaction::editor::Editor;
+
+    let ws = Ws::new("look", "正文\n");
+    ws.call("draw_board", json!({"path": "a.md", "mermaid": FLOW, "image": false})).unwrap();
+    // 用户打开白板、切成手绘、保存
+    let board = ws.board();
+    let untouched = Untouched::of(&board.elements, &board.extras).unwrap();
+    let mut editor = Editor::new(render::measure, 1);
+    editor.restore(board.elements.clone());
+    editor.set_look(Look::Hand);
+    let mut extras = board.extras.clone();
+    untouched.keep_stamp(&editor.elements, &mut extras);
+    let json = file::save_compact_with_extras(&editor.elements, &extras, render::measure);
+    fs::write(ws.base.join("a.md"), format!("正文\n\n{}\n", fence(&json))).unwrap();
+
+    let redraw = |look: Option<&str>| {
+        let read = ws.call("read_board", json!({"path": "a.md", "image": false})).unwrap();
+        assert_eq!(read["edited_by_user"], false);
+        let mut args = json!({"path": "a.md", "mermaid": format!("{FLOW}\n C --> D[报告]"), "ref": read["ref"], "position": "replace", "image": false});
+        if let Some(look) = look {
+            args["look"] = json!(look);
+        }
+        ws.call("draw_board", args).unwrap();
+        read["look"].clone()
+    };
+    assert_eq!(redraw(None), "hand");
+    let board = ws.board();
+    assert!(Look::Hand.is_on(&board.elements) && board.elements.iter().any(|element| element.text == "报告"));
+    // 明确写了样式就按写的画
+    redraw(Some("paper"));
+    assert!(Look::Paper.is_on(&ws.board().elements));
+}

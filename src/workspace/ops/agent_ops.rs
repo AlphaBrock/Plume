@@ -472,24 +472,33 @@ impl MarkdownWorkspace {
         result
     }
 
-    /// 白板工具要放到后台做的部分。写入前后都在界面线程上，这里先挡掉明显写不进去的
-    fn agent_board_job(&self, tool: &str, ix: usize, a: &Args, cx: &App) -> Result<BoardJob, ToolError> {
-        if tool == "draw_board" {
-            self.agent_check_writable(ix)?;
-            return Ok(BoardJob::Draw(board_ops::draw_args(a)?));
-        }
-        let args = board_ops::read_board_args(a)?;
-        let doc = self.tab_doc(ix);
-        let source_mode = ix == self.active_tab && self.mode != EditorViewMode::Wysiwyg;
-        let (layout, norm) = if source_mode {
+    /// 标签里现在的内容（只读用）；源码模式下以编辑器里的源码为准
+    fn agent_layout(&self, ix: usize, cx: &App) -> (Layout<'_>, String) {
+        if ix == self.active_tab && self.mode != EditorViewMode::Wysiwyg {
             let text = self.current_markdown(cx);
             match Layout::parse(&text) {
                 Some(layout) => (layout, text),
                 None => Layout::from_doc(RichDoc::from_markdown(&text, None)),
             }
         } else {
-            Layout::from_doc_ref(doc)
-        };
+            Layout::from_doc_ref(self.tab_doc(ix))
+        }
+    }
+
+    /// 白板工具要放到后台做的部分。写入前后都在界面线程上，这里先挡掉明显写不进去的
+    fn agent_board_job(&self, tool: &str, ix: usize, a: &Args, cx: &App) -> Result<BoardJob, ToolError> {
+        if tool == "draw_board" {
+            self.agent_check_writable(ix)?;
+            let mut args = board_ops::draw_args(a)?;
+            if args.needs_old_look() {
+                let (layout, norm) = self.agent_layout(ix, cx);
+                args.keep_old_look(&layout, &norm);
+            }
+            return Ok(BoardJob::Draw(args));
+        }
+        let args = board_ops::read_board_args(a)?;
+        let doc = self.tab_doc(ix);
+        let (layout, norm) = self.agent_layout(ix, cx);
         let found = board_ops::find(&layout, &norm, a.opt_str("ref")?)?;
         let path = doc.file_path.as_deref().map(|p| paths::display(&canonical_display(p)));
         Ok(BoardJob::Read { found, args, meta: json!({ "path": path, "mode": "live", "unsaved": doc.dirty }) })

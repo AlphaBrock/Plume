@@ -9,7 +9,7 @@ All notable changes to Plume are documented in this file.
 ### Added
 
 - **AI-Drawn Figures**: Connected AI tools can draw model architecture and experiment flow diagrams as whiteboards in your documents, and you can keep editing them by hand. The AI sees the result and is told about overlaps, text that does not fit, lines crossing shapes, and text too small to print in a paper. Figures you have edited are never overwritten, and your comments stay when a figure is redrawn.
-- **Paper Style**: A new button at the top of the whiteboard switches lines and fonts between clean and hand-drawn. With a selection, only the selected elements change.
+- **Paper Style**: A new button at the top of the whiteboard switches lines and fonts between clean and hand-drawn. With a selection, only the selected elements change. AI tools can still redraw a figure after you switch its whole style, and they keep the style you chose.
 
 ### Improved & Performance
 

@@ -45,6 +45,7 @@ use crate::ui::{motion, theme};
 use crate::whiteboard::codec::file::{self, SceneExtras};
 use crate::whiteboard::core::model::{Color, Element, Rect, Vec2, vec2};
 use crate::whiteboard::core::text_edit;
+use crate::whiteboard::figure::Untouched;
 use crate::whiteboard::interaction::editor::{Editor, Hover, Modifiers, shared_style};
 use crate::whiteboard::render::{Renderer, measure};
 use crate::whiteboard::platform;
@@ -158,6 +159,8 @@ pub struct WhiteboardSession {
     /// 活动/浮层（拖拽元素、选框、手柄、套索、吸附、查找高亮、文字选区/光标、激光笔），仅覆盖紧贴脏矩形
     overlay_layer: Option<(u64, Bounds<Pixels>, Arc<RenderImage>)>,
     extras: SceneExtras,
+    /// AI 画的、打开时还没被用户改过的图，见 [`Untouched`]
+    untouched: Option<Untouched>,
     initial_save_hash: u64,
     /// 最近一次交给崩溃恢复的画布内容
     autosaved: Vec<Element>,
@@ -247,6 +250,7 @@ impl WhiteboardSession {
         cx: &mut Context<Self>,
     ) -> Self {
         platform::set_whiteboard_active(true);
+        let untouched = Untouched::of(&initial_elements, &extras);
         let mut editor = Editor::new(measure, random_seed());
         editor.today = platform::today();
         if !initial_elements.is_empty() {
@@ -320,6 +324,7 @@ impl WhiteboardSession {
             base_drawn: Instant::now(),
             overlay_layer: None,
             extras,
+            untouched,
             initial_save_hash,
             autosaved,
             outcome_taken: false,
@@ -452,7 +457,11 @@ impl WhiteboardSession {
             return None;
         }
         self.autosaved.clone_from(&self.editor.elements);
-        Some((self.autosaved.clone(), self.extras.clone()))
+        let mut extras = self.extras.clone();
+        if let Some(untouched) = &self.untouched {
+            untouched.keep_stamp(&self.autosaved, &mut extras);
+        }
+        Some((self.autosaved.clone(), extras))
     }
 
     pub fn take_outcome(&mut self, cx: &mut Context<Self>) -> Option<SessionOutcome> {
@@ -474,6 +483,9 @@ impl WhiteboardSession {
             let current_hash = save_output_hash(&self.editor.elements, &self.extras);
             (current_hash != self.initial_save_hash).then(|| self.editor.elements.clone())
         };
+        if let (Some(elements), Some(untouched)) = (&saved_elements, &self.untouched) {
+            untouched.keep_stamp(elements, &mut self.extras);
+        }
         Some(SessionOutcome {
             saved_elements,
             extras: std::mem::take(&mut self.extras),

@@ -32,6 +32,8 @@ enum Place {
 
 pub(crate) struct DrawArgs {
     recipe: Recipe,
+    /// 参数里写明了样式；没写时重画沿用原来那张图的
+    look_given: bool,
     place: Place,
     column_mm: f32,
     image: bool,
@@ -74,10 +76,29 @@ pub(crate) fn draw_args(args: &Args) -> Result<DrawArgs, ToolError> {
             palette: choice(args, "palette", Palette::parse, "\"soft\", \"colorblind\", \"gray\"")?,
             look: choice(args, "look", Look::parse, "\"paper\", \"hand\"")?,
         },
+        look_given: args.opt_str("look")?.is_some(),
         place,
         column_mm: column_arg(args)?,
         image: args.opt_bool("image")?.unwrap_or(true),
     })
+}
+
+impl DrawArgs {
+    /// 画之前要先看一眼文档里原来那张图
+    pub(crate) fn needs_old_look(&self) -> bool {
+        !self.look_given && matches!(self.place, Place::Replace(_))
+    }
+
+    /// 重画时没写样式：沿用原来那张图现在的样式，用户切换过的不会被换回去。找不到原图的错误留到写入时报
+    pub(crate) fn keep_old_look(&mut self, layout: &Layout<'_>, norm: &str) {
+        if let Place::Replace(r) = &self.place
+            && self.needs_old_look()
+            && let Ok(index) = layout.resolve_ref(norm, r)
+            && let Some(recipe) = whiteboard_code(&layout.doc.blocks[index]).and_then(Board::read).and_then(|board| board.recipe)
+        {
+            self.recipe.look = recipe.look;
+        }
+    }
 }
 
 /// 检查结果、印刷大小和图片

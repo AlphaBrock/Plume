@@ -4,7 +4,7 @@
 //! - `describe.rs`：把画布列成精简清单（元素、连接关系、文字）给 AI 读
 //!
 //! 画好的图在 `appState` 里记着 Mermaid 源码和画完时的指纹：指纹对得上就是用户没动过，可以整张重画；
-//! 对不上就是用户手改过，不能盖掉。坐标、量字、连线都由这里完成，AI 不写坐标。
+//! 对不上就是用户手改过，不能盖掉。整张切换论文、手绘样式不算手改，存盘时由 [`Untouched`] 更新来历。坐标、量字、连线都由这里完成，AI 不写坐标。
 
 pub mod check;
 pub mod describe;
@@ -45,7 +45,7 @@ pub struct Board {
     pub extras: SceneExtras,
     /// 由 [`compile`] 画出来的图才有
     pub recipe: Option<Recipe>,
-    /// 画完之后用户改过（加评论不算）
+    /// 画完之后用户改过（加评论、整张切换样式不算）
     pub edited: bool,
 }
 
@@ -178,6 +178,46 @@ pub fn scene(recipe: &Recipe, elements: &[Element], old: Option<&Board>) -> Stri
         }),
     );
     save(&state)
+}
+
+/// 打开画布时还没被用户改过的图。存盘时拿它核对：只整张切换过论文、手绘样式的话，把来历改成现在的样子，
+/// 仍算没改过；别的改动（包括只换了其中几个元素）不动来历，照旧算用户改过。
+pub struct Untouched {
+    elements: Vec<Element>,
+    look: Look,
+}
+
+impl Untouched {
+    /// `elements`、`extras` 是刚从文档里读出来的。不是画出来的图、已经改过的图是 None
+    pub fn of(elements: &[Element], extras: &SceneExtras) -> Option<Self> {
+        let stamp = extras.app_state.as_ref()?.get(STAMP)?;
+        if !extras.passthrough.is_empty() || stamp.get("fingerprint")?.as_str()? != fingerprint(elements) {
+            return None;
+        }
+        let look = stamp.get("look").and_then(Value::as_str).and_then(Look::parse).unwrap_or_default();
+        Some(Self { elements: elements.to_vec(), look })
+    }
+
+    /// `elements` 是要存的内容
+    pub fn keep_stamp(&self, elements: &[Element], extras: &mut SceneExtras) {
+        let now = fingerprint(elements);
+        if now == fingerprint(&self.elements) {
+            return;
+        }
+        // 照着点一遍按钮，结果一模一样才算。切过去再切回来时，为手写体撑高的形状不会缩回去，所以两种都要比
+        let mut editor = Editor::new(render::measure, 1);
+        editor.restore(self.elements.clone());
+        let same = [self.look.other(), self.look].into_iter().find(|look| {
+            editor.set_look(*look);
+            fingerprint(&editor.elements) == now
+        });
+        let Some(look) = same else { return };
+        let Some(loaded) = file::load(&file::save_compact_with_extras(elements, &SceneExtras::default(), render::measure)) else { return };
+        if let Some(stamp) = extras.app_state.as_mut().and_then(|state| state.get_mut(STAMP)) {
+            stamp["look"] = json!(look.name());
+            stamp["fingerprint"] = json!(fingerprint(&loaded.elements));
+        }
+    }
 }
 
 /// 画面内容的指纹，评论不算。坐标取整到 1：存取和对齐的零头不算改动。

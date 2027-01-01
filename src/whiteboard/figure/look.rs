@@ -31,6 +31,13 @@ impl Look {
         }
     }
 
+    pub fn other(self) -> Self {
+        match self {
+            Self::Paper => Self::Hand,
+            Self::Hand => Self::Paper,
+        }
+    }
+
     /// 新画一张图用的样式
     pub fn style(self) -> Style {
         let mut style = Style { font_size: FONT_SIZE, fill: FillStyle::Solid, ..Style::default() };

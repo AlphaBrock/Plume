@@ -674,9 +674,11 @@ fn append_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
 
 fn draw_board(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     let path = paths::resolve_writable_markdown(args.str("path")?, &env.roots)?;
-    let drawn = board_ops::draw(board_ops::draw_args(args)?)?;
+    let mut options = board_ops::draw_args(args)?;
     let (orig, src) = load(&path)?;
     let layout = Layout::parse(&src.norm).ok_or_else(unmappable)?;
+    options.keep_old_look(&layout, &src.norm);
+    let drawn = board_ops::draw(options)?;
     let splices = drawn.splices(&layout, &src.norm)?;
     let (bytes, norm) = src.apply(&splices);
     let written = store(&path, &orig, &bytes)?;

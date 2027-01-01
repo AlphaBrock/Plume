@@ -342,7 +342,7 @@ pub(crate) fn definitions() -> Value {
                     },
                     "after_heading": { "type": "string", "description": "Instead of `ref`: heading text (without `#`) whose section to append to" },
                     "palette": { "type": "string", "enum": ["soft", "colorblind", "gray"], "description": "Role colors (default soft)" },
-                    "look": { "type": "string", "enum": ["paper", "hand"], "description": "Clean lines for papers, or hand-drawn (default paper)" },
+                    "look": { "type": "string", "enum": ["paper", "hand"], "description": "Clean lines for papers, or hand-drawn (default paper). With `replace`, omit it to keep the look the user chose" },
                     "column_mm": { "type": "integer", "minimum": 30, "maximum": 1000, "description": COLUMN_DESC },
                     "image": { "type": "boolean", "description": "Include a PNG of the figure (default true)" }
                 }),

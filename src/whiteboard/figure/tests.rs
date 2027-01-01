@@ -208,3 +208,60 @@ fn switching_the_look_is_one_undo_step() {
     editor.undo();
     assert!(editor.look_is(Look::Paper));
 }
+
+#[test]
+fn switching_the_whole_look_is_not_an_edit() {
+    for source in [ARCH, EXPERIMENT] {
+        for (from, to) in [(Look::Paper, Look::Hand), (Look::Hand, Look::Paper)] {
+            let recipe = Recipe { look: from, ..recipe(source) };
+            let opened = Board::read(&scene(&recipe, &compile(&recipe).unwrap(), None)).unwrap();
+            // 打开画布、动手、存盘再读回来
+            let after = |act: &dyn Fn(&mut Editor)| {
+                let untouched = Untouched::of(&opened.elements, &opened.extras).unwrap();
+                let mut editor = Editor::new(render::measure, 7);
+                editor.restore(opened.elements.clone());
+                act(&mut editor);
+                let mut extras = opened.extras.clone();
+                untouched.keep_stamp(&editor.elements, &mut extras);
+                Board::read(&file::save_compact_with_extras(&editor.elements, &extras, render::measure)).unwrap()
+            };
+            let look = |board: &Board| board.recipe.as_ref().unwrap().look;
+            let switched = after(&|editor| editor.set_look(to));
+            assert!(switched.replaceable() && look(&switched) == to);
+            // 关掉再打开，又切回来
+            let again = Untouched::of(&switched.elements, &switched.extras).unwrap();
+            let mut editor = Editor::new(render::measure, 8);
+            editor.restore(switched.elements.clone());
+            editor.set_look(from);
+            let mut extras = switched.extras.clone();
+            again.keep_stamp(&editor.elements, &mut extras);
+            let back = Board::read(&file::save_compact_with_extras(&editor.elements, &extras, render::measure)).unwrap();
+            assert!(back.replaceable() && look(&back) == from);
+
+            let back = after(&|editor| {
+                editor.set_look(to);
+                editor.set_look(from);
+            });
+            assert!(back.replaceable() && look(&back) == from);
+            let undone = after(&|editor| {
+                editor.set_look(to);
+                editor.undo();
+            });
+            assert!(undone.replaceable() && look(&undone) == from);
+
+            // 切换之外还动了别的，或者只切换了一个元素：算改过
+            let moved = after(&|editor| {
+                editor.set_look(to);
+                editor.elements[0].x += 20.;
+            });
+            assert!(moved.edited);
+            let partly = after(&|editor| {
+                let id = node(&editor.elements, if source == ARCH { "Patch" } else { "训练集" }).id.clone();
+                editor.selected.push(id);
+                editor.set_look(to);
+            });
+            assert!(partly.edited);
+            assert!(Untouched::of(&partly.elements, &partly.extras).is_none());
+        }
+    }
+}
