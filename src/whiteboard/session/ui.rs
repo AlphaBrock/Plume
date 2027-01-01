@@ -12,6 +12,7 @@ use crate::ui::i18n::Locale;
 use crate::ui::motion;
 use crate::ui::theme::{self, Palette};
 use crate::whiteboard::core::model::Kind;
+use crate::whiteboard::figure::Look;
 use crate::whiteboard::interaction::editor::{Editor, MAX_ZOOM, MIN_ZOOM, Tool};
 
 use super::{BUTTON_ZOOM, WhiteboardSession};
@@ -56,9 +57,11 @@ impl WhiteboardSession {
             }))
     }
 
-    /// 左上的文件栏：完成并保存、导入、导入 Mermaid、导出、查找、清空。
+    /// 左上的文件栏：完成并保存、导入、导入 Mermaid、论文样式、导出、查找、清空。
     pub(super) fn render_file_bar(&self, pal: Palette, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
         let t = |key| locale.text(key);
+        // 已经是论文样式时再点一下换回手绘
+        let paper = self.editor.look_is(Look::Paper);
         theme::floating_panel(cx)
             .occlude()
             .flex()
@@ -90,6 +93,16 @@ impl WhiteboardSession {
                     |this, window, cx| this.open_mermaid(window, cx),
                 )
                 .selected(self.mermaid_open()),
+            )
+            .child(
+                Self::icon_button(
+                    "wb-look",
+                    "icons/pencil-ruler.svg",
+                    if paper { t("wb_look_hand") } else { t("wb_look_paper") },
+                    cx,
+                    move |this, _, _| this.editor.set_look(if paper { Look::Hand } else { Look::Paper }),
+                )
+                .selected(paper),
             )
             .child(
                 Self::icon_button(

@@ -283,7 +283,7 @@ impl AgentLogItem {
     }
 
     pub(in crate::workspace) fn is_read(&self) -> bool {
-        matches!(self.tool.as_str(), "get_context" | "list_files" | "search" | "read_doc" | "open_doc")
+        matches!(self.tool.as_str(), "get_context" | "list_files" | "search" | "read_doc" | "read_board" | "open_doc")
     }
 
     /// 从活动日志里的一行还原（Plume 启动时载入，含无界面模式下的离线操作）

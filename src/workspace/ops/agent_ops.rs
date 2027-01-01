@@ -18,6 +18,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::{App, Context, Window};
 use serde_json::{Map, Value, json};
 
+use crate::agent::board_ops::{self, BoardDone, BoardJob, Drawn};
 use crate::agent::doc_ops::{self, Layout, Splice};
 use crate::agent::headless::{self, Ctx, HeadlessEnv};
 use crate::agent::pipe::{SESSION_END_TOOL, STATUS_TOOL};
@@ -54,11 +55,25 @@ pub(in crate::workspace) fn remap_leaf(addr: LeafAddr, pairs: &[(usize, usize)],
 
 /// 一块显示的文字；表格这类没有纯文字的块用它的 Markdown 原文
 pub(in crate::workspace) fn block_text(doc: &RichDoc, index: usize, markdown: Option<&str>) -> String {
+    if let Some(text) = board_text(&doc.blocks[index]) {
+        return text;
+    }
     let text = doc.leaf_rendered_text(LeafAddr::Block(index));
     if !text.trim().is_empty() {
         return text;
     }
     markdown.map(|m| m.trim_end().to_string()).unwrap_or_default()
+}
+
+/// 白板按画面里写的字比较，不比较场景 JSON：不然改一个框就算几千个词。读不出来的按原文比
+fn board_text(block: &RichBlock) -> Option<String> {
+    let RichBlock::CodeBlock { code, .. } = block else { return None };
+    if !block.is_whiteboard() {
+        return None;
+    }
+    let loaded = crate::whiteboard::codec::file::load(code.trim())?;
+    let texts = loaded.elements.iter().map(|element| element.text.trim()).filter(|text| !text.is_empty());
+    Some(texts.collect::<Vec<_>>().join("\n"))
 }
 
 /// 留一份改前的块给审阅时画（见 [`OldBlock`]）
@@ -117,7 +132,10 @@ pub(in crate::workspace) fn change_diff(old: &Layout<'_>, old_norm: &str, new: &
     for &(o, n) in pairs.iter().chain(std::iter::once(&(old_len, new_len))) {
         let (olds, news) = (po..o.max(po), pn..n.max(pn));
         let old_texts: Vec<String> = olds.clone().map(|oi| block_text(&old.doc, oi, Some(old.block_markdown(old_norm, oi)))).collect();
-        let new_texts: Vec<String> = news.clone().map(|ni| new.leaf_rendered_text(LeafAddr::Block(ni))).collect();
+        let new_texts: Vec<String> = news
+            .clone()
+            .map(|ni| board_text(&new.blocks[ni]).unwrap_or_else(|| new.leaf_rendered_text(LeafAddr::Block(ni))))
+            .collect();
         // 两个对齐点之间：按顺序给每个旧块找后面第一个足够像的新块配对，找不到就是整块删掉；没配上的新块是整块新加
         let mut next_new = 0usize;
         // 两边都有上千块要配时只往后找一段，免得比较次数按平方涨
@@ -301,6 +319,19 @@ pub(in crate::workspace) struct AgentDiskMeta {
 pub(in crate::workspace) enum AgentCallOutcome {
     Ready(Result<Value, ToolError>),
     Disk(AgentDiskJob),
+    Board(AgentBoardJob),
+}
+
+/// 读、画已打开文档里的白板：排版、检查、出图放到后台，画好再回界面线程写进文档
+pub(in crate::workspace) struct AgentBoardJob {
+    meta: AgentDiskMeta,
+    job: BoardJob,
+}
+
+impl AgentBoardJob {
+    pub(in crate::workspace) fn execute(self) -> (AgentDiskMeta, Result<BoardDone, ToolError>) {
+        (self.meta, self.job.execute())
+    }
 }
 
 impl MarkdownWorkspace {
@@ -365,10 +396,21 @@ impl MarkdownWorkspace {
                 Ok(None) => return AgentCallOutcome::Disk(make_job(self, env, log_dir)),
                 Err(err) => Err(err),
             },
+            "read_board" | "draw_board" => match a.str("path").and_then(|p| self.agent_target(p, &env)) {
+                Ok(Some(ix)) => match self.agent_board_job(tool, ix, &a, cx) {
+                    Ok(job) => {
+                        let meta = AgentDiskMeta { tool: tool.to_string(), args: args.clone(), client: client.map(str::to_string), session };
+                        return AgentCallOutcome::Board(AgentBoardJob { meta, job });
+                    }
+                    Err(err) => Err(err),
+                },
+                Ok(None) => return AgentCallOutcome::Disk(make_job(self, env, log_dir)),
+                Err(err) => Err(err),
+            },
             "edit_doc" | "replace_text" | "append_doc" => {
                 match a.str("path").and_then(|p| self.agent_target(p, &env)) {
                     Ok(Some(ix)) => {
-                        let result = self.agent_edit_open(tool, ix, &a, window, cx);
+                        let result = self.agent_edit_open(tool, ix, &a, None, window, cx);
                         if let Some(dir) = log_dir.as_deref() {
                             activity::append(dir, &headless::log_entry("live", session, tool, client, &a, &result));
                         }
@@ -426,6 +468,61 @@ impl MarkdownWorkspace {
         if tools::is_known(&meta.tool) {
             self.agent_record(&meta.tool, meta.client.as_deref(), meta.session, &a, &result, None);
         }
+        cx.notify();
+        result
+    }
+
+    /// 白板工具要放到后台做的部分。写入前后都在界面线程上，这里先挡掉明显写不进去的
+    fn agent_board_job(&self, tool: &str, ix: usize, a: &Args, cx: &App) -> Result<BoardJob, ToolError> {
+        if tool == "draw_board" {
+            self.agent_check_writable(ix)?;
+            return Ok(BoardJob::Draw(board_ops::draw_args(a)?));
+        }
+        let args = board_ops::read_board_args(a)?;
+        let doc = self.tab_doc(ix);
+        let source_mode = ix == self.active_tab && self.mode != EditorViewMode::Wysiwyg;
+        let (layout, norm) = if source_mode {
+            let text = self.current_markdown(cx);
+            match Layout::parse(&text) {
+                Some(layout) => (layout, text),
+                None => Layout::from_doc(RichDoc::from_markdown(&text, None)),
+            }
+        } else {
+            Layout::from_doc_ref(doc)
+        };
+        let found = board_ops::find(&layout, &norm, a.opt_str("ref")?)?;
+        let path = doc.file_path.as_deref().map(|p| paths::display(&canonical_display(p)));
+        Ok(BoardJob::Read { found, args, meta: json!({ "path": path, "mode": "live", "unsaved": doc.dirty }) })
+    }
+
+    /// 后台画好（读好）之后回到界面线程：画好的图写进文档。期间标签可能关了或切走了，重新找一遍
+    pub(in crate::workspace) fn agent_finish_board_call(
+        &mut self,
+        meta: AgentDiskMeta,
+        done: Result<BoardDone, ToolError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, ToolError> {
+        let empty = Map::new();
+        let a = Args(meta.args.as_object().unwrap_or(&empty));
+        let result = match done {
+            Ok(BoardDone::Read(value)) => Ok(value),
+            Ok(BoardDone::Drawn(drawn)) => match a.str("path").and_then(|p| self.agent_target(p, &self.agent_env())) {
+                Ok(Some(ix)) => self.agent_edit_open(&meta.tool, ix, &a, Some(&drawn), window, cx).map(|mut out| {
+                    drawn.finish(&mut out);
+                    out
+                }),
+                Ok(None) => Err(ToolError::new("busy", "The document was closed in Plume while the figure was being drawn. Retry.")),
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        if tools::is_write(&meta.tool)
+            && let Some(dir) = activity::default_dir()
+        {
+            activity::append(&dir, &headless::log_entry("live", meta.session, &meta.tool, meta.client.as_deref(), &a, &result));
+        }
+        self.agent_record(&meta.tool, meta.client.as_deref(), meta.session, &a, &result, None);
         cx.notify();
         result
     }
@@ -692,13 +789,14 @@ impl MarkdownWorkspace {
     }
 
     /// 把一次修改换算成拼接
-    fn agent_plan<'a>(tool: &str, a: &Args, layout: Layout<'a>, norm: String) -> Result<Plan<'a>, ToolError> {
-        let splices = match tool {
-            "edit_doc" => {
+    fn agent_plan<'a>(tool: &str, a: &Args, board: Option<&Drawn>, layout: Layout<'a>, norm: String) -> Result<Plan<'a>, ToolError> {
+        let splices = match (board, tool) {
+            (Some(board), _) => board.splices(&layout, &norm)?,
+            (None, "edit_doc") => {
                 let edits = headless::parse_edits(a.get("edits"))?;
                 doc_ops::block_edits_to_splices(&layout, &norm, &edits)?
             }
-            "replace_text" => doc_ops::replace_text_splices(
+            (None, "replace_text") => doc_ops::replace_text_splices(
                 &norm,
                 a.str("old_text")?,
                 a.str("new_text")?,
@@ -709,7 +807,8 @@ impl MarkdownWorkspace {
         Ok(Plan { layout, norm, splices })
     }
 
-    fn agent_edit_open(&mut self, tool: &str, ix: usize, a: &Args, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, ToolError> {
+    /// 这个标签现在能不能让 AI 写：文件类型、用户是不是正在输入或画白板、未保存时的设置
+    fn agent_check_writable(&self, ix: usize) -> Result<(), ToolError> {
         let active = ix == self.active_tab;
         // 与无界面模式保持一致：即使已打开非 .md/.markdown 文件（如 .txt/.mdx），AI 写操作仍必须拒绝
         if let Some(p) = self.tab_doc(ix).file_path.as_deref() {
@@ -727,14 +826,29 @@ impl MarkdownWorkspace {
                 "The document has unsaved changes in Plume, and Plume is set to refuse AI edits to documents with unsaved changes. Ask the user to save or discard their changes, then retry.",
             ));
         }
+        Ok(())
+    }
+
+    /// `board` 是 `draw_board` 已经画好的图
+    fn agent_edit_open(
+        &mut self,
+        tool: &str,
+        ix: usize,
+        a: &Args,
+        board: Option<&Drawn>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, ToolError> {
+        self.agent_check_writable(ix)?;
+        let active = ix == self.active_tab;
         if active && self.mode != EditorViewMode::Wysiwyg {
-            return self.agent_edit_source(tool, a, window, cx);
+            return self.agent_edit_source(tool, a, board, window, cx);
         }
         let path = self.tab_doc(ix).file_path.clone();
         let (rebuilt, mut out, pairs, diff, changed) = {
             let doc = self.tab_doc(ix);
             let (layout, norm) = Layout::from_doc_ref(doc);
-            let plan = Self::agent_plan(tool, a, layout, norm)?;
+            let plan = Self::agent_plan(tool, a, board, layout, norm)?;
             let (rebuilt, new_norm, pairs) = doc_ops::rebuild(&plan.layout.doc, &plan.norm, &plan.splices);
             let mut out = doc_ops::change_summary_with(&plan.layout.doc, &rebuilt, &pairs);
             out["path"] = json!(path.as_deref().map(|p| paths::display(&canonical_display(p))));
@@ -857,7 +971,14 @@ impl MarkdownWorkspace {
     }
 
     /// 源码模式的当前标签：在源码文本上拼接
-    fn agent_edit_source(&mut self, tool: &str, a: &Args, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, ToolError> {
+    fn agent_edit_source(
+        &mut self,
+        tool: &str,
+        a: &Args,
+        board: Option<&Drawn>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, ToolError> {
         self.load_parked_source(window, cx);
         let text = self.current_markdown(cx);
         let layout = match Layout::parse(&text) {
@@ -866,7 +987,7 @@ impl MarkdownWorkspace {
             None => return Err(headless::unmappable()),
         };
         let path = self.doc.file_path.clone();
-        let plan = Self::agent_plan(tool, a, layout, text)?;
+        let plan = Self::agent_plan(tool, a, board, layout, text)?;
         let (_, new_text) = doc_ops::Source::from_text(plan.norm.clone()).apply(&plan.splices);
         let mut out = doc_ops::change_summary(&plan.layout.doc, &new_text);
         out["path"] = json!(path.as_deref().map(|p| paths::display(&canonical_display(p))));
@@ -1117,6 +1238,24 @@ mod tests {
         assert_eq!(now, [((id, Some(0), 1), "25"), ((id, Some(1), 0), "香蕉"), ((id, Some(1), 1), "3")]);
         let old: Vec<_> = d.cells.iter().filter(|c| c.now.is_none()).map(|c| c.text.as_str()).collect();
         assert_eq!(old, ["1"]);
+    }
+
+    #[test]
+    fn change_diff_compares_whiteboards_by_their_texts() {
+        use crate::whiteboard::figure::{self, Look, Palette, Recipe};
+        let doc = |flow: &str| {
+            let recipe = Recipe { mermaid: flow.into(), palette: Palette::Soft, look: Look::Paper };
+            let json = figure::scene(&recipe, &figure::compile(&recipe).unwrap(), None);
+            format!("# T\n\n```excalidraw\n{json}\n```\n")
+        };
+        let old = doc("flowchart LR\n A[load data] --> B[train model] --> C[report]");
+        // 改了一处字：按画面里的字算，不按场景 JSON 算，改前那张图留着审阅时画
+        let (d, _) = diff_of(&old, &doc("flowchart LR\n A[load data] --> B[train big model] --> C[report]"));
+        assert_eq!((d.words_added, d.words_removed, d.blocks.len(), d.ghosts.len()), (1, 0, 1, 0));
+        assert!(d.blocks[0].old.block.is_whiteboard() && !d.blocks[0].new_text.contains('{'));
+        // 只改了布局：字没变，仍然配成一对
+        let (d, _) = diff_of(&old, &doc("flowchart TD\n A[load data] --> B[train model] --> C[report]"));
+        assert_eq!((d.words_added, d.words_removed, d.blocks.len(), d.ghosts.len()), (0, 0, 1, 0));
     }
 
     #[test]

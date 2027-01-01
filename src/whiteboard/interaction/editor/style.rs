@@ -1,6 +1,7 @@
 //! 样式面板的操作：颜色线宽等样式、连线类型和两头的箭头。
 
 use crate::whiteboard::core::model::{Align, ArrowKind, Element, Head, Kind, Style};
+use crate::whiteboard::figure::Look;
 
 use super::{Editor, Tool};
 
@@ -89,6 +90,37 @@ impl Editor {
         if self.editing.is_none() && !self.adjusting {
             self.finish();
         }
+    }
+
+    /// 换论文样式、手绘样式管哪些元素：选中的，没选中时是整张图。
+    fn look_targets(&self) -> impl Iterator<Item = &Element> {
+        let all = self.selected.is_empty();
+        self.elements.iter().filter(move |element| Look::applies(element) && (all || self.selected.contains(&element.id)))
+    }
+
+    /// 选中的（没选中时整张图）是不是已经全是这个样子；没有元素时看新元素会用的样式。
+    pub fn look_is(&self, look: Look) -> bool {
+        if self.look_targets().next().is_none() {
+            let mut target = self.style;
+            look.apply(&mut target);
+            return target == self.style;
+        }
+        look.is_on(self.look_targets())
+    }
+
+    /// 一键换成论文样式或手绘样式：只动线条和字体，颜色、线宽、字号不变；之后画的新元素也用它。
+    pub fn set_look(&mut self, look: Look) {
+        self.change(|editor| {
+            look.apply(&mut editor.style);
+            let targets: Vec<String> = editor.look_targets().map(|element| element.id.clone()).collect();
+            for id in &targets {
+                if let Some(element) = editor.element_mut(id) {
+                    look.apply(&mut element.style);
+                }
+                // 两种字体宽窄不一样，装不下的形状撑高一点
+                editor.remeasure(id);
+            }
+        });
     }
 
     /// 文字横着靠哪边。和平时一样就不记。

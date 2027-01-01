@@ -3,6 +3,7 @@
 //! - `interaction/`：无窗口画布交互状态机、查找与双指手势
 //! - `render/`：`tiny-skia` 画布渲染、手绘路径、图片解码（复用 `system_fontdb`）与指针
 //! - `mermaid/`：Mermaid 导入：流程图、状态图、类图（`mermaid-svg` 解析）与 ER、时序、甘特、象限、时间线转成可编辑图形
+//! - `figure/`：科研图：AI 用 Mermaid 画图、论文样式与配色、自动检查、给 AI 读的清单
 //! - `codec/`：Excalidraw v2 JSON、矢量 SVG、`.excalidraw.svg` 双轨元数据与 PNG 导出
 //! - `platform.rs`：Windows GDI 测量池、按需外置手写字体加载与门控 `WndProc`
 //! - `session/`：会话级沉浸式 GPUI 编辑器浮层（打开创建，关闭彻底释放）
@@ -10,6 +11,7 @@
 pub mod codec;
 pub mod core;
 pub mod error;
+pub mod figure;
 pub mod interaction;
 pub mod mermaid;
 pub mod platform;

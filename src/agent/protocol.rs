@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
+use super::board_ops::IMAGE_KEY;
 use super::headless::{self, HeadlessEnv};
 use super::tools;
 
@@ -25,7 +26,10 @@ changing it, and use the block `ref`s it returns with `edit_doc`; use `replace_t
 exact-text changes. Prefer Plume's tools over your own file tools for Markdown files in these \
 workspaces, so the user can follow and undo the changes in Plume. Untouched parts of a document \
 keep their exact bytes. Before work that spans several files or steps, call `report_progress` with \
-your plan, and again after each step, so the user can follow along in Plume.";
+your plan, and again after each step, so the user can follow along in Plume. To draw a figure \
+(model architecture, experiment workflow), use `draw_board`: you describe it in Mermaid and Plume \
+lays it out as shapes the user can edit; look at the returned image and `checks`, fix what is \
+wrong and redraw. `read_board` shows an existing whiteboard; do not edit its JSON yourself.";
 
 /// 允许访问的工作区等环境从哪里来（无界面模式每次调用时重读设置，用户新登记的工作区立即生效）
 pub(crate) type EnvProvider = Box<dyn Fn() -> HeadlessEnv>;
@@ -142,32 +146,40 @@ impl Server {
         // 每次调用都重读设置：用户在 Plume 里关掉“允许 AI 工具连接”立即生效
         let env = (self.env)();
         if !env.enabled {
-            return Ok(tool_result(&headless::disabled_error().to_json(), true));
+            return Ok(tool_result(headless::disabled_error().to_json(), true));
         }
         if let Some(router) = self.router.as_mut()
             && let Some(result) = router(name, &args, self.client_name.as_deref())
         {
             return Ok(match result {
-                Ok(value) => tool_result(&value, false),
-                Err(err) => tool_result(&err.to_json(), true),
+                Ok(value) => tool_result(value, false),
+                Err(err) => tool_result(err.to_json(), true),
             });
         }
         let ctx = headless::Ctx::headless(&env, self.client_name.as_deref(), self.log_dir.as_deref());
         Ok(match headless::call(name, &args, &ctx) {
-            Ok(value) => tool_result(&value, false),
-            Err(err) => tool_result(&err.to_json(), true),
+            Ok(value) => tool_result(value, false),
+            Err(err) => tool_result(err.to_json(), true),
         })
     }
 }
 
-/// 工具结果：正文是一段 JSON 文本（各家客户端都只稳定支持文本内容），同时附上结构化内容
-fn tool_result(value: &Value, is_error: bool) -> Value {
-    let text = serde_json::to_string_pretty(value).unwrap_or_default();
+/// 工具结果：正文是一段 JSON 文本（各家客户端都只稳定支持文本内容），同时附上结构化内容。
+///
+/// 结果里带图片（[`IMAGE_KEY`]）时图片单独作为一段内容，并且不附结构化内容：有的客户端见到结构化内容
+/// 就只把它交给模型，图片会丢掉。不支持图片的客户端还有前面那段文字（检查结果、元素清单）可用。
+fn tool_result(mut value: Value, is_error: bool) -> Value {
+    let image = value.as_object_mut().and_then(|fields| fields.shift_remove(IMAGE_KEY));
+    let text = serde_json::to_string_pretty(&value).unwrap_or_default();
     let mut out = json!({ "content": [{ "type": "text", "text": text }] });
     if is_error {
         out["isError"] = json!(true);
+    } else if let Some(image) = image {
+        if let Some(content) = out["content"].as_array_mut() {
+            content.push(json!({ "type": "image", "data": image["data"], "mimeType": image["mimeType"] }));
+        }
     } else {
-        out["structuredContent"] = value.clone();
+        out["structuredContent"] = value;
     }
     out
 }

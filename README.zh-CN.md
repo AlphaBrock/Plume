@@ -75,7 +75,7 @@
 
 ### AI 协作（预览）
 
-- **接入 AI 工具。** Plume 自带 MCP 服务，可在「设置 → AI 工具」一键接入 Claude Code、Codex、Claude Desktop 和 Antigravity，让它们搜索、读取和修改工作区里的文档。默认关闭。
+- **接入 AI 工具。** Plume 自带 MCP 服务，可在「设置 → AI 工具」一键接入 Claude Code、Codex、Claude Desktop 和 Antigravity，让它们搜索、读取和修改工作区里的文档，也能把架构图、流程图画成可编辑的白板。默认关闭。
 - **逐处审阅。** AI 的改动在正文里用红绿标出，可以逐处查看，再保留或撤销。
 - **AI 面板。** 右侧面板显示进度、待审阅的文件和每一步的时间线；删除等操作要先经你同意。
 

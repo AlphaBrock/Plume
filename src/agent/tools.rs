@@ -98,6 +98,7 @@ pub(crate) fn block_kind(block: &RichBlock) -> &'static str {
     }
 }
 
+const COLUMN_DESC: &str = "Column width in mm the figure will be printed at, to check text size (default 89, single column; 183 is double)";
 const PATH_DESC: &str = "Absolute path, or a path relative to a workspace folder";
 
 /// 工具名是否存在
@@ -111,14 +112,14 @@ pub(crate) fn is_known(name: &str) -> bool {
 pub(crate) fn is_write(name: &str) -> bool {
     matches!(
         name,
-        "create_doc" | "edit_doc" | "replace_text" | "append_doc" | "rename_doc" | "delete_doc"
+        "create_doc" | "edit_doc" | "replace_text" | "append_doc" | "rename_doc" | "delete_doc" | "draw_board"
     )
 }
 
 /// 只读的工具：不改文档，用户还在考虑要不要允许别的操作时也可以先执行。
 /// 桥接进程每次调用前先问一遍窗口状态，这一问被挡住的话，后面的只读调用也发不出来
 pub(crate) fn is_read_only(name: &str) -> bool {
-    matches!(name, super::pipe::STATUS_TOOL | "get_context" | "list_files" | "search" | "read_doc")
+    matches!(name, super::pipe::STATUS_TOOL | "get_context" | "list_files" | "search" | "read_doc" | "read_board")
 }
 
 fn tool(name: &str, title: &str, description: &str, input: Value, read_only: bool, destructive: bool) -> Value {
@@ -295,6 +296,60 @@ pub(crate) fn definitions() -> Value {
             ),
             false,
             false,
+        ),
+        tool(
+            "read_board",
+            "Read a whiteboard",
+            "Read a whiteboard (an ```excalidraw block) in a Markdown document: an image of it, its shapes \
+             and texts, what each line connects, the user's comments, and `checks` (overlaps, text that does \
+             not fit, lines through shapes, text too small in print). Figures made with `draw_board` also \
+             return their `mermaid` source to change and redraw. Without `ref`, reads the only whiteboard \
+             or lists them all.",
+            object(
+                json!({
+                    "path": { "type": "string", "description": PATH_DESC },
+                    "ref": { "type": "string", "description": "Block ref of the whiteboard" },
+                    "column_mm": { "type": "integer", "minimum": 30, "maximum": 1000, "description": COLUMN_DESC },
+                    "image": { "type": "boolean", "description": "Include a PNG of the whiteboard (default true)" }
+                }),
+                &["path"],
+            ),
+            true,
+            false,
+        ),
+        tool(
+            "draw_board",
+            "Draw a figure on a whiteboard",
+            "Draw a scientific figure (model architecture, experiment workflow, pipeline) as an editable \
+             whiteboard in a Markdown document. Describe it in Mermaid; Plume does the layout, so never write \
+             coordinates. Use flowchart (with subgraph for modules), stateDiagram-v2, classDiagram, \
+             sequenceDiagram or timeline. Color nodes by role with `:::input`, `:::process`, `:::emphasis`, \
+             `:::output`, e.g. `A[Image]:::input --> B[Encoder]:::emphasis`; use `-.->` for skip or optional \
+             links and `<br/>` for line breaks. Write formulas with Unicode (λ‖x‖²), not LaTeX. Do not draw \
+             data plots or make up numbers, and tell the user which relations you were unsure about. Returns \
+             an image, `checks` to fix, and the block's `ref`: to improve the figure, call again with that \
+             `ref` and `position: \"replace\"`. A whiteboard the user has edited by hand is never replaced \
+             (`edited_by_user`).",
+            object(
+                json!({
+                    "path": { "type": "string", "description": PATH_DESC },
+                    "mermaid": { "type": "string", "description": "Mermaid source, without the code fence" },
+                    "ref": { "type": "string", "description": "Block ref to place the figure at (default: end of the document)" },
+                    "position": {
+                        "type": "string",
+                        "enum": ["after", "before", "replace"],
+                        "description": "Where to put it relative to `ref` (default after); `replace` redraws a whiteboard"
+                    },
+                    "after_heading": { "type": "string", "description": "Instead of `ref`: heading text (without `#`) whose section to append to" },
+                    "palette": { "type": "string", "enum": ["soft", "colorblind", "gray"], "description": "Role colors (default soft)" },
+                    "look": { "type": "string", "enum": ["paper", "hand"], "description": "Clean lines for papers, or hand-drawn (default paper)" },
+                    "column_mm": { "type": "integer", "minimum": 30, "maximum": 1000, "description": COLUMN_DESC },
+                    "image": { "type": "boolean", "description": "Include a PNG of the figure (default true)" }
+                }),
+                &["path", "mermaid"],
+            ),
+            false,
+            true,
         ),
         tool(
             "rename_doc",

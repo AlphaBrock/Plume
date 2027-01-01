@@ -101,8 +101,9 @@ impl MarkdownWorkspace {
                 {
                     view.inserts.entry(key).or_default().extend(emphasis(&d.new_text, &d.inserted));
                 }
-                // 只多了字：旧的那行和新的一样，不用重复一遍。文字没变就是只改了格式，要看到旧的才知道变了什么
-                if !d.deleted.is_empty() || d.inserted.is_empty() {
+                // 只多了字：旧的那行和新的一样，不用重复一遍。文字没变就是只改了格式，要看到旧的才知道变了什么。
+                // 白板总要看到改前的图，布局和连线的变化在文字上看不出来
+                if !d.deleted.is_empty() || d.inserted.is_empty() || d.old.block.is_whiteboard() {
                     let marked = emphasis(&d.old_text, &d.deleted);
                     view.above.entry(d.block).or_default().push(Ghost { old: d.old.clone(), text: d.old_text.clone(), marked });
                 }

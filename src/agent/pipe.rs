@@ -89,7 +89,7 @@ fn intern_code(code: &str) -> &'static str {
         "invalid_arguments", "not_found", "ambiguous", "outside_workspace", "unsupported_file", "stale_ref",
         "busy", "denied", "unsaved_conflict", "conflict", "already_exists", "too_large", "io_error",
         "unsupported_layout", "unknown_tool", "unavailable", "protocol_mismatch", "unsupported",
-        "needs_confirmation",
+        "needs_confirmation", "edited_by_user",
     ];
     KNOWN.iter().copied().find(|k| *k == code).unwrap_or("internal_error")
 }

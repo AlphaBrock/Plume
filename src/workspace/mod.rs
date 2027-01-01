@@ -402,6 +402,14 @@ async fn run_agent_call(
             weak.update(cx, |this, cx| this.agent_finish_disk_call(meta, disk_res, cx))
                 .unwrap_or_else(|_| Err(closing()))
         }
+        Some(ops::agent_ops::AgentCallOutcome::Board(job)) => {
+            let (meta, done) = cx.background_executor().spawn(async move { job.execute() }).await;
+            handle
+                .update(cx, |_, window, cx| weak.update(cx, |this, cx| this.agent_finish_board_call(meta, done, window, cx)))
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_else(|| Err(closing()))
+        }
         None => Err(closing()),
     }
 }

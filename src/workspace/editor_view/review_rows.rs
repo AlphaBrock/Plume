@@ -17,7 +17,7 @@ use crate::workspace::chrome::diff_mark::{DiffKind, Edge, row_backdrop};
 
 use super::static_block::{StaticMetrics, raw_code, static_indent};
 
-/// 代码、图表、HTML 这类块的旧内容按原文显示，最多显示这么多行（白板的原文可以有几千行）
+/// 代码、图表、HTML 这类块的旧内容按原文显示，最多显示这么多行；白板不看原文，画出改前那张图
 const RAW_LINES: usize = 12;
 const RAW_LINE_CHARS: usize = 400;
 
@@ -144,6 +144,10 @@ impl MarkdownWorkspace {
             Some(node) => self.render_static_node(
                 "ghost-blk", block, &node, &g.old.nest, None, metrics, rcx, pal, locale, window, cx,
             ),
+            None if block.is_whiteboard() => match block {
+                RichBlock::CodeBlock { id, code, .. } => self.render_whiteboard_before(*id, code, pal, locale, window, cx),
+                _ => div().into_any_element(),
+            },
             None => {
                 let text = clip_raw(&g.text);
                 let dark = theme::is_dark(cx);

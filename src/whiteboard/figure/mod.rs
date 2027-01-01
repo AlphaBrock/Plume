@@ -1,0 +1,224 @@
+//! 科研图（模型架构图、实验流程图）：AI 写 Mermaid，这里排版成画布上能继续编辑的元素。
+//! - `look.rs`：论文样式和手绘样式，按输入、处理、重点、输出上色的几套配色
+//! - `check.rs`：自动检查重叠、文字溢出、连线穿过形状、印刷字号
+//! - `describe.rs`：把画布列成精简清单（元素、连接关系、文字）给 AI 读
+//!
+//! 画好的图在 `appState` 里记着 Mermaid 源码和画完时的指纹：指纹对得上就是用户没动过，可以整张重画；
+//! 对不上就是用户手改过，不能盖掉。坐标、量字、连线都由这里完成，AI 不写坐标。
+
+pub mod check;
+pub mod describe;
+pub mod look;
+
+use std::fmt::Write as _;
+
+use serde_json::{Map, Value, json};
+
+use crate::whiteboard::codec::file::{self, SceneExtras};
+use crate::whiteboard::codec::export::encode_png;
+use crate::whiteboard::core::model::{Element, Head, Kind};
+use crate::whiteboard::interaction::editor::Editor;
+use crate::whiteboard::{mermaid, render};
+
+pub use look::{Look, Palette};
+
+/// `appState` 里记图的来历用的键
+const STAMP: &str = "plumeFigure";
+/// 给 AI 看的图最长的边多少像素：再大客户端也会自己缩小
+const PREVIEW_EDGE: f32 = 1568.;
+/// 小图最多放大多少倍
+const PREVIEW_SCALE: f32 = 2.;
+/// 给 AI 看的图最多多少字节；超过就缩小重画
+const PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+
+/// 一张图是怎么画出来的
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recipe {
+    pub mermaid: String,
+    pub palette: Palette,
+    pub look: Look,
+}
+
+/// 读出来的一块白板
+pub struct Board {
+    pub elements: Vec<Element>,
+    pub extras: SceneExtras,
+    /// 由 [`compile`] 画出来的图才有
+    pub recipe: Option<Recipe>,
+    /// 画完之后用户改过（加评论不算）
+    pub edited: bool,
+}
+
+impl Board {
+    /// 空的围栏块当作空白板；内容坏了是 None
+    pub fn read(source: &str) -> Option<Self> {
+        if source.trim().is_empty() {
+            return Some(Self { elements: Vec::new(), extras: SceneExtras::default(), recipe: None, edited: false });
+        }
+        let loaded = file::load(source.trim())?;
+        let stamp = loaded.extras.app_state.as_ref().and_then(|state| state.get(STAMP));
+        let text = |key: &str| stamp.and_then(|stamp| stamp.get(key)).and_then(Value::as_str);
+        let recipe = text("mermaid").map(|mermaid| Recipe {
+            mermaid: mermaid.to_string(),
+            palette: text("palette").and_then(Palette::parse).unwrap_or_default(),
+            look: text("look").and_then(Look::parse).unwrap_or_default(),
+        });
+        let edited = recipe.is_some()
+            && (!loaded.extras.passthrough.is_empty() || text("fingerprint") != Some(fingerprint(&loaded.elements).as_str()));
+        Some(Self { elements: loaded.elements, extras: loaded.extras, recipe, edited })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.elements.is_empty() && self.extras.passthrough.is_empty()
+    }
+
+    /// 整张重画会不会盖掉用户画的东西
+    pub fn replaceable(&self) -> bool {
+        self.is_empty() || (self.recipe.is_some() && !self.edited)
+    }
+
+    /// 评论：重画时带到新图上
+    pub fn comments(&self) -> impl Iterator<Item = &Element> {
+        self.elements.iter().filter(|element| element.kind == Kind::Comment)
+    }
+
+    /// 除了评论之外的元素
+    pub fn drawn(&self) -> Vec<&Element> {
+        self.elements.iter().filter(|element| element.kind != Kind::Comment).collect()
+    }
+}
+
+/// 第一行正文写的是哪种图
+fn diagram_type(source: &str) -> String {
+    let (body, _) = mermaid::split_config(source);
+    let line = body.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with("%%")).unwrap_or_default();
+    line.split(|c: char| c.is_whitespace() || c == ';' || c == ':').next().unwrap_or_default().to_string()
+}
+
+/// 图里可以直接用 `:::input`、`:::process`、`:::emphasis`、`:::output` 上色；自己写了同名 classDef 的以自己的为准。
+fn with_roles(source: &str, kind: &str, palette: Palette) -> String {
+    let mut out = source.trim_end().to_string();
+    if !matches!(kind, "flowchart" | "graph" | "flowchart-v2" | "stateDiagram" | "stateDiagram-v2" | "erDiagram") {
+        return out;
+    }
+    let defined = |role: &str| {
+        source.lines().filter_map(|line| line.trim().strip_prefix("classDef ")).any(|rest| {
+            rest.split_whitespace().next().is_some_and(|names| names.split(',').any(|name| name == role))
+        })
+    };
+    for (role, fill, stroke) in palette.roles() {
+        if !defined(role) {
+            let _ = write!(out, "\nclassDef {role} fill:{fill},stroke:{stroke},color:#1e1e1e");
+        }
+    }
+    out
+}
+
+/// 把 Mermaid 排成画布元素，并经过编辑器同一套连线、画框对齐，打开画布时不会再动一次。
+pub fn compile(recipe: &Recipe) -> Result<Vec<Element>, String> {
+    let kind = diagram_type(&recipe.mermaid);
+    let diagram = mermaid::render(&with_roles(&recipe.mermaid, &kind, recipe.palette))?;
+    let mut elements = mermaid::lay_out(&diagram, recipe.look.style())?;
+    if elements.is_empty() {
+        return Err("the diagram is empty".into());
+    }
+    if elements.iter().all(|element| element.kind == Kind::Image) {
+        return Err(format!(
+            "`{kind}` diagrams cannot be turned into editable shapes. Use flowchart, stateDiagram-v2, classDiagram, erDiagram, sequenceDiagram, gantt, quadrantChart or timeline."
+        ));
+    }
+    // 流程图、状态图的箭头只表示方向，论文里用实心三角；类图、时序图的箭头样子本身有含义，不动
+    if recipe.look == Look::Paper && matches!(kind.as_str(), "flowchart" | "graph" | "flowchart-v2" | "stateDiagram" | "stateDiagram-v2") {
+        for head in elements.iter_mut().flat_map(|element| [&mut element.start_head, &mut element.end_head]) {
+            if *head == Some(Head::Arrow) {
+                *head = Some(Head::Triangle);
+            }
+        }
+    }
+    Ok(aligned(elements))
+}
+
+/// 经过一遍编辑器打开画布时的对齐
+fn aligned(elements: Vec<Element>) -> Vec<Element> {
+    let mut editor = Editor::new(render::measure, 1);
+    editor.restore(elements);
+    editor.elements
+}
+
+/// 画好的图连同来历写成场景 JSON。`old` 是要换掉的那张图，上面的评论带过来。
+pub fn scene(recipe: &Recipe, elements: &[Element], old: Option<&Board>) -> String {
+    let mut elements = elements.to_vec();
+    let mut comments: Vec<Element> = old.into_iter().flat_map(Board::comments).cloned().collect();
+    if !comments.is_empty() {
+        for comment in &mut comments {
+            // 贴着的形状没有了：留在原来的位置上
+            if comment.on.as_ref().is_some_and(|on| !elements.iter().any(|element| element.id == on.id)) {
+                comment.on = None;
+            }
+        }
+        elements.extend(comments);
+        elements = aligned(elements);
+    }
+    let mut state = Map::new();
+    state.insert("viewBackgroundColor".into(), json!("#ffffff"));
+    state.insert("gridSize".into(), Value::Null);
+    let save = |state: &Map<String, Value>| {
+        let extras = SceneExtras { app_state: Some(Value::Object(state.clone())), ..SceneExtras::default() };
+        file::save_compact_with_extras(&elements, &extras, render::measure)
+    };
+    // 指纹按存盘再读回来的样子算，和以后核对时看到的是同一份
+    let print = file::load(&save(&state)).map(|loaded| fingerprint(&loaded.elements)).unwrap_or_default();
+    state.insert(
+        STAMP.into(),
+        json!({
+            "mermaid": recipe.mermaid,
+            "palette": recipe.palette.name(),
+            "look": recipe.look.name(),
+            "fingerprint": print,
+        }),
+    );
+    save(&state)
+}
+
+/// 画面内容的指纹，评论不算。坐标取整到 1：存取和对齐的零头不算改动。
+/// 单独的文字不算宽高：换一台电脑、换了字体，量出来的宽度不一样。
+fn fingerprint(elements: &[Element]) -> String {
+    let mut text = String::new();
+    for e in elements.iter().filter(|element| element.kind != Kind::Comment) {
+        let style = &e.style;
+        let size = if e.kind == Kind::Text { (0., 0.) } else { (e.width.round(), e.height.round()) };
+        let bind = |bind: &Option<crate::whiteboard::core::model::Bind>| bind.as_ref().map(|bind| bind.id.clone());
+        let points: Vec<_> = e.points.iter().map(|point| (point.x.round() as i64, point.y.round() as i64)).collect();
+        let _ = writeln!(
+            text,
+            "{:?}",
+            (
+                (&e.id, e.kind, e.x.round() as i64, e.y.round() as i64, size.0 as i64, size.1 as i64, (e.angle * 100.).round() as i64),
+                (&e.text, e.text_color, style.stroke, style.background, style.fill, (style.stroke_width * 10.).round() as i64),
+                (style.stroke_style, style.roughness, style.round, style.opacity, (style.font_size * 10.).round() as i64, style.font),
+                (points, bind(&e.start_bind), bind(&e.end_bind), e.start_head, e.end_head),
+                (&e.frame, &e.groups, e.locked, e.flip, e.picture.as_ref().map(|picture| &picture.id)),
+            )
+        );
+    }
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    format!("{hash:016x}")
+}
+
+/// 给 AI 看的 PNG：白底，长边收进 [`PREVIEW_EDGE`]。空画布是 None。
+pub fn preview_png(elements: &[&Element]) -> Option<Vec<u8>> {
+    let area = render::export_area(elements)?;
+    let mut scale = (PREVIEW_EDGE / area.w.max(area.h).max(1.)).min(PREVIEW_SCALE);
+    let mut renderer = render::Renderer::default();
+    for _ in 0..4 {
+        let png = encode_png(&render::export(&mut renderer, elements, scale, true)?).ok()?;
+        if png.len() <= PREVIEW_BYTES {
+            return Some(png);
+        }
+        scale *= 0.6;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

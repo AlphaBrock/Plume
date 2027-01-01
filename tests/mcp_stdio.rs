@@ -119,6 +119,15 @@ fn mcp_session_over_stdio() {
     assert_eq!(recv()["result"]["structuredContent"]["created"], true);
     assert!(workspace.join("sub").join("new.md").is_file());
 
+    // 画图：结果里带图片，文档里多一块白板
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": {"name": "draw_board", "arguments": {"path": "sub/new.md", "mermaid": "flowchart LR\n A[输入]:::input --> B[模型]"}}
+    }));
+    let drawn = recv();
+    assert_eq!(drawn["result"]["content"][1]["type"], "image", "{drawn}");
+    assert!(std::fs::read_to_string(workspace.join("sub").join("new.md")).unwrap().contains("```excalidraw"));
+
     drop(send); // 关闭标准输入，桥接进程应自行退出
     let status = child.wait().unwrap();
     assert!(status.success(), "exit status {status:?}");
@@ -129,7 +138,7 @@ fn mcp_session_over_stdio() {
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["tool"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(tools, ["edit_doc", "edit_doc", "create_doc"]);
+    assert_eq!(tools, ["edit_doc", "edit_doc", "create_doc", "draw_board"]);
     assert!(log.contains("\"client\":\"e2e\""));
 
     let _ = std::fs::remove_dir_all(&profile);

@@ -108,7 +108,7 @@ fn tools_list_describes_every_tool() {
         names,
         [
             "get_context", "list_files", "search", "read_doc", "create_doc", "edit_doc", "replace_text",
-            "append_doc", "rename_doc", "delete_doc", "report_progress", "open_doc"
+            "append_doc", "read_board", "draw_board", "rename_doc", "delete_doc", "report_progress", "open_doc"
         ]
     );
     let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
@@ -299,4 +299,19 @@ fn every_tool_is_denied_while_access_is_turned_off() {
     let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(body["code"], "denied");
     assert!(body["message"].as_str().unwrap().contains("Allow AI tools to connect"));
+}
+
+#[test]
+fn images_become_image_content_and_leave_the_json() {
+    let plain = tool_result(json!({"path": "a.md"}), false);
+    assert_eq!(plain["content"].as_array().unwrap().len(), 1);
+    assert_eq!(plain["structuredContent"], json!({"path": "a.md"}));
+
+    let out = tool_result(json!({"ref": "b1~0", IMAGE_KEY: {"mimeType": "image/png", "data": "QUJD"}, "checks": []}), false);
+    let content = out["content"].as_array().unwrap();
+    assert_eq!(content[1], json!({"type": "image", "data": "QUJD", "mimeType": "image/png"}));
+    let text: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, json!({"ref": "b1~0", "checks": []}));
+    // 只认结构化内容的客户端会丢掉图片，所以带图时不附
+    assert!(out.get("structuredContent").is_none());
 }

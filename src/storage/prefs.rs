@@ -151,7 +151,7 @@ impl AgentConfirmLevel {
         match tool {
             "delete_doc" => self != Self::Relaxed,
             "rename_doc" => matches!(self, Self::Cautious | Self::Always),
-            "create_doc" | "edit_doc" | "replace_text" | "append_doc" => self == Self::Always,
+            "create_doc" | "edit_doc" | "replace_text" | "append_doc" | "draw_board" => self == Self::Always,
             _ => false,
         }
     }

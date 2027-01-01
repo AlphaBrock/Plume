@@ -11,6 +11,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::activity;
+use super::board_ops;
 use super::doc_ops::{self, BlockEdit, Layout, Source};
 use super::paths;
 use super::tools::{self, Args, MAX_BLOCKS, MAX_LIST_FILES, MAX_SEARCH_LINES, ToolError, block_kind, block_ref};
@@ -102,6 +103,8 @@ pub(crate) fn call(name: &str, args: &Value, ctx: &Ctx) -> Result<Value, ToolErr
         "list_files" => list_files(&args, env),
         "search" => search(&args, env, ctx.overlay),
         "read_doc" => read_doc(&args, env),
+        "read_board" => read_board(&args, env),
+        "draw_board" => draw_board(&args, env),
         "create_doc" => create_doc(&args, env),
         "edit_doc" => edit_doc(&args, env),
         "replace_text" => replace_text(&args, env),
@@ -417,6 +420,20 @@ fn read_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     read_output(&path, &src.norm, None, &ra, meta)
 }
 
+fn read_board(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let path = paths::resolve_existing_markdown(args.str("path")?, &env.roots)?;
+    let options = board_ops::read_board_args(args)?;
+    let (_, src) = load(&path)?;
+    let layout = Layout::parse(&src.norm);
+    // 定位不了每一块的原文时照样能读，只是不能改
+    let (layout, norm) = match layout {
+        Some(layout) => (layout, src.norm),
+        None => Layout::from_doc(RichDoc::from_markdown(&src.norm, None)),
+    };
+    let found = board_ops::find(&layout, &norm, args.opt_str("ref")?)?;
+    board_ops::read(found, &options, &json!({ "path": paths::display(&path), "mode": "headless" }))
+}
+
 /// 按 `view` 组织 `read_doc` 的结果。`doc` 是这段文本对应的文档（已打开的标签直接给内存文档，
 /// 块引用和之后 `edit_doc` 定位用的是同一份）；`None` 时按需解析。`meta` 里的字段原样带上。
 pub(crate) fn read_output(path: &Path, text: &str, doc: Option<&RichDoc>, ra: &ReadArgs, meta: Value) -> Result<Value, ToolError> {
@@ -653,6 +670,19 @@ fn append_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
     let (bytes, norm) = src.apply(&[splice]);
     let written = store(&path, &orig, &bytes)?;
     Ok(write_result(&path, &layout.doc, &norm, written))
+}
+
+fn draw_board(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {
+    let path = paths::resolve_writable_markdown(args.str("path")?, &env.roots)?;
+    let drawn = board_ops::draw(board_ops::draw_args(args)?)?;
+    let (orig, src) = load(&path)?;
+    let layout = Layout::parse(&src.norm).ok_or_else(unmappable)?;
+    let splices = drawn.splices(&layout, &src.norm)?;
+    let (bytes, norm) = src.apply(&splices);
+    let written = store(&path, &orig, &bytes)?;
+    let mut out = write_result(&path, &layout.doc, &norm, written);
+    drawn.finish(&mut out);
+    Ok(out)
 }
 
 fn rename_doc(args: &Args, env: &HeadlessEnv) -> Result<Value, ToolError> {

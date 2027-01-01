@@ -27,6 +27,9 @@ use crate::whiteboard::codec::svg_embed;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::editor_view::media_cards::{diagram_card_shell, diagram_icon_btn};
 
+/// 改前那张图量到实际宽度之前先按多宽画
+const BEFORE_EST_WIDTH: f32 = 680.;
+
 /// 白板图片（`.excalidraw.svg`）里取出的场景：按图片缓存里那张图的指针记账，
 /// 图被重新加载（本地文件改过）时指针变了就重读一次
 #[derive(Default)]
@@ -402,6 +405,42 @@ impl MarkdownWorkspace {
             preview.is_rendering.then(|| locale.text("wb_rendering").into()),
             // 放映时不要卡片上的操作按钮
             if self.presenting() { div().into_any_element() } else { actions_row },
+            None,
+            body,
+        )
+    }
+
+    /// 审阅 AI 改动时显示的改前那张图：只能看，双击放大。`block_id` 是留底那份旧块自己的编号
+    pub(super) fn render_whiteboard_before(
+        &self,
+        block_id: u64,
+        code: &str,
+        pal: Palette,
+        locale: Locale,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let dark = crate::ui::theme::is_dark(cx);
+        let avail_w = self.measured_avail_w(block_id, BEFORE_EST_WIDTH);
+        let font_epoch = crate::whiteboard::platform::hand_font_epoch();
+        let src_key = self.board_src_key(block_id, code, dark, font_epoch);
+        let preview = self.board_preview(block_id, src_key, code, pal, dark, locale, window.scale_factor(), avail_w, cx);
+        let source = code.to_string();
+        let body = self.board_body(
+            block_id,
+            avail_w,
+            preview.el,
+            move |this, window, cx| this.open_board_in_viewer(source.clone(), window, cx),
+            cx,
+        );
+        diagram_card_shell(
+            ("wb-before", block_id),
+            pal,
+            false,
+            brand_icon(pal),
+            format!("{} · {}", locale.text("wb_title"), locale.text("wb_before")),
+            preview.is_rendering.then(|| locale.text("wb_rendering").into()),
+            div().into_any_element(),
             None,
             body,
         )

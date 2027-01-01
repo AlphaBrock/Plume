@@ -6,8 +6,14 @@ All notable changes to Plume are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **AI-Drawn Figures**: Connected AI tools can draw model architecture and experiment flow diagrams as whiteboards in your documents, and you can keep editing them by hand. The AI sees the result and is told about overlaps, text that does not fit, lines crossing shapes, and text too small to print in a paper. Figures you have edited are never overwritten, and your comments stay when a figure is redrawn.
+- **Paper Style**: A new button at the top of the whiteboard switches lines and fonts between clean and hand-drawn. With a selection, only the selected elements change.
+
 ### Improved & Performance
 
+- When you review AI changes, a whiteboard now shows the figure as it was before instead of a block of data.
 - **Zoom and Drag Enlarged Tables**: An enlarged table now works like an image. The wheel zooms at the pointer (10%–500%), dragging moves it, and a double click zooms in or back. Buttons at the bottom zoom too, and one of them shows the whole table. Text, formulas and images stay sharp, and lines never re-wrap.
 
 ### Fixed
