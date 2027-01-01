@@ -1,16 +1,19 @@
-//! 科研图（模型架构图、实验流程图）：AI 写 Mermaid，这里排版成画布上能继续编辑的元素。
+//! 科研图：AI 写 Mermaid（模型架构图、实验流程图）或者科研图描述（通路图、机制图、分面板的图），
+//! 这里排版成画布上能继续编辑的元素。
+//! - `spec.rs`：科研图描述，位置写在网格上
 //! - `look.rs`：论文样式和手绘样式，按输入、处理、重点、输出上色的几套配色
 //! - `check.rs`：自动检查重叠、文字溢出、连线穿过形状、印刷字号
 //! - `paper.rs`：画框的毫米宽度、印出来的字号，和导出时的一页
 //! - `describe.rs`：把画布列成精简清单（元素、连接关系、文字）给 AI 读
 //!
-//! 画好的图在 `appState` 里记着 Mermaid 源码和画完时的指纹：指纹对得上就是用户没动过，可以整张重画；
+//! 画好的图在 `appState` 里记着源码和画完时的指纹：指纹对得上就是用户没动过，可以整张重画；
 //! 对不上就是用户手改过，不能盖掉。整张切换论文、手绘样式不算手改，存盘时由 [`Untouched`] 更新来历。坐标、量字、连线都由这里完成，AI 不写坐标。
 
 pub mod check;
 pub mod describe;
 pub mod look;
 pub mod paper;
+pub mod spec;
 
 use std::fmt::Write as _;
 
@@ -33,10 +36,18 @@ const PREVIEW_SCALE: f32 = 2.;
 /// 给 AI 看的图最多多少字节；超过就缩小重画
 const PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 
+/// AI 写的是什么
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Mermaid(String),
+    /// 科研图描述，见 `spec.rs`
+    Figure(Value),
+}
+
 /// 一张图是怎么画出来的
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recipe {
-    pub mermaid: String,
+    pub source: Source,
     pub palette: Palette,
     pub look: Look,
 }
@@ -60,8 +71,10 @@ impl Board {
         let loaded = file::load(source.trim())?;
         let stamp = loaded.extras.app_state.as_ref().and_then(|state| state.get(STAMP));
         let text = |key: &str| stamp.and_then(|stamp| stamp.get(key)).and_then(Value::as_str);
-        let recipe = text("mermaid").map(|mermaid| Recipe {
-            mermaid: mermaid.to_string(),
+        let figure = || stamp.and_then(|stamp| stamp.get("figure")).cloned().map(Source::Figure);
+        let source = text("mermaid").map(|mermaid| Source::Mermaid(mermaid.to_string())).or_else(figure);
+        let recipe = source.map(|source| Recipe {
+            source,
             palette: text("palette").and_then(Palette::parse).unwrap_or_default(),
             look: text("look").and_then(Look::parse).unwrap_or_default(),
         });
@@ -116,10 +129,14 @@ fn with_roles(source: &str, kind: &str, palette: Palette) -> String {
     out
 }
 
-/// 把 Mermaid 排成画布元素，并经过编辑器同一套连线、画框对齐，打开画布时不会再动一次。
+/// 排成画布元素，并经过编辑器同一套连线、画框对齐，打开画布时不会再动一次。
 pub fn compile(recipe: &Recipe) -> Result<Vec<Element>, String> {
-    let kind = diagram_type(&recipe.mermaid);
-    let diagram = mermaid::render(&with_roles(&recipe.mermaid, &kind, recipe.palette))?;
+    let mermaid = match &recipe.source {
+        Source::Mermaid(mermaid) => mermaid,
+        Source::Figure(figure) => return spec::compile(figure, recipe.palette, recipe.look),
+    };
+    let kind = diagram_type(mermaid);
+    let diagram = mermaid::render(&with_roles(mermaid, &kind, recipe.palette))?;
     let mut elements = mermaid::lay_out(&diagram, recipe.look.style())?;
     if elements.is_empty() {
         return Err("the diagram is empty".into());
@@ -170,15 +187,15 @@ pub fn scene(recipe: &Recipe, elements: &[Element], old: Option<&Board>) -> Stri
     };
     // 指纹按存盘再读回来的样子算，和以后核对时看到的是同一份
     let print = file::load(&save(&state)).map(|loaded| fingerprint(&loaded.elements)).unwrap_or_default();
-    state.insert(
-        STAMP.into(),
-        json!({
-            "mermaid": recipe.mermaid,
-            "palette": recipe.palette.name(),
-            "look": recipe.look.name(),
-            "fingerprint": print,
-        }),
-    );
+    let mut stamp = Map::new();
+    match &recipe.source {
+        Source::Mermaid(mermaid) => stamp.insert("mermaid".into(), json!(mermaid)),
+        Source::Figure(figure) => stamp.insert("figure".into(), figure.clone()),
+    };
+    for (key, text) in [("palette", recipe.palette.name()), ("look", recipe.look.name()), ("fingerprint", print.as_str())] {
+        stamp.insert(key.into(), json!(text));
+    }
+    state.insert(STAMP.into(), Value::Object(stamp));
     save(&state)
 }
 

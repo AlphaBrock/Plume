@@ -29,6 +29,7 @@ use draw::elements;
 #[cfg(test)]
 use draw::{EDGE_LABEL_RATIO, NODE_FONT_SIZE, NOTE_FILL};
 use read::{from_class, from_flowchart, from_state};
+pub(crate) use draw::label_shape;
 pub(crate) use style::{NodeStyle, Styles, apply_style};
 #[cfg(test)]
 use text::{entities, generics, plain};

@@ -99,6 +99,20 @@ pub(crate) fn block_kind(block: &RichBlock) -> &'static str {
 }
 
 const COLUMN_DESC: &str = "Column width in mm the figure will be printed at, to check text size (default 89, single column; 183 is double)";
+/// `draw_board` 里科研图描述的写法（见 `whiteboard/figure/spec.rs`）
+const FIGURE_DESC: &str = "Instead of `mermaid`: a figure with panels, regions and nodes placed on a grid of [column, row] \
+(0-based, fractions allowed). Fields: `title`, `width_mm` (adds a frame that prints exactly this wide, e.g. 89 or 183), \
+`regions`, `nodes`, `edges`; or `panels`: a list of {id, title, regions, nodes, edges}, with optional `panel_columns`. \
+Node: {id, label or tex, at: [column, row], shape: box|round|ellipse|circle|diamond|cylinder|hexagon|slanted|double|text|formula, \
+role: input|process|emphasis|output, fill, stroke}. \
+Region (drawn behind nodes): {id, label, kind: area|cell|nucleus|organelle|membrane, from: [column, row], to: [column, row], \
+role, fill, stroke, dashed}; it covers the cells from `from` up to but not including `to`, so a membrane can be \
+{from: [0, 0.9], to: [4, 1.1]} with a receptor at [1, 0.5]. \
+Edge: {from, to, kind: activate|inhibit|line|both, label, dashed, route: elbow|straight|curve, from_side, to_side: top|right|bottom|left}; \
+`inhibit` ends in ⊣. Example: {\"width_mm\": 89, \"regions\": [{\"id\": \"cell\", \"label\": \"Cytoplasm\", \"kind\": \"cell\", \
+\"from\": [0, 0], \"to\": [2, 1]}], \"nodes\": [{\"id\": \"RAF\", \"label\": \"RAF\", \"at\": [0, 0]}, {\"id\": \"MEK\", \"label\": \"MEK\", \
+\"at\": [1, 0], \"role\": \"emphasis\"}, {\"id\": \"drug\", \"label\": \"Trametinib\", \"at\": [2, 0], \"shape\": \"hexagon\"}], \
+\"edges\": [{\"from\": \"RAF\", \"to\": \"MEK\"}, {\"from\": \"drug\", \"to\": \"MEK\", \"kind\": \"inhibit\"}]}";
 const PATH_DESC: &str = "Absolute path, or a path relative to a workspace folder";
 
 /// 工具名是否存在
@@ -303,7 +317,7 @@ pub(crate) fn definitions() -> Value {
             "Read a whiteboard (an ```excalidraw block) in a Markdown document: an image of it, its shapes \
              and texts, what each line connects, the user's comments, and `checks` (overlaps, text that does \
              not fit, lines through shapes, text too small in print). Figures made with `draw_board` also \
-             return their `mermaid` source to change and redraw. Without `ref`, reads the only whiteboard \
+             return their `mermaid` or `figure` source to change and redraw. Without `ref`, reads the only whiteboard \
              or lists them all.",
             object(
                 json!({
@@ -320,12 +334,14 @@ pub(crate) fn definitions() -> Value {
         tool(
             "draw_board",
             "Draw a figure on a whiteboard",
-            "Draw a scientific figure (model architecture, experiment workflow, pipeline) as an editable \
-             whiteboard in a Markdown document. Describe it in Mermaid; Plume does the layout, so never write \
-             coordinates. Use flowchart (with subgraph for modules), stateDiagram-v2, classDiagram, \
-             sequenceDiagram or timeline. Color nodes by role with `:::input`, `:::process`, `:::emphasis`, \
-             `:::output`, e.g. `A[Image]:::input --> B[Encoder]:::emphasis`; use `-.->` for skip or optional \
-             links and `<br/>` for line breaks. Write formulas with Unicode (λ‖x‖²), not LaTeX. Do not draw \
+            "Draw a scientific figure as an editable whiteboard in a Markdown document; Plume does the layout. \
+             For model architectures, workflows and pipelines write `mermaid`: flowchart (with subgraph for \
+             modules), stateDiagram-v2, classDiagram, sequenceDiagram or timeline. Color nodes by role with \
+             `:::input`, `:::process`, `:::emphasis`, `:::output`, e.g. `A[Image]:::input --> B[Encoder]:::emphasis`; \
+             use `-.->` for skip or optional links. For pathways, mechanisms \
+             and multi-panel figures, where position carries meaning (inside the nucleus, on the membrane), \
+             write `figure`. A node label that is only `$…$` is typeset as a LaTeX formula; in other text use \
+             Unicode (λ‖x‖²). `<br/>` breaks a line. Do not draw \
              data plots or make up numbers, and tell the user which relations you were unsure about. Returns \
              an image, `checks` to fix, and the block's `ref`: to improve the figure, call again with that \
              `ref` and `position: \"replace\"`. A whiteboard the user has edited by hand is never replaced \
@@ -334,6 +350,7 @@ pub(crate) fn definitions() -> Value {
                 json!({
                     "path": { "type": "string", "description": PATH_DESC },
                     "mermaid": { "type": "string", "description": "Mermaid source, without the code fence" },
+                    "figure": { "type": "object", "description": FIGURE_DESC },
                     "ref": { "type": "string", "description": "Block ref to place the figure at (default: end of the document)" },
                     "position": {
                         "type": "string",
@@ -346,7 +363,7 @@ pub(crate) fn definitions() -> Value {
                     "column_mm": { "type": "integer", "minimum": 30, "maximum": 1000, "description": COLUMN_DESC },
                     "image": { "type": "boolean", "description": "Include a PNG of the figure (default true)" }
                 }),
-                &["path", "mermaid"],
+                &["path"],
             ),
             false,
             true,

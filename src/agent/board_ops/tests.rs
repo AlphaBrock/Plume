@@ -166,3 +166,41 @@ fn redrawing_keeps_the_look_the_user_switched_to() {
     redraw(Some("paper"));
     assert!(Look::Paper.is_on(&ws.board().elements));
 }
+
+#[test]
+fn a_described_figure_is_drawn_read_back_and_redrawn() {
+    let ws = Ws::new("figure", "正文\n");
+    let figure = json!({
+        "title": "图 2", "width_mm": 89,
+        "nodes": [
+            { "id": "RAF", "label": "RAF", "at": [0, 0] }, { "id": "MEK", "label": "MEK", "at": [1, 0], "role": "emphasis" },
+            { "id": "drug", "label": "曲美替尼", "at": [1, 1], "shape": "hexagon" }
+        ],
+        "edges": [{ "from": "RAF", "to": "MEK" }, { "from": "drug", "to": "MEK", "kind": "inhibit" }]
+    });
+    let out = ws.call("draw_board", json!({"path": "a.md", "figure": figure, "image": false})).unwrap();
+    assert_eq!(out["checks"], json!([]));
+    assert_eq!((&out["print"]["width_mm"], &out["print"]["column_mm"]), (&json!(89.0), &json!(89)));
+    let read = ws.call("read_board", json!({"path": "a.md", "image": false})).unwrap();
+    assert_eq!((&read["figure"], &read["replaceable"]), (&figure, &json!(true)));
+    let inhibit = read["connections"].as_array().unwrap().iter().find(|line| line["from"] == "drug").unwrap();
+    assert_eq!((&inhibit["to"], &inhibit["end_head"]), (&json!("MEK"), &json!("bar")));
+
+    // 有的客户端把对象写成文字；改了再整张重画
+    let mut next = figure;
+    next["nodes"][0]["label"] = json!("B-RAF");
+    let args = json!({"path": "a.md", "figure": next.to_string(), "ref": read["ref"], "position": "replace", "image": false});
+    ws.call("draw_board", args).unwrap();
+    assert!(ws.board().elements.iter().any(|element| element.text == "B-RAF"));
+
+    next["edges"][0]["to"] = json!("MEKK");
+    let before = ws.text();
+    for args in [json!({"figure": next}), json!({"figure": next, "mermaid": FLOW}), json!({"figure": "{"}), json!({})] {
+        let mut args = args;
+        args["path"] = json!("a.md");
+        assert_eq!(ws.call("draw_board", args.clone()).unwrap_err().code, "invalid_arguments", "{args}");
+    }
+    let err = ws.call("draw_board", json!({"path": "a.md", "figure": next})).unwrap_err();
+    assert!(err.message.contains("no node or region `MEKK`"), "{}", err.message);
+    assert_eq!(ws.text(), before);
+}

@@ -9,14 +9,14 @@ use super::doc_ops::{self, BlockEdit, Layout, Splice};
 use super::tools::{Args, ToolError, block_ref};
 use crate::markdown::richtext::RichBlock;
 use crate::whiteboard::core::model::Element;
-use crate::whiteboard::figure::{self, Board, Look, Palette, Recipe, check, describe};
+use crate::whiteboard::figure::{self, Board, Look, Palette, Recipe, Source, check, describe};
 use crate::whiteboard::render::picture::encode_base64;
 
 /// 工具结果里放图片的键：协议层取出来变成图片内容，不混在 JSON 文字里
 pub(crate) const IMAGE_KEY: &str = "__image";
 
-/// Mermaid 源码最长多少字节
-const MAX_MERMAID_BYTES: usize = 64 * 1024;
+/// 源码最长多少字节
+const MAX_SOURCE_BYTES: usize = 64 * 1024;
 /// 一篇文档里有多块白板时，每块列出前几段文字
 const SAMPLE_TEXTS: usize = 5;
 
@@ -54,10 +54,27 @@ fn choice<T: Default>(args: &Args, key: &str, parse: fn(&str) -> Option<T>, allo
     }
 }
 
+/// 有的客户端把对象写成一段 JSON 文字传过来
+fn unwrapped(figure: &Value) -> Result<Value, ToolError> {
+    match figure {
+        Value::String(text) => serde_json::from_str(text).map_err(|err| ToolError::invalid(format!("`figure` is not valid JSON: {err}"))),
+        other => Ok(other.clone()),
+    }
+}
+
 pub(crate) fn draw_args(args: &Args) -> Result<DrawArgs, ToolError> {
-    let mermaid = args.str("mermaid")?;
-    if mermaid.len() > MAX_MERMAID_BYTES {
-        return Err(ToolError::new("too_large", "`mermaid` is longer than 64 KB; split the figure"));
+    let source = match (args.opt_str("mermaid")?, args.get("figure")) {
+        (Some(_), Some(_)) => return Err(ToolError::invalid("Use either `mermaid` or `figure`, not both")),
+        (Some(mermaid), None) => Source::Mermaid(mermaid.replace("\r\n", "\n").trim_matches('\n').to_string()),
+        (None, Some(figure)) => Source::Figure(unwrapped(figure)?),
+        (None, None) => return Err(ToolError::invalid("`mermaid` (string) or `figure` (object) is required")),
+    };
+    let size = match &source {
+        Source::Mermaid(mermaid) => mermaid.len(),
+        Source::Figure(figure) => figure.to_string().len(),
+    };
+    if size > MAX_SOURCE_BYTES {
+        return Err(ToolError::new("too_large", "The figure source is longer than 64 KB; split the figure"));
     }
     let block = args.opt_str("ref")?.map(str::to_string);
     let heading = args.opt_str("after_heading")?.map(str::to_string);
@@ -72,7 +89,7 @@ pub(crate) fn draw_args(args: &Args) -> Result<DrawArgs, ToolError> {
     };
     Ok(DrawArgs {
         recipe: Recipe {
-            mermaid: mermaid.replace("\r\n", "\n").trim_matches('\n').to_string(),
+            source,
             palette: choice(args, "palette", Palette::parse, "\"soft\", \"colorblind\", \"gray\"")?,
             look: choice(args, "look", Look::parse, "\"paper\", \"hand\"")?,
         },
@@ -104,6 +121,7 @@ impl DrawArgs {
 /// 检查结果、印刷大小和图片
 fn report(elements: &[&Element], column_mm: f32, image: bool) -> Map<String, Value> {
     let mut out = Map::new();
+    let column_mm = check::page_width(elements).unwrap_or(column_mm);
     let mut checks = check::issues(elements);
     checks.extend(check::print_issues(elements, column_mm));
     out.insert("checks".into(), json!(checks));
@@ -135,8 +153,12 @@ pub(crate) struct Drawn {
 
 /// 排版、检查、出图（慢）
 pub(crate) fn draw(args: DrawArgs) -> Result<Drawn, ToolError> {
-    let elements = figure::compile(&args.recipe)
-        .map_err(|err| ToolError::invalid(format!("Plume could not draw this Mermaid diagram: {err}")))?;
+    let elements = figure::compile(&args.recipe).map_err(|err| {
+        ToolError::invalid(match args.recipe.source {
+            Source::Mermaid(_) => format!("Plume could not draw this Mermaid diagram: {err}"),
+            Source::Figure(_) => format!("Plume could not draw this figure: {err}"),
+        })
+    })?;
     let refs: Vec<&Element> = elements.iter().collect();
     let report = report(&refs, args.column_mm, args.image);
     Ok(Drawn { recipe: args.recipe, elements, place: args.place, report })
@@ -264,7 +286,10 @@ pub(crate) fn read(found: Found, args: &ReadBoardArgs, meta: &Value) -> Result<V
             // 能不能用 draw_board 整张重画
             out.insert("replaceable".into(), json!(board.replaceable()));
             if let Some(recipe) = &board.recipe {
-                out.insert("mermaid".into(), json!(recipe.mermaid));
+                match &recipe.source {
+                    Source::Mermaid(mermaid) => out.insert("mermaid".into(), json!(mermaid)),
+                    Source::Figure(figure) => out.insert("figure".into(), figure.clone()),
+                };
                 out.insert("palette".into(), json!(recipe.palette.name()));
                 out.insert("look".into(), json!(recipe.look.name()));
                 out.insert("edited_by_user".into(), json!(board.edited));

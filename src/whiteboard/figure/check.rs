@@ -1,11 +1,11 @@
 //! 自动检查一张图：重叠、文字装不下、连线穿过形状、印到纸上字有多大。结果是给 AI 看的英文句子，照着改了重画。
 
 use crate::whiteboard::core::layout;
-use crate::whiteboard::core::model::{Element, Kind, Rect, Vec2, vec2};
+use crate::whiteboard::core::model::{Element, Form, Kind, Rect, Vec2, vec2};
 use crate::whiteboard::core::{route, tex};
 use crate::whiteboard::render::{self, formula};
 
-use super::paper::{POINTS_PER_MM, smallest_text};
+use super::paper::{POINTS_PER_MM, Page, smallest_text};
 
 /// 期刊单栏、双栏的宽度（Nature；IEEE 单栏 88.9 差不多、双栏 182），和图最高能排多高
 pub const SINGLE_COLUMN: f32 = 89.;
@@ -20,6 +20,8 @@ const MAX_POINTS: f32 = 8.;
 const TOLERANCE: f32 = 1.;
 /// 菱形、椭圆的外接框四角是空的，往里收外接框的这么多再比
 const ROUND_INSET: f32 = 0.15;
+/// 双层边框的形状比另一个大这么多倍才当作区室
+const WALL_RATIO: f32 = 3.;
 /// 一次最多报多少条，每条里的文字最多多少个字符
 const MAX_ISSUES: usize = 20;
 const MAX_NAME: usize = 24;
@@ -70,6 +72,18 @@ fn same_group(a: &Element, b: &Element) -> bool {
     a.groups.iter().any(|group| b.groups.contains(group))
 }
 
+fn is_membrane(element: &Element) -> bool {
+    element.form() == Some(Form::Membrane)
+}
+
+/// 受体、通道本来就横在膜上：压着细胞膜、或者骑在有膜的区室边上，不算重叠，盖住字才算
+fn straddles(outer: &Element, inner: &Element) -> bool {
+    let size = |element: &Element| element.aabb().w * element.aabb().h;
+    let walled = outer.form() == Some(Form::Walled) && size(outer) > size(inner) * WALL_RATIO;
+    inner.kind.is_shape()
+        && (is_membrane(outer) || walled && text_area(outer).is_none_or(|label| !label.intersects(inner.aabb())))
+}
+
 /// 图的问题，没有就是空的。图面和字都按画布坐标比，不受缩放影响。
 pub fn issues(elements: &[&Element]) -> Vec<String> {
     let mut out = Vec::new();
@@ -84,7 +98,7 @@ pub fn issues(elements: &[&Element]) -> Vec<String> {
 
     for (i, (a, area_a)) in solid.iter().enumerate() {
         for (j, (b, area_b)) in solid.iter().enumerate().skip(i + 1) {
-            if !area_a.intersects(*area_b) || same_group(a, b) {
+            if !area_a.intersects(*area_b) || same_group(a, b) || straddles(a, b) || straddles(b, a) {
                 continue;
             }
             // 一个整个在另一个里面：当作底板，只要没盖住底板上的字
@@ -120,10 +134,16 @@ pub fn issues(elements: &[&Element]) -> Vec<String> {
         let title = || if line.text.trim().is_empty() { connection(line, elements) } else { name(line) };
         for (element, area) in &solid {
             // 线头就在里面的是连着的、或者是垫在下面的底板
-            if !bound(element) && !area.contains(first) && !area.contains(last) && route::blocked(&trace, &[*area]) {
+            if !bound(element) && !is_membrane(element) && !area.contains(first) && !area.contains(last) && route::blocked(&trace, &[*area]) {
                 out.push(format!("The line {} passes through {}.", title(), name(element)));
             }
-            if label.is_some_and(|label| label.intersects(*area) && !area.contains_rect(label)) {
+            // 从区域外面连到里面的线，字压着区域的边很平常，不盖住区域的名称就行
+            let enters = area.contains(first) != area.contains(last);
+            let blocks = if enters { text_area(element) } else { Some(*area) };
+            if let (Some(label), Some(blocks)) = (label, blocks)
+                && label.intersects(blocks)
+                && (enters || !area.contains_rect(*label))
+            {
                 out.push(format!("The label {} overlaps {}.", name(line), name(element)));
             }
         }
@@ -163,13 +183,25 @@ fn connection(line: &Element, elements: &[&Element]) -> String {
     format!("{} → {}", end(&line.start_bind), end(&line.end_bind))
 }
 
+/// 整张图放在一个定了印刷宽度的画框里时，是哪个画框的宽度
+pub fn page_width(elements: &[&Element]) -> Option<f32> {
+    Page::of(elements, &[])?.width_mm
+}
+
 /// 整张图缩到 `column_mm` 宽、一页高以内，印出来多大、最小的字多大。图本来就小时不放大到撑满：
-/// 最小的字有 [`MAX_POINTS`] 就够了。空画布是 None。
+/// 最小的字有 [`MAX_POINTS`] 就够了。
+/// 图放在定了印刷宽度的画框里时照画框算，不看 `column_mm`。空画布是 None。
 pub fn print(elements: &[&Element], column_mm: f32) -> Option<Print> {
-    let area = render::extent(elements.iter().copied())?;
+    let framed = Page::of(elements, &[]).filter(|page| page.width_mm.is_some());
+    let area = match &framed {
+        Some(page) => page.area,
+        None => render::extent(elements.iter().copied())?,
+    };
     let smallest = smallest_text(elements.iter().copied());
     let mut scale = (column_mm / area.w.max(1.)).min(PAGE_HEIGHT / area.h.max(1.));
-    if let Some(size) = smallest {
+    if let Some(mm) = framed.and_then(|page| page.width_mm) {
+        scale = mm / area.w.max(1.);
+    } else if let Some(size) = smallest {
         scale = scale.min(MAX_POINTS / POINTS_PER_MM / size.max(1.));
     }
     Some(Print {
@@ -181,6 +213,8 @@ pub fn print(elements: &[&Element], column_mm: f32) -> Option<Print> {
 
 /// 放进 `column_mm` 宽的栏里字是不是太小，太小时说明该往哪边改。
 pub fn print_issues(elements: &[&Element], column_mm: f32) -> Vec<String> {
+    let framed = page_width(elements);
+    let column_mm = framed.unwrap_or(column_mm);
     let Some(now) = print(elements, column_mm) else { return Vec::new() };
     let Some(points) = now.smallest_text_pt.filter(|points| *points < MIN_POINTS) else { return Vec::new() };
     let mut text = format!(
@@ -195,6 +229,7 @@ pub fn print_issues(elements: &[&Element], column_mm: f32) -> Vec<String> {
         " Put fewer nodes side by side or shorten the labels."
     });
     if !too_tall
+        && framed.is_none()
         && column_mm < DOUBLE_COLUMN
         && let Some(points) = print(elements, DOUBLE_COLUMN).and_then(|print| print.smallest_text_pt)
     {

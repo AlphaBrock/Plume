@@ -1,13 +1,13 @@
 use super::*;
 use crate::whiteboard::core::model::tests::element;
-use crate::whiteboard::core::model::{Color, Font, vec2};
+use crate::whiteboard::core::model::{Color, Font, Form, vec2};
 
 const ARCH: &str = "flowchart LR\n I[\"输入图像<br/>H×W×3\"]:::input --> P[\"Patch Embedding\"]:::process\n P --> A1\n subgraph enc[\"编码器 ×N\"]\n  A1[\"多头自注意力\"]:::emphasis --> N1[\"Add & Norm\"]\n  N1 --> F[\"前馈网络\"]\n  F --> N2[\"Add & Norm\"]\n  N1 -.->|残差| N2\n end\n P -.->|残差| N1\n N2 --> H[\"分类头\"]\n H --> L[\"交叉熵损失\"]:::output\n";
 
 const EXPERIMENT: &str = "flowchart TD\n D[\"公开数据集<br/>n = 12 000\"]:::input --> S{\"划分\"}\n S -->|80%| T[训练集]\n S -->|10%| V[验证集]\n S -->|10%| E[测试集]\n T --> M[\"训练模型<br/>5 个随机种子\"]:::emphasis\n V --> M\n M --> C[\"选出最佳权重\"]\n C --> R[\"评估：准确率、F1\"]:::output\n E --> R\n";
 
 fn recipe(mermaid: &str) -> Recipe {
-    Recipe { mermaid: mermaid.into(), palette: Palette::Soft, look: Look::Paper }
+    Recipe { source: Source::Mermaid(mermaid.into()), palette: Palette::Soft, look: Look::Paper }
 }
 
 fn refs(elements: &[Element]) -> Vec<&Element> {
@@ -108,7 +108,7 @@ fn comments_do_not_count_as_edits_and_move_to_the_new_figure() {
     let commented = Board::read(&file::save_compact_with_extras(&elements, &board.extras, render::measure)).unwrap();
     assert!(!commented.edited && commented.replaceable());
 
-    let next = Recipe { mermaid: EXPERIMENT.replace("M --> C[\"选出最佳权重\"]\n C --> R", "M --> R"), ..recipe };
+    let next = Recipe { source: Source::Mermaid(EXPERIMENT.replace("M --> C[\"选出最佳权重\"]\n C --> R", "M --> R")), ..recipe };
     let redrawn = Board::read(&scene(&next, &compile(&next).unwrap(), Some(&commented))).unwrap();
     let comments: Vec<_> = redrawn.comments().collect();
     assert_eq!(comments.len(), 2);
@@ -263,5 +263,91 @@ fn switching_the_whole_look_is_not_an_edit() {
             assert!(partly.edited);
             assert!(Untouched::of(&partly.elements, &partly.extras).is_none());
         }
+    }
+}
+
+// ---- 科研图描述 ----
+
+fn figure(spec: serde_json::Value) -> Recipe {
+    Recipe { source: Source::Figure(spec), palette: Palette::Soft, look: Look::Paper }
+}
+
+fn pathway() -> serde_json::Value {
+    json!({ "title": "图 2", "width_mm": 183, "panels": [
+        { "id": "a", "title": "通路",
+          "regions": [
+            { "id": "cytoplasm", "label": "细胞质", "kind": "cell", "from": [0, 1.1], "to": [3, 6.4] },
+            { "id": "membrane", "label": "细胞膜", "kind": "membrane", "from": [-0.2, 0.85], "to": [3.2, 1.25] },
+            { "id": "nucleus", "label": "细胞核", "kind": "nucleus", "from": [0.3, 4.3], "to": [2.7, 6.2] } ],
+          "nodes": [
+            { "id": "EGFR", "label": "EGFR", "at": [0, 0.55], "shape": "round", "role": "emphasis" },
+            { "id": "RAS", "label": "RAS", "at": [0, 2], "shape": "ellipse" },
+            { "id": "MEK", "label": "MEK", "at": [2, 2], "shape": "ellipse" },
+            { "id": "drug", "label": "曲美替尼", "at": [3.3, 2], "shape": "hexagon" },
+            { "id": "TF", "label": "c-Fos", "at": [1, 5] } ],
+          "edges": [
+            { "from": "EGFR", "to": "RAS" }, { "from": "RAS", "to": "MEK", "label": "磷酸化" },
+            { "from": "drug", "to": "MEK", "kind": "inhibit" }, { "from": "MEK", "to": "TF", "label": "入核", "dashed": true } ] },
+        { "id": "b",
+          "nodes": [
+            { "id": "hill", "tex": "\\frac{[D]^n}{EC_{50}^n + [D]^n}", "at": [0, 0] },
+            { "id": "loss", "tex": "\\frac{a}{b}", "shape": "box", "at": [0, 1] },
+            { "id": "db", "label": "数据库", "at": [1, 1], "shape": "cylinder" } ],
+          "edges": [{ "from": "db", "to": "loss" }, { "from": "loss", "to": "db" }] } ] })
+}
+
+#[test]
+fn a_pathway_is_drawn_with_regions_formulas_and_inhibition() {
+    let recipe = figure(pathway());
+    let elements = compile(&recipe).unwrap();
+    let find = |id: &str| elements.iter().find(|element| element.id == id).unwrap_or_else(|| panic!("no {id}"));
+    assert_eq!(check::issues(&refs(&elements)), Vec::<String>::new());
+    assert_eq!((find("membrane").form(), find("nucleus").kind), (Some(Form::Membrane), Kind::Ellipse));
+    assert!(find("cytoplasm").bounds().contains_rect(find("MEK").bounds()) && !find("cytoplasm").bounds().intersects(find("drug").bounds()));
+    let inhibit = find("drug->MEK");
+    assert_eq!((inhibit.end_head, inhibit.start_head), (Some(Head::Bar), None));
+    assert_eq!(inhibit.end_bind.as_ref().map(|bind| bind.id.as_str()), Some("MEK"));
+    // 线穿过细胞膜，不绕开
+    assert_eq!(find("EGFR->RAS").points.len(), 2);
+    // 来回两条线不重叠
+    assert!((find("db->loss").absolute_points()[0] - *find("loss->db").absolute_points().last().unwrap()).length() > 8.);
+    // 单独的公式没有框，带形状的编成一组
+    assert!(crate::whiteboard::render::formula::source(find("hill")).is_some() && find("loss-formula").groups == find("loss").groups);
+    assert_eq!((find("panel-a-letter").text.as_str(), find("panel-a-title").text.as_str()), ("a", "通路"));
+    // 画框正好 183 毫米，字号按它算
+    let print = check::print(&refs(&elements), 89.).unwrap();
+    assert!((print.width_mm - 183.).abs() < 0.1 && print.smallest_text_pt.unwrap() > 5.);
+
+    let board = Board::read(&scene(&recipe, &elements, None)).unwrap();
+    assert_eq!(board.recipe.as_ref(), Some(&recipe));
+    assert!(!board.edited && board.replaceable());
+    let list = serde_json::Value::Object(describe::outline(&board.elements));
+    let node = |id: &str| list["nodes"].as_array().unwrap().iter().find(|node| node["id"] == id).unwrap().clone();
+    assert_eq!((&node("page")["print_width_mm"], &node("membrane")["shape"]), (&json!(183.0), &json!("membrane")));
+    assert!(node("hill")["kind"] == "formula" && node("loss")["tex"] == "\\frac{a}{b}");
+}
+
+#[test]
+fn mistakes_in_a_figure_name_the_item() {
+    let node = |extra: serde_json::Value| {
+        let mut node = json!({ "id": "MEK", "label": "MEK", "at": [0, 0] });
+        node.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({ "nodes": [node, { "id": "ERK", "label": "ERK", "at": [1, 0] }], "edges": [{ "from": "MEK", "to": "ERK" }] })
+    };
+    assert!(compile(&figure(node(json!({})))).is_ok());
+    for (spec, wanted) in [
+        (node(json!({ "shape": "blob" })), "Node `MEK`: unknown shape `blob`"),
+        (node(json!({ "lable": "x" })), "Node `MEK`: unknown field `lable`"),
+        (node(json!({ "at": [0] })), "Node `MEK`: `at` must be [column, row]"),
+        (node(json!({ "label": null, "tex": "\\frac{1}{" })), "Node `MEK`: the formula could not be typeset"),
+        (node(json!({ "id": "ERK" })), "the id `ERK` is used twice"),
+        (node(json!({ "fill": "red-ish" })), "Node `MEK`: `fill` must be a color"),
+        (json!({ "nodes": [{ "id": "A", "at": [0, 0] }], "edges": [{ "from": "A", "to": "B" }] }), "Edge `A` → `B`: there is no node or region `B`"),
+        (json!({ "panels": [{ "id": "c", "axes": {} }] }), "Panel `c`: `axes` is not supported"),
+        (json!({ "panels": [{ "id": "c" }] }), "Panel `c` has no nodes or regions"),
+        (json!({ "regions": [{ "id": "r", "from": [2, 0], "to": [1, 1] }] }), "Region `r`: `to` must be to the right"),
+    ] {
+        let error = compile(&figure(spec)).unwrap_err();
+        assert!(error.contains(wanted), "{error}");
     }
 }

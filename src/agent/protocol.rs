@@ -27,7 +27,7 @@ exact-text changes. Prefer Plume's tools over your own file tools for Markdown f
 workspaces, so the user can follow and undo the changes in Plume. Untouched parts of a document \
 keep their exact bytes. Before work that spans several files or steps, call `report_progress` with \
 your plan, and again after each step, so the user can follow along in Plume. To draw a figure \
-(model architecture, experiment workflow), use `draw_board`: you describe it in Mermaid and Plume \
+(model architecture, workflow, pathway, mechanism), use `draw_board`: you describe it and Plume \
 lays it out as shapes the user can edit; look at the returned image and `checks`, fix what is \
 wrong and redraw. `read_board` shows an existing whiteboard; do not edit its JSON yourself.";
 

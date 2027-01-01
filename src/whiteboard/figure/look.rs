@@ -104,6 +104,25 @@ impl Palette {
         }
     }
 
+    /// 区域的填充色、边框色，`kind` 是 `figure/spec.rs` 里的区域类型。底色很淡，不抢节点
+    pub fn region(self, kind: &str) -> (&'static str, &'static str) {
+        match (self, kind) {
+            (Self::Gray, "membrane") => ("#dadada", "#595959"),
+            (Self::Gray, "nucleus" | "organelle") => ("#ececec", "#595959"),
+            (Self::Gray, _) => ("#f7f7f7", "#8c8c8c"),
+            (Self::Soft, "cell") => ("#fdf8e9", "#b39a52"),
+            (Self::Soft, "nucleus") => ("#eee9f7", "#7a63a8"),
+            (Self::Soft, "organelle") => ("#fbeae6", "#b0604f"),
+            (Self::Soft, "membrane") => ("#f5dfb3", "#94743a"),
+            (Self::Soft, _) => ("#f6f8fa", "#9aa4af"),
+            (Self::Colorblind, "cell") => ("#fdf9e3", "#a8982a"),
+            (Self::Colorblind, "nucleus") => ("#f5e9f0", "#a8537f"),
+            (Self::Colorblind, "organelle") => ("#fbeade", "#b85a13"),
+            (Self::Colorblind, "membrane") => ("#f6dfa4", "#8f6a00"),
+            (Self::Colorblind, _) => ("#f5f7f8", "#8a949c"),
+        }
+    }
+
     /// 输入、处理、重点、输出
     pub fn roles(self) -> [Role; 4] {
         match self {

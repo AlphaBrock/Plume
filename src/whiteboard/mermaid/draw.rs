@@ -170,21 +170,26 @@ fn node_parts(
         element.set_form(Some(form));
     }
     apply_style(&mut element, &node.style);
+    label_shape(element, node.shape == Shape::Circle, &node.label, style, measure)
+}
+
+/// 给定好样子的形状写上字，并按字定大小。`style` 是字号和字体，`circle` 是宽高要一样。
+pub(crate) fn label_shape(mut element: Element, circle: bool, label: &str, style: Style, measure: Measure) -> Vec<Element> {
     // 写了公式的节点：空的形状中间放一条排好的公式，编成一组。公式写错了就还是显示源码
-    if let Some(tex) = tex::whole(&node.label) {
-        let Element { id, seed, .. } = next(Kind::Image, format!("{}-formula", element.id));
+    if let Some(tex) = tex::whole(label) {
+        let (id, seed) = (format!("{}-formula", element.id), element.seed);
         let ink = Style { stroke: element.text_color.unwrap_or(element.style.stroke), ..style };
         if let Ok(mut inner) = formula::element(id, seed, &tex, ink) {
-            let room = formula::room(kind, vec2(inner.width, inner.height));
+            let room = formula::room(element.kind, vec2(inner.width, inner.height));
             (element.width, element.height) = (room.x, room.y.max(NODE_MIN_HEIGHT));
-            if node.shape == Shape::Special(Form::Cylinder) {
+            if element.form() == Some(Form::Cylinder) {
                 element.height += element.form_inset() * 2.;
             }
-            if node.shape == Shape::Circle {
+            if circle {
                 let side = element.width.max(element.height);
                 (element.width, element.height) = (side, side);
             }
-            let lid = if node.shape == Shape::Special(Form::Cylinder) { element.form_inset() } else { 0. };
+            let lid = if element.form() == Some(Form::Cylinder) { element.form_inset() } else { 0. };
             (inner.x, inner.y) = ((element.width - inner.width) / 2., (element.height - inner.height) / 2. + lid);
             element.text_color = None;
             element.groups = vec![format!("{}-group", element.id)];
@@ -192,15 +197,15 @@ fn node_parts(
             return vec![element, inner];
         }
     }
-    element.text = tex::readable(&node.label);
+    element.text = tex::readable(label);
     let lines: Vec<&str> = element.text.lines().collect();
     let widest = lines.iter().map(|line| measure(line, style.font_size, style.font).0).fold(0., f32::max);
     let content = widest.min(NODE_TEXT_WIDTH);
-    match kind {
+    match element.kind {
         Kind::Diamond | Kind::Ellipse => {
             element.width = (content + NODE_PADDING) / ROUND_TEXT_RATIO;
             element.height = layout::needed_height(&element, measure).max(element.width * ROUND_MIN_ASPECT);
-            if node.shape == Shape::Circle {
+            if circle {
                 let side = element.width.max(element.height);
                 (element.width, element.height) = (side, side);
             }
@@ -208,7 +213,7 @@ fn node_parts(
         _ => {
             element.width = content + NODE_PADDING * 2.;
             element.height = layout::needed_height(&element, measure).max(NODE_MIN_HEIGHT);
-            if matches!(node.shape, Shape::Special(Form::Hexagon | Form::Slanted)) {
+            if matches!(element.form(), Some(Form::Hexagon | Form::Slanted)) {
                 element.width += element.form_inset() * 2.;
             }
         }

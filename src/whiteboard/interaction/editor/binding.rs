@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::whiteboard::core::elbow;
-use crate::whiteboard::core::model::{ArrowKind, Bind, Element, Kind, LABEL_MIDDLE, Rect, Vec2};
+use crate::whiteboard::core::model::{ArrowKind, Bind, Element, Form, Kind, LABEL_MIDDLE, Rect, Vec2};
 use crate::whiteboard::core::route;
 
 use super::{
@@ -65,12 +65,12 @@ impl Editor {
         kind.is_container() || kind == Kind::Image
     }
 
-    /// 折线要绕开的形状：连着的那两个和把端点包在里面的大形状（比如当底板用的矩形）不算。
+    /// 折线要绕开的形状：连着的那两个、把端点包在里面的大形状（比如当底板用的矩形）和细胞膜（线本来就要穿过它）不算。
     pub(super) fn elbow_obstacles(&self, element: &Element, ends: (Vec2, Vec2)) -> Vec<Rect> {
         let bound = |id: &str| [&element.start_bind, &element.end_bind].into_iter().flatten().any(|bind| bind.id == id);
         self.elements
             .iter()
-            .filter(|other| Self::is_obstacle(other.kind) && !bound(&other.id))
+            .filter(|other| Self::is_obstacle(other.kind) && other.form() != Some(Form::Membrane) && !bound(&other.id))
             .map(Element::aabb)
             .filter(|area| !area.contains(ends.0) && !area.contains(ends.1))
             .collect()

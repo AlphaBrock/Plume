@@ -1251,9 +1251,9 @@ mod tests {
 
     #[test]
     fn change_diff_compares_whiteboards_by_their_texts() {
-        use crate::whiteboard::figure::{self, Look, Palette, Recipe};
+        use crate::whiteboard::figure::{self, Look, Palette, Recipe, Source};
         let doc = |flow: &str| {
-            let recipe = Recipe { mermaid: flow.into(), palette: Palette::Soft, look: Look::Paper };
+            let recipe = Recipe { source: Source::Mermaid(flow.into()), palette: Palette::Soft, look: Look::Paper };
             let json = figure::scene(&recipe, &figure::compile(&recipe).unwrap(), None);
             format!("# T\n\n```excalidraw\n{json}\n```\n")
         };
