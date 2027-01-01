@@ -371,7 +371,8 @@ impl<'m> Session<'m> {
         }
         let t0 = self.now();
         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
-        // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
+        // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish and
+        // words about to become final use opt.beam
         let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
         let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref());
         let secs = match (t0, self.now()) {
@@ -450,6 +451,13 @@ impl<'m> Session<'m> {
         self.full_at = b * FR;
         self.full_dirty = false;
         self.ntok = self.stoks.len();
+        if beam < self.opt.beam && self.settled().is_some() {
+            // greedy knows no context phrases and is less accurate: text about to become final gets the full search first
+            let gap = self.gap;
+            self.redecode(true);
+            self.gap += gap;
+            return;
+        }
         self.commit(false);
     }
 
@@ -482,11 +490,16 @@ impl<'m> Session<'m> {
     }
 
     fn commit(&mut self, all: bool) {
-        let ws = &self.open;
         if all {
-            self.freeze(ws.len(), self.pos, 0);
-            return;
+            self.freeze(self.open.len(), self.pos, 0);
+        } else if let Some((n, cut, ctx)) = self.settled() {
+            self.freeze(n, cut, ctx);
         }
+    }
+
+    /// The open words that can become final while the speaker goes on, as arguments of [`Self::freeze`].
+    fn settled(&self) -> Option<(usize, i64, i64)> {
+        let ws = &self.open;
         let is_char = matches!(self.m.asr.langs[self.lang].units, crate::model::Units::Char);
         // For space-less CJK (Units::Char), transducer emission of `ws[j + 1]` arrives ~0.32 s AFTER the word starts,
         // so midpoint `(ws[j].te + ws[j + 1].t) / 2` can land inside `ws[j + 1]` and drop the next word; anchor the cut
@@ -510,19 +523,15 @@ impl<'m> Session<'m> {
         {
             let heard = (self.full_at as f64 / SR as f64 - ws[j].te) >= SURE;
             if !heard || !self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w)) {
-                return;
+                return None;
             }
-            let cut = at(j);
-            self.freeze(j + 1, cut, if is_char { CTX } else { SR });
-            return;
+            return Some((j + 1, at(j), if is_char { CTX } else { SR }));
         }
         // no dot: when the re-decoded audio passes CAP, cut at the longest pause between words
         if self.dec_len > CAP && ws.len() > 1 {
-            if let Some(j) = longest_pause(ws) {
-                let cut = at(j);
-                self.freeze(j + 1, cut, CTX);
-            }
+            return longest_pause(ws).map(|j| (j + 1, at(j), CTX));
         }
+        None
     }
 
     /// The sentence is over (end of utterance): freeze the open text, words the re-decode did not give taken from the

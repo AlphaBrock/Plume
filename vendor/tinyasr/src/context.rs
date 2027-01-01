@@ -11,6 +11,8 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::text::wide;
+
 /// Default per-BPE-token log-probability bonus for context biasing.
 /// Partial matches are 100% refunded on failure fallback; 1.3 sits in the sweet spot for beam=4
 /// (strong enough to rescue rare / cross-script words without crowding out true paths).
@@ -254,7 +256,10 @@ impl<'a> BpeEncoder<'a> {
             return None;
         }
         let mut s = String::with_capacity(word.len() + 3);
-        s.push('▁');
+        // Languages without spaces: the recognizer writes "▁" only at the start of a phrase, so a word inside it has none.
+        if !word.starts_with(unspaced) {
+            s.push('▁');
+        }
         s.push_str(word);
         let n = s.len();
         // dp[i] = (piece_count, piece_id_sum, prev_byte_pos, piece_id)
@@ -316,7 +321,7 @@ impl<'a> BpeEncoder<'a> {
 /// Extract the top rare / OOV words and title bigrams from prioritized raw text sources using the model's BPE vocab.
 ///
 /// Drops common words that encode to a single BPE token (meaning the model already knows them well),
-/// URLs, emails, pure numbers, short (<3 char) tokens, and unpronounceable strings.
+/// URLs, emails, pure numbers, short tokens (<3 characters, <2 for Chinese), and unpronounceable strings.
 pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str, f32)], max_phrases: usize) -> Vec<String> {
     if max_phrases == 0 || sources.is_empty() || pieces.is_empty() {
         return Vec::new();
@@ -347,7 +352,9 @@ pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str,
             let ends_sent = raw.ends_with(['.', '!', '?', '…', '\n']);
             let cleaned = clean_token(raw);
             let char_len = cleaned.chars().count();
-            if char_len < 3 || char_len > 32 || !is_pronounceable(cleaned) {
+            // Two characters are a whole word in Chinese (告警, 网关).
+            let is_unspaced = cleaned.starts_with(unspaced);
+            if char_len < if is_unspaced { 2 } else { 3 } || char_len > 32 || !is_pronounceable(cleaned) {
                 prev_sent_end = ends_sent;
                 prev_title_word = None;
                 continue;
@@ -384,7 +391,7 @@ pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str,
 
             // For chat/contact titles (e.g. "Pavel Durov"), also consider adjacent 2-word names
             // when at least one word is rare or capitalized.
-            if is_title && n_pieces <= 6 {
+            if is_title && !is_unspaced && n_pieces <= 6 {
                 if let Some((ref prev_w, prev_n)) = prev_title_word {
                     if prev_n + n_pieces >= 3 && prev_n + n_pieces <= 9 {
                         let mut bigram = String::with_capacity(prev_w.len() + 1 + cleaned.len());
@@ -408,6 +415,11 @@ pub fn extract_phrases(pieces: &[String], allowed_ids: &[u32], sources: &[(&str,
     best.sort_by(|a, b| b.2.total_cmp(&a.2));
     best.truncate(max_phrases);
     best.into_iter().map(|(_, display, _)| display).collect()
+}
+
+/// A letter of a script written without spaces. Korean is not: its words are separated by spaces, so they start with "▁".
+fn unspaced(c: char) -> bool {
+    wide(c) && !matches!(c, '\u{AC00}'..='\u{D7AF}' | '\u{3130}'..='\u{318F}')
 }
 
 fn clean_token(raw: &str) -> &str {
@@ -545,6 +557,22 @@ mod tests {
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("channel")), "should drop common word: {extracted:?}");
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("official")), "should drop common word: {extracted:?}");
         assert!(!extracted.iter().any(|w| w.eq_ignore_ascii_case("video")), "should drop common word: {extracted:?}");
+    }
+
+    #[test]
+    fn chinese_words_match_inside_a_sentence() {
+        let pieces: Vec<String> = ["<blk>", "▁", "告", "警", "我们", "看", "▁한", "국"].map(String::from).to_vec();
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        let bpe = BpeEncoder::new(&pieces, &allowed);
+        assert_eq!(bpe.encode_word("告警"), Some(vec![2, 3]));
+        assert_eq!(bpe.encode_word("한국"), Some(vec![6, 7]));
+        // Two characters are enough; a word that is a single piece is one the model already knows.
+        assert_eq!(extract_phrases(&pieces, &allowed, &[("我们 看 告警", 1.0)], 10), ["告警"]);
+
+        let cg = ContextGraph::from_sources(&pieces, &allowed, &[("告警", 1.0)], 1.0).unwrap();
+        let (s, first) = cg.step(cg.step(0, 5).0, 2);
+        let (_, second) = cg.step(s, 3);
+        assert_eq!(first + second, 2.0);
     }
 
     #[test]

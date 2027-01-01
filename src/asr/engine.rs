@@ -14,6 +14,8 @@ use std::time::Instant;
 use anyhow::{Context as _, anyhow};
 use tinyasr::{Checkpoint, DEFAULT_BEAM, DEFAULT_CONTEXT_SCORE, Event, Models, Options, Session, Transcription, Word};
 
+use super::hotwords;
+
 /// 建议推理线程数：最多占逻辑核心的一半且封顶 4 线程，把主核心留给 GPUI 高刷渲染。
 pub fn recommended_threads() -> usize {
     let cores = std::thread::available_parallelism()
@@ -52,30 +54,20 @@ impl DocContext {
             && self.nearby_text.trim().is_empty()
     }
 
+    /// 三种来源和各自的权重，中文已经切成词；全空时 `tinyasr` 会清掉原来的热词。
+    fn sources(&self) -> [(String, f32); 3] {
+        [(&self.title, 2.0), (&self.headings_and_terms, 1.4), (&self.nearby_text, 1.0)]
+            .map(|(text, weight)| (hotwords::spaced(text), weight))
+    }
+
     pub fn apply_to_session(&self, session: &mut Session<'_>) {
-        if self.is_empty() {
-            session.set_context(&[], 0.0);
-            return;
-        }
-        let sources = [
-            (self.title.as_str(), 2.0f32),
-            (self.headings_and_terms.as_str(), 1.4f32),
-            (self.nearby_text.as_str(), 1.0f32),
-        ];
-        session.set_context(&sources, DEFAULT_CONTEXT_SCORE);
+        let texts = self.sources();
+        session.set_context(&texts.each_ref().map(|(text, weight)| (text.as_str(), *weight)), DEFAULT_CONTEXT_SCORE);
     }
 
     pub fn apply_to_transcription(&self, trans: &mut Transcription<'_>) {
-        if self.is_empty() {
-            trans.set_context(&[], 0.0);
-            return;
-        }
-        let sources = [
-            (self.title.as_str(), 2.0f32),
-            (self.headings_and_terms.as_str(), 1.4f32),
-            (self.nearby_text.as_str(), 1.0f32),
-        ];
-        trans.set_context(&sources, DEFAULT_CONTEXT_SCORE);
+        let texts = self.sources();
+        trans.set_context(&texts.each_ref().map(|(text, weight)| (text.as_str(), *weight)), DEFAULT_CONTEXT_SCORE);
     }
 }
 
@@ -494,7 +486,7 @@ impl<'m> DualTrackMeeting<'m> {
         context: Option<&DocContext>,
     ) -> anyhow::Result<Self> {
         // 双轨并发时句中增量刷新采用 `low_cpu=true`（贪心快速刷新，RTF 0.67 → 0.39，避免双轨抢核触发永久 `skip_stream`）；
-        // 句末定稿（`end_sentence` / `finish`）仍自动跑完整 `beam = 4` + 上下文热词，识别准确率不降反升。
+        // 定稿（句末，以及连续说话时的途中定稿）仍自动跑完整 `beam = 4` + 上下文热词，识别准确率不降反升。
         let mut local = loaded.start_session(lang, DEFAULT_BEAM, true)?;
         let mut remote = loaded.start_session(lang, DEFAULT_BEAM, true)?;
         if let Some(ctx) = context {

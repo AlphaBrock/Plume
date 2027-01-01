@@ -8,6 +8,7 @@
 pub mod decode;
 pub mod engine;
 pub mod gzip;
+mod hotwords;
 pub mod meeting_service;
 pub mod models;
 pub mod resample;

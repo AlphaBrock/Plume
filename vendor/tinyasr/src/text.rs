@@ -131,7 +131,7 @@ fn khmer_units(ws: Vec<W>) -> Vec<W> {
 }
 
 /// A letter of a script written without spaces, one unit per character (CJK ideographs, kana and later blocks).
-fn wide(c: char) -> bool {
+pub(crate) fn wide(c: char) -> bool {
     c >= '\u{2E80}' && c.is_alphabetic()
 }
 
