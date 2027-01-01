@@ -599,12 +599,15 @@ pub(super) fn decode_image_bytes_viewer(bytes: &[u8], hint: Option<&str>) -> Opt
     }))
 }
 
+/// 非预乘 RGBA 像素、宽、高
+type RgbaPixels = (Vec<u8>, u32, u32);
+
 /// 复制图片用的光栅图解码：直接输出非预乘 RGBA（受看图弹窗同套上限保护），省去创建 GPU `RenderImage`。
 /// SVG 返回 `None`，由调用方按矢量图高倍光栅化。
 pub(super) fn decode_raster_rgba_for_copy(
     bytes: &[u8],
     hint: Option<&str>,
-) -> Option<Result<(Vec<u8>, u32, u32), String>> {
+) -> Option<Result<RgbaPixels, String>> {
     decode_raster_rgba_viewer(bytes, hint).map(|res| {
         res.map(|(rgba_img, _, _)| {
             let (w, h) = (rgba_img.width(), rgba_img.height());

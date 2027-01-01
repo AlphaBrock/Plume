@@ -2284,7 +2284,7 @@ classDiagram
         let script_open = html.find("<script>").unwrap() + "<script>".len();
         let script_close = html[script_open..].find("</script>").unwrap() + script_open;
         let expected_hash = base64_encode(&crate::platform::updater::sha256_bytes(
-            html[script_open..script_close].as_bytes(),
+            &html.as_bytes()[script_open..script_close],
         ));
         assert!(
             html.contains(&format!("script-src 'sha256-{expected_hash}'")),

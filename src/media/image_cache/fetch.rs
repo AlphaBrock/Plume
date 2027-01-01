@@ -368,6 +368,7 @@ fn read_remote_bytes(url: &str) -> Result<Vec<u8>, String> {
 /// - 普通 SVG（不依赖浏览器特性）：按矢量原尺寸高倍光栅化，不受编辑区 760px 宽限制；
 /// - 依赖浏览器的复杂 SVG：沿用已缓存或加载好的高保真位图；
 /// - 大尺寸或缩小解码的光栅图：从原图按看图上限重解（不创建 GPU 纹理），原图不可读时回退内存缓存。
+///
 /// 可能读盘或联网，请在后台线程调用。
 pub fn load_image_for_copy(raw_uri: &str, base_dir: Option<&Path>) -> Result<(Vec<u8>, u32, u32), String> {
     let norm = normalize_uri(raw_uri);
