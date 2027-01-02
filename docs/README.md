@@ -12,8 +12,15 @@
 ## 功能设计说明
 
 - [AI 工具接入（MCP）](design/AGENT_MCP_DESIGN.md)
+- [AI 对话（ACP 客户端）完善方案](design/ACP_CLIENT_DESIGN.md)（未开工）
+- [写作与排版增强](design/WRITING_AND_EXPORT_DESIGN.md)（未开工）
+- [日常功能补齐](design/EVERYDAY_FEATURES_DESIGN.md)（未开工）
+- [Mermaid 图表补全](design/MERMAID_DIAGRAMS_DESIGN.md)（部分完成）
 - [双链、拼写检查与版本历史](design/LINKS_SPELLING_HISTORY_DESIGN.md)
 - [演示模式](design/SLIDES_MODE_DESIGN.md)
+- [时序图逐步播放](design/SEQUENCE_PLAYBACK_DESIGN.md)（已实现）
+- [多端同步](design/SYNC_DESIGN.md)
+- [查看 Git 历史](design/GIT_HISTORY_DESIGN.md)
 - [端侧语音听写与会议模式](design/VOICE_ASR_AND_MEETING_MODE_DESIGN.md)（阶段 0 原型完成）
 - [主页重构与全局动效](design/HOME_REDESIGN_AND_MOTION.md)
 - [交互动效重构](design/MOTION_REFACTOR_DESIGN.md)
