@@ -7,6 +7,7 @@ mod doc_view_cache;
 mod find;
 mod footnote_hover;
 mod global_search;
+mod git_history;
 mod history;
 mod sync;
 mod spell;
@@ -26,7 +27,8 @@ pub(in crate::workspace) use find::{CodeFindState, FindState};
 pub(in crate::workspace) use footnote_hover::FootnoteHoverState;
 pub(in crate::workspace) use global_search::{GlobalSearchRow, GlobalSearchState, PendingSearchJump, SearchPreview, SearchQuery};
 pub(in crate::workspace) use home_settings::HomeSettingsState;
-pub(in crate::workspace) use history::{DiffRow, HistoryDiff, HistoryState};
+pub(in crate::workspace) use git_history::{CancelOnDrop, CommitLog, FileLog, GitSection};
+pub(in crate::workspace) use history::{DiffRow, HistoryDiff, HistoryState, HistoryTab};
 pub(in crate::workspace) use sync::{
     Compare, CompareRow, Job, JobKind, SyncState, SyncTab, TextCompare, compare_rows,
 };

@@ -18,7 +18,7 @@ use crate::sync::engine::{Preview, Report};
 use crate::sync::git::{Change, Git, GitError, Status};
 use crate::sync::merge::{Choice, Chunk, TextMerge};
 use crate::sync::placeholder::CloudDrive;
-use crate::workspace::substates::HistoryDiff;
+use crate::workspace::substates::{CommitLog, GitSection, HistoryDiff};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::workspace) enum SyncTab {
@@ -148,6 +148,8 @@ pub(in crate::workspace) struct GitPanel {
     pub(in crate::workspace) error: Option<GitError>,
     /// 正在看差异的文件；`true` 是远端带来的改动
     pub(in crate::workspace) selected: Option<(Change, bool)>,
+    pub(in crate::workspace) section: GitSection,
+    pub(in crate::workspace) log: CommitLog,
 }
 
 #[derive(Default)]

@@ -11,6 +11,7 @@ pub(in crate::workspace) mod diff_mark;
 pub(in crate::workspace) mod editor_menu;
 pub(in crate::workspace) mod find_panel;
 pub(in crate::workspace) mod format_bar;
+pub(in crate::workspace) mod git_log_view;
 pub(in crate::workspace) mod global_search_view;
 pub(in crate::workspace) mod history_view;
 pub(in crate::workspace) mod sync_view;

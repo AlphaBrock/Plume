@@ -34,7 +34,7 @@ use crate::sync::{self, baseline, scan};
 use crate::ui::i18n::Locale;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::ops::history_ops::diff_rows;
-use crate::workspace::substates::{Compare, DiffRow, HistoryDiff, Job, JobKind, SyncTab, TextCompare, compare_rows};
+use crate::workspace::substates::{CommitLog, Compare, DiffRow, HistoryDiff, Job, JobKind, SyncTab, TextCompare, compare_rows};
 use crate::workspace::types::{action_button, lucide_icon};
 
 struct ConflictCopyNotice;
@@ -128,7 +128,7 @@ fn resolve_copy(copy: &ConflictCopy, seen: (u128, u128), choose: impl FnOnce(&[u
 }
 
 /// 差异视图里的一侧；没有这个文件时为空，不是文本的返回 `None`
-fn diff_side(bytes: Option<Vec<u8>>) -> Option<String> {
+pub(in crate::workspace) fn diff_side(bytes: Option<Vec<u8>>) -> Option<String> {
     let bytes = bytes.unwrap_or_default();
     if bytes.len() > MAX_DIFF_BYTES || bytes.contains(&0) {
         return None;
@@ -137,7 +137,7 @@ fn diff_side(bytes: Option<Vec<u8>>) -> Option<String> {
 }
 
 /// 新增或删掉的文件有一边是空的，不为它画一条空行
-fn without_blank_sides(rows: Vec<DiffRow>) -> Vec<DiffRow> {
+pub(in crate::workspace) fn without_blank_sides(rows: Vec<DiffRow>) -> Vec<DiffRow> {
     let tidy = |row: &DiffRow| match row {
         DiffRow::Removed(text) | DiffRow::Added(text) if text.trim().is_empty() => None,
         DiffRow::Changed { old, new, .. } if old.trim().is_empty() => Some(DiffRow::Added(new.clone())),
@@ -244,6 +244,8 @@ impl MarkdownWorkspace {
             SyncTab::Git => {
                 self.sync.git.in_repository = git::inside_repository(&root);
                 if self.prefs.uses_git_sync(&root) {
+                    // 提交记录就在本机，不用等连上远端
+                    self.refresh_git_log(cx);
                     self.refresh_git(window, cx);
                 } else if self.sync.git.git.is_none() {
                     self.find_git(cx);
@@ -629,6 +631,7 @@ impl MarkdownWorkspace {
         self.sync.git.status = None;
         self.sync.git.error = None;
         self.sync.git.selected = None;
+        self.sync.git.log = CommitLog::default();
         cx.notify();
         if on {
             self.refresh_git(window, cx);
@@ -708,6 +711,7 @@ impl MarkdownWorkspace {
                     }
                 };
                 this.sync.git.error = error.filter(|e| *e != GitError::Cancelled);
+                this.refresh_git_log(cx);
             },
         );
     }

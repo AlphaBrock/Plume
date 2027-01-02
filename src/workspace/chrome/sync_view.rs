@@ -30,9 +30,9 @@ use crate::ui::motion;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::chrome::agent_panel::when_text;
 use crate::workspace::chrome::diff_mark::{DiffKind, Edge};
-use crate::workspace::chrome::history_view::{FONT, LINE, centered_note, diff_line, legend, render_row};
+use crate::workspace::chrome::history_view::{FONT, LINE, centered_note, diff_line, legend, render_diff};
 use crate::workspace::ops::sync_ops::{failure_text, file_label, git_error_text, remote_error_text};
-use crate::workspace::substates::{Compare, CompareRow, DiffRow, HistoryDiff, JobKind, SyncTab};
+use crate::workspace::substates::{CommitLog, Compare, CompareRow, GitSection, JobKind, SyncTab};
 use crate::workspace::types::{action_button, lucide_icon};
 
 const PANEL_W: f32 = 900.;
@@ -54,7 +54,7 @@ fn split_path(path: &str) -> (&str, &str) {
 }
 
 /// 文件名在前，所在文件夹跟在后面显示得淡一些
-fn path_label(path: &str, color: Hsla, pal: Palette) -> Div {
+pub(in crate::workspace) fn path_label(path: &str, color: Hsla, pal: Palette) -> Div {
     let (dir, name) = split_path(path);
     h_flex()
         .flex_1()
@@ -69,7 +69,7 @@ fn group_header(text: String, pal: Palette) -> Div {
     h_flex().h(px(ROW_H)).px(px(8.)).items_center().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(pal.text_muted).child(text)
 }
 
-fn change_mark(kind: ChangeKind, pal: Palette) -> (&'static str, Hsla) {
+pub(in crate::workspace) fn change_mark(kind: ChangeKind, pal: Palette) -> (&'static str, Hsla) {
     match kind {
         ChangeKind::Added => ("+", pal.diff_added),
         ChangeKind::Modified => ("•", pal.accent),
@@ -207,6 +207,10 @@ impl MarkdownWorkspace {
     pub(in crate::workspace) fn render_sync_overlay(&mut self, pal: Palette, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let presence = motion::overlay_presence("sync-presence", self.sync.open, window, cx);
         if !presence.visible() {
+            // 提交记录可能有几万条，关掉就放掉
+            if self.sync.git.log.start.is_some() {
+                self.sync.git.log = CommitLog::default();
+            }
             return None;
         }
         let max_h = (f32::from(window.viewport_size().height) - 38. - 80.).max(240.);
@@ -247,7 +251,10 @@ impl MarkdownWorkspace {
                     }),
                 )
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                    if ev.keystroke.key == "escape" {
+                    // 焦点在按钮上时，回车和空格归按钮
+                    if this.sync_focus.is_focused(window) && this.git_log_key(&ev.keystroke.key, cx) {
+                        cx.stop_propagation();
+                    } else if ev.keystroke.key == "escape" {
                         cx.stop_propagation();
                         this.close_sync(window, cx);
                     }
@@ -611,7 +618,10 @@ impl MarkdownWorkspace {
                     ),
             );
         }
-        let error = panel.error.as_ref().map(|err| notice_bar("icons/triangle-alert.svg", pal.diff_removed, git_error_text(locale, err), pal));
+        // 提交记录取到一半失败；一条都没取到时说明显示在正中
+        let log_error = panel.log.error.as_ref().filter(|_| panel.section == GitSection::Log && !panel.log.commits.is_empty());
+        let error = panel.error.as_ref().or(log_error);
+        let error = error.map(|err| notice_bar("icons/triangle-alert.svg", pal.diff_removed, git_error_text(locale, err), pal));
         let enabled = self.sync.root.as_deref().is_some_and(|r| self.prefs.uses_git_sync(r));
         if !enabled && !panel.in_repository {
             return v_flex()
@@ -647,8 +657,22 @@ impl MarkdownWorkspace {
             ));
         }
 
+        let sections = h_flex().flex_none().w_full().px(px(14.)).py(px(8.)).border_b_1().border_color(pal.border).child(
+            TabBar::new("sync-git-sections")
+                .segmented()
+                .small()
+                .selected_index((panel.section == GitSection::Log) as usize)
+                .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                    let section = if *ix == 1 { GitSection::Log } else { GitSection::Changes };
+                    this.show_git_section(section, window, cx);
+                }))
+                .child(Tab::new().label(locale.text("git_log_changes")))
+                .child(Tab::new().label(locale.text("git_log_title"))),
+        );
         let status = panel.status.clone();
+        let in_log = panel.section == GitSection::Log;
         let content = match &status {
+            _ if in_log => self.render_git_log(pal, cx),
             None => centered_note(if busy { "" } else { locale.text("sync_nothing_yet") }, pal),
             Some(s) if s.local.is_empty() && s.incoming.is_empty() => {
                 let text = if s.copies > 0 {
@@ -690,7 +714,8 @@ impl MarkdownWorkspace {
                 .child(Icon::default().path("icons/git-branch.svg").size(px(13.)).flex_none())
                 .child(div().min_w_0().truncate().child(text))
         });
-        let has_local = status.as_ref().is_some_and(|s| !s.local.is_empty());
+        let has_local = !in_log && status.as_ref().is_some_and(|s| !s.local.is_empty());
+        let shallow = in_log && panel.log.done && panel.log.start.as_ref().is_some_and(|s| s.shallow);
         let can_sync = !busy && status.as_ref().is_some_and(|s| s.remote.is_some() && s.copies == 0);
         let footer = footer(pal)
             .children(branch)
@@ -706,7 +731,13 @@ impl MarkdownWorkspace {
             .map(|d| match progress {
                 Some(progress) => d.child(div().flex_1()).child(progress),
                 None => d
-                    .child(div().flex_1().min_w_0().when(has_local, |d| d.child(text_input(&self.sync.inputs.git_message))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .when(has_local, |d| d.child(text_input(&self.sync.inputs.git_message)))
+                            .when(shallow, |d| d.truncate().text_xs().text_color(pal.text_dimmed).child(locale.text("git_log_shallow"))),
+                    )
                     .child(
                         action_button("sync-git-refresh")
                             .outline()
@@ -725,6 +756,7 @@ impl MarkdownWorkspace {
             .flex_1()
             .min_h_0()
             .w_full()
+            .child(sections)
             .children(error)
             .child(div().flex_1().min_h_0().w_full().child(content))
             .child(footer)
@@ -732,28 +764,7 @@ impl MarkdownWorkspace {
     }
 
     fn render_sync_diff(&self, pal: Palette, locale: Locale) -> AnyElement {
-        match &self.sync.diff {
-            HistoryDiff::Loading => div().into_any_element(),
-            HistoryDiff::Failed(text) => centered_note(text.clone(), pal),
-            HistoryDiff::Rows(rows) if rows.is_empty() => centered_note(locale.text("sync_same_content"), pal),
-            HistoryDiff::Rows(rows) if matches!(rows[..], [DiffRow::Skipped(_)]) => {
-                centered_note(locale.text("history_only_spacing"), pal)
-            }
-            HistoryDiff::Rows(rows) => {
-                let rows = rows.clone();
-                div()
-                    .size_full()
-                    .child(
-                        list(self.sync.rows.clone(), move |ix, _, _| {
-                            rows.get(ix).map_or_else(|| div().into_any_element(), |r| render_row(r, pal, locale))
-                        })
-                        .size_full()
-                        .py(px(10.)),
-                    )
-                    .vertical_scrollbar(&self.sync.rows)
-                    .into_any_element()
-            }
-        }
+        render_diff(&self.sync.diff, &self.sync.rows, locale.text("sync_same_content"), pal, locale)
     }
 
     // ---- 对象存储和 WebDAV ----

@@ -1,7 +1,9 @@
 //! 版本历史的操作：打开浮层、算所选版本和现在的差异、恢复到某个版本。
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::notification::Notification;
@@ -11,10 +13,12 @@ use gpui_kit::{Context, ScrollStrategy, Window};
 use crate::agent::doc_ops::{Layout, match_blocks};
 use crate::agent::word_diff;
 use crate::markdown::richtext::RichDoc;
-use crate::storage::{fileio, history};
+use crate::storage::{fileio, history, sidebar};
 use crate::workspace::ops::agent_ops::{block_text, change_diff};
+use crate::workspace::ops::git_history_ops::with_repo;
+use crate::workspace::ops::sync_ops::git_error_text;
 use crate::workspace::substates::agent::GhostAnchor;
-use crate::workspace::substates::{DiffRow, HistoryDiff};
+use crate::workspace::substates::{DiffRow, HistoryDiff, HistoryTab};
 use crate::workspace::types::EditorViewMode;
 use crate::workspace::MarkdownWorkspace;
 
@@ -22,6 +26,8 @@ use crate::workspace::MarkdownWorkspace;
 const CONTEXT_BLOCKS: usize = 1;
 /// 一块在差异里最多显示多少字符；内嵌图片之类的块可能有几 MB
 const MAX_BLOCK_CHARS: usize = 4_000;
+/// Git 里的旧版本最大对比多少，和本机版本历史的上限一致
+const MAX_GIT_VERSION_BYTES: usize = 16 * 1024 * 1024;
 
 fn clip(text: &str) -> String {
     match text.char_indices().nth(MAX_BLOCK_CHARS) {
@@ -104,11 +110,15 @@ impl MarkdownWorkspace {
         self.history.release();
         self.history.open = true;
         self.history.path = path.clone();
+        // 只有开启了 Git 同步的工作区才运行 Git
+        let uses_git = |root: &&PathBuf| self.prefs.uses_git_sync(root) && sidebar::path_within(&path, root);
+        self.history.git.root = self.folder_root.as_ref().filter(uses_git).cloned();
         self.history.generation = self.history.generation.wrapping_add(1);
         let generation = self.history.generation;
         window.focus(&self.history_focus, cx);
         let (text, format) = (self.current_markdown(cx), self.doc.file_format);
-        cx.spawn(async move |this, cx| {
+        let opened = path.clone();
+        cx.spawn_in(window, async move |this, cx| {
             let (versions, first) = cx
                 .background_spawn(async move {
                     let versions = history::versions(&path);
@@ -118,10 +128,23 @@ impl MarkdownWorkspace {
                     (versions, first)
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.history.generation == generation {
-                    this.history.versions = Some(Rc::new(versions));
-                    this.select_history(first, cx);
+            let _ = this.update_in(cx, |this, window, cx| {
+                let state = &mut this.history;
+                // 读的时候可能已经换到 Git 那一页了
+                if !state.open || state.path != opened {
+                    return;
+                }
+                let count = versions.len();
+                state.versions = Some(Rc::new(versions));
+                state.selected = first;
+                if state.generation != generation {
+                    return;
+                }
+                // 本机还没有记过版本：直接看 Git 里的
+                if count == 0 && state.git.root.is_some() {
+                    this.show_history_tab(HistoryTab::Git, window, cx);
+                } else {
+                    this.show_history(first, cx);
                 }
             });
         })
@@ -137,32 +160,56 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn move_history_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.history.versions.as_ref().map_or(0, |v| v.len());
-        let next = self.history.selected.saturating_add_signed(delta).min(len.saturating_sub(1));
-        if next != self.history.selected {
+        let (len, selected) = self.history.position();
+        let next = selected.saturating_add_signed(delta).min(len.saturating_sub(1));
+        if next != selected {
             self.select_history(next, cx);
         }
     }
 
-    /// 选中一个版本，后台算它和现在的内容差在哪
+    pub(in crate::workspace) fn show_history_tab(&mut self, tab: HistoryTab, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.history_focus, cx);
+        if self.history.tab == tab {
+            return;
+        }
+        self.history.tab = tab;
+        self.history.diff = HistoryDiff::Loading;
+        let (_, selected) = self.history.position();
+        self.show_history(selected, cx);
+        if tab == HistoryTab::Git {
+            self.load_file_log(cx);
+        }
+    }
+
+    /// 用户选了一个版本
     pub(in crate::workspace) fn select_history(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.history.selected = ix;
-        self.history.versions_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
-        self.history.generation = self.history.generation.wrapping_add(1);
-        let generation = self.history.generation;
+        self.history.git.auto = false;
+        self.show_history(ix, cx);
+    }
+
+    /// 显示一个版本，后台算它和现在的内容差在哪
+    pub(in crate::workspace) fn show_history(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let state = &mut self.history;
+        let (selected, scroll) = match state.tab {
+            HistoryTab::Local => (&mut state.selected, &state.versions_scroll),
+            HistoryTab::Git => (&mut state.git.selected, &state.git.scroll),
+        };
+        *selected = ix;
+        scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        state.generation = state.generation.wrapping_add(1);
+        let generation = state.generation;
         cx.notify();
-        let Some(version) = self.history.selected_version() else { return };
-        let path = self.history.path.clone();
+        let Some(load) = self.history_loader(cx) else { return };
         let current = self.current_markdown(cx);
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let (old, _) = fileio::decode(history::load(&path, &version)?)?;
-                    Ok::<_, std::io::Error>(diff_rows(&old, &current))
-                })
-                .await;
+            let result = cx.background_spawn(async move { load().map(|old| diff_rows(&old, &current)) }).await;
             let _ = this.update(cx, |this, cx| {
                 if this.history.generation != generation {
+                    return;
+                }
+                let same = result.as_ref().is_ok_and(Vec::is_empty);
+                if same && this.history.tab == HistoryTab::Git && this.history.git.auto && ix + 1 < this.history.git.versions.len() {
+                    this.show_history(ix + 1, cx);
                     return;
                 }
                 this.history.diff = match result {
@@ -170,7 +217,7 @@ impl MarkdownWorkspace {
                         this.history.rows.reset(rows.len());
                         HistoryDiff::Rows(Rc::new(rows))
                     }
-                    Err(err) => HistoryDiff::Failed(err.to_string()),
+                    Err(err) => HistoryDiff::Failed(err),
                 };
                 cx.notify();
             });
@@ -178,27 +225,59 @@ impl MarkdownWorkspace {
         .detach();
     }
 
+    /// 在后台读出所选版本的文字；读不到时给出说明
+    fn history_loader(&self, cx: &mut Context<Self>) -> Option<Box<dyn FnOnce() -> Result<String, String> + Send>> {
+        let locale = Self::locale(cx);
+        let path = self.history.path.clone();
+        let decoded = move |bytes: Vec<u8>| {
+            fileio::decode(bytes).map(|(text, _)| text).map_err(|err| locale.format("error_notice", "error", &err))
+        };
+        let git = &self.history.git;
+        Some(match self.history.tab {
+            HistoryTab::Local => {
+                let version = *self.history.versions.as_ref()?.get(self.history.selected)?;
+                Box::new(move || {
+                    let bytes = history::load(&path, &version).map_err(|err| locale.format("error_notice", "error", &err))?;
+                    decoded(bytes)
+                })
+            }
+            HistoryTab::Git => {
+                let (version, root) = (git.versions.get(git.selected)?.clone(), git.root.clone()?);
+                let found = self.sync.git.git.clone();
+                Box::new(move || {
+                    if version.deleted {
+                        return Err(locale.text("history_git_deleted").into());
+                    }
+                    let run = AtomicBool::new(false);
+                    let bytes = with_repo(found, &root, &run, |repo| repo.content(Some(&version.commit.id), &version.path))
+                        .map_err(|err| git_error_text(locale, &err))?
+                        .ok_or_else(|| locale.text("history_git_unreadable").to_string())?;
+                    if bytes.len() > MAX_GIT_VERSION_BYTES {
+                        return Err(locale.text("history_git_too_large").into());
+                    }
+                    decoded(bytes)
+                })
+            }
+        })
+    }
+
     /// 把文档换成所选版本的内容。只改内存，记一步撤销，由用户决定存不存盘；编码和换行符沿用现在的
     pub(in crate::workspace) fn restore_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(version) = self.history.selected_version() else { return };
-        let path = self.history.path.clone();
+        let Some(load) = self.history_loader(cx) else { return };
         let tab_id = self.tabs[self.active_tab].id;
         self.close_history(window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { fileio::decode(history::load(&path, &version)?).map(|(text, _)| text) })
-                .await;
+            let result = cx.background_spawn(async move { load() }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.tabs[this.active_tab].id != tab_id {
                     return;
                 }
-                let locale = Self::locale(cx);
                 let note = match result {
                     Ok(text) => {
                         this.replace_document_text(text, window, cx);
-                        Notification::success(locale.text("history_restored"))
+                        Notification::success(Self::locale(cx).text("history_restored"))
                     }
-                    Err(err) => Notification::error(locale.format("error_notice", "error", &err)),
+                    Err(err) => Notification::error(err),
                 };
                 window.push_notification(note, cx);
                 cx.notify();

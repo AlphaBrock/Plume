@@ -95,7 +95,7 @@
 - **Tabs.** Drag to reorder, middle-click to close, `Ctrl+Shift+T` to reopen. Many tabs restore lazily at startup.
 - **Workspace search and replace.** `Ctrl+Shift+F` searches every Markdown file in the workspace, with match case, whole word and regex.
 - **Wiki links.** Link documents with `[[file]]` or `[[file#heading]]`. Backlinks are listed under the outline, and links can be updated when you rename a file.
-- **Version history.** Every save keeps a version you can compare and restore.
+- **Version history.** Every save keeps a version you can compare and restore. Workspaces synced with Git also show the document at every commit, plus the commit log.
 - **Sync.** Sync a workspace with your own Git repository, S3 object storage or WebDAV when you click. Conflict copies left by Syncthing, Dropbox, Nextcloud and others can be merged change by change.
 - **Safe editing.** Files changed on disk reload at once, and every document has crash-recovery snapshots in `%APPDATA%/Plume/`.
 
