@@ -12,7 +12,7 @@ use crate::storage::{self, sidebar};
 use crate::ui::theme;
 use crate::workspace::chrome::menu::MenuEntry;
 use crate::workspace::MarkdownWorkspace;
-use crate::workspace::types::mermaid_template_source;
+use crate::workspace::types::mermaid_templates::{MermaidTemplate, mermaid_templates};
 
 impl MarkdownWorkspace {
     /// 格式栏“段落/标题”下拉，当前块类型打勾。
@@ -264,22 +264,16 @@ impl MarkdownWorkspace {
     /// Mermaid 块“模板”下拉。
     pub(in crate::workspace) fn mermaid_template_menu(&self, block_id: u64, cx: &App) -> Vec<MenuEntry> {
         let locale = Self::locale(cx);
-        let tpls = [
-            ("flow", locale.text("mermaid_tpl_flow")),
-            ("seq", locale.text("mermaid_tpl_seq")),
-            ("state", locale.text("mermaid_tpl_state")),
-            ("class", locale.text("mermaid_tpl_class")),
-            ("er", locale.text("mermaid_tpl_er")),
-        ];
-        tpls.into_iter()
-            .map(|(kind, label)| {
+        let mut entries = Vec::new();
+        for (group, templates) in mermaid_templates(locale) {
+            entries.push(MenuEntry::label(group));
+            entries.extend(templates.into_iter().map(|MermaidTemplate { label, source: src }| {
                 MenuEntry::item(label, move |this, window, cx| {
-                    let src = mermaid_template_source(kind).to_string();
                     this.doc.push_undo();
                     if let Some(RichBlock::CodeBlock { code, .. }) =
                         this.doc.blocks.iter_mut().find(|b| b.id() == block_id)
                     {
-                        *code = src.clone();
+                        *code = src.to_string();
                         this.doc.dirty = true;
                     }
                     if this.editing_mermaid_id == Some(block_id) {
@@ -288,9 +282,9 @@ impl MarkdownWorkspace {
                         });
                     }
                 })
-                .icon("icons/git-branch.svg", Some(rgb(0x8b5cf6).into()))
-            })
-            .collect()
+            }));
+        }
+        entries
     }
 
     /// 提示块左上角“类型”切换下拉，当前类型打勾。

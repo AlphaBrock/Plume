@@ -120,29 +120,41 @@ impl VectorView {
         })
     }
 
-    /// 复制图片到剪贴板用的高清全图：按矢量原尺寸以 [`COPY_SCALE`] 光栅化（单边与像素上限仅防极端大图 OOM），
-    /// 直接输出非预乘 RGBA，不创建 GPU 纹理。
+    /// 复制图片到剪贴板用的高清全图。
     pub fn render_for_copy(&self) -> Result<(Vec<u8>, u32, u32), String> {
+        let background = match &self.source {
+            Source::Svg { invert, copy_bg, .. } => copy_bg.filter(|_| !*invert),
+            Source::Board { .. } => Some([0xff; 3]),
+        };
+        self.render_at(COPY_SCALE, background)
+    }
+
+    /// 图本来的大小（逻辑尺寸）
+    pub fn size(&self) -> (f32, f32) {
+        self.size
+    }
+
+    /// 按矢量原尺寸的 `scale` 倍画出全图，直接输出非预乘 RGBA，不创建 GPU 纹理。图太大时自动降低倍数，防止占满内存。
+    /// `background` 是底色，`None` 为透明；白板只看有没有，底色用它自己的。
+    pub fn render_at(&self, scale: f32, background: Option<[u8; 3]>) -> Result<(Vec<u8>, u32, u32), String> {
         let failed = || "invalid image size".to_string();
         let (w, h) = self.size;
         if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
             return Err(failed());
         }
-        let scale = COPY_SCALE
+        let scale = scale
             .min(COPY_MAX_SIDE / w.max(h))
             .min((COPY_MAX_PIXELS / (w * h)).sqrt());
         if !scale.is_finite() || scale <= 0.0 {
             return Err(failed());
         }
         match &self.source {
-            Source::Svg { tree, invert, copy_bg, .. } => {
+            Source::Svg { tree, invert, .. } => {
                 let width = ((w * scale).ceil() as u32).clamp(1, COPY_MAX_SIDE as u32);
                 let height = ((h * scale).ceil() as u32).clamp(1, COPY_MAX_SIDE as u32);
                 let draw_scale = scale.min(width as f32 / w).min(height as f32 / h);
                 let mut pixmap = Pixmap::new(width, height).ok_or_else(failed)?;
-                if let Some([r, g, b]) = *copy_bg
-                    && !*invert
-                {
+                if let Some([r, g, b]) = background {
                     pixmap.fill(Color::from_rgba8(r, g, b, 255));
                 }
                 resvg::render(tree, Transform::from_scale(draw_scale, draw_scale), &mut pixmap.as_mut());
@@ -151,7 +163,7 @@ impl VectorView {
             Source::Board { elements, dark, .. } => {
                 let refs: Vec<&Element> = elements.iter().collect();
                 let mut renderer = render::Renderer::default();
-                let pixmap = render::export_toned(&mut renderer, &refs, scale, true, *dark)
+                let pixmap = render::export_toned(&mut renderer, &refs, scale, background.is_some(), *dark)
                     .ok_or_else(failed)?;
                 Ok(demultiply_pixmap(pixmap, false))
             }

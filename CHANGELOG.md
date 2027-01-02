@@ -12,6 +12,8 @@ All notable changes to Plume are documented in this file.
 - **Sync a Workspace with Git**: See the changes on both sides, then commit, fetch, merge and push in one step. Edits to different paragraphs merge on their own, and edits to the same place become a conflict copy. Plume uses the Git on your computer and links to the download if it is missing.
 - **Sync a Workspace with S3 or WebDAV**: Works with Cloudflare R2, Alibaba Cloud OSS, MinIO, Nextcloud, Synology and more. You see what will be uploaded, downloaded and deleted first. Overwritten content goes to version history, files deleted on this computer go to the Recycle Bin, and passwords are kept in Windows Credential Manager.
 - **Pictures Sync with Your Notes**: In a synced workspace, new images and videos are saved next to the note. Older images stored elsewhere can be copied in from the sync panel with one click, and the addresses in your notes are updated.
+- **More Diagram Templates**: Mermaid diagrams now offer 14 templates instead of 5. New ones cover Gantt charts, mind maps, timelines, Git graphs, user journeys, pie charts, bar and line charts, quadrant charts and C4 architecture. Sample text follows the interface language.
+- **Save Diagrams as Images**: Right-click a Mermaid diagram to save it as SVG, or as a PNG at 1–3× size with a white or transparent background.
 
 ### Improved & Performance
 
@@ -21,6 +23,8 @@ All notable changes to Plume are documented in this file.
 ### Fixed
 
 - Formulas such as `$E=mc^2$` no longer show as source at some font sizes.
+- Classes with a type parameter, such as `Doc~T~`, no longer appear as two boxes with the lines attached to the wrong one.
+- Quadrant charts no longer show the quotation marks around labels.
 
 ## [0.7.7] - 2026-12-31
 

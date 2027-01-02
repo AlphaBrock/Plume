@@ -1,6 +1,7 @@
 //! 工作区内部枚举、浮层状态结构、斜杠菜单目录表与通用度量/格式化辅助函数。
 
 mod layout;
+pub(in crate::workspace) mod mermaid_templates;
 mod slash;
 
 use std::ops::Range;
@@ -286,16 +287,6 @@ fn append_extension(path: PathBuf, ext: &str) -> PathBuf {
     name.push(".");
     name.push(ext);
     path.with_file_name(name)
-}
-
-pub(super) fn mermaid_template_source(kind: &str) -> &'static str {
-    match kind {
-        "seq" => "sequenceDiagram\n    participant U as User\n    participant S as Server\n    U->>S: Request\n    S-->>U: Response",
-        "state" => "stateDiagram-v2\n    [*] --> Draft\n    Draft --> Review\n    Review --> Published\n    Published --> [*]",
-        "class" => "classDiagram\n    class Document {\n        +String title\n        +render()\n    }\n    class Block\n    Document --> Block",
-        "er" => "erDiagram\n    USER ||--o{ NOTE : writes\n    NOTE ||--|{ TAG : has",
-        _ => "flowchart LR\n    A[Start] --> B{Ready?}\n    B -->|Yes| C[Ship]\n    B -->|No| D[Polish]",
-    }
 }
 
 /// 已上传图床并确认打得开、等待删除的本地临时图片（见 `flush_upload_cleanup`）

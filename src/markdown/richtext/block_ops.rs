@@ -515,14 +515,14 @@ impl RichDoc {
         changed
     }
 
-    pub fn insert_mermaid_block(&mut self, index: usize) -> usize {
+    pub fn insert_mermaid_block(&mut self, index: usize, code: &str) -> usize {
         let id = self.alloc_id();
         self.insert_block_at_or_after(
             index,
             RichBlock::CodeBlock {
                 id,
                 lang: "mermaid".into(),
-                code: "flowchart LR\n    A[Start] --> B{Ready?}\n    B -->|Yes| C[Ship]\n    B -->|No| D[Polish]".into(),
+                code: code.into(),
             },
         )
     }
