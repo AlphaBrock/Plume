@@ -1,8 +1,10 @@
 //! 用本机装的 Git 和一个裸仓库当远端，两个工作区互相同步。没装 Git 的机器上跳过。
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs;
 
+use super::history::FileVersion;
 use super::*;
 use crate::sync::test_util::temp_dir;
 
@@ -297,4 +299,177 @@ fn refuses_states_it_should_not_touch() {
     assert_eq!(w.read("alone/x.md"), "x\n");
     let cancelled = AtomicBool::new(true);
     assert_eq!(Repo::open(&w.git, &w.dir.join("a"), &cancelled).err(), Some(GitError::Cancelled));
+}
+
+fn versions(repo: &Repo<'_>, path: &str) -> Vec<FileVersion> {
+    let mut out = Vec::new();
+    repo.file_log(path, &mut |found| out.extend(found)).unwrap();
+    out
+}
+
+#[test]
+fn a_note_keeps_its_history_through_renames_and_merges() {
+    let Some(w) = World::new("git-history") else { return };
+    let commit = |name: &str, message: &str| {
+        sh(&w.git, &w.dir.join(name), &["add", "-A"]);
+        sh(&w.git, &w.dir.join(name), &["commit", "-q", "-m", message]);
+    };
+    // 两边改了同一段：留下本机的写法，对方那次改动也要能在历史里找到
+    w.write("b/note.md", "# 标题\n\n第一段\n\n第二段\n\n对方的\n");
+    commit("b", "theirs");
+    sh(&w.git, &w.dir.join("b"), &["push", "-q"]);
+    w.write("a/note.md", "# 标题\n\n第一段\n\n第二段\n\n本机的\n");
+    commit("a", "ours");
+    assert_eq!(w.sync("a").unwrap().conflicts.len(), 1);
+    fs::create_dir_all(w.dir.join("a/笔记 [1]")).unwrap();
+    fs::rename(w.dir.join("a/note.md"), w.dir.join("a/笔记 [1]/新 名.md")).unwrap();
+    commit("a", "rename \"it\"");
+    w.write("a/笔记 [1]/新 名.md", "# 标题\n\n第一段\n\n第二段\n\n本机的\n\n再加\n");
+    commit("a", "last");
+
+    let repo = w.repo("a");
+    let path = repo.path_of(&w.dir.join("a/笔记 [1]/新 名.md")).unwrap();
+    assert_eq!(path, "笔记 [1]/新 名.md");
+    let found = versions(&repo, &path);
+    let subjects: Vec<&str> = found.iter().map(|v| v.commit.subject.as_str()).collect();
+    assert_eq!(subjects[..2], ["last", "rename \"it\""]);
+    assert!(subjects.contains(&"theirs") && subjects.contains(&"ours") && subjects.last() == Some(&"first"), "{subjects:?}");
+    for v in &found {
+        let text = String::from_utf8(repo.content(Some(&v.commit.id), &v.path).unwrap().unwrap()).unwrap();
+        assert!(text.starts_with("# 标题") && !v.deleted, "{v:?}");
+        assert_eq!(text.contains("对方的"), v.commit.subject == "theirs", "{v:?}");
+    }
+    assert_eq!(found.last().unwrap().path, "note.md");
+    assert!(versions(&repo, "没有.md").is_empty());
+    assert_eq!(repo.path_of(&w.dir.join("b/note.md")), None);
+
+    let cancelled = AtomicBool::new(false);
+    let repo = Repo::open(&w.git, &w.dir.join("a"), &cancelled).unwrap();
+    assert_eq!(repo.file_log(&path, &mut |_| cancelled.store(true, Ordering::Relaxed)), Err(GitError::Cancelled));
+}
+
+#[test]
+fn the_log_marks_both_sides_and_lists_what_a_commit_changed() {
+    let Some(w) = World::new("git-log") else { return };
+    w.write("b/远端.md", "b\n");
+    sh(&w.git, &w.dir.join("b"), &["add", "-A"]);
+    sh(&w.git, &w.dir.join("b"), &["commit", "-q", "-m", "from b"]);
+    sh(&w.git, &w.dir.join("b"), &["push", "-q"]);
+    w.write("a/本机.md", "a\n");
+    sh(&w.git, &w.dir.join("a"), &["add", "-A"]);
+    sh(&w.git, &w.dir.join("a"), &["commit", "-q", "-m", "from a"]);
+    let repo = w.repo("a");
+    repo.fetch().unwrap();
+    let start = repo.history_start().unwrap();
+    let log = repo.log(&start, 0, 10).unwrap();
+    assert_eq!(log.len(), 3);
+    let by = |subject: &str| log.iter().find(|c| c.subject == subject).unwrap();
+    assert_eq!((start.local.iter().collect::<Vec<_>>(), start.remote.iter().collect::<Vec<_>>()), (vec![&by("from a").id], vec![&by("from b").id]));
+    assert!(!start.shallow && log[0].author == "t" && log[0].time_ms > 1_600_000_000_000);
+    // 分批取和一次取完一样
+    let batches: Vec<_> = (0..3).flat_map(|n| repo.log(&start, n, 1).unwrap()).collect();
+    assert_eq!(batches, log);
+    drop(repo);
+
+    w.sync("a").unwrap();
+    let repo = w.repo("a");
+    let start = repo.history_start().unwrap();
+    assert!(start.local.is_empty() && start.remote.is_empty());
+    let log = repo.log(&start, 0, 10).unwrap();
+    assert_eq!((log.len(), log[0].parents.len()), (4, 2));
+    // 合并列出它带进来的；第一个提交列出全部
+    let added = |path: &str| vec![Change { path: path.into(), kind: ChangeKind::Added }];
+    assert_eq!(repo.commit_files(&log[0].id).unwrap(), added("远端.md"));
+    assert_eq!(repo.commit_files(&log[3].id).unwrap(), added("note.md"));
+    assert_eq!(repo.sides(&log[3].id, "note.md").unwrap().0, None);
+    assert_eq!(repo.sides(&log[0].id, "远端.md").unwrap(), (None, Some(b"b\n".to_vec())));
+
+    // 没有在分支上、只下载了一部分历史的仓库照样能看
+    sh(&w.git, &w.dir.join("a"), &["checkout", "-q", "--detach"]);
+    assert_eq!(w.repo("a").log(&w.repo("a").history_start().unwrap(), 0, 10).unwrap().len(), 4);
+    let hub = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, w.dir.join("hub.git").to_string_lossy().replace('\\', "/"));
+    sh(&w.git, &w.dir, &["clone", "-q", "--depth", "1", &hub, "c"]);
+    let repo = w.repo("c");
+    let start = repo.history_start().unwrap();
+    assert!(start.shallow);
+    assert_eq!(repo.log(&start, 0, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn a_workspace_inside_a_repository_only_sees_its_own_history() {
+    let Some(w) = World::new("git-log-scope") else { return };
+    let dir = w.dir.join("a");
+    let save = |path: &str, text: &str, message: &str| {
+        w.write(&format!("a/{path}"), text);
+        sh(&w.git, &dir, &["add", "-A"]);
+        sh(&w.git, &dir, &["commit", "-q", "-m", message]);
+    };
+    save("笔记/n.md", "1\n", "in 1");
+    sh(&w.git, &dir, &["checkout", "-q", "-b", "side"]);
+    save("笔记/n.md", "side\n", "in side");
+    save("other.md", "side\n", "out side");
+    sh(&w.git, &dir, &["checkout", "-q", "main"]);
+    save("笔记/n.md", "main\n", "in main");
+    save("other2.md", "main\n", "out main");
+    sh(&w.git, &dir, &["merge", "-q", "-X", "ours", "--no-edit", "side"]);
+    let repo = Repo::open(&w.git, &dir.join("笔记"), &RUN).unwrap();
+    let log = repo.log(&repo.history_start().unwrap(), 0, 100).unwrap();
+    let subjects: HashSet<&str> = log.iter().map(|c| c.subject.as_str()).collect();
+    assert!(["in 1", "in side", "in main"].iter().all(|s| subjects.contains(s)) && !subjects.contains("first"), "{subjects:?}");
+    // 父提交都换成了列表里有的
+    assert!(log.iter().flat_map(|c| &c.parents).all(|p| log.iter().any(|c| c.id == *p)), "{log:?}");
+    assert!(log.iter().all(|c| repo.commit_files(&c.id).unwrap().iter().all(|f| f.path.starts_with("笔记/"))));
+    assert_eq!(repo.path_of(&dir.join("笔记").join("n.md")).as_deref(), Some("笔记/n.md"));
+}
+
+/// 别人给的仓库可能带着“运行某个程序”的设置，看历史时一个都不能运行
+#[test]
+fn looking_at_history_never_runs_programs_from_the_repository() {
+    let Some(w) = World::new("git-log-safe") else { return };
+    let dir = w.dir.join("a");
+    let tool = w.dir.join(if cfg!(windows) { "tool.cmd" } else { "tool.sh" });
+    let ran = w.dir.join("ran.txt");
+    let body = if cfg!(windows) { format!("@echo x> \"{}\"\r\n", ran.display()) } else { format!("#!/bin/sh\necho x > '{}'\n", ran.display()) };
+    fs::write(&tool, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let tool = tool.to_string_lossy().replace('\\', "/");
+    w.write("a/.gitattributes", "*.md diff=evil\n");
+    w.write("a/note.md", "changed\n");
+    sh(&w.git, &dir, &["add", "-A"]);
+    // 带签名的提交才会触发检查：直接写一个提交对象
+    let tree = sh(&w.git, &dir, &["write-tree"]);
+    let parent = sh(&w.git, &dir, &["rev-parse", "HEAD"]);
+    let signed = format!(
+        "tree {}\nparent {}\nauthor t <t@e.com> 1700000000 +0000\ncommitter t <t@e.com> 1700000000 +0000\n\
+         gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQ==\n -----END PGP SIGNATURE-----\n\nsigned\n",
+        tree.trim(),
+        parent.trim()
+    );
+    fs::write(w.dir.join("commit.txt"), signed).unwrap();
+    let id = sh(&w.git, &dir, &["hash-object", "-t", "commit", "-w", "--no-filters", "../commit.txt"]);
+    sh(&w.git, &dir, &["reset", "-q", "--hard", id.trim()]);
+    for (key, value) in [
+        ("log.showSignature", "true"),
+        ("gpg.program", tool.as_str()),
+        ("diff.external", &tool),
+        ("diff.evil.command", &tool),
+        ("diff.evil.textconv", &tool),
+    ] {
+        sh(&w.git, &dir, &["config", key, value]);
+    }
+    let _ = Command::new(&w.git.program).current_dir(&dir).args(["log", "-1"]).output();
+    assert!(ran.exists(), "这个陷阱对普通的 git log 应该有效");
+    fs::remove_file(&ran).unwrap();
+
+    let repo = w.repo("a");
+    let log = repo.log(&repo.history_start().unwrap(), 0, 10).unwrap();
+    assert_eq!(log[0].subject, "signed");
+    assert_eq!(versions(&repo, "note.md").len(), 2);
+    assert_eq!(repo.commit_files(&log[0].id).unwrap().len(), 2);
+    assert_eq!(repo.sides(&log[0].id, "note.md").unwrap().1.as_deref(), Some(&b"changed\n"[..]));
+    assert!(!ran.exists());
 }

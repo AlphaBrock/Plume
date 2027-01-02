@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use super::conflicts;
 
+pub mod graph;
+pub mod history;
+
 pub const DOWNLOAD_URL: &str = "https://git-scm.com/download/win";
 
 /// `git merge-tree --write-tree` 从这一版开始有
@@ -25,6 +28,8 @@ const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// 取回和推送：登录窗口可能要等用户操作；没有流量时由 `http.lowSpeedTime` 先断开
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
+/// 看历史：提交很多时要找一会儿，用户随时可以关掉
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitError {
@@ -134,7 +139,7 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
     rx
 }
 
-fn run(cmd: &mut Command, input: Option<Vec<u8>>, timeout: Duration, cancel: &AtomicBool) -> Result<Output> {
+fn spawn(cmd: &mut Command, input: Option<Vec<u8>>, cancel: &AtomicBool) -> Result<Child> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
@@ -156,35 +161,81 @@ fn run(cmd: &mut Command, input: Option<Vec<u8>>, timeout: Duration, cancel: &At
             let _ = pipe.write_all(&bytes);
         });
     }
-    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
-    let started = Instant::now();
+    Ok(child)
+}
+
+/// 该停下的话结束进程并说明原因
+fn stop_if_needed(child: &mut Child, started: Instant, timeout: Duration, cancel: &AtomicBool) -> Result<()> {
+    let reason = if cancel.load(Ordering::Relaxed) {
+        GitError::Cancelled
+    } else if started.elapsed() > timeout {
+        GitError::TimedOut
+    } else {
+        return Ok(());
+    };
+    crate::platform::kill_with_grace(child);
+    Err(reason)
+}
+
+fn wait(child: &mut Child, started: Instant, timeout: Duration, cancel: &AtomicBool) -> Result<Option<i32>> {
     let mut pause = Duration::from_millis(2);
-    let status = loop {
+    loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => return Ok(status.code()),
             Ok(None) => {}
             Err(e) => return Err(GitError::Other(e.to_string())),
         }
-        let stop = if cancel.load(Ordering::Relaxed) {
-            Some(GitError::Cancelled)
-        } else {
-            (started.elapsed() > timeout).then_some(GitError::TimedOut)
-        };
-        if let Some(reason) = stop {
-            crate::platform::kill_with_grace(&mut child);
-            return Err(reason);
-        }
+        stop_if_needed(child, started, timeout, cancel)?;
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(50));
-    };
-    // Git 退出后，它留下的后台进程（凭据助手等）可能还占着错误输出的管道，不无限等。
-    // 正常输出没读完就不能用：空的会被当成“没有改动”
-    let wait = Duration::from_secs(10);
+    }
+}
+
+/// Git 退出后，它留下的后台进程（凭据助手等）可能还占着错误输出的管道，不无限等
+const PIPE_WAIT: Duration = Duration::from_secs(10);
+
+fn error_text(pipe: &mpsc::Receiver<Vec<u8>>) -> String {
+    String::from_utf8_lossy(&pipe.recv_timeout(PIPE_WAIT).unwrap_or_default()).into_owned()
+}
+
+fn run(cmd: &mut Command, input: Option<Vec<u8>>, timeout: Duration, cancel: &AtomicBool) -> Result<Output> {
+    let mut child = spawn(cmd, input, cancel)?;
+    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let code = wait(&mut child, Instant::now(), timeout, cancel)?;
     Ok(Output {
-        code: status.code(),
-        stdout: stdout.recv_timeout(wait).map_err(|_| GitError::TimedOut)?,
-        stderr: String::from_utf8_lossy(&stderr.recv_timeout(wait).unwrap_or_default()).into_owned(),
+        code,
+        // 正常输出没读完就不能用：空的会被当成“没有改动”
+        stdout: stdout.recv_timeout(PIPE_WAIT).map_err(|_| GitError::TimedOut)?,
+        stderr: error_text(&stderr),
     })
+}
+
+/// 边运行边把输出交给 `read`，返回退出码和报错
+fn stream(cmd: &mut Command, timeout: Duration, cancel: &AtomicBool, read: &mut dyn FnMut(&[u8])) -> Result<(Option<i32>, String)> {
+    let mut child = spawn(cmd, None, cancel)?;
+    let stderr = drain(child.stderr.take());
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16);
+    let stdout = child.stdout.take();
+    std::thread::spawn(move || {
+        let Some(mut pipe) = stdout else { return };
+        let mut buf = vec![0; 64 * 1024];
+        while let Ok(n @ 1..) = pipe.read(&mut buf) {
+            if tx.send(buf[..n].to_vec()).is_err() {
+                return;
+            }
+        }
+    });
+    let started = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(bytes) => read(&bytes),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        stop_if_needed(&mut child, started, timeout, cancel)?;
+    }
+    let code = wait(&mut child, started, timeout, cancel)?;
+    Ok((code, error_text(&stderr)))
 }
 
 /// 从 Git 的报错里认出常见的几种，其余留最后几行给用户看
@@ -337,6 +388,13 @@ fn without_credentials(url: &str) -> String {
 impl<'a> Repo<'a> {
     /// 打开工作区所在的仓库。`dir` 可以是仓库里的子文件夹
     pub fn open(git: &'a Git, dir: &Path, cancel: &'a AtomicBool) -> Result<Self> {
+        let mut repo = Self::open_read_only(git, dir, cancel)?;
+        repo.options = repo.line_ending_options()?;
+        Ok(repo)
+    }
+
+    /// 只看历史用：不碰工作区里的文件，换行符怎么转换都没有影响，省掉逐个文件的检查
+    pub fn open_read_only(git: &'a Git, dir: &Path, cancel: &'a AtomicBool) -> Result<Self> {
         let mut repo = Self { git, root: dir.to_path_buf(), scope: String::new(), options: Vec::new(), cancel };
         let top = repo.text(&["rev-parse", "--show-toplevel"])?;
         let prefix = repo.text(&["rev-parse", "--show-prefix"])?;
@@ -348,7 +406,6 @@ impl<'a> Repo<'a> {
         let up = prefix.split('/').filter(|s| !s.is_empty()).count();
         repo.root = dir.ancestors().nth(up).map_or_else(|| PathBuf::from(&top), Path::to_path_buf);
         repo.scope = prefix;
-        repo.options = repo.line_ending_options()?;
         Ok(repo)
     }
 
