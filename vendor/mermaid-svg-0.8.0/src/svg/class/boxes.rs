@@ -14,9 +14,13 @@ use super::members::{convert_generics, member_display};
 use super::{CHAR_W, COMPARTMENT_PAD, EMPTY_COMPARTMENT_H, HEADER_PAD, LINE_H, MIN_W, PAD_X};
 
 /// The header text drawn in a class box: the explicit `["label"]` if any, else
-/// the class name with generic `~T~` converted to `<T>`.
+/// the class name; either way followed by its generic, `~T~` shown as `<T>`.
 fn class_display(c: &UmlClass) -> String {
-    c.label.clone().unwrap_or_else(|| convert_generics(&c.name))
+    let name = c.label.as_deref().unwrap_or(&c.name);
+    match &c.generic {
+        Some(g) => format!("{name}{}", convert_generics(g)),
+        None => name.to_string(),
+    }
 }
 
 pub(super) fn class_size(c: &UmlClass, font_size: f64) -> (f64, f64) {

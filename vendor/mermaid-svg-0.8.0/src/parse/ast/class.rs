@@ -17,7 +17,11 @@ pub struct ClassDiagram {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UmlClass {
+    /// Identity used by relations, notes and namespaces. A generic's `~T~` is
+    /// not part of it: `Doc~T~` and `Doc` are the same class.
     pub name: String,
+    /// Generic parameter source, tildes included (`~T~`), shown after the name.
+    pub generic: Option<String>,
     /// Display label from `class Name["label"]`; falls back to `name`.
     pub label: Option<String>,
     pub stereotype: Option<String>,

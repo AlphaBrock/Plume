@@ -138,3 +138,28 @@ fn inline_class_on_decl_and_relation() {
     assert_eq!(class(&d, "Dog").classes, vec!["bar".to_string()]);
     assert_eq!(d.relations[0].label.as_deref(), Some("owns"));
 }
+
+#[test]
+fn generic_class_is_one_class_everywhere() {
+    // `Doc~T~` and a bare `Doc` name the same class, whichever comes first.
+    let s = "classDiagram\n\
+             namespace N {\n\
+             class Doc~T~ {\n\
+             +save() bool\n\
+             }\n\
+             }\n\
+             Doc <|.. Rich\n\
+             Doc~T~ --> Map~string, int~ : uses\n\
+             Doc : +run()\n\
+             note for Doc~T~ \"core\"\n\
+             class Map\n";
+    let d = parse(s).unwrap();
+    let names: Vec<_> = d.classes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Doc", "Rich", "Map"]);
+    assert_eq!(d.classes[0].generic.as_deref(), Some("~T~"));
+    assert_eq!(d.classes[0].members.len(), 2);
+    assert_eq!(d.classes[2].generic.as_deref(), Some("~string, int~"));
+    assert_eq!(d.namespaces[0].class_names, ["Doc"]);
+    assert_eq!((d.relations[1].from.as_str(), d.relations[1].to.as_str()), ("Doc", "Map"));
+    assert_eq!(d.notes[0].target.as_deref(), Some("Doc"));
+}

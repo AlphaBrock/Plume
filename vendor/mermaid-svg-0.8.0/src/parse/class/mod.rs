@@ -35,7 +35,7 @@ mod tests;
 
 use decl::{
     add_member_line, extract_class_label, get_class, handle_class_decl, handle_class_def,
-    handle_css_class, handle_style, parse_member,
+    handle_css_class, handle_style, parse_member, split_generic,
 };
 use notes::{parse_interaction, parse_note, parse_standalone_annotation, split_interaction};
 use relation::{
@@ -206,8 +206,8 @@ pub(crate) fn parse(input: &str) -> Result<ClassDiagram, ParseError> {
                 }
             }
             diag.relations.push(ClassRelation {
-                from,
-                to: to_clean,
+                from: split_generic(&from).0.to_string(),
+                to: split_generic(&to_clean).0.to_string(),
                 kind,
                 label,
                 from_card,

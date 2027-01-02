@@ -223,7 +223,8 @@ pub(super) fn from_class(d: &ClassDiagram) -> Graph {
                 let bare = stereotype.trim_start_matches("<<").trim_end_matches(">>").trim();
                 title.push(format!("«{bare}»"));
             }
-            let name = class.label.as_deref().map(plain).unwrap_or_else(|| class.name.clone());
+            let mut name = class.label.as_deref().map(plain).unwrap_or_else(|| class.name.clone());
+            name.push_str(class.generic.as_deref().unwrap_or_default());
             title.extend(generics(&name).lines().map(str::to_string));
             let section = |kind: MemberKind| -> Vec<String> {
                 class
