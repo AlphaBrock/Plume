@@ -73,6 +73,7 @@
 | R39 | 自定义快捷键 | 第二批 | 📝 | 同类开源编辑器 |
 | R40 | 左右分屏 | 第三批 | 📝 | 同类开源编辑器 |
 | R41 | 小功能合集二（书签、固定表头、命令行导出、待办汇总等） | 第三批 | 📝 | 同类开源编辑器 |
+| R42 | 查看 Git 历史（单篇文档的历史、带分支连线的提交记录） | 待验证 | 📝 | 同类开源编辑器、Obsidian Git |
 
 **批次的含义**：
 
@@ -189,12 +190,13 @@
 | R14 | `#标签` 浏览 | 识别正文里的 `#标签` 和 frontmatter 的 tags 字段，侧栏按标签筛选；依赖 R1 的扫描 |
 | R15 | 源码模式多光标与列选择 | 只做源码模式；所见即所得模式下多光标的成本很高。已实现，未发布：用 gpui-kit 1.2 源码编辑器自带的动作，按键绑在 `editing/keymap.rs`，清单见设置页「快捷键」的编辑标签 |
 | R16 | Vim 键位 | 只做源码模式；需求小众 |
-| R17 | 更多图表类型 | 已有 Mermaid；Graphviz（DOT）有纯 Rust 实现的可能，PlantUML 依赖 Java，不适合。Mermaid 还缺的图种和要修的问题见 [MERMAID_DIAGRAMS_DESIGN.md](design/MERMAID_DIAGRAMS_DESIGN.md) |
+| R17 | 更多图表类型 | 已有 Mermaid，14 种模板和另存为图片已实现，未发布；Graphviz（DOT）有纯 Rust 实现的可能，PlantUML 依赖 Java，不适合。Mermaid 还缺的图种和要修的问题见 [MERMAID_DIAGRAMS_DESIGN.md](design/MERMAID_DIAGRAMS_DESIGN.md) |
 | R18 | AI 来源标注 | 区分自己写的和粘贴或 AI 生成的文字；标注放在文件末尾，参考 iA Writer 7 的格式 |
 | R19 | 在 Plume 内与 AI 对话（ACP） | R3 的第二期，可以完整显示 AI 的计划和每一步进度；见 [AGENT_MCP_DESIGN.md](design/AGENT_MCP_DESIGN.md) 第 13 节，完善方案见 [ACP_CLIENT_DESIGN.md](design/ACP_CLIENT_DESIGN.md) |
 | R20 | 支持 Debian / Ubuntu | GPUI 自带 Linux 后端，补桩函数后已通过类型检查，但还没有在 Linux 上运行过；见 [LINUX_SUPPORT_DESIGN.md](design/LINUX_SUPPORT_DESIGN.md) |
 | R21 | 支持 macOS | 与 R20 共用平台层，建议排在它之后；需要一台 Mac 和付费的 Apple 开发者账号；见 [MACOS_SUPPORT_DESIGN.md](design/MACOS_SUPPORT_DESIGN.md) |
 | R22 | 多端同步 | 用户自备存储，没有 Plume 账号和服务器；手动触发，不在后台联网。冲突时两份都留。已实现，未发布；见 [SYNC_DESIGN.md](design/SYNC_DESIGN.md) |
+| R42 | 查看 Git 历史 | R22 的延续。先在版本历史里加单篇文档的 Git 历史，再在同步浮层里加提交记录和分支连线。只看，不做切换分支、变基等操作；见 [GIT_HISTORY_DESIGN.md](design/GIT_HISTORY_DESIGN.md) |
 
 ### 写作与排版增强（R23–R31）
 
