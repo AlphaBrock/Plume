@@ -12,6 +12,7 @@
 ## 功能设计说明
 
 - [AI 工具接入（MCP）](design/AGENT_MCP_DESIGN.md)
+- [科研图支持](design/SCIENTIFIC_FIGURES_DESIGN.md)（第一、二步完成）
 - [双链、拼写检查与版本历史](design/LINKS_SPELLING_HISTORY_DESIGN.md)
 - [演示模式](design/SLIDES_MODE_DESIGN.md)
 - [端侧语音听写与会议模式](design/VOICE_ASR_AND_MEETING_MODE_DESIGN.md)（阶段 0 原型完成）

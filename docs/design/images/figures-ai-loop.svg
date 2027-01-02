@@ -1,0 +1,49 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='760' height='312' font-family="'Segoe UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif" viewBox='0 0 760 312' role='img' aria-label='AI 写描述，Plume 生成元素，再把图交回给 AI 检查' font-size='13'>
+<rect width='760' height='312' fill='#ffffff'/>
+<defs>
+<marker id='board-arrow' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='6' markerHeight='6' orient='auto-start-reverse'>
+<path d='M0 0L10 5L0 10z' fill='#8a8f98'/>
+</marker>
+</defs>
+<text x='24' y='30' font-size='15' font-weight='600' fill='#1f2328'>AI 写描述，Plume 生成元素，再把图交回给 AI 检查</text>
+<text x='24' y='52' font-size='11.5' fill='#59636e'>蓝框为新增，灰框为现有</text>
+<g fill='none' stroke='#8a8f98' stroke-width='1.25'>
+<path d='M172 120H212' marker-end='url(#board-arrow)'/>
+<path d='M360 120H400' marker-end='url(#board-arrow)'/>
+<path d='M548 120H588' marker-end='url(#board-arrow)'/>
+<path d='M690 156V220' marker-end='url(#board-arrow)'/>
+<path d='M630 156V188H474V220' marker-end='url(#board-arrow)'/>
+<path d='M400 252H98V156' marker-end='url(#board-arrow)'/>
+</g>
+<g>
+<rect x='24' y='84' width='148' height='72' rx='8' fill='none' fill-opacity='1' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='98' y='115' text-anchor='middle' font-weight='600' fill='#1f2328'>AI 客户端</text>
+<text x='98' y='137' text-anchor='middle' font-size='11.5' fill='#59636e'>Claude Code 等</text>
+</g>
+<g>
+<rect x='212' y='84' width='148' height='72' rx='8' fill='#2a78d6' fill-opacity='0.12' stroke='#2a78d6' stroke-width='2'/>
+<text x='286' y='115' text-anchor='middle' font-weight='600' fill='#1f2328'>白板 MCP 工具</text>
+<text x='286' y='137' text-anchor='middle' font-size='11.5' fill='#59636e'>读、画、改</text>
+</g>
+<g>
+<rect x='400' y='84' width='148' height='72' rx='8' fill='#2a78d6' fill-opacity='0.12' stroke='#2a78d6' stroke-width='2'/>
+<text x='474' y='115' text-anchor='middle' font-weight='600' fill='#1f2328'>转换与检查</text>
+<text x='474' y='137' text-anchor='middle' font-size='11.5' fill='#59636e'>排版、连线、查重叠</text>
+</g>
+<g>
+<rect x='588' y='84' width='148' height='72' rx='8' fill='none' fill-opacity='1' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='662' y='115' text-anchor='middle' font-weight='600' fill='#1f2328'>白板元素</text>
+<text x='662' y='137' text-anchor='middle' font-size='11.5' fill='#59636e'>存回 Markdown</text>
+</g>
+<g>
+<rect x='400' y='220' width='148' height='64' rx='8' fill='none' fill-opacity='1' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='474' y='248' text-anchor='middle' font-weight='600' fill='#1f2328'>渲染成 PNG</text>
+<text x='474' y='269' text-anchor='middle' font-size='11.5' fill='#59636e'>复用白板渲染器</text>
+</g>
+<g>
+<rect x='588' y='220' width='148' height='64' rx='8' fill='none' fill-opacity='1' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='662' y='248' text-anchor='middle' font-weight='600' fill='#1f2328'>人工修改与导出</text>
+<text x='662' y='269' text-anchor='middle' font-size='11.5' fill='#59636e'>画布、PDF、Word</text>
+</g>
+<text x='249' y='242' text-anchor='middle' font-size='11.5' fill='#59636e'>图片与检查结果</text>
+</svg>

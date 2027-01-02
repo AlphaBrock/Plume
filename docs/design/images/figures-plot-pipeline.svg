@@ -1,0 +1,60 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='760' height='400' font-family="'Segoe UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif" viewBox='0 0 760 400' role='img' aria-label='只需新增从数据到 SVG 的前半段' font-size='13'>
+<rect width='760' height='400' fill='#ffffff'/>
+<defs>
+<marker id='plot-arrow' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='6' markerHeight='6' orient='auto-start-reverse'>
+<path d='M0 0L10 5L0 10z' fill='#8a8f98'/>
+</marker>
+</defs>
+<text x='24' y='30' font-size='15' font-weight='600' fill='#1f2328'>只需新增从数据到 SVG 的前半段</text>
+<text x='24' y='52' font-size='11.5' fill='#59636e'>蓝框为新增，灰框为现有模块</text>
+<g fill='none' stroke='#8a8f98' stroke-width='1.25'>
+<path d='M204 148H264' marker-end='url(#plot-arrow)'/>
+<path d='M204 280H234V172H264' marker-end='url(#plot-arrow)'/>
+<path d='M368 204V248' marker-end='url(#plot-arrow)'/>
+<path d='M472 280H504V104H536' marker-end='url(#plot-arrow)'/>
+<path d='M504 184H536' marker-end='url(#plot-arrow)'/>
+<path d='M504 264H536' marker-end='url(#plot-arrow)'/>
+<path d='M504 280V344H536' marker-end='url(#plot-arrow)'/>
+</g>
+<g>
+<rect x='24' y='116' width='180' height='64' rx='8' fill='#2a78d6' fill-opacity='0.12' stroke='#2a78d6' stroke-width='2'/>
+<text x='114' y='143' text-anchor='middle' font-weight='600' fill='#1f2328'>plot 代码块</text>
+<text x='114' y='164' text-anchor='middle' font-size='11.5' fill='#59636e'>JSON 规格与内联数据</text>
+</g>
+<g>
+<rect x='24' y='248' width='180' height='64' rx='8' fill='#2a78d6' fill-opacity='0.12' stroke='#2a78d6' stroke-width='2'/>
+<text x='114' y='275' text-anchor='middle' font-weight='600' fill='#1f2328'>CSV 文件</text>
+<text x='114' y='296' text-anchor='middle' font-size='11.5' fill='#59636e'>第二阶段</text>
+</g>
+<g>
+<rect x='264' y='116' width='208' height='88' rx='8' fill='#2a78d6' fill-opacity='0.12' stroke='#2a78d6' stroke-width='2'/>
+<text x='368' y='142' text-anchor='middle' font-weight='600' fill='#1f2328'>plot_engine</text>
+<text x='368' y='163' text-anchor='middle' font-size='11.5' fill='#59636e'>校验、主题、上限</text>
+<text x='368' y='183' text-anchor='middle' font-size='11.5' fill='#59636e'>调用 ggplot-rs</text>
+</g>
+<g>
+<rect x='264' y='248' width='208' height='64' rx='8' fill='none' fill-opacity='1' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='368' y='275' text-anchor='middle' font-weight='600' fill='#1f2328'>SVG</text>
+<text x='368' y='296' text-anchor='middle' font-size='11.5' fill='#59636e'>与 Mermaid 共用后续链路</text>
+</g>
+<g>
+<rect x='536' y='76' width='200' height='56' rx='8' fill='none' fill-opacity='1' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='636' y='100' text-anchor='middle' font-weight='600' fill='#1f2328'>编辑区卡片</text>
+<text x='636' y='120' text-anchor='middle' font-size='11.5' fill='#59636e'>位图加原生文字</text>
+</g>
+<g>
+<rect x='536' y='156' width='200' height='56' rx='8' fill='none' fill-opacity='1' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='636' y='180' text-anchor='middle' font-weight='600' fill='#1f2328'>查看器与复制</text>
+<text x='636' y='200' text-anchor='middle' font-size='11.5' fill='#59636e'>矢量重绘</text>
+</g>
+<g>
+<rect x='536' y='236' width='200' height='56' rx='8' fill='none' fill-opacity='1' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='636' y='260' text-anchor='middle' font-weight='600' fill='#1f2328'>HTML / PDF</text>
+<text x='636' y='280' text-anchor='middle' font-size='11.5' fill='#59636e'>内嵌矢量图</text>
+</g>
+<g>
+<rect x='536' y='316' width='200' height='56' rx='8' fill='none' fill-opacity='1' stroke='#8a8f98' stroke-width='1.25'/>
+<text x='636' y='340' text-anchor='middle' font-weight='600' fill='#1f2328'>Word</text>
+<text x='636' y='360' text-anchor='middle' font-size='11.5' fill='#59636e'>高清 PNG</text>
+</g>
+</svg>
