@@ -19,7 +19,7 @@
 - [双链、拼写检查与版本历史](design/LINKS_SPELLING_HISTORY_DESIGN.md)
 - [演示模式](design/SLIDES_MODE_DESIGN.md)
 - [多端同步](design/SYNC_DESIGN.md)
-- [查看 Git 历史](design/GIT_HISTORY_DESIGN.md)（未开工）
+- [查看 Git 历史](design/GIT_HISTORY_DESIGN.md)
 - [端侧语音听写与会议模式](design/VOICE_ASR_AND_MEETING_MODE_DESIGN.md)（阶段 0 原型完成）
 - [主页重构与全局动效](design/HOME_REDESIGN_AND_MOTION.md)
 - [交互动效重构](design/MOTION_REFACTOR_DESIGN.md)

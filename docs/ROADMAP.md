@@ -73,7 +73,7 @@
 | R39 | 自定义快捷键 | 第二批 | 📝 | 同类开源编辑器 |
 | R40 | 左右分屏 | 第三批 | 📝 | 同类开源编辑器 |
 | R41 | 小功能合集二（书签、固定表头、命令行导出、待办汇总等） | 第三批 | 📝 | 同类开源编辑器 |
-| R42 | 查看 Git 历史（单篇文档的历史、带分支连线的提交记录） | 待验证 | 📝 | 同类开源编辑器、Obsidian Git |
+| R42 | 查看 Git 历史（单篇文档的历史、带分支连线的提交记录） | 待验证 | 🚧 | 同类开源编辑器、Obsidian Git |
 
 **批次的含义**：
 
@@ -196,7 +196,7 @@
 | R20 | 支持 Debian / Ubuntu | GPUI 自带 Linux 后端，补桩函数后已通过类型检查，但还没有在 Linux 上运行过；见 [LINUX_SUPPORT_DESIGN.md](design/LINUX_SUPPORT_DESIGN.md) |
 | R21 | 支持 macOS | 与 R20 共用平台层，建议排在它之后；需要一台 Mac 和付费的 Apple 开发者账号；见 [MACOS_SUPPORT_DESIGN.md](design/MACOS_SUPPORT_DESIGN.md) |
 | R22 | 多端同步 | 用户自备存储，没有 Plume 账号和服务器；手动触发，不在后台联网。冲突时两份都留。已实现，未发布；见 [SYNC_DESIGN.md](design/SYNC_DESIGN.md) |
-| R42 | 查看 Git 历史 | R22 的延续。先在版本历史里加单篇文档的 Git 历史，再在同步浮层里加提交记录和分支连线。只看，不做切换分支、变基等操作；见 [GIT_HISTORY_DESIGN.md](design/GIT_HISTORY_DESIGN.md) |
+| R42 | 查看 Git 历史 | R22 的延续。版本历史里有单篇文档的 Git 历史，同步浮层里有提交记录和分支连线。只看，不做切换分支、变基等操作。已实现，未发布；见 [GIT_HISTORY_DESIGN.md](design/GIT_HISTORY_DESIGN.md) |
 
 ### 写作与排版增强（R23–R31）
 
