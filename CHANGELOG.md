@@ -6,6 +6,10 @@ All notable changes to Plume are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **More Diagram Templates**: Mermaid diagrams now offer 14 templates instead of 5. New ones cover Gantt charts, mind maps, timelines, Git graphs, user journeys, pie charts, bar and line charts, quadrant charts and C4 architecture. Sample text follows the interface language.
+- **Save Diagrams as Images**: Right-click a Mermaid diagram to save it as SVG, or as a PNG at 1–3× size with a white or transparent background.
 ### Improved & Performance
 
 - **Zoom and Drag Enlarged Tables**: An enlarged table now works like an image. The wheel zooms at the pointer (10%–500%), dragging moves it, and a double click zooms in or back. Buttons at the bottom zoom too, and one of them shows the whole table. Text, formulas and images stay sharp, and lines never re-wrap.
@@ -13,6 +17,8 @@ All notable changes to Plume are documented in this file.
 ### Fixed
 
 - Formulas such as `$E=mc^2$` no longer show as source at some font sizes.
+- Classes with a type parameter, such as `Doc~T~`, no longer appear as two boxes with the lines attached to the wrong one.
+- Quadrant charts no longer show the quotation marks around labels.
 
 ## [0.7.7] - 2026-12-31
 

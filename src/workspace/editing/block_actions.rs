@@ -15,7 +15,7 @@ use crate::ui::i18n::Locale;
 use crate::workspace::MarkdownWorkspace;
 use crate::workspace::types::{
     EditorViewMode, EmojiPickerState, EmojiTarget, InsertEdge, OverlayKind, SLASH_COMMON_INDICES,
-    SLASH_GRID_INDICES, SLASH_SPECS, SlashKind, mermaid_template_source,
+    SLASH_GRID_INDICES, SLASH_SPECS, SlashKind, mermaid_templates::default_mermaid_source,
 };
 
 impl MarkdownWorkspace {
@@ -102,13 +102,13 @@ impl MarkdownWorkspace {
     }
 
     pub(in crate::workspace) fn insert_mermaid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tpl = default_mermaid_source(Self::locale(cx));
         if self.mode != EditorViewMode::Wysiwyg {
-            let tpl = mermaid_template_source("flow");
             self.insert_source_snippet(&format!("\n```mermaid\n{tpl}\n```\n"), window, cx);
             return;
         }
         let idx = self.current_block_index();
-        let next = self.doc.insert_mermaid_block(idx);
+        let next = self.doc.insert_mermaid_block(idx, tpl);
         self.trigger_flow_expand(next, Some(64.0), cx);
         self.place_caret(LeafAddr::Block(next), Caret::new(0), false);
         if let Some(RichBlock::CodeBlock { id, code, .. }) = self.doc.blocks.get(next) {

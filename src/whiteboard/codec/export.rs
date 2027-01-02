@@ -6,13 +6,12 @@ use image::{ExtendedColorType, ImageEncoder, ImageResult, codecs::png::PngEncode
 use tiny_skia::Pixmap;
 
 pub fn encode_png(pixmap: &Pixmap) -> ImageResult<Vec<u8>> {
+    encode_png_rgba(pixmap.data(), pixmap.width(), pixmap.height())
+}
+
+pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> ImageResult<Vec<u8>> {
     let mut bytes = Vec::new();
-    PngEncoder::new(&mut bytes).write_image(
-        pixmap.data(),
-        pixmap.width(),
-        pixmap.height(),
-        ExtendedColorType::Rgba8,
-    )?;
+    PngEncoder::new(&mut bytes).write_image(rgba, width, height, ExtendedColorType::Rgba8)?;
     Ok(bytes)
 }
 

@@ -435,7 +435,7 @@ fn inserting_blocks_on_empty_paragraph_replaces_in_place_without_blank_line() {
     check_in_place(|d, i| d.insert_code_block(i, "rust"));
     check_in_place(|d, i| d.insert_math_block(i));
     check_in_place(|d, i| d.insert_table_sized(i, 2, 2));
-    check_in_place(|d, i| d.insert_mermaid_block(i));
+    check_in_place(|d, i| d.insert_mermaid_block(i, "pie\n    \"A\" : 1"));
     check_in_place(|d, i| d.insert_toc_block(i));
     check_in_place(|d, i| d.insert_footnote_block(i, "fn"));
     check_in_place(|d, i| d.insert_html_block(i));

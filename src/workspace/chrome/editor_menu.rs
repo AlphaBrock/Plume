@@ -10,6 +10,7 @@ use gpui_kit::component::notification::Notification;
 
 use crate::markdown::TableAlign;
 use crate::markdown::richtext::{DocPos, LeafAddr, RichBlock, RichDoc, RichText};
+use crate::media::mermaid_engine::DiagramFile;
 use crate::media::{image_cache, video_player};
 use crate::ui::i18n::Locale;
 use crate::ui::theme;
@@ -748,6 +749,17 @@ impl MarkdownWorkspace {
         let dark = theme::is_dark(cx);
         let editing = self.editing_mermaid_id == Some(id);
         let (zoom_code, image_code) = (code.to_string(), code.to_string());
+        let save = |label: String, format: DiagramFile| {
+            let code = code.to_string();
+            MenuEntry::item(label, move |this, window, cx| this.save_mermaid_image(code.clone(), format, window, cx))
+                .disabled(!drawn)
+        };
+        let mut save_entries = vec![save("SVG".into(), DiagramFile::Svg)];
+        for (title, transparent) in [(locale.text("diagram_png_white"), false), (locale.text("diagram_png_transparent"), true)] {
+            save_entries.push(MenuEntry::label(title));
+            save_entries
+                .extend([1.0, 2.0, 3.0].map(|scale| save(format!("PNG {scale}×"), DiagramFile::Png { scale, transparent })));
+        }
         vec![
             MenuEntry::item(locale.text("image_zoom"), move |this, window, cx| {
                 this.open_mermaid_in_viewer(zoom_code.clone(), dark, window, cx);
@@ -761,6 +773,7 @@ impl MarkdownWorkspace {
             })
             .icon("icons/image.svg", None)
             .disabled(!drawn),
+            MenuEntry::submenu(locale.text("diagram_save_as"), save_entries).icon("icons/download.svg", None),
             copy_text_entry(locale.text("ctx_copy_source"), code.to_string()),
             MenuEntry::separator(),
         ]
@@ -1463,7 +1476,7 @@ mod tests {
     fn delete_entry_names_the_block() {
         let label = |md: &str| delete_label(Locale::Chinese, &RichDoc::from_markdown(md, None).blocks[0]);
         assert_eq!(label("```rust\nx\n```"), "删除代码块");
-        assert_eq!(label("```mermaid\ngraph TD\n```"), "删除流程图");
+        assert_eq!(label("```mermaid\ngraph TD\n```"), "删除图表");
         assert_eq!(label("```excalidraw\n{}\n```"), "删除白板");
         assert_eq!(label("$$\nx\n$$"), "删除公式");
         assert_eq!(label("<video src=\"a.mp4\"></video>"), "删除视频");

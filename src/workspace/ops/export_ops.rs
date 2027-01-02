@@ -11,6 +11,7 @@ use gpui_kit::prelude::*;
 
 use crate::export::html as export;
 use crate::export::scope::ExportScope;
+use crate::media::mermaid_engine::{DiagramFile, mermaid_file};
 use crate::{Shell, platform};
 use crate::storage::{self, fileio};
 use crate::ui::overwrite::may_write_to;
@@ -108,6 +109,56 @@ impl MarkdownWorkspace {
             self.doc.file_path.as_deref(),
         );
         self.folder_root.iter().cloned().chain(custom).collect()
+    }
+
+    /// 把一张 Mermaid 图存成 SVG 或 PNG 文件。
+    pub(in crate::workspace) fn save_mermaid_image(
+        &mut self,
+        code: String,
+        format: DiagramFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self.document_title(Self::locale(cx));
+        let title = title.trim_end_matches(".md").trim_end_matches(".markdown");
+        let suggested = format!("{title}-diagram.{}", format.extension());
+        let start_dir = self.asset_base_dir().filter(|p| p.is_dir()).unwrap_or_default();
+        let dialog = cx.prompt_for_new_path(&start_dir, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(raw_path))) = dialog.await else {
+                return;
+            };
+            let path = with_export_extension(raw_path.clone(), format.extension());
+            if !may_write_to(&path, &raw_path, cx).await {
+                return;
+            }
+            let saved = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move {
+                        let (bytes, reduced) = mermaid_file(&code, format)?;
+                        fileio::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
+                        Ok::<_, String>(reduced)
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |_this, window, cx| {
+                let locale = Self::locale(cx);
+                match saved {
+                    Ok(reduced) => {
+                        push_exported_notification(path, window, cx);
+                        if let Some(scale) = reduced {
+                            let msg = locale.format("diagram_scale_reduced", "scale", &format!("{scale:.1}"));
+                            window.push_notification(Notification::warning(msg), cx);
+                        }
+                    }
+                    Err(error) => {
+                        window.push_notification(Notification::error(locale.format("error_notice", "error", &error)), cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(in crate::workspace) fn export_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {

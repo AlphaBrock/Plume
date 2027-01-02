@@ -21,6 +21,7 @@ use crate::media::mermaid_engine::{
     DiagramLabel, MAX_DIAGRAM_WIDTH, MERMAID_ENGINE_VERSION, MermaidDiagram, MermaidStatus,
 };
 use crate::media::vector_view::VectorView;
+use crate::whiteboard::codec::export::encode_png_rgba;
 
 /// 内存里最多留多少张图、多少像素字节（按 BGRA 计，GPU 纹理另占约同等大小）。
 const MAX_MEMORY_DIAGRAMS: usize = 32;
@@ -503,6 +504,36 @@ pub fn render_mermaid_for_copy(source: &str, dark: bool) -> Result<(Vec<u8>, u32
     mermaid_for_viewer(source, dark)?.render_for_copy()
 }
 
+/// 存成图片文件的格式
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DiagramFile {
+    Svg,
+    Png { scale: f32, transparent: bool },
+}
+
+impl DiagramFile {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Svg => "svg",
+            Self::Png { .. } => "png",
+        }
+    }
+}
+
+/// 图表存成文件的内容。固定用浅色配色，放进别的文档里颜色不随 Plume 主题变。
+/// 第二项：图太大、PNG 没能用上选的倍数时，实际用的倍数。
+pub fn mermaid_file(source: &str, format: DiagramFile) -> Result<(Vec<u8>, Option<f32>), String> {
+    let svg = native_svg_text(source.trim(), false)?;
+    let DiagramFile::Png { scale, transparent } = format else {
+        return Ok((svg.into_bytes(), None));
+    };
+    let view = VectorView::svg(svg.as_bytes(), false)?;
+    let (rgba, width, height) = view.render_at(scale, (!transparent).then_some([0xff; 3]))?;
+    let png = encode_png_rgba(&rgba, width, height).map_err(|e| e.to_string())?;
+    let used = width as f32 / view.size().0;
+    Ok((png, (used < scale * 0.99).then_some(used)))
+}
+
 /// 图片查看器用：矢量图，以 SVG 原尺寸为逻辑尺寸（不像卡片那样压到 760px 宽），放大多少都清楚。
 /// 深色主题的 Mermaid SVG 画布透明且前景偏浅，复制到剪贴板时预填深色底，避免 CF_DIB 白底混色发虚。
 pub fn mermaid_for_viewer(source: &str, dark: bool) -> Result<VectorView, String> {
@@ -534,6 +565,26 @@ mod tests {
         fn lookup1(&mut self, src: u64, avail: f32) -> Lookup {
             self.lookup(src, 1.0, avail)
         }
+    }
+
+    #[test]
+    fn diagram_files_keep_the_chosen_scale_and_background() {
+        let code = "flowchart LR\n  A --> B";
+        let (svg, _) = mermaid_file(code, DiagramFile::Svg).unwrap();
+        let natural = svg_root_width(std::str::from_utf8(&svg).unwrap()).unwrap();
+        for (scale, transparent) in [(1.0, false), (3.0, true)] {
+            let (png, reduced) = mermaid_file(code, DiagramFile::Png { scale, transparent }).unwrap();
+            let image = image::load_from_memory(&png).unwrap().into_rgba8();
+            assert_eq!(image.width(), (natural * scale).ceil() as u32);
+            assert_eq!(image.get_pixel(0, 0).0[3], if transparent { 0 } else { 255 });
+            assert_eq!(reduced, None);
+        }
+        // 太宽的图会降低倍数，并告诉用户实际用了多少
+        let wide = format!("flowchart LR\n{}", (0..120).map(|i| format!("  n{i}[Step number {i}] --> n{}\n", i + 1)).collect::<String>());
+        let (png, reduced) = mermaid_file(&wide, DiagramFile::Png { scale: 3.0, transparent: false }).unwrap();
+        assert!(reduced.is_some_and(|scale| scale < 3.0));
+        assert!(image::load_from_memory(&png).unwrap().width() <= 16384);
+        assert!(mermaid_file("not a diagram", DiagramFile::Svg).is_err());
     }
 
     #[test]
