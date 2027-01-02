@@ -176,6 +176,13 @@ fn state_diagrams_keep_their_start_end_choice_and_fork_marks() {
 }
 
 #[test]
+fn a_generic_class_is_one_box() {
+    let boxes = shapes("classDiagram\n  class Doc~T~ {\n    +save()\n  }\n  Doc <|.. Rich\n");
+    let titles: Vec<_> = boxes.iter().filter(|e| e.id.contains("-title-")).map(|e| e.text.as_str()).collect();
+    assert_eq!(titles, ["Doc<T>", "Rich"]);
+}
+
+#[test]
 fn class_diagrams_become_boxes_with_uml_ends() {
     let source = "classDiagram
   class Animal {

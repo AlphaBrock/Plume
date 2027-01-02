@@ -53,13 +53,13 @@ pub(crate) fn parse(input: &str) -> Result<QuadrantDiagram, ParseError> {
             d.y_axis_bottom = b;
             d.y_axis_top = t;
         } else if let Some(rest) = line.strip_prefix("quadrant-1") {
-            d.q1 = Some(rest.trim().to_string());
+            d.q1 = Some(unquote(rest));
         } else if let Some(rest) = line.strip_prefix("quadrant-2") {
-            d.q2 = Some(rest.trim().to_string());
+            d.q2 = Some(unquote(rest));
         } else if let Some(rest) = line.strip_prefix("quadrant-3") {
-            d.q3 = Some(rest.trim().to_string());
+            d.q3 = Some(unquote(rest));
         } else if let Some(rest) = line.strip_prefix("quadrant-4") {
-            d.q4 = Some(rest.trim().to_string());
+            d.q4 = Some(unquote(rest));
         } else if let Some(rest) = line.strip_prefix("classDef") {
             let (name, style) = rest.trim().split_once(' ').ok_or_else(|| {
                 ParseError::malformed(
@@ -113,7 +113,7 @@ fn parse_point(line: &str, line_no: usize) -> Result<QuadrantPoint, ParseError> 
     // Inline styling after the coordinate list, e.g. "radius: 8, color: #f00".
     let style = parse_style(line[close + 1..].trim());
     Ok(QuadrantPoint {
-        label: label.to_string(),
+        label: unquote(label),
         x,
         y,
         radius: style.radius.or(radius),
@@ -155,12 +155,22 @@ fn parse_style(s: &str) -> QuadrantStyle {
     style
 }
 
+/// Labels may be wrapped in double quotes (`quadrant-1 "Do now"`); like
+/// upstream, the quotes are not part of the text.
+fn unquote(s: &str) -> String {
+    let s = s.trim();
+    s.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(s)
+        .to_string()
+}
+
 fn split_axis(s: &str) -> (Option<String>, Option<String>) {
     let s = s.trim();
     if let Some((l, r)) = s.split_once("-->") {
-        (Some(l.trim().to_string()), Some(r.trim().to_string()))
+        (Some(unquote(l)), Some(unquote(r)))
     } else if !s.is_empty() {
-        (Some(s.to_string()), None)
+        (Some(unquote(s)), None)
     } else {
         (None, None)
     }
@@ -225,5 +235,19 @@ mod tests {
         let style = d.classes.get("hot").unwrap();
         assert_eq!(style.color.as_deref(), Some("#ff0000"));
         assert_eq!(style.radius, Some(15.0));
+    }
+
+    #[test]
+    fn quotes_around_labels_are_dropped() {
+        let d = parse(
+            "quadrantChart\nx-axis \"Low\" --> \"High\"\ny-axis \"Only\"\n\
+             quadrant-1 \"Do now\"\n\"Fix\": [0.8, 0.9]\n",
+        )
+        .unwrap();
+        assert_eq!(d.x_axis_left.as_deref(), Some("Low"));
+        assert_eq!(d.x_axis_right.as_deref(), Some("High"));
+        assert_eq!(d.y_axis_bottom.as_deref(), Some("Only"));
+        assert_eq!(d.q1.as_deref(), Some("Do now"));
+        assert_eq!(d.points[0].label, "Fix");
     }
 }

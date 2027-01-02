@@ -54,7 +54,7 @@ pub(super) fn handle_class_decl(
             None => *in_block = Some(name.to_string()),
         }
     }
-    name.to_string()
+    split_generic(name).0.to_string()
 }
 
 /// Add one member line to a class — either a `<<stereotype>>` or a member row.
@@ -168,15 +168,26 @@ pub(super) fn parse_member(s: &str) -> ClassMember {
     }
 }
 
+/// Split `Doc~T~` into the class identity `Doc` and its generic source `~T~`.
+/// Like upstream, only the part before the first `~` names the class.
+pub(super) fn split_generic(name: &str) -> (&str, Option<&str>) {
+    match name.find('~') {
+        Some(i) if i > 0 => (name[..i].trim_end(), Some(&name[i..])),
+        _ => (name, None),
+    }
+}
+
 pub(super) fn get_class<'a>(
     diag: &'a mut ClassDiagram,
     by_name: &mut HashMap<String, usize>,
     name: &str,
 ) -> &'a mut UmlClass {
+    let (name, generic) = split_generic(name);
     if !by_name.contains_key(name) {
         by_name.insert(name.to_string(), diag.classes.len());
         diag.classes.push(UmlClass {
             name: name.to_string(),
+            generic: None,
             label: None,
             stereotype: None,
             members: Vec::new(),
@@ -185,6 +196,9 @@ pub(super) fn get_class<'a>(
             click: None,
         });
     }
-    let i = by_name[name];
-    &mut diag.classes[i]
+    let cls = &mut diag.classes[by_name[name]];
+    if cls.generic.is_none() {
+        cls.generic = generic.map(str::to_string);
+    }
+    cls
 }

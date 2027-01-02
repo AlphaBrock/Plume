@@ -1,6 +1,7 @@
 //! Class diagram notes, standalone annotations, and interactivity
 //! (`click`/`link`/`callback`) parsing.
 
+use super::decl::split_generic;
 use crate::parse::{ClassNote, ClickAction};
 
 /// Parse a `note` statement body (text after `note `): `"text"` (free) or
@@ -15,13 +16,13 @@ pub(super) fn parse_note(rest: &str) -> ClassNote {
             let target = after[..q].trim();
             let text = after[q..].trim().trim_matches('"');
             return ClassNote {
-                target: (!target.is_empty()).then(|| target.to_string()),
+                target: (!target.is_empty()).then(|| split_generic(target).0.to_string()),
                 text: text.to_string(),
             };
         }
         let (target, text) = after.split_once(char::is_whitespace).unwrap_or((after, ""));
         return ClassNote {
-            target: Some(target.trim().to_string()),
+            target: Some(split_generic(target.trim()).0.to_string()),
             text: text.trim().trim_matches('"').to_string(),
         };
     }
